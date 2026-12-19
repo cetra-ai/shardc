@@ -589,6 +589,22 @@ impl Drop for TermiosEchoGuard {
     }
 }
 
+#[cfg(windows)]
+struct ConsoleEchoGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    orig_mode: u32,
+}
+
+#[cfg(windows)]
+impl Drop for ConsoleEchoGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.handle` is a valid console input handle whose mode was queried on entry.
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleMode(self.handle, self.orig_mode);
+        }
+    }
+}
+
 const CLOUD_TOKENS_URL: &str = "https://shardc.dev/dashboard#tokens";
 const CLOUD_BILLING_URL: &str = "https://shardc.dev/dashboard#billing";
 
@@ -665,7 +681,10 @@ pub(crate) fn coordinator_display_host(url: &str) -> &str {
 }
 
 fn pretty_display_path(path: &Path) -> String {
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
+    {
         let home_path = Path::new(&home);
         if path == home_path {
             return "~".to_string();
@@ -853,6 +872,32 @@ fn read_token_from_tty(coordinator_url: &str, show_banner: bool) -> anyhow::Resu
         TermiosEchoGuard { fd, orig }
     };
 
+    #[cfg(windows)]
+    let _echo_guard = {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+        };
+        // SAFETY: `GetStdHandle` queries the standard input handle for this process.
+        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            let mut orig_mode: u32 = 0;
+            // SAFETY: `handle` is valid and non-null, and `orig_mode` is stack-allocated.
+            if unsafe { GetConsoleMode(handle, &mut orig_mode) } != 0 {
+                // SAFETY: `handle` is a valid Win32 console input handle.
+                if unsafe { SetConsoleMode(handle, orig_mode & !ENABLE_ECHO_INPUT) } == 0 {
+                    return Err(std::io::Error::last_os_error())
+                        .context("failed to disable console echo for masked token input");
+                }
+                Some(ConsoleEchoGuard { handle, orig_mode })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
     let mut line = String::new();
     let read_res = stdin.read_line(&mut line);
     eprintln!();
@@ -960,7 +1005,9 @@ pub(crate) fn first_executable_cargo_on_path(
         } else {
             dir
         };
-        let cand = crate::client::classify::lexical_normalize(&base.join("cargo"));
+        let cand = crate::client::classify::lexical_normalize(
+            &base.join(crate::platform::exe_name("cargo")),
+        );
         if is_executable_file(&cand) {
             return Some(cand);
         }
@@ -983,16 +1030,23 @@ pub fn run_enable(cli_config_path: Option<&Path>, opts: EnableOptions) -> anyhow
         } else {
             crate::client::classify::lexical_normalize(&raw_shim_dir)
         };
-        let current_exe =
-            std::env::current_exe().context("failed to locate current executable")?;
+        let bin_dir = Config::load(cli_config_path)
+            .map(|c| c.client_bin_dir())
+            .unwrap_or_else(|_| shim_dir.clone());
+        let current_exe = crate::client::cargo_cmd::resolve_canonical_shardc_exe(&bin_dir)?;
         let link_path =
             crate::client::cargo_cmd::ensure_cargo_shim_symlink(&shim_dir, &current_exe)?;
         let path_env = std::env::var_os("PATH");
         let first_cargo = first_executable_cargo_on_path(&cwd, path_env.as_deref());
-        let is_on_path = first_cargo
-            .and_then(|p| std::fs::canonicalize(&p).ok())
-            .zip(std::fs::canonicalize(&current_exe).ok())
-            .is_some_and(|(a, b)| a == b);
+        let is_on_path = first_cargo.as_deref().is_some_and(|p| {
+            let canon_match = crate::platform::canonicalize_clean(p)
+                .ok()
+                .zip(crate::platform::canonicalize_clean(&current_exe).ok())
+                .is_some_and(|(a, b)| a == b);
+            canon_match
+                || (cfg!(not(unix))
+                    && crate::platform::files_match_by_identity_or_hash(p, &current_exe))
+        });
         (Some(link_path), Some(is_on_path))
     };
 
@@ -1011,6 +1065,13 @@ pub fn run_enable(cli_config_path: Option<&Path>, opts: EnableOptions) -> anyhow
             if shim_on_path == Some(false)
                 && let Some(dir) = sp.parent()
             {
+                #[cfg(windows)]
+                println!(
+                    "Note: {} is not first on PATH; prepend it to your User Path in PowerShell: `[Environment]::SetEnvironmentVariable('Path', '{};' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')`",
+                    dir.display(),
+                    dir.display()
+                );
+                #[cfg(not(windows))]
                 println!(
                     "Note: {} is not first on PATH; prepend `export PATH=\"{}:$PATH\"` to your shell profile.",
                     dir.display(),
@@ -1407,7 +1468,7 @@ pub async fn run_login(
                 style.green, style.reset, style.dim, style.reset
             );
         }
-        let shim_path = Config::default_shim_dir().map(|d| d.join("cargo"));
+        let shim_path = Config::default_shim_dir().map(|d| d.join(crate::platform::exe_name("cargo")));
         let shim_active = shim_path.as_ref().is_some_and(|p| p.exists())
             && new_cfg.client.cargo_shim != Some(false);
         if shim_active && let Some(ref sp) = shim_path {
@@ -2022,12 +2083,14 @@ k = 1";
     fn enable_and_disable_patch_config_and_manage_symlink() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg_path = tmp.path().join("config.toml");
+        let data_dir = tmp.path().join("data");
         let token_path = tmp.path().join("token");
-        let token_str = token_path.to_string_lossy().to_string();
+        let data_dir_toml = serde_json::to_string(&data_dir.to_string_lossy().as_ref()).unwrap();
+        let token_toml = serde_json::to_string(&token_path.to_string_lossy().as_ref()).unwrap();
         std::fs::write(
             &cfg_path,
             format!(
-                "[client]\ncoordinator_url = \"https://coord.example:9443\"\nauth_token_file = \"{token_str}\"\n"
+                "data_dir = {data_dir_toml}\n\n[client]\ncoordinator_url = \"https://coord.example:9443\"\nauth_token_file = {token_toml}\n"
             ),
         )
         .unwrap();
@@ -2045,10 +2108,22 @@ k = 1";
         )
         .unwrap();
 
-        let shim_link = nested_shim_dir.join("cargo");
-        assert!(shim_link.symlink_metadata().unwrap().file_type().is_symlink());
-        let expected_target = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
-        assert_eq!(std::fs::read_link(&shim_link).unwrap(), expected_target);
+        let shim_link = nested_shim_dir.join(crate::platform::exe_name("cargo"));
+        let expected_target =
+            crate::platform::canonicalize_clean(&std::env::current_exe().unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            assert!(shim_link.symlink_metadata().unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read_link(&shim_link).unwrap(), expected_target);
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(shim_link.symlink_metadata().unwrap().file_type().is_file());
+            assert!(crate::platform::files_match_by_identity_or_hash(
+                &shim_link,
+                &expected_target
+            ));
+        }
 
         let enabled_cfg: Config =
             toml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();

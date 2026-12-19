@@ -183,13 +183,23 @@ pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remed
             priority: 30,
             auto_fixable: true,
             command: "shardc enable".to_string(),
-            description: "Create or repair the cargo shim symlink".to_string(),
+            description: if cfg!(windows) {
+                "Create or repair the cargo shim"
+            } else {
+                "Create or repair the cargo shim symlink"
+            }
+            .to_string(),
         },
         FIX_INSTALL_OR_REINSTALL => Remediation {
             id: FIX_INSTALL_OR_REINSTALL.to_string(),
             priority: 35,
             auto_fixable: false,
-            command: "curl -fsSL https://shardc.dev/install.sh | sh".to_string(),
+            command: if cfg!(windows) {
+                "irm https://shardc.dev/install.ps1 | iex"
+            } else {
+                "curl -fsSL https://shardc.dev/install.sh | sh"
+            }
+            .to_string(),
             description: "Install/update shardc CLI and configure PATH shim".to_string(),
         },
         FIX_UNSET_RUSTC_WRAPPER => {
@@ -228,9 +238,12 @@ pub fn build_remediation(fix_id: &str, ctx: &RemediationContext) -> Option<Remed
                 priority: 32,
                 auto_fixable: false,
                 command: format!("$EDITOR {cfg_str}"),
-                description:
+                description: if cfg!(windows) {
+                    "Remove competing wrapper (kache/sccache) from global Cargo config, or re-run install.ps1 --disable-other-wrappers"
+                } else {
                     "Remove competing wrapper (kache/sccache) from global Cargo config, or re-run install.sh --disable-other-wrappers"
-                        .to_string(),
+                }
+                .to_string(),
             }
         }
         FIX_WORKSPACE_CARGO_CONFIG => {
@@ -319,10 +332,10 @@ mod tests {
         }
         let non_install_rems = non_install_collector.into_sorted();
         assert!(
-            non_install_rems
-                .iter()
-                .all(|r| !r.command.contains("install.sh") && r.id != FIX_INSTALL_OR_REINSTALL),
-            "install.sh must not appear for login/network/self-host/daemon/config issues: {non_install_rems:?}"
+            non_install_rems.iter().all(|r| !r.command.contains("install.sh")
+                && !r.command.contains("install.ps1")
+                && r.id != FIX_INSTALL_OR_REINSTALL),
+            "install script must not appear for login/network/self-host/daemon/config issues: {non_install_rems:?}"
         );
 
         // Install/version issue emits install_or_reinstall
@@ -332,6 +345,9 @@ mod tests {
         assert_eq!(install_rems.len(), 1);
         assert_eq!(install_rems[0].id, FIX_INSTALL_OR_REINSTALL);
         assert!(!install_rems[0].auto_fixable);
+        #[cfg(windows)]
+        assert!(install_rems[0].command.contains("https://shardc.dev/install.ps1"));
+        #[cfg(not(windows))]
         assert!(install_rems[0].command.contains("https://shardc.dev/install.sh"));
     }
 
