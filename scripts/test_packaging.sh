@@ -1193,8 +1193,16 @@ assert any("apt.llvm.org/bookworm" in l for l in runtime_lines), (
 assert any("clang-${LLVM_VERSION}" in l for l in runtime_lines), (
     "Dockerfile.worker runtime stage must install clang-${LLVM_VERSION}"
 )
+assert any("lld-${LLVM_VERSION}" in l for l in runtime_lines), (
+    "Dockerfile.worker runtime stage must install lld-${LLVM_VERSION}"
+)
 assert any("llvm-${LLVM_VERSION}" in l for l in runtime_lines), (
     "Dockerfile.worker runtime stage must install llvm-${LLVM_VERSION}"
+)
+assert any(
+    "/usr/bin/lld-link-${LLVM_VERSION} /usr/bin/lld-link" in l for l in runtime_lines
+), (
+    "Dockerfile.worker runtime stage must symlink /usr/bin/lld-link"
 )
 assert any(
     "/usr/bin/dsymutil-${LLVM_VERSION} /usr/bin/dsymutil" in l for l in runtime_lines
@@ -1211,6 +1219,12 @@ assert any(
     for l in runtime_lines
 ), (
     "Dockerfile.worker runtime stage must invoke 'clang --version'"
+)
+assert any(
+    l.startswith("RUN ") and "lld-link --version" in l
+    for l in runtime_lines
+), (
+    "Dockerfile.worker runtime stage must invoke 'lld-link --version'"
 )
 assert any(
     l.startswith("RUN ") and "dsymutil --version" in l

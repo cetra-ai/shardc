@@ -27,12 +27,14 @@ RUN apt-get update \
     && ln -sf "clang++-${LLVM_VERSION}" /usr/bin/clang++ \
     && ln -sf "ld.lld-${LLVM_VERSION}" /usr/bin/ld.lld \
     && ln -sf "ld64.lld-${LLVM_VERSION}" /usr/bin/ld64.lld \
+    && ln -sf "lld-link-${LLVM_VERSION}" /usr/bin/lld-link \
     && ln -sf "dsymutil-${LLVM_VERSION}" /usr/bin/dsymutil \
     && ln -sf "llvm-ar-${LLVM_VERSION}" /usr/bin/llvm-ar \
     && /usr/bin/clang --version \
     && /usr/bin/clang++ --version \
     && /usr/bin/ld.lld --version \
     && /usr/bin/ld64.lld --version \
+    && /usr/bin/lld-link --version \
     && /usr/bin/dsymutil --version \
     && /usr/bin/llvm-ar --version \
     && /usr/bin/gcc --version \
