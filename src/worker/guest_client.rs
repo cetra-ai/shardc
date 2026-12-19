@@ -644,7 +644,13 @@ impl GuestControlClient {
                         && c.supported_targets.len() <= 128
                         && c.supported_targets.iter().all(|t| t.len() <= 256)
                         && c.supported_languages.len() <= 32
-                        && c.supported_languages.iter().all(|l| l.len() <= 64);
+                        && c.supported_languages.iter().all(|l| l.len() <= 64)
+                        && c.target_capabilities.len() <= 128
+                        && c.target_capabilities.iter().all(|tc| {
+                            tc.target_triple.len() <= 256
+                                && tc.languages.len() <= 32
+                                && tc.languages.iter().all(|l| l.len() <= 64)
+                        });
                     if !valid {
                         return Err(GuestProtocolViolation::Policy(
                             "invalid GuestCapabilities.clang field bounds".to_string(),

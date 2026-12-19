@@ -696,6 +696,11 @@ pub fn compute_remote_c_action_key(
     write_str(&mut h, &worker_clang.version_banner);
     write_str(&mut h, &req.target_triple);
     write_str(&mut h, &req.deployment_target);
+    if !req.msvc_compat_version.is_empty() {
+        h.update(b"msvc_compat_version\0");
+        h.update(req.msvc_compat_version.as_bytes());
+        h.update(b"\0");
+    }
     write_str(&mut h, &req.language);
     write_u64(&mut h, req.compile_flags.len() as u64);
     for flag in &req.compile_flags {
@@ -2951,12 +2956,14 @@ mod tests {
             session_id: "sess-a".to_string(),
             local_idle_slots: 4,
             prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
         };
         let clang_19 = crate::proto::ClangToolchainInfo {
             clang_version: "19.1.7".to_string(),
             version_banner: "Debian clang version 19.1.7".to_string(),
             supported_targets: vec!["aarch64-apple-darwin".to_string()],
             supported_languages: vec!["c".to_string()],
+            target_capabilities: Vec::new(),
         };
         let key_19 = compute_remote_c_action_key(&req, &clang_19);
 
@@ -3024,6 +3031,67 @@ mod tests {
             pp_bytes,
         );
         assert_ne!(key_19, local_key);
+    }
+
+    #[test]
+    fn remote_c_action_key_changes_with_msvc_compat_version_and_preserves_unix_key() {
+        let pp_bytes = b"int msvc_fn(void) { return 7; }\n";
+        let pp_digest = blake3::hash(pp_bytes).to_hex().to_string();
+        let clang = crate::proto::ClangToolchainInfo {
+            clang_version: "19.1.7".to_string(),
+            version_banner: "Debian clang version 19.1.7".to_string(),
+            supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            supported_languages: vec!["c".to_string()],
+            target_capabilities: Vec::new(),
+        };
+
+        // 1. Existing Unix key with empty msvc_compat_version matches the exact pre-W3a layout.
+        let unix_req = crate::proto::ExecuteCRequest {
+            protocol_version: PROTOCOL_VERSION,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            deployment_target: String::new(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: pp_digest.clone(),
+            preprocessed_size_bytes: pp_bytes.len() as u64,
+            inline_preprocessed: None,
+            output_rel_path: "m.o".to_string(),
+            no_cache: false,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
+        };
+        let mut expected_unix = blake3::Hasher::new();
+        write_str(&mut expected_unix, REMOTE_C_CACHE_KEY_DOMAIN);
+        write_u32(&mut expected_unix, unix_req.protocol_version);
+        write_str(&mut expected_unix, &clang.clang_version);
+        write_str(&mut expected_unix, &clang.version_banner);
+        write_str(&mut expected_unix, &unix_req.target_triple);
+        write_str(&mut expected_unix, &unix_req.deployment_target);
+        write_str(&mut expected_unix, &unix_req.language);
+        write_u64(&mut expected_unix, 1);
+        write_str(&mut expected_unix, "-O2");
+        write_str(&mut expected_unix, &unix_req.preprocessed_digest);
+        assert_eq!(
+            compute_remote_c_action_key(&unix_req, &clang),
+            expected_unix.finalize().to_hex().to_string()
+        );
+
+        // 2. MSVC keys diverge when msvc_compat_version changes.
+        let msvc_a = crate::proto::ExecuteCRequest {
+            target_triple: "x86_64-pc-windows-msvc".to_string(),
+            compile_flags: vec!["/O2".to_string()],
+            output_rel_path: "m.obj".to_string(),
+            msvc_compat_version: "19.44.35207".to_string(),
+            ..unix_req.clone()
+        };
+        let mut msvc_b = msvc_a.clone();
+        msvc_b.msvc_compat_version = "19.43.34808".to_string();
+        assert_ne!(
+            compute_remote_c_action_key(&msvc_a, &clang),
+            compute_remote_c_action_key(&msvc_b, &clang)
+        );
     }
 
     #[test]

@@ -1279,6 +1279,7 @@ pub fn build_remote_c_request(
         session_id: String::new(),
         local_idle_slots: 0,
         prefer_remote_queue: false,
+        msvc_compat_version: String::new(),
     };
 
     if let Err(reason) = crate::coordinator::validate::validate_execute_c_request(&req) {

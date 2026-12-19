@@ -1157,6 +1157,7 @@ async fn b4b_e2e_multi_tenant_rustc_pipelining_clang_and_bitcode_cgu_through_coo
                 session_id: String::new(),
                 local_idle_slots: 0,
                 prefer_remote_queue: true,
+                msvc_compat_version: String::new(),
             })
             .await
             .unwrap()
@@ -1938,6 +1939,7 @@ async fn b4b_live_kvm_multi_tenant_pool_rustc_clang_bitcode_and_drain() {
                 session_id: String::new(),
                 local_idle_slots: 0,
                 prefer_remote_queue: true,
+                msvc_compat_version: String::new(),
             })
             .await
             .unwrap()

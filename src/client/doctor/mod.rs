@@ -3584,6 +3584,7 @@ HOST_CC = "musl-gcc"
                     version_banner: "clang 21.1.8".to_string(),
                     supported_targets: clang_targets.into_iter().map(String::from).collect(),
                     supported_languages: vec!["c".to_string(), "c++".to_string()],
+                    target_capabilities: Vec::new(),
                 })
             },
             supports_darwin_dsymutil: dsymutil,

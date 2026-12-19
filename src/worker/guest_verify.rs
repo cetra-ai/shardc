@@ -2251,6 +2251,7 @@ mod tests {
             session_id: String::new(),
             local_idle_slots: 0,
             prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
         };
 
         // 1. > 64 KiB stderr -> Policy

@@ -8,9 +8,12 @@ use anyhow::Context;
 
 use crate::coordinator::validate::{
     SUPPORTED_REMOTE_C_LANGUAGES, SUPPORTED_REMOTE_C_TARGETS, clang_cpp_output_language,
+    supported_remote_c_languages_for_target, validate_c_msvc_compat_version,
 };
 use crate::path_leak::{PathLeakNeedles, scan_bytes_for_canonical_path_leaks};
-use crate::proto::{CANONICAL_PREFIX, ClangToolchainInfo, ExecuteCRequest};
+use crate::proto::{
+    CANONICAL_PREFIX, ClangTargetCapability, ClangToolchainInfo, ExecuteCRequest,
+};
 use crate::worker::bwrap::ClangCompileOutcome;
 use crate::worker::safe_fs;
 use crate::worker::toolchain::is_darwin_target;
@@ -254,13 +257,27 @@ fn probe_clang_target_lang(
         return false;
     }
 
-    let status = std::process::Command::new(clang_bin)
-        .args(["-x", cpp_lang])
-        .arg(format!("--target={target_triple}"))
-        .arg("-c")
-        .arg(&in_path)
-        .arg("-o")
-        .arg(&out_path)
+    let mut cmd = std::process::Command::new(clang_bin);
+    if crate::toolchain::is_windows_msvc_target(target_triple) {
+        cmd.args([
+            "--driver-mode=cl",
+            &format!("--target={target_triple}"),
+            "/nologo",
+            "/Brepro",
+            "/c",
+            &format!("/Fo{}", out_path.display()),
+            "--",
+        ])
+        .arg(&in_path);
+    } else {
+        cmd.args(["-x", cpp_lang])
+            .arg(format!("--target={target_triple}"))
+            .arg("-c")
+            .arg(&in_path)
+            .arg("-o")
+            .arg(&out_path);
+    }
+    let status = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -302,28 +319,44 @@ fn probe_clang_candidate(candidate: PathBuf) -> Option<DiscoveredClang> {
         .ok()?;
 
     let mut supported_targets = Vec::new();
+    let mut target_capabilities = Vec::new();
     for &target in SUPPORTED_REMOTE_C_TARGETS {
-        if probe_clang_target_lang(&candidate, probe_tmp.path(), target, "c") {
+        let mut langs = Vec::new();
+        for &lang in supported_remote_c_languages_for_target(target) {
+            if probe_clang_target_lang(&candidate, probe_tmp.path(), target, lang) {
+                langs.push(lang.to_string());
+            }
+        }
+        if !langs.is_empty() {
             supported_targets.push(target.to_string());
+            target_capabilities.push(ClangTargetCapability {
+                target_triple: target.to_string(),
+                languages: langs,
+            });
         }
     }
-    if supported_targets.is_empty() {
+    if target_capabilities.is_empty() {
         return None;
     }
 
-    let mut supported_languages = Vec::new();
-    for &lang in SUPPORTED_REMOTE_C_LANGUAGES {
-        if lang == "c" {
-            supported_languages.push(lang.to_string());
-            continue;
-        }
-        let all_targets_ok = supported_targets
-            .iter()
-            .all(|target| probe_clang_target_lang(&candidate, probe_tmp.path(), target, lang));
-        if all_targets_ok {
-            supported_languages.push(lang.to_string());
-        }
-    }
+    let non_msvc_caps: Vec<&ClangTargetCapability> = target_capabilities
+        .iter()
+        .filter(|cap| !crate::toolchain::is_windows_msvc_target(&cap.target_triple))
+        .collect();
+    let caps_for_flat = if non_msvc_caps.is_empty() {
+        target_capabilities.iter().collect::<Vec<_>>()
+    } else {
+        non_msvc_caps
+    };
+    let supported_languages: Vec<String> = SUPPORTED_REMOTE_C_LANGUAGES
+        .iter()
+        .filter(|&&lang| {
+            caps_for_flat
+                .iter()
+                .all(|cap| cap.languages.iter().any(|l| l == lang))
+        })
+        .map(|&lang| lang.to_string())
+        .collect();
     if supported_languages.is_empty() {
         return None;
     }
@@ -335,18 +368,20 @@ fn probe_clang_candidate(candidate: PathBuf) -> Option<DiscoveredClang> {
             version_banner,
             supported_targets,
             supported_languages,
+            target_capabilities,
         },
     })
 }
 
 /// Probes `explicit_path` (if `Some`) or candidate binaries (`clang-21`, `clang-20`,
 /// `clang-19`, `clang` on `/usr/bin` & `/usr/local/bin`), verifies upstream LLVM major >= 19
-/// (rejecting Apple clang banners), and verifies the full `supported_targets x supported_languages`
-/// Cartesian product: first probes `(target, "c")` for each candidate in `SUPPORTED_REMOTE_C_TARGETS`
-/// by compiling `"int shardc_probe(void) { return 0; }\n"` with `-c` to a temp file and checking
-/// `is_valid_object_for_target`, then includes each `lang` in `SUPPORTED_REMOTE_C_LANGUAGES` into
-/// `supported_languages` only if it succeeds for **all** discovered `supported_targets`
-/// (returning `None` if either list is empty).
+/// (rejecting Apple clang banners), and probes each target in `SUPPORTED_REMOTE_C_TARGETS`
+/// across `supported_remote_c_languages_for_target(target)` (`["c", "c++"]` for MSVC via
+/// `clang --driver-mode=cl`, full `SUPPORTED_REMOTE_C_LANGUAGES` for Unix/Darwin) by compiling
+/// `"int shardc_probe(void) { return 0; }\n"` to a temp file and checking
+/// `is_valid_object_for_target`, populating per-target `target_capabilities` (`DW-8`) and
+/// deriving legacy flat `supported_languages` from non-MSVC targets so MSVC never strips
+/// `objective-c`/`objective-c++` from Darwin workers.
 pub fn discover_clang(explicit_path: Option<&Path>) -> Option<DiscoveredClang> {
     if let Some(path) = explicit_path {
         if path.as_os_str().is_empty() {
@@ -392,8 +427,42 @@ pub fn build_remote_clang_args(
     input_path: &Path,
     output_path: &Path,
 ) -> anyhow::Result<Vec<String>> {
+    anyhow::ensure!(
+        supported_remote_c_languages_for_target(&req.target_triple)
+            .contains(&req.language.as_str()),
+        "unsupported remote C language {:?} for target {:?}",
+        req.language,
+        req.target_triple
+    );
     let (cpp_output_lang, _default_input_name) = clang_cpp_output_language(&req.language)
         .ok_or_else(|| anyhow::anyhow!("unsupported remote C language: {:?}", req.language))?;
+
+    if crate::toolchain::is_windows_msvc_target(&req.target_triple) {
+        validate_c_msvc_compat_version(&req.target_triple, &req.msvc_compat_version)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut args = Vec::with_capacity(11 + req.compile_flags.len());
+        args.push("--driver-mode=cl".to_string());
+        args.push(format!("--target={}", req.target_triple));
+        args.push(format!(
+            "-fms-compatibility-version={}",
+            req.msvc_compat_version
+        ));
+        if let Some(input_dir) = input_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            args.push(format!(
+                "/clang:-ffile-prefix-map={}=.",
+                input_dir.display()
+            ));
+        }
+        args.push("/clang:-fdebug-compilation-dir=.".to_string());
+        args.push("/nologo".to_string());
+        args.push("/Brepro".to_string());
+        args.extend(req.compile_flags.iter().cloned());
+        args.push("/c".to_string());
+        args.push(format!("/Fo{}", output_path.display()));
+        args.push("--".to_string());
+        args.push(input_path.display().to_string());
+        return Ok(args);
+    }
 
     let mut args = Vec::with_capacity(9 + req.compile_flags.len());
     args.push("-x".to_string());
@@ -901,6 +970,7 @@ mod tests {
             session_id: String::new(),
             local_idle_slots: 0,
             prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
         };
         let args = build_remote_clang_args(
             &darwin_req,
@@ -994,6 +1064,7 @@ mod tests {
             session_id: String::new(),
             local_idle_slots: 0,
             prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
         };
         let (_tx1, rx1) = tokio::sync::oneshot::channel();
         let clean_outcome = run_direct_clang_compile(
@@ -1255,5 +1326,147 @@ mod tests {
             &small_strtab,
             "x86_64-pc-windows-msvc"
         ));
+    }
+
+    #[tokio::test]
+    async fn build_remote_clang_args_msvc_uses_driver_mode_cl_and_target_scoped_probe_preserves_objc() {
+        let msvc_c_req = ExecuteCRequest {
+            protocol_version: PROTOCOL_VERSION,
+            target_triple: "x86_64-pc-windows-msvc".to_string(),
+            deployment_target: String::new(),
+            language: "c".to_string(),
+            compile_flags: vec!["/O2".to_string(), "/MD".to_string()],
+            preprocessed_digest: "a".repeat(64),
+            preprocessed_size_bytes: 16,
+            inline_preprocessed: None,
+            output_rel_path: "sqlite3.obj".to_string(),
+            no_cache: false,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+            msvc_compat_version: "19.44.35207".to_string(),
+        };
+        let args_opt = build_remote_clang_args(
+            &msvc_c_req,
+            Path::new("/opt/input.i"),
+            Path::new("/opt/out/output.o"),
+        )
+        .unwrap();
+        assert_eq!(
+            args_opt,
+            vec![
+                "--driver-mode=cl",
+                "--target=x86_64-pc-windows-msvc",
+                "-fms-compatibility-version=19.44.35207",
+                "/clang:-ffile-prefix-map=/opt=.",
+                "/clang:-fdebug-compilation-dir=.",
+                "/nologo",
+                "/Brepro",
+                "/O2",
+                "/MD",
+                "/c",
+                "/Fo/opt/out/output.o",
+                "--",
+                "/opt/input.i",
+            ]
+        );
+
+        let mut msvc_cpp_req = msvc_c_req.clone();
+        msvc_cpp_req.language = "c++".to_string();
+        let args_users = build_remote_clang_args(
+            &msvc_cpp_req,
+            Path::new("/Users/dev/input.ii"),
+            Path::new("/Users/dev/out/output.o"),
+        )
+        .unwrap();
+        let dash_dash_idx = args_users.iter().position(|a| a == "--").unwrap();
+        let fo_idx = args_users.iter().position(|a| a.starts_with("/Fo")).unwrap();
+        assert!(fo_idx < dash_dash_idx);
+        assert_eq!(args_users[dash_dash_idx + 1], "/Users/dev/input.ii");
+
+        // Rejects objective-c and empty/malformed msvc_compat_version on MSVC targets.
+        let mut bad_lang = msvc_c_req.clone();
+        bad_lang.language = "objective-c".to_string();
+        assert!(
+            build_remote_clang_args(
+                &bad_lang,
+                Path::new("/tmp/in/input.mi"),
+                Path::new("/tmp/out/output.o"),
+            )
+            .is_err()
+        );
+        let mut empty_ver = msvc_c_req.clone();
+        empty_ver.msvc_compat_version = String::new();
+        assert!(
+            build_remote_clang_args(
+                &empty_ver,
+                Path::new("/tmp/in/input.i"),
+                Path::new("/tmp/out/output.o"),
+            )
+            .is_err()
+        );
+
+        // Live probe + clang --driver-mode=cl compile if LLVM 19+ clang is present on host.
+        let Some(clang) = discover_clang(None) else {
+            return;
+        };
+        let darwin_cap = clang
+            .info
+            .target_capabilities
+            .iter()
+            .find(|c| c.target_triple == "aarch64-apple-darwin")
+            .expect("discovered clang must include aarch64-apple-darwin target_capabilities");
+        assert!(
+            darwin_cap.languages.iter().any(|l| l == "objective-c"),
+            "aarch64-apple-darwin must preserve objective-c: {:?}",
+            clang.info
+        );
+        assert!(
+            clang
+                .info
+                .supported_languages
+                .iter()
+                .any(|l| l == "objective-c"),
+            "flat supported_languages must preserve objective-c for non-MSVC targets: {:?}",
+            clang.info
+        );
+        let msvc_cap = clang
+            .info
+            .target_capabilities
+            .iter()
+            .find(|c| c.target_triple == "x86_64-pc-windows-msvc")
+            .expect("discovered clang must include x86_64-pc-windows-msvc target_capabilities");
+        assert_eq!(msvc_cap.languages, vec!["c", "c++"]);
+
+        let msvc_src = b"#line 1 \"src/demo.cpp\"\nint msvc_add(int a, int b) { return a + b; }\n";
+        let live_req = ExecuteCRequest {
+            language: "c++".to_string(),
+            compile_flags: vec!["/O2".to_string(), "/EHsc".to_string(), "/Z7".to_string()],
+            preprocessed_digest: blake3::hash(msvc_src).to_hex().to_string(),
+            preprocessed_size_bytes: msvc_src.len() as u64,
+            ..msvc_c_req
+        };
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let outcome = run_direct_clang_compile(
+            &clang.clang_bin,
+            &live_req,
+            msvc_src,
+            Duration::from_secs(30),
+            MAX_REMOTE_C_OBJECT_BYTES,
+            rx,
+        )
+        .await
+        .expect("live clang --driver-mode=cl compile should succeed");
+        assert_eq!(
+            outcome.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&outcome.stderr)
+        );
+        assert!(!outcome.embeds_canonical_path);
+        let obj = outcome
+            .object_bytes
+            .expect("MSVC compile must produce COFF object bytes");
+        assert!(is_valid_object_for_target(&obj, "x86_64-pc-windows-msvc"));
     }
 }

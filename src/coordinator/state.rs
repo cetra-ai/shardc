@@ -37,10 +37,11 @@ use crate::direct_fetch::{
     mint_direct_fetch_token, validate_direct_cas_url,
 };
 use crate::proto::{
-    ActionResult, BitcodeCguDone, BitcodeCguEmit, BlobChunk, CancelJob, ClangToolchainInfo,
-    ClusterStatus, CoordinatorToWorker, DirectBlobHint, ExecuteRequest, GlibcVersion, InlineBlob,
-    InstallToolchain, JobPipelinedMetadata, OutputFile, ShardCompileError, ShardCompleted,
-    ToolchainInfo, WorkerHeartbeat, WorkerRegister, WorkerSummary, coordinator_to_worker,
+    ActionResult, BitcodeCguDone, BitcodeCguEmit, BlobChunk, CancelJob, ClangTargetCapability,
+    ClangToolchainInfo, ClusterStatus, CoordinatorToWorker, DirectBlobHint, ExecuteRequest,
+    GlibcVersion, InlineBlob, InstallToolchain, JobPipelinedMetadata, OutputFile,
+    ShardCompileError, ShardCompleted, ToolchainInfo, WorkerHeartbeat, WorkerRegister,
+    WorkerSummary, coordinator_to_worker,
 };
 use crate::s3_cas::{S3CasConfig, S3CasStore};
 use crate::stub::is_stub_eligible_output;
@@ -4819,6 +4820,7 @@ impl CoordinatorState {
                     version_banner: String,
                     supported_targets: Vec<String>,
                     supported_languages: Vec<String>,
+                    target_capabilities: Vec<(String, Vec<String>)>,
                 }
 
                 impl CanonicalClangKey {
@@ -4827,11 +4829,23 @@ impl CoordinatorState {
                         supported_targets.sort();
                         let mut supported_languages = c.supported_languages.clone();
                         supported_languages.sort();
+                        let mut cap_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                        for cap in &c.target_capabilities {
+                            cap_map
+                                .entry(cap.target_triple.clone())
+                                .or_default()
+                                .extend(cap.languages.iter().cloned());
+                        }
+                        let target_capabilities = cap_map
+                            .into_iter()
+                            .map(|(target, langs)| (target, langs.into_iter().collect()))
+                            .collect();
                         Self {
                             clang_version: c.clang_version.clone(),
                             version_banner: c.version_banner.clone(),
                             supported_targets,
                             supported_languages,
+                            target_capabilities,
                         }
                     }
 
@@ -4841,6 +4855,14 @@ impl CoordinatorState {
                             version_banner: self.version_banner.clone(),
                             supported_targets: self.supported_targets.clone(),
                             supported_languages: self.supported_languages.clone(),
+                            target_capabilities: self
+                                .target_capabilities
+                                .iter()
+                                .map(|(target_triple, languages)| ClangTargetCapability {
+                                    target_triple: target_triple.clone(),
+                                    languages: languages.clone(),
+                                })
+                                .collect(),
                         }
                     }
                 }
@@ -7845,8 +7867,7 @@ fn matches_requirements(
 fn worker_supports_c_job(w: &WorkerSessionEntry, target_triple: &str, language: &str) -> bool {
     w.max_concurrent_jobs > 0
         && w.clang.as_ref().is_some_and(|c| {
-            c.supported_targets.iter().any(|t| t == target_triple)
-                && c.supported_languages.iter().any(|l| l == language)
+            crate::coordinator::validate::clang_supports_target_lang(c, target_triple, language)
         })
 }
 
@@ -13641,6 +13662,7 @@ mod tests {
                 "objective-c".to_string(),
                 "objective-c++".to_string(),
             ],
+            target_capabilities: Vec::new(),
         };
         let clang_19_b = ClangToolchainInfo {
             clang_version: "19.1.7".to_string(),
@@ -13655,12 +13677,14 @@ mod tests {
                 "c++".to_string(),
                 "c".to_string(),
             ],
+            target_capabilities: Vec::new(),
         };
         let clang_20_ent = ClangToolchainInfo {
             clang_version: "20.1.0".to_string(),
             version_banner: "Debian clang version 20.1.0".to_string(),
             supported_targets: vec!["aarch64-apple-darwin".to_string()],
             supported_languages: vec!["c".to_string()],
+            target_capabilities: Vec::new(),
         };
 
         let register = |tok: &AuthPrincipal,
@@ -13861,6 +13885,123 @@ mod tests {
             Some(JobEvent::CCompleted { duration_ms: 12, .. })
         ));
         state.cancel_job_sync(&job_a.job_id, "cleanup");
+    }
+
+    #[test]
+    fn worker_supports_c_job_uses_target_scoped_capabilities_and_preserves_darwin_objc() {
+        use crate::coordinator::auth::TenantQuotas;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(true),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let worker_tok = AuthPrincipal::Worker {
+            token_id: "tok_w_scoped".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let scoped_clang = ClangToolchainInfo {
+            clang_version: "19.1.7".to_string(),
+            version_banner: "Ubuntu clang version 19.1.7".to_string(),
+            supported_targets: vec![
+                "aarch64-apple-darwin".to_string(),
+                "x86_64-pc-windows-msvc".to_string(),
+            ],
+            supported_languages: vec!["c".to_string(), "c++".to_string()],
+            target_capabilities: vec![
+                ClangTargetCapability {
+                    target_triple: "aarch64-apple-darwin".to_string(),
+                    languages: vec![
+                        "c".to_string(),
+                        "c++".to_string(),
+                        "objective-c".to_string(),
+                        "objective-c++".to_string(),
+                    ],
+                },
+                ClangTargetCapability {
+                    target_triple: "x86_64-pc-windows-msvc".to_string(),
+                    languages: vec!["c".to_string(), "c++".to_string()],
+                },
+            ],
+        };
+        let sid = state.alloc_session_id();
+        let (tx, _rx) = mpsc::channel(4);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        state
+            .register_worker_for_principal(
+                &worker_tok,
+                sid,
+                WorkerRegister {
+                    worker_id: "w-scoped".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![sharding_toolchain(true)],
+                    glibc_version: None,
+                    auto_install_toolchains: false,
+                    speed_score: 5.0,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: false,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                    supports_manifest_dir_mount: false,
+                    supports_workspace_layout: false,
+                    clang: Some(scoped_clang),
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
+                    supports_out_dir_mount: false,
+                    supports_ws_manifest: false,
+                    max_job_memory_bytes: 0,
+                    supports_real_ws_manifest: false,
+                    supports_self_contained_linking: false,
+                },
+                tx,
+                sd_tx,
+            )
+            .unwrap();
+
+        let tenant = AuthPrincipal::Tenant {
+            token_id: "tok".to_string(),
+            tenant_id: "acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas {
+                fair_share_weight: 1,
+                max_concurrent_jobs: 4,
+                max_private_cas_bytes: 1024,
+                max_session_pin_bytes: 1024,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
+            },
+            suspended: false,
+        };
+        let access = state.dispatch_access_for_principal(&tenant);
+        // Darwin keeps objective-c / objective-c++ via target_capabilities even though flat supported_languages only has c/c++
+        assert!(matches!(
+            state.try_assign_c_job(&access, "aarch64-apple-darwin", "objective-c", None, None),
+            AssignCJobOutcome::Assigned(_)
+        ));
+        // MSVC allows c and c++, rejects objective-c
+        assert!(matches!(
+            state.try_assign_c_job(&access, "x86_64-pc-windows-msvc", "c++", None, None),
+            AssignCJobOutcome::Assigned(_)
+        ));
+        assert!(matches!(
+            state.try_assign_c_job(&access, "x86_64-pc-windows-msvc", "objective-c", None, None),
+            AssignCJobOutcome::NoMatchingWorker
+        ));
+        // Anonymized cluster status preserves target_capabilities
+        let status = state.cluster_status_for_principal(&tenant, None).unwrap();
+        let clang_out = status.workers[0].clang.as_ref().unwrap();
+        assert_eq!(clang_out.target_capabilities.len(), 2);
     }
 
     #[test]
@@ -14104,6 +14245,7 @@ mod tests {
             version_banner: "clang 19.1.7".to_string(),
             supported_targets: vec!["aarch64-apple-darwin".to_string()],
             supported_languages: vec!["c".to_string()],
+            target_capabilities: Vec::new(),
         };
 
         let reg = |id: &str, auto_install: bool| {
@@ -15506,6 +15648,7 @@ mod tests {
             version_banner: "clang 19.1.7".to_string(),
             supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
             supported_languages: vec!["c".to_string()],
+            target_capabilities: Vec::new(),
         };
 
         let reg = |id: &str, mode: &str| {
@@ -15742,6 +15885,7 @@ mod tests {
             version_banner: "clang 19.1.7".to_string(),
             supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
             supported_languages: vec!["c".to_string()],
+            target_capabilities: Vec::new(),
         };
 
         let sid1 = state.alloc_session_id();
@@ -15997,6 +16141,7 @@ mod tests {
             version_banner: "clang 19.1.7".to_string(),
             supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
             supported_languages: vec!["c".to_string()],
+            target_capabilities: Vec::new(),
         };
 
         let reg = |id: &str, speed: f64| {
@@ -16183,6 +16328,7 @@ mod tests {
             version_banner: "clang 19.1.7".to_string(),
             supported_targets: vec!["aarch64-apple-darwin".to_string()],
             supported_languages: vec!["c".to_string()],
+            target_capabilities: Vec::new(),
         };
 
         let reg = |id: &str, with_clang: Option<ClangToolchainInfo>| {

@@ -548,6 +548,7 @@ fn make_execute_c_request(
         session_id: String::new(),
         local_idle_slots: 0,
         prefer_remote_queue: false,
+        msvc_compat_version: String::new(),
     }
 }
 

@@ -5990,15 +5990,11 @@ async fn run_assigned_c_job(
         return;
     }
 
-    if !clang_info
-        .supported_targets
-        .iter()
-        .any(|t| t == &req.target_triple)
-        || !clang_info
-            .supported_languages
-            .iter()
-            .any(|l| l == &req.language)
-    {
+    if !crate::coordinator::validate::clang_supports_target_lang(
+        clang_info,
+        &req.target_triple,
+        &req.language,
+    ) {
         send_job_error(
             &out_tx,
             job_id,
@@ -13281,6 +13277,7 @@ mod tests {
             session_id: String::new(),
             local_idle_slots: 0,
             prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
         };
 
         // (a) Valid inline C compile -> CJobCompleted with inline_object & valid Mach-O arm64.

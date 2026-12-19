@@ -264,6 +264,7 @@ fn mock_clang_toolchain() -> ClangToolchainInfo {
         version_banner: "clang 19.1.7".to_string(),
         supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
         supported_languages: vec!["c".to_string(), "c++".to_string()],
+        target_capabilities: Vec::new(),
     }
 }
 

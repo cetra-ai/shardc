@@ -28,6 +28,7 @@ pub struct CSingleflightKey {
     pub language: String,
     pub compile_flags: Vec<String>,
     pub preprocessed_digest: String,
+    pub msvc_compat_version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -548,6 +549,7 @@ mod tests {
             language: "c++".to_string(),
             compile_flags: vec!["-O2".to_string()],
             preprocessed_digest: digest.to_string(),
+            msvc_compat_version: String::new(),
         }
     }
 
