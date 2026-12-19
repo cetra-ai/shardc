@@ -137,17 +137,47 @@ pub fn observer_disqualification_code(
     }
 }
 
-/// Abstract backend so Phase 3 unit-tests cleanly without coupling to `daemon.rs`
-/// (Phase 4 provides `DaemonBuildScriptBackend` delegating to `DaemonClient`).
+/// Manifest lookup outcome returned by [`BuildScriptCacheBackend::lookup_manifest`].
+#[derive(Debug, Default)]
+pub struct ManifestLookupResult {
+    pub tier1_variants_zstd: Vec<Vec<u8>>,
+    pub cache_epoch: String,
+    pub inline_fast_path: Option<(String, crate::proto::BuildScriptResult, Vec<u8>)>,
+}
+
+/// Abstract backend so unit tests run cleanly without coupling to `daemon.rs`
+/// (`DaemonBuildScriptBackend` delegates to `DaemonClient`).
 #[async_trait::async_trait]
-pub trait BuildScriptLocalBackend: Send + Sync {
-    async fn get_manifest(&self, tier1_manifest_key: &str) -> anyhow::Result<Vec<Vec<u8>>>;
-    async fn put_manifest(&self, manifest_key: &str, variant_blob: Vec<u8>) -> anyhow::Result<bool>;
-    async fn get_result(&self, concrete_key: &str) -> anyhow::Result<Option<Vec<u8>>>;
-    async fn put_result(&self, concrete_key: &str, result_bytes: Vec<u8>) -> anyhow::Result<bool>;
-    async fn delete_result(&self, concrete_key: &str) -> anyhow::Result<bool>;
-    async fn put_cas_blob(&self, expected_digest: &str, bytes: Vec<u8>) -> anyhow::Result<bool>;
-    async fn get_cas_blob(&self, digest: &str) -> anyhow::Result<Option<Vec<u8>>>;
+pub trait BuildScriptCacheBackend: Send + Sync {
+    async fn lookup_manifest(
+        &self,
+        tier1_manifest_key: &str,
+    ) -> anyhow::Result<ManifestLookupResult>;
+
+    async fn fetch_result(
+        &self,
+        cache_epoch: &str,
+        concrete_key: &str,
+    ) -> anyhow::Result<
+        Option<(
+            crate::proto::BuildScriptResult,
+            Vec<u8>,
+            crate::client::daemon::BuildScriptHitSource,
+        )>,
+    >;
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish(
+        &self,
+        cache_epoch: &str,
+        manifest_key: &str,
+        variant_zstd: Vec<u8>,
+        concrete_key: &str,
+        result: crate::proto::BuildScriptResult,
+        zstd_tree_bytes: Vec<u8>,
+    ) -> anyhow::Result<(bool, bool)>;
+
+    async fn record_event(&self, event: crate::client::daemon::BuildScriptTelemetryEvent);
 }
 
 /// Parsed eligible `build_script_*` `rustc` invocation at link time.
@@ -2467,13 +2497,14 @@ fn write_and_flush_stdio(stdout_bytes: &[u8], stderr_bytes: &[u8]) -> anyhow::Re
     Ok(())
 }
 
-/// Executes the full M1b Tier 1 local lookup -> miss (non-empty `OUT_DIR` guard ->
-/// M1a `run_observed` via `tokio::task::spawn_blocking` with `allow_tier2 = false`) ->
-/// stdio forward -> capture -> strict-ordered publish flow.
+/// Executes the full Tier 1 lookup (local or connected remote with 1-RTT inline
+/// fast path) -> miss (non-empty `OUT_DIR` guard -> M1a `run_observed` via
+/// `tokio::task::spawn_blocking` with `allow_tier2 = false`) -> stdio forward ->
+/// capture -> strict-ordered publish & telemetry flow.
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_build_script_trampoline_with_backend(
-    backend: &dyn BuildScriptLocalBackend,
+    backend: &dyn BuildScriptCacheBackend,
     meta: &BuildScriptStubMetadata,
     real_binary_path: &Path,
     invoked_path: &Path,
@@ -2492,10 +2523,35 @@ pub async fn run_build_script_trampoline_with_backend(
         ObservedCommand, ObservedOutcome, ObservedTier, ObserverSupportStatus,
         probe_observer_support, run_observed,
     };
+    use crate::client::daemon::{BuildScriptHitSource, BuildScriptTelemetryEvent};
+
+    // 1. Pre-lookup bypass checks (strictly before lookup_manifest; do NOT check
+    //    out_dir_is_empty before lookup so cache hits replay atomically into a
+    //    pre-populated OUT_DIR).
+    if has_non_utf8_critical_env(raw_env, meta) {
+        backend
+            .record_event(BuildScriptTelemetryEvent::Bypass {
+                reason: "non_utf8_critical_env".to_string(),
+            })
+            .await;
+        return run_direct_passthrough_async(
+            real_binary_path,
+            invoked_path,
+            user_args,
+            cwd,
+            raw_env,
+        )
+        .await;
+    }
 
     let Some(tier1_manifest_key) =
         compute_tier1_manifest_key(meta, env, cargo_host_target_lib_dirs)
     else {
+        backend
+            .record_event(BuildScriptTelemetryEvent::Bypass {
+                reason: "tier1_manifest_key_unavailable".to_string(),
+            })
+            .await;
         return run_direct_passthrough_async(
             real_binary_path,
             invoked_path,
@@ -2506,15 +2562,15 @@ pub async fn run_build_script_trampoline_with_backend(
         .await;
     };
 
-    // 2. Lookup
-    let variants = match backend.get_manifest(&tier1_manifest_key).await {
+    // 2. Lookup (with priority-safe 1-RTT inline fast path)
+    let lookup = match backend.lookup_manifest(&tier1_manifest_key).await {
         Ok(v) => v,
         Err(err) => {
-            tracing::debug!(error = %err, "build-script get_manifest failed; treating as miss");
-            Vec::new()
+            tracing::debug!(error = %err, "build-script lookup_manifest failed; treating as miss");
+            ManifestLookupResult::default()
         }
     };
-    for variant_bytes in variants {
+    for variant_bytes in lookup.tier1_variants_zstd {
         let Ok(variant) = decode_manifest_variant_zstd(&variant_bytes) else {
             continue;
         };
@@ -2536,33 +2592,65 @@ pub async fn run_build_script_trampoline_with_backend(
             self_exe,
             data_dir,
         );
-        let Ok(Some(res_bytes)) = backend.get_result(&concrete_key).await else {
-            continue;
-        };
-        let Ok(res) = crate::proto::BuildScriptResult::decode(res_bytes.as_slice()) else {
-            continue;
-        };
-        match backend.get_cas_blob(&res.out_dir_tree_digest).await {
-            Ok(Some(zstd_blob)) => {
-                match replay_build_script_result_atomic(&res, &zstd_blob, out_dir, manifest_dir, env)
-                {
-                    Ok((rewritten_stdout, rewritten_stderr)) => {
-                        write_and_flush_stdio(&rewritten_stdout, &rewritten_stderr)?;
-                        return Ok(0);
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            error = %err,
-                            "build-script cache replay failed; continuing"
-                        );
-                    }
+
+        if let Some((ref fp_concrete_key, ref fp_res, ref fp_blob)) = lookup.inline_fast_path
+            && fp_concrete_key == &concrete_key
+        {
+            match replay_build_script_result_atomic(fp_res, fp_blob, out_dir, manifest_dir, env) {
+                Ok((rewritten_stdout, rewritten_stderr)) => {
+                    write_and_flush_stdio(&rewritten_stdout, &rewritten_stderr)?;
+                    backend
+                        .record_event(BuildScriptTelemetryEvent::RemoteHit {
+                            inline_fast_path: true,
+                        })
+                        .await;
+                    return Ok(0);
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "build-script 1-RTT inline fast path replay failed; continuing"
+                    );
                 }
             }
-            Ok(None) => {
-                let _ = backend.delete_result(&concrete_key).await;
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "build-script get_cas_blob failed; continuing");
+        } else {
+            match backend
+                .fetch_result(&lookup.cache_epoch, &concrete_key)
+                .await
+            {
+                Ok(Some((res, zstd_blob, source))) => {
+                    match replay_build_script_result_atomic(
+                        &res,
+                        &zstd_blob,
+                        out_dir,
+                        manifest_dir,
+                        env,
+                    ) {
+                        Ok((rewritten_stdout, rewritten_stderr)) => {
+                            write_and_flush_stdio(&rewritten_stdout, &rewritten_stderr)?;
+                            let event = match source {
+                                BuildScriptHitSource::Local => BuildScriptTelemetryEvent::LocalHit,
+                                BuildScriptHitSource::Remote => {
+                                    BuildScriptTelemetryEvent::RemoteHit {
+                                        inline_fast_path: false,
+                                    }
+                                }
+                            };
+                            backend.record_event(event).await;
+                            return Ok(0);
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                error = %err,
+                                "build-script cache replay failed; continuing"
+                            );
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::debug!(error = %err, "build-script fetch_result failed; continuing");
+                }
             }
         }
     }
@@ -2571,7 +2659,27 @@ pub async fn run_build_script_trampoline_with_backend(
     let out_dir_is_empty = fs::read_dir(out_dir)
         .ok()
         .is_some_and(|mut rd| rd.next().is_none());
-    if !out_dir_is_empty || probe_observer_support() != ObserverSupportStatus::Supported {
+    if !out_dir_is_empty {
+        backend
+            .record_event(BuildScriptTelemetryEvent::Bypass {
+                reason: "non_empty_out_dir".to_string(),
+            })
+            .await;
+        return run_direct_passthrough_async(
+            real_binary_path,
+            invoked_path,
+            user_args,
+            cwd,
+            raw_env,
+        )
+        .await;
+    }
+    if probe_observer_support() != ObserverSupportStatus::Supported {
+        backend
+            .record_event(BuildScriptTelemetryEvent::Bypass {
+                reason: "observer_unavailable".to_string(),
+            })
+            .await;
         return run_direct_passthrough_async(
             real_binary_path,
             invoked_path,
@@ -2598,6 +2706,11 @@ pub async fn run_build_script_trampoline_with_backend(
                 error = %err,
                 "build-script observer failed; falling back to direct passthrough"
             );
+            backend
+                .record_event(BuildScriptTelemetryEvent::Bypass {
+                    reason: "observer_spawn_error".to_string(),
+                })
+                .await;
             return run_direct_passthrough_async(
                 real_binary_path,
                 invoked_path,
@@ -2612,6 +2725,11 @@ pub async fn run_build_script_trampoline_with_backend(
                 error = %err,
                 "build-script observer spawn_blocking failed; falling back to direct passthrough"
             );
+            backend
+                .record_event(BuildScriptTelemetryEvent::Bypass {
+                    reason: "observer_spawn_error".to_string(),
+                })
+                .await;
             return run_direct_passthrough_async(
                 real_binary_path,
                 invoked_path,
@@ -2625,62 +2743,136 @@ pub async fn run_build_script_trampoline_with_backend(
 
     write_and_flush_stdio(&run.stdout, &run.stderr)?;
 
-    if run.exit_code == 0
-        && matches!(
-            run.outcome,
-            ObservedOutcome::Qualified {
-                tier: ObservedTier::Tier1Portable,
-                ref external_deps,
-            } if external_deps.is_empty()
-        )
-    {
-        if let Ok(CaptureTier1Outcome::Captured {
-            result,
-            zstd_tree_bytes,
-            watched_env_vars,
-        }) = capture_tier1_build_script_result(
-            out_dir,
-            manifest_dir,
-            &run.private_tmp_dir,
-            run.private_tmp_dir_canonical.as_deref(),
-            &run.stdout,
-            &run.stderr,
-            env,
-            meta,
-        ) && !has_non_utf8_watched_env(&watched_env_vars, raw_env)
-        {
-            let concrete_key = compute_tier1_concrete_key(
-                &tier1_manifest_key,
-                &watched_env_vars,
-                env,
-                self_exe,
-                data_dir,
-            );
-            let result_bytes = result.encode_to_vec();
-            if result_bytes.len() <= MAX_BUILD_SCRIPT_RESULT_BYTES
-                && backend
-                    .put_cas_blob(&result.out_dir_tree_digest, zstd_tree_bytes)
-                    .await
-                    .unwrap_or(false)
-                && backend
-                    .put_result(&concrete_key, result_bytes)
-                    .await
-                    .unwrap_or(false)
-            {
-                let variant = crate::proto::BuildScriptManifestVariant {
-                    tier: crate::proto::BuildScriptTier::Tier1Portable as i32,
-                    concrete_key: if watched_env_vars.is_empty() {
-                        concrete_key
-                    } else {
-                        String::new()
-                    },
-                    watched_env_vars,
-                    observed_external_deps: Vec::new(),
-                };
-                if let Ok(variant_zstd) = encode_manifest_variant_zstd(&variant) {
-                    let _ = backend
-                        .put_manifest(&tier1_manifest_key, variant_zstd)
-                        .await;
+    match &run.outcome {
+        ObservedOutcome::Disqualified(reason) => {
+            backend
+                .record_event(BuildScriptTelemetryEvent::Disqualified {
+                    reason: observer_disqualification_code(reason).to_string(),
+                })
+                .await;
+        }
+        ObservedOutcome::Qualified {
+            tier,
+            external_deps,
+        } => {
+            if run.exit_code != 0 {
+                backend
+                    .record_event(BuildScriptTelemetryEvent::Disqualified {
+                        reason: "non_zero_exit".to_string(),
+                    })
+                    .await;
+            } else if *tier != ObservedTier::Tier1Portable || !external_deps.is_empty() {
+                backend
+                    .record_event(BuildScriptTelemetryEvent::Disqualified {
+                        reason: "external_dep_tier1_only".to_string(),
+                    })
+                    .await;
+            } else {
+                match capture_tier1_build_script_result(
+                    out_dir,
+                    manifest_dir,
+                    &run.private_tmp_dir,
+                    run.private_tmp_dir_canonical.as_deref(),
+                    &run.stdout,
+                    &run.stderr,
+                    env,
+                    meta,
+                ) {
+                    Err(err) => {
+                        tracing::debug!(error = %err, "build-script capture failed");
+                        backend
+                            .record_event(BuildScriptTelemetryEvent::Disqualified {
+                                reason: "capture_io_error".to_string(),
+                            })
+                            .await;
+                    }
+                    Ok(CaptureTier1Outcome::Disqualified(code)) => {
+                        backend
+                            .record_event(BuildScriptTelemetryEvent::Disqualified {
+                                reason: code.to_string(),
+                            })
+                            .await;
+                    }
+                    Ok(CaptureTier1Outcome::Captured {
+                        result,
+                        zstd_tree_bytes,
+                        watched_env_vars,
+                    }) => {
+                        if has_non_utf8_watched_env(&watched_env_vars, raw_env) {
+                            backend
+                                .record_event(BuildScriptTelemetryEvent::Disqualified {
+                                    reason: "non_utf8_watched_env".to_string(),
+                                })
+                                .await;
+                        } else if result.encoded_len() > MAX_BUILD_SCRIPT_RESULT_BYTES {
+                            backend
+                                .record_event(BuildScriptTelemetryEvent::Disqualified {
+                                    reason: "result_proto_too_large".to_string(),
+                                })
+                                .await;
+                        } else {
+                            let concrete_key = compute_tier1_concrete_key(
+                                &tier1_manifest_key,
+                                &watched_env_vars,
+                                env,
+                                self_exe,
+                                data_dir,
+                            );
+                            let variant = crate::proto::BuildScriptManifestVariant {
+                                tier: crate::proto::BuildScriptTier::Tier1Portable as i32,
+                                concrete_key: if watched_env_vars.is_empty() {
+                                    concrete_key.clone()
+                                } else {
+                                    String::new()
+                                },
+                                watched_env_vars,
+                                observed_external_deps: Vec::new(),
+                            };
+                            match encode_manifest_variant_zstd(&variant) {
+                                Err(err) => {
+                                    tracing::debug!(
+                                        error = %err,
+                                        "build-script variant encode failed"
+                                    );
+                                    backend
+                                        .record_event(BuildScriptTelemetryEvent::Disqualified {
+                                            reason: "variant_encode_error".to_string(),
+                                        })
+                                        .await;
+                                }
+                                Ok(variant_zstd) => {
+                                    backend.record_event(BuildScriptTelemetryEvent::Miss).await;
+                                    match backend
+                                        .publish(
+                                            &lookup.cache_epoch,
+                                            &tier1_manifest_key,
+                                            variant_zstd,
+                                            &concrete_key,
+                                            result,
+                                            zstd_tree_bytes,
+                                        )
+                                        .await
+                                    {
+                                        Ok((local_stored, remote_stored)) => {
+                                            if local_stored || remote_stored {
+                                                backend
+                                                    .record_event(
+                                                        BuildScriptTelemetryEvent::Published,
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            tracing::debug!(
+                                                error = %err,
+                                                "build-script publish failed"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2762,102 +2954,171 @@ fn resolve_and_verify_real_binary(
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+async fn read_pinned_cas_blob_bounded(
+    pinned: crate::client::daemon::PinnedLocalCasBlob,
+) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        pinned.size_bytes > 0 && pinned.size_bytes <= MAX_BUILD_SCRIPT_OUT_DIR_BYTES,
+        "pinned CAS blob {} size {} out of bounds 1..={MAX_BUILD_SCRIPT_OUT_DIR_BYTES}",
+        pinned.path.display(),
+        pinned.size_bytes
+    );
+    tokio::task::spawn_blocking(move || {
+        let _guard = pinned.uds_claim_guard;
+        let file = fs::File::open(&pinned.path)?;
+        let mut buf = Vec::with_capacity(
+            usize::try_from(pinned.size_bytes)
+                .unwrap_or(0)
+                .min(1024 * 1024),
+        );
+        file.take(pinned.size_bytes + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 != pinned.size_bytes {
+            anyhow::bail!(
+                "pinned CAS blob {} length {} != expected {}",
+                pinned.path.display(),
+                buf.len(),
+                pinned.size_bytes
+            );
+        }
+        Ok(buf)
+    })
+    .await
+    .context("pinned CAS blob read task panicked")?
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 struct DaemonBuildScriptBackend<'a> {
     dc: &'a crate::client::daemon::DaemonClient,
+    coordinator_url: String,
     staging_dir: PathBuf,
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[async_trait::async_trait]
-impl BuildScriptLocalBackend for DaemonBuildScriptBackend<'_> {
-    async fn get_manifest(&self, tier1_manifest_key: &str) -> anyhow::Result<Vec<Vec<u8>>> {
-        self.dc
-            .get_local_build_script_manifest(
-                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
-                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_TENANT,
-                tier1_manifest_key,
-            )
-            .await
+impl BuildScriptCacheBackend for DaemonBuildScriptBackend<'_> {
+    async fn lookup_manifest(
+        &self,
+        tier1_manifest_key: &str,
+    ) -> anyhow::Result<ManifestLookupResult> {
+        let outcome = self
+            .dc
+            .lookup_build_script_manifest(&self.coordinator_url, tier1_manifest_key, "")
+            .await?;
+
+        let inline_fast_path = match (
+            outcome.inline_fast_path_concrete_key,
+            outcome.inline_fast_path_result_proto,
+            outcome.inline_fast_path_blob,
+        ) {
+            (Some(concrete_key), Some(result_proto), Some(pinned_blob))
+                if !concrete_key.is_empty()
+                    && result_proto.len() <= MAX_BUILD_SCRIPT_RESULT_BYTES =>
+            {
+                match crate::proto::BuildScriptResult::decode(result_proto.as_slice()) {
+                    Ok(result) => match read_pinned_cas_blob_bounded(pinned_blob).await {
+                        Ok(blob_bytes) => Some((concrete_key, result, blob_bytes)),
+                        Err(err) => {
+                            tracing::debug!(
+                                error = %err,
+                                "build-script inline fast path blob read failed; falling back"
+                            );
+                            None
+                        }
+                    },
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            "build-script inline fast path result decode failed; falling back"
+                        );
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+
+        Ok(ManifestLookupResult {
+            tier1_variants_zstd: outcome.tier1_variants_zstd,
+            cache_epoch: outcome.cache_epoch,
+            inline_fast_path,
+        })
     }
 
-    async fn put_manifest(&self, manifest_key: &str, variant_blob: Vec<u8>) -> anyhow::Result<bool> {
-        self.dc
-            .put_local_build_script_manifest(
-                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
-                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_TENANT,
-                manifest_key,
-                variant_blob,
-            )
-            .await
-    }
-
-    async fn get_result(&self, concrete_key: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        self.dc
-            .get_local_build_script_result(
-                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
-                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_TENANT,
-                concrete_key,
-            )
-            .await
-    }
-
-    async fn put_result(&self, concrete_key: &str, result_bytes: Vec<u8>) -> anyhow::Result<bool> {
-        self.dc
-            .put_local_build_script_result(
-                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
-                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_TENANT,
-                concrete_key,
-                result_bytes,
-            )
-            .await
-    }
-
-    async fn delete_result(&self, concrete_key: &str) -> anyhow::Result<bool> {
-        self.dc
-            .delete_local_build_script_result(
-                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
-                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_TENANT,
-                concrete_key,
-            )
-            .await
-    }
-
-    async fn put_cas_blob(&self, expected_digest: &str, bytes: Vec<u8>) -> anyhow::Result<bool> {
-        fs::create_dir_all(&self.staging_dir)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.staging_dir)?;
-        tmp.write_all(&bytes)?;
-        tmp.as_file_mut().flush()?;
-        self.dc.put_local_cas_blob(expected_digest, tmp.path()).await
-    }
-
-    async fn get_cas_blob(&self, digest: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        let Some(pinned) = self.dc.get_local_cas_blob(digest).await? else {
+    async fn fetch_result(
+        &self,
+        cache_epoch: &str,
+        concrete_key: &str,
+    ) -> anyhow::Result<
+        Option<(
+            crate::proto::BuildScriptResult,
+            Vec<u8>,
+            crate::client::daemon::BuildScriptHitSource,
+        )>,
+    > {
+        let Some(outcome) = self
+            .dc
+            .fetch_build_script_result(&self.coordinator_url, cache_epoch, concrete_key)
+            .await?
+        else {
             return Ok(None);
         };
-        if pinned.size_bytes == 0 || pinned.size_bytes > MAX_BUILD_SCRIPT_OUT_DIR_BYTES {
-            return Ok(None);
-        }
-        tokio::task::spawn_blocking(move || {
-            let _guard = pinned.uds_claim_guard;
-            let file = fs::File::open(&pinned.path)?;
-            let mut buf = Vec::with_capacity(
-                usize::try_from(pinned.size_bytes)
-                    .unwrap_or(0)
-                    .min(1024 * 1024),
-            );
-            file.take(pinned.size_bytes + 1).read_to_end(&mut buf)?;
-            if buf.len() as u64 != pinned.size_bytes {
-                anyhow::bail!(
-                    "pinned CAS blob {} length {} != expected {}",
-                    pinned.path.display(),
-                    buf.len(),
-                    pinned.size_bytes
-                );
-            }
-            Ok(Some(buf))
+        anyhow::ensure!(
+            outcome.result_proto.len() <= MAX_BUILD_SCRIPT_RESULT_BYTES,
+            "BuildScriptResult proto length {} exceeds MAX_BUILD_SCRIPT_RESULT_BYTES ({MAX_BUILD_SCRIPT_RESULT_BYTES})",
+            outcome.result_proto.len()
+        );
+        let result = crate::proto::BuildScriptResult::decode(outcome.result_proto.as_slice())
+            .context("failed to decode BuildScriptResult proto")?;
+        let blob_bytes = read_pinned_cas_blob_bounded(outcome.blob).await?;
+        Ok(Some((result, blob_bytes, outcome.source)))
+    }
+
+    async fn publish(
+        &self,
+        cache_epoch: &str,
+        manifest_key: &str,
+        variant_zstd: Vec<u8>,
+        concrete_key: &str,
+        result: crate::proto::BuildScriptResult,
+        zstd_tree_bytes: Vec<u8>,
+    ) -> anyhow::Result<(bool, bool)> {
+        let result_proto = result.encode_to_vec();
+        anyhow::ensure!(
+            result_proto.len() <= MAX_BUILD_SCRIPT_RESULT_BYTES,
+            "BuildScriptResult encoded size {} exceeds MAX_BUILD_SCRIPT_RESULT_BYTES ({MAX_BUILD_SCRIPT_RESULT_BYTES})",
+            result_proto.len()
+        );
+        let out_dir_tree_digest = result.out_dir_tree_digest;
+        let out_dir_tree_size_bytes = result.out_dir_tree_size_bytes;
+
+        let staging_dir = self.staging_dir.clone();
+        let tmp = tokio::task::spawn_blocking(move || -> anyhow::Result<tempfile::NamedTempFile> {
+            fs::create_dir_all(&staging_dir)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(&staging_dir)?;
+            tmp.write_all(&zstd_tree_bytes)?;
+            tmp.as_file_mut().flush()?;
+            Ok(tmp)
         })
         .await
-        .context("get_cas_blob read task panicked")?
+        .context("build-script publish staging task panicked")??;
+
+        self.dc
+            .publish_build_script(
+                &self.coordinator_url,
+                cache_epoch,
+                manifest_key,
+                variant_zstd,
+                concrete_key,
+                result_proto,
+                &out_dir_tree_digest,
+                out_dir_tree_size_bytes,
+                tmp.path(),
+            )
+            .await
+    }
+
+    async fn record_event(&self, event: crate::client::daemon::BuildScriptTelemetryEvent) {
+        let _ = self.dc.record_build_script_event(event).await;
     }
 }
 
@@ -3152,6 +3413,7 @@ where
 
         let backend = DaemonBuildScriptBackend {
             dc: &dc,
+            coordinator_url: config.client.coordinator_url.clone(),
             staging_dir: config.client_staging_dir(),
         };
 
@@ -4084,53 +4346,82 @@ mod tests {
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[tokio::test]
     async fn trampoline_with_backend_cache_hit_and_non_empty_out_dir_passthrough() {
+        use crate::client::daemon::{BuildScriptHitSource, BuildScriptTelemetryEvent};
         use std::sync::Mutex;
 
         #[derive(Default)]
         struct MockBackend {
             manifests: Mutex<HashMap<String, Vec<Vec<u8>>>>,
-            results: Mutex<HashMap<String, Vec<u8>>>,
+            results: Mutex<HashMap<String, crate::proto::BuildScriptResult>>,
             cas: Mutex<HashMap<String, Vec<u8>>>,
             deleted_results: Mutex<Vec<String>>,
+            events: Mutex<Vec<BuildScriptTelemetryEvent>>,
         }
 
         #[async_trait::async_trait]
-        impl BuildScriptLocalBackend for MockBackend {
-            async fn get_manifest(&self, key: &str) -> anyhow::Result<Vec<Vec<u8>>> {
-                Ok(self
-                    .manifests
+        impl BuildScriptCacheBackend for MockBackend {
+            async fn lookup_manifest(&self, key: &str) -> anyhow::Result<ManifestLookupResult> {
+                Ok(ManifestLookupResult {
+                    tier1_variants_zstd: self
+                        .manifests
+                        .lock()
+                        .unwrap()
+                        .get(key)
+                        .cloned()
+                        .unwrap_or_default(),
+                    cache_epoch: String::new(),
+                    inline_fast_path: None,
+                })
+            }
+            async fn fetch_result(
+                &self,
+                _cache_epoch: &str,
+                key: &str,
+            ) -> anyhow::Result<
+                Option<(
+                    crate::proto::BuildScriptResult,
+                    Vec<u8>,
+                    BuildScriptHitSource,
+                )>,
+            > {
+                let Some(res) = self.results.lock().unwrap().get(key).cloned() else {
+                    return Ok(None);
+                };
+                let Some(blob) = self.cas.lock().unwrap().get(&res.out_dir_tree_digest).cloned()
+                else {
+                    self.results.lock().unwrap().remove(key);
+                    self.deleted_results.lock().unwrap().push(key.to_string());
+                    return Ok(None);
+                };
+                Ok(Some((res, blob, BuildScriptHitSource::Local)))
+            }
+            async fn publish(
+                &self,
+                _cache_epoch: &str,
+                manifest_key: &str,
+                variant_zstd: Vec<u8>,
+                concrete_key: &str,
+                result: crate::proto::BuildScriptResult,
+                zstd_tree_bytes: Vec<u8>,
+            ) -> anyhow::Result<(bool, bool)> {
+                self.cas
                     .lock()
                     .unwrap()
-                    .get(key)
-                    .cloned()
-                    .unwrap_or_default())
-            }
-            async fn put_manifest(&self, key: &str, blob: Vec<u8>) -> anyhow::Result<bool> {
+                    .insert(result.out_dir_tree_digest.clone(), zstd_tree_bytes);
+                self.results
+                    .lock()
+                    .unwrap()
+                    .insert(concrete_key.to_string(), result);
                 self.manifests
                     .lock()
                     .unwrap()
-                    .entry(key.to_string())
+                    .entry(manifest_key.to_string())
                     .or_default()
-                    .push(blob);
-                Ok(true)
+                    .push(variant_zstd);
+                Ok((true, false))
             }
-            async fn get_result(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
-                Ok(self.results.lock().unwrap().get(key).cloned())
-            }
-            async fn put_result(&self, key: &str, bytes: Vec<u8>) -> anyhow::Result<bool> {
-                self.results.lock().unwrap().insert(key.to_string(), bytes);
-                Ok(true)
-            }
-            async fn delete_result(&self, key: &str) -> anyhow::Result<bool> {
-                self.deleted_results.lock().unwrap().push(key.to_string());
-                Ok(self.results.lock().unwrap().remove(key).is_some())
-            }
-            async fn put_cas_blob(&self, digest: &str, bytes: Vec<u8>) -> anyhow::Result<bool> {
-                self.cas.lock().unwrap().insert(digest.to_string(), bytes);
-                Ok(true)
-            }
-            async fn get_cas_blob(&self, digest: &str) -> anyhow::Result<Option<Vec<u8>>> {
-                Ok(self.cas.lock().unwrap().get(digest).cloned())
+            async fn record_event(&self, event: BuildScriptTelemetryEvent) {
+                self.events.lock().unwrap().push(event);
             }
         }
 
@@ -4181,7 +4472,7 @@ mod tests {
             .results
             .lock()
             .unwrap()
-            .insert(concrete_key.clone(), result.encode_to_vec());
+            .insert(concrete_key.clone(), result);
         let variant = crate::proto::BuildScriptManifestVariant {
             tier: crate::proto::BuildScriptTier::Tier1Portable as i32,
             watched_env_vars: watched,
@@ -4258,6 +4549,243 @@ mod tests {
             backend.deleted_results.lock().unwrap().as_slice(),
             &[concrete_key]
         );
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            &[
+                BuildScriptTelemetryEvent::LocalHit,
+                BuildScriptTelemetryEvent::Bypass {
+                    reason: "non_empty_out_dir".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn trampoline_uses_1rtt_inline_fast_path_only_when_winning_concrete_key_matches() {
+        use crate::client::daemon::{BuildScriptHitSource, BuildScriptTelemetryEvent};
+        use std::sync::Mutex;
+
+        struct FastPathMockBackend {
+            variants: Mutex<Vec<Vec<u8>>>,
+            inline_fast_path: Mutex<Option<(String, crate::proto::BuildScriptResult, Vec<u8>)>>,
+            results: Mutex<HashMap<String, (crate::proto::BuildScriptResult, Vec<u8>)>>,
+            fetch_calls: Mutex<usize>,
+            events: Mutex<Vec<BuildScriptTelemetryEvent>>,
+        }
+
+        #[async_trait::async_trait]
+        impl BuildScriptCacheBackend for FastPathMockBackend {
+            async fn lookup_manifest(&self, _key: &str) -> anyhow::Result<ManifestLookupResult> {
+                Ok(ManifestLookupResult {
+                    tier1_variants_zstd: self.variants.lock().unwrap().clone(),
+                    cache_epoch: "epoch-1".to_string(),
+                    inline_fast_path: self.inline_fast_path.lock().unwrap().clone(),
+                })
+            }
+            async fn fetch_result(
+                &self,
+                _cache_epoch: &str,
+                concrete_key: &str,
+            ) -> anyhow::Result<
+                Option<(
+                    crate::proto::BuildScriptResult,
+                    Vec<u8>,
+                    BuildScriptHitSource,
+                )>,
+            > {
+                *self.fetch_calls.lock().unwrap() += 1;
+                Ok(self
+                    .results
+                    .lock()
+                    .unwrap()
+                    .get(concrete_key)
+                    .cloned()
+                    .map(|(res, blob)| (res, blob, BuildScriptHitSource::Remote)))
+            }
+            async fn publish(
+                &self,
+                _cache_epoch: &str,
+                _manifest_key: &str,
+                _variant_zstd: Vec<u8>,
+                _concrete_key: &str,
+                _result: crate::proto::BuildScriptResult,
+                _zstd_tree_bytes: Vec<u8>,
+            ) -> anyhow::Result<(bool, bool)> {
+                Ok((false, false))
+            }
+            async fn record_event(&self, event: BuildScriptTelemetryEvent) {
+                self.events.lock().unwrap().push(event);
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let src_a = tmp.path().join("src_a");
+        let src_b = tmp.path().join("src_b");
+        let dst_1 = tmp.path().join("dst_1");
+        let dst_2 = tmp.path().join("dst_2");
+        let manifest_dir = tmp.path().join("crate");
+        let priv_dir = tmp.path().join("priv");
+        for d in [&src_a, &src_b, &dst_1, &dst_2, &manifest_dir, &priv_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(src_a.join("out.txt"), b"from-unwatched-a").unwrap();
+        fs::write(src_b.join("out.txt"), b"from-watched-b").unwrap();
+
+        let meta = sample_stub_meta("demo_fp", &"77".repeat(32));
+        let mut env = HashMap::new();
+        env.insert("MY_WATCH".to_string(), "val".to_string());
+        let raw_env = vec![(OsString::from("MY_WATCH"), OsString::from("val"))];
+
+        let CaptureTier1Outcome::Captured {
+            result: res_a,
+            zstd_tree_bytes: blob_a,
+            watched_env_vars: watched_a,
+        } = capture_tier1_build_script_result(
+            &src_a,
+            &manifest_dir,
+            &priv_dir,
+            None,
+            b"",
+            b"",
+            &env,
+            &meta,
+        )
+        .unwrap()
+        else {
+            panic!("capture a should succeed");
+        };
+        assert!(watched_a.is_empty());
+
+        let CaptureTier1Outcome::Captured {
+            result: res_b,
+            zstd_tree_bytes: blob_b,
+            watched_env_vars: watched_b,
+        } = capture_tier1_build_script_result(
+            &src_b,
+            &manifest_dir,
+            &priv_dir,
+            None,
+            b"cargo::rerun-if-env-changed=MY_WATCH\n",
+            b"",
+            &env,
+            &meta,
+        )
+        .unwrap()
+        else {
+            panic!("capture b should succeed");
+        };
+        assert_eq!(watched_b, vec!["MY_WATCH".to_string()]);
+
+        let t1_key = compute_tier1_manifest_key(&meta, &env, &[]).unwrap();
+        let self_exe = tmp.path().join("shardc");
+        let data_dir = tmp.path().join("data");
+        let concrete_a = compute_tier1_concrete_key(&t1_key, &watched_a, &env, &self_exe, &data_dir);
+        let concrete_b = compute_tier1_concrete_key(&t1_key, &watched_b, &env, &self_exe, &data_dir);
+        assert_ne!(concrete_a, concrete_b);
+
+        let variant_a_zstd = encode_manifest_variant_zstd(&crate::proto::BuildScriptManifestVariant {
+            tier: crate::proto::BuildScriptTier::Tier1Portable as i32,
+            watched_env_vars: watched_a,
+            observed_external_deps: Vec::new(),
+            concrete_key: concrete_a.clone(),
+        })
+        .unwrap();
+        let variant_b_zstd = encode_manifest_variant_zstd(&crate::proto::BuildScriptManifestVariant {
+            tier: crate::proto::BuildScriptTier::Tier1Portable as i32,
+            watched_env_vars: watched_b,
+            observed_external_deps: Vec::new(),
+            concrete_key: String::new(),
+        })
+        .unwrap();
+
+        let obs_cfg = crate::client::build_script_observer::ObserverConfig {
+            manifest_dir: manifest_dir.clone(),
+            out_dir: dst_1.clone(),
+            private_tmp_parent: priv_dir,
+            real_binary_path: PathBuf::from("/bin/false"),
+            rustc_sysroot: None,
+            cargo_host_target_lib_dirs: Vec::new(),
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: Vec::new(),
+            shardc_rw_dirs: Vec::new(),
+            shardc_staging_dir: None,
+            daemon_socket_path: None,
+            daemon_socket_parent_dir: None,
+            outer_path_entries: Vec::new(),
+            allow_tier2: false,
+        };
+
+        let mut results = HashMap::new();
+        results.insert(concrete_b.clone(), (res_b, blob_b));
+        let backend = FastPathMockBackend {
+            variants: Mutex::new(vec![variant_a_zstd.clone(), variant_b_zstd.clone()]),
+            inline_fast_path: Mutex::new(Some((concrete_a, res_a, blob_a))),
+            results: Mutex::new(results),
+            fetch_calls: Mutex::new(0),
+            events: Mutex::new(Vec::new()),
+        };
+
+        // 1. Winning #0 variant matches inline_fast_path_concrete_key -> 0 fetch_result calls.
+        let code1 = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta,
+            Path::new("/bin/false"),
+            Path::new("/bin/false"),
+            &[],
+            &manifest_dir,
+            &dst_1,
+            &manifest_dir,
+            &env,
+            &raw_env,
+            &self_exe,
+            &data_dir,
+            &[],
+            obs_cfg.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code1, 0);
+        assert_eq!(fs::read(dst_1.join("out.txt")).unwrap(), b"from-unwatched-a");
+        assert_eq!(*backend.fetch_calls.lock().unwrap(), 0);
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            &[BuildScriptTelemetryEvent::RemoteHit {
+                inline_fast_path: true,
+            }]
+        );
+
+        // 2. #0 is a watched-env variant whose concrete_key differs from inline_fast_path_concrete_key
+        //    -> must NOT take inline_fast_path; falls back to fetch_result!
+        *backend.variants.lock().unwrap() = vec![variant_b_zstd, variant_a_zstd];
+        backend.events.lock().unwrap().clear();
+        let code2 = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta,
+            Path::new("/bin/false"),
+            Path::new("/bin/false"),
+            &[],
+            &manifest_dir,
+            &dst_2,
+            &manifest_dir,
+            &env,
+            &raw_env,
+            &self_exe,
+            &data_dir,
+            &[],
+            obs_cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code2, 0);
+        assert_eq!(fs::read(dst_2.join("out.txt")).unwrap(), b"from-watched-b");
+        assert_eq!(*backend.fetch_calls.lock().unwrap(), 1);
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            &[BuildScriptTelemetryEvent::RemoteHit {
+                inline_fast_path: false,
+            }]
+        );
     }
 
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -4313,7 +4841,7 @@ mod tests {
             let config_path = tmp.path().join("config.toml");
 
             let toml_text = format!(
-                "data_dir = {}\n[client]\ncoordinator_url = \"http://127.0.0.1:1\"\ndaemon_socket = {}\ncache_build_scripts = true\n",
+                "data_dir = {}\n[client]\ncoordinator_url = \"\"\ndaemon_socket = {}\ncache_build_scripts = true\n",
                 serde_json::to_string(&data_dir.to_string_lossy()).unwrap(),
                 serde_json::to_string(&sock_path.to_string_lossy()).unwrap(),
             );
@@ -4321,7 +4849,7 @@ mod tests {
 
             let mut config = crate::config::Config::default();
             config.data_dir = Some(data_dir.clone());
-            config.client.coordinator_url = "http://127.0.0.1:1".to_string();
+            config.client.coordinator_url = String::new();
             config.client.daemon_socket = Some(sock_path.clone());
             config.client.cache_build_scripts = true;
 
@@ -4896,58 +5424,82 @@ fn main() {
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[tokio::test]
     async fn trampoline_skips_lookup_and_publish_on_non_utf8_watched_env_var() {
+        use crate::client::daemon::{BuildScriptHitSource, BuildScriptTelemetryEvent};
         use std::os::unix::ffi::OsStringExt;
         use std::sync::Mutex;
 
         #[derive(Default)]
         struct GuardMockBackend {
             manifests: Mutex<HashMap<String, Vec<Vec<u8>>>>,
-            results: Mutex<HashMap<String, Vec<u8>>>,
+            results: Mutex<HashMap<String, crate::proto::BuildScriptResult>>,
             cas: Mutex<HashMap<String, Vec<u8>>>,
-            put_manifest_calls: Mutex<usize>,
-            put_result_calls: Mutex<usize>,
-            put_cas_calls: Mutex<usize>,
+            publish_calls: Mutex<usize>,
+            events: Mutex<Vec<BuildScriptTelemetryEvent>>,
         }
 
         #[async_trait::async_trait]
-        impl BuildScriptLocalBackend for GuardMockBackend {
-            async fn get_manifest(&self, key: &str) -> anyhow::Result<Vec<Vec<u8>>> {
-                Ok(self
-                    .manifests
+        impl BuildScriptCacheBackend for GuardMockBackend {
+            async fn lookup_manifest(&self, key: &str) -> anyhow::Result<ManifestLookupResult> {
+                Ok(ManifestLookupResult {
+                    tier1_variants_zstd: self
+                        .manifests
+                        .lock()
+                        .unwrap()
+                        .get(key)
+                        .cloned()
+                        .unwrap_or_default(),
+                    cache_epoch: String::new(),
+                    inline_fast_path: None,
+                })
+            }
+            async fn fetch_result(
+                &self,
+                _cache_epoch: &str,
+                key: &str,
+            ) -> anyhow::Result<
+                Option<(
+                    crate::proto::BuildScriptResult,
+                    Vec<u8>,
+                    BuildScriptHitSource,
+                )>,
+            > {
+                let Some(res) = self.results.lock().unwrap().get(key).cloned() else {
+                    return Ok(None);
+                };
+                let Some(blob) = self.cas.lock().unwrap().get(&res.out_dir_tree_digest).cloned()
+                else {
+                    return Ok(None);
+                };
+                Ok(Some((res, blob, BuildScriptHitSource::Local)))
+            }
+            async fn publish(
+                &self,
+                _cache_epoch: &str,
+                manifest_key: &str,
+                variant_zstd: Vec<u8>,
+                concrete_key: &str,
+                result: crate::proto::BuildScriptResult,
+                zstd_tree_bytes: Vec<u8>,
+            ) -> anyhow::Result<(bool, bool)> {
+                *self.publish_calls.lock().unwrap() += 1;
+                self.cas
                     .lock()
                     .unwrap()
-                    .get(key)
-                    .cloned()
-                    .unwrap_or_default())
-            }
-            async fn put_manifest(&self, key: &str, blob: Vec<u8>) -> anyhow::Result<bool> {
-                *self.put_manifest_calls.lock().unwrap() += 1;
+                    .insert(result.out_dir_tree_digest.clone(), zstd_tree_bytes);
+                self.results
+                    .lock()
+                    .unwrap()
+                    .insert(concrete_key.to_string(), result);
                 self.manifests
                     .lock()
                     .unwrap()
-                    .entry(key.to_string())
+                    .entry(manifest_key.to_string())
                     .or_default()
-                    .push(blob);
-                Ok(true)
+                    .push(variant_zstd);
+                Ok((true, false))
             }
-            async fn get_result(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
-                Ok(self.results.lock().unwrap().get(key).cloned())
-            }
-            async fn put_result(&self, key: &str, bytes: Vec<u8>) -> anyhow::Result<bool> {
-                *self.put_result_calls.lock().unwrap() += 1;
-                self.results.lock().unwrap().insert(key.to_string(), bytes);
-                Ok(true)
-            }
-            async fn delete_result(&self, _key: &str) -> anyhow::Result<bool> {
-                Ok(false)
-            }
-            async fn put_cas_blob(&self, digest: &str, bytes: Vec<u8>) -> anyhow::Result<bool> {
-                *self.put_cas_calls.lock().unwrap() += 1;
-                self.cas.lock().unwrap().insert(digest.to_string(), bytes);
-                Ok(true)
-            }
-            async fn get_cas_blob(&self, digest: &str) -> anyhow::Result<Option<Vec<u8>>> {
-                Ok(self.cas.lock().unwrap().get(digest).cloned())
+            async fn record_event(&self, event: BuildScriptTelemetryEvent) {
+                self.events.lock().unwrap().push(event);
             }
         }
 
@@ -5023,7 +5575,7 @@ fn main() {
             .results
             .lock()
             .unwrap()
-            .insert(none_concrete_key, result.encode_to_vec());
+            .insert(none_concrete_key, result);
         let variant = crate::proto::BuildScriptManifestVariant {
             tier: crate::proto::BuildScriptTier::Tier1Portable as i32,
             watched_env_vars: watched,
@@ -5080,9 +5632,14 @@ fn main() {
         .unwrap();
         assert_eq!(code_ok, 0);
         assert!(!dst_out_ok.join("poison.txt").exists());
-        assert_eq!(*backend.put_cas_calls.lock().unwrap(), 1);
-        assert_eq!(*backend.put_result_calls.lock().unwrap(), 1);
-        assert_eq!(*backend.put_manifest_calls.lock().unwrap(), 1);
+        assert_eq!(*backend.publish_calls.lock().unwrap(), 1);
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            &[
+                BuildScriptTelemetryEvent::Miss,
+                BuildScriptTelemetryEvent::Published,
+            ]
+        );
 
         // Non-UTF-8 CUSTOM_WATCH value skips lookup (no `None` collision) AND skips publish.
         let raw_env_bad = vec![(
@@ -5126,9 +5683,17 @@ fn main() {
         .unwrap();
         assert_eq!(code_bad, 0);
         assert!(!dst_out_bad.join("poison.txt").exists());
-        assert_eq!(*backend.put_cas_calls.lock().unwrap(), 1);
-        assert_eq!(*backend.put_result_calls.lock().unwrap(), 1);
-        assert_eq!(*backend.put_manifest_calls.lock().unwrap(), 1);
+        assert_eq!(*backend.publish_calls.lock().unwrap(), 1);
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            &[
+                BuildScriptTelemetryEvent::Miss,
+                BuildScriptTelemetryEvent::Published,
+                BuildScriptTelemetryEvent::Disqualified {
+                    reason: "non_utf8_watched_env".to_string(),
+                },
+            ]
+        );
     }
 
     #[test]
