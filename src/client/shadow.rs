@@ -1,7 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 
 use crate::client::classify::lexical_normalize;
@@ -340,18 +338,7 @@ impl ShadowFileLock {
             .write(true)
             .truncate(false)
             .open(lock_path)?;
-        let fd = file.as_raw_fd();
-        loop {
-            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
-            if rc == 0 {
-                break;
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err.into());
-        }
+        crate::platform::lock_file_exclusive(&file)?;
         Ok(Self { _file: file })
     }
 }
@@ -792,7 +779,7 @@ async fn resolve_shadow_node_inner(
         if meta.len() > ctx.config.client.max_source_bytes {
             return Err(ShadowNodeErr::Fatal("source_bytes_exceeded".to_string()));
         }
-        let is_executable = (meta.permissions().mode() & 0o111) != 0;
+        let is_executable = crate::platform::metadata_is_unix_executable(&meta);
         source_bytes = source_bytes.saturating_add(meta.len());
         let file_digest = DagStore::hash_file(&recipe.input_rs_abs)
             .map_err(|e| ShadowNodeErr::Fatal(format!("input_rs_hash_failed: {e}")))?;
@@ -1201,7 +1188,7 @@ pub async fn resolve_shadow_proc_macros(
     Ok(substitutions)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;

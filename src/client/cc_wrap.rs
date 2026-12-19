@@ -2,8 +2,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -13,10 +11,10 @@ use crate::client::cargo_cmd::CC_WRAP_SUBDIR;
 use crate::client::classify::lexical_normalize;
 use crate::client::daemon::{CObjectGetOutcome, CrateSpanWire, DaemonClient, ExecuteCRemoteOutcome};
 use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::proto::BuildSourceProto;
 use crate::proto::{CrateKindProto, CrateOutcomeProto};
-use crate::worker::codegen_plugin::is_safe_filename;
+use crate::toolchain::is_safe_filename;
 
 const CC_CACHE_KEY_DOMAIN: &str = "shardc-cc-key-v1";
 
@@ -122,15 +120,11 @@ pub struct CompilerIdentity {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
+    crate::platform::is_executable_file(path)
 }
 
 fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
-    status
-        .code()
-        .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1))
+    crate::platform::exit_code_from_status(&status)
 }
 
 fn is_wrapper_compiler_path(
@@ -253,7 +247,11 @@ pub fn resolve_real_compiler(
 }
 
 fn is_rejected_output_path(val: &str) -> bool {
-    val.is_empty() || val == "-" || val == "/dev/null" || val.starts_with("/dev/")
+    val.is_empty()
+        || val == "-"
+        || val == "/dev/null"
+        || val.starts_with("/dev/")
+        || val.eq_ignore_ascii_case("nul")
 }
 
 fn is_rejected_flag(arg: &str) -> bool {
@@ -703,13 +701,14 @@ pub async fn probe_compiler_identity(
         return Ok(hit.clone());
     }
 
-    let defs_args = ["-dM", "-E", "-x", language_mode, "/dev/null"];
+    let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let defs_args = ["-dM", "-E", "-x", language_mode, null_device];
     let dbg_args = [
         "-fdebug-prefix-map=/a=/b",
         "-x",
         language_mode,
         "-fsyntax-only",
-        "/dev/null",
+        null_device,
     ];
     let (ver_out, mach_out, defs_out, dbg_out) = tokio::try_join!(
         run_probe_cmd(real_compiler, &["--version"], cwd),
@@ -1314,13 +1313,12 @@ fn move_staged_object_to_dest(staged_path: &Path, dest: &Path) -> anyhow::Result
     std::fs::create_dir_all(dest_parent)?;
     match std::fs::rename(staged_path, dest) {
         Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+        Err(e) if crate::platform::is_cross_device_link_error(&e) => {
             let mut src = std::fs::File::open(staged_path)?;
             let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)?;
             std::io::copy(&mut src, &mut tmp)?;
             tmp.as_file().flush()?;
-            tmp.as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+            crate::platform::set_file_unix_mode(tmp.as_file(), 0o644)?;
             tmp.persist(dest).map_err(|err| err.error)?;
             let _ = std::fs::remove_file(staged_path);
             Ok(())
@@ -1809,9 +1807,10 @@ pub async fn run_cc_wrapper(
     Ok(code)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn sargs(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()

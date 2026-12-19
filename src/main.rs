@@ -15,7 +15,9 @@ use shardc::client::onboard::{
 };
 use shardc::client::wrap::{StatusOptions, run_status_with_options, run_wrap};
 use shardc::config::Config;
+#[cfg(unix)]
 use shardc::coordinator::run_coordinator;
+#[cfg(unix)]
 use shardc::worker::run_worker;
 use tracing_subscriber::EnvFilter;
 
@@ -46,20 +48,36 @@ fn run() -> anyhow::Result<i32> {
         Err(e) => e.exit(),
     };
 
+    #[cfg(unix)]
     if let Invocation::LldDriver { args } = invocation {
         return Ok(shardc::worker::lld_driver::run_lld_driver_from_env(&args));
     }
+    #[cfg(not(unix))]
+    if let Invocation::LldDriver { .. } = invocation {
+        anyhow::bail!("shardc-lld-driver is only supported on Unix/Linux");
+    }
 
+    #[cfg(unix)]
     if let Invocation::DoctestCapture { args } = invocation {
         return Ok(shardc::worker::doctest_capture::run_doctest_capture_from_env(&args));
     }
+    #[cfg(not(unix))]
+    if let Invocation::DoctestCapture { .. } = invocation {
+        anyhow::bail!("shardc-doctest-capture is only supported on Unix/Linux");
+    }
 
+    #[cfg(unix)]
     if let Invocation::CargoLocate { args } = invocation {
         return Ok(shardc::worker::cargo_locate::run_cargo_locate_from_args(
             &args,
         ));
     }
+    #[cfg(not(unix))]
+    if let Invocation::CargoLocate { .. } = invocation {
+        anyhow::bail!("shardc-cargo-locate is only supported on Unix/Linux");
+    }
 
+    #[cfg(unix)]
     if let Invocation::InternalBitcodeCompile { args } = invocation {
         return match shardc::worker::bitcode::run_internal_bitcode_compile_cli(&args) {
             Ok(()) => Ok(0),
@@ -69,7 +87,12 @@ fn run() -> anyhow::Result<i32> {
             }
         };
     }
+    #[cfg(not(unix))]
+    if let Invocation::InternalBitcodeCompile { .. } = invocation {
+        anyhow::bail!("__internal-bitcode-compile is only supported on Unix/Linux");
+    }
 
+    #[cfg(unix)]
     if let Invocation::GuestInit { args } = invocation {
         return match shardc::guest::run_guest_init_cli(&args) {
             Ok(()) => Ok(0),
@@ -79,7 +102,12 @@ fn run() -> anyhow::Result<i32> {
             }
         };
     }
+    #[cfg(not(unix))]
+    if let Invocation::GuestInit { .. } = invocation {
+        anyhow::bail!("shardc-guest-init is only supported on Unix/Linux");
+    }
 
+    #[cfg(unix)]
     if let Invocation::InternalGuestWorker { args } = invocation {
         return match shardc::guest::run_internal_guest_worker_cli(&args) {
             Ok(()) => Ok(0),
@@ -88,6 +116,10 @@ fn run() -> anyhow::Result<i32> {
                 Ok(1)
             }
         };
+    }
+    #[cfg(not(unix))]
+    if let Invocation::InternalGuestWorker { .. } = invocation {
+        anyhow::bail!("__internal-guest-worker is only supported on Unix/Linux");
     }
 
     if let Invocation::CargoShim { ref args } = invocation {
@@ -147,6 +179,7 @@ fn run() -> anyhow::Result<i32> {
     };
     init_tracing(default_log_level);
 
+    #[cfg(unix)]
     if let Invocation::Command(Cli {
         command:
             Command::VmmLauncher {
@@ -200,6 +233,14 @@ fn run() -> anyhow::Result<i32> {
         };
         shardc::vmm_launcher::run_vmm_launcher_cli(launcher_cfg)?;
         return Ok(0);
+    }
+    #[cfg(not(unix))]
+    if let Invocation::Command(Cli {
+        command: Command::VmmLauncher { .. },
+        ..
+    }) = invocation
+    {
+        anyhow::bail!("vmm-launcher is only supported on Unix/Linux");
     }
 
     let cwd = std::env::current_dir()?;
@@ -456,7 +497,11 @@ fn run() -> anyhow::Result<i32> {
                     _ => unreachable!(),
                 };
             }
-            let mut config = Config::load(cli.config.as_deref())?;
+            let mut config = if cli.no_config {
+                Config::load_without_file()?
+            } else {
+                Config::load(cli.config.as_deref())?
+            };
             if cli.no_cache {
                 config.client.no_cache = true;
             }
@@ -477,6 +522,7 @@ fn run() -> anyhow::Result<i32> {
                 config.coordinator.auth_token_file = Some(token_file);
             }
             match cli.command {
+                #[cfg(unix)]
                 Command::Coordinator {
                     listen,
                     data_dir,
@@ -590,6 +636,11 @@ fn run() -> anyhow::Result<i32> {
                     rt.block_on(run_coordinator(&config))?;
                     Ok(0)
                 }
+                #[cfg(not(unix))]
+                Command::Coordinator { .. } => {
+                    anyhow::bail!("coordinator is only supported on Unix/Linux");
+                }
+                #[cfg(unix)]
                 Command::Worker {
                     coordinator,
                     data_dir,
@@ -861,6 +912,10 @@ fn run() -> anyhow::Result<i32> {
                     );
                     rt.block_on(run_worker(&config))?;
                     Ok(0)
+                }
+                #[cfg(not(unix))]
+                Command::Worker { .. } => {
+                    anyhow::bail!("worker is only supported on Unix/Linux");
                 }
                 Command::Wrap { args } => {
                     let Some((rustc, rest)) = args.split_first() else {

@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Instant;
@@ -252,7 +251,7 @@ pub(crate) fn classify_rustdoc_test_args(
             };
             if val.is_empty()
                 || val.to_ascii_lowercase().ends_with(".json")
-                || !crate::worker::toolchain::validate_toolchain_spec(val)
+                || !crate::toolchain::validate_toolchain_spec(val)
             {
                 return RustdocClassification::LocalOnly("custom or empty target");
             }
@@ -339,7 +338,7 @@ pub(crate) fn classify_rustdoc_test_args(
         return RustdocClassification::LocalOnly(reason);
     }
 
-    let is_darwin = crate::worker::toolchain::is_darwin_target(effective_target);
+    let is_darwin = crate::toolchain::is_darwin_target(effective_target);
     let mut darwin_link_arg_validator =
         crate::coordinator::validate::DarwinLinkArgValidator::default();
     let mut external_framework_search_dirs: Vec<PathBuf> = Vec::new();
@@ -1145,8 +1144,7 @@ fn materialize_single_doctest_exe(
         let mut tmp = NamedTempFile::new_in(bin_dir)?;
         tmp.write_all(raw)?;
         tmp.as_file().flush()?;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o700))?;
+        crate::platform::set_file_unix_mode(tmp.as_file(), 0o700)?;
         let tmp_path = tmp.into_temp_path();
         maybe_codesign_staged_macho(&tmp_path, true)?;
         tmp_path.persist(dest).map_err(|e| e.error)?;
@@ -1218,8 +1216,7 @@ fn materialize_single_doctest_exe(
             );
         }
         tmp.as_file().flush()?;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o700))?;
+        crate::platform::set_file_unix_mode(tmp.as_file(), 0o700)?;
         let tmp_path = tmp.into_temp_path();
         maybe_codesign_staged_macho(&tmp_path, true)?;
         tmp_path.persist(dest).map_err(|e| e.error)?;
@@ -1624,7 +1621,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     }
     let client_glibc = daemon_glibc
         .flatten()
-        .or_else(crate::worker::toolchain::detect_glibc_version);
+        .or_else(crate::toolchain::detect_glibc_version);
 
     let classified = match classify_rustdoc_test_args(
         args,
@@ -1720,7 +1717,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     let mut shadow_fallback_reason: Option<String> = None;
 
     if resolved_deps.has_dylib_inputs
-        && crate::worker::toolchain::is_darwin_target(effective_target)
+        && crate::toolchain::is_darwin_target(effective_target)
         && matches!(
             dc.has_matching_host_worker(&config.client.coordinator_url, &toolchain.host_triple)
                 .await,
@@ -1826,7 +1823,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     }
 
     let min_macos_version_override: Option<String> =
-        if crate::worker::toolchain::is_darwin_target(effective_target) {
+        if crate::toolchain::is_darwin_target(effective_target) {
             client_env
                 .get("MACOSX_DEPLOYMENT_TARGET")
                 .map(|s| s.trim().to_string())
@@ -1989,13 +1986,13 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         .prefix("shardc-rustdoc-")
         .tempdir()
         .context("failed creating temporary directory for rustdoc doctests")?;
-    fs::set_permissions(temp_root.path(), fs::Permissions::from_mode(0o700))?;
+    crate::platform::set_unix_mode(temp_root.path(), 0o700)?;
     let stage_dir = temp_root.path().join("stage");
     let bin_dir = temp_root.path().join("bin");
     fs::create_dir(&stage_dir)?;
     fs::create_dir(&bin_dir)?;
-    fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700))?;
-    fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700))?;
+    crate::platform::set_unix_mode(&stage_dir, 0o700)?;
+    crate::platform::set_unix_mode(&bin_dir, 0o700)?;
 
     let rustup_toolchain_hint = client_env
         .get("RUSTUP_TOOLCHAIN")
@@ -2740,9 +2737,10 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use crate::doctest::DoctestExecutableEntry;
     use tempfile::TempDir;
 

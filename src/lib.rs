@@ -1,3 +1,4 @@
+#[cfg(unix)]
 pub mod action_cache;
 pub mod action_key;
 pub mod cas;
@@ -9,17 +10,26 @@ pub mod direct_fetch;
 pub mod doctest;
 pub mod elf;
 pub mod elf_stub;
+#[cfg(unix)]
 pub mod guest;
+#[cfg(unix)]
 pub mod guest_proto;
+#[cfg(unix)]
 pub mod jobserver;
+#[cfg(unix)]
 pub mod path_leak;
+pub mod platform;
 pub mod prewarm;
 pub mod proto;
+#[cfg(unix)]
 pub mod s3_cas;
 pub mod stub;
 pub mod telemetry;
+pub mod toolchain;
 pub mod transport;
 pub mod tree_bundle;
 pub mod version;
+#[cfg(unix)]
 pub mod vmm_launcher;
+#[cfg(unix)]
 pub mod worker;

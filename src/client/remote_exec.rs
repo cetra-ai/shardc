@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -419,9 +418,7 @@ pub(crate) fn handle_pipelined_metadata(
         let mut tmp = tempfile::NamedTempFile::new_in(dest_parent).ok()?;
         tmp.write_all(&delivery.data).ok()?;
         tmp.as_file().flush().ok()?;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o644))
-            .ok()?;
+        crate::platform::set_file_unix_mode(tmp.as_file(), 0o644).ok()?;
         tmp.persist(&dest).ok()?;
     }
 
@@ -754,8 +751,7 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
                     .flush()
                     .map_err(|e| MaterializeError::Other(e.into()))?;
                 let mode = if *is_executable { 0o755 } else { 0o644 };
-                tmp.as_file()
-                    .set_permissions(fs::Permissions::from_mode(mode))
+                crate::platform::set_file_unix_mode(tmp.as_file(), mode)
                     .map_err(|e| MaterializeError::Other(e.into()))?;
                 let tmp_path = tmp.into_temp_path();
                 maybe_codesign_staged_macho(&tmp_path, *is_executable)
@@ -790,13 +786,13 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
                             .map_err(MaterializeError::Other)?;
                     } else {
                         let mode = if *is_executable { 0o755 } else { 0o644 };
-                        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                        crate::platform::set_unix_mode(path, mode)
                             .map_err(|e| MaterializeError::Other(e.into()))?;
                         maybe_codesign_staged_macho(path, *is_executable)
                             .map_err(MaterializeError::Other)?;
                         match fs::rename(path, &dest) {
                             Ok(()) => {}
-                            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                            Err(e) if crate::platform::is_cross_device_link_error(&e) => {
                                 copy_staged_to_dest_atomic(path, &dest, *is_executable, true)
                                     .map_err(MaterializeError::Other)?;
                             }
@@ -2004,7 +2000,7 @@ pub(crate) async fn try_remote_execute(
     };
 
     if is_remote_link
-        && crate::worker::toolchain::is_darwin_target(&req.target_triple)
+        && crate::toolchain::is_darwin_target(&req.target_triple)
         && debuginfo_enabled
         && !caps.has_darwin_dsymutil_worker
     {
@@ -2164,7 +2160,7 @@ pub(crate) async fn try_remote_execute(
         };
         if selected == LinkMode::ClientVirtualSysroot {
             if !is_proc_macro_crate
-                && (!crate::worker::toolchain::is_darwin_target(&req.target_triple)
+                && (!crate::toolchain::is_darwin_target(&req.target_triple)
                     || !debuginfo_enabled)
             {
                 req.allow_cgu_sharding =

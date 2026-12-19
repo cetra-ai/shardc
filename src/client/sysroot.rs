@@ -70,7 +70,7 @@ impl SysrootMetadata {
     }
 
     pub fn expected_flavor_for_target(target_triple: &str) -> SysrootFlavor {
-        if crate::worker::toolchain::is_darwin_target(target_triple) {
+        if crate::toolchain::is_darwin_target(target_triple) {
             SysrootFlavor::Darwin
         } else {
             SysrootFlavor::Linux
@@ -406,7 +406,7 @@ fn validate_sysroot_metadata(meta: &SysrootMetadata) -> anyhow::Result<()> {
         meta.version
     );
     anyhow::ensure!(
-        crate::worker::toolchain::validate_toolchain_spec(&meta.target_triple)
+        crate::toolchain::validate_toolchain_spec(&meta.target_triple)
             && !meta.target_triple.to_ascii_lowercase().ends_with(".json"),
         "invalid sysroot target_triple: {:?}",
         meta.target_triple
@@ -416,7 +416,7 @@ fn validate_sysroot_metadata(meta: &SysrootMetadata) -> anyhow::Result<()> {
     match meta.flavor {
         SysrootFlavor::Linux => {
             anyhow::ensure!(
-                !crate::worker::toolchain::is_darwin_target(&meta.target_triple),
+                !crate::toolchain::is_darwin_target(&meta.target_triple),
                 "Linux sysroot metadata cannot target Darwin {:?}",
                 meta.target_triple
             );
@@ -719,7 +719,7 @@ pub fn build_client_base_sysroot_with_data(
     target_triple: &str,
 ) -> anyhow::Result<BaseSysrootCacheData> {
     anyhow::ensure!(
-        crate::worker::toolchain::validate_toolchain_spec(target_triple),
+        crate::toolchain::validate_toolchain_spec(target_triple),
         "invalid target_triple: {target_triple:?}"
     );
     Err(anyhow::anyhow!(
@@ -734,10 +734,10 @@ pub fn build_client_base_sysroot_with_data(
     target_triple: &str,
 ) -> anyhow::Result<BaseSysrootCacheData> {
     anyhow::ensure!(
-        crate::worker::toolchain::validate_toolchain_spec(target_triple),
+        crate::toolchain::validate_toolchain_spec(target_triple),
         "invalid target_triple: {target_triple:?}"
     );
-    if crate::worker::toolchain::is_darwin_target(target_triple) {
+    if crate::toolchain::is_darwin_target(target_triple) {
         anyhow::bail!(
             "Darwin client virtual sysroot cannot be built on a Linux host for {target_triple:?}"
         );
@@ -752,7 +752,7 @@ pub fn build_client_base_sysroot_with_data(
     target_triple: &str,
 ) -> anyhow::Result<BaseSysrootCacheData> {
     anyhow::ensure!(
-        crate::worker::toolchain::validate_toolchain_spec(target_triple),
+        crate::toolchain::validate_toolchain_spec(target_triple),
         "invalid target_triple: {target_triple:?}"
     );
     darwin::build_macos_host_base_sysroot_with_data(target_triple)
@@ -858,7 +858,7 @@ mod linux {
     use crate::elf::is_elf_bytes;
     use crate::elf_stub::{SynthesizedElfStub, parse_elf64_pt_interp, synthesize_elf64_stub};
     use crate::tree_bundle::{TreeEntry, TreeEntryKind, encode_tree_bundle};
-    use crate::worker::toolchain::{detect_glibc_version, validate_toolchain_spec};
+    use crate::toolchain::{detect_glibc_version, validate_toolchain_spec};
 
     const MAX_CAPTURE_DEPTH: usize = 8;
     const REQUIRED_PIE_CRTS: &[&str] =
@@ -3842,7 +3842,7 @@ pub mod darwin {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
@@ -4154,7 +4154,7 @@ mod tests {
             .expect("rustc -vV");
         assert!(vv.status.success());
         let (_, _, _, host_triple, _) =
-            crate::worker::toolchain::parse_rustc_vv(&String::from_utf8_lossy(&vv.stdout))
+            crate::toolchain::parse_rustc_vv(&String::from_utf8_lossy(&vv.stdout))
                 .expect("parse rustc -vV");
 
         if let Ok(sr) = std::process::Command::new("rustc")
@@ -4218,7 +4218,7 @@ mod tests {
 
         let meta = load_sysroot_metadata(&unpacked).expect("load_sysroot_metadata");
         let host_glibc =
-            crate::worker::toolchain::detect_glibc_version().expect("host glibc version");
+            crate::toolchain::detect_glibc_version().expect("host glibc version");
         assert_eq!(meta.client_glibc, Some((host_glibc.major, host_glibc.minor)));
         let pt_interp = meta.pt_interp.as_deref().expect("pt_interp");
         assert!(!pt_interp.is_empty());

@@ -14,7 +14,7 @@ use crate::client::classify::lexical_normalize;
 use crate::client::onboard::rustflags_mentions_custom_linker;
 use crate::proto::ClusterStatus;
 use crate::stub::{STUB_FILE_LEN, read_stub_file};
-use crate::worker::toolchain::parse_rustc_vv;
+use crate::toolchain::parse_rustc_vv;
 
 pub const WORKSPACE_METADATA_TIMEOUT: Duration = Duration::from_secs(3);
 pub const WORKSPACE_RUSTC_PROBE_TIMEOUT: Duration = Duration::from_secs(3);

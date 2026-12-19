@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::Context;
@@ -678,7 +677,7 @@ where
                 return Err(TreeWalkError::BudgetExceeded);
             }
             let digest = blake3::hash(&data).to_hex().to_string();
-            let is_executable = (meta.permissions().mode() & 0o111) != 0;
+            let is_executable = crate::platform::metadata_is_unix_executable(&meta);
             blob_bytes.entry(digest.clone()).or_insert(data);
             blob_paths
                 .entry(digest.clone())
@@ -772,7 +771,7 @@ where
             if *source_bytes > max_source_bytes {
                 return Err(TreeWalkError::BudgetExceeded);
             }
-            let is_executable = (meta.permissions().mode() & 0o111) != 0;
+            let is_executable = crate::platform::metadata_is_unix_executable(&meta);
             pending_files.push(PendingRegularFile {
                 path: entry.path().to_path_buf(),
                 canonical_path,
@@ -1256,7 +1255,7 @@ pub fn try_collect_cargo_inputs_with_options(
             .unwrap_or_else(|| Path::new("/"))
             .to_path_buf();
         let digest = blake3::hash(&data).to_hex().to_string();
-        let is_executable = (meta.permissions().mode() & 0o111) != 0;
+        let is_executable = crate::platform::metadata_is_unix_executable(&meta);
         blob_bytes.insert(digest.clone(), data);
         blob_paths
             .entry(digest.clone())
@@ -1401,7 +1400,7 @@ pub fn try_collect_cargo_inputs_with_options(
 
             let bytes = fs::read(&path).map_err(|_| InputCollectionError::IoError)?;
             let digest = blake3::hash(&bytes).to_hex().to_string();
-            let is_executable = (meta.permissions().mode() & 0o111) != 0;
+            let is_executable = crate::platform::metadata_is_unix_executable(&meta);
             blob_bytes.entry(digest.clone()).or_insert(bytes);
             blob_paths.entry(digest.clone()).or_insert(path);
             input_manifest.push(InputFile {
@@ -1621,7 +1620,7 @@ pub async fn try_collect_cargo_inputs_with_daemon_options(
             .parent()
             .unwrap_or_else(|| Path::new("/"))
             .to_path_buf();
-        let is_executable = (meta.permissions().mode() & 0o111) != 0;
+        let is_executable = crate::platform::metadata_is_unix_executable(&meta);
         pending_files.push(PendingRegularFile {
             path: classified.input_rs_abs.clone(),
             canonical_path: format!("src/{filename}"),
@@ -1724,7 +1723,7 @@ pub async fn try_collect_cargo_inputs_with_daemon_options(
                 continue;
             }
 
-            let is_executable = (meta.permissions().mode() & 0o111) != 0;
+            let is_executable = crate::platform::metadata_is_unix_executable(&meta);
             pending_files.push(PendingRegularFile {
                 path,
                 canonical_path: format!("native/{}/{filename}", dir.idx),
@@ -2143,7 +2142,7 @@ pub fn detect_is_workspace_crate(
     true
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::client::classify::{Classification, SearchDir, classify_rustc_args};

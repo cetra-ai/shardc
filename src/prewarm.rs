@@ -215,7 +215,7 @@ pub(crate) fn should_use_lib_only_for_prewarm(
     target_triple: Option<&str>,
 ) -> bool {
     profile == PrewarmProfile::ReleaseAbort
-        && target_triple.is_some_and(crate::worker::toolchain::is_darwin_target)
+        && target_triple.is_some_and(crate::toolchain::is_darwin_target)
 }
 
 /// Validates a stable `X.Y.Z` rustc release string (`<= 32` bytes).
@@ -1171,6 +1171,7 @@ pub(crate) async fn run_shardc_cargo_build(
 
     let start = Instant::now();
     let child = cmd.spawn().context("failed to spawn shardc cargo build")?;
+    #[cfg(unix)]
     let pid = child.id();
 
     match tokio::time::timeout(timeout, child.wait_with_output()).await {
@@ -1478,7 +1479,7 @@ async fn detect_local_rustc_release_and_host_with_toolchain(
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let (release, _, _, host_triple, _) = crate::worker::toolchain::parse_rustc_vv(&stdout)
+    let (release, _, _, host_triple, _) = crate::toolchain::parse_rustc_vv(&stdout)
         .context("failed to parse `rustc -vV` output")?;
     Ok((release, host_triple))
 }

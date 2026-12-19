@@ -1,6 +1,5 @@
 use std::fs::{self, FileTimes};
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use tempfile::NamedTempFile;
@@ -288,8 +287,7 @@ pub fn write_exec_stub_atomic(
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(rendered.as_bytes())?;
     tmp.as_file_mut().flush()?;
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o755))?;
+    crate::platform::set_file_unix_mode(tmp.as_file(), 0o755)?;
     tmp.persist(dest).map_err(|e| e.error)?;
     Ok(())
 }
@@ -461,8 +459,7 @@ pub fn write_stub_atomic(dest: &Path, meta: &StubMetadata) -> anyhow::Result<()>
     tmp.write_all(&encoded)?;
     tmp.as_file_mut().flush()?;
     let mode = if meta.is_executable { 0o755 } else { 0o644 };
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
+    crate::platform::set_file_unix_mode(tmp.as_file(), mode)?;
     tmp.persist(dest).map_err(|e| e.error)?;
     Ok(())
 }
@@ -581,8 +578,7 @@ pub fn hydrate_stub_atomic(
     tmp.write_all(real_bytes)?;
     tmp.as_file_mut().flush()?;
     let mode = if expected.is_executable { 0o755 } else { 0o644 };
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
+    crate::platform::set_file_unix_mode(tmp.as_file(), mode)?;
     let tmp_path = tmp.into_temp_path();
     crate::client::wrap_common::maybe_codesign_staged_macho(&tmp_path, expected.is_executable)?;
     fs::OpenOptions::new()
@@ -641,7 +637,7 @@ pub fn hydrate_stub_from_file(
     let mode = if expected.is_executable { 0o755 } else { 0o644 };
     if consume_staged {
         let staged_file = fs::OpenOptions::new().write(true).open(staged_path)?;
-        staged_file.set_permissions(fs::Permissions::from_mode(mode))?;
+        crate::platform::set_file_unix_mode(&staged_file, mode)?;
         drop(staged_file);
         crate::client::wrap_common::maybe_codesign_staged_macho(
             staged_path,
@@ -654,7 +650,7 @@ pub fn hydrate_stub_from_file(
 
         match fs::rename(staged_path, stub_path) {
             Ok(()) => {}
-            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            Err(e) if crate::platform::is_cross_device_link_error(&e) => {
                 copy_staged_file_to_stub(
                     staged_path,
                     stub_path,
@@ -675,7 +671,8 @@ pub fn hydrate_stub_from_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::time::{Duration, SystemTime};
     use tempfile::TempDir;
 
@@ -832,6 +829,7 @@ mod tests {
         assert!(!is_rcgu_object_output(""));
     }
 
+    #[cfg(unix)]
     #[test]
     fn write_and_hydrate_stub_atomic_preserves_mtime_and_permissions() {
         let dir = TempDir::new().unwrap();
@@ -953,14 +951,17 @@ mod tests {
             linked_glibc: None,
         };
         write_stub_atomic(&valid_stub, &meta).unwrap();
-        let link_to_stub = dir.path().join("liblink.rlib");
-        symlink(&valid_stub, &link_to_stub).unwrap();
-        assert_eq!(read_stub_file(&link_to_stub).unwrap(), None);
+        #[cfg(unix)]
+        {
+            let link_to_stub = dir.path().join("liblink.rlib");
+            symlink(&valid_stub, &link_to_stub).unwrap();
+            assert_eq!(read_stub_file(&link_to_stub).unwrap(), None);
 
-        // Symlink pointing to a real file
-        let link_to_real = dir.path().join("liblink_real.rlib");
-        symlink(&real_rlib, &link_to_real).unwrap();
-        assert_eq!(read_stub_file(&link_to_real).unwrap(), None);
+            // Symlink pointing to a real file
+            let link_to_real = dir.path().join("liblink_real.rlib");
+            symlink(&real_rlib, &link_to_real).unwrap();
+            assert_eq!(read_stub_file(&link_to_real).unwrap(), None);
+        }
 
         // Missing file returns Err (NotFound)
         let missing = dir.path().join("missing.rlib");
@@ -1003,6 +1004,7 @@ mod tests {
         assert!(hydrated_first);
         assert!(staged_path.exists());
         assert_eq!(fs::read(&stub_shared).unwrap(), real_bytes);
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&stub_shared).unwrap().permissions().mode() & 0o777,
             0o755
@@ -1024,6 +1026,7 @@ mod tests {
         assert!(hydrated_second);
         assert!(!staged_path.exists());
         assert_eq!(fs::read(&stub_consumed).unwrap(), real_bytes);
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&stub_consumed).unwrap().permissions().mode() & 0o777,
             0o755
@@ -1071,15 +1074,19 @@ mod tests {
         write_exec_stub_atomic(&stub_path, &shebang, &meta).unwrap();
 
         let disk_meta = fs::symlink_metadata(&stub_path).unwrap();
+        #[cfg(unix)]
         assert_eq!(disk_meta.permissions().mode() & 0o777, 0o755);
         assert!(disk_meta.len() as usize <= MAX_EXEC_STUB_BYTES);
         assert_eq!(read_exec_stub_file(&stub_path).unwrap(), Some(meta.clone()));
         assert_eq!(read_stub_file(&stub_path).unwrap(), None);
 
         // Symlink to exec stub must not be treated as a stub by read_exec_stub_file.
-        let link_path = dir.path().join("alias_bin");
-        symlink(&stub_path, &link_path).unwrap();
-        assert_eq!(read_exec_stub_file(&link_path).unwrap(), None);
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("alias_bin");
+            symlink(&stub_path, &link_path).unwrap();
+            assert_eq!(read_exec_stub_file(&link_path).unwrap(), None);
+        }
 
         let raw = fs::read_to_string(&stub_path).unwrap();
         assert!(raw.starts_with(&format!("#!{}\n{EXEC_STUB_HEADER}\n", shebang.display())));
@@ -1136,6 +1143,7 @@ mod tests {
         assert!(!is_exec_stub_eligible_output("foo.dSYM/Contents/Info.plist", true));
     }
 
+    #[cfg(unix)]
     #[test]
     fn hydrate_exec_stub_from_file_preserves_mtime_sets_0755_and_is_idempotent() {
         let dir = TempDir::new().unwrap();

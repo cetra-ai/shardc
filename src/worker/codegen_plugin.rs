@@ -145,6 +145,8 @@ pub fn plugin_source_hash() -> String {
     hex.as_str()[..16].to_string()
 }
 
+pub use crate::toolchain::{is_nightly_release, is_safe_filename};
+
 pub fn plugin_filename() -> &'static str {
     #[cfg(target_os = "macos")]
     {
@@ -154,10 +156,6 @@ pub fn plugin_filename() -> &'static str {
     {
         "libshardc_codegen.so"
     }
-}
-
-pub fn is_nightly_release(rustc_release: &str) -> bool {
-    rustc_release.contains("-nightly")
 }
 
 pub fn sysroot_has_rustc_dev(rustc_bin: &Path, host_triple: &str) -> bool {
@@ -581,15 +579,6 @@ pub async fn ensure_plugin_built_async(
         &plan.failed_path,
         &rustc_bin,
     )
-}
-
-pub fn is_safe_filename(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.bytes().any(|b| b < 0x20)
 }
 
 pub fn parse_shard_manifest(contents: &str) -> anyhow::Result<ShardManifest> {

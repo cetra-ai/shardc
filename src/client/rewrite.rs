@@ -1517,6 +1517,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn should_fallback_on_couldnt_find_file_path_attr_only_when_local_or_outside() {
         let dir = tempfile::tempdir().unwrap();

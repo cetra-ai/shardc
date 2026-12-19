@@ -10,8 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::proto::{ActionResult, CObjectResult};
 
-pub const LEGACY_NAMESPACE: &str = "legacy";
-pub const PUBLIC_NAMESPACE: &str = "public";
+pub use crate::coordinator::auth::{LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
 
 #[derive(Clone, Copy)]
 struct CacheTableSpec {

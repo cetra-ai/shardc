@@ -1248,9 +1248,9 @@ pub fn classify_driver_args_for_host(
         .as_deref()
         .or(default_target_triple)
         .unwrap_or("");
-    let is_darwin = crate::worker::toolchain::is_darwin_target(effective_target);
+    let is_darwin = crate::toolchain::is_darwin_target(effective_target);
     let is_self_contained_wasm =
-        crate::worker::toolchain::is_self_contained_wasm_target(effective_target);
+        crate::toolchain::is_self_contained_wasm_target(effective_target);
     let derived_target_root = explicit_out_dir
         .as_deref()
         .and_then(Path::parent)

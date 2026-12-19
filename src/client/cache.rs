@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11,7 +12,7 @@ use anyhow::Context;
 
 use crate::client::classify::lexical_normalize;
 use crate::proto::GlibcVersion;
-use crate::worker::toolchain::{detect_glibc_version, parse_rustc_vv};
+use crate::toolchain::{detect_glibc_version, parse_rustc_vv};
 
 const PROBE_CACHE_MAX_ENTRIES: usize = 512;
 
@@ -187,16 +188,76 @@ struct FileStatStamp {
     size: u64,
 }
 
+#[cfg(not(unix))]
+fn system_time_to_unix_nanos(t: std::io::Result<SystemTime>) -> i128 {
+    match t {
+        Ok(ts) => match ts.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(d) => i128::from(d.as_secs()) * 1_000_000_000 + i128::from(d.subsec_nanos()),
+            Err(e) => {
+                let d = e.duration();
+                -(i128::from(d.as_secs()) * 1_000_000_000 + i128::from(d.subsec_nanos()))
+            }
+        },
+        Err(_) => 0,
+    }
+}
+
 impl FileStatStamp {
-    fn from_metadata(meta: &std::fs::Metadata) -> Self {
-        Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            full_ctime_nsec: i128::from(meta.ctime()) * 1_000_000_000
-                + i128::from(meta.ctime_nsec()),
-            full_mtime_nsec: i128::from(meta.mtime()) * 1_000_000_000
-                + i128::from(meta.mtime_nsec()),
-            size: meta.size(),
+    fn from_path_and_metadata(path: &Path, meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            let _ = path;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                full_ctime_nsec: i128::from(meta.ctime()) * 1_000_000_000
+                    + i128::from(meta.ctime_nsec()),
+                full_mtime_nsec: i128::from(meta.mtime()) * 1_000_000_000
+                    + i128::from(meta.mtime_nsec()),
+                size: meta.size(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let (dev, ino) = crate::platform::file_identity_from_path(path)
+                .map(|id| (id.dev, id.ino))
+                .unwrap_or((0, 0));
+            Self {
+                dev,
+                ino,
+                full_ctime_nsec: system_time_to_unix_nanos(meta.created()),
+                full_mtime_nsec: system_time_to_unix_nanos(meta.modified()),
+                size: meta.len(),
+            }
+        }
+    }
+
+    fn from_file_and_metadata(file: &std::fs::File, meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            let _ = file;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                full_ctime_nsec: i128::from(meta.ctime()) * 1_000_000_000
+                    + i128::from(meta.ctime_nsec()),
+                full_mtime_nsec: i128::from(meta.mtime()) * 1_000_000_000
+                    + i128::from(meta.mtime_nsec()),
+                size: meta.size(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let (dev, ino) = crate::platform::file_identity_from_file(file)
+                .map(|id| (id.dev, id.ino))
+                .unwrap_or((0, 0));
+            Self {
+                dev,
+                ino,
+                full_ctime_nsec: system_time_to_unix_nanos(meta.created()),
+                full_mtime_nsec: system_time_to_unix_nanos(meta.modified()),
+                size: meta.len(),
+            }
         }
     }
 
@@ -205,7 +266,7 @@ impl FileStatStamp {
         if !meta.is_file() {
             return None;
         }
-        Some(Self::from_metadata(&meta))
+        Some(Self::from_path_and_metadata(path, &meta))
     }
 }
 
@@ -354,7 +415,7 @@ fn inspect_open_dep_file(
         digest: hasher.finalize().to_hex().to_string(),
         size_bytes: total_read,
         is_stub: false,
-        is_executable: (before_meta.permissions().mode() & 0o111) != 0,
+        is_executable: crate::platform::metadata_is_unix_executable(before_meta),
         linked_glibc: None,
     })
 }
@@ -408,7 +469,7 @@ impl FileHashCache {
             "cannot hash non-regular file {}",
             path.display()
         );
-        let key = FileStatStamp::from_metadata(&meta);
+        let key = FileStatStamp::from_path_and_metadata(path, &meta);
         let racy = is_racy_mtime(&meta);
 
         if !racy {
@@ -433,7 +494,7 @@ impl FileHashCache {
             "cannot hash non-regular file {}",
             path.display()
         );
-        let before_key = FileStatStamp::from_metadata(&before_meta);
+        let before_key = FileStatStamp::from_file_and_metadata(&file, &before_meta);
 
         let mut hasher = blake3::Hasher::new();
         let mut buf = [0u8; 64 * 1024];
@@ -451,7 +512,7 @@ impl FileHashCache {
         let after_meta = file
             .metadata()
             .with_context(|| format!("failed to stat open file {} after read", path.display()))?;
-        let after_key = FileStatStamp::from_metadata(&after_meta);
+        let after_key = FileStatStamp::from_file_and_metadata(&file, &after_meta);
 
         if before_key == after_key && !is_racy_mtime(&after_meta) {
             let mut inner = self.inner.lock().expect("file hash cache mutex poisoned");
@@ -470,7 +531,7 @@ impl FileHashCache {
             "cannot inspect non-regular file {}",
             path.display()
         );
-        let key = FileStatStamp::from_metadata(&meta);
+        let key = FileStatStamp::from_path_and_metadata(path, &meta);
         let racy = is_racy_mtime(&meta);
 
         if !racy {
@@ -495,14 +556,14 @@ impl FileHashCache {
             "cannot inspect non-regular file {}",
             path.display()
         );
-        let before_key = FileStatStamp::from_metadata(&before_meta);
+        let before_key = FileStatStamp::from_file_and_metadata(&file, &before_meta);
 
         let info = inspect_open_dep_file(&mut file, &before_meta, path)?;
 
         let after_meta = file
             .metadata()
             .with_context(|| format!("failed to stat open file {} after read", path.display()))?;
-        let after_key = FileStatStamp::from_metadata(&after_meta);
+        let after_key = FileStatStamp::from_file_and_metadata(&file, &after_meta);
 
         if before_key == after_key && !is_racy_mtime(&after_meta) {
             let mut inner = self.inner.lock().expect("file hash cache mutex poisoned");
@@ -842,9 +903,7 @@ fn has_path_separator(path: &Path) -> bool {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
+    crate::platform::is_executable_file(path)
 }
 
 fn resolve_driver_path(
@@ -1522,12 +1581,13 @@ impl LearnedEnvStore {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::client::dag::DagStore;
     use std::fs::{File, OpenOptions};
     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn file_hash_cache_racy_mtime_guard_and_hit() {

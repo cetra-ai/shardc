@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 
-pub const CARGO_LOCATE_BIN_NAME: &str = "shardc-cargo-locate";
+pub use crate::cli::CARGO_LOCATE_BIN_NAME;
 
 /// Atomically creates or updates `<canonical_bin_dir>/shardc-cargo-locate` -> absolutized `self_exe`.
 pub fn ensure_cargo_locate_symlink(bin_dir: &Path, self_exe: &Path) -> anyhow::Result<PathBuf> {

@@ -2364,7 +2364,7 @@ mod tests {
         if let Ok(vv) = std::process::Command::new("rustc").arg("-vV").output()
             && vv.status.success()
             && let Some((_, _, _, host_triple, _)) =
-                crate::worker::toolchain::parse_rustc_vv(&String::from_utf8_lossy(&vv.stdout))
+                crate::toolchain::parse_rustc_vv(&String::from_utf8_lossy(&vv.stdout))
             && let Ok(sr) = std::process::Command::new("rustc")
                 .args(["--print", "sysroot"])
                 .output()

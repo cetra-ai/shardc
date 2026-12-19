@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -18,7 +16,7 @@ use crate::client::rewrite::EnvDepMismatch;
 use crate::client::trace::TraceSession;
 use crate::config::Config;
 use crate::proto::{CrateKindProto, CrateOutcomeProto, GlibcVersion};
-use crate::worker::toolchain::parse_rustc_vv;
+use crate::toolchain::parse_rustc_vv;
 
 #[derive(Debug)]
 pub struct WrapOutput {
@@ -78,9 +76,7 @@ impl From<anyhow::Error> for MaterializeError {
 }
 
 pub(crate) fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
-    status
-        .code()
-        .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1))
+    crate::platform::exit_code_from_status(&status)
 }
 
 pub(crate) fn stderr_indicates_crate_svh_mismatch(stderr: &[u8]) -> bool {
@@ -108,9 +104,7 @@ fn has_path_separator(path: &Path) -> bool {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
+    crate::platform::is_executable_file(path)
 }
 
 pub(crate) fn resolve_driver_path(
@@ -385,7 +379,7 @@ pub(crate) fn validate_output_rel_path(rel_path: &str) -> anyhow::Result<PathBuf
 
 /// Platform-independent testable inner codesign helper (gated `#[cfg(any(target_os = "macos", test))]`
 /// so Linux non-test `clippy --all-targets -- -D warnings` has zero `dead_code` warnings).
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) fn codesign_macho_file_with_runner<F>(
     path: &Path,
     is_executable: bool,
@@ -594,7 +588,7 @@ pub(crate) fn build_crate_span_wire(
     } else if trace.is_rustdoc_test() {
         "remote_rustdoc_test"
     } else if link_mode == "client_virtual_sysroot"
-        && crate::worker::toolchain::is_darwin_target(target_triple)
+        && crate::toolchain::is_darwin_target(target_triple)
     {
         if trace.debuginfo_enabled() {
             "remote_macho_link_dsym"
@@ -688,9 +682,10 @@ pub(crate) async fn finish_trace_and_upload_span(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
     async fn verify_driver_and_probe_accepts_rustdoc_and_rejects_bad_banner() {

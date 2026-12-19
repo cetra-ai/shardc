@@ -22,7 +22,7 @@ pub const GUEST_SCRATCH_MOUNT_DIR: &str = "/mnt/scratch";
 pub const GUEST_CGROUP_ROOT: &str = "/sys/fs/cgroup/shardc";
 pub const GUEST_WORKER_UID: u32 = 1000;
 pub const GUEST_WORKER_GID: u32 = 1000;
-pub const DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+pub use crate::config::DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES;
 pub const MAX_VSOCK_FRAME_BYTES: usize = 8 * 1024 * 1024; // 8 MiB hard cap per frame
 pub const MAX_CONNECT_LINE_BYTES: usize = 128;
 pub const DEFAULT_GUEST_BLOB_CHUNK_BYTES: usize = 512 * 1024; // 512 KiB streaming chunks

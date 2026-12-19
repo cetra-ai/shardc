@@ -25,6 +25,75 @@ pub const CANONICAL_SRC_DIR: &str = "/__shardc__/src";
 pub const CANONICAL_WS_DIR: &str = "/__shardc__/ws";
 pub const CLIPPY_ARGS_DELIMITER: &str = "__CLIPPY_HACKERY__";
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BitcodeCodeGenSpec {
+    /// "1", "2", "3", "s", or "z"
+    pub opt_level: String,
+    /// Empty string means target default CPU.
+    pub target_cpu: String,
+    /// Empty string means target default features (comma-separated if multiple `-C target-feature`).
+    pub target_features: String,
+    /// LLVMRelocMode: 0=Default, 1=Static, 2=PIC (Linux ELF default), 3=DynamicNoPic, 4=ROPI, 5=RWPI, 6=ROPI_RWPI
+    pub reloc_model: u32,
+    /// LLVMCodeModel: 0=Default, 2=Tiny, 3=Small, 4=Kernel, 5=Medium, 6=Large
+    pub code_model: u32,
+    /// When true, run `assign-guid,embed-bitcode<thinlto>` on LLVM 23+ (falling back to
+    /// `embed-bitcode<thinlto>` on LLVM 18–22 where `assign-guid` is absent) and rewrite `.llvm.lto` -> `.llvmbc`.
+    pub embed_bitcode: bool,
+}
+
+impl Default for BitcodeCodeGenSpec {
+    fn default() -> Self {
+        Self {
+            opt_level: "2".to_string(),
+            target_cpu: String::new(),
+            target_features: String::new(),
+            reloc_model: 2, // PIC
+            code_model: 0,  // Default
+            embed_bitcode: true,
+        }
+    }
+}
+
+impl BitcodeCodeGenSpec {
+    pub fn to_proto(&self) -> crate::proto::BitcodeCodeGenSpecProto {
+        crate::proto::BitcodeCodeGenSpecProto {
+            opt_level: self.opt_level.clone(),
+            target_cpu: self.target_cpu.clone(),
+            target_features: self.target_features.clone(),
+            reloc_model: self.reloc_model,
+            code_model: self.code_model,
+            embed_bitcode: self.embed_bitcode,
+        }
+    }
+
+    pub fn try_from_proto(proto: &crate::proto::BitcodeCodeGenSpecProto) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            matches!(proto.opt_level.as_str(), "1" | "2" | "3" | "s" | "z"),
+            "invalid bitcode codegen opt_level {:?}",
+            proto.opt_level
+        );
+        anyhow::ensure!(
+            proto.reloc_model <= 6,
+            "invalid bitcode reloc_model {} (must be 0..=6)",
+            proto.reloc_model
+        );
+        anyhow::ensure!(
+            proto.code_model == 0 || (2..=6).contains(&proto.code_model),
+            "invalid bitcode code_model {} (must be 0 or 2..=6)",
+            proto.code_model
+        );
+        Ok(Self {
+            opt_level: proto.opt_level.clone(),
+            target_cpu: proto.target_cpu.clone(),
+            target_features: proto.target_features.clone(),
+            reloc_model: proto.reloc_model,
+            code_model: proto.code_model,
+            embed_bitcode: proto.embed_bitcode,
+        })
+    }
+}
+
 pub fn request_driver_kind(req: &ExecuteRequest) -> crate::proto::DriverKind {
     crate::proto::DriverKind::try_from(req.driver_kind)
         .unwrap_or(crate::proto::DriverKind::Rustc)
@@ -823,7 +892,7 @@ pub fn args_request_packed_split_debuginfo(args: &[String]) -> bool {
 /// (`supports_darwin_dsymutil == true`).
 pub fn request_requires_darwin_dsymutil(req: &ExecuteRequest) -> bool {
     req.link_mode == crate::proto::LinkMode::ClientVirtualSysroot as i32
-        && crate::worker::toolchain::is_darwin_target(&req.target_triple)
+        && crate::toolchain::is_darwin_target(&req.target_triple)
         && args_request_packed_split_debuginfo(&req.normalized_args)
         && args_enable_debuginfo(&req.normalized_args)
 }
@@ -1065,14 +1134,14 @@ pub const BITCODE_SHARDED_DOMAIN: &str = "shardc-action-key-v2-bitcode-sharded";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BitcodeShardingAnalysis {
     pub eligible: bool,
-    pub codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec,
+    pub codegen_spec: BitcodeCodeGenSpec,
     pub explicit_codegen_units: Option<u32>,
 }
 
 pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis {
     let ineligible = || BitcodeShardingAnalysis {
         eligible: false,
-        codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec::default(),
+        codegen_spec: BitcodeCodeGenSpec::default(),
         explicit_codegen_units: None,
     };
 
@@ -1294,7 +1363,7 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
             }));
     let codegen_units_ok = !matches!(explicit_codegen_units, Some(0 | 1));
     let lto_ok = explicit_lto.as_deref().is_none_or(is_off_value);
-    let is_darwin = crate::worker::toolchain::is_darwin_target(&req.target_triple);
+    let is_darwin = crate::toolchain::is_darwin_target(&req.target_triple);
     let split_debuginfo_ok = if is_darwin {
         !matches!(split_debuginfo.as_deref(), Some("unpacked" | "packed"))
             && !(is_client_virtual_sysroot
@@ -1325,7 +1394,7 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
 
     BitcodeShardingAnalysis {
         eligible: true,
-        codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec {
+        codegen_spec: BitcodeCodeGenSpec {
             opt_level,
             target_cpu,
             target_features: target_feature_parts.join(","),

@@ -97,12 +97,9 @@ pub async fn stop_daemon_at_socket(
         .await
     {
         let not_running = err.chain().any(|cause| {
-            cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
-                matches!(
-                    io.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                )
-            })
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(crate::client::ipc::is_not_running_io_err)
         });
         if not_running {
             return Ok(StopDaemonOutcome::Stopped);
@@ -112,16 +109,11 @@ pub async fn stop_daemon_at_socket(
 
     let deadline = tokio::time::Instant::now() + DAEMON_TEARDOWN_POLL_TIMEOUT;
     loop {
-        if !socket_path.exists() {
+        if !crate::client::ipc::is_windows_named_pipe_path(socket_path) && !socket_path.exists() {
             return Ok(StopDaemonOutcome::Stopped);
         }
-        let still_accepting = match tokio::net::UnixStream::connect(socket_path).await {
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                ) =>
-            {
+        let still_accepting = match crate::client::ipc::IpcStream::connect(socket_path).await {
+            Err(err) if crate::client::ipc::is_not_running_io_err(&err) => {
                 return Ok(StopDaemonOutcome::Stopped);
             }
             // On Linux, connecting concurrently with listener close can yield ECONNRESET
@@ -353,7 +345,7 @@ pub async fn run_daemon_restart(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::client::daemon::{DaemonRequest, DaemonResponse, run_daemon_with_shutdown};

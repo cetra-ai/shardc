@@ -9,10 +9,12 @@ use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
-use crate::action_cache::{LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
 use crate::config::{DEFAULT_TENANT_POOL, validate_pool_name};
 use crate::direct_fetch::constant_time_eq_32;
 use crate::transport::AuthTokenSecret;
+
+pub const LEGACY_NAMESPACE: &str = "legacy";
+pub const PUBLIC_NAMESPACE: &str = "public";
 
 pub const STARTER_FAIR_SHARE_WEIGHT: u32 = 1;
 pub const STARTER_MAX_CONCURRENT_JOBS: u32 = 32;
@@ -2001,6 +2003,7 @@ impl TokenStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -2010,8 +2013,11 @@ mod tests {
         let store = TokenStore::open(&db_path).unwrap();
 
         // File mode must be 0600 on Unix.
-        let mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         // Redacted Debug never prints secrets or hashes.
         let dbg = format!("{store:?}");

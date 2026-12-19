@@ -149,9 +149,9 @@ pub fn is_standard_os_runtime_lib(name: &str) -> bool {
 /// Returns `true` iff `name` is a standard OS runtime library provided by the
 /// base virtual sysroot for `target_triple`.
 pub fn is_standard_os_runtime_lib_for_target(name: &str, target_triple: &str) -> bool {
-    if crate::worker::toolchain::is_self_contained_wasm_target(target_triple) {
+    if crate::toolchain::is_self_contained_wasm_target(target_triple) {
         false
-    } else if crate::worker::toolchain::is_darwin_target(target_triple) {
+    } else if crate::toolchain::is_darwin_target(target_triple) {
         DARWIN_STANDARD_RUNTIME_LIBS.contains(&name)
     } else {
         is_standard_os_runtime_lib(name)
@@ -1703,6 +1703,7 @@ impl DagStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
@@ -1925,6 +1926,7 @@ mod tests {
         let dylib_path = deps.join("libpm-123.dylib");
         let rlib_path = deps.join("libconsumer-456.rlib");
         let dylib_digest = write_and_hash(&dylib_path, b"macos dylib");
+        #[cfg(unix)]
         fs::set_permissions(&dylib_path, fs::Permissions::from_mode(0o644)).unwrap();
         let rlib_digest = write_and_hash(&rlib_path, b"consumer rlib");
 

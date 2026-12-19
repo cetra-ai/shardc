@@ -97,7 +97,7 @@ pub(crate) fn forced_remote_split_debuginfo_mode(
     debuginfo_enabled: bool,
 ) -> Option<&'static str> {
     if is_remote_link
-        && crate::worker::toolchain::is_darwin_target(target_triple)
+        && crate::toolchain::is_darwin_target(target_triple)
         && debuginfo_enabled
     {
         return Some("packed");
@@ -182,7 +182,7 @@ pub(crate) fn is_remote_link_target_eligible(
     if remote_link_kind == RemoteLinkKind::None {
         return Err("ineligible_remote_link_target");
     }
-    if crate::worker::toolchain::is_darwin_target(target_triple) {
+    if crate::toolchain::is_darwin_target(target_triple) {
         if target_triple != "aarch64-apple-darwin" || host_triple != "aarch64-apple-darwin" {
             return Err("ineligible_remote_link_target");
         }
@@ -194,7 +194,7 @@ pub(crate) fn is_remote_link_target_eligible(
         }
         return Ok(());
     }
-    if crate::worker::toolchain::is_self_contained_wasm_target(target_triple) {
+    if crate::toolchain::is_self_contained_wasm_target(target_triple) {
         return if matches!(remote_link_kind, RemoteLinkKind::Bin | RemoteLinkKind::Cdylib) {
             Ok(())
         } else {
@@ -231,10 +231,10 @@ pub(crate) fn should_prepare_base_sysroot(
     caps: ClusterCapabilities,
     requires_virtual_sysroot: bool,
 ) -> bool {
-    if crate::worker::toolchain::is_self_contained_wasm_target(target_triple) {
+    if crate::toolchain::is_self_contained_wasm_target(target_triple) {
         return false;
     }
-    let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
+    let is_darwin = crate::toolchain::is_darwin_target(target_triple);
     let has_lld = if is_darwin {
         caps.has_darwin_lld_worker
     } else {
@@ -260,13 +260,13 @@ pub(crate) fn select_remote_link_mode(
     has_base_sysroot: bool,
     requires_virtual_sysroot: bool,
 ) -> Option<LinkMode> {
-    if crate::worker::toolchain::is_self_contained_wasm_target(target_triple) {
+    if crate::toolchain::is_self_contained_wasm_target(target_triple) {
         return (!is_proc_macro
             && !requires_virtual_sysroot
             && caps.has_self_contained_linking_worker)
             .then_some(LinkMode::SelfContained);
     }
-    let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
+    let is_darwin = crate::toolchain::is_darwin_target(target_triple);
     let has_lld = if is_darwin {
         caps.has_darwin_lld_worker
     } else {
@@ -305,7 +305,7 @@ pub(crate) fn should_prepare_base_sysroot_opt(
     caps: Option<ClusterCapabilities>,
     requires_virtual_sysroot: bool,
 ) -> bool {
-    if crate::worker::toolchain::is_self_contained_wasm_target(target_triple) {
+    if crate::toolchain::is_self_contained_wasm_target(target_triple) {
         return false;
     }
     match caps {
@@ -317,7 +317,7 @@ pub(crate) fn should_prepare_base_sysroot_opt(
             requires_virtual_sysroot,
         ),
         None => {
-            if crate::worker::toolchain::is_darwin_target(target_triple) {
+            if crate::toolchain::is_darwin_target(target_triple) {
                 !is_proc_macro
             } else {
                 client_glibc.is_some()
@@ -344,11 +344,11 @@ pub(crate) fn select_remote_link_mode_opt(
             requires_virtual_sysroot,
         ),
         None => {
-            if crate::worker::toolchain::is_self_contained_wasm_target(target_triple) {
+            if crate::toolchain::is_self_contained_wasm_target(target_triple) {
                 return (!is_proc_macro && !requires_virtual_sysroot)
                     .then_some(LinkMode::SelfContained);
             }
-            let is_darwin = crate::worker::toolchain::is_darwin_target(target_triple);
+            let is_darwin = crate::toolchain::is_darwin_target(target_triple);
             if has_base_sysroot && (is_darwin || client_glibc.is_some()) && (!is_darwin || !is_proc_macro) {
                 Some(LinkMode::ClientVirtualSysroot)
             } else if !is_darwin && !requires_virtual_sysroot && client_glibc.is_some() {
@@ -414,7 +414,7 @@ pub(crate) fn compute_needs_external_sysroot(
                     .any(|d| d.path.join(&filename).is_file())
             }
             ExternalLibKind::Framework => {
-                !crate::worker::toolchain::is_darwin_target(target_triple)
+                !crate::toolchain::is_darwin_target(target_triple)
                     || !classified.external_framework_search_dirs.is_empty()
             }
             ExternalLibKind::AnyHint => true,

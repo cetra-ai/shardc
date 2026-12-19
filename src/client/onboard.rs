@@ -19,7 +19,7 @@ use crate::coordinator::auth::AuthRole;
 use crate::proto::identity_service_client::IdentityServiceClient;
 use crate::proto::{MAX_GRPC_MESSAGE_BYTES, TokenRole, WhoAmIRequest};
 use crate::transport::{AuthTokenSecret, is_https_url, load_auth_token_file};
-use crate::worker::toolchain::{detect_glibc_version, probe_rustc_binary_in_dir};
+use crate::toolchain::{detect_glibc_version, probe_rustc_binary_in_dir};
 
 static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -500,6 +500,8 @@ pub fn atomic_write_file(
     contents: &[u8],
     mode: Option<u32>,
 ) -> anyhow::Result<()> {
+    #[cfg(not(unix))]
+    let _ = mode;
     let parent_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent_dir
         && !parent.exists()
@@ -1292,7 +1294,8 @@ pub async fn run_login(
 
     let mut daemons_stopped = 0usize;
     for sock in candidate_sockets {
-        if std::fs::symlink_metadata(&sock).is_ok()
+        if (crate::client::ipc::is_windows_named_pipe_path(&sock)
+            || std::fs::symlink_metadata(&sock).is_ok())
             && let Ok(Ok(())) = tokio::time::timeout(
                 Duration::from_secs(6),
                 DaemonClient::for_socket(sock.clone()).shutdown(),
@@ -1300,7 +1303,7 @@ pub async fn run_login(
             .await
         {
             let deadline = Instant::now() + Duration::from_secs(2);
-            while tokio::net::UnixStream::connect(&sock).await.is_ok() {
+            while crate::client::ipc::IpcStream::connect(&sock).await.is_ok() {
                 if Instant::now() >= deadline {
                     break;
                 }

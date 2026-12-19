@@ -1,0 +1,62 @@
+name: Windows Client CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-client:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      SHARDC_DISABLE: "1"
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+      - uses: arduino/setup-protoc@v3
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build shardc.exe (warnings denied)
+        run: cargo build --locked --bin shardc
+
+      - name: Smoke-test CLI version and server subcommand guard
+        run: |
+          ./target/debug/shardc.exe --version
+          set +e
+          err=$(./target/debug/shardc.exe coordinator 2>&1)
+          rc=$?
+          set -e
+          test "$rc" -ne 0
+          grep -Fq "only supported on Unix/Linux" <<<"$err"
+
+      - name: Run cross-platform and Windows-native unit tests
+        run: >
+          cargo test --lib --locked --
+          platform::tests
+          client::ipc::tests
+          client::daemon::local_slot_broker_tests
+          config::tests
+          cli::tests
+          toolchain::tests
+          cas::tests
+          stub::tests
+          tree_bundle::tests
+          elf::tests
+
+      - name: Run Clippy on client library and binary (advisory)
+        continue-on-error: true
+        env:
+          RUSTFLAGS: ""
+        run: cargo clippy --lib --bins --locked
