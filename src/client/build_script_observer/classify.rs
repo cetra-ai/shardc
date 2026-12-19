@@ -809,6 +809,7 @@ impl ObserverState {
         tid: u32,
         base_dir: &Path,
         raw_path: &Path,
+        tracee_cwd: Option<&Path>,
         child_path_env: Option<&str>,
     ) {
         if self.is_disqualified() {
@@ -850,9 +851,14 @@ impl ObserverState {
                     )));
                     return;
                 }
-                if !missing_intermediate && fs::metadata(&path).is_ok_and(|m| m.is_file()) {
-                    let is_rustc = self.is_under_rustc_sysroot(&path);
-                    self.note_process_is_rustc(tgid, is_rustc);
+                if !missing_intermediate
+                    && let Ok(m) = fs::metadata(&path)
+                    && m.is_file()
+                {
+                    if (m.permissions().mode() & 0o111) != 0 {
+                        let is_rustc = self.is_under_rustc_sysroot(&path);
+                        self.note_process_is_rustc(tgid, is_rustc);
+                    }
                     Some(path)
                 } else {
                     None
@@ -888,7 +894,18 @@ impl ObserverState {
                 )));
                 return;
             }
-            let interp_joined = join_raw(base_dir, &interp_raw);
+            let interp_base = if interp_raw.is_absolute() {
+                Path::new("/")
+            } else if let Some(cwd) = tracee_cwd {
+                cwd
+            } else {
+                self.disqualify(DisqualificationReason::TraceeMemoryReadFailed(format!(
+                    "missing tracee cwd for relative shebang interpreter {}",
+                    interp_raw.display()
+                )));
+                return;
+            };
+            let interp_joined = join_raw(interp_base, &interp_raw);
             let next_script = match resolve_path_components(tgid, tid, &interp_joined, true) {
                 ResolveOutcome::Resolved {
                     path,
@@ -913,7 +930,7 @@ impl ObserverState {
             self.observe_path_op_inner(
                 tgid,
                 tid,
-                base_dir,
+                interp_base,
                 &interp_raw,
                 AccessKind::Exec,
                 false,
@@ -1690,15 +1707,26 @@ fn is_exempt_proc_metadata(path: &Path, tgid: u32, tid: u32) -> bool {
 }
 
 fn push_path_components_front(path: &Path, pending: &mut VecDeque<PendingComp>) {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() {
+        return;
+    }
     let mut items = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::RootDir => items.push(PendingComp::Root),
-            Component::CurDir => items.push(PendingComp::Cur),
-            Component::ParentDir => items.push(PendingComp::Parent),
-            Component::Normal(c) => items.push(PendingComp::Normal(c.to_os_string())),
-            Component::Prefix(p) => items.push(PendingComp::Normal(p.as_os_str().to_os_string())),
+    if bytes.starts_with(b"/") {
+        items.push(PendingComp::Root);
+    }
+    for seg in bytes.split(|&b| b == b'/') {
+        match seg {
+            b"" => {}
+            b"." => items.push(PendingComp::Cur),
+            b".." => items.push(PendingComp::Parent),
+            _ => items.push(PendingComp::Normal(OsStr::from_bytes(seg).to_os_string())),
         }
+    }
+    // Preserve trailing `/` (e.g. `<out_dir>/link/`): Linux path_resolution(7)
+    // always dereferences the preceding symlink even on AT_SYMLINK_NOFOLLOW / lstat.
+    if bytes.len() > 1 && bytes.ends_with(b"/") {
+        items.push(PendingComp::Cur);
     }
     for item in items.into_iter().rev() {
         pending.push_front(item);
@@ -2326,9 +2354,9 @@ mod tests {
         let mut state = ObserverState::new(&cfg, priv_tmp);
 
         // 1. Positive `$PATH` walk in tgid=10 (index 0 exempt missing, index 1 missing, index 2 FoundExec).
-        state.observe_exec(10, 10, Path::new("/"), &cfg.outer_path_entries[0].join("mytool"), Some(&joined_outer_path));
-        state.observe_exec(10, 10, Path::new("/"), &p1.join("mytool"), Some(&joined_outer_path));
-        state.observe_exec(10, 10, Path::new("/"), &p2_link.join("mytool"), Some(&joined_outer_path));
+        state.observe_exec(10, 10, Path::new("/"), &cfg.outer_path_entries[0].join("mytool"), Some(Path::new("/")), Some(&joined_outer_path));
+        state.observe_exec(10, 10, Path::new("/"), &p1.join("mytool"), Some(Path::new("/")), Some(&joined_outer_path));
+        state.observe_exec(10, 10, Path::new("/"), &p2_link.join("mytool"), Some(Path::new("/")), Some(&joined_outer_path));
 
         // 2. Negative `$PATH` walk in tgid=10 for `absent_tool`.
         for dir in &cfg.outer_path_entries {
@@ -2411,6 +2439,7 @@ mod tests {
             30,
             Path::new("/"),
             &p1.join("mod_tool"),
+            Some(Path::new("/")),
             Some("/custom/bin"),
         );
 
@@ -2474,20 +2503,28 @@ mod tests {
         let sysroot_rustc = cfg.rustc_sysroot.as_ref().unwrap().join("bin/rustc");
         fs::create_dir_all(sysroot_rustc.parent().unwrap()).unwrap();
         fs::write(&sysroot_rustc, b"\x7fELF").unwrap();
+        fs::set_permissions(&sysroot_rustc, fs::Permissions::from_mode(0o755)).unwrap();
 
         let fake_rustc = td.path().join("fake/rustc");
         fs::create_dir_all(fake_rustc.parent().unwrap()).unwrap();
         fs::write(&fake_rustc, b"\x7fELF").unwrap();
+        fs::set_permissions(&fake_rustc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let non_exec_fake = td.path().join("fake/non_exec_rustc");
+        fs::write(&non_exec_fake, b"\x7fELF").unwrap();
 
         let priv_tmp = td.path().join("priv");
         fs::create_dir_all(&priv_tmp).unwrap();
 
         // Sysroot rustc + O_RDONLY /dev/tty -> exempt!
         let mut state = ObserverState::new(&cfg, priv_tmp.clone());
-        state.observe_exec(42, 42, Path::new("/"), &sysroot_rustc, None);
+        state.observe_exec(42, 42, Path::new("/"), &sysroot_rustc, Some(Path::new("/")), None);
         assert!(state.is_rustc_process(42));
         // ENOENT exec leaves `is_rustc_process` unchanged.
-        state.observe_exec(42, 42, Path::new("/"), &td.path().join("no_such_bin"), None);
+        state.observe_exec(42, 42, Path::new("/"), &td.path().join("no_such_bin"), Some(Path::new("/")), None);
+        assert!(state.is_rustc_process(42));
+        // Non-executable file (mode 0644, EACCES) leaves `is_rustc_process` unchanged.
+        state.observe_exec(42, 42, Path::new("/"), &non_exec_fake, Some(Path::new("/")), None);
         assert!(state.is_rustc_process(42));
 
         state.observe_path_op(
@@ -2504,7 +2541,7 @@ mod tests {
         assert!(!state.is_disqualified());
 
         // Exec'ing a non-sysroot binary named `rustc` resets `is_rustc_process(42)` to false.
-        state.observe_exec(42, 42, Path::new("/"), &fake_rustc, None);
+        state.observe_exec(42, 42, Path::new("/"), &fake_rustc, Some(Path::new("/")), None);
         assert!(!state.is_rustc_process(42));
         state.observe_path_op(
             42,
@@ -2524,7 +2561,7 @@ mod tests {
 
         // Sysroot rustc with O_WRONLY /dev/tty (`is_tty_readonly_open = false` / Mutation) -> disqualified!
         let mut state_wr = ObserverState::new(&cfg, priv_tmp);
-        state_wr.observe_exec(43, 43, Path::new("/"), &sysroot_rustc, None);
+        state_wr.observe_exec(43, 43, Path::new("/"), &sysroot_rustc, Some(Path::new("/")), None);
         state_wr.observe_path_op(
             43,
             43,
@@ -2712,7 +2749,7 @@ mod tests {
             ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
         ));
         let mut s_git = ObserverState::new(&cfg, priv_tmp.clone());
-        s_git.observe_exec(1, 1, Path::new("/"), Path::new("/usr/bin/git"), None);
+        s_git.observe_exec(1, 1, Path::new("/"), Path::new("/usr/bin/git"), Some(Path::new("/")), None);
         assert!(matches!(
             s_git.finish(0).0,
             ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
@@ -2737,7 +2774,7 @@ mod tests {
         let script = cfg.out_dir.join("run.sh");
         fs::write(&script, format!("#!{}\necho hi\n", interp.display())).unwrap();
         let mut s_shebang = ObserverState::new(&cfg, priv_tmp.clone());
-        s_shebang.observe_exec(50, 50, Path::new("/"), &script, None);
+        s_shebang.observe_exec(50, 50, Path::new("/"), &script, Some(Path::new("/")), None);
         let ObservedOutcome::Qualified {
             tier,
             external_deps,
@@ -2753,11 +2790,116 @@ mod tests {
 
         let bad_script = cfg.out_dir.join("bad_git.sh");
         fs::write(&bad_script, b"#!/usr/bin/git\n").unwrap();
-        let mut s_bad_shebang = ObserverState::new(&cfg, priv_tmp);
-        s_bad_shebang.observe_exec(51, 51, Path::new("/"), &bad_script, None);
+        let mut s_bad_shebang = ObserverState::new(&cfg, priv_tmp.clone());
+        s_bad_shebang.observe_exec(51, 51, Path::new("/"), &bad_script, Some(Path::new("/")), None);
         assert!(matches!(
             s_bad_shebang.finish(0).0,
             ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
         ));
+
+        // Relative `#!` interpreter must resolve against `tracee_cwd` (NOT `base_dir`).
+        let rel_cwd = td.path().join("rel_cwd");
+        fs::create_dir_all(&rel_cwd).unwrap();
+        let rel_interp = rel_cwd.join("my_rel_interp");
+        fs::write(&rel_interp, b"\x7fELF").unwrap();
+        let rel_script = cfg.out_dir.join("rel_shebang.sh");
+        fs::write(&rel_script, b"#!./my_rel_interp\necho hi\n").unwrap();
+        let mut s_rel_shebang = ObserverState::new(&cfg, priv_tmp.clone());
+        // Pass `base_dir = &cfg.out_dir` to ensure relative `#!` uses `tracee_cwd` (`rel_cwd`).
+        s_rel_shebang.observe_exec(
+            52,
+            52,
+            &cfg.out_dir,
+            Path::new("rel_shebang.sh"),
+            Some(&rel_cwd),
+            None,
+        );
+        let ObservedOutcome::Qualified {
+            tier: rel_tier,
+            external_deps: rel_deps,
+        } = s_rel_shebang.finish(0).0
+        else {
+            panic!("expected Tier2Observed for relative shebang interpreter");
+        };
+        assert_eq!(rel_tier, ObservedTier::Tier2Observed);
+        assert!(rel_deps.contains(&RawExternalObs::FileExists {
+            spec: ObservedPathSpec::Absolute(fs::canonicalize(&rel_interp).unwrap()),
+            local_path: fs::canonicalize(&rel_interp).unwrap(),
+        }));
+
+        // Missing `tracee_cwd` with relative `#!` interpreter must fail closed.
+        let mut s_rel_missing_cwd = ObserverState::new(&cfg, priv_tmp);
+        s_rel_missing_cwd.observe_exec(53, 53, Path::new("/"), &rel_script, None, None);
+        assert!(matches!(
+            s_rel_missing_cwd.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::TraceeMemoryReadFailed(_))
+        ));
+    }
+
+    #[test]
+    fn trailing_slash_and_dot_on_nofollow_symlinks_resolve_target() {
+        let td = tempfile::tempdir().unwrap();
+        let cfg = base_test_config(td.path());
+        fs::create_dir_all(&cfg.out_dir).unwrap();
+        let ext_dir = td.path().join("ext_target_dir");
+        fs::create_dir_all(&ext_dir).unwrap();
+        let canonical_ext_dir = fs::canonicalize(&ext_dir).unwrap();
+
+        let link_in_out = cfg.out_dir.join("link");
+        symlink(&ext_dir, &link_in_out).unwrap();
+
+        let priv_tmp = td.path().join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+
+        // `utimensat(AT_FDCWD, "<out_dir>/link/", ..., AT_SYMLINK_NOFOLLOW)` must resolve `link`
+        // and disqualify as `SideEffectOutsideOutDir`.
+        let mut s_mut = ObserverState::new(&cfg, priv_tmp.clone());
+        let trailing_slash = PathBuf::from(format!("{}/", link_in_out.display()));
+        s_mut.observe_path_op(
+            60,
+            60,
+            Path::new("/"),
+            &trailing_slash,
+            AccessKind::Mutation {
+                follow_symlinks: false,
+            },
+            false,
+            false,
+        );
+        assert!(matches!(
+            s_mut.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::SideEffectOutsideOutDir(_))
+        ));
+
+        // `lstat("<out_dir>/link/")` and `lstat("<out_dir>/link/.")` must resolve `link` and
+        // record external `DirExists` (not exempt inside `out_dir`).
+        for probe in [
+            PathBuf::from(format!("{}/", link_in_out.display())),
+            PathBuf::from(format!("{}/.", link_in_out.display())),
+        ] {
+            let mut s_lstat = ObserverState::new(&cfg, priv_tmp.clone());
+            s_lstat.observe_path_op(
+                61,
+                61,
+                Path::new("/"),
+                &probe,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: false,
+                },
+                true,
+                false,
+            );
+            let ObservedOutcome::Qualified { tier, external_deps } = s_lstat.finish(0).0 else {
+                panic!("expected Tier2Observed for lstat on {}, got disqualified", probe.display());
+            };
+            assert_eq!(tier, ObservedTier::Tier2Observed);
+            assert!(
+                external_deps.contains(&RawExternalObs::DirExists {
+                    spec: ObservedPathSpec::Absolute(canonical_ext_dir.clone()),
+                }),
+                "expected external DirExists for {}, got {external_deps:?}",
+                probe.display()
+            );
+        }
     }
 }

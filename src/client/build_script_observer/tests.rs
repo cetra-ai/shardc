@@ -1,7 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -26,29 +26,53 @@ fn probe_source() -> String {
         r#"
 const O_PATH: i32 = {o_path};
 const O_CLOEXEC: i32 = {o_cloexec};
+const O_RDONLY: i32 = {o_rdonly};
 const O_WRONLY: i32 = {o_wronly};
 const O_APPEND: i32 = {o_append};
+const O_DIRECTORY: i32 = {o_directory};
+const O_TMPFILE: i32 = {o_tmpfile};
+const AT_FDCWD: i32 = {at_fdcwd};
+const AT_SYMLINK_NOFOLLOW: i32 = {at_symlink_nofollow};
+const RESOLVE_BENEATH: u64 = {resolve_beneath};
+const AF_UNIX: i32 = {af_unix};
 const AF_INET: i32 = {af_inet};
 const AF_NETLINK: i32 = {af_netlink};
 const SOCK_STREAM: i32 = {sock_stream};
+const SOCK_DGRAM: i32 = {sock_dgram};
 const SOCK_RAW: i32 = {sock_raw};
 const NETLINK_ROUTE: i32 = {netlink_route};
 const SYS_IO_URING_SETUP: i64 = {sys_io_uring_setup};
 const SYS_CLONE: i64 = {sys_clone};
+const SYS_UTIMENSAT: i64 = {sys_utimensat};
+const SYS_OPENAT2: i64 = {sys_openat2};
+const SYS_SENDMSG: i64 = {sys_sendmsg};
+const SYS_SENDMMSG: i64 = {sys_sendmmsg};
 const CLONE_NEWUSER: usize = {clone_newuser};
 const SIGCHLD: usize = {sigchld};
 "#,
         o_path = libc::O_PATH,
         o_cloexec = libc::O_CLOEXEC,
+        o_rdonly = libc::O_RDONLY,
         o_wronly = libc::O_WRONLY,
         o_append = libc::O_APPEND,
+        o_directory = libc::O_DIRECTORY,
+        o_tmpfile = libc::O_TMPFILE,
+        at_fdcwd = libc::AT_FDCWD,
+        at_symlink_nofollow = libc::AT_SYMLINK_NOFOLLOW,
+        resolve_beneath = libc::RESOLVE_BENEATH,
+        af_unix = libc::AF_UNIX,
         af_inet = libc::AF_INET,
         af_netlink = libc::AF_NETLINK,
         sock_stream = libc::SOCK_STREAM,
+        sock_dgram = libc::SOCK_DGRAM,
         sock_raw = libc::SOCK_RAW,
         netlink_route = libc::NETLINK_ROUTE,
         sys_io_uring_setup = libc::SYS_io_uring_setup,
         sys_clone = libc::SYS_clone,
+        sys_utimensat = libc::SYS_utimensat,
+        sys_openat2 = libc::SYS_openat2,
+        sys_sendmsg = libc::SYS_sendmsg,
+        sys_sendmmsg = libc::SYS_sendmmsg,
         clone_newuser = libc::CLONE_NEWUSER as usize,
         sigchld = libc::SIGCHLD as usize,
     );
@@ -68,6 +92,50 @@ use std::time::Duration;
 struct Timespec {
     tv_sec: i64,
     tv_nsec: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SockaddrUn {
+    sun_family: u16,
+    sun_path: [u8; 108],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Iovec {
+    iov_base: u64,
+    iov_len: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Msghdr {
+    msg_name: u64,
+    msg_namelen: u32,
+    _pad0: u32,
+    msg_iov: u64,
+    msg_iovlen: u64,
+    msg_control: u64,
+    msg_controllen: u64,
+    msg_flags: i32,
+    _pad1: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Mmsghdr {
+    msg_hdr: Msghdr,
+    msg_len: u32,
+    _pad: u32,
 }
 
 unsafe extern "C" {
@@ -302,6 +370,93 @@ fn main() {
                 unsafe { _exit(0); }
             }
             unsafe { _exit(0); }
+        }
+        "utimensat_nofollow_path" => {
+            let c_path = cstr(&args[2]);
+            let times = [
+                Timespec { tv_sec: 1_700_000_000, tv_nsec: 0 },
+                Timespec { tv_sec: 1_700_000_000, tv_nsec: 0 },
+            ];
+            let _ = unsafe {
+                syscall(
+                    SYS_UTIMENSAT,
+                    AT_FDCWD,
+                    c_path.as_ptr(),
+                    times.as_ptr(),
+                    AT_SYMLINK_NOFOLLOW,
+                )
+            };
+        }
+        "openat2_resolve_beneath" => {
+            let c_dir = cstr(&args[2]);
+            let c_rel = cstr(&args[3]);
+            let dirfd = unsafe { open(c_dir.as_ptr(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
+            assert!(dirfd >= 0, "open dirfd failed");
+            let how = OpenHow {
+                flags: O_RDONLY as u64,
+                mode: 0,
+                resolve: RESOLVE_BENEATH,
+            };
+            let fd = unsafe {
+                syscall(
+                    SYS_OPENAT2,
+                    dirfd,
+                    c_rel.as_ptr(),
+                    &how as *const OpenHow,
+                    std::mem::size_of::<OpenHow>(),
+                )
+            };
+            if fd >= 0 {
+                unsafe { close(fd as i32); }
+            }
+            unsafe { close(dirfd); }
+        }
+        "unix_sendmsg" | "unix_sendmmsg" => {
+            let sock_bytes = args[2].as_bytes();
+            assert!(sock_bytes.len() < 108, "socket path too long");
+            let mut addr = SockaddrUn {
+                sun_family: AF_UNIX as u16,
+                sun_path: [0u8; 108],
+            };
+            addr.sun_path[..sock_bytes.len()].copy_from_slice(sock_bytes);
+            let namelen = (2 + sock_bytes.len() + 1) as u32;
+
+            let fd = unsafe { socket(AF_UNIX, SOCK_DGRAM, 0) };
+            assert!(fd >= 0, "socket(AF_UNIX, SOCK_DGRAM) failed");
+            let mut payload = [b'x'; 1];
+            let iov = Iovec {
+                iov_base: payload.as_mut_ptr() as u64,
+                iov_len: 1,
+            };
+            let msg = Msghdr {
+                msg_name: (&addr as *const SockaddrUn) as u64,
+                msg_namelen: namelen,
+                _pad0: 0,
+                msg_iov: (&iov as *const Iovec) as u64,
+                msg_iovlen: 1,
+                msg_control: 0,
+                msg_controllen: 0,
+                msg_flags: 0,
+                _pad1: 0,
+            };
+            if mode == "unix_sendmsg" {
+                let _ = unsafe { syscall(SYS_SENDMSG, fd, &msg as *const Msghdr, 0i32) };
+            } else {
+                let mut mmsg = Mmsghdr {
+                    msg_hdr: msg,
+                    msg_len: 0,
+                    _pad: 0,
+                };
+                let _ = unsafe { syscall(SYS_SENDMMSG, fd, &mut mmsg as *mut Mmsghdr, 1u32, 0i32) };
+            }
+            unsafe { close(fd); }
+        }
+        "open_rdonly_tmpfile" => {
+            let c_dir = cstr(&args[2]);
+            let fd = unsafe { open(c_dir.as_ptr(), O_RDONLY | O_TMPFILE | O_CLOEXEC, 0o600) };
+            if fd >= 0 {
+                unsafe { close(fd); }
+            }
         }
         other => panic!("unknown probe mode: {other}"),
     }
@@ -770,7 +925,7 @@ fn outer_path_positive_negative_and_child_path_override() {
     fs::copy(&tc.probe_bin, &pos_tool_path).expect("copy pos tool");
     fs::set_permissions(&pos_tool_path, fs::Permissions::from_mode(0o755)).expect("chmod pos tool");
 
-    let mod_tool_path = dir_c.join("my_mod_tool");
+    let mod_tool_path = dir_b.join("my_mod_tool");
     fs::copy(&tc.probe_bin, &mod_tool_path).expect("copy mod tool");
     fs::set_permissions(&mod_tool_path, fs::Permissions::from_mode(0o755)).expect("chmod mod tool");
     let canonical_mod_tool =
@@ -779,6 +934,7 @@ fn outer_path_positive_negative_and_child_path_override() {
     let mut cfg = base_config(tmp.path(), &tc.probe_bin);
     cfg.outer_path_entries = vec![dir_a.clone(), dir_b.clone()];
     let outer_path = format!("{}:{}", dir_a.display(), dir_b.display());
+    let child_path = format!("{}:{}:{}", dir_a.display(), dir_b.display(), dir_c.display());
 
     let run = run_probe(
         &cfg,
@@ -786,7 +942,7 @@ fn outer_path_positive_negative_and_child_path_override() {
         &[
             OsStr::new("my_pos_tool"),
             OsStr::new("my_missing_tool"),
-            dir_c.as_os_str(),
+            OsStr::new(&child_path),
             OsStr::new("my_mod_tool"),
         ],
         vec![(OsString::from("PATH"), OsString::from(outer_path))],
@@ -1045,5 +1201,114 @@ fn double_fork_grandchild_tracked_and_lingering_grandchild_disqualified() {
     assert!(
         elapsed < Duration::from_millis(1200),
         "lingering grandchild took too long to time out: {elapsed:?}"
+    );
+}
+
+#[test]
+fn trailing_slash_symlink_utimensat_and_lstat_do_not_bypass_out_dir() {
+    assert_supported();
+    let tc = toolchain();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ext_dir = tmp.path().join("ext_trailing_dir");
+    fs::create_dir_all(&ext_dir).expect("create ext_trailing_dir");
+    let canonical_ext_dir = fs::canonicalize(&ext_dir).unwrap_or_else(|_| ext_dir.clone());
+
+    let cfg = base_config(tmp.path(), &tc.probe_bin);
+    let out_link = cfg.out_dir.join("link");
+    symlink(&ext_dir, &out_link).expect("create out_dir/link -> ext_dir");
+
+    let link_slash = OsString::from(format!("{}/", out_link.display()));
+    let link_dot = OsString::from(format!("{}/.", out_link.display()));
+
+    let run_mut = run_probe(&cfg, "utimensat_nofollow_path", &[&link_slash], Vec::new());
+    assert!(
+        matches!(
+            run_mut.outcome,
+            ObservedOutcome::Disqualified(DisqualificationReason::SideEffectOutsideOutDir(_))
+        ),
+        "expected SideEffectOutsideOutDir for utimensat(<out_dir>/link/, AT_SYMLINK_NOFOLLOW), got {:?}",
+        run_mut.outcome
+    );
+
+    for probe_path in [&link_slash, &link_dot] {
+        let run_lstat = run_probe(&cfg, "lstat_path", &[probe_path], Vec::new());
+        assert_eq!(run_lstat.exit_code, 0);
+        match run_lstat.outcome {
+            ObservedOutcome::Qualified { tier, external_deps } => {
+                assert_eq!(tier, ObservedTier::Tier2Observed);
+                assert!(
+                    external_deps.contains(&RawExternalObs::DirExists {
+                        spec: ObservedPathSpec::Absolute(canonical_ext_dir.clone()),
+                    }),
+                    "expected external DirExists for {}, got {external_deps:?}",
+                    probe_path.to_string_lossy()
+                );
+            }
+            other => panic!(
+                "expected Tier2Observed for lstat({}), got {other:?}",
+                probe_path.to_string_lossy()
+            ),
+        }
+    }
+}
+
+#[test]
+fn openat2_sendmsg_sendmmsg_and_rdonly_tmpfile_disqualified() {
+    assert_supported();
+    let tc = toolchain();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ext_dir = tmp.path().join("ext_adv");
+    fs::create_dir_all(&ext_dir).expect("create ext_adv");
+    let ext_file = ext_dir.join("secret.txt");
+    fs::write(&ext_file, b"secret").expect("write ext_file");
+
+    let ext_sock = ext_dir.join("dgram.sock");
+    let _dgram = UnixDatagram::bind(&ext_sock).expect("bind dgram.sock");
+
+    let cfg = base_config(tmp.path(), &tc.probe_bin);
+
+    let run_openat2 = run_probe(
+        &cfg,
+        "openat2_resolve_beneath",
+        &[ext_dir.as_os_str(), OsStr::new("secret.txt")],
+        Vec::new(),
+    );
+    assert!(
+        matches!(
+            run_openat2.outcome,
+            ObservedOutcome::Disqualified(DisqualificationReason::UnsupportedSandboxOrAsyncIo(_))
+        ),
+        "expected UnsupportedSandboxOrAsyncIo for openat2 RESOLVE_BENEATH outside scratch, got {:?}",
+        run_openat2.outcome
+    );
+
+    let run_sendmsg = run_probe(&cfg, "unix_sendmsg", &[ext_sock.as_os_str()], Vec::new());
+    assert!(
+        matches!(
+            run_sendmsg.outcome,
+            ObservedOutcome::Disqualified(DisqualificationReason::ExternalSocketAccess(_))
+        ),
+        "expected ExternalSocketAccess for sendmsg to external Unix socket, got {:?}",
+        run_sendmsg.outcome
+    );
+
+    let run_sendmmsg = run_probe(&cfg, "unix_sendmmsg", &[ext_sock.as_os_str()], Vec::new());
+    assert!(
+        matches!(
+            run_sendmmsg.outcome,
+            ObservedOutcome::Disqualified(DisqualificationReason::ExternalSocketAccess(_))
+        ),
+        "expected ExternalSocketAccess for sendmmsg to external Unix socket, got {:?}",
+        run_sendmmsg.outcome
+    );
+
+    let run_tmpfile = run_probe(&cfg, "open_rdonly_tmpfile", &[ext_dir.as_os_str()], Vec::new());
+    assert!(
+        matches!(
+            run_tmpfile.outcome,
+            ObservedOutcome::Disqualified(DisqualificationReason::SideEffectOutsideOutDir(_))
+        ),
+        "expected SideEffectOutsideOutDir for open(O_RDONLY | O_TMPFILE) outside OUT_DIR, got {:?}",
+        run_tmpfile.outcome
     );
 }

@@ -72,9 +72,10 @@ pub(crate) fn run_observed(
 
     let (mut stdout_r, mut stdout_w) = create_cloexec_pipe(true, true)?;
     let (mut stderr_r, mut stderr_w) = create_cloexec_pipe(true, true)?;
-    let (mut wake_pipe_r, mut wake_pipe_w) = create_cloexec_pipe(false, true)?;
+    let (mut wake_pipe_r, wake_pipe_w_opt) = create_cloexec_pipe(false, true)?;
+    let wake_pipe_w = wake_pipe_w_opt.expect("wake_pipe_w open");
     // Set O_NONBLOCK on wake_pipe_w as well (matching pipe2(O_CLOEXEC | O_NONBLOCK)).
-    set_nonblocking(wake_pipe_w.as_ref().expect("wake_pipe_w open").as_raw_fd())?;
+    set_nonblocking(wake_pipe_w.as_raw_fd())?;
 
     let mut state = ObserverState::new(config, private_tmp_dir.clone());
     let private_tmp_dir_canonical = state.private_tmp_dir_canonical().map(Path::to_path_buf);
@@ -87,7 +88,6 @@ pub(crate) fn run_observed(
     let stderr_r_raw = stderr_r.as_ref().expect("stderr_r").as_raw_fd();
     let stderr_w_raw = stderr_w.as_ref().expect("stderr_w").as_raw_fd();
     let wake_pipe_r_raw = wake_pipe_r.as_ref().expect("wake_pipe_r").as_raw_fd();
-    let wake_pipe_w_raw = wake_pipe_w.as_ref().expect("wake_pipe_w").as_raw_fd();
 
     let mut t_spawn = Some(
         thread::Builder::new()
@@ -102,7 +102,7 @@ pub(crate) fn run_observed(
                     stderr_r_raw,
                     stderr_w_raw,
                     wake_pipe_r_raw,
-                    wake_pipe_w_raw,
+                    wake_pipe_w,
                 );
             })
             .context("spawn seccomp spawner thread")?,
@@ -272,7 +272,6 @@ pub(crate) fn run_observed(
                         if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
                             drain_wake_pipe(pfd.fd);
                             wake_pipe_r = None;
-                            wake_pipe_w = None;
 
                             let fork_res = bootstrap.take_fork_result().ok_or_else(|| {
                                 anyhow::anyhow!("spawner thread exited without reporting fork result")
@@ -364,31 +363,33 @@ pub(crate) fn run_observed(
         Ok(())
     })();
 
-    // Close supervisor-held descriptors cleanly before joining/reaping.
+    // 1. Drop listener_fd first so any blocked syscall in T_spawn/child returns ENOSYS.
     drop(listener_fd);
+    // 2. Join T_spawn BEFORE dropping shared pipe fds to prevent concurrent fd reuse races.
+    if let Some(h) = t_spawn.take() {
+        let _ = h.join();
+    }
+    // 3. Recover child_pid if T_spawn forked before WakePipe was drained.
+    if child_pid.is_none()
+        && let Some(Ok(pid)) = bootstrap.take_fork_result()
+    {
+        child_pid = Some(pid);
+    }
+    // 4. Drop remaining supervisor-held descriptors and reap direct child if still alive.
     drop(pidfd);
     drop(stdout_r);
     drop(stderr_r);
     drop(stdout_w);
     drop(stderr_w);
     drop(wake_pipe_r);
-    drop(wake_pipe_w);
 
-    if let Err(err) = loop_res {
-        if let Some(pid) = child_pid
-            && !direct_child_exited
-        {
-            let _ = reap_pid_blocking(pid);
-        }
-        if let Some(h) = t_spawn.take() {
-            let _ = h.join();
-        }
-        return Err(err);
+    if let Some(pid) = child_pid
+        && !direct_child_exited
+    {
+        let _ = reap_pid_blocking(pid);
     }
 
-    if let Some(h) = t_spawn.take() {
-        let _ = h.join();
-    }
+    loop_res?;
 
     let (outcome, mut stats) = state.finish(exit_code);
     stats.notifications_handled = notifications_handled;
@@ -420,23 +421,21 @@ fn run_startup_self_probe_inner() -> Result<(), String> {
     verify_kernel_notif_sizes().map_err(|e| format!("{e:#}"))?;
     let bpf_insns = build_observer_bpf_insns().map_err(|e| format!("{e:#}"))?;
 
-    let (mut wake_pipe_r, mut wake_pipe_w) =
-        create_cloexec_pipe(false, false).map_err(|e| format!("probe pipe2 failed: {e}"))?;
-    set_nonblocking(wake_pipe_r.as_ref().expect("wake_r").as_raw_fd())
-        .map_err(|e| format!("probe set_nonblocking failed: {e}"))?;
-    set_nonblocking(wake_pipe_w.as_ref().expect("wake_w").as_raw_fd())
+    let (mut wake_pipe_r, wake_pipe_w_opt) =
+        create_cloexec_pipe(false, true).map_err(|e| format!("probe pipe2 failed: {e}"))?;
+    let wake_pipe_w = wake_pipe_w_opt.expect("wake_w");
+    set_nonblocking(wake_pipe_w.as_raw_fd())
         .map_err(|e| format!("probe set_nonblocking failed: {e}"))?;
 
     let bootstrap = std::sync::Arc::new(BootstrapSync::new());
     let bootstrap_child = std::sync::Arc::clone(&bootstrap);
     let wake_r_raw = wake_pipe_r.as_ref().expect("wake_r").as_raw_fd();
-    let wake_w_raw = wake_pipe_w.as_ref().expect("wake_w").as_raw_fd();
 
     let mut t_spawn = Some(
         thread::Builder::new()
             .name("shardc-seccomp-probe".to_string())
             .spawn(move || {
-                spawner_thread_probe(bootstrap_child, bpf_insns, wake_r_raw, wake_w_raw);
+                spawner_thread_probe(bootstrap_child, bpf_insns, wake_r_raw, wake_pipe_w);
             })
             .map_err(|e| format!("spawn probe thread failed: {e}"))?,
     );
@@ -575,7 +574,6 @@ fn run_startup_self_probe_inner() -> Result<(), String> {
                     if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
                         drain_wake_pipe(pfd.fd);
                         wake_pipe_r = None;
-                        wake_pipe_w = None;
                         match bootstrap.take_fork_result() {
                             Some(Ok(pid)) => {
                                 child_pid = Some(pid);
@@ -640,19 +638,26 @@ fn run_startup_self_probe_inner() -> Result<(), String> {
         }
     }
 
-    // Dropping listener_fd aborts any stalled pending notif with ENOSYS so the child can exit.
+    // 1. Dropping listener_fd aborts any stalled pending notif with ENOSYS so T_spawn/child can exit.
     drop(listener_fd);
+    // 2. Join T_spawn BEFORE dropping shared pipe fds to prevent concurrent fd reuse races.
+    if let Some(h) = t_spawn.take() {
+        let _ = h.join();
+    }
+    // 3. Recover child_pid if T_spawn forked before WakePipe was drained.
+    if child_pid.is_none()
+        && let Some(Ok(pid)) = bootstrap.take_fork_result()
+    {
+        child_pid = Some(pid);
+    }
+    // 4. Drop remaining descriptors and reap probe child if still alive.
     drop(pidfd);
     drop(wake_pipe_r);
-    drop(wake_pipe_w);
 
     if let Some(pid) = child_pid
         && !child_exited
     {
         let _ = reap_pid_blocking(pid);
-    }
-    if let Some(h) = t_spawn.take() {
-        let _ = h.join();
     }
 
     if let Some(err) = probe_error {
@@ -836,7 +841,7 @@ struct SpawnerDropGuard {
     bootstrap: std::sync::Arc<BootstrapSync>,
     listener_published: bool,
     fork_published: bool,
-    wake_pipe_w: RawFd,
+    wake_pipe_w: OwnedFd,
 }
 
 impl Drop for SpawnerDropGuard {
@@ -850,7 +855,7 @@ impl Drop for SpawnerDropGuard {
             self.bootstrap.publish_fork_result(Err(io::Error::other(
                 "spawner thread panicked before reporting fork result",
             )));
-            signal_wake_pipe(self.wake_pipe_w);
+            signal_wake_pipe(self.wake_pipe_w.as_raw_fd());
         }
     }
 }
@@ -865,7 +870,7 @@ fn spawner_thread_exec(
     stderr_r: RawFd,
     stderr_w: RawFd,
     wake_pipe_r: RawFd,
-    wake_pipe_w: RawFd,
+    wake_pipe_w: OwnedFd,
 ) {
     let mut guard = SpawnerDropGuard {
         bootstrap: std::sync::Arc::clone(&bootstrap),
@@ -905,7 +910,7 @@ fn spawner_thread_exec(
         let err = io::Error::last_os_error();
         guard.fork_published = true;
         bootstrap.publish_fork_result(Err(err));
-        signal_wake_pipe(wake_pipe_w);
+        signal_wake_pipe(guard.wake_pipe_w.as_raw_fd());
         return;
     }
 
@@ -916,7 +921,7 @@ fn spawner_thread_exec(
             libc::close(stdout_r);
             libc::close(stderr_r);
             libc::close(wake_pipe_r);
-            libc::close(wake_pipe_w);
+            libc::close(guard.wake_pipe_w.as_raw_fd());
 
             if dup2_retry(stdout_w, libc::STDOUT_FILENO) < 0 {
                 libc::_exit(127);
@@ -944,14 +949,14 @@ fn spawner_thread_exec(
 
     guard.fork_published = true;
     bootstrap.publish_fork_result(Ok(pid));
-    signal_wake_pipe(wake_pipe_w);
+    signal_wake_pipe(guard.wake_pipe_w.as_raw_fd());
 }
 
 fn spawner_thread_probe(
     bootstrap: std::sync::Arc<BootstrapSync>,
     bpf_insns: Vec<libc::sock_filter>,
     wake_pipe_r: RawFd,
-    wake_pipe_w: RawFd,
+    wake_pipe_w: OwnedFd,
 ) {
     let mut guard = SpawnerDropGuard {
         bootstrap: std::sync::Arc::clone(&bootstrap),
@@ -983,7 +988,7 @@ fn spawner_thread_probe(
         let err = io::Error::last_os_error();
         guard.fork_published = true;
         bootstrap.publish_fork_result(Err(err));
-        signal_wake_pipe(wake_pipe_w);
+        signal_wake_pipe(guard.wake_pipe_w.as_raw_fd());
         return;
     }
 
@@ -992,7 +997,7 @@ fn spawner_thread_probe(
         unsafe {
             libc::close(listener_fd);
             libc::close(wake_pipe_r);
-            libc::close(wake_pipe_w);
+            libc::close(guard.wake_pipe_w.as_raw_fd());
 
             let mut stat_buf = [0u8; 256];
             libc::syscall(
@@ -1008,7 +1013,7 @@ fn spawner_thread_probe(
 
     guard.fork_published = true;
     bootstrap.publish_fork_result(Ok(pid));
-    signal_wake_pipe(wake_pipe_w);
+    signal_wake_pipe(guard.wake_pipe_w.as_raw_fd());
 }
 
 unsafe fn dup2_retry(oldfd: RawFd, newfd: RawFd) -> libc::c_int {
@@ -1186,15 +1191,21 @@ fn read_tracee_cwd(tid: u32) -> Option<PathBuf> {
     fs::read_link(format!("/proc/{tid}/cwd")).ok()
 }
 
+fn read_tracee_real_fd(tid: u32, fd: i32) -> Option<FdTargetKind> {
+    if fd < 0 {
+        None
+    } else {
+        fs::read_link(format!("/proc/{tid}/fd/{fd}"))
+            .ok()
+            .map(|p| classify_proc_fd_target(&p))
+    }
+}
+
 fn read_tracee_dirfd(tid: u32, dirfd: i32) -> Option<FdTargetKind> {
     if dirfd == libc::AT_FDCWD {
         read_tracee_cwd(tid).map(FdTargetKind::FilesystemPath)
-    } else if dirfd < 0 {
-        None
     } else {
-        fs::read_link(format!("/proc/{tid}/fd/{dirfd}"))
-            .ok()
-            .map(|p| classify_proc_fd_target(&p))
+        read_tracee_real_fd(tid, dirfd)
     }
 }
 
@@ -1338,6 +1349,7 @@ enum PathBaseKind {
 }
 
 enum ResolvedTraceePath {
+    NullEfaultNoOp,
     NonFilesystemPseudo,
     Path { base_dir: PathBuf, raw_path: PathBuf },
 }
@@ -1353,7 +1365,7 @@ fn read_tracee_path_with_base(
     } else if path_ptr == 0 {
         // Linux unconditionally returns -EFAULT on getname(NULL) without touching the
         // filesystem (e.g., Rust std's `statx(0, NULL, 0, STATX_ALL, NULL)` weak probe).
-        return Ok(ResolvedTraceePath::NonFilesystemPseudo);
+        return Ok(ResolvedTraceePath::NullEfaultNoOp);
     } else {
         read_tracee_cstr(tid, path_ptr, MAX_TRACEE_PATH_BYTES)
             .ok_or_else(|| format!("failed reading tracee path string at 0x{path_ptr:x}"))?
@@ -1438,7 +1450,7 @@ fn dispatch_single_path(
     }
 
     match resolved {
-        Ok(ResolvedTraceePath::NonFilesystemPseudo) => {}
+        Ok(ResolvedTraceePath::NullEfaultNoOp | ResolvedTraceePath::NonFilesystemPseudo) => {}
         Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => {
             state.observe_path_op(
                 tgid,
@@ -1570,7 +1582,9 @@ fn dispatch_fd_only(
     kind: AccessKind,
 ) {
     let tgid = read_tracee_tgid(tid).unwrap_or(tid);
-    let target = read_tracee_dirfd(tid, fd);
+    // Pure-fd syscalls (getdents*, fchmod, fchown, ftruncate, f*xattr, futimens/futimes)
+    // operate strictly on open fds, never AT_FDCWD.
+    let target = read_tracee_real_fd(tid, fd);
 
     if !validate_notif_or_discard(listener_fd, notif_id, state) {
         return;
@@ -1611,6 +1625,7 @@ fn dispatch_dual_path(
     }
 
     let (old_base, old_raw) = match old_res {
+        Ok(ResolvedTraceePath::NullEfaultNoOp) => return,
         Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => (base_dir, raw_path),
         Ok(ResolvedTraceePath::NonFilesystemPseudo) => {
             state.disqualify(DisqualificationReason::SideEffectOutsideOutDir(
@@ -1625,6 +1640,7 @@ fn dispatch_dual_path(
     };
 
     let (new_base, new_raw) = match new_res {
+        Ok(ResolvedTraceePath::NullEfaultNoOp) => return,
         Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => (base_dir, raw_path),
         Ok(ResolvedTraceePath::NonFilesystemPseudo) => {
             state.disqualify(DisqualificationReason::SideEffectOutsideOutDir(
@@ -2248,49 +2264,58 @@ fn handle_notification(
             let old_follow = (flags & libc::AT_SYMLINK_FOLLOW) != 0;
 
             let tgid = read_tracee_tgid(tid).unwrap_or(tid);
-            let old_bytes = read_tracee_cstr(tid, old_ptr, MAX_TRACEE_PATH_BYTES);
-            let old_resolved = old_bytes.ok_or_else(|| {
-                format!("failed reading oldpath in linkat at 0x{old_ptr:x}")
-            }).and_then(|bytes| {
-                if bytes.is_empty() && allow_empty {
-                    match read_tracee_dirfd(tid, olddirfd) {
-                        Some(FdTargetKind::NonFilesystemPseudo) => {
-                            Ok((ResolvedTraceePath::NonFilesystemPseudo, false))
-                        }
-                        Some(FdTargetKind::FilesystemPath(p)) => Ok((
-                            ResolvedTraceePath::Path {
-                                base_dir: PathBuf::from("/"),
-                                raw_path: p,
-                            },
-                            false,
-                        )),
-                        None => Err(format!(
-                            "failed reading /proc/{tid}/fd/{olddirfd} in linkat AT_EMPTY_PATH"
-                        )),
-                    }
-                } else {
-                    let base_dir = if bytes.starts_with(b"/") {
-                        PathBuf::from("/")
-                    } else {
-                        match read_tracee_dirfd(tid, olddirfd) {
-                            Some(FdTargetKind::NonFilesystemPseudo) => {
-                                return Ok((ResolvedTraceePath::NonFilesystemPseudo, old_follow));
+            let old_resolved = if old_ptr == 0 {
+                Ok((ResolvedTraceePath::NullEfaultNoOp, false))
+            } else {
+                let old_bytes = read_tracee_cstr(tid, old_ptr, MAX_TRACEE_PATH_BYTES);
+                old_bytes
+                    .ok_or_else(|| format!("failed reading oldpath in linkat at 0x{old_ptr:x}"))
+                    .and_then(|bytes| {
+                        if bytes.is_empty() && allow_empty {
+                            match read_tracee_dirfd(tid, olddirfd) {
+                                Some(FdTargetKind::NonFilesystemPseudo) => {
+                                    Ok((ResolvedTraceePath::NonFilesystemPseudo, false))
+                                }
+                                Some(FdTargetKind::FilesystemPath(p)) => Ok((
+                                    ResolvedTraceePath::Path {
+                                        base_dir: PathBuf::from("/"),
+                                        raw_path: p,
+                                    },
+                                    false,
+                                )),
+                                None => Err(format!(
+                                    "failed reading /proc/{tid}/fd/{olddirfd} in linkat AT_EMPTY_PATH"
+                                )),
                             }
-                            Some(FdTargetKind::FilesystemPath(p)) => p,
-                            None => {
-                                return Err(format!("failed reading /proc/{tid}/fd/{olddirfd}"));
-                            }
+                        } else {
+                            let base_dir = if bytes.starts_with(b"/") {
+                                PathBuf::from("/")
+                            } else {
+                                match read_tracee_dirfd(tid, olddirfd) {
+                                    Some(FdTargetKind::NonFilesystemPseudo) => {
+                                        return Ok((
+                                            ResolvedTraceePath::NonFilesystemPseudo,
+                                            old_follow,
+                                        ));
+                                    }
+                                    Some(FdTargetKind::FilesystemPath(p)) => p,
+                                    None => {
+                                        return Err(format!(
+                                            "failed reading /proc/{tid}/fd/{olddirfd}"
+                                        ));
+                                    }
+                                }
+                            };
+                            Ok((
+                                ResolvedTraceePath::Path {
+                                    base_dir,
+                                    raw_path: PathBuf::from(OsStr::from_bytes(&bytes)),
+                                },
+                                old_follow,
+                            ))
                         }
-                    };
-                    Ok((
-                        ResolvedTraceePath::Path {
-                            base_dir,
-                            raw_path: PathBuf::from(OsStr::from_bytes(&bytes)),
-                        },
-                        old_follow,
-                    ))
-                }
-            });
+                    })
+            };
             let new_res = read_tracee_path_with_base(
                 tid,
                 PathBaseKind::At {
@@ -2307,6 +2332,7 @@ fn handle_notification(
             }
 
             let (old_base, old_raw, effective_old_follow) = match old_resolved {
+                Ok((ResolvedTraceePath::NullEfaultNoOp, _)) => return,
                 Ok((ResolvedTraceePath::Path { base_dir, raw_path }, follow)) => {
                     (base_dir, raw_path, follow)
                 }
@@ -2322,6 +2348,7 @@ fn handle_notification(
                 }
             };
             let (new_base, new_raw) = match new_res {
+                Ok(ResolvedTraceePath::NullEfaultNoOp) => return,
                 Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => (base_dir, raw_path),
                 Ok(ResolvedTraceePath::NonFilesystemPseudo) => {
                     state.disqualify(DisqualificationReason::SideEffectOutsideOutDir(
@@ -2372,18 +2399,21 @@ fn handle_notification(
         libc::SYS_execve => {
             let tgid = read_tracee_tgid(tid).unwrap_or(tid);
             let path_res = read_tracee_path_with_base(tid, PathBaseKind::Cwd, args[0], false);
+            let tracee_cwd = read_tracee_cwd(tid);
             let child_path_env = read_tracee_path_env(tid, args[2]);
 
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
                 return;
             }
             match path_res {
+                Ok(ResolvedTraceePath::NullEfaultNoOp) => {}
                 Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => {
                     state.observe_exec(
                         tgid,
                         tid,
                         &base_dir,
                         &raw_path,
+                        tracee_cwd.as_deref(),
                         child_path_env.as_deref(),
                     );
                 }
@@ -2410,18 +2440,21 @@ fn handle_notification(
                 args[1],
                 false,
             );
+            let tracee_cwd = read_tracee_cwd(tid);
             let child_path_env = read_tracee_path_env(tid, args[3]);
 
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
                 return;
             }
             match path_res {
+                Ok(ResolvedTraceePath::NullEfaultNoOp) => {}
                 Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => {
                     state.observe_exec(
                         tgid,
                         tid,
                         &base_dir,
                         &raw_path,
+                        tracee_cwd.as_deref(),
                         child_path_env.as_deref(),
                     );
                 }
