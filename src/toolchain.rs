@@ -500,14 +500,24 @@ pub fn verify_lld_link_supports_vfsoverlay_within_5s(bin: &Path) -> bool {
         &["/help"]
     };
 
-    let Ok(mut child) = Command::new(bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    else {
-        return false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut child = loop {
+        match Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => break child,
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return false,
+        }
     };
 
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
@@ -518,7 +528,6 @@ pub fn verify_lld_link_supports_vfsoverlay_within_5s(bin: &Path) -> bool {
     let stdout_handle = spawn_bounded_pipe_reader(stdout);
     let stderr_handle = spawn_bounded_pipe_reader(stderr);
 
-    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -3677,12 +3686,7 @@ esac
     fn verify_lld_link_supports_vfsoverlay_accepts_help_and_rejects_old_or_failing_bin() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let dir = tempfile::TempDir::new().unwrap();
-        let write_script = |path: &Path, body: &str, mode: u32| {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-        };
+        let dir = tempfile::tempdir().unwrap();
 
         // Missing path -> false.
         assert!(!verify_lld_link_supports_vfsoverlay_within_5s(
@@ -3691,15 +3695,16 @@ esac
 
         // Non-executable file -> false.
         let non_exec = dir.path().join("non-exec-lld-link");
-        write_script(&non_exec, "#!/bin/sh\necho '/vfsoverlay:<value>'\n", 0o644);
+        std::fs::write(&non_exec, "#!/bin/sh\necho '/vfsoverlay:<value>'\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(!verify_lld_link_supports_vfsoverlay_within_5s(&non_exec));
 
         // Executable lld-link printing /vfsoverlay on /help -> true.
         let good_lld_link = dir.path().join("bin").join("lld-link");
-        write_script(
+        std::fs::create_dir_all(good_lld_link.parent().unwrap()).unwrap();
+        write_exec_script_via_child(
             &good_lld_link,
             "#!/bin/sh\nif [ \"$1\" = \"/help\" ]; then\n  echo '  /vfsoverlay:<value>  Overlay the vfs'\n  exit 0\nfi\nexit 1\n",
-            0o755,
         );
         assert!(verify_lld_link_supports_vfsoverlay_within_5s(&good_lld_link));
 
@@ -3712,28 +3717,26 @@ esac
             .join(host)
             .join("bin")
             .join("rust-lld");
-        write_script(
+        std::fs::create_dir_all(good_rust_lld.parent().unwrap()).unwrap();
+        write_exec_script_via_child(
             &good_rust_lld,
             "#!/bin/sh\nif [ \"$1\" = \"-flavor\" ] && [ \"$2\" = \"link\" ] && [ \"$3\" = \"/help\" ]; then\n  echo '  /VFSOVERLAY:<value>' >&2\n  exit 0\nfi\nexit 1\n",
-            0o755,
         );
         assert!(verify_lld_link_supports_vfsoverlay_within_5s(&good_rust_lld));
 
         // Old lld-link without /vfsoverlay -> false.
         let old_lld_link = dir.path().join("old-lld-link");
-        write_script(
+        write_exec_script_via_child(
             &old_lld_link,
             "#!/bin/sh\necho '  /nologo  Suppress banner'\nexit 0\n",
-            0o755,
         );
         assert!(!verify_lld_link_supports_vfsoverlay_within_5s(&old_lld_link));
 
         // Failing lld-link (non-zero exit even if /vfsoverlay is printed) -> false.
         let failing_lld_link = dir.path().join("failing-lld-link");
-        write_script(
+        write_exec_script_via_child(
             &failing_lld_link,
             "#!/bin/sh\necho '/vfsoverlay:<value>'\nexit 1\n",
-            0o755,
         );
         assert!(!verify_lld_link_supports_vfsoverlay_within_5s(
             &failing_lld_link
@@ -3747,10 +3750,10 @@ esac
             .join(host)
             .join("bin")
             .join("rust-lld");
-        write_script(
+        std::fs::create_dir_all(old_rust_lld.parent().unwrap()).unwrap();
+        write_exec_script_via_child(
             &old_rust_lld,
             "#!/bin/sh\necho 'no vfs overlay'\nexit 0\n",
-            0o755,
         );
         assert_eq!(
             probe_lld_bins_with_system_candidates(

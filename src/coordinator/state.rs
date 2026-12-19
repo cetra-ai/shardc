@@ -19480,7 +19480,7 @@ mod tests {
                         max_concurrent_jobs: 4,
                         toolchains: vec![tc],
                         glibc_version: None,
-                        auto_install_toolchains: false,
+                        auto_install_toolchains: true,
                         speed_score: 1.0,
                         rtt_ms: 0.0,
                         supports_tree_bundles: true,
@@ -19515,5 +19515,61 @@ mod tests {
             .collect();
         assert!(msvc_flags.contains(&true));
         assert!(msvc_flags.contains(&false));
+
+        // 3. worker_eligible_for_auto_install and worker_eligible_for_auto_install_spec require
+        //    supports_msvc_lld_linking for LinkMode::ClientVirtualSysroot targeting x86_64-pc-windows-msvc.
+        let access = DispatchAccess {
+            allowed_pools: None,
+            require_sandboxed: false,
+            require_microvm: false,
+            allow_auto_install: true,
+            auto_install_daily_limit: None,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+        let req = crate::proto::ExecuteRequest {
+            rustc_release: "1.99.0-nightly".to_string(),
+            rustc_commit_hash: "abcdef1234567890".to_string(),
+            rustc_commit_date: "2026-10-01".to_string(),
+            host_triple: "x86_64-pc-windows-msvc".to_string(),
+            llvm_version: "21.1".to_string(),
+            target_triple: "x86_64-pc-windows-msvc".to_string(),
+            link_mode: crate::proto::LinkMode::ClientVirtualSysroot as i32,
+            ..Default::default()
+        };
+        let spec = RustWaiterSpec {
+            rustc_release: req.rustc_release.clone(),
+            rustc_commit_hash: req.rustc_commit_hash.clone(),
+            rustc_commit_date: req.rustc_commit_date.clone(),
+            rustup_toolchain_hint: None,
+            host_triple: req.host_triple.clone(),
+            llvm_version: req.llvm_version.clone(),
+            target_triple: req.target_triple.clone(),
+            min_worker_glibc: None,
+            max_worker_glibc: None,
+            link_mode: req.link_mode,
+            needs_glibc: false,
+            requires_host_abi: false,
+            requires_tree_bundles: true,
+            requires_manifest_dir_mount: false,
+            requires_out_dir_mount: false,
+            requires_workspace_layout: false,
+            requires_ws_manifest: false,
+            requires_real_ws_manifest: false,
+            require_cranelift: false,
+            require_darwin_dsymutil: false,
+            require_clippy: false,
+            require_rustdoc: false,
+            min_job_memory_bytes: 0,
+            prefer_high_memory: false,
+        };
+        let inner = state.inner.lock().unwrap();
+        let w_gnu = inner.workers.get("w-gnu-only").unwrap();
+        let w_msvc = inner.workers.get("w-msvc-lld").unwrap();
+        assert!(!worker_eligible_for_auto_install(w_gnu, &req, &access));
+        assert!(worker_eligible_for_auto_install(w_msvc, &req, &access));
+        assert!(!worker_eligible_for_auto_install_spec(w_gnu, &spec, &access));
+        assert!(worker_eligible_for_auto_install_spec(w_msvc, &spec, &access));
     }
 }

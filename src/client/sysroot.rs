@@ -47,13 +47,15 @@ pub struct SysrootMetadata {
     /// Linux-only: whether `crt1.o` non-PIE CRT objects are present.
     #[serde(default)]
     pub has_non_pie_crt: bool,
-    /// Darwin-only: macOS SDK version (e.g. `"14.5"`). `None` for Linux.
+    /// Darwin and WindowsMsvc: SDK version (e.g. `"14.5"` for Darwin, `"10.0.26100.0"` for WindowsMsvc).
+    /// `None` for Linux.
     #[serde(default)]
     pub sdk_version: Option<String>,
-    /// Darwin-only: minimum macOS deployment version (e.g. `"13.0"`). `None` for Linux.
+    /// Darwin-only: minimum macOS deployment version (e.g. `"13.0"`). `None` for Linux/WindowsMsvc.
     #[serde(default)]
     pub min_macos_version: Option<String>,
-    /// Darwin-only: Mach-O architecture (e.g. `"arm64"`). `None` for Linux.
+    /// Darwin and WindowsMsvc: target architecture (e.g. `"arm64"` for Darwin, `"x64"` for WindowsMsvc).
+    /// `None` for Linux.
     #[serde(default)]
     pub arch: Option<String>,
     /// Ordered external library subdirs inside the sysroot (`ext/0`, `ext/1`, ...).
