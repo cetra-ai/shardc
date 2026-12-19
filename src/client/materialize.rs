@@ -129,7 +129,7 @@ pub(crate) fn reflink_or_copy_to_dest_atomic(
             return Ok(true);
         }
 
-        let err = io::Error::last_os_error();
+        let err = std::io::Error::last_os_error();
         if matches!(
             err.raw_os_error(),
             Some(

@@ -271,7 +271,7 @@ pub fn file_identity_from_file(file: &File) -> io::Result<FileIdentity> {
         // SAFETY: `file.as_raw_handle()` is valid for the duration of the call and `info` is stack-allocated.
         unsafe {
             let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
-            let handle = file.as_raw_handle() as HANDLE;
+            let handle = file.as_raw_handle();
             let ok = GetFileInformationByHandle(handle, &mut info);
             if ok == 0 {
                 return Err(io::Error::last_os_error());

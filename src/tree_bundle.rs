@@ -1506,6 +1506,7 @@ mod tests {
 
         let decoded = decode_tree_bundle(&packed.bytes, MAX_TREE_BUNDLE_EXTRACT_BYTES).unwrap();
         let rels: Vec<&str> = decoded.iter().map(|e| e.rel_path.as_str()).collect();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut expected_rels = vec![
             "Cargo.toml",
             "README.md",
@@ -1840,6 +1841,7 @@ mod tests {
             .unwrap();
         let decoded_off = decode_tree_bundle(&packed_off.bytes, MAX_TREE_BUNDLE_EXTRACT_BYTES).unwrap();
         let rels_off: Vec<&str> = decoded_off.iter().map(|e| e.rel_path.as_str()).collect();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut expected_off = vec![
             "CMakeFiles/a.o",
             "CMakeFiles/meta.txt",

@@ -12,7 +12,7 @@ use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, PipeMode, ServerOptions,
 };
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HLOCAL, LocalFree};
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, LocalFree};
 #[cfg(windows)]
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -263,7 +263,7 @@ impl Drop for OwnedSecurityDescriptor {
         if !self.ptr.is_null() {
             // SAFETY: `self.ptr` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
             unsafe {
-                LocalFree(self.ptr as HLOCAL);
+                LocalFree(self.ptr);
             }
         }
     }
@@ -342,11 +342,18 @@ impl IpcListener {
             if self.next_server.is_none() {
                 self.next_server = Some(create_pipe_server(&self.pipe_name, &self.sddl_wide, false)?);
             }
-            self.next_server
+            if let Err(e) = self
+                .next_server
                 .as_ref()
                 .expect("pipe instance present")
                 .connect()
-                .await?;
+                .await
+            {
+                drop(self.next_server.take());
+                self.next_server =
+                    create_pipe_server(&self.pipe_name, &self.sddl_wide, false).ok();
+                return Err(e);
+            }
             let connected = self.next_server.take().expect("pipe instance present");
             let replacement = create_pipe_server(&self.pipe_name, &self.sddl_wide, false)?;
             self.next_server = Some(replacement);
@@ -374,7 +381,8 @@ pub fn is_not_running_io_err(err: &io::Error) -> bool {
 
 pub fn daemon_autostart_lock_path(addr: &Path, fallback_lock_dir: &Path) -> PathBuf {
     if cfg!(windows) || is_windows_named_pipe_path(addr) {
-        let hex = blake3::hash(addr.as_os_str().as_encoded_bytes()).to_hex();
+        let normalized = addr.to_string_lossy().to_ascii_lowercase();
+        let hex = blake3::hash(normalized.as_bytes()).to_hex();
         fallback_lock_dir.join(format!("daemon-{}.lock", &hex[..16]))
     } else {
         let parent = addr
@@ -512,6 +520,10 @@ mod tests {
         let fname = lock.file_name().unwrap().to_str().unwrap();
         assert!(fname.starts_with("daemon-"));
         assert!(fname.ends_with(".lock"));
+        assert_eq!(
+            daemon_autostart_lock_path(Path::new(r"\\.\pipe\shardc-Foo"), fallback),
+            daemon_autostart_lock_path(Path::new(r"\\.\PIPE\SHARDC-FOO"), fallback),
+        );
 
         #[cfg(unix)]
         {
