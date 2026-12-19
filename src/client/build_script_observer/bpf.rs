@@ -1,5 +1,4 @@
 #![cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-#![allow(dead_code)] // Temporary until Phase 3 wires `supervisor.rs`.
 
 use std::os::fd::RawFd;
 

@@ -123,37 +123,45 @@ mod tests {
     fn probe_and_run_compile_under_d_warnings() {
         let status = probe_observer_support();
         #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-        assert_eq!(
-            status,
-            ObserverSupportStatus::Unavailable("not yet wired".to_string())
+        assert!(
+            matches!(
+                status,
+                ObserverSupportStatus::Supported | ObserverSupportStatus::Unavailable(_)
+            ),
+            "unexpected Linux probe status: {status:?}"
         );
         #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
         assert_eq!(status, ObserverSupportStatus::UnsupportedPlatform);
 
-        let config = ObserverConfig {
-            manifest_dir: PathBuf::from("/tmp/manifest"),
-            out_dir: PathBuf::from("/tmp/out"),
-            private_tmp_parent: PathBuf::from("/tmp/private"),
-            real_binary_path: PathBuf::from("/tmp/build-script-build.shardc-real"),
-            rustc_sysroot: None,
-            cargo_host_target_lib_dirs: Vec::new(),
-            relocatable_dep_roots: Vec::new(),
-            shardc_readonly_paths: Vec::new(),
-            shardc_rw_dirs: Vec::new(),
-            shardc_staging_dir: None,
-            daemon_socket_path: None,
-            daemon_socket_parent_dir: None,
-            outer_path_entries: Vec::new(),
-            allow_tier2: true,
-        };
-        let cmd = ObservedCommand {
-            program: config.real_binary_path.clone(),
-            args: Vec::new(),
-            current_dir: config.manifest_dir.clone(),
-            env: Vec::new(),
-        };
+        let _run_fn: fn(&ObserverConfig, &ObservedCommand) -> anyhow::Result<ObservedRun> =
+            run_observed;
 
-        let err = run_observed(&config, &cmd).expect_err("placeholder run_observed should error");
-        assert!(!err.to_string().is_empty());
+        #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        {
+            let config = ObserverConfig {
+                manifest_dir: PathBuf::from("/tmp/manifest"),
+                out_dir: PathBuf::from("/tmp/out"),
+                private_tmp_parent: PathBuf::from("/tmp/private"),
+                real_binary_path: PathBuf::from("/tmp/build-script-build.shardc-real"),
+                rustc_sysroot: None,
+                cargo_host_target_lib_dirs: Vec::new(),
+                relocatable_dep_roots: Vec::new(),
+                shardc_readonly_paths: Vec::new(),
+                shardc_rw_dirs: Vec::new(),
+                shardc_staging_dir: None,
+                daemon_socket_path: None,
+                daemon_socket_parent_dir: None,
+                outer_path_entries: Vec::new(),
+                allow_tier2: true,
+            };
+            let cmd = ObservedCommand {
+                program: config.real_binary_path.clone(),
+                args: Vec::new(),
+                current_dir: config.manifest_dir.clone(),
+                env: Vec::new(),
+            };
+            let err = run_observed(&config, &cmd).expect_err("non-Linux run_observed should error");
+            assert!(!err.to_string().is_empty());
+        }
     }
 }
