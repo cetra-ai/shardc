@@ -1474,7 +1474,10 @@ pub async fn plan_local_hydration(
                                 dag_store.load_rmeta_pair(&entry.digest).ok().flatten();
                             (rmeta_pair, None, entry.filename.clone())
                         }
-                        ArtifactKind::So | ArtifactKind::Dylib | ArtifactKind::Other => {
+                        ArtifactKind::So
+                        | ArtifactKind::Dylib
+                        | ArtifactKind::Dll
+                        | ArtifactKind::Other => {
                             (None, None, entry.filename.clone())
                         }
                     }

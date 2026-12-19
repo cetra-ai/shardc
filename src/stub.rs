@@ -9,7 +9,7 @@ use crate::cas::CasStore;
 pub const STUB_MAGIC: &[u8; 8] = b"MRSTUB01";
 /// Fixed byte length of every canonical `MRSTUB01` stub file on disk:
 /// - `[0..8]`   : magic `b"MRSTUB01"` (8 bytes)
-/// - `[8]`      : `artifact_kind` u8 (`0=Other, 1=Rlib, 2=Rmeta, 3=So, 4=Dylib`)
+/// - `[8]`      : `artifact_kind` u8 (`0=Other, 1=Rlib, 2=Rmeta, 3=So, 4=Dylib, 5=Dll`)
 /// - `[9]`      : `is_executable` u8 (`0` or `1`)
 /// - `[10]`     : `has_linked_glibc` u8 (`0` or `1`)
 /// - `[11]`     : `reserved` u8 (must be `0`)
@@ -28,6 +28,7 @@ pub enum StubArtifactKind {
     Rmeta = 2,
     So = 3,
     Dylib = 4,
+    Dll = 5,
 }
 
 impl StubArtifactKind {
@@ -38,6 +39,7 @@ impl StubArtifactKind {
             Some("rmeta") => Self::Rmeta,
             Some("so") => Self::So,
             Some("dylib") => Self::Dylib,
+            Some(ext) if ext.eq_ignore_ascii_case("dll") => Self::Dll,
             _ => Self::Other,
         }
     }
@@ -50,6 +52,7 @@ impl StubArtifactKind {
             2 => Ok(Self::Rmeta),
             3 => Ok(Self::So),
             4 => Ok(Self::Dylib),
+            5 => Ok(Self::Dll),
             _ => anyhow::bail!("invalid MRSTUB01 artifact_kind tag: {tag}"),
         }
     }
@@ -694,7 +697,16 @@ mod tests {
             StubArtifactKind::Rmeta,
             StubArtifactKind::So,
             StubArtifactKind::Dylib,
+            StubArtifactKind::Dll,
         ];
+        assert_eq!(
+            StubArtifactKind::from_path(Path::new("proc_macro.dll")),
+            StubArtifactKind::Dll
+        );
+        assert_eq!(
+            StubArtifactKind::from_path(Path::new("PROC_MACRO.DLL")),
+            StubArtifactKind::Dll
+        );
 
         for kind in kinds {
             for is_executable in [false, true] {

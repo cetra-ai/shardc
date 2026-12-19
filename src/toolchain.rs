@@ -247,6 +247,92 @@ pub fn is_self_contained_wasm_target(target_triple: &str) -> bool {
     target_triple == "wasm32-unknown-unknown"
 }
 
+/// Returns `true` iff `target_triple` is a Windows MSVC target (e.g. `x86_64-pc-windows-msvc`).
+pub fn is_windows_msvc_target(target_triple: &str) -> bool {
+    target_triple.ends_with("-windows-msvc")
+}
+
+/// Returns the default target triple for native hosts where Cargo omits `--target` and
+/// target-specific classification rules apply (macOS arm64, Windows x86_64 MSVC).
+pub fn native_host_default_target_triple() -> Option<&'static str> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("aarch64-apple-darwin")
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some("x86_64-pc-windows-msvc")
+    } else {
+        None
+    }
+}
+
+/// Returns `true` iff `path`'s basename (after stripping `.exe` case-insensitively)
+/// matches `expected` ASCII case-insensitively.
+pub fn driver_basename_matches(path: &Path, expected: &str) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| crate::platform::strip_exe_suffix(n).eq_ignore_ascii_case(expected))
+}
+
+/// Returns the ordered expected candidate filenames for `-l static[+verbatim]=<name>` on `target_triple`.
+/// Returns an empty Vec if `name` fails `is_safe_filename`.
+pub fn static_lib_candidate_filenames(
+    name: &str,
+    is_verbatim: bool,
+    target_triple: &str,
+) -> Vec<String> {
+    if !is_safe_filename(name) {
+        return Vec::new();
+    }
+    if is_verbatim {
+        return vec![name.to_string()];
+    }
+    if is_windows_msvc_target(target_triple) {
+        let primary = if name.len() >= 4
+            && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".lib")
+        {
+            name.to_string()
+        } else {
+            format!("{name}.lib")
+        };
+        vec![primary, format!("lib{name}.a")]
+    } else {
+        vec![format!("lib{name}.a")]
+    }
+}
+
+/// Resolves a `-l static[+verbatim]=<name>` library inside `dir` for `target_triple`.
+/// Checks candidates in precedence order (`static_lib_candidate_filenames`):
+/// - Fast path: `dir.join(&cand).is_file()` returns `Some(cand)`.
+/// - On `windows-msvc` only: deterministic ASCII case-insensitive `read_dir` scan checking
+///   `entry.path().is_file()` (picking lexicographically smallest matching UTF-8 filename).
+pub fn find_static_lib_in_dir(
+    dir: &Path,
+    name: &str,
+    is_verbatim: bool,
+    target_triple: &str,
+) -> Option<String> {
+    let candidates = static_lib_candidate_filenames(name, is_verbatim, target_triple);
+    let allow_ci = is_windows_msvc_target(target_triple);
+    for cand in candidates {
+        if dir.join(&cand).is_file() {
+            return Some(cand);
+        }
+        if allow_ci && let Ok(rd) = std::fs::read_dir(dir) {
+            let mut matches: Vec<String> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let fname = e.file_name().to_str()?.to_string();
+                    (fname.eq_ignore_ascii_case(&cand) && e.path().is_file()).then_some(fname)
+                })
+                .collect();
+            matches.sort();
+            if let Some(first) = matches.into_iter().next() {
+                return Some(first);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) const DEFAULT_DARWIN_DSYMUTIL_NAMES: &[&str] = &[
     "dsymutil",
     "llvm-dsymutil",
@@ -3192,5 +3278,112 @@ esac
         );
         assert!(list[0].info.rustdoc_supported);
         assert_eq!(list[0].rustdoc_bin, Some(rustdoc_path));
+    }
+
+    #[test]
+    fn find_static_lib_in_dir_resolves_msvc_lib_fallback_a_verbatim_and_case_insensitive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+
+        // Unsafe names produce no candidates and never resolve.
+        assert!(static_lib_candidate_filenames("", false, "x86_64-pc-windows-msvc").is_empty());
+        assert!(static_lib_candidate_filenames("..", false, "x86_64-pc-windows-msvc").is_empty());
+        assert!(static_lib_candidate_filenames("a/b", false, "x86_64-pc-windows-msvc").is_empty());
+        assert!(
+            static_lib_candidate_filenames("a\\b", false, "x86_64-pc-windows-msvc").is_empty()
+        );
+
+        assert!(is_windows_msvc_target("x86_64-pc-windows-msvc"));
+        assert!(is_windows_msvc_target("aarch64-pc-windows-msvc"));
+        assert!(!is_windows_msvc_target("x86_64-pc-windows-gnu"));
+        assert!(!is_windows_msvc_target("x86_64-unknown-linux-gnu"));
+
+        assert_eq!(
+            static_lib_candidate_filenames("foo", false, "x86_64-pc-windows-msvc"),
+            vec!["foo.lib", "libfoo.a"]
+        );
+        assert_eq!(
+            static_lib_candidate_filenames("foo.LIB", false, "x86_64-pc-windows-msvc"),
+            vec!["foo.LIB", "libfoo.LIB.a"]
+        );
+        assert_eq!(
+            static_lib_candidate_filenames("foo", false, "x86_64-unknown-linux-gnu"),
+            vec!["libfoo.a"]
+        );
+        assert_eq!(
+            static_lib_candidate_filenames("custom.obj", true, "x86_64-pc-windows-msvc"),
+            vec!["custom.obj"]
+        );
+
+        // Directories named `dirlib.lib` are ignored.
+        std::fs::create_dir(dir.join("dirlib.lib")).unwrap();
+        assert_eq!(
+            find_static_lib_in_dir(dir, "dirlib", false, "x86_64-pc-windows-msvc"),
+            None
+        );
+
+        // Precedence on windows-msvc: `<name>.lib` wins over `lib<name>.a`.
+        std::fs::write(dir.join("libpref.a"), b"a").unwrap();
+        assert_eq!(
+            find_static_lib_in_dir(dir, "pref", false, "x86_64-pc-windows-msvc").as_deref(),
+            Some("libpref.a")
+        );
+        std::fs::write(dir.join("pref.lib"), b"lib").unwrap();
+        assert_eq!(
+            find_static_lib_in_dir(dir, "pref", false, "x86_64-pc-windows-msvc").as_deref(),
+            Some("pref.lib")
+        );
+
+        // Non-msvc ignores `.lib` and requires exact case `lib<name>.a`.
+        std::fs::write(dir.join("onlylib.lib"), b"lib").unwrap();
+        assert_eq!(
+            find_static_lib_in_dir(dir, "onlylib", false, "x86_64-unknown-linux-gnu"),
+            None
+        );
+        std::fs::write(dir.join("LIBUPPER.A"), b"a").unwrap();
+        assert_eq!(
+            find_static_lib_in_dir(dir, "upper", false, "x86_64-unknown-linux-gnu"),
+            None
+        );
+
+        // Case-insensitive lookup on windows-msvc finds uppercase `.LIB` (and verbatim).
+        std::fs::write(dir.join("MYWIN.LIB"), b"win").unwrap();
+        assert_eq!(
+            find_static_lib_in_dir(dir, "mywin", false, "x86_64-pc-windows-msvc").as_deref(),
+            Some("MYWIN.LIB")
+        );
+        assert_eq!(
+            find_static_lib_in_dir(dir, "mywin.lib", true, "x86_64-pc-windows-msvc").as_deref(),
+            Some("MYWIN.LIB")
+        );
+        assert_eq!(
+            find_static_lib_in_dir(dir, "mywin.lib", true, "x86_64-unknown-linux-gnu"),
+            None
+        );
+
+        // Verbatim exact match on non-msvc works.
+        std::fs::write(dir.join("exact.a"), b"exact").unwrap();
+        assert_eq!(
+            find_static_lib_in_dir(dir, "exact.a", true, "x86_64-unknown-linux-gnu").as_deref(),
+            Some("exact.a")
+        );
+    }
+
+    #[test]
+    fn driver_basename_matches_strips_exe_case_insensitively() {
+        assert!(driver_basename_matches(Path::new("/usr/bin/rustc"), "rustc"));
+        assert!(driver_basename_matches(Path::new("/usr/bin/rustc.exe"), "rustc"));
+        assert!(driver_basename_matches(Path::new("RUSTC.EXE"), "rustc"));
+        assert!(driver_basename_matches(
+            Path::new("clippy-driver.ExE"),
+            "clippy-driver"
+        ));
+        assert!(driver_basename_matches(
+            Path::new("/toolchains/bin/rustdoc.exe"),
+            "rustdoc"
+        ));
+        assert!(!driver_basename_matches(Path::new("rustc.dll"), "rustc"));
+        assert!(!driver_basename_matches(Path::new("cargo.exe"), "rustc"));
+        assert!(!driver_basename_matches(Path::new(""), "rustc"));
     }
 }

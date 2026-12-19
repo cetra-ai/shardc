@@ -20,22 +20,28 @@ pub enum ArtifactKind {
     Rlib,
     So,
     Dylib,
+    Dll,
     Other,
 }
 
 impl ArtifactKind {
     pub fn from_path(path: &Path) -> Self {
         match path.extension().and_then(|e| e.to_str()) {
-            Some("rmeta") => Self::Rmeta,
-            Some("rlib") => Self::Rlib,
-            Some("so") => Self::So,
-            Some("dylib") => Self::Dylib,
+            Some(ext) if ext.eq_ignore_ascii_case("rmeta") => Self::Rmeta,
+            Some(ext) if ext.eq_ignore_ascii_case("rlib") => Self::Rlib,
+            Some(ext) if ext.eq_ignore_ascii_case("so") => Self::So,
+            Some(ext) if ext.eq_ignore_ascii_case("dylib") => Self::Dylib,
+            Some(ext) if ext.eq_ignore_ascii_case("dll") => Self::Dll,
             _ => Self::Other,
         }
     }
 
     pub fn is_host_dylib(self) -> bool {
-        matches!(self, Self::So | Self::Dylib)
+        matches!(self, Self::So | Self::Dylib | Self::Dll)
+    }
+
+    pub fn is_shadowable_host_dylib(self) -> bool {
+        matches!(self, Self::Dylib | Self::Dll)
     }
 }
 
@@ -364,7 +370,7 @@ impl ResolvedDepAccum {
         if is_so {
             self.has_so_inputs = true;
         }
-        if matches!(kind, ArtifactKind::Dylib) {
+        if kind.is_shadowable_host_dylib() {
             self.has_dylib_inputs = true;
         }
         let is_executable = info.is_executable || kind.is_host_dylib();
@@ -405,7 +411,10 @@ impl ResolvedDepAccum {
                             .and_then(|pair| {
                                 dag_store.load_native_libs(&pair.digest).ok().flatten()
                             }),
-                        ArtifactKind::So | ArtifactKind::Dylib | ArtifactKind::Other => None,
+                        ArtifactKind::So
+                        | ArtifactKind::Dylib
+                        | ArtifactKind::Dll
+                        | ArtifactKind::Other => None,
                     });
                 if let Some(libs) = libs {
                     for spec in libs {
@@ -428,7 +437,10 @@ impl ResolvedDepAccum {
                                 .ok()
                                 .flatten()
                                 .is_some_and(|pair| dag_store.is_shadow_tainted(&pair.digest)),
-                            ArtifactKind::So | ArtifactKind::Dylib | ArtifactKind::Other => false,
+                            ArtifactKind::So
+                            | ArtifactKind::Dylib
+                            | ArtifactKind::Dll
+                            | ArtifactKind::Other => false,
                         };
                     if direct_tainted || paired_tainted {
                         self.has_shadow_tainted_inputs = true;
@@ -1202,7 +1214,10 @@ impl DagStore {
                             queue.push_back(entry.digest);
                         }
                     }
-                    ArtifactKind::So | ArtifactKind::Dylib | ArtifactKind::Other => {
+                    ArtifactKind::So
+                    | ArtifactKind::Dylib
+                    | ArtifactKind::Dll
+                    | ArtifactKind::Other => {
                         let (dir_idx, matched_path, info) = find_matching_dep_in_dirs_sync(
                             &mut info_memo,
                             &dir_list,
@@ -1465,7 +1480,10 @@ impl DagStore {
                                     self.load_rmeta_pair(&entry.digest).ok().flatten();
                                 (rmeta_pair, None, entry.filename.clone())
                             }
-                            ArtifactKind::So | ArtifactKind::Dylib | ArtifactKind::Other => {
+                            ArtifactKind::So
+                            | ArtifactKind::Dylib
+                            | ArtifactKind::Dll
+                            | ArtifactKind::Other => {
                                 (None, None, entry.filename.clone())
                             }
                         }
@@ -3727,5 +3745,67 @@ mod tests {
                 "prefer_rmeta={prefer_rmeta}"
             );
         }
+    }
+
+    #[test]
+    fn artifact_kind_dll_marks_has_dylib_inputs() {
+        assert_eq!(
+            ArtifactKind::from_path(Path::new("proc_macro.dll")),
+            ArtifactKind::Dll
+        );
+        assert_eq!(
+            ArtifactKind::from_path(Path::new("PROC_MACRO.DLL")),
+            ArtifactKind::Dll
+        );
+        assert!(ArtifactKind::Dll.is_host_dylib());
+        assert!(ArtifactKind::Dll.is_shadowable_host_dylib());
+        assert!(ArtifactKind::Dylib.is_shadowable_host_dylib());
+        assert!(!ArtifactKind::So.is_shadowable_host_dylib());
+
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+        let deps = tmp.path().join("deps");
+
+        let dll_path = deps.join("pm-123.dll");
+        let rlib_path = deps.join("libconsumer-456.rlib");
+        let dll_digest = write_and_hash(&dll_path, b"windows dll");
+        let rlib_digest = write_and_hash(&rlib_path, b"consumer rlib");
+
+        dag.record(&dll_digest, &[]).unwrap();
+        dag.record(
+            &rlib_digest,
+            &[DepEntry {
+                filename: "pm-123.dll".to_string(),
+                digest: dll_digest,
+                artifact_kind: ArtifactKind::Dll,
+            }],
+        )
+        .unwrap();
+
+        let direct_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "consumer=".to_string(),
+            crate_name: "consumer".to_string(),
+            path: rlib_path,
+        }];
+        let search_dirs = vec![SearchDir {
+            path: deps,
+            idx: 0,
+        }];
+
+        let resolved = dag
+            .resolve_transitive_closure(&direct_externs, &search_dirs)
+            .expect("sync transitive closure with .dll should resolve");
+        assert!(resolved.has_dylib_inputs);
+        assert!(!resolved.has_so_inputs);
+        assert_eq!(resolved.files.len(), 2);
+        let dll_entry = resolved
+            .files
+            .iter()
+            .find(|f| f.canonical_path == "deps/0/pm-123.dll")
+            .expect("dll should be in resolved files");
+        assert!(dll_entry.is_executable);
+        assert!(!dll_entry.is_so);
     }
 }

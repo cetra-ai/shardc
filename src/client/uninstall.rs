@@ -1545,6 +1545,9 @@ alias ll='ls -la'
         let stale_old = shim_dir.join(format!("{cargo_name}.old.99999"));
         std::fs::write(&stale_old, b"old").unwrap();
 
+        let expected_fake_exe =
+            crate::platform::canonicalize_clean(&fake_exe).unwrap_or_else(|_| fake_exe.clone());
+
         let out = run_uninstall_with_env(
             &UninstallOptions {
                 purge: false,
@@ -1569,7 +1572,10 @@ alias ll='ls -la'
 
         assert!(out.removed_paths.contains(&shim_cargo.display().to_string()));
         assert!(out.removed_paths.contains(&shim_dir.display().to_string()));
-        assert!(out.removed_paths.contains(&fake_exe.display().to_string()));
+        assert!(
+            out.removed_paths
+                .contains(&expected_fake_exe.display().to_string())
+        );
         assert!(!shim_cargo.exists());
         assert!(!stale_old.exists());
         assert!(!shim_dir.exists());

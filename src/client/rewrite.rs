@@ -1960,21 +1960,25 @@ mod tests {
             PathBuf::from("other.txt")
         );
 
+        let expected_rlib = mapping.emit_root.join("libfoo-abc123.rlib");
+        let expected_d = mapping.emit_root.join("foo-abc123.d");
+        let expected_rmeta = mapping.emit_root.join("libfoo-abc123.rmeta");
         let dep_in = b"/__shardc__/emit/libfoo.rlib: /__shardc__/src/src/lib.rs\n/__shardc__/emit/foo.d: /__shardc__/src/src/lib.rs\n";
         let dep_out = rewrite_dep_info_and_verify_env(dep_in, &mapping, &HashMap::new()).unwrap();
         assert_eq!(
             String::from_utf8(dep_out).unwrap(),
-            "/client/proj/target/debug/deps/libfoo-abc123.rlib: /client/my\\ proj/src/lib.rs\n/client/proj/target/debug/deps/foo-abc123.d: /client/my\\ proj/src/lib.rs\n"
+            format!(
+                "{}: /client/my\\ proj/src/lib.rs\n{}: /client/my\\ proj/src/lib.rs\n",
+                expected_rlib.display(),
+                expected_d.display()
+            )
         );
 
         let json_stderr = b"{\"$message_type\":\"artifact\",\"artifact\":\"/__shardc__/emit/libfoo.rmeta\",\"emit\":\"metadata\"}\n";
         let stderr_out = rewrite_stderr(json_stderr, &mapping);
         let val: serde_json::Value =
             serde_json::from_slice(stderr_out.trim_ascii()).unwrap();
-        assert_eq!(
-            val["artifact"].as_str(),
-            Some("/client/proj/target/debug/deps/libfoo-abc123.rmeta")
-        );
+        assert_eq!(val["artifact"].as_str(), expected_rmeta.to_str());
 
         assert!(build_extra_filename_emit_renames(None, Some("-abc")).is_empty());
         assert!(build_extra_filename_emit_renames(Some("foo"), None).is_empty());

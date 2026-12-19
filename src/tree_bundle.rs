@@ -701,14 +701,17 @@ pub(crate) fn tree_entry_allowed_with_path(
     if exclusions.keep_rel_paths.iter().any(|k| k == rel_str) {
         return true;
     }
-    let ext = Path::new(rel_str).extension().and_then(|e| e.to_str());
+    let ext = Path::new(rel_str)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
     if exclusions.out_dir_hygiene {
         let file_name = Path::new(rel_str)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("");
         if matches!(
-            ext,
+            ext.as_deref(),
             Some(
                 "o" | "obj"
                     | "d"
@@ -730,7 +733,9 @@ pub(crate) fn tree_entry_allowed_with_path(
             return false;
         }
     }
-    if !exclusions.dedup_archive_rel_dirs.is_empty() && matches!(ext, Some("a" | "lib")) {
+    if !exclusions.dedup_archive_rel_dirs.is_empty()
+        && matches!(ext.as_deref(), Some("a" | "lib"))
+    {
         let parent_dir = rel_str.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         if exclusions
             .dedup_archive_rel_dirs
@@ -2003,8 +2008,11 @@ mod tests {
         fs::write(root.join("libx.so"), b"so").unwrap();
         fs::write(root.join("libx.so.1.2"), b"versioned so").unwrap();
         fs::write(root.join("libx.so.rs"), b"pub fn kept() {}\n").unwrap();
-        fs::write(root.join("foo.so.."), b"kept").unwrap();
-        fs::write(root.join("foo.so.1."), b"kept").unwrap();
+        #[cfg(unix)]
+        {
+            fs::write(root.join("foo.so.."), b"kept").unwrap();
+            fs::write(root.join("foo.so.1."), b"kept").unwrap();
+        }
         fs::write(root.join(".so.1"), b"kept").unwrap();
         fs::write(root.join("liby.dylib"), b"dylib").unwrap();
         fs::write(root.join("z.dll"), b"dll").unwrap();
@@ -2028,17 +2036,18 @@ mod tests {
             .unwrap();
         let decoded = decode_tree_bundle(&packed.bytes, MAX_TREE_BUNDLE_EXTRACT_BYTES).unwrap();
         let rels: Vec<&str> = decoded.iter().map(|e| e.rel_path.as_str()).collect();
-        assert_eq!(
-            rels,
-            vec![
-                ".so.1",
-                "bin/kept_tool",
-                "foo.so..",
-                "foo.so.1.",
-                "gen.rs",
-                "libx.so.rs",
-            ]
-        );
+        #[cfg(unix)]
+        let expected = vec![
+            ".so.1",
+            "bin/kept_tool",
+            "foo.so..",
+            "foo.so.1.",
+            "gen.rs",
+            "libx.so.rs",
+        ];
+        #[cfg(not(unix))]
+        let expected = vec![".so.1", "bin/kept_tool", "gen.rs", "libx.so.rs"];
+        assert_eq!(rels, expected);
     }
 
     #[test]

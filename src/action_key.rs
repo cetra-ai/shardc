@@ -573,12 +573,17 @@ pub fn should_allow_overlapped_upload(req: &ExecuteRequest) -> bool {
 }
 
 /// Returns `true` when any `deps/` manifest input is a host-loaded dynamic library
-/// (`.so` or `.dylib`, e.g. a proc-macro), requiring `worker.host_triple == req.host_triple`.
+/// (`.so`, `.dylib`, or `.dll`, e.g. a proc-macro), requiring `worker.host_triple == req.host_triple`.
 pub fn request_requires_host_abi(req: &ExecuteRequest) -> bool {
     req.input_manifest.iter().any(|f| {
         f.kind == crate::proto::InputKind::Regular as i32
             && f.canonical_path.starts_with("deps/")
-            && (f.canonical_path.ends_with(".so") || f.canonical_path.ends_with(".dylib"))
+            && (f.canonical_path.ends_with(".so")
+                || f.canonical_path.ends_with(".dylib")
+                || std::path::Path::new(&f.canonical_path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dll")))
     })
 }
 
@@ -1150,7 +1155,9 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
     if req.driver_kind != crate::proto::DriverKind::Rustc as i32
         || !req.allow_cgu_sharding
         || !link_mode_ok
-        || !(req.target_triple.contains("-linux-") || req.target_triple == "aarch64-apple-darwin")
+        || !(req.target_triple.contains("-linux-")
+            || req.target_triple == "aarch64-apple-darwin"
+            || req.target_triple == "x86_64-pc-windows-msvc")
         || req.rustc_commit_hash.is_empty()
         || req.rustc_commit_hash == "unknown"
         || req.llvm_version.is_empty()
@@ -1364,11 +1371,14 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
     let codegen_units_ok = !matches!(explicit_codegen_units, Some(0 | 1));
     let lto_ok = explicit_lto.as_deref().is_none_or(is_off_value);
     let is_darwin = crate::toolchain::is_darwin_target(&req.target_triple);
+    let is_windows_msvc = crate::toolchain::is_windows_msvc_target(&req.target_triple);
     let split_debuginfo_ok = if is_darwin {
         !matches!(split_debuginfo.as_deref(), Some("unpacked" | "packed"))
             && !(is_client_virtual_sysroot
                 && args_enable_debuginfo(&req.normalized_args)
                 && split_debuginfo.as_deref() != Some("off"))
+    } else if is_windows_msvc {
+        matches!(split_debuginfo.as_deref(), None | Some("off" | "packed"))
     } else {
         !matches!(split_debuginfo.as_deref(), Some("unpacked" | "packed"))
     };
@@ -1376,6 +1386,12 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
     let (Ok(target_cpu), Ok(reloc_model), Ok(code_model)) = (target_cpu, reloc_model, code_model)
     else {
         return ineligible();
+    };
+
+    let effective_embed_bitcode = if is_client_virtual_sysroot {
+        false
+    } else {
+        embed_bitcode
     };
 
     if !opt_level_ok
@@ -1388,6 +1404,7 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
         || !split_debuginfo_ok
         || !codegen_units_ok
         || !lto_ok
+        || (is_windows_msvc && effective_embed_bitcode)
     {
         return ineligible();
     }
@@ -1400,11 +1417,7 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
             target_features: target_feature_parts.join(","),
             reloc_model,
             code_model,
-            embed_bitcode: if is_client_virtual_sysroot {
-                false
-            } else {
-                embed_bitcode
-            },
+            embed_bitcode: effective_embed_bitcode,
         },
         explicit_codegen_units,
     }
@@ -3560,5 +3573,118 @@ mod tests {
             ..Default::default()
         };
         assert!(request_indicates_high_memory_compile(&req));
+    }
+
+    #[test]
+    fn request_requires_host_abi_detects_windows_dll() {
+        let mut win_req = sample_request();
+        win_req.host_triple = "x86_64-pc-windows-msvc".to_string();
+        win_req.target_triple = "x86_64-pc-windows-msvc".to_string();
+
+        let mut linux_req = sample_request();
+        linux_req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        linux_req.target_triple = "x86_64-pc-windows-msvc".to_string();
+
+        // Lowercase and uppercase `.dll`/`.DLL` under `deps/` trigger host ABI without glibc matching.
+        for dll_path in ["deps/0/pm-123.dll", "deps/0/PM-123.DLL"] {
+            let dll_input = InputFile {
+                canonical_path: dll_path.to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: true,
+                digest: "e".repeat(64),
+                symlink_target: String::new(),
+            };
+            let mut req_win = win_req.clone();
+            req_win.input_manifest.push(dll_input.clone());
+            let mut req_linux = linux_req.clone();
+            req_linux.input_manifest.push(dll_input);
+
+            assert!(request_requires_host_abi(&req_win), "path={dll_path}");
+            assert!(!request_needs_glibc(&req_win), "path={dll_path}");
+            assert_ne!(
+                compute_action_key(&req_win),
+                compute_action_key(&req_linux),
+                "path={dll_path}"
+            );
+        }
+
+        // Non-deps `.dll` (e.g. `native/` or `src/`) must not trigger host ABI.
+        let mut native_req = win_req;
+        native_req.input_manifest.push(InputFile {
+            canonical_path: "native/0/foo.dll".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: "f".repeat(64),
+            symlink_target: String::new(),
+        });
+        assert!(!request_requires_host_abi(&native_req));
+        assert!(!request_needs_glibc(&native_req));
+    }
+
+    #[test]
+    fn bitcode_sharding_windows_msvc_requires_no_embed_bitcode_and_allows_packed_split_debuginfo() {
+        let mut base = sample_request();
+        base.allow_cgu_sharding = true;
+        base.rustc_release = "1.99.1".to_string();
+        base.target_triple = "x86_64-pc-windows-msvc".to_string();
+        base.link_mode = crate::proto::LinkMode::None as i32;
+        base.normalized_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "-O".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
+        ];
+
+        // Default embed_bitcode=true on windows-msvc must be ineligible.
+        assert!(!analyze_bitcode_sharding(&base).eligible);
+
+        // `-C embed-bitcode=no` enables COFF bitcode sharding on windows-msvc.
+        let mut no_embed = base.clone();
+        no_embed
+            .normalized_args
+            .extend(["-C".to_string(), "embed-bitcode=no".to_string()]);
+        let analysis = analyze_bitcode_sharding(&no_embed);
+        assert!(analysis.eligible);
+        assert!(!analysis.codegen_spec.embed_bitcode);
+
+        // `split-debuginfo=packed` and `split-debuginfo=off` are allowed on windows-msvc.
+        for mode in ["off", "packed"] {
+            let mut req = no_embed.clone();
+            req.normalized_args
+                .extend(["-C".to_string(), format!("split-debuginfo={mode}")]);
+            assert!(
+                analyze_bitcode_sharding(&req).eligible,
+                "expected windows-msvc split-debuginfo={mode} to be eligible"
+            );
+        }
+
+        // `split-debuginfo=unpacked` is rejected on windows-msvc.
+        let mut unpacked = no_embed.clone();
+        unpacked
+            .normalized_args
+            .extend(["-C".to_string(), "split-debuginfo=unpacked".to_string()]);
+        assert!(!analyze_bitcode_sharding(&unpacked).eligible);
+
+        // `ClientVirtualSysroot` forces effective_embed_bitcode=false on windows-msvc too.
+        let mut virtual_sysroot_bin = base.clone();
+        virtual_sysroot_bin.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        virtual_sysroot_bin.normalized_args = vec![
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "-O".to_string(),
+            "-C".to_string(),
+            "split-debuginfo=packed".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+        let bin_analysis = analyze_bitcode_sharding(&virtual_sysroot_bin);
+        assert!(bin_analysis.eligible);
+        assert!(!bin_analysis.codegen_spec.embed_bitcode);
+
+        // Other Windows targets (e.g. aarch64-pc-windows-msvc, x86_64-pc-windows-gnu) stay ineligible.
+        for other_target in ["aarch64-pc-windows-msvc", "x86_64-pc-windows-gnu"] {
+            let mut other = no_embed.clone();
+            other.target_triple = other_target.to_string();
+            assert!(!analyze_bitcode_sharding(&other).eligible);
+        }
     }
 }

@@ -1571,6 +1571,7 @@ pub fn synthesize_linux_shadow_env(
                     | "CARGO_CFG_MACOS"
                     | "CARGO_CFG_DARWIN"
                     | "CARGO_CFG_WINDOWS"
+                    | "CARGO_CFG_MSVC"
                     | "CARGO_CFG_APPLE"
             )
         {
@@ -3638,6 +3639,38 @@ pub fn dummy() {}
                 false,
             ),
             "/__shardc__/src/sub/a.txt"
+        );
+    }
+
+    #[test]
+    fn synthesize_linux_shadow_env_strips_windows_msvc_cfgs() {
+        let input = vec![
+            ("CARGO_PKG_NAME".to_string(), "win_macro".to_string()),
+            ("CARGO_CFG_TARGET_OS".to_string(), "windows".to_string()),
+            ("CARGO_CFG_TARGET_ENV".to_string(), "msvc".to_string()),
+            ("CARGO_CFG_TARGET_FAMILY".to_string(), "windows".to_string()),
+            ("CARGO_CFG_WINDOWS".to_string(), String::new()),
+            ("CARGO_CFG_MSVC".to_string(), String::new()),
+            ("CARGO_CFG_PANIC".to_string(), "unwind".to_string()),
+        ];
+
+        let env = synthesize_linux_shadow_env(&input, "x86_64-unknown-linux-gnu")
+            .expect("x86_64 linux triple should be supported");
+        let map: HashMap<String, String> = env.into_iter().map(|e| (e.key, e.value)).collect();
+
+        assert!(!map.contains_key("CARGO_CFG_WINDOWS"));
+        assert!(!map.contains_key("CARGO_CFG_MSVC"));
+        assert_eq!(map.get("CARGO_CFG_TARGET_OS").map(String::as_str), Some("linux"));
+        assert_eq!(map.get("CARGO_CFG_TARGET_ENV").map(String::as_str), Some("gnu"));
+        assert_eq!(
+            map.get("CARGO_CFG_TARGET_FAMILY").map(String::as_str),
+            Some("unix")
+        );
+        assert_eq!(map.get("CARGO_CFG_UNIX").map(String::as_str), Some(""));
+        assert_eq!(map.get("CARGO_CFG_PANIC").map(String::as_str), Some("unwind"));
+        assert_eq!(
+            map.get("CARGO_PKG_NAME").map(String::as_str),
+            Some("win_macro")
         );
     }
 }
