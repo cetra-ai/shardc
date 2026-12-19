@@ -23,10 +23,46 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-echo "=== Check 1: Shell syntax ==="
+echo "=== Check 1: Shell syntax & install.ps1 static checks ==="
 sh -n scripts/install.sh
 bash -n scripts/test_packaging.sh
-echo "PASS: Shell syntax checks passed"
+python3 - <<'PY'
+import os
+import re
+
+ps1_path = "scripts/install.ps1"
+assert os.path.isfile(ps1_path), f"Missing {ps1_path}"
+raw = open(ps1_path, "rb").read()
+assert not raw.startswith(b"\xef\xbb\xbf"), "scripts/install.ps1 must not have UTF-8 BOM"
+assert b"\r" not in raw, "scripts/install.ps1 must use LF line endings only"
+assert all(b < 128 for b in raw), "scripts/install.ps1 must be strictly 7-bit ASCII (all bytes < 128)"
+
+text = raw.decode("ascii")
+for required in (
+    "Set-StrictMode",
+    "Get-FileHash",
+    "HttpWebRequest",
+    "AllowAutoRedirect",
+    "-ItemType HardLink",
+    "-Value",
+    ".exe",
+):
+    assert required in text, f"scripts/install.ps1 missing required token: {required!r}"
+
+assert not re.search(r"-ItemType\s+HardLink[^\n]*-Target\b", text), (
+    "scripts/install.ps1 must use -Value, not -Target, with -ItemType HardLink (PS 5.1 compatibility)"
+)
+assert "-Encoding utf8NoBOM" not in text, (
+    "scripts/install.ps1 must not use -Encoding utf8NoBOM (PS 5.1 compatibility)"
+)
+assert not any("Invoke-WebRequest" in line and "-UseBasicParsing" not in line for line in text.splitlines()), (
+    "scripts/install.ps1 must not use bare Invoke-WebRequest without -UseBasicParsing"
+)
+PY
+if command -v pwsh >/dev/null 2>&1; then
+  pwsh -NoProfile -Command '$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile("scripts/install.ps1",[ref]$null,[ref]$e); if($e.Count -gt 0){$e; exit 1}'
+fi
+echo "PASS: Shell syntax & install.ps1 static checks passed"
 
 echo "=== Check 2: YAML schema & workflow completeness ==="
 python3 - <<'PY'
@@ -49,8 +85,8 @@ assert isinstance(top_perms, dict) and top_perms.get("contents") == "read", (
 )
 
 jobs = wf.get("jobs", {})
-assert "build-linux" in jobs and "build-macos" in jobs and "publish" in jobs, (
-    f"release.yml must define build-linux, build-macos, and publish jobs; got {list(jobs.keys())}"
+assert "build-linux" in jobs and "build-macos" in jobs and "build-windows" in jobs and "publish" in jobs, (
+    f"release.yml must define build-linux, build-macos, build-windows, and publish jobs; got {list(jobs.keys())}"
 )
 
 publish = jobs["publish"]
@@ -58,8 +94,8 @@ pub_perms = publish.get("permissions")
 assert isinstance(pub_perms, dict) and pub_perms.get("contents") == "write", (
     f"publish.permissions.contents must be 'write', got {pub_perms!r}"
 )
-assert set(publish.get("needs", [])) == {"build-linux", "build-macos"}, (
-    f"publish must need [build-linux, build-macos], got {publish.get('needs')!r}"
+assert set(publish.get("needs", [])) == {"build-linux", "build-macos", "build-windows"}, (
+    f"publish must need [build-linux, build-macos, build-windows], got {publish.get('needs')!r}"
 )
 
 build_linux = jobs["build-linux"]
@@ -80,12 +116,32 @@ macos_run_text = "\n".join(
 )
 assert "aarch64-apple-darwin" in macos_run_text, "build-macos must build aarch64-apple-darwin"
 
+build_windows = jobs["build-windows"]
+assert build_windows.get("runs-on") == "windows-latest", (
+    f"build-windows runs-on must be 'windows-latest', got {build_windows.get('runs-on')!r}"
+)
+win_checkout_steps = [
+    step for step in build_windows.get("steps", []) if str(step.get("uses", "")).startswith("actions/checkout@")
+]
+assert win_checkout_steps and "workflow_dispatch" in str(win_checkout_steps[0].get("with", {}).get("ref", "")), (
+    "build-windows checkout step must set ref handling workflow_dispatch"
+)
+windows_run_text = "\n".join(
+    step.get("run", "") for step in build_windows.get("steps", []) if "run" in step
+)
+for token in ("x86_64-pc-windows-msvc", ".zip", ".sha256", "tr -d '\\r'"):
+    assert token in windows_run_text, f"build-windows run script must contain {token!r}"
+
 publish_run_text = "\n".join(
     step.get("run", "") for step in publish.get("steps", []) if "run" in step
 )
 assert "gh release create" in publish_run_text and "--repo" in publish_run_text, (
     "publish job must invoke 'gh release create ... --repo ...'"
 )
+for artifact_glob in ("dist/*.tar.gz", "dist/*.zip", "dist/SHA256SUMS"):
+    assert artifact_glob in publish_run_text, (
+        f"publish job must upload {artifact_glob!r} via gh release create"
+    )
 assert re.search(r"sort\s+.*-k\s*2,2.*SHA256SUMS", publish_run_text), (
     "publish job must sort checksums with -k2,2 into SHA256SUMS"
 )
@@ -108,9 +164,21 @@ assert (
 ), "action.yml must default 'coordinator-url' to https://build.shardc.dev:9876"
 
 outputs = action.get("outputs", {})
-for req_output in ("binary-path", "config-path", "token-file"):
+expected_output_steps = {
+    "binary-path": ("steps.install-windows", "steps.install-unix"),
+    "config-path": ("steps.auth-windows", "steps.auth-unix"),
+    "token-file": ("steps.auth-windows", "steps.auth-unix"),
+}
+for req_output, (win_ref, unix_ref) in expected_output_steps.items():
     assert req_output in outputs and isinstance(outputs[req_output].get("value"), str) and outputs[req_output]["value"].strip(), (
         f"action.yml output {req_output!r} must define a non-empty 'value'"
+    )
+    val = outputs[req_output]["value"]
+    assert win_ref in val and unix_ref in val, (
+        f"action.yml output {req_output!r} must reference {win_ref!r} and {unix_ref!r}, got {val!r}"
+    )
+    assert "steps.install." not in val and "steps.auth." not in val, (
+        f"action.yml output {req_output!r} contains stale step reference: {val!r}"
     )
 
 runs = action.get("runs", {})
@@ -118,10 +186,60 @@ assert runs.get("using") == "composite", (
     f"action.yml runs.using must be 'composite', got {runs.get('using')!r}"
 )
 steps = runs.get("steps", [])
-assert len(steps) >= 1, "action.yml must define steps"
+assert len(steps) >= 6, "action.yml must define unix and windows steps"
 for idx, step in enumerate(steps):
     if "run" in step:
         assert step.get("shell"), f"action.yml step {idx} with 'run' must declare 'shell'"
+
+steps_by_id = {step.get("id"): step for step in steps if step.get("id")}
+required_step_ids = (
+    "install-unix",
+    "install-windows",
+    "auth-unix",
+    "auth-windows",
+    "doctor-unix",
+    "doctor-windows",
+)
+for sid in required_step_ids:
+    assert sid in steps_by_id, f"action.yml missing step id {sid!r}"
+
+for sid in ("install-unix", "auth-unix", "doctor-unix"):
+    assert steps_by_id[sid].get("shell") == "bash", f"action.yml step {sid!r} must use shell: bash"
+for sid in ("install-windows", "auth-windows", "doctor-windows"):
+    assert steps_by_id[sid].get("shell") == "pwsh", f"action.yml step {sid!r} must use shell: pwsh"
+
+install_win = steps_by_id["install-windows"]
+install_win_env = install_win.get("env", {})
+assert "SHARDC_REPO" in install_win_env and "SHARDC_DOWNLOAD_BASE_URL" in install_win_env, (
+    "install-windows must declare SHARDC_REPO and SHARDC_DOWNLOAD_BASE_URL in env"
+)
+install_win_run = install_win.get("run", "")
+assert "..\\..\\..\\scripts\\install.ps1" in install_win_run and "$LASTEXITCODE" in install_win_run, (
+    "install-windows run script must invoke ..\\..\\..\\scripts\\install.ps1 and check $LASTEXITCODE"
+)
+
+auth_unix_env = steps_by_id["auth-unix"].get("env", {})
+assert "steps.install-unix" in str(auth_unix_env.get("BIN_PATH", "")), (
+    "auth-unix BIN_PATH must reference steps.install-unix"
+)
+doctor_unix_env = steps_by_id["doctor-unix"].get("env", {})
+assert "steps.install-unix" in str(doctor_unix_env.get("BIN_PATH", "")) and "steps.auth-unix" in str(doctor_unix_env.get("CONFIG_PATH", "")), (
+    "doctor-unix must reference steps.install-unix and steps.auth-unix"
+)
+for sid in ("auth-unix", "doctor-unix"):
+    env_str = " ".join(str(v) for v in steps_by_id[sid].get("env", {}).values())
+    assert "steps.install." not in env_str and "steps.auth." not in env_str, (
+        f"action.yml step {sid!r} env contains stale step reference: {env_str!r}"
+    )
+
+auth_win_env = steps_by_id["auth-windows"].get("env", {})
+assert "steps.install-windows" in str(auth_win_env.get("BIN_PATH", "")), (
+    "auth-windows BIN_PATH must reference steps.install-windows"
+)
+doctor_win_env = steps_by_id["doctor-windows"].get("env", {})
+assert "steps.install-windows" in str(doctor_win_env.get("BIN_PATH", "")) and "steps.auth-windows" in str(doctor_win_env.get("CONFIG_PATH", "")), (
+    "doctor-windows must reference steps.install-windows and steps.auth-windows"
+)
 PY
 echo "PASS: YAML schema & workflow completeness checks passed"
 
@@ -139,6 +257,16 @@ assert "SHARDC_AUTH_TOKEN" not in action_raw, (
 )
 assert "::add-mask::" in action_raw, "action.yml must mask token via ::add-mask::"
 assert "--token-stdin" in action_raw, "action.yml must pass token via --token-stdin"
+
+steps_by_id = {
+    step.get("id"): step
+    for step in action.get("runs", {}).get("steps", [])
+    if step.get("id")
+}
+for auth_sid in ("auth-unix", "auth-windows"):
+    auth_run = steps_by_id[auth_sid].get("run", "")
+    assert "::add-mask::" in auth_run, f"action.yml {auth_sid} must mask token via ::add-mask::"
+    assert "--token-stdin" in auth_run, f"action.yml {auth_sid} must pass token via --token-stdin"
 
 for idx, step in enumerate(action.get("runs", {}).get("steps", [])):
     run_script = step.get("run")
