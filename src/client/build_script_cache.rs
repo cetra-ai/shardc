@@ -1,13 +1,13 @@
-#![allow(dead_code)] // Temporary until Phase 4 wires `wrap.rs` and `exec_stub.rs`.
-
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(all(unix, test))]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -17,7 +17,9 @@ use walkdir::WalkDir;
 use crate::client::classify::{DirectExtern, SearchDir, lexical_normalize, take_eq_or_next};
 use crate::client::dag::{ArtifactKind, DagStore};
 use crate::client::rewrite::{parse_env_dep_line, rewrite_prefixes_with_attached_flags};
-use crate::platform::{canonicalize_clean, exit_code_from_status, metadata_is_unix_executable, set_unix_mode, strip_exe_suffix};
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+use crate::platform::exit_code_from_status;
+use crate::platform::{canonicalize_clean, metadata_is_unix_executable, set_unix_mode, strip_exe_suffix};
 use crate::stub::BuildScriptStubMetadata;
 use crate::tree_bundle::{
     MAX_TREE_BUNDLE_ENTRIES, TreeEntry, TreeEntryKind, decode_tree_bundle, encode_tree_bundle,
@@ -2262,6 +2264,7 @@ pub fn replay_build_script_result_atomic(
     Ok((rewritten_stdout, rewritten_stderr))
 }
 
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn run_direct_passthrough(
     real_binary_path: &Path,
     invoked_path: &Path,
@@ -2270,10 +2273,7 @@ fn run_direct_passthrough(
     raw_env: &[(OsString, OsString)],
 ) -> anyhow::Result<i32> {
     let mut cmd = std::process::Command::new(real_binary_path);
-    #[cfg(unix)]
     cmd.arg0(invoked_path);
-    #[cfg(not(unix))]
-    let _ = invoked_path;
     cmd.args(user_args);
     cmd.current_dir(cwd);
     cmd.env_clear();
@@ -2287,6 +2287,7 @@ fn run_direct_passthrough(
     Ok(exit_code_from_status(&status))
 }
 
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 async fn run_direct_passthrough_async(
     real_binary_path: &Path,
     invoked_path: &Path,
@@ -2306,6 +2307,7 @@ async fn run_direct_passthrough_async(
     .context("passthrough task panicked")?
 }
 
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn write_and_flush_stdio(stdout_bytes: &[u8], stderr_bytes: &[u8]) -> anyhow::Result<()> {
     if !stderr_bytes.is_empty() {
         let mut stderr = io::stderr().lock();
@@ -2525,6 +2527,448 @@ pub async fn run_build_script_trampoline_with_backend(
     }
 
     Ok(run.exit_code)
+}
+
+#[cfg(unix)]
+fn verify_real_binary_candidate(path: &Path, expected_digest: &str) -> anyhow::Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    if !meta.file_type().is_file() {
+        anyhow::bail!(
+            "build-script real binary candidate {} is not a regular file",
+            path.display()
+        );
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("failed to open real binary {}", path.display()))?;
+    let open_meta = file.metadata()?;
+    if !open_meta.is_file() {
+        anyhow::bail!(
+            "build-script real binary {} is not a regular file",
+            path.display()
+        );
+    }
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual_digest = hasher.finalize().to_hex().to_string();
+    if actual_digest != expected_digest {
+        anyhow::bail!(
+            "build-script real binary {} digest mismatch (expected {}, got {})",
+            path.display(),
+            expected_digest,
+            actual_digest
+        );
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn resolve_and_verify_real_binary(
+    stub_path: &Path,
+    meta: &BuildScriptStubMetadata,
+) -> anyhow::Result<PathBuf> {
+    let sibling_path = stub_path.with_file_name(&meta.real_sibling_filename);
+    if verify_real_binary_candidate(&sibling_path, &meta.real_binary_digest)? {
+        return Ok(sibling_path);
+    }
+    let original_path = Path::new(&meta.original_real_abs_path);
+    if original_path != sibling_path
+        && verify_real_binary_candidate(original_path, &meta.real_binary_digest)?
+    {
+        return Ok(original_path.to_path_buf());
+    }
+    anyhow::bail!(
+        "build-script real binary missing (checked {} and {})",
+        sibling_path.display(),
+        original_path.display()
+    );
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+struct DaemonBuildScriptBackend<'a> {
+    dc: &'a crate::client::daemon::DaemonClient,
+    staging_dir: PathBuf,
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[async_trait::async_trait]
+impl BuildScriptLocalBackend for DaemonBuildScriptBackend<'_> {
+    async fn get_manifest(&self, tier1_manifest_key: &str) -> anyhow::Result<Vec<Vec<u8>>> {
+        self.dc
+            .get_local_build_script_manifest(
+                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                tier1_manifest_key,
+            )
+            .await
+    }
+
+    async fn put_manifest(&self, manifest_key: &str, variant_blob: Vec<u8>) -> anyhow::Result<bool> {
+        self.dc
+            .put_local_build_script_manifest(
+                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                manifest_key,
+                variant_blob,
+            )
+            .await
+    }
+
+    async fn get_result(&self, concrete_key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        self.dc
+            .get_local_build_script_result(
+                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                concrete_key,
+            )
+            .await
+    }
+
+    async fn put_result(&self, concrete_key: &str, result_bytes: Vec<u8>) -> anyhow::Result<bool> {
+        self.dc
+            .put_local_build_script_result(
+                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                concrete_key,
+                result_bytes,
+            )
+            .await
+    }
+
+    async fn delete_result(&self, concrete_key: &str) -> anyhow::Result<bool> {
+        self.dc
+            .delete_local_build_script_result(
+                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                concrete_key,
+            )
+            .await
+    }
+
+    async fn put_cas_blob(&self, expected_digest: &str, bytes: Vec<u8>) -> anyhow::Result<bool> {
+        fs::create_dir_all(&self.staging_dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.staging_dir)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file_mut().flush()?;
+        self.dc.put_local_cas_blob(expected_digest, tmp.path()).await
+    }
+
+    async fn get_cas_blob(&self, digest: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let Some(pinned) = self.dc.get_local_cas_blob(digest).await? else {
+            return Ok(None);
+        };
+        if pinned.size_bytes == 0 || pinned.size_bytes > MAX_BUILD_SCRIPT_OUT_DIR_BYTES {
+            return Ok(None);
+        }
+        tokio::task::spawn_blocking(move || {
+            let _guard = pinned.uds_claim_guard;
+            let file = fs::File::open(&pinned.path)?;
+            let mut buf = Vec::with_capacity(
+                usize::try_from(pinned.size_bytes)
+                    .unwrap_or(0)
+                    .min(1024 * 1024),
+            );
+            file.take(pinned.size_bytes + 1).read_to_end(&mut buf)?;
+            if buf.len() as u64 != pinned.size_bytes {
+                anyhow::bail!(
+                    "pinned CAS blob {} length {} != expected {}",
+                    pinned.path.display(),
+                    buf.len(),
+                    pinned.size_bytes
+                );
+            }
+            Ok(Some(buf))
+        })
+        .await
+        .context("get_cas_blob read task panicked")?
+    }
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn env_flag_enabled(name: &str) -> bool {
+    let Some(raw) = std::env::var_os(name) else {
+        return false;
+    };
+    let Ok(s) = raw.into_string() else {
+        return false;
+    };
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn has_non_utf8_critical_env(raw_env: &[(OsString, OsString)]) -> bool {
+    raw_env.iter().any(|(k, v)| {
+        let is_critical_key = k.as_encoded_bytes().starts_with(b"DEP_")
+            || k.to_str().is_some_and(|ks| {
+                matches!(
+                    ks,
+                    "LD_LIBRARY_PATH"
+                        | "CARGO_ENCODED_RUSTFLAGS"
+                        | "OUT_DIR"
+                        | "CARGO_MANIFEST_DIR"
+                )
+            });
+        is_critical_key && (k.to_str().is_none() || v.to_str().is_none())
+    })
+}
+
+#[cfg(unix)]
+pub fn run_build_script_trampoline_cli<F>(
+    stub_path: &Path,
+    invoked_path: &Path,
+    user_args: &[OsString],
+    meta: &BuildScriptStubMetadata,
+    load_config: F,
+) -> anyhow::Result<i32>
+where
+    F: FnOnce() -> anyhow::Result<crate::config::Config>,
+{
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        let _ = load_config;
+        let real_binary_path = match resolve_and_verify_real_binary(stub_path, meta) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!(
+                    "shardc-exec-stub: refusing to execute build-script stub {}: {err}",
+                    stub_path.display()
+                );
+                return Ok(1);
+            }
+        };
+        crate::client::exec_stub::exec_replacing_process(&real_binary_path, invoked_path, user_args)
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let real_binary_path = match resolve_and_verify_real_binary(stub_path, meta) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!(
+                    "shardc-exec-stub: refusing to execute build-script stub {}: {err}",
+                    stub_path.display()
+                );
+                return Ok(1);
+            }
+        };
+
+        let raw_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        let ld_preload_nonempty = std::env::var_os("LD_PRELOAD").is_some_and(|v| !v.is_empty());
+        let ld_audit_nonempty = std::env::var_os("LD_AUDIT").is_some_and(|v| !v.is_empty());
+
+        let bypass_before_config = env_flag_enabled(
+            crate::client::build_script_observer::ENV_IN_BUILD_SCRIPT_OBSERVER,
+        ) || env_flag_enabled("SHARDC_DISABLE")
+            || env_flag_enabled("SHARDC_NO_CACHE")
+            || env_flag_enabled("SHARDC_DISABLE_BUILD_SCRIPT_CACHE")
+            || ld_preload_nonempty
+            || ld_audit_nonempty
+            || has_non_utf8_critical_env(&raw_env);
+
+        if bypass_before_config {
+            return crate::client::exec_stub::exec_replacing_process(
+                &real_binary_path,
+                invoked_path,
+                user_args,
+            );
+        }
+
+        let Ok(cwd) = std::env::current_dir() else {
+            return crate::client::exec_stub::exec_replacing_process(
+                &real_binary_path,
+                invoked_path,
+                user_args,
+            );
+        };
+
+        let env: HashMap<String, String> = raw_env
+            .iter()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v.to_str()?.to_string())))
+            .collect();
+
+        let Some(out_dir) = env
+            .get("OUT_DIR")
+            .filter(|s| !s.is_empty())
+            .map(|s| lexical_normalize(&cwd.join(s)))
+            .filter(|p| p.is_dir())
+        else {
+            return crate::client::exec_stub::exec_replacing_process(
+                &real_binary_path,
+                invoked_path,
+                user_args,
+            );
+        };
+
+        let Some(manifest_dir) = env
+            .get("CARGO_MANIFEST_DIR")
+            .filter(|s| !s.is_empty())
+            .map(|s| lexical_normalize(&cwd.join(s)))
+            .filter(|p| p.is_dir())
+        else {
+            return crate::client::exec_stub::exec_replacing_process(
+                &real_binary_path,
+                invoked_path,
+                user_args,
+            );
+        };
+
+        let config = match load_config() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "failed to load config in build-script trampoline; executing real binary"
+                );
+                return crate::client::exec_stub::exec_replacing_process(
+                    &real_binary_path,
+                    invoked_path,
+                    user_args,
+                );
+            }
+        };
+
+        if !config.client.cache_build_scripts || config.client.no_cache || config.client.disable {
+            return crate::client::exec_stub::exec_replacing_process(
+                &real_binary_path,
+                invoked_path,
+                user_args,
+            );
+        }
+
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "failed to initialize tokio runtime in build-script trampoline; executing real binary"
+                );
+                return crate::client::exec_stub::exec_replacing_process(
+                    &real_binary_path,
+                    invoked_path,
+                    user_args,
+                );
+            }
+        };
+
+        let dc = match rt.block_on(crate::client::daemon::DaemonClient::connect_or_spawn(
+            &config,
+        )) {
+            Ok(dc) => dc,
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "daemon unavailable in build-script trampoline; executing real binary"
+                );
+                drop(rt);
+                return crate::client::exec_stub::exec_replacing_process(
+                    &real_binary_path,
+                    invoked_path,
+                    user_args,
+                );
+            }
+        };
+
+        let host_profile_dir = PathBuf::from(&meta.host_target_profile_dir);
+        let cargo_host_target_lib_dirs = vec![host_profile_dir.join("deps"), host_profile_dir];
+
+        let mut relocatable_dep_roots: Vec<(String, PathBuf)> = env
+            .iter()
+            .filter(|(k, v)| parse_relocatable_dep_root(k, v).is_some())
+            .map(|(k, v)| (k.clone(), PathBuf::from(v)))
+            .collect();
+        relocatable_dep_roots.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let self_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("shardc"));
+        let mut shardc_readonly_paths = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            shardc_readonly_paths.push(exe);
+        }
+        if let Some(cfg_path) = env.get("SHARDC_CONFIG").filter(|s| !s.is_empty()) {
+            shardc_readonly_paths.push(PathBuf::from(cfg_path));
+        }
+        if let Some(cfg_dir) =
+            crate::config::Config::resolved_config_dir_with_env(&|k| env.get(k).cloned())
+        {
+            shardc_readonly_paths.push(cfg_dir);
+        }
+        if let Some(ref p) = config.client.auth_token_file {
+            shardc_readonly_paths.push(p.clone());
+        }
+        if let Some(ref p) = config.client.tls_ca_cert {
+            shardc_readonly_paths.push(p.clone());
+        }
+        shardc_readonly_paths.push(config.client_bin_dir());
+
+        let data_dir = config.resolved_data_dir();
+        let daemon_socket_path = config.daemon_socket_path_readonly().ok().map(|(p, _)| p);
+        let daemon_socket_parent_dir = daemon_socket_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        let outer_path_entries: Vec<PathBuf> = std::env::var_os("PATH")
+            .filter(|p| !p.is_empty())
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+
+        let observer_cfg = crate::client::build_script_observer::ObserverConfig {
+            manifest_dir: manifest_dir.clone(),
+            out_dir: out_dir.clone(),
+            private_tmp_parent: data_dir.join("client").join("tmp"),
+            real_binary_path: real_binary_path.clone(),
+            rustc_sysroot: meta.rustc_sysroot.as_deref().map(PathBuf::from),
+            cargo_host_target_lib_dirs: cargo_host_target_lib_dirs.clone(),
+            relocatable_dep_roots,
+            shardc_readonly_paths,
+            shardc_rw_dirs: vec![data_dir.clone()],
+            shardc_staging_dir: Some(config.client_staging_dir()),
+            daemon_socket_path,
+            daemon_socket_parent_dir,
+            outer_path_entries,
+            allow_tier2: false,
+        };
+
+        let backend = DaemonBuildScriptBackend {
+            dc: &dc,
+            staging_dir: config.client_staging_dir(),
+        };
+
+        rt.block_on(run_build_script_trampoline_with_backend(
+            &backend,
+            meta,
+            &real_binary_path,
+            invoked_path,
+            user_args,
+            &cwd,
+            &out_dir,
+            &manifest_dir,
+            &env,
+            &raw_env,
+            &self_exe,
+            &data_dir,
+            &cargo_host_target_lib_dirs,
+            observer_cfg,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -3553,5 +3997,558 @@ mod tests {
             backend.deleted_results.lock().unwrap().as_slice(),
             &[concrete_key]
         );
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn e2e_trampoline_child_dispatch() {
+        let Some(stub_path) = std::env::var_os("SHARDC_E2E_STUB_PATH") else {
+            return;
+        };
+        if std::env::var_os("SHARDC_E2E_ORIG_STDOUT_FD").as_deref()
+            == Some(std::ffi::OsStr::new("3"))
+        {
+            // Restore original stdout saved by the test shebang wrapper after silencing libtest's header.
+            unsafe {
+                libc::dup2(3, 1);
+                libc::close(3);
+            }
+        }
+        let code = crate::client::exec_stub::run_exec_stub_cli(&[
+            OsString::from("shardc-exec-stub"),
+            stub_path,
+        ])
+        .unwrap_or_else(|err| {
+            eprintln!("e2e_trampoline_child_dispatch error: {err:#}");
+            1
+        });
+        std::process::exit(code);
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    struct E2eBuildScriptHarness {
+        tmp: TempDir,
+        config_path: PathBuf,
+        manifest_dir: PathBuf,
+        stub_path: PathBuf,
+        real_path: PathBuf,
+        meta: BuildScriptStubMetadata,
+        crate_name: String,
+        daemon_client: crate::client::daemon::DaemonClient,
+        shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        daemon_task: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    impl E2eBuildScriptHarness {
+        async fn setup(
+            crate_name: &str,
+            build_rs_source: &str,
+            use_daemon_in_wrap: bool,
+        ) -> Self {
+            let tmp = TempDir::new().unwrap();
+            let data_dir = tmp.path().join("data");
+            let sock_path = tmp.path().join("daemon.sock");
+            let config_path = tmp.path().join("config.toml");
+
+            let toml_text = format!(
+                "data_dir = {}\n[client]\ncoordinator_url = \"http://127.0.0.1:1\"\ndaemon_socket = {}\ncache_build_scripts = true\n",
+                serde_json::to_string(&data_dir.to_string_lossy()).unwrap(),
+                serde_json::to_string(&sock_path.to_string_lossy()).unwrap(),
+            );
+            fs::write(&config_path, toml_text).unwrap();
+
+            let mut config = crate::config::Config::default();
+            config.data_dir = Some(data_dir.clone());
+            config.client.coordinator_url = "http://127.0.0.1:1".to_string();
+            config.client.daemon_socket = Some(sock_path.clone());
+            config.client.cache_build_scripts = true;
+
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+            let daemon_cfg = config.clone();
+            let daemon_sock = sock_path.clone();
+            let daemon_task = tokio::spawn(async move {
+                let _ = crate::client::daemon::run_daemon_with_shutdown(
+                    &daemon_cfg,
+                    daemon_sock,
+                    std::time::Duration::from_secs(60),
+                    shutdown_rx,
+                )
+                .await;
+            });
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            let daemon_client = loop {
+                match crate::client::daemon::DaemonClient::connect_existing_readonly(&config).await {
+                    Ok(dc) => break dc,
+                    Err(err) => {
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "timed out waiting for test daemon at {}: {err}",
+                            sock_path.display()
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                }
+            };
+
+            let reg_name = "index.crates.io-0123456789abcdef";
+            let pkg_dir_name = format!("{crate_name}-1.0.0");
+            let manifest_dir = tmp
+                .path()
+                .join("registry")
+                .join("src")
+                .join(reg_name)
+                .join(&pkg_dir_name);
+            let cache_dir = tmp.path().join("registry").join("cache").join(reg_name);
+            fs::create_dir_all(&manifest_dir).unwrap();
+            fs::create_dir_all(&cache_dir).unwrap();
+            fs::write(manifest_dir.join(".cargo-ok"), b"{}").unwrap();
+            fs::write(
+                manifest_dir.join("Cargo.toml"),
+                format!("[package]\nname = \"{crate_name}\"\nversion = \"1.0.0\"\n"),
+            )
+            .unwrap();
+            fs::write(manifest_dir.join("build.rs"), build_rs_source).unwrap();
+            fs::write(
+                cache_dir.join(format!("{pkg_dir_name}.crate")),
+                b"dummy-crate-archive",
+            )
+            .unwrap();
+
+            let compile_out_dir = tmp
+                .path()
+                .join("target")
+                .join("debug")
+                .join("build")
+                .join(format!("{crate_name}-0123456789abcdef"));
+            fs::create_dir_all(&compile_out_dir).unwrap();
+
+            let mut wrap_env: HashMap<String, String> = HashMap::new();
+            wrap_env.insert(
+                "CARGO_MANIFEST_DIR".to_string(),
+                manifest_dir.to_string_lossy().into_owned(),
+            );
+            wrap_env.insert("CARGO_PKG_NAME".to_string(), crate_name.to_string());
+            wrap_env.insert("CARGO_PKG_VERSION".to_string(), "1.0.0".to_string());
+            for key in [
+                "PATH",
+                "HOME",
+                "RUSTUP_HOME",
+                "CARGO_HOME",
+                "RUSTUP_TOOLCHAIN",
+                "TMPDIR",
+            ] {
+                if let Ok(val) = std::env::var(key) {
+                    wrap_env.insert(key.to_string(), val);
+                }
+            }
+
+            let args = vec![
+                "--crate-name".to_string(),
+                "build_script_build".to_string(),
+                "--edition=2021".to_string(),
+                manifest_dir.join("build.rs").to_string_lossy().into_owned(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "--emit=dep-info,link".to_string(),
+                "-C".to_string(),
+                "extra-filename=-0123456789abcdef".to_string(),
+                "--out-dir".to_string(),
+                compile_out_dir.to_string_lossy().into_owned(),
+            ];
+
+            let wrap_out = crate::client::wrap::run_wrap_with_daemon(
+                &config,
+                Path::new("rustc"),
+                &args,
+                &manifest_dir,
+                &wrap_env,
+                if use_daemon_in_wrap {
+                    Some(&daemon_client)
+                } else {
+                    None
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                wrap_out.exit_code,
+                0,
+                "build.rs compile failed: {}",
+                String::from_utf8_lossy(&wrap_out.stderr)
+            );
+
+            let stub_path = compile_out_dir.join("build_script_build-0123456789abcdef");
+            let real_path = compile_out_dir.join("build_script_build-0123456789abcdef.shardc-real");
+            assert!(real_path.is_file(), "expected .shardc-real at {}", real_path.display());
+            let meta = crate::stub::read_build_script_stub_file(&stub_path)
+                .unwrap()
+                .expect("expected SHARDC_BUILD_SCRIPT_STUB_V1 at stub_path");
+            assert!(meta.rustc_sysroot.is_some());
+
+            // Replace `<data_dir>/client/bin/shardc-exec-stub` symlink with a tiny POSIX sh
+            // dispatcher that routes the kernel shebang invocation to `e2e_trampoline_child_dispatch`
+            // without polluting stdout with libtest's startup banner.
+            let shebang_path = config
+                .client_bin_dir()
+                .join(crate::client::cargo_cmd::EXEC_STUB_BIN_NAME);
+            let test_exe = std::env::current_exe().unwrap();
+            let quoted_exe = format!(
+                "'{}'",
+                test_exe.to_string_lossy().replace('\'', "'\\''")
+            );
+            let shim_script = format!(
+                "#!/bin/sh\nexport SHARDC_E2E_STUB_PATH=\"$1\"\nexport SHARDC_E2E_ORIG_STDOUT_FD=3\nexec 3>&1 1>/dev/null\nexec {quoted_exe} --exact client::build_script_cache::tests::e2e_trampoline_child_dispatch --nocapture\n"
+            );
+            let _ = fs::remove_file(&shebang_path);
+            fs::write(&shebang_path, shim_script).unwrap();
+            fs::set_permissions(&shebang_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+            Self {
+                tmp,
+                config_path,
+                manifest_dir,
+                stub_path,
+                real_path,
+                meta,
+                crate_name: crate_name.to_string(),
+                daemon_client,
+                shutdown_tx: Some(shutdown_tx),
+                daemon_task: Some(daemon_task),
+            }
+        }
+
+        fn base_exec_env(&self, out_dir: &Path) -> HashMap<String, String> {
+            let mut env = HashMap::new();
+            env.insert(
+                "OUT_DIR".to_string(),
+                out_dir.to_string_lossy().into_owned(),
+            );
+            env.insert(
+                "CARGO_MANIFEST_DIR".to_string(),
+                self.manifest_dir.to_string_lossy().into_owned(),
+            );
+            env.insert("CARGO_PKG_NAME".to_string(), self.crate_name.clone());
+            env.insert("CARGO_PKG_VERSION".to_string(), "1.0.0".to_string());
+            env.insert("TARGET".to_string(), self.meta.host_triple.clone());
+            env.insert("HOST".to_string(), self.meta.host_triple.clone());
+            env.insert("PROFILE".to_string(), "debug".to_string());
+            env.insert("OPT_LEVEL".to_string(), "0".to_string());
+            env.insert("DEBUG".to_string(), "true".to_string());
+            env
+        }
+
+        async fn run_stub(
+            &self,
+            out_dir: &Path,
+            extra_env: &[(&str, &str)],
+        ) -> std::process::Output {
+            let mut cmd = std::process::Command::new(&self.stub_path);
+            cmd.current_dir(&self.manifest_dir)
+                .env("SHARDC_CONFIG", &self.config_path)
+                .env_remove("SHARDC_DISABLE")
+                .env_remove("SHARDC_NO_CACHE")
+                .env_remove("SHARDC_DISABLE_BUILD_SCRIPT_CACHE")
+                .env_remove("SHARDC_IN_BUILD_SCRIPT_OBSERVER")
+                .env_remove("LD_LIBRARY_PATH")
+                .env_remove("LD_PRELOAD")
+                .env_remove("LD_AUDIT")
+                .env_remove("XDG_CONFIG_HOME");
+            for (k, v) in self.base_exec_env(out_dir) {
+                cmd.env(k, v);
+            }
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            tokio::task::spawn_blocking(move || cmd.output().unwrap())
+                .await
+                .unwrap()
+        }
+
+        fn tier1_manifest_key(&self, out_dir: &Path) -> String {
+            let host_profile = PathBuf::from(&self.meta.host_target_profile_dir);
+            let lib_dirs = vec![host_profile.join("deps"), host_profile];
+            compute_tier1_manifest_key(&self.meta, &self.base_exec_env(out_dir), &lib_dirs)
+                .unwrap()
+        }
+
+        async fn shutdown(mut self) {
+            if let Some(tx) = self.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.daemon_task.take() {
+                let _ = handle.await;
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn e2e_local_tier1_nondeterministic_build_script_hits_cache_with_bit_identical_out_dir() {
+        let build_rs = r#"
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn main() {
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let gen_path = out_dir.join("gen.rs");
+    fs::write(
+        &gen_path,
+        format!("pub const NONCE: u128 = {nonce};\n// out_file={}\n", gen_path.display()),
+    )
+    .unwrap();
+    println!("cargo::rustc-cfg=foo");
+    println!("cargo::rustc-env=OUT_FILE={}", gen_path.display());
+}
+"#;
+        let harness = E2eBuildScriptHarness::setup("nondet_e2e", build_rs, true).await;
+
+        let out_dir_1 = harness.tmp.path().join("out_1");
+        let out_dir_2 = harness.tmp.path().join("out_2");
+        fs::create_dir_all(&out_dir_1).unwrap();
+        fs::create_dir_all(&out_dir_2).unwrap();
+
+        let out1 = harness.run_stub(&out_dir_1, &[]).await;
+        assert!(
+            out1.status.success(),
+            "run 1 failed: {}",
+            String::from_utf8_lossy(&out1.stderr)
+        );
+        let stdout1 = String::from_utf8(out1.stdout).unwrap();
+        let gen1 = fs::read_to_string(out_dir_1.join("gen.rs")).unwrap();
+        assert!(stdout1.contains("cargo::rustc-cfg=foo\n"));
+        assert!(stdout1.contains(&format!("cargo::rustc-env=OUT_FILE={}/gen.rs\n", out_dir_1.display())));
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        // Remove `.shardc-real`? No — keep it, and prove replay hits cache by verifying
+        // `gen.rs` in `out_dir_2` has the exact same NONCE from run 1 with rewritten path!
+        // Also verify cache manifest exists.
+        let t1_key = harness.tier1_manifest_key(&out_dir_1);
+        let variants = harness
+            .daemon_client
+            .get_local_build_script_manifest(
+                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                &t1_key,
+            )
+            .await
+            .unwrap();
+        assert_eq!(variants.len(), 1, "expected 1 cached Tier 1 variant after run 1");
+
+        let out2 = harness.run_stub(&out_dir_2, &[]).await;
+        assert!(
+            out2.status.success(),
+            "run 2 failed: {}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
+        let stdout2 = String::from_utf8(out2.stdout).unwrap();
+        let gen2 = fs::read_to_string(out_dir_2.join("gen.rs")).unwrap();
+
+        let o1 = out_dir_1.display().to_string();
+        let o2 = out_dir_2.display().to_string();
+        assert_eq!(gen2, gen1.replace(&o1, &o2));
+        assert_eq!(stdout2, stdout1.replace(&o1, &o2));
+
+        harness.shutdown().await;
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn e2e_local_tier1_non_empty_out_dir_fails_closed_and_runtime_bypass_execs_real() {
+        let build_rs = r#"
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn main() {
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    fs::write(out_dir.join("nonce.txt"), format!("{nonce}\n")).unwrap();
+    println!("cargo::rustc-cfg=ran_real");
+}
+"#;
+        // Also exercises `daemon: None` (`rustc --print sysroot` fallback) in `wrap.rs`.
+        let harness = E2eBuildScriptHarness::setup("bypass_e2e", build_rs, false).await;
+
+        // 1. Pre-populated OUT_DIR fails closed: runs real binary, preserves existing file, does NOT cache.
+        let out_pre = harness.tmp.path().join("out_pre");
+        fs::create_dir_all(&out_pre).unwrap();
+        fs::write(out_pre.join("existing.txt"), b"keep").unwrap();
+
+        let res_pre = harness.run_stub(&out_pre, &[]).await;
+        assert!(
+            res_pre.status.success(),
+            "non-empty OUT_DIR run failed: {}",
+            String::from_utf8_lossy(&res_pre.stderr)
+        );
+        assert_eq!(fs::read(out_pre.join("existing.txt")).unwrap(), b"keep");
+        assert!(out_pre.join("nonce.txt").is_file());
+        assert_eq!(
+            String::from_utf8_lossy(&res_pre.stdout),
+            "cargo::rustc-cfg=ran_real\n"
+        );
+
+        let t1_key = harness.tier1_manifest_key(&out_pre);
+        assert!(
+            harness
+                .daemon_client
+                .get_local_build_script_manifest(
+                    crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                    crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                    &t1_key,
+                )
+                .await
+                .unwrap()
+                .is_empty(),
+            "non-empty OUT_DIR run must not populate cache"
+        );
+
+        // 2. SHARDC_DISABLE_BUILD_SCRIPT_CACHE=1 bypasses observer & cache cleanly.
+        let out_dis = harness.tmp.path().join("out_dis");
+        fs::create_dir_all(&out_dis).unwrap();
+        let res_dis = harness.run_stub(&out_dis, &[("SHARDC_DISABLE_BUILD_SCRIPT_CACHE", "1")]).await;
+        assert!(res_dis.status.success());
+        assert!(out_dis.join("nonce.txt").is_file());
+        assert_eq!(
+            String::from_utf8_lossy(&res_dis.stdout),
+            "cargo::rustc-cfg=ran_real\n"
+        );
+        assert!(
+            harness
+                .daemon_client
+                .get_local_build_script_manifest(
+                    crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                    crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                    &t1_key,
+                )
+                .await
+                .unwrap()
+                .is_empty(),
+            "SHARDC_DISABLE_BUILD_SCRIPT_CACHE=1 must not populate cache"
+        );
+
+        // 3. LD_PRELOAD=/nonexistent bypasses observer & cache cleanly.
+        let out_ldp = harness.tmp.path().join("out_ldp");
+        fs::create_dir_all(&out_ldp).unwrap();
+        let res_ldp = harness.run_stub(&out_ldp, &[("LD_PRELOAD", "/nonexistent")]).await;
+        assert!(res_ldp.status.success());
+        assert!(out_ldp.join("nonce.txt").is_file());
+        assert_eq!(
+            String::from_utf8_lossy(&res_ldp.stdout),
+            "cargo::rustc-cfg=ran_real\n"
+        );
+        assert!(
+            harness
+                .daemon_client
+                .get_local_build_script_manifest(
+                    crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                    crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                    &t1_key,
+                )
+                .await
+                .unwrap()
+                .is_empty(),
+            "LD_PRELOAD must not populate cache"
+        );
+        let _ = &harness.real_path;
+
+        harness.shutdown().await;
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn e2e_local_tier1_jay_style_git_and_external_write_fail_closed() {
+        let build_rs_git = r#"
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn main() {
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let ok = Command::new("git").arg("--version").output().is_ok();
+    fs::write(out_dir.join("git_ran.txt"), format!("ok={ok}\n")).unwrap();
+    println!("cargo::warning=git_invoked={ok}");
+    println!("cargo::rustc-cfg=from_git");
+}
+"#;
+        let h_git = E2eBuildScriptHarness::setup("jay_git_e2e", build_rs_git, true).await;
+        let out_git = h_git.tmp.path().join("out_git");
+        fs::create_dir_all(&out_git).unwrap();
+        let res_git = h_git.run_stub(&out_git, &[]).await;
+        assert!(
+            res_git.status.success(),
+            "git build.rs failed: {}",
+            String::from_utf8_lossy(&res_git.stderr)
+        );
+        let stdout_git = String::from_utf8_lossy(&res_git.stdout);
+        assert!(stdout_git.contains("cargo::warning=git_invoked="));
+        assert!(stdout_git.contains("cargo::rustc-cfg=from_git"));
+        assert!(out_git.join("git_ran.txt").is_file());
+
+        let git_t1_key = h_git.tier1_manifest_key(&out_git);
+        assert!(
+            h_git
+                .daemon_client
+                .get_local_build_script_manifest(
+                    crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                    crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                    &git_t1_key,
+                )
+                .await
+                .unwrap()
+                .is_empty(),
+            "git-invoking build.rs must NOT populate cache"
+        );
+        h_git.shutdown().await;
+
+        let build_rs_ext = r#"
+use std::fs;
+use std::path::PathBuf;
+
+fn main() {
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let outside = PathBuf::from(std::env::var_os("E2E_OUTSIDE_FILE").unwrap());
+    fs::write(&outside, b"mutated-outside").unwrap();
+    fs::write(out_dir.join("ext_ran.txt"), b"ok").unwrap();
+    println!("cargo::warning=mutated_outside");
+}
+"#;
+        let h_ext = E2eBuildScriptHarness::setup("jay_ext_e2e", build_rs_ext, true).await;
+        let out_ext = h_ext.tmp.path().join("out_ext");
+        let outside_file = h_ext.tmp.path().join("outside_target.txt");
+        fs::create_dir_all(&out_ext).unwrap();
+        let outside_str = outside_file.to_string_lossy().into_owned();
+        let res_ext = h_ext.run_stub(&out_ext, &[("E2E_OUTSIDE_FILE", &outside_str)]).await;
+        assert!(
+            res_ext.status.success(),
+            "external-write build.rs failed: {}",
+            String::from_utf8_lossy(&res_ext.stderr)
+        );
+        assert_eq!(fs::read(&outside_file).unwrap(), b"mutated-outside");
+        assert_eq!(
+            String::from_utf8_lossy(&res_ext.stdout),
+            "cargo::warning=mutated_outside\n"
+        );
+        assert!(out_ext.join("ext_ran.txt").is_file());
+
+        let ext_t1_key = h_ext.tier1_manifest_key(&out_ext);
+        assert!(
+            h_ext
+                .daemon_client
+                .get_local_build_script_manifest(
+                    crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                    crate::client::local_ac::LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                    &ext_t1_key,
+                )
+                .await
+                .unwrap()
+                .is_empty(),
+            "external-mutating build.rs must NOT populate cache"
+        );
+        h_ext.shutdown().await;
     }
 }

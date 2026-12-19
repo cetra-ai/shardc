@@ -14,7 +14,8 @@ use crate::client::daemon::{CasBlobRequest, DaemonClient, HydrateOutcome, Hydrat
 use crate::config::Config;
 use crate::stub::{
     ExecStubMetadata, MAX_EXEC_STUB_BYTES, StubArtifactKind, StubMetadata,
-    hydrate_exec_stub_from_file, read_exec_stub_file,
+    has_build_script_stub_header, hydrate_exec_stub_from_file, read_build_script_stub_file,
+    read_exec_stub_file,
 };
 use crate::transport::CoordinatorClientTransport;
 
@@ -40,6 +41,23 @@ where
     let user_args = &raw_os_args[2..];
     let target_path = fs::canonicalize(&invoked_path)
         .with_context(|| format!("failed to resolve stub path {}", invoked_path.display()))?;
+
+    if let Some(bs_meta) = read_build_script_stub_file(&target_path)? {
+        return crate::client::build_script_cache::run_build_script_trampoline_cli(
+            &target_path,
+            &invoked_path,
+            user_args,
+            &bs_meta,
+            load_config,
+        );
+    }
+    if has_build_script_stub_header(&target_path) {
+        eprintln!(
+            "shardc-exec-stub: refusing to execute corrupted or tampered SHARDC_BUILD_SCRIPT_STUB_V1 stub {}; rebuild to regenerate it",
+            target_path.display()
+        );
+        return Ok(1);
+    }
 
     let Some(meta) = read_exec_stub_file(&target_path)? else {
         if has_exec_stub_shebang(&target_path) {
@@ -350,7 +368,7 @@ fn stage_exec_stub_copy_for_readonly(
     Ok(staged_path)
 }
 
-fn exec_replacing_process(
+pub(crate) fn exec_replacing_process(
     exec_path: &Path,
     invoked_path: &Path,
     user_args: &[OsString],
@@ -459,6 +477,8 @@ mod tests {
 }
 }
 
+#[cfg(unix)]
+pub(crate) use unix_impl::exec_replacing_process;
 #[cfg(unix)]
 pub use unix_impl::run_exec_stub_cli;
 

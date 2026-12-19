@@ -575,20 +575,7 @@ fn should_stub_linked_binary(
 }
 
 #[cfg(not(windows))]
-fn resolve_exec_stub_shebang_path(config: &Config) -> Option<PathBuf> {
-    let coordinator_url = config.client.coordinator_url.as_str();
-    if coordinator_url.is_empty()
-        || coordinator_url
-            .chars()
-            .any(|c| c.is_ascii_whitespace() || c.is_ascii_control() || c.is_whitespace() || c.is_control())
-    {
-        tracing::debug!(
-            coordinator_url = %coordinator_url,
-            "coordinator_url is empty or contains ASCII whitespace/control chars for SHARDC_EXEC_STUB_V1; falling back to eager binary"
-        );
-        return None;
-    }
-
+pub(crate) fn resolve_shardc_exec_stub_shebang_path_only(config: &Config) -> Option<PathBuf> {
     let bin_dir = config.client_bin_dir();
     if let Err(err) = fs::create_dir_all(&bin_dir) {
         tracing::debug!(
@@ -637,6 +624,25 @@ fn resolve_exec_stub_shebang_path(config: &Config) -> Option<PathBuf> {
         );
         return None;
     }
+    Some(link_path)
+}
+
+#[cfg(not(windows))]
+fn resolve_exec_stub_shebang_path(config: &Config) -> Option<PathBuf> {
+    let coordinator_url = config.client.coordinator_url.as_str();
+    if coordinator_url.is_empty()
+        || coordinator_url
+            .chars()
+            .any(|c| c.is_ascii_whitespace() || c.is_ascii_control() || c.is_whitespace() || c.is_control())
+    {
+        tracing::debug!(
+            coordinator_url = %coordinator_url,
+            "coordinator_url is empty or contains ASCII whitespace/control chars for SHARDC_EXEC_STUB_V1; falling back to eager binary"
+        );
+        return None;
+    }
+
+    let link_path = resolve_shardc_exec_stub_shebang_path_only(config)?;
     let Some(shebang_str) = link_path.to_str() else {
         return None;
     };
@@ -657,6 +663,142 @@ fn resolve_exec_stub_shebang_path(config: &Config) -> Option<PathBuf> {
         return None;
     }
     Some(link_path)
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
+async fn maybe_install_build_script_trampoline(
+    daemon: Option<&DaemonClient>,
+    config: &Config,
+    rustc_path: &Path,
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+    dag_store: &DagStore,
+    manifest_dir: &Path,
+    pre_probed_driver: Option<(ProbedToolchain, Option<Option<GlibcVersion>>)>,
+) {
+    let Some(pkg_info) = crate::client::collect::detect_crates_io_package_sha256(
+        manifest_dir,
+        client_env,
+        config.client.max_source_bytes,
+    ) else {
+        return;
+    };
+
+    let probed = match pre_probed_driver {
+        Some((tc, _)) => tc,
+        None => match probe_driver_with_daemon_or_local(
+            daemon,
+            rustc_path,
+            cwd,
+            client_env,
+            inherit_os_env,
+        )
+        .await
+        {
+            Ok((tc, _)) => tc,
+            Err(_) => return,
+        },
+    };
+
+    let sysroot = match probed
+        .sysroot_rustc
+        .as_deref()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+    {
+        Some(p) => p,
+        None => {
+            let program = resolve_local_program(rustc_path, cwd, client_env, inherit_os_env);
+            let mut cmd = tokio::process::Command::new(&program);
+            cmd.arg("--print")
+                .arg("sysroot")
+                .current_dir(cwd)
+                .stdin(Stdio::null());
+            if !inherit_os_env {
+                cmd.env_clear().envs(client_env);
+            }
+            cmd.env_remove("SHARDC_AUTH_TOKEN");
+            let Ok(output) = cmd.output().await else {
+                return;
+            };
+            if !output.status.success() {
+                return;
+            }
+            let Ok(s) = std::str::from_utf8(&output.stdout) else {
+                return;
+            };
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            PathBuf::from(trimmed)
+        }
+    };
+
+    let Some(shebang_path) = resolve_shardc_exec_stub_shebang_path_only(config) else {
+        return;
+    };
+    let Some(eligible) = crate::client::build_script_cache::analyze_eligible_build_script_compile(
+        args,
+        cwd,
+        manifest_dir,
+        &pkg_info.package_sha256,
+        &probed.release,
+        &probed.commit_hash,
+        &probed.host_triple,
+        dag_store,
+    ) else {
+        return;
+    };
+
+    let Ok(real_binary_digest) = DagStore::hash_file(&eligible.binary_path) else {
+        return;
+    };
+    let Some(binary_file_name) = eligible.binary_path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let real_sibling_filename = format!("{binary_file_name}.shardc-real");
+    let real_path = eligible.binary_path.with_file_name(&real_sibling_filename);
+
+    let meta = crate::stub::BuildScriptStubMetadata {
+        real_sibling_filename,
+        original_real_abs_path: real_path.to_string_lossy().into_owned(),
+        real_binary_digest,
+        build_script_compile_digest: eligible.build_script_compile_digest,
+        package_sha256: pkg_info.package_sha256,
+        crate_name: pkg_info.crate_name,
+        crate_version: pkg_info.crate_version,
+        rustc_release: probed.release,
+        rustc_commit_hash: probed.commit_hash,
+        host_triple: probed.host_triple,
+        host_target_profile_dir: eligible.host_target_profile_dir.to_string_lossy().into_owned(),
+        rustc_sysroot: Some(sysroot.to_string_lossy().into_owned()),
+    };
+
+    if let Err(err) = fs::rename(&eligible.binary_path, &real_path) {
+        tracing::debug!(
+            error = %err,
+            binary = %eligible.binary_path.display(),
+            real_path = %real_path.display(),
+            "failed to rename build-script binary to .shardc-real; leaving unwrapped"
+        );
+        return;
+    }
+    if let Err(err) =
+        crate::stub::write_build_script_stub_atomic(&eligible.binary_path, &shebang_path, &meta)
+    {
+        tracing::debug!(
+            error = %err,
+            binary = %eligible.binary_path.display(),
+            "failed to write SHARDC_BUILD_SCRIPT_STUB_V1; rolling back .shardc-real"
+        );
+        let _ = fs::rename(&real_path, &eligible.binary_path);
+    }
 }
 
 enum OwnedExecStubTarget {
@@ -1615,7 +1757,7 @@ async fn run_wrap_traced(
             if let Some(t) = trace.as_mut() {
                 t.set_outcome("local_only", Some(reason.to_string()));
             }
-            return run_shardable_or_local_fallback(
+            let out = run_shardable_or_local_fallback(
                 None,
                 dag_ctx,
                 daemon,
@@ -1636,7 +1778,33 @@ async fn run_wrap_traced(
                 clippy_host_recipe.as_ref(),
                 trace.as_mut(),
             )
-            .await;
+            .await?;
+
+            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            if !is_clippy
+                && reason == "build script"
+                && out.exit_code == 0
+                && config.client.cache_build_scripts
+                && !config.client.no_cache
+                && !config.client.disable
+                && let Some(manifest_dir) = manifest_dir
+            {
+                maybe_install_build_script_trampoline(
+                    daemon,
+                    config,
+                    rustc_path,
+                    args,
+                    cwd,
+                    client_env,
+                    inherit_os_env,
+                    &dag_store,
+                    manifest_dir,
+                    pre_probed_driver.take(),
+                )
+                .await;
+            }
+
+            return Ok(out);
         }
     };
 
