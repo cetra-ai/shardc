@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -17,6 +17,8 @@ use crate::proto::{CrateKindProto, CrateOutcomeProto};
 use crate::toolchain::is_safe_filename;
 
 const CC_CACHE_KEY_DOMAIN: &str = "shardc-cc-key-v1";
+const MSVC_CC_CACHE_KEY_DOMAIN: &str = "shardc-msvc-cc-key-v1";
+const MAX_MSVC_DATE_TIME_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 
 const POST_PREPROCESS_ENV_VARS: &[&str] = &[
     "COMPILER_PATH",
@@ -132,10 +134,11 @@ fn is_wrapper_compiler_path(
     client_bin_dir: &Path,
     self_exe: &Path,
 ) -> bool {
-    if matches!(
-        candidate.file_name().and_then(|n| n.to_str()),
-        Some("shardc-cc" | "shardc-cxx")
-    ) {
+    let base_lower = candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| crate::platform::strip_exe_suffix(n).to_ascii_lowercase());
+    if matches!(base_lower.as_deref(), Some("shardc-cc" | "shardc-cxx")) {
         return true;
     }
     if crate::client::cargo_cmd::is_competing_wrapper_path(candidate) {
@@ -146,54 +149,58 @@ fn is_wrapper_compiler_path(
     let cc_wrap_dir = client_bin_dir.join(CC_WRAP_SUBDIR);
     let wrap_cc_link = cc_wrap_dir.join("cc");
     let wrap_cxx_link = cc_wrap_dir.join("c++");
+    let wrap_cl_link = cc_wrap_dir.join(crate::platform::exe_name("cl"));
+    let wrap_clang_cl_link = cc_wrap_dir.join(crate::platform::exe_name("clang-cl"));
     if candidate == self_exe
         || candidate == legacy_cc_link
         || candidate == legacy_cxx_link
         || candidate == wrap_cc_link
         || candidate == wrap_cxx_link
+        || candidate == wrap_cl_link
+        || candidate == wrap_clang_cl_link
     {
         return true;
     }
     let norm_candidate = lexical_normalize(candidate);
     if norm_candidate == lexical_normalize(&wrap_cc_link)
         || norm_candidate == lexical_normalize(&wrap_cxx_link)
+        || norm_candidate == lexical_normalize(&wrap_cl_link)
+        || norm_candidate == lexical_normalize(&wrap_clang_cl_link)
     {
         return true;
     }
-    if let Ok(canon_candidate) = std::fs::canonicalize(candidate) {
-        if let Ok(canon_self) = std::fs::canonicalize(self_exe)
-            && canon_candidate == canon_self
-        {
-            return true;
-        }
-        if let Ok(canon_cc) = std::fs::canonicalize(&legacy_cc_link)
-            && canon_candidate == canon_cc
-        {
-            return true;
-        }
-        if let Ok(canon_cxx) = std::fs::canonicalize(&legacy_cxx_link)
-            && canon_candidate == canon_cxx
-        {
-            return true;
-        }
-        if let Ok(canon_wrap_cc) = std::fs::canonicalize(&wrap_cc_link)
-            && canon_candidate == canon_wrap_cc
-        {
-            return true;
-        }
-        if let Ok(canon_wrap_cxx) = std::fs::canonicalize(&wrap_cxx_link)
-            && canon_candidate == canon_wrap_cxx
-        {
-            return true;
+    if let Ok(canon_candidate) = crate::platform::canonicalize_clean(candidate) {
+        for known in [
+            self_exe,
+            &legacy_cc_link,
+            &legacy_cxx_link,
+            &wrap_cc_link,
+            &wrap_cxx_link,
+            &wrap_cl_link,
+            &wrap_clang_cl_link,
+        ] {
+            if let Ok(canon_known) = crate::platform::canonicalize_clean(known)
+                && canon_candidate == canon_known
+            {
+                return true;
+            }
         }
     }
     if matches!(
-        candidate.file_name().and_then(|s| s.to_str()),
-        Some("cc" | "c++")
+        base_lower.as_deref(),
+        Some("cc" | "c++" | "cl" | "clang-cl")
     ) && let (Some(cand_parent), Ok(canon_wrap_dir)) = (
-        candidate.parent().and_then(|p| std::fs::canonicalize(p).ok()),
-        std::fs::canonicalize(&cc_wrap_dir),
+        candidate
+            .parent()
+            .and_then(|p| crate::platform::canonicalize_clean(p).ok()),
+        crate::platform::canonicalize_clean(&cc_wrap_dir),
     ) && cand_parent == canon_wrap_dir
+    {
+        return true;
+    }
+    if cfg!(windows)
+        && (crate::platform::files_match_by_identity_or_hash(candidate, self_exe)
+            || crate::platform::is_likely_shardc_binary(candidate))
     {
         return true;
     }
@@ -646,9 +653,10 @@ fn compiler_probe_cache_key(real_compiler: &Path, language_mode: &str) -> anyhow
     ))
 }
 
-fn write_probe_cache_atomic(
+fn write_json_cache_atomic<T: serde::Serialize>(
     cache_path: &Path,
-    map: &HashMap<String, CompilerIdentity>,
+    tmp_prefix: &str,
+    map: &HashMap<String, T>,
 ) -> anyhow::Result<()> {
     let parent = cache_path
         .parent()
@@ -656,7 +664,7 @@ fn write_probe_cache_atomic(
     std::fs::create_dir_all(parent)?;
     let encoded = serde_json::to_vec(map)?;
     let tmp_path = parent.join(format!(
-        ".cc_probe_cache.json.tmp.{}.{}",
+        "{tmp_prefix}.{}.{}",
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
@@ -744,7 +752,7 @@ pub async fn probe_compiler_identity(
     };
 
     cache_map.insert(cache_key, identity.clone());
-    if let Err(err) = write_probe_cache_atomic(&cache_path, &cache_map) {
+    if let Err(err) = write_json_cache_atomic(&cache_path, ".cc_probe_cache.json.tmp", &cache_map) {
         tracing::debug!(
             error = %err,
             path = %cache_path.display(),
@@ -755,6 +763,18 @@ pub async fn probe_compiler_identity(
     Ok(identity)
 }
 
+fn env_lookup_ci<'a>(env: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    env.get(key).map(String::as_str).or_else(|| {
+        if cfg!(windows) {
+            env.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.as_str())
+        } else {
+            None
+        }
+    })
+}
+
 fn register_root_candidate(
     map: &mut HashMap<String, (usize, &'static str)>,
     path: &Path,
@@ -762,7 +782,7 @@ fn register_root_candidate(
     placeholder: &'static str,
 ) {
     let raw = path.to_string_lossy();
-    let trimmed = raw.trim_end_matches('/');
+    let trimmed = raw.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
         return;
     }
@@ -777,21 +797,21 @@ pub fn build_normalization_roots(
     env: &HashMap<String, String>,
 ) -> Vec<(String, &'static str)> {
     let sources: [(usize, &'static str, Option<&str>); 5] = [
-        (0, "/__mr_out__", env.get("OUT_DIR").map(String::as_str)),
+        (0, "/__mr_out__", env_lookup_ci(env, "OUT_DIR")),
         (
             1,
             "/__mr_target__",
-            env.get("CARGO_TARGET_DIR").map(String::as_str),
+            env_lookup_ci(env, "CARGO_TARGET_DIR"),
         ),
         (
             2,
             "/__mr_manifest__",
-            env.get("CARGO_MANIFEST_DIR").map(String::as_str),
+            env_lookup_ci(env, "CARGO_MANIFEST_DIR"),
         ),
         (
             3,
             "/__mr_cargo_home__",
-            env.get("CARGO_HOME").map(String::as_str),
+            env_lookup_ci(env, "CARGO_HOME"),
         ),
         (4, "/__mr_cwd__", Some("")),
     ];
@@ -804,7 +824,7 @@ pub fn build_normalization_roots(
             _ => continue,
         };
         register_root_candidate(&mut dedup, &base_path, prio, placeholder);
-        if let Ok(canon) = std::fs::canonicalize(&base_path)
+        if let Ok(canon) = crate::platform::canonicalize_clean(&base_path)
             && canon != base_path
         {
             register_root_candidate(&mut dedup, &canon, prio, placeholder);
@@ -1328,22 +1348,35 @@ fn move_staged_object_to_dest(staged_path: &Path, dest: &Path) -> anyhow::Result
     }
 }
 
+async fn exec_local_passthrough_with_overlay(
+    real_compiler: &Path,
+    args: &[String],
+    cwd: &Path,
+    overlay: Option<&MsvcEnvOverlay>,
+) -> anyhow::Result<i32> {
+    let mut cmd = tokio::process::Command::new(real_compiler);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_remove("SHARDC_AUTH_TOKEN")
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if let Some(ov) = overlay {
+        ov.apply(&mut cmd);
+    }
+    let status = cmd
+        .status()
+        .await
+        .with_context(|| format!("failed to execute {}", real_compiler.display()))?;
+    Ok(exit_code_from_status(status))
+}
+
 async fn exec_local_passthrough(
     real_compiler: &Path,
     args: &[String],
     cwd: &Path,
 ) -> anyhow::Result<i32> {
-    let status = tokio::process::Command::new(real_compiler)
-        .args(args)
-        .current_dir(cwd)
-        .env_remove("SHARDC_AUTH_TOKEN")
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .await
-        .with_context(|| format!("failed to execute {}", real_compiler.display()))?;
-    Ok(exit_code_from_status(status))
+    exec_local_passthrough_with_overlay(real_compiler, args, cwd, None).await
 }
 
 fn build_local_compile_args(
@@ -1361,21 +1394,33 @@ fn build_local_compile_args(
     local_args
 }
 
+async fn run_local_compile_captured_with_overlay(
+    real_compiler: &Path,
+    local_args: &[String],
+    cwd: &Path,
+    overlay: Option<&MsvcEnvOverlay>,
+) -> anyhow::Result<std::process::Output> {
+    let mut cmd = tokio::process::Command::new(real_compiler);
+    cmd.args(local_args)
+        .current_dir(cwd)
+        .env_remove("SHARDC_AUTH_TOKEN")
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(ov) = overlay {
+        ov.apply(&mut cmd);
+    }
+    cmd.output()
+        .await
+        .with_context(|| format!("failed to execute {}", real_compiler.display()))
+}
+
 async fn run_local_compile_captured(
     real_compiler: &Path,
     local_args: &[String],
     cwd: &Path,
 ) -> anyhow::Result<std::process::Output> {
-    tokio::process::Command::new(real_compiler)
-        .args(local_args)
-        .current_dir(cwd)
-        .env_remove("SHARDC_AUTH_TOKEN")
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .with_context(|| format!("failed to execute {}", real_compiler.display()))
+    run_local_compile_captured_with_overlay(real_compiler, local_args, cwd, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1384,7 +1429,7 @@ async fn maybe_record_c_telemetry_span(
     dc: &DaemonClient,
     cwd: &Path,
     env: &HashMap<String, String>,
-    inv: &CcInvocation,
+    input_path: &Path,
     target_triple: &str,
     start_unix_ms: u64,
     start_instant: std::time::Instant,
@@ -1410,7 +1455,7 @@ async fn maybe_record_c_telemetry_span(
         .filter(|s| !s.is_empty())
         .cloned()
         .or_else(|| {
-            inv.input_path
+            input_path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
@@ -1420,7 +1465,15 @@ async fn maybe_record_c_telemetry_span(
 
     let cwd_norm = lexical_normalize(cwd);
     let cwd_str = cwd_norm.to_string_lossy();
-    let home_str = env.get("HOME").map(String::as_str).unwrap_or("");
+    let home_str = env
+        .get("HOME")
+        .map(String::as_str)
+        .or_else(|| {
+            env.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("USERPROFILE"))
+                .map(|(_, v)| v.as_str())
+        })
+        .unwrap_or("");
     let prefixes = [(cwd_str.as_ref(), "<workspace>"), (home_str, "<home>")];
 
     let fallback_reason_str = fallback_reason
@@ -1498,6 +1551,20 @@ pub async fn run_cc_wrapper(
     args: &[String],
     cwd: &Path,
 ) -> anyhow::Result<i32> {
+    run_cc_wrapper_with_mode(config, is_cxx, false, args, cwd).await
+}
+
+/// Entry point for C/C++ compiler wrapper shims (`cc`, `c++`, `cl`, `clang-cl`).
+pub async fn run_cc_wrapper_with_mode(
+    config: &Config,
+    is_cxx: bool,
+    is_msvc: bool,
+    args: &[String],
+    cwd: &Path,
+) -> anyhow::Result<i32> {
+    if is_msvc {
+        return run_msvc_cc_wrapper(config, args, cwd).await;
+    }
     let self_exe = std::env::current_exe().unwrap_or_default();
     let path_env = std::env::var_os("PATH");
     let real_compiler = resolve_real_compiler(
@@ -1601,7 +1668,7 @@ pub async fn run_cc_wrapper(
                             &dc,
                             cwd,
                             &env,
-                            &inv,
+                            &inv.input_path,
                             target_for_span,
                             start_unix_ms,
                             start_instant,
@@ -1682,7 +1749,7 @@ pub async fn run_cc_wrapper(
                                 &dc,
                                 cwd,
                                 &env,
-                                &inv,
+                                &inv.input_path,
                                 &remote_req.target_triple,
                                 start_unix_ms,
                                 start_instant,
@@ -1745,7 +1812,7 @@ pub async fn run_cc_wrapper(
             &dc,
             cwd,
             &env,
-            &inv,
+            &inv.input_path,
             target_for_span,
             start_unix_ms,
             start_instant,
@@ -1762,7 +1829,7 @@ pub async fn run_cc_wrapper(
             &dc,
             cwd,
             &env,
-            &inv,
+            &inv.input_path,
             target_for_span,
             start_unix_ms,
             start_instant,
@@ -1806,6 +1873,1278 @@ pub async fn run_cc_wrapper(
     }
 
     Ok(code)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MsvcInvocation {
+    pub source_path: PathBuf,
+    pub output_path: PathBuf,
+    pub language_mode: String, // "c" | "c++"
+    pub preprocess_args: Vec<String>,
+    pub remote_compile_flags: Vec<String>,
+    pub debuginfo_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MsvcClassification {
+    Eligible(MsvcInvocation),
+    PassThrough(&'static str),
+}
+
+fn canonicalize_msvc_flag_body(body: &str) -> Cow<'_, str> {
+    if let Some((prefix, val)) = body.split_once(':') {
+        if prefix.eq_ignore_ascii_case("arch") {
+            return Cow::Owned(format!("arch:{}", val.to_ascii_uppercase()));
+        }
+        if prefix.eq_ignore_ascii_case("std")
+            || prefix.eq_ignore_ascii_case("fp")
+            || prefix.eq_ignore_ascii_case("guard")
+            || prefix.eq_ignore_ascii_case("volatile")
+            || prefix.eq_ignore_ascii_case("diagnostics")
+        {
+            return Cow::Owned(format!(
+                "{}:{}",
+                prefix.to_ascii_lowercase(),
+                val.to_ascii_lowercase()
+            ));
+        }
+    }
+    Cow::Borrowed(body)
+}
+
+fn is_invalid_msvc_output_path(val: &str) -> bool {
+    is_rejected_output_path(val)
+        || val.ends_with('\\')
+        || val.ends_with('/')
+        || Path::new(val).file_name().is_none()
+        || Path::new(val).extension().is_none()
+}
+
+pub(crate) fn classify_msvc_args(args: &[String]) -> MsvcClassification {
+    let mut saw_compile_only = false;
+    let mut forced_lang: Option<&'static str> = None;
+    let mut output_path: Option<PathBuf> = None;
+    let mut source_path: Option<PathBuf> = None;
+    let mut preprocess_args: Vec<String> = Vec::new();
+    let mut remote_compile_flags: Vec<String> = Vec::new();
+    let mut debuginfo_enabled = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg.is_empty() || arg.starts_with('@') {
+            return MsvcClassification::PassThrough("unsupported_msvc_flag");
+        }
+        if let Some(body) = arg.strip_prefix('/').or_else(|| arg.strip_prefix('-')) {
+            if body.is_empty() {
+                return MsvcClassification::PassThrough("unsupported_msvc_flag");
+            }
+            if matches!(
+                body,
+                "E" | "EP" | "P" | "Zi" | "ZI" | "GL" | "showIncludes" | "link" | "Xclang"
+            ) || body.starts_with("Yc")
+                || body.starts_with("Yu")
+                || body.starts_with("Fp")
+                || body.starts_with("FA")
+                || body.starts_with("Fa")
+                || body.starts_with("Fd")
+                || body.starts_with("Fe")
+                || body.starts_with("FR")
+                || body.starts_with("Fr")
+                || body.starts_with("analyze")
+                || body.starts_with("clang:")
+                || body.starts_with("imsvc")
+            {
+                return MsvcClassification::PassThrough("unsupported_msvc_flag");
+            }
+
+            if body == "c" {
+                saw_compile_only = true;
+                i += 1;
+                continue;
+            }
+            if body == "TC" {
+                forced_lang = Some("c");
+                preprocess_args.push("/TC".to_string());
+                i += 1;
+                continue;
+            }
+            if body == "TP" {
+                forced_lang = Some("c++");
+                preprocess_args.push("/TP".to_string());
+                i += 1;
+                continue;
+            }
+            if body == "Fo" {
+                let Some(val) = args.get(i + 1) else {
+                    return MsvcClassification::PassThrough("dangling_msvc_flag");
+                };
+                if output_path.is_some() || is_invalid_msvc_output_path(val) {
+                    return MsvcClassification::PassThrough("invalid_msvc_output_path");
+                }
+                output_path = Some(PathBuf::from(val));
+                i += 2;
+                continue;
+            }
+            if let Some(rest) = body.strip_prefix("Fo") {
+                let val = rest.strip_prefix(':').unwrap_or(rest);
+                if output_path.is_some() || is_invalid_msvc_output_path(val) {
+                    return MsvcClassification::PassThrough("invalid_msvc_output_path");
+                }
+                output_path = Some(PathBuf::from(val));
+                i += 1;
+                continue;
+            }
+            if matches!(body, "I" | "D" | "U" | "FI") {
+                let Some(val) = args.get(i + 1) else {
+                    return MsvcClassification::PassThrough("dangling_msvc_flag");
+                };
+                preprocess_args.push(args[i].clone());
+                preprocess_args.push(val.clone());
+                i += 2;
+                continue;
+            }
+            if body.starts_with('I')
+                || body.starts_with('D')
+                || body.starts_with('U')
+                || body.starts_with("FI")
+            {
+                preprocess_args.push(args[i].clone());
+                i += 1;
+                continue;
+            }
+            if body == "MP" || body.starts_with("MP") {
+                i += 1;
+                continue;
+            }
+
+            let canon_body = canonicalize_msvc_flag_body(body);
+            let canon_flag = format!("/{canon_body}");
+            if !crate::coordinator::validate::is_allowed_remote_msvc_c_flag(&canon_flag) {
+                return MsvcClassification::PassThrough("unsupported_msvc_flag");
+            }
+            if canon_body == "Z7" {
+                debuginfo_enabled = true;
+            }
+            if matches!(
+                canon_body.as_ref(),
+                "MD" | "MT"
+                    | "MDd"
+                    | "MTd"
+                    | "GR"
+                    | "GR-"
+                    | "J"
+                    | "utf-8"
+                    | "permissive"
+                    | "permissive-"
+                    | "EHs"
+                    | "EHsc"
+                    | "EHa"
+                    | "EHc"
+                    | "EHc-"
+                    | "EHs-"
+                    | "EHa-"
+            ) || canon_body.starts_with("std:")
+                || canon_body.starts_with("Zc:")
+                || canon_body.starts_with("arch:")
+                || canon_body.starts_with("fp:")
+                || canon_body.starts_with("guard:")
+            {
+                preprocess_args.push(canon_flag.clone());
+            }
+            remote_compile_flags.push(canon_flag);
+            i += 1;
+            continue;
+        }
+
+        if source_path.is_some() {
+            return MsvcClassification::PassThrough("multiple_sources");
+        }
+        source_path = Some(PathBuf::from(arg));
+        i += 1;
+    }
+
+    if !saw_compile_only {
+        return MsvcClassification::PassThrough("missing_c_flag");
+    }
+    let Some(source_path) = source_path else {
+        return MsvcClassification::PassThrough("missing_source");
+    };
+    let Some(output_path) = output_path else {
+        return MsvcClassification::PassThrough("missing_output");
+    };
+    let language_mode = if let Some(lang) = forced_lang {
+        lang.to_string()
+    } else {
+        let ext = source_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        match ext.as_deref() {
+            Some("c") => "c".to_string(),
+            Some("cpp" | "cc" | "cxx" | "c++") => "c++".to_string(),
+            _ => return MsvcClassification::PassThrough("unsupported_source_ext"),
+        }
+    };
+
+    MsvcClassification::Eligible(MsvcInvocation {
+        source_path,
+        output_path,
+        language_mode,
+        preprocess_args,
+        remote_compile_flags,
+        debuginfo_enabled,
+    })
+}
+
+fn collapse_slash_path(path: &str) -> String {
+    let has_leading_slash = path.starts_with('/');
+    let is_drive =
+        |s: &str| s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':';
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(&last) = parts.last() {
+                if !(parts.len() == 1 && is_drive(last)) && last != ".." {
+                    parts.pop();
+                } else if !has_leading_slash && !parts.first().is_some_and(|s| is_drive(s)) {
+                    parts.push("..");
+                }
+            } else if !has_leading_slash {
+                parts.push("..");
+            }
+            continue;
+        }
+        parts.push(seg);
+    }
+    if has_leading_slash {
+        format!("/{}", parts.join("/"))
+    } else if parts.len() == 1 && is_drive(parts[0]) && path.contains('/') {
+        format!("{}/", parts[0])
+    } else {
+        parts.join("/")
+    }
+}
+
+fn rewrite_msvc_path_with_roots(
+    collapsed: &str,
+    roots: &[(String, &'static str)],
+) -> Option<String> {
+    for (root, placeholder) in roots {
+        let norm_root = root.replace('\\', "/");
+        let norm_root = norm_root.trim_end_matches('/');
+        if norm_root.is_empty() {
+            continue;
+        }
+        if collapsed.len() >= norm_root.len()
+            && collapsed.is_char_boundary(norm_root.len())
+            && collapsed[..norm_root.len()].eq_ignore_ascii_case(norm_root)
+        {
+            let rest = &collapsed[norm_root.len()..];
+            if rest.is_empty() || rest.starts_with('/') {
+                return Some(format!("{placeholder}{rest}"));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn normalize_msvc_preprocessed_lines(
+    raw: &[u8],
+    roots: &[(String, &'static str)],
+) -> Vec<u8> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for line in raw.split_inclusive(|&b| b == b'\n') {
+        if line.starts_with(b"#line ")
+            && let Some((q_start, q_end)) = find_first_quoted_span(line)
+            && let Ok(quoted_str) = std::str::from_utf8(&line[q_start + 1..q_end])
+        {
+            let unescaped = quoted_str.replace("\\\\", "\\").replace('\\', "/");
+            let stripped = unescaped.strip_prefix("//?/").unwrap_or(&unescaped);
+            let collapsed = collapse_slash_path(stripped);
+            let rewritten = rewrite_msvc_path_with_roots(&collapsed, roots).unwrap_or(collapsed);
+            out.extend_from_slice(&line[..q_start + 1]);
+            out.extend_from_slice(rewritten.as_bytes());
+            out.extend_from_slice(&line[q_end..]);
+            continue;
+        }
+        out.extend_from_slice(line);
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct MsvcCompilerIdentity {
+    msvc_compat_version: String,
+    target_triple: String,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Default)]
+struct MsvcEnvOverlay {
+    include: Option<OsString>,
+    lib: Option<OsString>,
+    path: Option<OsString>,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl MsvcEnvOverlay {
+    fn apply(&self, cmd: &mut tokio::process::Command) {
+        if let Some(ref v) = self.include {
+            cmd.env("INCLUDE", v);
+        }
+        if let Some(ref v) = self.lib {
+            cmd.env("LIB", v);
+        }
+        if let Some(ref v) = self.path {
+            cmd.env("PATH", v);
+        }
+    }
+}
+
+fn find_non_wrapper_cl_on_path(
+    cwd: &Path,
+    client_bin_dir: &Path,
+    self_exe: &Path,
+    path_env: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let path_val = path_env.filter(|s| !s.is_empty())?;
+    let cl_name = crate::platform::exe_name("cl");
+    for dir in std::env::split_paths(path_val) {
+        let base = if dir.as_os_str().is_empty() {
+            cwd.to_path_buf()
+        } else if dir.is_relative() {
+            cwd.join(dir)
+        } else {
+            dir
+        };
+        let candidate = lexical_normalize(&base.join(&cl_name));
+        if is_executable_file(&candidate)
+            && !is_wrapper_compiler_path(&candidate, client_bin_dir, self_exe)
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub(crate) fn has_discoverable_msvc_cl(
+    client_bin_dir: &Path,
+    self_exe: &Path,
+    path_env: Option<&OsStr>,
+) -> bool {
+    if find_non_wrapper_cl_on_path(Path::new("."), client_bin_dir, self_exe, path_env).is_some() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(paths) = crate::client::sysroot::windows_msvc::discover_windows_msvc_toolchain()
+        {
+            return paths.msvc_bin_x64.join("cl.exe").is_file();
+        }
+    }
+    false
+}
+
+fn resolve_real_msvc_compiler(
+    cwd: &Path,
+    client_bin_dir: &Path,
+    self_exe: &Path,
+    path_env: Option<&OsStr>,
+) -> anyhow::Result<(PathBuf, Option<MsvcEnvOverlay>)> {
+    let path_cl = find_non_wrapper_cl_on_path(cwd, client_bin_dir, self_exe, path_env);
+
+    #[cfg(target_os = "windows")]
+    {
+        let has_include =
+            std::env::var_os("INCLUDE").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+        let has_lib =
+            std::env::var_os("LIB").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+
+        let mut compiler = path_cl;
+        let mut discovered_from_vs = false;
+        let mut maybe_overlay: Option<MsvcEnvOverlay> = None;
+
+        if compiler.is_none() || !has_include || !has_lib {
+            if let Ok(paths) =
+                crate::client::sysroot::windows_msvc::discover_windows_msvc_toolchain()
+            {
+                if compiler.is_none() {
+                    let candidate = paths.msvc_bin_x64.join("cl.exe");
+                    if candidate.is_file() {
+                        compiler = Some(candidate);
+                        discovered_from_vs = true;
+                    }
+                }
+                if compiler.is_some() && (discovered_from_vs || !has_include || !has_lib) {
+                    let mut overlay = MsvcEnvOverlay::default();
+                    if !has_include {
+                        let mut inc_dirs = Vec::with_capacity(1 + paths.sdk_include_dirs.len());
+                        inc_dirs.push(paths.msvc_include_dir.clone());
+                        inc_dirs.extend(paths.sdk_include_dirs.iter().cloned());
+                        if let Ok(joined) = std::env::join_paths(&inc_dirs) {
+                            overlay.include = Some(joined);
+                        }
+                    }
+                    if !has_lib {
+                        let lib_dirs = [
+                            &paths.msvc_lib_x64,
+                            &paths.sdk_ucrt_lib_x64,
+                            &paths.sdk_um_lib_x64,
+                        ];
+                        if let Ok(joined) = std::env::join_paths(lib_dirs) {
+                            overlay.lib = Some(joined);
+                        }
+                    }
+                    if discovered_from_vs || overlay.include.is_some() || overlay.lib.is_some() {
+                        let new_path = match path_env.filter(|p| !p.is_empty()) {
+                            Some(existing) => {
+                                let mut dirs = vec![paths.msvc_bin_x64.clone()];
+                                dirs.extend(std::env::split_paths(existing));
+                                std::env::join_paths(&dirs).unwrap_or_else(|_| {
+                                    let mut combined = paths.msvc_bin_x64.clone().into_os_string();
+                                    combined.push(";");
+                                    combined.push(existing);
+                                    combined
+                                })
+                            }
+                            None => paths.msvc_bin_x64.clone().into_os_string(),
+                        };
+                        overlay.path = Some(new_path);
+                    }
+                    if overlay.include.is_some()
+                        || overlay.lib.is_some()
+                        || overlay.path.is_some()
+                    {
+                        maybe_overlay = Some(overlay);
+                    }
+                }
+            }
+        }
+
+        let compiler = compiler.ok_or_else(|| {
+            anyhow::anyhow!("failed to locate real MSVC cl.exe on PATH or via Visual Studio discovery")
+        })?;
+        return Ok((compiler, maybe_overlay));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let compiler =
+            path_cl.ok_or_else(|| anyhow::anyhow!("failed to locate real MSVC cl.exe on PATH"))?;
+        Ok((compiler, None))
+    }
+}
+
+pub(crate) fn parse_msc_ver_probe_output(stdout: &str) -> Option<String> {
+    let mut lines = stdout
+        .lines()
+        .map(|l| l.trim_end_matches('\r').trim())
+        .filter(|l| !l.is_empty());
+    let ver_str = lines.next()?;
+    let ver: u32 = ver_str.parse().ok()?;
+    if ver < 1900 {
+        return None;
+    }
+    let formatted = if let Some(full_str) = lines.next()
+        && let Ok(full) = full_str.parse::<u32>()
+        && full / 100_000 == ver
+    {
+        format!("{}.{}.{}", ver / 100, ver % 100, full % 100_000)
+    } else {
+        format!("{}.{}", ver / 100, ver % 100)
+    };
+    crate::coordinator::validate::validate_c_msvc_compat_version(
+        "x86_64-pc-windows-msvc",
+        &formatted,
+    )
+    .ok()?;
+    Some(formatted)
+}
+
+fn msvc_probe_cache_key(real_compiler: &Path) -> anyhow::Result<String> {
+    let canon = crate::platform::canonicalize_clean(real_compiler)
+        .unwrap_or_else(|_| real_compiler.to_path_buf());
+    let meta = std::fs::metadata(&canon)
+        .with_context(|| format!("failed to stat compiler {}", canon.display()))?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Ok(format!("{}\t{}\t{}", canon.display(), mtime_ns, meta.len()))
+}
+
+async fn probe_msvc_compiler_identity(
+    config: &Config,
+    real_compiler: &Path,
+    cwd: &Path,
+    msvc_env_overlay: Option<&MsvcEnvOverlay>,
+) -> anyhow::Result<MsvcCompilerIdentity> {
+    let cache_path = config
+        .resolved_data_dir()
+        .join("client")
+        .join("msvc_probe_cache.json");
+    let cache_key = msvc_probe_cache_key(real_compiler)?;
+
+    let mut cache_map: HashMap<String, MsvcCompilerIdentity> = match std::fs::read(&cache_path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => HashMap::new(),
+    };
+    if let Some(hit) = cache_map.get(&cache_key) {
+        return Ok(hit.clone());
+    }
+
+    let mut tmp = tempfile::Builder::new()
+        .suffix(".c")
+        .tempfile()
+        .context("failed to create MSVC _MSC_VER probe file")?;
+    tmp.write_all(b"#ifdef _M_X64\n_MSC_VER\n_MSC_FULL_VER\n#endif\n")?;
+    tmp.flush()?;
+    let temp_path = tmp.into_temp_path();
+
+    let mut cmd = tokio::process::Command::new(real_compiler);
+    cmd.arg("/nologo")
+        .arg("/EP")
+        .arg(&temp_path)
+        .current_dir(cwd)
+        .env_remove("SHARDC_AUTH_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(ov) = msvc_env_overlay {
+        ov.apply(&mut cmd);
+    }
+    let out = cmd.output().await.with_context(|| {
+        format!(
+            "failed to run MSVC _MSC_VER probe {}",
+            real_compiler.display()
+        )
+    })?;
+    drop(temp_path);
+
+    anyhow::ensure!(
+        out.status.success(),
+        "{} /nologo /EP probe exited with {:?}",
+        real_compiler.display(),
+        out.status.code()
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let msvc_compat_version = parse_msc_ver_probe_output(&stdout)
+        .ok_or_else(|| anyhow::anyhow!("failed to parse _MSC_VER from MSVC probe output"))?;
+    let identity = MsvcCompilerIdentity {
+        msvc_compat_version,
+        target_triple: "x86_64-pc-windows-msvc".to_string(),
+    };
+
+    cache_map.insert(cache_key, identity.clone());
+    if let Err(err) =
+        write_json_cache_atomic(&cache_path, ".msvc_probe_cache.json.tmp", &cache_map)
+    {
+        tracing::debug!(
+            error = %err,
+            path = %cache_path.display(),
+            "failed to persist msvc_probe_cache.json (continuing)"
+        );
+    }
+
+    Ok(identity)
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn source_contains_date_time_macro(abs_src: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(abs_src) else {
+        return true;
+    };
+    if meta.len() > MAX_MSVC_DATE_TIME_SCAN_BYTES {
+        return true;
+    }
+    let Ok(bytes) = std::fs::read(abs_src) else {
+        return true;
+    };
+    contains_subslice(&bytes, b"__DATE__")
+        || contains_subslice(&bytes, b"__TIME__")
+        || contains_subslice(&bytes, b"__TIMESTAMP__")
+}
+
+async fn run_msvc_preprocess(
+    real_compiler: &Path,
+    inv: &MsvcInvocation,
+    cwd: &Path,
+    msvc_env_overlay: Option<&MsvcEnvOverlay>,
+) -> PreprocessOutcome {
+    let mut cmd = tokio::process::Command::new(real_compiler);
+    cmd.arg("/nologo")
+        .arg("/E")
+        .args(&inv.preprocess_args)
+        .arg(&inv.source_path)
+        .current_dir(cwd)
+        .env_remove("SHARDC_AUTH_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(ov) = msvc_env_overlay {
+        ov.apply(&mut cmd);
+    }
+    let out = match cmd.output().await {
+        Ok(o) => o,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to run MSVC /E preprocessor; falling back locally");
+            return PreprocessOutcome::Bypass("msvc_preprocess_failed");
+        }
+    };
+    if !out.status.success() {
+        return PreprocessOutcome::Bypass("msvc_preprocess_failed");
+    }
+    PreprocessOutcome::Ready(out.stdout)
+}
+
+pub(crate) fn compute_msvc_cc_cache_key(
+    inv: &MsvcInvocation,
+    target_triple: &str,
+    msvc_compat_version: &str,
+    normalized_pp: &[u8],
+) -> String {
+    let mut h = blake3::Hasher::new();
+    write_str(&mut h, MSVC_CC_CACHE_KEY_DOMAIN);
+    write_str(&mut h, target_triple);
+    write_str(&mut h, msvc_compat_version);
+    write_str(&mut h, &inv.language_mode);
+    write_u64(&mut h, inv.remote_compile_flags.len() as u64);
+    for flag in &inv.remote_compile_flags {
+        write_str(&mut h, flag);
+    }
+    let pp_hash = blake3::hash(normalized_pp);
+    h.update(pp_hash.as_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+async fn run_msvc_cc_wrapper(
+    config: &Config,
+    args: &[String],
+    cwd: &Path,
+) -> anyhow::Result<i32> {
+    let self_exe = std::env::current_exe().unwrap_or_default();
+    let path_env = std::env::var_os("PATH");
+    let (real_compiler, msvc_env_overlay) =
+        resolve_real_msvc_compiler(cwd, &config.client_bin_dir(), &self_exe, path_env.as_deref())?;
+
+    let allow_local_c_cache = config.client.cache_c_compiles && !config.client.no_cache;
+    let allow_remote_c = config.client.remote_c_compiles;
+
+    if config.client.disable
+        || (!allow_local_c_cache && !allow_remote_c)
+        || config.client.coordinator_url.trim().is_empty()
+    {
+        return exec_local_passthrough_with_overlay(
+            &real_compiler,
+            args,
+            cwd,
+            msvc_env_overlay.as_ref(),
+        )
+        .await;
+    }
+
+    let inv = match classify_msvc_args(args) {
+        MsvcClassification::Eligible(inv) => inv,
+        MsvcClassification::PassThrough(reason) => {
+            tracing::debug!(reason, "passing through MSVC C/C++ invocation locally");
+            return exec_local_passthrough_with_overlay(
+                &real_compiler,
+                args,
+                cwd,
+                msvc_env_overlay.as_ref(),
+            )
+            .await;
+        }
+    };
+
+    let abs_src = cwd.join(&inv.source_path);
+    if source_contains_date_time_macro(&abs_src) {
+        tracing::debug!("MSVC source may use date/time macros or failed scan; passing through locally");
+        return exec_local_passthrough_with_overlay(
+            &real_compiler,
+            args,
+            cwd,
+            msvc_env_overlay.as_ref(),
+        )
+        .await;
+    }
+
+    let start_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let start_instant = std::time::Instant::now();
+
+    let identity = match probe_msvc_compiler_identity(
+        config,
+        &real_compiler,
+        cwd,
+        msvc_env_overlay.as_ref(),
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(err) => {
+            tracing::warn!(error = %err, "MSVC _MSC_VER probe failed; passing through locally");
+            return exec_local_passthrough_with_overlay(
+                &real_compiler,
+                args,
+                cwd,
+                msvc_env_overlay.as_ref(),
+            )
+            .await;
+        }
+    };
+
+    let raw_preprocessed = match run_msvc_preprocess(
+        &real_compiler,
+        &inv,
+        cwd,
+        msvc_env_overlay.as_ref(),
+    )
+    .await
+    {
+        PreprocessOutcome::Ready(bytes) => bytes,
+        PreprocessOutcome::Bypass(reason) => {
+            tracing::debug!(reason, "bypassing MSVC C/C++ cache after preprocessing");
+            return exec_local_passthrough_with_overlay(
+                &real_compiler,
+                args,
+                cwd,
+                msvc_env_overlay.as_ref(),
+            )
+            .await;
+        }
+    };
+
+    let env: HashMap<String, String> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    let roots = build_normalization_roots(cwd, &env);
+    let normalized_pp = normalize_msvc_preprocessed_lines(&raw_preprocessed, &roots);
+    let cache_key = (allow_local_c_cache && !inv.debuginfo_enabled).then(|| {
+        compute_msvc_cc_cache_key(
+            &inv,
+            &identity.target_triple,
+            &identity.msvc_compat_version,
+            &normalized_pp,
+        )
+    });
+
+    let abs_obj_path = lexical_normalize(&cwd.join(&inv.output_path));
+    let staging_dir = abs_obj_path.parent().unwrap_or(cwd);
+    let Some(rel_path) = abs_obj_path.file_name().and_then(|n| n.to_str()) else {
+        return exec_local_passthrough_with_overlay(
+            &real_compiler,
+            args,
+            cwd,
+            msvc_env_overlay.as_ref(),
+        )
+        .await;
+    };
+    if !is_safe_filename(rel_path) {
+        return exec_local_passthrough_with_overlay(
+            &real_compiler,
+            args,
+            cwd,
+            msvc_env_overlay.as_ref(),
+        )
+        .await;
+    }
+
+    let dc = match DaemonClient::connect_or_spawn(config).await {
+        Ok(dc) => dc,
+        Err(err) => {
+            tracing::debug!(error = %err, "daemon unavailable; compiling locally with cl.exe");
+            return exec_local_passthrough_with_overlay(
+                &real_compiler,
+                args,
+                cwd,
+                msvc_env_overlay.as_ref(),
+            )
+            .await;
+        }
+    };
+
+    if let Some(ref local_cache_key) = cache_key {
+        match dc
+            .get_c_object_outcome(&config.client.coordinator_url, local_cache_key, staging_dir)
+            .await
+        {
+            Ok(CObjectGetOutcome::Hit(hit)) => {
+                let move_res = move_staged_object_to_dest(&hit.staged_path, &abs_obj_path);
+                drop(hit.uds_claim_guard);
+                match move_res {
+                    Ok(()) => {
+                        maybe_record_c_telemetry_span(
+                            config,
+                            &dc,
+                            cwd,
+                            &env,
+                            &inv.source_path,
+                            &identity.target_triple,
+                            start_unix_ms,
+                            start_instant,
+                            CrateOutcomeProto::CrateOutcomeRemoteHit,
+                            "remote_c_obj",
+                            None,
+                            hit.exit_code,
+                            &hit.stderr,
+                        )
+                        .await;
+                        let _ = write_stdio(&hit.stdout, &hit.stderr);
+                        return Ok(hit.exit_code);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            dest = %abs_obj_path.display(),
+                            "failed to move staged MSVC C object into place; compiling locally"
+                        );
+                    }
+                }
+            }
+            Ok(CObjectGetOutcome::Miss { user_notice }) => {
+                if let Some(notice) = user_notice {
+                    eprintln!("shardc: {notice}");
+                }
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "get_c_object failed open; compiling locally");
+            }
+        }
+    }
+
+    let c_fallback_reason: Option<String> = if !allow_remote_c {
+        Some("remote_c_disabled".to_string())
+    } else {
+        let preprocessed_digest = blake3::hash(&normalized_pp).to_hex().to_string();
+        let remote_req = crate::proto::ExecuteCRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            target_triple: identity.target_triple.clone(),
+            deployment_target: String::new(),
+            language: inv.language_mode.clone(),
+            compile_flags: inv.remote_compile_flags.clone(),
+            preprocessed_digest,
+            preprocessed_size_bytes: normalized_pp.len() as u64,
+            inline_preprocessed: None,
+            output_rel_path: rel_path.to_string(),
+            no_cache: config.client.no_cache,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+            msvc_compat_version: identity.msvc_compat_version.clone(),
+        };
+        if let Err(reason) = crate::coordinator::validate::validate_execute_c_request(&remote_req) {
+            tracing::debug!(
+                reason,
+                "MSVC ExecuteC request failed local pre-validation; falling back locally"
+            );
+            Some("remote_c_ineligible".to_string())
+        } else if dc
+            .has_clang_worker(
+                &config.client.coordinator_url,
+                &identity.target_triple,
+                &inv.language_mode,
+            )
+            .await
+            .unwrap_or(false)
+        {
+            match dc
+                .execute_c_remote(
+                    &config.client.coordinator_url,
+                    &remote_req,
+                    &normalized_pp,
+                    staging_dir,
+                )
+                .await
+            {
+                Ok(ExecuteCRemoteOutcome::Completed { hit, cache_hit }) if hit.exit_code == 0 => {
+                    let move_res = move_staged_object_to_dest(&hit.staged_path, &abs_obj_path);
+                    drop(hit.uds_claim_guard);
+                    match move_res {
+                        Ok(()) => {
+                            let outcome = if cache_hit {
+                                CrateOutcomeProto::CrateOutcomeRemoteHit
+                            } else {
+                                CrateOutcomeProto::CrateOutcomeRemoteMiss
+                            };
+                            maybe_record_c_telemetry_span(
+                                config,
+                                &dc,
+                                cwd,
+                                &env,
+                                &inv.source_path,
+                                &identity.target_triple,
+                                start_unix_ms,
+                                start_instant,
+                                outcome,
+                                "remote_c_obj",
+                                None,
+                                hit.exit_code,
+                                &hit.stderr,
+                            )
+                            .await;
+                            let _ = write_stdio(&hit.stdout, &hit.stderr);
+                            return Ok(hit.exit_code);
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                error = %err,
+                                dest = %abs_obj_path.display(),
+                                "failed to move remote MSVC object into place; falling back locally"
+                            );
+                            Some("remote_c_stage_error".to_string())
+                        }
+                    }
+                }
+                Ok(ExecuteCRemoteOutcome::Completed { hit, .. }) => {
+                    let code = hit.exit_code;
+                    drop(hit.uds_claim_guard);
+                    tracing::debug!(
+                        exit_code = code,
+                        "remote clang-cl compile exited non-zero; falling back to local cl.exe"
+                    );
+                    Some(format!("remote_c_nonzero_exit:{code}"))
+                }
+                Ok(ExecuteCRemoteOutcome::Fallback(reason)) => {
+                    tracing::debug!(reason, "remote clang-cl compile fell back to local cl.exe");
+                    Some(format!("remote_c_fallback:{reason}"))
+                }
+                Ok(ExecuteCRemoteOutcome::FallbackWithNotice {
+                    reason,
+                    user_notice,
+                }) => {
+                    eprintln!("shardc: {user_notice}");
+                    tracing::debug!(reason, "remote clang-cl compile fell back to local cl.exe");
+                    Some(format!("remote_c_fallback:{reason}"))
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "remote clang-cl compile failed; falling back locally");
+                    Some("remote_c_rpc_error".to_string())
+                }
+            }
+        } else {
+            Some("no_clang_worker".to_string())
+        }
+    };
+
+    let out = run_local_compile_captured_with_overlay(
+        &real_compiler,
+        args,
+        cwd,
+        msvc_env_overlay.as_ref(),
+    )
+    .await?;
+    let _ = write_stdio(&out.stdout, &out.stderr);
+    let code = exit_code_from_status(out.status);
+
+    if code == 0 {
+        maybe_record_c_telemetry_span(
+            config,
+            &dc,
+            cwd,
+            &env,
+            &inv.source_path,
+            &identity.target_triple,
+            start_unix_ms,
+            start_instant,
+            CrateOutcomeProto::CrateOutcomeLocalFallback,
+            "local_fallback",
+            c_fallback_reason.as_deref(),
+            code,
+            &out.stderr,
+        )
+        .await;
+    } else {
+        maybe_record_c_telemetry_span(
+            config,
+            &dc,
+            cwd,
+            &env,
+            &inv.source_path,
+            &identity.target_triple,
+            start_unix_ms,
+            start_instant,
+            CrateOutcomeProto::CrateOutcomeCompileError,
+            "",
+            None,
+            code,
+            &out.stderr,
+        )
+        .await;
+    }
+
+    if code == 0
+        && let Some(ref local_cache_key) = cache_key
+        && std::fs::symlink_metadata(&abs_obj_path).is_ok_and(|m| m.is_file())
+        && out.stdout.len() <= MAX_C_OBJECT_STDIO_BYTES
+        && out.stderr.len() <= MAX_C_OBJECT_STDIO_BYTES
+    {
+        match dc
+            .put_c_object_with_mode_outcome(
+                &config.client.coordinator_url,
+                local_cache_key,
+                0,
+                out.stdout,
+                out.stderr,
+                &abs_obj_path,
+                rel_path,
+                config.client.async_c_cache_puts,
+            )
+            .await
+        {
+            Ok(put_out) => {
+                if let Some(notice) = put_out.user_notice {
+                    eprintln!("shardc: {notice}");
+                }
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "put_c_object failed open");
+            }
+        }
+    }
+
+    Ok(code)
+}
+
+#[cfg(test)]
+mod msvc_tests {
+    use super::*;
+
+    fn sargs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn classify_msvc_args_allows_safe_flags_propagates_macro_flags_and_passes_through_unsupported()
+    {
+        // 1. Slash-prefixed C++ invocation with colon flags, mixed casing, /I, /D
+        match classify_msvc_args(&sargs(&[
+            "/c",
+            "/Fo:out.obj",
+            "/O2",
+            "/MD",
+            "/Z7",
+            "/std:C++20",
+            "/EHsc",
+            "/GR",
+            "/arch:avx2",
+            "/I",
+            "inc",
+            "/D",
+            "FOO=1",
+            "src.cpp",
+        ])) {
+            MsvcClassification::Eligible(inv) => {
+                assert_eq!(inv.source_path, PathBuf::from("src.cpp"));
+                assert_eq!(inv.output_path, PathBuf::from("out.obj"));
+                assert_eq!(inv.language_mode, "c++");
+                assert!(inv.debuginfo_enabled);
+                assert_eq!(
+                    inv.remote_compile_flags,
+                    sargs(&[
+                        "/O2",
+                        "/MD",
+                        "/Z7",
+                        "/std:c++20",
+                        "/EHsc",
+                        "/GR",
+                        "/arch:AVX2",
+                    ])
+                );
+                assert_eq!(
+                    inv.preprocess_args,
+                    sargs(&[
+                        "/MD",
+                        "/std:c++20",
+                        "/EHsc",
+                        "/GR",
+                        "/arch:AVX2",
+                        "/I",
+                        "inc",
+                        "/D",
+                        "FOO=1",
+                    ])
+                );
+            }
+            other => panic!("expected Eligible for slash-prefixed C++, got {other:?}"),
+        }
+
+        // 2. cc-rs style dash-prefixed C invocation + /TC override
+        match classify_msvc_args(&sargs(&[
+            "-nologo",
+            "-MD",
+            "-Z7",
+            "-Brepro",
+            "-O2",
+            "-Foout.obj",
+            "-c",
+            "-I",
+            "inc",
+            "-D",
+            "FOO=1",
+            "src.c",
+        ])) {
+            MsvcClassification::Eligible(inv) => {
+                assert_eq!(inv.source_path, PathBuf::from("src.c"));
+                assert_eq!(inv.output_path, PathBuf::from("out.obj"));
+                assert_eq!(inv.language_mode, "c");
+                assert!(inv.debuginfo_enabled);
+                assert_eq!(
+                    inv.remote_compile_flags,
+                    sargs(&["/nologo", "/MD", "/Z7", "/Brepro", "/O2"])
+                );
+                assert_eq!(
+                    inv.preprocess_args,
+                    sargs(&["/MD", "-I", "inc", "-D", "FOO=1"])
+                );
+            }
+            other => panic!("expected Eligible for cc-rs dash-prefixed C, got {other:?}"),
+        }
+
+        // /TC and /TP go ONLY into preprocess_args, never into remote_compile_flags
+        match classify_msvc_args(&sargs(&["/c", "/TP", "/Foout.obj", "src.c"])) {
+            MsvcClassification::Eligible(inv) => {
+                assert_eq!(inv.language_mode, "c++");
+                assert!(inv.remote_compile_flags.is_empty());
+                assert_eq!(inv.preprocess_args, sargs(&["/TP"]));
+            }
+            other => panic!("expected Eligible for /TP override, got {other:?}"),
+        }
+        match classify_msvc_args(&sargs(&["/c", "/TC", "/Foout.obj", "src.cpp"])) {
+            MsvcClassification::Eligible(inv) => {
+                assert_eq!(inv.language_mode, "c");
+                assert!(inv.remote_compile_flags.is_empty());
+                assert_eq!(inv.preprocess_args, sargs(&["/TC"]));
+            }
+            other => panic!("expected Eligible for /TC override, got {other:?}"),
+        }
+
+        // 3. Unsupported flags and invalid outputs fall through cleanly per DW-11
+        for bad_args in [
+            sargs(&["/c", "/Zi", "/Foout.obj", "src.c"]),
+            sargs(&["/c", "/GL", "/Foout.obj", "src.c"]),
+            sargs(&["/c", "/Yc", "/Foout.obj", "src.c"]),
+            sargs(&["@response.rsp"]),
+            sargs(&["/c", "/Qspectre", "/Foout.obj", "src.c"]),
+            sargs(&["/c", "/clang:-foo", "/Foout.obj", "src.c"]),
+            sargs(&["/c", "/Fo", "dir\\", "src.c"]),
+            sargs(&["/c", "/Fo:out", "src.c"]),
+            sargs(&["/c", "/Foout.obj", "startup.asm"]),
+        ] {
+            assert!(
+                matches!(
+                    classify_msvc_args(&bad_args),
+                    MsvcClassification::PassThrough(_)
+                ),
+                "expected PassThrough for {bad_args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_msvc_preprocessed_lines_rewrites_escaped_windows_paths_case_insensitively() {
+        let roots = vec![(
+            r"C:\Users\Dev\proj".to_string(),
+            "/__mr_manifest__",
+        )];
+        let raw = concat!(
+            "#line 42 \"C:\\\\Users\\\\Dev\\\\proj\\\\src\\\\foo.c\"\r\n",
+            "#line 9 \"\\\\\\\\?\\\\c:\\\\users\\\\dev\\\\proj\\\\src\\\\foo.c\"\r\n",
+            "#line 12 \"C:\\\\Users\\\\Dev\\\\proj\\\\src\\\\..\\\\inc\\\\foo.h\"\r\n",
+            "int x = 1;\r\n",
+        );
+        let norm = String::from_utf8(normalize_msvc_preprocessed_lines(raw.as_bytes(), &roots))
+            .unwrap();
+        assert_eq!(
+            norm,
+            concat!(
+                "#line 42 \"/__mr_manifest__/src/foo.c\"\r\n",
+                "#line 9 \"/__mr_manifest__/src/foo.c\"\r\n",
+                "#line 12 \"/__mr_manifest__/inc/foo.h\"\r\n",
+                "int x = 1;\r\n",
+            )
+        );
+        assert!(!norm.contains("/__shardc__"));
+
+        // Empty roots must still unescape \\ -> /, strip //?/, and collapse ..
+        let empty_norm =
+            String::from_utf8(normalize_msvc_preprocessed_lines(raw.as_bytes(), &[])).unwrap();
+        assert_eq!(
+            empty_norm,
+            concat!(
+                "#line 42 \"C:/Users/Dev/proj/src/foo.c\"\r\n",
+                "#line 9 \"c:/users/dev/proj/src/foo.c\"\r\n",
+                "#line 12 \"C:/Users/Dev/proj/inc/foo.h\"\r\n",
+                "int x = 1;\r\n",
+            )
+        );
+    }
+
+    #[test]
+    fn parse_msc_ver_probe_output_parses_full_and_short_versions_and_rejects_invalid() {
+        assert_eq!(
+            parse_msc_ver_probe_output("1944\r\n194435207\r\n").as_deref(),
+            Some("19.44.35207")
+        );
+        assert_eq!(
+            parse_msc_ver_probe_output("1905\n190500042\n").as_deref(),
+            Some("19.5.42")
+        );
+        assert_eq!(
+            parse_msc_ver_probe_output("1944\r\n").as_deref(),
+            Some("19.44")
+        );
+        assert_eq!(parse_msc_ver_probe_output("1800\r\n"), None);
+        assert_eq!(parse_msc_ver_probe_output(""), None);
+    }
+
+    #[test]
+    fn compute_msvc_cc_cache_key_is_deterministic_and_sensitive_to_msc_ver_and_flags() {
+        let MsvcClassification::Eligible(inv1) = classify_msvc_args(&sargs(&[
+            "/c",
+            "/O2",
+            "/MD",
+            "/Foout.obj",
+            "src.c",
+        ])) else {
+            panic!("expected Eligible");
+        };
+        let MsvcClassification::Eligible(inv2) = classify_msvc_args(&sargs(&[
+            "/c",
+            "/Od",
+            "/MD",
+            "/Foout.obj",
+            "src.c",
+        ])) else {
+            panic!("expected Eligible");
+        };
+
+        let pp = b"#line 1 \"/__mr_manifest__/src/src.c\"\nint f(void) { return 1; }\n";
+        let k1a = compute_msvc_cc_cache_key(&inv1, "x86_64-pc-windows-msvc", "19.44.35207", pp);
+        let k1b = compute_msvc_cc_cache_key(&inv1, "x86_64-pc-windows-msvc", "19.44.35207", pp);
+        let k_ver = compute_msvc_cc_cache_key(&inv1, "x86_64-pc-windows-msvc", "19.43.34808", pp);
+        let k_flag = compute_msvc_cc_cache_key(&inv2, "x86_64-pc-windows-msvc", "19.44.35207", pp);
+
+        assert_eq!(k1a, k1b);
+        assert_ne!(k1a, k_ver);
+        assert_ne!(k1a, k_flag);
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -2842,7 +4181,7 @@ mod tests {
             &dc,
             cwd,
             &env_no_id,
-            &inv,
+            &inv.input_path,
             "aarch64-apple-darwin",
             1_700_000_000_000,
             started_at,
@@ -2866,7 +4205,7 @@ mod tests {
             &dc,
             cwd,
             &env_with_id,
-            &inv,
+            &inv.input_path,
             "aarch64-apple-darwin",
             1_700_000_000_000,
             started_at,
@@ -2883,7 +4222,7 @@ mod tests {
             &dc,
             cwd,
             &env_with_id,
-            &inv,
+            &inv.input_path,
             "aarch64-apple-darwin",
             1_700_000_000_010,
             started_at,

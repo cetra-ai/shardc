@@ -275,10 +275,14 @@ fn run() -> anyhow::Result<i32> {
             let config = Config::load(None)?;
             rt.block_on(run_rustdoc_wrapper(&config, &args, &cwd))
         }
-        Invocation::CcWrapper { is_cxx, args } => {
+        Invocation::CcWrapper {
+            is_cxx,
+            is_msvc,
+            args,
+        } => {
             let config = Config::load(None)?;
-            rt.block_on(shardc::client::cc_wrap::run_cc_wrapper(
-                &config, is_cxx, &args, &cwd,
+            rt.block_on(shardc::client::cc_wrap::run_cc_wrapper_with_mode(
+                &config, is_cxx, is_msvc, &args, &cwd,
             ))
         }
         Invocation::LldDriver { .. } => unreachable!("handled synchronously before Tokio runtime"),
