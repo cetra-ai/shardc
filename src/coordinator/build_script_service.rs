@@ -404,28 +404,34 @@ fn load_merged_variants(
     ns: &str,
     key: &str,
     tier1_only: bool,
-) -> Result<Vec<Vec<u8>>, Status> {
+) -> Result<(Vec<Vec<u8>>, Option<BuildScriptManifestVariant>), Status> {
     if key.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut merged = Vec::new();
+    let mut first_tier1_variant = None;
     let mut push_from_ns = |target_ns: &str| -> Result<(), Status> {
         let variants = state
             .action_cache
             .get_build_script_manifest_in(target_ns, key)
             .map_err(|e| Status::internal(e.to_string()))?;
         for raw in variants {
-            if tier1_only
-                && !validate_and_decode_manifest_variant(&raw)
-                    .ok()
-                    .is_some_and(|v| v.tier == BuildScriptTier::Tier1Portable as i32)
-            {
+            if !seen.insert(raw.clone()) {
                 continue;
             }
-            if seen.insert(raw.clone()) {
-                merged.push(raw);
+            if tier1_only {
+                let Ok(decoded) = validate_and_decode_manifest_variant(&raw) else {
+                    continue;
+                };
+                if decoded.tier != BuildScriptTier::Tier1Portable as i32 {
+                    continue;
+                }
+                if first_tier1_variant.is_none() && merged.is_empty() {
+                    first_tier1_variant = Some(decoded);
+                }
             }
+            merged.push(raw);
         }
         Ok(())
     };
@@ -434,7 +440,7 @@ fn load_merged_variants(
     if state.is_multi_tenant() && ns != PUBLIC_NAMESPACE {
         push_from_ns(PUBLIC_NAMESPACE)?;
     }
-    Ok(merged)
+    Ok((merged, first_tier1_variant))
 }
 
 async fn try_lookup_build_script_result_in(
@@ -634,17 +640,24 @@ impl BuildScriptCacheService for BuildScriptCacheServiceImpl {
             }));
         }
 
-        let tier1_variants_zstd =
-            load_merged_variants(&self.state, ns, &req.tier1_manifest_key, true)?;
-        let tier2_variants_zstd =
-            load_merged_variants(&self.state, ns, &req.tier2_manifest_key, false)?;
+        let state_c = Arc::clone(&self.state);
+        let ns_owned = ns.to_string();
+        let t1_key = req.tier1_manifest_key;
+        let t2_key = req.tier2_manifest_key;
+        let ((tier1_variants_zstd, first_tier1_variant), (tier2_variants_zstd, _)) =
+            tokio::task::spawn_blocking(move || {
+                let t1 = load_merged_variants(&state_c, &ns_owned, &t1_key, true)?;
+                let t2 = load_merged_variants(&state_c, &ns_owned, &t2_key, false)?;
+                Ok::<_, Status>((t1, t2))
+            })
+            .await
+            .map_err(|e| Status::internal(format!("manifest lookup task failed: {e}")))??;
 
         let mut inline_fast_path_concrete_key = None;
         let mut inline_fast_path_result = None;
         let mut inline_tree_blob = None;
 
-        if let Some(first_zstd) = tier1_variants_zstd.first()
-            && let Ok(first) = validate_and_decode_manifest_variant(first_zstd)
+        if let Some(first) = first_tier1_variant
             && first.tier == BuildScriptTier::Tier1Portable as i32
             && first.observed_external_deps.is_empty()
             && first.watched_env_vars.is_empty()
@@ -701,11 +714,26 @@ impl BuildScriptCacheService for BuildScriptCacheServiceImpl {
             }));
         }
 
-        let _variant = validate_and_decode_manifest_variant(&req.variant_zstd)?;
+        if req.variant_zstd.is_empty()
+            || req.variant_zstd.len() > MAX_BUILD_SCRIPT_VARIANT_COMPRESSED_BYTES
+        {
+            return Err(Status::invalid_argument(format!(
+                "variant_zstd size {} must be in 1..={MAX_BUILD_SCRIPT_VARIANT_COMPRESSED_BYTES}",
+                req.variant_zstd.len()
+            )));
+        }
+
+        let variant_zstd = req.variant_zstd;
+        let variant_zstd = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, Status> {
+            validate_and_decode_manifest_variant(&variant_zstd)?;
+            Ok(variant_zstd)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("manifest variant validate task failed: {e}")))??;
 
         self.state
             .action_cache
-            .merge_build_script_manifest_variant_in(ns, &req.manifest_key, req.variant_zstd)
+            .merge_build_script_manifest_variant_in(ns, &req.manifest_key, variant_zstd)
             .map_err(|e| Status::internal(e.to_string()))?;
 
         Ok(Response::new(PutBuildScriptManifestResponse {
@@ -1985,6 +2013,56 @@ mod tests {
             );
             server_task.abort();
         }
+        // 14. Lowering max_cached_build_script_bytes to a small non-zero cap (16 bytes) returns miss
+        //     without deleting pre-existing valid rows!
+        {
+            let mut cfg = Config {
+                data_dir: Some(dir.path().to_path_buf()),
+                ..Config::default()
+            };
+            cfg.coordinator.max_cached_build_script_bytes = 16;
+            let state = CoordinatorState::open(&cfg).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_state = Arc::clone(&state);
+            let server_task = tokio::spawn(async move {
+                let _ = serve_coordinator_on_listener(listener, server_state).await;
+            });
+            let channel = Endpoint::from_shared(format!("http://{addr}"))
+                .unwrap()
+                .connect()
+                .await
+                .unwrap();
+            let mut bs_small = bs_client(channel);
+            let res_miss = bs_small
+                .get_build_script_result(GetBuildScriptResultRequest {
+                    concrete_key: pre_key.clone(),
+                    session_id: String::new(),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(!res_miss.hit);
+            let man_miss = bs_small
+                .get_build_script_manifest(GetBuildScriptManifestRequest {
+                    tier1_manifest_key: pre_man_key.clone(),
+                    tier2_manifest_key: String::new(),
+                    session_id: String::new(),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(man_miss.tier1_variants_zstd.len(), 1);
+            assert!(man_miss.inline_fast_path_result.is_none());
+            assert!(
+                state
+                    .action_cache
+                    .get_build_script_result_in(LEGACY_NAMESPACE, &pre_key)
+                    .unwrap()
+                    .is_some()
+            );
+            server_task.abort();
+        }
     }
 
     #[tokio::test]
@@ -2087,6 +2165,375 @@ mod tests {
                 .get_build_script_result_in(LEGACY_NAMESPACE, &concrete_key)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn build_script_service_auth_roles_dual_key_fallthrough_and_put_mismatches() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let acme_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "acme".to_string(),
+            })
+            .unwrap();
+        let susp_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("suspended-co".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "susp".to_string(),
+            })
+            .unwrap();
+        store.set_tenant_suspended("suspended-co", true).unwrap();
+        let pw_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Prewarmer,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "pw".to_string(),
+            })
+            .unwrap();
+        let worker_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: Some("w-".to_string()),
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "worker".to_string(),
+            })
+            .unwrap();
+        let admin_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Admin,
+                tenant_id: None,
+                allowed_pools: Vec::new(),
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "admin".to_string(),
+            })
+            .unwrap();
+
+        let interceptor_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+        let mut acme_bs = BuildScriptCacheServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&acme_tok.plaintext_token),
+        ));
+        let mut susp_bs = BuildScriptCacheServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&susp_tok.plaintext_token),
+        ));
+        let mut pw_bs = BuildScriptCacheServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&pw_tok.plaintext_token),
+        ));
+        let mut worker_bs = BuildScriptCacheServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&worker_tok.plaintext_token),
+        ));
+        let mut admin_bs = BuildScriptCacheServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&admin_tok.plaintext_token),
+        ));
+        let mut acme_cas = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&acme_tok.plaintext_token),
+        ));
+
+        // 1. AuthRole::Worker, AuthRole::Admin, and suspended AuthRole::Tenant receive PermissionDenied.
+        let dummy_key = sample_digest(b"auth-check-key");
+        for client in [&mut worker_bs, &mut admin_bs, &mut susp_bs] {
+            assert_eq!(
+                client
+                    .get_build_script_manifest(GetBuildScriptManifestRequest {
+                        tier1_manifest_key: dummy_key.clone(),
+                        tier2_manifest_key: String::new(),
+                        session_id: String::new(),
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+            assert_eq!(
+                client
+                    .put_build_script_manifest(PutBuildScriptManifestRequest {
+                        manifest_key: dummy_key.clone(),
+                        variant_zstd: Vec::new(),
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+            assert_eq!(
+                client
+                    .get_build_script_result(GetBuildScriptResultRequest {
+                        concrete_key: dummy_key.clone(),
+                        session_id: String::new(),
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+            assert_eq!(
+                client
+                    .put_build_script_result(PutBuildScriptResultRequest {
+                        concrete_key: dummy_key.clone(),
+                        result: None,
+                        inline_tree_blob: None,
+                        session_id: String::new(),
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+        }
+
+        // 2. Dual-key GetBuildScriptManifest (tier1 + tier2 in 1 RTT) returning merged tenant-first
+        //    deduplicated tier2_variants_zstd.
+        let dual_t1_key = sample_digest(b"dual-t1-key");
+        let dual_t2_key = sample_digest(b"dual-t2-key");
+        let t2_shared = encode_variant_zstd(&BuildScriptManifestVariant {
+            tier: BuildScriptTier::Tier2Observed as i32,
+            watched_env_vars: vec!["SHARED_VAR".to_string()],
+            observed_external_deps: Vec::new(),
+            concrete_key: String::new(),
+        });
+        let t2_pw_only = encode_variant_zstd(&BuildScriptManifestVariant {
+            tier: BuildScriptTier::Tier2Observed as i32,
+            watched_env_vars: vec!["PW_VAR".to_string()],
+            observed_external_deps: Vec::new(),
+            concrete_key: String::new(),
+        });
+        let t2_acme_only = encode_variant_zstd(&BuildScriptManifestVariant {
+            tier: BuildScriptTier::Tier2Observed as i32,
+            watched_env_vars: vec!["ACME_VAR".to_string()],
+            observed_external_deps: Vec::new(),
+            concrete_key: String::new(),
+        });
+        assert!(
+            pw_bs
+                .put_build_script_manifest(PutBuildScriptManifestRequest {
+                    manifest_key: dual_t2_key.clone(),
+                    variant_zstd: t2_pw_only.clone(),
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .stored
+        );
+        assert!(
+            pw_bs
+                .put_build_script_manifest(PutBuildScriptManifestRequest {
+                    manifest_key: dual_t2_key.clone(),
+                    variant_zstd: t2_shared.clone(),
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .stored
+        );
+        assert!(
+            acme_bs
+                .put_build_script_manifest(PutBuildScriptManifestRequest {
+                    manifest_key: dual_t2_key.clone(),
+                    variant_zstd: t2_shared.clone(),
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .stored
+        );
+        assert!(
+            acme_bs
+                .put_build_script_manifest(PutBuildScriptManifestRequest {
+                    manifest_key: dual_t2_key.clone(),
+                    variant_zstd: t2_acme_only.clone(),
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .stored
+        );
+
+        // 3. required_tier non-destructive fallthrough:
+        //    Tenant stores a Tier2Observed result under `shared_concrete_key`, while PUBLIC_NAMESPACE
+        //    stores a Tier1Portable result under the same `shared_concrete_key`.
+        let shared_concrete_key = sample_digest(b"shared-concrete-tier-collision");
+        let (acme_t2_zstd, acme_t2_digest, acme_t2_raw) = fake_zstd_mrtb0001(b"acme-t2-payload");
+        let acme_t2_result = sample_result(
+            &acme_t2_zstd,
+            &acme_t2_digest,
+            acme_t2_raw,
+            BuildScriptTier::Tier2Observed,
+        );
+        assert!(
+            acme_bs
+                .put_build_script_result(PutBuildScriptResultRequest {
+                    concrete_key: shared_concrete_key.clone(),
+                    result: Some(acme_t2_result.clone()),
+                    inline_tree_blob: Some(InlineBlob {
+                        digest: acme_t2_digest.clone(),
+                        data: acme_t2_zstd.clone(),
+                        is_zstd: false,
+                        raw_len: 0,
+                    }),
+                    session_id: String::new(),
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .stored
+        );
+        let (pw_t1_zstd, pw_t1_digest, pw_t1_raw) = fake_zstd_mrtb0001(b"pw-t1-payload");
+        let pw_t1_result = sample_result(
+            &pw_t1_zstd,
+            &pw_t1_digest,
+            pw_t1_raw,
+            BuildScriptTier::Tier1Portable,
+        );
+        assert!(
+            pw_bs
+                .put_build_script_result(PutBuildScriptResultRequest {
+                    concrete_key: shared_concrete_key.clone(),
+                    result: Some(pw_t1_result.clone()),
+                    inline_tree_blob: Some(InlineBlob {
+                        digest: pw_t1_digest.clone(),
+                        data: pw_t1_zstd.clone(),
+                        is_zstd: false,
+                        raw_len: 0,
+                    }),
+                    session_id: String::new(),
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .stored
+        );
+        let t1_fast_variant = encode_variant_zstd(&BuildScriptManifestVariant {
+            tier: BuildScriptTier::Tier1Portable as i32,
+            watched_env_vars: Vec::new(),
+            observed_external_deps: Vec::new(),
+            concrete_key: shared_concrete_key.clone(),
+        });
+        assert!(
+            pw_bs
+                .put_build_script_manifest(PutBuildScriptManifestRequest {
+                    manifest_key: dual_t1_key.clone(),
+                    variant_zstd: t1_fast_variant.clone(),
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .stored
+        );
+
+        let dual_resp = acme_bs
+            .get_build_script_manifest(GetBuildScriptManifestRequest {
+                tier1_manifest_key: dual_t1_key.clone(),
+                tier2_manifest_key: dual_t2_key.clone(),
+                session_id: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(dual_resp.tier1_variants_zstd, vec![t1_fast_variant]);
+        // Tenant-first merged + deduplicated: [t2_acme_only, t2_shared, t2_pw_only]
+        assert_eq!(
+            dual_resp.tier2_variants_zstd,
+            vec![t2_acme_only, t2_shared, t2_pw_only]
+        );
+        // Fast path fell through to PUBLIC_NAMESPACE's Tier1Portable result.
+        assert_eq!(
+            dual_resp.inline_fast_path_concrete_key.as_deref(),
+            Some(shared_concrete_key.as_str())
+        );
+        assert_eq!(dual_resp.inline_fast_path_result, Some(pw_t1_result));
+        // Tenant's Tier2Observed row was NOT deleted!
+        assert_eq!(
+            coord
+                .state
+                .action_cache
+                .get_build_script_result_in("acme", &shared_concrete_key)
+                .unwrap(),
+            Some(acme_t2_result)
+        );
+
+        // 4. Non-inline PutBuildScriptResult size mismatch (InvalidArgument) and
+        //    inline PutBuildScriptResult digest mismatch (InvalidArgument).
+        let (cas_zstd, cas_digest, cas_raw) = fake_zstd_mrtb0001(b"cas-size-mismatch");
+        let cas_chunks = encode_blob_chunks(&cas_digest, &cas_zstd).unwrap();
+        acme_cas
+            .upload_blob(tokio_stream::iter(cas_chunks))
+            .await
+            .unwrap();
+        let mut wrong_size_res = sample_result(
+            &cas_zstd,
+            &cas_digest,
+            cas_raw,
+            BuildScriptTier::Tier1Portable,
+        );
+        wrong_size_res.out_dir_tree_size_bytes += 1;
+        assert_eq!(
+            acme_bs
+                .put_build_script_result(PutBuildScriptResultRequest {
+                    concrete_key: sample_digest(b"wrong-size-key"),
+                    result: Some(wrong_size_res),
+                    inline_tree_blob: None,
+                    session_id: String::new(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+
+        let wrong_inline_digest = sample_digest(b"wrong-inline-digest");
+        assert_eq!(
+            acme_bs
+                .put_build_script_result(PutBuildScriptResultRequest {
+                    concrete_key: sample_digest(b"wrong-inline-digest-key"),
+                    result: Some(sample_result(
+                        &cas_zstd,
+                        &cas_digest,
+                        cas_raw,
+                        BuildScriptTier::Tier1Portable,
+                    )),
+                    inline_tree_blob: Some(InlineBlob {
+                        digest: wrong_inline_digest,
+                        data: cas_zstd,
+                        is_zstd: false,
+                        raw_len: 0,
+                    }),
+                    session_id: String::new(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
         );
     }
 }
