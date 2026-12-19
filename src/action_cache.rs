@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use prost::Message;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::proto::{ActionResult, CObjectResult};
+use crate::proto::{ActionResult, BuildScriptManifestRow, BuildScriptResult, CObjectResult};
 
 pub use crate::coordinator::auth::{LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
 
@@ -19,6 +19,9 @@ struct CacheTableSpec {
     protect_public_on_evict: bool,
 }
 
+pub const MAX_BUILD_SCRIPT_MANIFEST_VARIANTS: usize = 16;
+pub const MAX_BUILD_SCRIPT_MANIFEST_ROW_COMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+
 const ACTION_CACHE_TABLE: CacheTableSpec = CacheTableSpec {
     table: "action_cache",
     key_col: "action_key",
@@ -28,6 +31,18 @@ const ACTION_CACHE_TABLE: CacheTableSpec = CacheTableSpec {
 const C_ACTION_CACHE_TABLE: CacheTableSpec = CacheTableSpec {
     table: "c_action_cache",
     key_col: "cache_key",
+    protect_public_on_evict: true,
+};
+
+const BUILD_SCRIPT_MANIFEST_TABLE: CacheTableSpec = CacheTableSpec {
+    table: "build_script_manifests",
+    key_col: "manifest_key",
+    protect_public_on_evict: true,
+};
+
+const BUILD_SCRIPT_ACTION_CACHE_TABLE: CacheTableSpec = CacheTableSpec {
+    table: "build_script_action_cache",
+    key_col: "concrete_key",
     protect_public_on_evict: true,
 };
 
@@ -186,6 +201,32 @@ impl ActionCache {
              CREATE INDEX IF NOT EXISTS idx_c_action_cache_ns_lru
                  ON c_action_cache(namespace, last_accessed_ns);
 
+             CREATE TABLE IF NOT EXISTS build_script_manifests (
+                 namespace TEXT NOT NULL DEFAULT 'legacy',
+                 manifest_key TEXT NOT NULL,
+                 result_proto BLOB NOT NULL,
+                 metadata_bytes INTEGER NOT NULL,
+                 last_accessed_ns INTEGER NOT NULL,
+                 PRIMARY KEY (namespace, manifest_key)
+             );
+             CREATE INDEX IF NOT EXISTS idx_bs_manifest_lru
+                 ON build_script_manifests(last_accessed_ns);
+             CREATE INDEX IF NOT EXISTS idx_bs_manifest_ns_lru
+                 ON build_script_manifests(namespace, last_accessed_ns);
+
+             CREATE TABLE IF NOT EXISTS build_script_action_cache (
+                 namespace TEXT NOT NULL DEFAULT 'legacy',
+                 concrete_key TEXT NOT NULL,
+                 result_proto BLOB NOT NULL,
+                 metadata_bytes INTEGER NOT NULL,
+                 last_accessed_ns INTEGER NOT NULL,
+                 PRIMARY KEY (namespace, concrete_key)
+             );
+             CREATE INDEX IF NOT EXISTS idx_bs_action_lru
+                 ON build_script_action_cache(last_accessed_ns);
+             CREATE INDEX IF NOT EXISTS idx_bs_action_ns_lru
+                 ON build_script_action_cache(namespace, last_accessed_ns);
+
              CREATE TABLE IF NOT EXISTS namespace_cache_epoch (
                  namespace TEXT PRIMARY KEY,
                  cache_epoch TEXT NOT NULL
@@ -224,6 +265,10 @@ impl ActionCache {
                  SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM action_cache
                  UNION ALL
                  SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM c_action_cache
+                 UNION ALL
+                 SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM build_script_manifests
+                 UNION ALL
+                 SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM build_script_action_cache
              )",
             [],
             |row| row.get(0),
@@ -739,6 +784,136 @@ impl ActionCache {
         self.entry_count_raw(C_ACTION_CACHE_TABLE, None)
     }
 
+    /// Returns the stored zstd-compressed variant blobs (highest-priority/newest first)
+    /// for `(namespace, manifest_key)`, bumping `last_accessed_ns`.
+    pub fn get_build_script_manifest_in(
+        &self,
+        namespace: &str,
+        manifest_key: &str,
+    ) -> anyhow::Result<Vec<Vec<u8>>> {
+        let Some(bytes) =
+            self.get_raw(BUILD_SCRIPT_MANIFEST_TABLE, namespace, manifest_key)?
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(BuildScriptManifestRow::decode(bytes.as_slice())?.variants_zstd)
+    }
+
+    /// Atomically merges a single validated `variant_zstd` into `(namespace, manifest_key)`
+    /// inside a single SQLite `IMMEDIATE` transaction:
+    /// - Deduplicates by exact `variant_zstd` byte equality (moving matching variant to index 0,
+    ///   most-recent first),
+    /// - Evicts oldest variants (from the tail) until `len <= MAX_BUILD_SCRIPT_MANIFEST_VARIANTS`
+    ///   and total compressed variant bytes `<= MAX_BUILD_SCRIPT_MANIFEST_ROW_COMPRESSED_BYTES`
+    ///   (always retaining at least the newly inserted variant at index 0),
+    /// - Runs `evict_after_put_in_tx` for `BUILD_SCRIPT_MANIFEST_TABLE`.
+    pub fn merge_build_script_manifest_variant_in(
+        &self,
+        namespace: &str,
+        manifest_key: &str,
+        variant_zstd: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        let mut inner = self.inner.lock().expect("action cache mutex poisoned");
+        let ts = inner.next_ts_ns();
+        let tx = inner
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let existing_bytes: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT result_proto FROM build_script_manifests WHERE namespace = ?1 AND manifest_key = ?2",
+                params![namespace, manifest_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut variants = existing_bytes
+            .and_then(|bytes| BuildScriptManifestRow::decode(bytes.as_slice()).ok())
+            .map(|row| row.variants_zstd)
+            .unwrap_or_default();
+
+        variants.retain(|existing| existing != &variant_zstd);
+        variants.insert(0, variant_zstd);
+
+        let mut total_bytes: usize = variants.iter().map(Vec::len).sum();
+        while variants.len() > MAX_BUILD_SCRIPT_MANIFEST_VARIANTS
+            || (variants.len() > 1 && total_bytes > MAX_BUILD_SCRIPT_MANIFEST_ROW_COMPRESSED_BYTES)
+        {
+            if let Some(removed) = variants.pop() {
+                total_bytes = total_bytes.saturating_sub(removed.len());
+            } else {
+                break;
+            }
+        }
+
+        let encoded_row = BuildScriptManifestRow {
+            variants_zstd: variants,
+        }
+        .encode_to_vec();
+        let metadata_bytes = i64::try_from(encoded_row.len()).unwrap_or(i64::MAX);
+
+        tx.execute(
+            "INSERT OR REPLACE INTO build_script_manifests (namespace, manifest_key, result_proto, metadata_bytes, last_accessed_ns)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![namespace, manifest_key, encoded_row, metadata_bytes, ts],
+        )?;
+
+        self.evict_after_put_in_tx(&tx, &BUILD_SCRIPT_MANIFEST_TABLE, namespace)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_build_script_manifest_in(
+        &self,
+        namespace: &str,
+        manifest_key: &str,
+    ) -> anyhow::Result<()> {
+        self.delete_raw(BUILD_SCRIPT_MANIFEST_TABLE, namespace, manifest_key)
+    }
+
+    pub fn get_build_script_result_in(
+        &self,
+        namespace: &str,
+        concrete_key: &str,
+    ) -> anyhow::Result<Option<BuildScriptResult>> {
+        let Some(bytes) =
+            self.get_raw(BUILD_SCRIPT_ACTION_CACHE_TABLE, namespace, concrete_key)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(BuildScriptResult::decode(bytes.as_slice())?))
+    }
+
+    pub fn put_build_script_result_in(
+        &self,
+        namespace: &str,
+        concrete_key: &str,
+        result: &BuildScriptResult,
+    ) -> anyhow::Result<()> {
+        let result_proto = result.encode_to_vec();
+        self.put_raw(
+            BUILD_SCRIPT_ACTION_CACHE_TABLE,
+            namespace,
+            concrete_key,
+            &result_proto,
+        )
+    }
+
+    pub fn delete_build_script_result_in(
+        &self,
+        namespace: &str,
+        concrete_key: &str,
+    ) -> anyhow::Result<()> {
+        self.delete_raw(BUILD_SCRIPT_ACTION_CACHE_TABLE, namespace, concrete_key)
+    }
+
+    pub fn build_script_manifest_count(&self) -> anyhow::Result<u64> {
+        self.entry_count_raw(BUILD_SCRIPT_MANIFEST_TABLE, None)
+    }
+
+    pub fn build_script_result_count(&self) -> anyhow::Result<u64> {
+        self.entry_count_raw(BUILD_SCRIPT_ACTION_CACHE_TABLE, None)
+    }
+
     /// Returns the persisted random cache epoch for `namespace`, lazily inserting a fresh
     /// random UUID token if no row exists yet.
     pub fn namespace_epoch(&self, namespace: &str) -> anyhow::Result<String> {
@@ -768,7 +943,8 @@ impl ActionCache {
         Ok(format!("{ns_epoch}:{public_epoch}"))
     }
 
-    /// Deletes all Rust (`action_cache`) and C/C++ (`c_action_cache`) entries for a private
+    /// Deletes all Rust (`action_cache`), C/C++ (`c_action_cache`), and build-script
+    /// (`build_script_manifests`, `build_script_action_cache`) entries for a private
     /// tenant namespace in a single SQLite transaction, rotating its `cache_epoch` atomically.
     /// Rejects empty, `"public"`, and `"legacy"`.
     pub fn purge_namespace(&self, namespace: &str) -> anyhow::Result<(u64, u64)> {
@@ -786,6 +962,14 @@ impl ActionCache {
         )?;
         let c_deleted = tx.execute(
             "DELETE FROM c_action_cache WHERE namespace = ?1",
+            params![namespace],
+        )?;
+        tx.execute(
+            "DELETE FROM build_script_manifests WHERE namespace = ?1",
+            params![namespace],
+        )?;
+        tx.execute(
+            "DELETE FROM build_script_action_cache WHERE namespace = ?1",
             params![namespace],
         )?;
         let prev_epoch: Option<String> = tx
@@ -1718,6 +1902,283 @@ mod tests {
                 .effective_epoch_for_namespace("tenant_a", true)
                 .unwrap(),
             tenant_a_eff_2
+        );
+    }
+
+    fn sample_build_script_result(tag: &str, padding_len: usize) -> BuildScriptResult {
+        use crate::proto::BuildScriptTier;
+
+        BuildScriptResult {
+            exit_code: 0,
+            canonical_stdout: vec![b'o'; padding_len],
+            canonical_stderr: tag.as_bytes().to_vec(),
+            out_dir_tree_digest: "c".repeat(64),
+            out_dir_tree_size_bytes: 512,
+            out_dir_uncompressed_bytes: 1024,
+            empty_dirs: vec!["empty".to_string()],
+            rewrite_rel_paths: vec!["out.rs".to_string()],
+            tier: BuildScriptTier::Tier1Portable as i32,
+        }
+    }
+
+    #[test]
+    fn build_script_manifest_atomic_merge_dedup_lru_count_and_byte_cap() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("bs-manifest.db");
+        let ac = ActionCache::open(&db_path, 64, 64 * 1024 * 1024).unwrap();
+
+        assert!(
+            ac.get_build_script_manifest_in("tenant-a", "mk1")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(ac.build_script_manifest_count().unwrap(), 0);
+
+        // Merge 20 distinct variants: capped at 16, newest-first.
+        for i in 0..20u8 {
+            ac.merge_build_script_manifest_variant_in("tenant-a", "mk1", vec![i; 8])
+                .unwrap();
+        }
+        assert_eq!(ac.build_script_manifest_count().unwrap(), 1);
+        let got = ac.get_build_script_manifest_in("tenant-a", "mk1").unwrap();
+        let expected_newest_first: Vec<Vec<u8>> = (4..20u8).rev().map(|i| vec![i; 8]).collect();
+        assert_eq!(got, expected_newest_first);
+
+        // Re-merging an existing variant deduplicates and promotes it to index 0 without dropping others.
+        ac.merge_build_script_manifest_variant_in("tenant-a", "mk1", vec![4u8; 8])
+            .unwrap();
+        let after_dedup = ac.get_build_script_manifest_in("tenant-a", "mk1").unwrap();
+        assert_eq!(after_dedup.len(), MAX_BUILD_SCRIPT_MANIFEST_VARIANTS);
+        assert_eq!(after_dedup[0], vec![4u8; 8]);
+        assert_eq!(after_dedup[1], vec![19u8; 8]);
+        assert_eq!(after_dedup.iter().filter(|v| *v == &vec![4u8; 8]).count(), 1);
+
+        // Byte-cap eviction: merge 3 large variants (~1.5 MiB each => 4.5 MiB > 4 MiB).
+        // Oldest tail variant is evicted so total compressed variant bytes <= 4 MiB.
+        let chunk = 1536 * 1024;
+        let big_1 = vec![1u8; chunk];
+        let big_2 = vec![2u8; chunk];
+        let big_3 = vec![3u8; chunk];
+        ac.merge_build_script_manifest_variant_in("tenant-a", "mk-big", big_1.clone())
+            .unwrap();
+        ac.merge_build_script_manifest_variant_in("tenant-a", "mk-big", big_2.clone())
+            .unwrap();
+        ac.merge_build_script_manifest_variant_in("tenant-a", "mk-big", big_3.clone())
+            .unwrap();
+        let big_got = ac
+            .get_build_script_manifest_in("tenant-a", "mk-big")
+            .unwrap();
+        assert_eq!(big_got, vec![big_3, big_2]);
+        let total_bytes: usize = big_got.iter().map(Vec::len).sum();
+        assert!(total_bytes <= MAX_BUILD_SCRIPT_MANIFEST_ROW_COMPRESSED_BYTES);
+
+        // Even if a single variant exceeds 4 MiB on its own, index 0 is always retained.
+        let oversized = vec![9u8; MAX_BUILD_SCRIPT_MANIFEST_ROW_COMPRESSED_BYTES + 1024];
+        ac.merge_build_script_manifest_variant_in("tenant-a", "mk-big", oversized.clone())
+            .unwrap();
+        let after_oversized = ac
+            .get_build_script_manifest_in("tenant-a", "mk-big")
+            .unwrap();
+        assert_eq!(after_oversized, vec![oversized]);
+
+        // Corrupt existing row recovers cleanly on merge and delete removes row.
+        {
+            let inner = ac.inner.lock().unwrap();
+            inner
+                .conn
+                .execute(
+                    "UPDATE build_script_manifests SET result_proto = ?1 WHERE namespace = ?2 AND manifest_key = ?3",
+                    params![vec![0xffu8, 0x00, 0x80], "tenant-a", "mk1"],
+                )
+                .unwrap();
+        }
+        ac.merge_build_script_manifest_variant_in("tenant-a", "mk1", vec![77u8; 4])
+            .unwrap();
+        assert_eq!(
+            ac.get_build_script_manifest_in("tenant-a", "mk1").unwrap(),
+            vec![vec![77u8; 4]]
+        );
+        ac.delete_build_script_manifest_in("tenant-a", "mk1")
+            .unwrap();
+        assert!(
+            ac.get_build_script_manifest_in("tenant-a", "mk1")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn build_script_result_roundtrip_and_public_protection_on_evict() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("bs-result.db");
+        let ac = ActionCache::open(&db_path, 2, 1024 * 1024).unwrap();
+
+        assert_eq!(ac.build_script_result_count().unwrap(), 0);
+        assert!(
+            ac.get_build_script_result_in(PUBLIC_NAMESPACE, "missing")
+                .unwrap()
+                .is_none()
+        );
+
+        let pub_res = sample_build_script_result("pub", 8);
+        let priv_1 = sample_build_script_result("priv-1", 8);
+        let priv_2 = sample_build_script_result("priv-2", 8);
+        let priv_3 = sample_build_script_result("priv-3", 8);
+
+        ac.put_build_script_result_in(PUBLIC_NAMESPACE, "pub-k", &pub_res)
+            .unwrap();
+        ac.put_build_script_result_in("tenant-a", "k1", &priv_1)
+            .unwrap();
+        // Global max_entries = 2: inserting k2 must evict private k1, NOT older public pub-k.
+        ac.put_build_script_result_in("tenant-a", "k2", &priv_2)
+            .unwrap();
+        // Inserting k3 must evict private k2, keeping public pub-k intact.
+        ac.put_build_script_result_in("tenant-b", "k3", &priv_3)
+            .unwrap();
+
+        assert_eq!(ac.build_script_result_count().unwrap(), 2);
+        assert_eq!(
+            ac.get_build_script_result_in(PUBLIC_NAMESPACE, "pub-k")
+                .unwrap(),
+            Some(pub_res.clone())
+        );
+        assert!(
+            ac.get_build_script_result_in("tenant-a", "k1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            ac.get_build_script_result_in("tenant-a", "k2")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            ac.get_build_script_result_in("tenant-b", "k3").unwrap(),
+            Some(priv_3)
+        );
+
+        ac.delete_build_script_result_in("tenant-b", "k3").unwrap();
+        assert!(
+            ac.get_build_script_result_in("tenant-b", "k3")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(ac.build_script_result_count().unwrap(), 1);
+        assert_eq!(
+            ac.get_build_script_result_in(PUBLIC_NAMESPACE, "pub-k")
+                .unwrap(),
+            Some(pub_res)
+        );
+    }
+
+    #[test]
+    fn build_script_tables_included_in_purge_namespace_and_startup_monotonic_ts() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("bs-purge-ts.db");
+        let ac = ActionCache::open(&db_path, 64, 1024 * 1024).unwrap();
+
+        let acme_res = sample_build_script_result("acme", 8);
+        let globex_res = sample_build_script_result("globex", 8);
+        let pub_res = sample_build_script_result("pub", 8);
+
+        ac.merge_build_script_manifest_variant_in("acme", "mk-acme", vec![1, 2, 3])
+            .unwrap();
+        ac.merge_build_script_manifest_variant_in("globex", "mk-globex", vec![4, 5, 6])
+            .unwrap();
+        ac.merge_build_script_manifest_variant_in(PUBLIC_NAMESPACE, "mk-pub", vec![7, 8, 9])
+            .unwrap();
+
+        ac.put_build_script_result_in("acme", "ck-acme", &acme_res)
+            .unwrap();
+        ac.put_build_script_result_in("globex", "ck-globex", &globex_res)
+            .unwrap();
+        ac.put_build_script_result_in(PUBLIC_NAMESPACE, "ck-pub", &pub_res)
+            .unwrap();
+
+        let epoch_before = ac.namespace_epoch("acme").unwrap();
+        assert_eq!(ac.purge_namespace("acme").unwrap(), (0, 0));
+        let epoch_after = ac.namespace_epoch("acme").unwrap();
+        assert_ne!(epoch_before, epoch_after);
+
+        // acme's build-script manifest and result are deleted; other namespaces remain intact.
+        assert!(
+            ac.get_build_script_manifest_in("acme", "mk-acme")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            ac.get_build_script_result_in("acme", "ck-acme")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            ac.get_build_script_manifest_in("globex", "mk-globex")
+                .unwrap(),
+            vec![vec![4, 5, 6]]
+        );
+        assert_eq!(
+            ac.get_build_script_result_in("globex", "ck-globex")
+                .unwrap(),
+            Some(globex_res)
+        );
+        assert_eq!(
+            ac.get_build_script_manifest_in(PUBLIC_NAMESPACE, "mk-pub")
+                .unwrap(),
+            vec![vec![7, 8, 9]]
+        );
+        assert_eq!(
+            ac.get_build_script_result_in(PUBLIC_NAMESPACE, "ck-pub")
+                .unwrap(),
+            Some(pub_res)
+        );
+
+        // Advance last_accessed_ns on build_script_manifests and build_script_action_cache far
+        // into the future (above wall-clock time) and verify reopening ActionCache seeds
+        // last_ts_ns monotonically from both build-script tables.
+        let future_manifest_ts = system_now_ns().saturating_add(1_000_000_000_000);
+        let future_result_ts = future_manifest_ts.saturating_add(500);
+        {
+            let inner = ac.inner.lock().unwrap();
+            inner
+                .conn
+                .execute(
+                    "UPDATE build_script_manifests SET last_accessed_ns = ?1 WHERE namespace = ?2 AND manifest_key = ?3",
+                    params![future_manifest_ts, "globex", "mk-globex"],
+                )
+                .unwrap();
+            inner
+                .conn
+                .execute(
+                    "UPDATE build_script_action_cache SET last_accessed_ns = ?1 WHERE namespace = ?2 AND concrete_key = ?3",
+                    params![future_result_ts, "globex", "ck-globex"],
+                )
+                .unwrap();
+        }
+        drop(ac);
+
+        let reopened = ActionCache::open(&db_path, 64, 1024 * 1024).unwrap();
+        assert_eq!(reopened.inner.lock().unwrap().last_ts_ns, future_result_ts);
+        let next_ts = reopened.inner.lock().unwrap().next_ts_ns();
+        assert!(next_ts > future_result_ts);
+
+        // Also test when build_script_manifests holds the highest timestamp.
+        let even_higher_manifest_ts = future_result_ts.saturating_add(10_000);
+        {
+            let inner = reopened.inner.lock().unwrap();
+            inner
+                .conn
+                .execute(
+                    "UPDATE build_script_manifests SET last_accessed_ns = ?1 WHERE namespace = ?2 AND manifest_key = ?3",
+                    params![even_higher_manifest_ts, "globex", "mk-globex"],
+                )
+                .unwrap();
+        }
+        drop(reopened);
+
+        let reopened2 = ActionCache::open(&db_path, 64, 1024 * 1024).unwrap();
+        assert_eq!(
+            reopened2.inner.lock().unwrap().last_ts_ns,
+            even_higher_manifest_ts
         );
     }
 }
