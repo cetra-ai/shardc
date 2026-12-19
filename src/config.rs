@@ -167,6 +167,7 @@ pub struct ClientConfig {
     pub local_cas_max_bytes: u64,
     pub local_overlay_hydration: bool,
     pub thin_binaries: ThinBinariesMode,
+    pub cache_build_scripts: bool,
 }
 
 impl Default for ClientConfig {
@@ -221,6 +222,7 @@ impl Default for ClientConfig {
             local_cas_max_bytes: DEFAULT_CLIENT_LOCAL_CAS_MAX_BYTES,
             local_overlay_hydration: true,
             thin_binaries: ThinBinariesMode::default(),
+            cache_build_scripts: true,
         }
     }
 }
@@ -825,6 +827,15 @@ impl Config {
         if let Some(val) = env("SHARDC_CLIENT_CACHE_LINKED_BINARIES") {
             config.client.cache_linked_binaries =
                 parse_env_bool("SHARDC_CLIENT_CACHE_LINKED_BINARIES", &val)?;
+        }
+        if let Some(val) = env("SHARDC_CLIENT_CACHE_BUILD_SCRIPTS") {
+            config.client.cache_build_scripts =
+                parse_env_bool("SHARDC_CLIENT_CACHE_BUILD_SCRIPTS", &val)?;
+        }
+        if let Some(val) = env("SHARDC_DISABLE_BUILD_SCRIPT_CACHE")
+            && parse_env_bool("SHARDC_DISABLE_BUILD_SCRIPT_CACHE", &val)?
+        {
+            config.client.cache_build_scripts = false;
         }
         if let Some(val) = env("SHARDC_CLIENT_PARALLEL_FRONTEND_THREADS") {
             config.client.parallel_frontend_threads =
@@ -6216,5 +6227,41 @@ async_c_cache_puts = false
 
         // And Config::load_without_file() compiles and returns a valid Config.
         let _ = Config::load_without_file();
+    }
+
+    #[test]
+    fn client_cache_build_scripts_default_and_disable_env() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.client.cache_build_scripts);
+
+        let disabled_client_env = Config::load_with_env(None, &|k| match k {
+            "SHARDC_CLIENT_CACHE_BUILD_SCRIPTS" => Some("false".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!disabled_client_env.client.cache_build_scripts);
+
+        let forced_disabled = Config::load_with_env(None, &|k| match k {
+            "SHARDC_CLIENT_CACHE_BUILD_SCRIPTS" => Some("true".to_string()),
+            "SHARDC_DISABLE_BUILD_SCRIPT_CACHE" => Some("1".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!forced_disabled.client.cache_build_scripts);
+
+        let disable_false = Config::load_with_env(None, &|k| match k {
+            "SHARDC_DISABLE_BUILD_SCRIPT_CACHE" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(disable_false.client.cache_build_scripts);
+
+        assert!(
+            Config::load_with_env(None, &|k| match k {
+                "SHARDC_DISABLE_BUILD_SCRIPT_CACHE" => Some("invalid".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
     }
 }

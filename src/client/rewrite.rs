@@ -176,21 +176,45 @@ fn ends_with_ansi_csi(bytes: &[u8]) -> bool {
     idx >= 2 && rest[idx - 2] == 0x1b && rest[idx - 1] == b'['
 }
 
-/// Rewrites canonical path prefixes on path-segment boundaries, recognizing
-/// ANSI CSI sequences (e.g. `\x1b[0m`) as valid left boundaries.
-pub fn rewrite_prefixes_boundary_safe(input: &[u8], replacements: &[(&[u8], &[u8])]) -> Vec<u8> {
+fn has_valid_left_boundary(prefix_bytes: &[u8]) -> bool {
+    let Some(&prev) = prefix_bytes.last() else {
+        return true;
+    };
+    !is_path_segment_char(prev) || ends_with_ansi_csi(prefix_bytes)
+}
+
+fn has_attached_flag_boundary(prefix_bytes: &[u8]) -> bool {
+    const ATTACHED_FLAGS: &[&[u8]] = &[b"-I", b"-L", b"-F", b"-isystem"];
+    ATTACHED_FLAGS.iter().any(|flag| {
+        prefix_bytes
+            .strip_suffix(*flag)
+            .is_some_and(has_valid_left_boundary)
+    })
+}
+
+fn rewrite_prefixes_inner(
+    input: &[u8],
+    replacements: &[(&[u8], &[u8])],
+    allow_attached_flags: bool,
+) -> Vec<u8> {
     let mut sorted: Vec<(&[u8], &[u8])> = replacements.to_vec();
     sorted.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
-        let before_ok =
-            i == 0 || !is_path_segment_char(input[i - 1]) || ends_with_ansi_csi(&input[..i]);
+        let normal_before_ok = has_valid_left_boundary(&input[..i]);
+        let attached_before_ok =
+            allow_attached_flags && !normal_before_ok && has_attached_flag_boundary(&input[..i]);
         let mut matched = None;
-        if before_ok {
+        if normal_before_ok || attached_before_ok {
             for &(prefix, replacement) in &sorted {
                 if prefix.is_empty() || !input[i..].starts_with(prefix) {
+                    continue;
+                }
+                if !normal_before_ok
+                    && !(prefix.starts_with(b"/") || prefix.starts_with(b"\\"))
+                {
                     continue;
                 }
                 let after = i + prefix.len();
@@ -212,6 +236,22 @@ pub fn rewrite_prefixes_boundary_safe(input: &[u8], replacements: &[(&[u8], &[u8
         }
     }
     out
+}
+
+/// Rewrites canonical path prefixes on path-segment boundaries, recognizing
+/// ANSI CSI sequences (e.g. `\x1b[0m`) as valid left boundaries.
+pub fn rewrite_prefixes_boundary_safe(input: &[u8], replacements: &[(&[u8], &[u8])]) -> Vec<u8> {
+    rewrite_prefixes_inner(input, replacements, false)
+}
+
+/// Like `rewrite_prefixes_boundary_safe`, and ALSO permits a match immediately preceded by
+/// an attached compiler/linker flag (`-I`, `-L`, `-F`, `-isystem`) that is itself preceded
+/// by a valid left boundary (only when the matched `prefix` starts with `/` or `\\`).
+pub fn rewrite_prefixes_with_attached_flags(
+    input: &[u8],
+    replacements: &[(&[u8], &[u8])],
+) -> Vec<u8> {
+    rewrite_prefixes_inner(input, replacements, true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -449,6 +489,61 @@ fn escape_makefile_spaces(bytes: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+fn unescape_env_dep_strict(raw: &str) -> anyhow::Result<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => {
+                    anyhow::bail!("unknown escape sequence \\{other} in # env-dep: value")
+                }
+                None => anyhow::bail!("trailing bare backslash in # env-dep: value"),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+/// Parses a single `.d` `# env-dep:` line body (without trailing `\r`/`\n`):
+/// - Returns `None` iff `body` does NOT start with `b"# env-dep:"`.
+/// - Returns `Some(Ok((key, Some(unescaped_val))))` for `# env-dep:K=V`,
+///   `Some(Ok((key, None)))` for `# env-dep:K` (unset `option_env!()`),
+/// - Valid escapes in `V` are strictly `\\` -> `\`, `\n` -> `\n`, and `\r` -> `\r`
+///   (matching `rustc`'s `escape_dep_env` / `rewrite.rs:460-462`).
+/// - Returns `Some(Err(...))` on any malformed `# env-dep:` line (non-UTF-8,
+///   empty key, NUL byte, trailing bare `\`, or any unknown `\x` escape) so callers
+///   NEVER silently skip a malformed `# env-dep:` line!
+pub fn parse_env_dep_line(body: &[u8]) -> Option<anyhow::Result<(String, Option<String>)>> {
+    let rest = body.strip_prefix(b"# env-dep:")?;
+    let rest_str = match std::str::from_utf8(rest) {
+        Ok(s) => s,
+        Err(err) => return Some(Err(anyhow::anyhow!("non-UTF-8 # env-dep: line: {err}"))),
+    };
+    if rest_str.contains('\0') {
+        return Some(Err(anyhow::anyhow!("NUL byte in # env-dep: line")));
+    }
+    match rest_str.split_once('=') {
+        Some((key, raw_val)) => {
+            if key.is_empty() {
+                return Some(Err(anyhow::anyhow!("empty key in # env-dep: line")));
+            }
+            Some(unescape_env_dep_strict(raw_val).map(|v| (key.to_string(), Some(v))))
+        }
+        None => {
+            if rest_str.is_empty() {
+                return Some(Err(anyhow::anyhow!("empty key in # env-dep: line")));
+            }
+            Some(Ok((rest_str.to_string(), None)))
+        }
+    }
 }
 
 fn unescape_env_dep(raw: &str) -> String {
@@ -2310,6 +2405,68 @@ mod tests {
         assert_eq!(
             String::from_utf8(rewritten_unset).unwrap(),
             "# env-dep:UNSET_REMOTE\n"
+        );
+    }
+
+    #[test]
+    fn parse_env_dep_line_set_unset_escaped_and_malformed() {
+        assert!(parse_env_dep_line(b"/path/lib.rlib: /path/src/lib.rs").is_none());
+        assert!(parse_env_dep_line(b"# other comment").is_none());
+
+        assert_eq!(
+            parse_env_dep_line(b"# env-dep:FOO=bar")
+                .unwrap()
+                .unwrap(),
+            ("FOO".to_string(), Some("bar".to_string()))
+        );
+        assert_eq!(
+            parse_env_dep_line(b"# env-dep:EMPTY=").unwrap().unwrap(),
+            ("EMPTY".to_string(), Some(String::new()))
+        );
+        assert_eq!(
+            parse_env_dep_line(b"# env-dep:UNSET_VAR")
+                .unwrap()
+                .unwrap(),
+            ("UNSET_VAR".to_string(), None)
+        );
+        assert_eq!(
+            parse_env_dep_line(br"# env-dep:MULTI=a\nb\rc\\d")
+                .unwrap()
+                .unwrap(),
+            ("MULTI".to_string(), Some("a\nb\rc\\d".to_string()))
+        );
+
+        // Malformed cases must return Some(Err(...))
+        assert!(parse_env_dep_line(b"# env-dep:\xff=val").unwrap().is_err());
+        assert!(parse_env_dep_line(b"# env-dep:").unwrap().is_err());
+        assert!(parse_env_dep_line(b"# env-dep:=val").unwrap().is_err());
+        assert!(parse_env_dep_line(b"# env-dep:K=v\0x").unwrap().is_err());
+        assert!(parse_env_dep_line(b"# env-dep:K=trailing\\").unwrap().is_err());
+        assert!(parse_env_dep_line(b"# env-dep:K=bad\\t").unwrap().is_err());
+    }
+
+    #[test]
+    fn rewrite_prefixes_with_attached_flags_handles_i_l_f_isystem() {
+        let rules: &[(&[u8], &[u8])] = &[(b"/out", b"/__shardc__/out")];
+
+        let input = b"-I/out/inc -L/out/lib -F/out/fw -isystem/out/sys Cflags: -I/out/inc foo-I/out bar/out";
+        let got = rewrite_prefixes_with_attached_flags(input, rules);
+        assert_eq!(
+            String::from_utf8(got).unwrap(),
+            "-I/__shardc__/out/inc -L/__shardc__/out/lib -F/__shardc__/out/fw -isystem/__shardc__/out/sys Cflags: -I/__shardc__/out/inc foo-I/out bar/out"
+        );
+
+        // Also works after ANSI CSI sequence before attached flag, and rejects non-slash prefixes after attached flags.
+        let csi_input = b"\x1b[32m-I/out/inc\x1b[0m";
+        assert_eq!(
+            String::from_utf8(rewrite_prefixes_with_attached_flags(csi_input, rules)).unwrap(),
+            "\x1b[32m-I/__shardc__/out/inc\x1b[0m"
+        );
+        let rel_rules: &[(&[u8], &[u8])] = &[(b"out", b"__shardc__")];
+        assert_eq!(
+            String::from_utf8(rewrite_prefixes_with_attached_flags(b"-Iout/inc", rel_rules))
+                .unwrap(),
+            "-Iout/inc"
         );
     }
 }

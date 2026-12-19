@@ -2030,28 +2030,20 @@ pub fn append_in_target_native_so_stubs_sync(
     Ok(())
 }
 
-/// Emits a `CratesIoHint` ONLY when ALL strict `crates.io`-only invariants hold:
-/// 1. `manifest_dir` contains `.cargo-ok` as a regular file (Cargo's unpacked-registry
-///    marker; real Cargo never writes `.cargo-checksum.json` inside `registry/src/`).
-/// 2. `manifest_dir`'s parent directory chain matches Cargo's `crates.io` unpacked registry
-///    layout: `.../registry/src/index.crates.io-<hex>` OR
-///    `.../registry/src/github.com-1ecc6299db9ec823` (strictly excluding `cargo vendor`
-///    and all private/alternate Cargo registries).
-/// 3. `CARGO_PKG_NAME` and `CARGO_PKG_VERSION` are present and non-empty in `client_env`,
-///    and `manifest_dir`'s basename equals `<CARGO_PKG_NAME>-<CARGO_PKG_VERSION>`.
-/// 4. Cargo's sibling cached tarball `<registry_dir>/cache/<reg_name>/<name>-<version>.crate`
-///    exists as a regular file with length `<= max_source_bytes`; `package_sha256` is
-///    stream-hashed from that `.crate` file using `sha2::Sha256`.
-pub fn detect_crates_io_hint(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CratesIoPackageInfo {
+    pub crate_name: String,
+    pub crate_version: String,
+    pub package_sha256: String,
+}
+
+/// Verifies all 4 strict `crates.io` invariants (exact mirror of `detect_crates_io_hint`)
+/// and computes `package_sha256` without requiring or packing a source `TreeBundle`.
+pub fn detect_crates_io_package_sha256(
     manifest_dir: &Path,
-    bundle_digest: &str,
     client_env: &HashMap<String, String>,
     max_source_bytes: u64,
-) -> Option<crate::proto::CratesIoHint> {
-    if crate::cas::CasStore::validate_digest(bundle_digest).is_err() {
-        return None;
-    }
-
+) -> Option<CratesIoPackageInfo> {
     let crate_name = client_env.get("CARGO_PKG_NAME").filter(|s| !s.is_empty())?;
     let crate_version = client_env
         .get("CARGO_PKG_VERSION")
@@ -2142,11 +2134,40 @@ pub fn detect_crates_io_hint(
         let _ = write!(package_sha256, "{byte:02x}");
     }
 
-    Some(crate::proto::CratesIoHint {
-        bundle_digest: bundle_digest.to_string(),
+    Some(CratesIoPackageInfo {
         crate_name: crate_name.clone(),
         crate_version: crate_version.clone(),
         package_sha256,
+    })
+}
+
+/// Emits a `CratesIoHint` ONLY when ALL strict `crates.io`-only invariants hold:
+/// 1. `manifest_dir` contains `.cargo-ok` as a regular file (Cargo's unpacked-registry
+///    marker; real Cargo never writes `.cargo-checksum.json` inside `registry/src/`).
+/// 2. `manifest_dir`'s parent directory chain matches Cargo's `crates.io` unpacked registry
+///    layout: `.../registry/src/index.crates.io-<hex>` OR
+///    `.../registry/src/github.com-1ecc6299db9ec823` (strictly excluding `cargo vendor`
+///    and all private/alternate Cargo registries).
+/// 3. `CARGO_PKG_NAME` and `CARGO_PKG_VERSION` are present and non-empty in `client_env`,
+///    and `manifest_dir`'s basename equals `<CARGO_PKG_NAME>-<CARGO_PKG_VERSION>`.
+/// 4. Cargo's sibling cached tarball `<registry_dir>/cache/<reg_name>/<name>-<version>.crate`
+///    exists as a regular file with length `<= max_source_bytes`; `package_sha256` is
+///    stream-hashed from that `.crate` file using `sha2::Sha256`.
+pub fn detect_crates_io_hint(
+    manifest_dir: &Path,
+    bundle_digest: &str,
+    client_env: &HashMap<String, String>,
+    max_source_bytes: u64,
+) -> Option<crate::proto::CratesIoHint> {
+    if crate::cas::CasStore::validate_digest(bundle_digest).is_err() {
+        return None;
+    }
+    let info = detect_crates_io_package_sha256(manifest_dir, client_env, max_source_bytes)?;
+    Some(crate::proto::CratesIoHint {
+        bundle_digest: bundle_digest.to_string(),
+        crate_name: info.crate_name,
+        crate_version: info.crate_version,
+        package_sha256: info.package_sha256,
     })
 }
 

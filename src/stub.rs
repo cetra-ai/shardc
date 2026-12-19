@@ -1,5 +1,7 @@
 use std::fs::{self, FileTimes};
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use tempfile::NamedTempFile;
@@ -638,6 +640,248 @@ pub fn hydrate_exec_stub_from_file(
     };
     copy_staged_file_to_stub(staged_path, stub_path, true, orig_mtime)?;
     Ok(true)
+}
+
+pub const BUILD_SCRIPT_STUB_HEADER: &str = "# SHARDC_BUILD_SCRIPT_STUB_V1";
+pub const MAX_BUILD_SCRIPT_STUB_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildScriptStubMetadata {
+    pub real_sibling_filename: String,
+    pub original_real_abs_path: String,
+    pub real_binary_digest: String,
+    pub build_script_compile_digest: String,
+    pub package_sha256: String,
+    pub crate_name: String,
+    pub crate_version: String,
+    pub rustc_release: String,
+    pub rustc_commit_hash: String,
+    pub host_triple: String,
+    pub host_target_profile_dir: String,
+    pub rustc_sysroot: Option<String>,
+}
+
+fn is_valid_build_script_sibling_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', '\0', '\r', '\n'])
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+fn is_valid_build_script_original_abs_path(path: &str) -> bool {
+    !path.is_empty() && !path.contains(['\0', '\r', '\n']) && Path::new(path).is_absolute()
+}
+
+fn validate_build_script_stub_metadata(meta: &BuildScriptStubMetadata) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        is_valid_build_script_sibling_filename(&meta.real_sibling_filename),
+        "invalid build-script stub real_sibling_filename: {:?}",
+        meta.real_sibling_filename
+    );
+    anyhow::ensure!(
+        is_valid_build_script_original_abs_path(&meta.original_real_abs_path),
+        "invalid build-script stub original_real_abs_path: {:?}",
+        meta.original_real_abs_path
+    );
+    CasStore::validate_digest(&meta.real_binary_digest)?;
+    CasStore::validate_digest(&meta.build_script_compile_digest)?;
+    CasStore::validate_digest(&meta.package_sha256)?;
+    Ok(())
+}
+
+fn compute_build_script_stub_checksum(payload_json: &str) -> String {
+    let signed = format!("{BUILD_SCRIPT_STUB_HEADER}\n# payload={payload_json}\n");
+    let hash = blake3::hash(signed.as_bytes());
+    hash.to_hex().as_str()[..32].to_string()
+}
+
+/// Format (Unix shebang, <= MAX_BUILD_SCRIPT_STUB_BYTES = 16 KiB):
+/// Line 1: `#!<shebang_path>\n`
+/// Line 2: `# SHARDC_BUILD_SCRIPT_STUB_V1\n`
+/// Line 3: `# payload=<single-line compact JSON of BuildScriptStubMetadata>\n`
+/// Line 4: `# checksum=<32-hex BLAKE3 of lines 2..=3 with trailing newlines>\n`
+pub fn parse_build_script_stub_bytes(bytes: &[u8]) -> Option<BuildScriptStubMetadata> {
+    if bytes.is_empty()
+        || bytes.len() > MAX_BUILD_SCRIPT_STUB_BYTES
+        || !bytes.starts_with(b"#!")
+    {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let mut lines = body.split('\n');
+    let line1 = lines.next()?;
+    let line2 = lines.next()?;
+    let line3 = lines.next()?;
+    let line4 = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+
+    let shebang_target = line1.strip_prefix("#!")?;
+    if shebang_target.is_empty()
+        || shebang_target
+            .bytes()
+            .any(|b| b == 0 || b.is_ascii_control())
+    {
+        return None;
+    }
+    if line2 != BUILD_SCRIPT_STUB_HEADER {
+        return None;
+    }
+    let payload_json = line3.strip_prefix("# payload=")?;
+    if payload_json.is_empty() || payload_json.contains(['\n', '\r']) {
+        return None;
+    }
+    let checksum = line4.strip_prefix("# checksum=")?;
+    if checksum.len() != 32
+        || !checksum
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let expected_checksum = compute_build_script_stub_checksum(payload_json);
+    if checksum != expected_checksum {
+        return None;
+    }
+
+    let meta: BuildScriptStubMetadata = serde_json::from_str(payload_json).ok()?;
+    validate_build_script_stub_metadata(&meta).ok()?;
+    Some(meta)
+}
+
+pub fn read_build_script_stub_file(path: &Path) -> anyhow::Result<Option<BuildScriptStubMetadata>> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file()
+        || meta.len() == 0
+        || meta.len() > MAX_BUILD_SCRIPT_STUB_BYTES as u64
+    {
+        return Ok(None);
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(path)?;
+    let open_meta = file.metadata()?;
+    if !open_meta.is_file()
+        || open_meta.len() == 0
+        || open_meta.len() > MAX_BUILD_SCRIPT_STUB_BYTES as u64
+    {
+        return Ok(None);
+    }
+
+    let mut buf = Vec::with_capacity(MAX_BUILD_SCRIPT_STUB_BYTES + 1);
+    (&file)
+        .take((MAX_BUILD_SCRIPT_STUB_BYTES + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.is_empty() || buf.len() > MAX_BUILD_SCRIPT_STUB_BYTES {
+        return Ok(None);
+    }
+    Ok(parse_build_script_stub_bytes(&buf))
+}
+
+/// Opens `path` with `O_NOFOLLOW` on Unix and inspects ONLY the leading header bytes
+/// (up to 512 bytes, with NO upper file-size cap — matching `has_pe_exec_stub_magic_file`)
+/// so oversized tampered stubs are still detected and rejected without exec looping.
+pub fn has_build_script_stub_header(path: &Path) -> bool {
+    #[cfg(not(unix))]
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let Ok(mut file) = opts.open(path) else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+
+    let mut buf = [0u8; 512];
+    let mut n = 0;
+    while n < buf.len() {
+        match file.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(read) => n += read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    let head = &buf[..n];
+    if !head.starts_with(b"#!") {
+        return false;
+    }
+    let Some(nl_pos) = head.iter().position(|&b| b == b'\n') else {
+        return false;
+    };
+    let line1_target = &head[2..nl_pos];
+    if line1_target.is_empty()
+        || line1_target
+            .iter()
+            .any(|&b| b == 0 || b.is_ascii_control())
+    {
+        return false;
+    }
+    let rest = &head[nl_pos + 1..];
+    let header_bytes = BUILD_SCRIPT_STUB_HEADER.as_bytes();
+    rest == header_bytes
+        || (rest.starts_with(header_bytes) && rest.get(header_bytes.len()) == Some(&b'\n'))
+}
+
+pub fn write_build_script_stub_atomic(
+    dest: &Path,
+    shebang_path: &Path,
+    meta: &BuildScriptStubMetadata,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        is_valid_exec_stub_shebang_path(shebang_path),
+        "invalid SHARDC_BUILD_SCRIPT_STUB_V1 shebang path: {}",
+        shebang_path.display()
+    );
+    validate_build_script_stub_metadata(meta)?;
+
+    let payload_json = serde_json::to_string(meta)?;
+    anyhow::ensure!(
+        !payload_json.is_empty() && !payload_json.contains(['\n', '\r']),
+        "invalid SHARDC_BUILD_SCRIPT_STUB_V1 JSON payload"
+    );
+    let checksum = compute_build_script_stub_checksum(&payload_json);
+    let shebang_str = shebang_path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("build-script stub shebang path must be valid UTF-8"))?;
+    let rendered = format!(
+        "#!{shebang_str}\n{BUILD_SCRIPT_STUB_HEADER}\n# payload={payload_json}\n# checksum={checksum}\n"
+    );
+    anyhow::ensure!(
+        rendered.len() <= MAX_BUILD_SCRIPT_STUB_BYTES,
+        "rendered SHARDC_BUILD_SCRIPT_STUB_V1 exceeds {} bytes ({} bytes)",
+        MAX_BUILD_SCRIPT_STUB_BYTES,
+        rendered.len()
+    );
+
+    let parent = normalized_parent(dest);
+    fs::create_dir_all(parent)?;
+
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(rendered.as_bytes())?;
+    tmp.as_file_mut().flush()?;
+    crate::platform::set_file_unix_mode(tmp.as_file(), 0o755)?;
+    tmp.into_temp_path().persist(dest).map_err(|e| e.error)?;
+    Ok(())
 }
 
 fn normalized_parent(path: &Path) -> &Path {
@@ -1786,5 +2030,102 @@ mod tests {
         let encoded =
             encode_pe_exec_stub_bytes(trampoline, &meta, Some("x86_64-pc-windows-msvc")).unwrap();
         assert_eq!(parse_pe_exec_stub_bytes(&encoded), Some(meta));
+    }
+
+    #[test]
+    fn build_script_stub_roundtrip_tamper_and_16k_cap() {
+        let dir = TempDir::new().unwrap();
+        let stub_path = dir.path().join("build-script-build");
+        let shebang = std::path::PathBuf::from("/usr/local/bin/shardc-exec-stub");
+
+        let meta = BuildScriptStubMetadata {
+            real_sibling_filename: "build_script_build-1234.shardc-real".to_string(),
+            original_real_abs_path: "/tmp/ws/target/debug/build/pkg-abc/build_script_build-1234"
+                .to_string(),
+            real_binary_digest: sample_digest(b"real-binary"),
+            build_script_compile_digest: sample_digest(b"compile-digest"),
+            package_sha256: sample_digest(b"package-tarball"),
+            crate_name: "pkg".to_string(),
+            crate_version: "1.2.3".to_string(),
+            rustc_release: "1.86.0".to_string(),
+            rustc_commit_hash: "05f9846f893b09a1be1fc8560e33fc3c815cfecb".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            host_target_profile_dir: "/tmp/ws/target/debug".to_string(),
+            rustc_sysroot: Some("/usr/local/rustup/toolchains/stable".to_string()),
+        };
+
+        write_build_script_stub_atomic(&stub_path, &shebang, &meta).unwrap();
+        assert!(has_build_script_stub_header(&stub_path));
+        assert_eq!(
+            read_build_script_stub_file(&stub_path).unwrap(),
+            Some(meta.clone())
+        );
+
+        let raw_text = fs::read_to_string(&stub_path).unwrap();
+        let lines: Vec<&str> = raw_text.trim_end_matches('\n').split('\n').collect();
+        assert_eq!(lines.len(), 4);
+        let payload_str = lines[2].strip_prefix("# payload=").unwrap();
+
+        // Unknown JSON field rejected (#[serde(deny_unknown_fields)]).
+        let mut val: serde_json::Value = serde_json::from_str(payload_str).unwrap();
+        val.as_object_mut()
+            .unwrap()
+            .insert("unexpected".to_string(), serde_json::json!(true));
+        let unknown_json = serde_json::to_string(&val).unwrap();
+        let unknown_checksum = compute_build_script_stub_checksum(&unknown_json);
+        let unknown_stub = format!(
+            "#!{}\n{BUILD_SCRIPT_STUB_HEADER}\n# payload={unknown_json}\n# checksum={unknown_checksum}\n",
+            shebang.display()
+        );
+        assert_eq!(parse_build_script_stub_bytes(unknown_stub.as_bytes()), None);
+
+        // Invalid real_sibling_filename ("../x", "a/b") rejected on write and parse.
+        for bad_name in ["../x", "a/b", "", ".", "..", r"a\b"] {
+            let mut bad_meta = meta.clone();
+            bad_meta.real_sibling_filename = bad_name.to_string();
+            assert!(
+                write_build_script_stub_atomic(&dir.path().join("bad"), &shebang, &bad_meta)
+                    .is_err()
+            );
+            let bad_json = serde_json::to_string(&bad_meta).unwrap();
+            let bad_cs = compute_build_script_stub_checksum(&bad_json);
+            let bad_stub = format!(
+                "#!{}\n{BUILD_SCRIPT_STUB_HEADER}\n# payload={bad_json}\n# checksum={bad_cs}\n",
+                shebang.display()
+            );
+            assert_eq!(parse_build_script_stub_bytes(bad_stub.as_bytes()), None);
+        }
+
+        // Checksum tamper rejected.
+        let mut tampered_lines = lines.clone();
+        let tampered_cs = format!("# checksum={}", "0".repeat(32));
+        tampered_lines[3] = &tampered_cs;
+        let tampered = format!("{}\n", tampered_lines.join("\n"));
+        assert_eq!(parse_build_script_stub_bytes(tampered.as_bytes()), None);
+
+        // > 16 KiB parse rejection + write rejection, while has_build_script_stub_header still detects it!
+        let mut huge_meta = meta.clone();
+        huge_meta.host_target_profile_dir = format!("/{}", "a".repeat(MAX_BUILD_SCRIPT_STUB_BYTES));
+        assert!(
+            write_build_script_stub_atomic(&dir.path().join("huge"), &shebang, &huge_meta).is_err()
+        );
+        let huge_json = serde_json::to_string(&huge_meta).unwrap();
+        let huge_cs = compute_build_script_stub_checksum(&huge_json);
+        let huge_stub = format!(
+            "#!{}\n{BUILD_SCRIPT_STUB_HEADER}\n# payload={huge_json}\n# checksum={huge_cs}\n",
+            shebang.display()
+        );
+        assert!(huge_stub.len() > MAX_BUILD_SCRIPT_STUB_BYTES);
+        assert_eq!(parse_build_script_stub_bytes(huge_stub.as_bytes()), None);
+        let oversized_path = dir.path().join("oversized-stub");
+        fs::write(&oversized_path, huge_stub.as_bytes()).unwrap();
+        assert!(has_build_script_stub_header(&oversized_path));
+        assert_eq!(read_build_script_stub_file(&oversized_path).unwrap(), None);
+
+        // Non-stub file returns false / None.
+        let plain_path = dir.path().join("plain-script");
+        fs::write(&plain_path, b"#!/bin/sh\necho hi\n").unwrap();
+        assert!(!has_build_script_stub_header(&plain_path));
+        assert_eq!(read_build_script_stub_file(&plain_path).unwrap(), None);
     }
 }

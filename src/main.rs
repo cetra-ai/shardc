@@ -21,6 +21,77 @@ use shardc::coordinator::run_coordinator;
 use shardc::worker::run_worker;
 use tracing_subscriber::EnvFilter;
 
+fn is_rustdoc_wrapper_no_config(candidate: &Path, self_exe: &Path) -> bool {
+    if candidate.as_os_str().is_empty() {
+        return false;
+    }
+    if candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            shardc::platform::strip_exe_suffix(n).eq_ignore_ascii_case("shardc-rustdoc")
+        })
+    {
+        return true;
+    }
+    if candidate == self_exe {
+        return true;
+    }
+    if cfg!(not(unix)) && shardc::platform::files_match_by_identity_or_hash(candidate, self_exe) {
+        return true;
+    }
+    if let Ok(canon_candidate) = shardc::platform::canonicalize_clean(candidate)
+        && let Ok(canon_self) = shardc::platform::canonicalize_clean(self_exe)
+        && canon_candidate == canon_self
+    {
+        return true;
+    }
+    false
+}
+
+fn resolve_real_rustdoc_no_config(cwd: &Path) -> std::path::PathBuf {
+    let real_rustdoc_env = std::env::var_os("SHARDC_REAL_RUSTDOC");
+    let path_env = std::env::var_os("PATH");
+    let self_exe = std::env::current_exe().unwrap_or_default();
+
+    if let Some(raw_val) = real_rustdoc_env.as_deref().filter(|s| !s.is_empty()) {
+        let raw_str = raw_val.to_string_lossy();
+        let candidate = if raw_str.contains('/') || raw_str.contains('\\') {
+            shardc::client::classify::lexical_normalize(&cwd.join(Path::new(raw_val)))
+        } else {
+            std::path::PathBuf::from(raw_val)
+        };
+        if !is_rustdoc_wrapper_no_config(&candidate, &self_exe)
+            && !shardc::client::cargo_cmd::is_competing_wrapper_path(&candidate)
+        {
+            return candidate;
+        }
+    }
+
+    if let Some(path_val) = path_env.as_deref().filter(|s| !s.is_empty()) {
+        for dir in std::env::split_paths(path_val) {
+            let base = if dir.as_os_str().is_empty() {
+                cwd.to_path_buf()
+            } else if dir.is_relative() {
+                cwd.join(&dir)
+            } else {
+                dir
+            };
+            let candidate = shardc::client::classify::lexical_normalize(
+                &base.join(shardc::platform::exe_name("rustdoc")),
+            );
+            if shardc::platform::is_executable_file(&candidate)
+                && !is_rustdoc_wrapper_no_config(&candidate, &self_exe)
+                && !shardc::client::cargo_cmd::is_competing_wrapper_path(&candidate)
+            {
+                return candidate;
+            }
+        }
+    }
+
+    std::path::PathBuf::from(shardc::platform::exe_name("rustdoc"))
+}
+
 fn init_tracing(default_level: &str) {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
@@ -155,6 +226,31 @@ fn run() -> anyhow::Result<i32> {
         if decision == shardc::client::cargo_cmd::CargoShimDecision::Passthrough {
             let cwd = std::env::current_dir()?;
             return shardc::client::cargo_cmd::exec_real_cargo_passthrough(args, &cwd);
+        }
+    }
+
+    if std::env::var_os(shardc::client::build_script_observer::ENV_IN_BUILD_SCRIPT_OBSERVER)
+        .as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        match &invocation {
+            Invocation::Wrapper { rustc_path, args } => {
+                let status = std::process::Command::new(rustc_path)
+                    .args(args)
+                    .env_remove("SHARDC_AUTH_TOKEN")
+                    .status()?;
+                return Ok(shardc::platform::exit_code_from_status(&status));
+            }
+            Invocation::Rustdoc { args } => {
+                let cwd = std::env::current_dir()?;
+                let rustdoc_bin = resolve_real_rustdoc_no_config(&cwd);
+                let status = std::process::Command::new(&rustdoc_bin)
+                    .args(args)
+                    .env_remove("SHARDC_AUTH_TOKEN")
+                    .status()?;
+                return Ok(shardc::platform::exit_code_from_status(&status));
+            }
+            _ => {}
         }
     }
 
