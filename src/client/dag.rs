@@ -480,38 +480,197 @@ impl ResolvedDepAccum {
     }
 }
 
+/// Directory count threshold at or above which `DirFileLookup` builds a lazy
+/// `fs::read_dir` filename index instead of probing every search dir directly.
+/// Keeps Cargo < 1.100 single-`target/deps` layouts O(1) without scanning
+/// thousands of unrelated files, while eliminating O(edges * dirs) `stat()`
+/// loops on Cargo >= 1.100 per-crate `build/<pkg>/<hash>/out` layouts.
+const DIR_FILE_INDEX_MIN_DIRS: usize = 5;
+
+#[cfg(any(windows, target_os = "macos"))]
+const CASE_INSENSITIVE_DIR_INDEX: bool = true;
+#[cfg(not(any(windows, target_os = "macos")))]
+const CASE_INSENSITIVE_DIR_INDEX: bool = false;
+
+struct DirFileIndex {
+    case_insensitive: bool,
+    by_key: HashMap<String, Vec<usize>>,
+}
+
+impl DirFileIndex {
+    fn build(dir_list: &[SearchDir]) -> Self {
+        Self::build_with_case_folding(dir_list, CASE_INSENSITIVE_DIR_INDEX)
+    }
+
+    fn build_with_case_folding(dir_list: &[SearchDir], case_insensitive: bool) -> Self {
+        let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+        for (slot, dir) in dir_list.iter().enumerate() {
+            let scan_path = if dir.path.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir.path.as_path()
+            };
+            let Ok(read_dir) = fs::read_dir(scan_path) else {
+                continue;
+            };
+            for entry in read_dir.flatten() {
+                // Prefer d_type from `read_dir` so subdirectories are skipped before
+                // allocating Strings/PathBufs, while following symlinks and Windows
+                // reparse points via `is_file()`.
+                let is_file = match entry.file_type() {
+                    Ok(ft) if ft.is_file() => true,
+                    Ok(ft) if ft.is_dir() => continue,
+                    _ => dir.path.join(entry.file_name()).is_file(),
+                };
+                if !is_file {
+                    continue;
+                }
+                let fname = entry.file_name();
+                let Some(name) = fname.to_str() else {
+                    continue;
+                };
+                let key = if case_insensitive {
+                    name.to_lowercase()
+                } else {
+                    name.to_string()
+                };
+                let slots = by_key.entry(key).or_default();
+                if slots.last().copied() != Some(slot) {
+                    slots.push(slot);
+                }
+            }
+        }
+        Self {
+            case_insensitive,
+            by_key,
+        }
+    }
+
+    fn slots_for(&self, filename: &str) -> &[usize] {
+        if self.case_insensitive {
+            self.by_key
+                .get(&filename.to_lowercase())
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        } else {
+            self.by_key
+                .get(filename)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        }
+    }
+}
+
+enum DirFileLookup<'a> {
+    Direct(&'a [SearchDir]),
+    LazyIndex {
+        dir_list: &'a [SearchDir],
+        index: Option<DirFileIndex>,
+    },
+}
+
+impl<'a> DirFileLookup<'a> {
+    fn new(dir_list: &'a [SearchDir]) -> Self {
+        if dir_list.len() < DIR_FILE_INDEX_MIN_DIRS {
+            Self::Direct(dir_list)
+        } else {
+            Self::LazyIndex {
+                dir_list,
+                index: None,
+            }
+        }
+    }
+
+    fn for_each_existing_candidate(
+        &mut self,
+        filename: &str,
+        mut f: impl FnMut(usize, &Path) -> bool,
+    ) {
+        match self {
+            Self::Direct(dirs) => {
+                for dir in *dirs {
+                    let candidate = dir.path.join(filename);
+                    if candidate.is_file() && f(dir.idx, &candidate) {
+                        return;
+                    }
+                }
+            }
+            Self::LazyIndex { dir_list, index } => {
+                let idx = index.get_or_insert_with(|| DirFileIndex::build(dir_list));
+                for &slot in idx.slots_for(filename) {
+                    let dir = &dir_list[slot];
+                    let candidate = dir.path.join(filename);
+                    // On Windows/macOS where the index is case-folded, check
+                    // `candidate.is_file()` with the queried filename casing so
+                    // case-sensitive volumes match `Direct` identically.
+                    if (!idx.case_insensitive || candidate.is_file()) && f(dir.idx, &candidate) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn for_each_candidate(&mut self, filename: &str, mut f: impl FnMut(usize, &Path) -> bool) {
+        match self {
+            Self::Direct(dirs) => {
+                for dir in *dirs {
+                    let candidate = dir.path.join(filename);
+                    if f(dir.idx, &candidate) {
+                        return;
+                    }
+                }
+            }
+            Self::LazyIndex { dir_list, index } => {
+                let idx = index.get_or_insert_with(|| DirFileIndex::build(dir_list));
+                for &slot in idx.slots_for(filename) {
+                    let dir = &dir_list[slot];
+                    let candidate = dir.path.join(filename);
+                    if f(dir.idx, &candidate) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn find_matching_dep_in_dirs_memo(
     info_memo: &HashMap<PathBuf, DepFileInfo>,
-    dir_list: &[SearchDir],
+    dir_lookup: &mut DirFileLookup<'_>,
     filename: &str,
     expected_digest: &str,
 ) -> Option<(usize, PathBuf, DepFileInfo)> {
-    for dir in dir_list {
-        let candidate = dir.path.join(filename);
-        if let Some(info) = info_memo.get(&candidate)
+    let mut found = None;
+    dir_lookup.for_each_candidate(filename, |dir_idx, candidate| {
+        if let Some(info) = info_memo.get(candidate)
             && info.digest == expected_digest
         {
-            return Some((dir.idx, candidate, info.clone()));
+            found = Some((dir_idx, candidate.to_path_buf(), info.clone()));
+            return true;
         }
-    }
-    None
+        false
+    });
+    found
 }
 
 fn find_matching_dep_in_dirs_sync(
     info_memo: &mut HashMap<PathBuf, DepFileInfo>,
-    dir_list: &[SearchDir],
+    dir_lookup: &mut DirFileLookup<'_>,
     filename: &str,
     expected_digest: &str,
 ) -> Option<(usize, PathBuf, DepFileInfo)> {
-    for dir in dir_list {
-        let candidate = dir.path.join(filename);
-        if let Some(info) = DagStore::inspect_dep_file_memo(info_memo, &candidate)
+    let mut found = None;
+    dir_lookup.for_each_candidate(filename, |dir_idx, candidate| {
+        if let Some(info) = DagStore::inspect_dep_file_memo(info_memo, candidate)
             && info.digest == expected_digest
         {
-            return Some((dir.idx, candidate, info));
+            found = Some((dir_idx, candidate.to_path_buf(), info));
+            return true;
         }
-    }
-    None
+        false
+    });
+    found
 }
 
 #[derive(Debug, Clone)]
@@ -1109,11 +1268,21 @@ impl DagStore {
             }
         }
 
+        let mut dir_lookup = DirFileLookup::new(&dir_list);
+        let mut seen_edges: HashSet<(String, String, ArtifactKind)> = HashSet::new();
+
         while let Some(digest) = queue.pop_front() {
             let entries = self.load(&digest).ok()??;
             for entry in entries {
                 if !is_valid_dep_filename(&entry.filename) {
                     return None;
+                }
+                if !seen_edges.insert((
+                    entry.digest.clone(),
+                    entry.filename.clone(),
+                    entry.artifact_kind,
+                )) {
+                    continue;
                 }
 
                 if prefer_rmeta {
@@ -1121,7 +1290,7 @@ impl DagStore {
                         && let Some(pair) = self.valid_rmeta_pair_for_rlib(&entry.digest)
                         && let Some((dir_idx, matched_path, info)) = find_matching_dep_in_dirs_sync(
                             &mut info_memo,
-                            &dir_list,
+                            &mut dir_lookup,
                             &pair.filename,
                             &pair.digest,
                         )
@@ -1142,7 +1311,7 @@ impl DagStore {
 
                     let (dir_idx, matched_path, info) = find_matching_dep_in_dirs_sync(
                         &mut info_memo,
-                        &dir_list,
+                        &mut dir_lookup,
                         &entry.filename,
                         &entry.digest,
                     )?;
@@ -1165,7 +1334,7 @@ impl DagStore {
                         let rlib_pair = self.load_rlib_pair(&entry.digest).ok().flatten()?;
                         let (dir_idx, rlib_path, rlib_info) = find_matching_dep_in_dirs_sync(
                             &mut info_memo,
-                            &dir_list,
+                            &mut dir_lookup,
                             &rlib_pair.filename,
                             &rlib_pair.digest,
                         )?;
@@ -1207,7 +1376,7 @@ impl DagStore {
                     ArtifactKind::Rlib => {
                         let (dir_idx, matched_path, info) = find_matching_dep_in_dirs_sync(
                             &mut info_memo,
-                            &dir_list,
+                            &mut dir_lookup,
                             &entry.filename,
                             &entry.digest,
                         )?;
@@ -1249,7 +1418,7 @@ impl DagStore {
                     | ArtifactKind::Other => {
                         let (dir_idx, matched_path, info) = find_matching_dep_in_dirs_sync(
                             &mut info_memo,
-                            &dir_list,
+                            &mut dir_lookup,
                             &entry.filename,
                             &entry.digest,
                         )?;
@@ -1332,7 +1501,8 @@ impl DagStore {
     }
 
     /// Resolves the transitive dependency closure using level-by-level BFS batch
-    /// inspection via `daemon.inspect_dep_files`, never scanning `target/deps`.
+    /// inspection via `daemon.inspect_dep_files` (direct probing when `dir_list` is
+    /// small, and a lazy per-invocation filename index for multi-dir Cargo 1.100+ layouts).
     pub async fn resolve_transitive_closure_with_daemon(
         &self,
         direct_externs: &[DirectExtern],
@@ -1470,6 +1640,9 @@ impl DagStore {
             }
         }
 
+        let mut dir_lookup = DirFileLookup::new(&dir_list);
+        let mut seen_edges: HashSet<(String, String, ArtifactKind)> = HashSet::new();
+
         while !frontier.is_empty() {
             struct LevelEntry {
                 entry: DepEntry,
@@ -1485,6 +1658,13 @@ impl DagStore {
                 for entry in entries {
                     if !is_valid_dep_filename(&entry.filename) {
                         return None;
+                    }
+                    if !seen_edges.insert((
+                        entry.digest.clone(),
+                        entry.filename.clone(),
+                        entry.artifact_kind,
+                    )) {
+                        continue;
                     }
                     let (rmeta_pair, rlib_pair, target_filename) = if prefer_rmeta {
                         let rmeta_pair = if entry.artifact_kind == ArtifactKind::Rlib {
@@ -1517,15 +1697,15 @@ impl DagStore {
                             }
                         }
                     };
-                    for dir in &dir_list {
-                        let candidate = dir.path.join(&target_filename);
-                        if !info_memo.contains_key(&candidate)
-                            && candidate.is_file()
-                            && seen_first.insert(candidate.clone())
-                        {
-                            first_batch.push(candidate);
+                    dir_lookup.for_each_existing_candidate(&target_filename, |_, candidate| {
+                        if !info_memo.contains_key(candidate) {
+                            let owned = candidate.to_path_buf();
+                            if seen_first.insert(owned.clone()) {
+                                first_batch.push(owned);
+                            }
                         }
-                    }
+                        false
+                    });
                     level_entries.push(LevelEntry {
                         entry,
                         rmeta_pair,
@@ -1547,21 +1727,24 @@ impl DagStore {
                     if let Some(ref pair) = item.rmeta_pair {
                         if let Some((dir_idx, candidate, info)) = find_matching_dep_in_dirs_memo(
                             &info_memo,
-                            &dir_list,
+                            &mut dir_lookup,
                             &pair.filename,
                             &pair.digest,
                         ) {
                             rmeta_match = Some((dir_idx, candidate, pair.clone(), info));
                         } else {
-                            for dir in &dir_list {
-                                let candidate = dir.path.join(&item.entry.filename);
-                                if !info_memo.contains_key(&candidate)
-                                    && candidate.is_file()
-                                    && seen_second.insert(candidate.clone())
-                                {
-                                    second_batch.push(candidate);
-                                }
-                            }
+                            dir_lookup.for_each_existing_candidate(
+                                &item.entry.filename,
+                                |_, candidate| {
+                                    if !info_memo.contains_key(candidate) {
+                                        let owned = candidate.to_path_buf();
+                                        if seen_second.insert(owned.clone()) {
+                                            second_batch.push(owned);
+                                        }
+                                    }
+                                    false
+                                },
+                            );
                         }
                     }
                     resolved_rmetas.push(rmeta_match);
@@ -1570,7 +1753,7 @@ impl DagStore {
                     if let Some(ref rlib_pair) = item.rlib_pair {
                         if let Some((_dir_idx, rlib_path, _)) = find_matching_dep_in_dirs_memo(
                             &info_memo,
-                            &dir_list,
+                            &mut dir_lookup,
                             &rlib_pair.filename,
                             &rlib_pair.digest,
                         ) && let Some(dir_path) = rlib_path.parent()
@@ -1586,7 +1769,7 @@ impl DagStore {
                     } else if let Some(ref rmeta_pair) = item.rmeta_pair
                         && let Some((_dir_idx, rlib_path, _)) = find_matching_dep_in_dirs_memo(
                             &info_memo,
-                            &dir_list,
+                            &mut dir_lookup,
                             &item.entry.filename,
                             &item.entry.digest,
                         )
@@ -1626,7 +1809,7 @@ impl DagStore {
                     let entry = item.entry;
                     let (dir_idx, matched_path, info) = find_matching_dep_in_dirs_memo(
                         &info_memo,
-                        &dir_list,
+                        &mut dir_lookup,
                         &entry.filename,
                         &entry.digest,
                     )?;
@@ -1647,7 +1830,7 @@ impl DagStore {
                 if let Some(rlib_pair) = item.rlib_pair {
                     let (dir_idx, rlib_path, rlib_info) = find_matching_dep_in_dirs_memo(
                         &info_memo,
-                        &dir_list,
+                        &mut dir_lookup,
                         &rlib_pair.filename,
                         &rlib_pair.digest,
                     )?;
@@ -1688,7 +1871,7 @@ impl DagStore {
                     let entry = item.entry;
                     let (dir_idx, matched_path, info) = find_matching_dep_in_dirs_memo(
                         &info_memo,
-                        &dir_list,
+                        &mut dir_lookup,
                         &entry.filename,
                         &entry.digest,
                     )?;
@@ -3871,5 +4054,363 @@ mod tests {
             .expect("dll should be in resolved files");
         assert!(dll_entry.is_executable);
         assert!(!dll_entry.is_so);
+    }
+
+    #[test]
+    fn dir_file_index_resolves_multi_dir_diamond_dag_preserving_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let dag = DagStore::new(dir.path().join("dag"));
+
+        // Simulate Cargo 1.100+ per-crate output dirs: 64 search dirs, with
+        // duplicate filename in an earlier dir (wrong digest) and the matching
+        // file in a later dir, plus a diamond dependency (a -> {b, c} -> leaf).
+        let mut search_dirs = Vec::new();
+        for idx in 0..64 {
+            let p = dir.path().join(format!("build/crate_{idx}/out"));
+            fs::create_dir_all(&p).unwrap();
+            search_dirs.push(SearchDir { path: p, idx });
+        }
+
+        // Wrong-digest decoy of libleaf.rlib in dir 2; matching real-leaf in BOTH
+        // dir 30 and dir 50 (dir 30 must win by dir_list precedence).
+        fs::write(search_dirs[2].path.join("libleaf.rlib"), b"decoy-leaf").unwrap();
+        let leaf_first_path = search_dirs[30].path.join("libleaf.rlib");
+        fs::write(&leaf_first_path, b"real-leaf").unwrap();
+        fs::write(search_dirs[50].path.join("libleaf.rlib"), b"real-leaf").unwrap();
+        let leaf_digest = crate::client::cache::inspect_dep_file_uncached(&leaf_first_path)
+            .unwrap()
+            .digest;
+        dag.record(&leaf_digest, &[]).unwrap();
+
+        let leaf_rmeta_path = search_dirs[30].path.join("libleaf.rmeta");
+        fs::write(&leaf_rmeta_path, b"real-leaf-rmeta").unwrap();
+        let leaf_rmeta_digest =
+            crate::client::cache::inspect_dep_file_uncached(&leaf_rmeta_path)
+                .unwrap()
+                .digest;
+        dag.record(&leaf_rmeta_digest, &[]).unwrap();
+        dag.record_rmeta_pair(&leaf_digest, "libleaf.rmeta", &leaf_rmeta_digest)
+            .unwrap();
+        dag.record_rlib_pair(&leaf_rmeta_digest, "libleaf.rlib", &leaf_digest)
+            .unwrap();
+
+        let b_path = search_dirs[10].path.join("libb.rlib");
+        fs::write(&b_path, b"crate-b").unwrap();
+        let b_digest = crate::client::cache::inspect_dep_file_uncached(&b_path)
+            .unwrap()
+            .digest;
+        dag.record(
+            &b_digest,
+            &[DepEntry {
+                filename: "libleaf.rlib".to_string(),
+                digest: leaf_digest.clone(),
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+        )
+        .unwrap();
+
+        let c_path = search_dirs[20].path.join("libc.rlib");
+        fs::write(&c_path, b"crate-c").unwrap();
+        let c_digest = crate::client::cache::inspect_dep_file_uncached(&c_path)
+            .unwrap()
+            .digest;
+        dag.record(
+            &c_digest,
+            &[DepEntry {
+                filename: "libleaf.rlib".to_string(),
+                digest: leaf_digest.clone(),
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+        )
+        .unwrap();
+
+        let direct_externs = vec![
+            DirectExtern {
+                arg_idx: 0,
+                attached_eq: false,
+                prefix_with_eq: "b=".to_string(),
+                crate_name: "b".to_string(),
+                path: b_path,
+            },
+            DirectExtern {
+                arg_idx: 2,
+                attached_eq: false,
+                prefix_with_eq: "c=".to_string(),
+                crate_name: "c".to_string(),
+                path: c_path,
+            },
+        ];
+
+        // 1. prefer_rmeta = false: dir 30 beats dir 50 for libleaf.rlib and brings companion rmeta.
+        let resolved = dag
+            .resolve_transitive_closure(&direct_externs, &search_dirs)
+            .expect("multi-dir diamond DAG should resolve cleanly");
+        assert!(
+            resolved
+                .files
+                .iter()
+                .any(|f| f.canonical_path == "deps/30/libleaf.rlib" && f.digest == leaf_digest)
+        );
+        assert!(resolved.files.iter().any(|f| {
+            f.canonical_path == "deps/30/libleaf.rmeta" && f.digest == leaf_rmeta_digest
+        }));
+        assert!(
+            !resolved
+                .files
+                .iter()
+                .any(|f| f.canonical_path == "deps/50/libleaf.rlib")
+        );
+
+        // 2. prefer_rmeta = true: resolves paired libleaf.rmeta from dir 30.
+        let resolved_rmeta = dag
+            .resolve_transitive_closure_with_mode(&direct_externs, &search_dirs, true)
+            .expect("multi-dir diamond DAG with prefer_rmeta=true should resolve cleanly");
+        assert!(
+            resolved_rmeta.files.iter().any(|f| {
+                f.canonical_path == "deps/30/libleaf.rmeta" && f.digest == leaf_rmeta_digest
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn dir_file_index_daemon_mode_first_and_second_batch_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let dag = DagStore::new(dir.path().join("dag"));
+        let daemon = DaemonClient::for_socket(dir.path().join("unused-daemon.sock"));
+
+        let mut search_dirs = Vec::new();
+        for idx in 0..16 {
+            let p = dir.path().join(format!("build/crate_{idx}/out"));
+            fs::create_dir_all(&p).unwrap();
+            search_dirs.push(SearchDir { path: p, idx });
+        }
+
+        // Leaf with paired rmeta in dir 7 and matching rlib in dir 7 & dir 11.
+        let leaf_rlib_path = search_dirs[7].path.join("libleaf.rlib");
+        fs::write(&leaf_rlib_path, b"daemon-leaf-rlib").unwrap();
+        fs::write(search_dirs[11].path.join("libleaf.rlib"), b"daemon-leaf-rlib").unwrap();
+        let leaf_rlib_digest = crate::client::cache::inspect_dep_file_uncached(&leaf_rlib_path)
+            .unwrap()
+            .digest;
+        dag.record(&leaf_rlib_digest, &[]).unwrap();
+
+        let leaf_rmeta_path = search_dirs[7].path.join("libleaf.rmeta");
+        fs::write(&leaf_rmeta_path, b"daemon-leaf-rmeta").unwrap();
+        let leaf_rmeta_digest = crate::client::cache::inspect_dep_file_uncached(&leaf_rmeta_path)
+            .unwrap()
+            .digest;
+        dag.record(&leaf_rmeta_digest, &[]).unwrap();
+        dag.record_rmeta_pair(&leaf_rlib_digest, "libleaf.rmeta", &leaf_rmeta_digest)
+            .unwrap();
+        dag.record_rlib_pair(&leaf_rmeta_digest, "libleaf.rlib", &leaf_rlib_digest)
+            .unwrap();
+
+        // Second leaf whose paired rmeta on disk is stale (wrong bytes), forcing
+        // prefer_rmeta=true to miss in first_batch and fall back to second_batch rlib.
+        let stale_rlib_path = search_dirs[9].path.join("libstale.rlib");
+        fs::write(&stale_rlib_path, b"daemon-stale-rlib").unwrap();
+        let stale_rlib_digest = crate::client::cache::inspect_dep_file_uncached(&stale_rlib_path)
+            .unwrap()
+            .digest;
+        dag.record(&stale_rlib_digest, &[]).unwrap();
+
+        let stale_rmeta_path = search_dirs[9].path.join("libstale.rmeta");
+        fs::write(&stale_rmeta_path, b"expected-rmeta-bytes").unwrap();
+        let stale_rmeta_digest = crate::client::cache::inspect_dep_file_uncached(&stale_rmeta_path)
+            .unwrap()
+            .digest;
+        dag.record(&stale_rmeta_digest, &[]).unwrap();
+        dag.record_rmeta_pair(&stale_rlib_digest, "libstale.rmeta", &stale_rmeta_digest)
+            .unwrap();
+        // Overwrite on-disk rmeta so digest check fails and second_batch must inspect libstale.rlib.
+        fs::write(&stale_rmeta_path, b"corrupted-rmeta-bytes").unwrap();
+
+        let b_path = search_dirs[3].path.join("libb.rlib");
+        fs::write(&b_path, b"daemon-crate-b").unwrap();
+        let b_digest = crate::client::cache::inspect_dep_file_uncached(&b_path)
+            .unwrap()
+            .digest;
+        dag.record(
+            &b_digest,
+            &[
+                DepEntry {
+                    filename: "libleaf.rlib".to_string(),
+                    digest: leaf_rlib_digest.clone(),
+                    artifact_kind: ArtifactKind::Rlib,
+                },
+                DepEntry {
+                    filename: "libstale.rlib".to_string(),
+                    digest: stale_rlib_digest.clone(),
+                    artifact_kind: ArtifactKind::Rlib,
+                },
+            ],
+        )
+        .unwrap();
+
+        let direct_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "b=".to_string(),
+            crate_name: "b".to_string(),
+            path: b_path,
+        }];
+
+        // 1. Daemon mode prefer_rmeta = false: exercises first_batch via LazyIndex + companion rmeta.
+        let resolved_full = dag
+            .resolve_transitive_closure_with_daemon_mode(
+                &direct_externs,
+                &search_dirs,
+                &daemon,
+                false,
+            )
+            .await
+            .expect("daemon mode multi-dir prefer_rmeta=false should resolve");
+        assert!(resolved_full.files.iter().any(|f| {
+            f.canonical_path == "deps/7/libleaf.rlib" && f.digest == leaf_rlib_digest
+        }));
+        assert!(resolved_full.files.iter().any(|f| {
+            f.canonical_path == "deps/7/libleaf.rmeta" && f.digest == leaf_rmeta_digest
+        }));
+        assert!(resolved_full.files.iter().any(|f| {
+            f.canonical_path == "deps/9/libstale.rlib" && f.digest == stale_rlib_digest
+        }));
+
+        // 2. Daemon mode prefer_rmeta = true: libleaf hits paired rmeta in first_batch;
+        //    libstale misses on stale rmeta and falls back to libstale.rlib via second_batch.
+        let resolved_rmeta = dag
+            .resolve_transitive_closure_with_daemon_mode(
+                &direct_externs,
+                &search_dirs,
+                &daemon,
+                true,
+            )
+            .await
+            .expect("daemon mode multi-dir prefer_rmeta=true should resolve with rlib fallback");
+        assert!(resolved_rmeta.files.iter().any(|f| {
+            f.canonical_path == "deps/7/libleaf.rmeta" && f.digest == leaf_rmeta_digest
+        }));
+        assert!(resolved_rmeta.files.iter().any(|f| {
+            f.canonical_path == "deps/9/libstale.rlib" && f.digest == stale_rlib_digest
+        }));
+        assert!(
+            !resolved_rmeta
+                .files
+                .iter()
+                .any(|f| f.canonical_path == "deps/9/libstale.rmeta")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_file_index_handles_symlinks_and_empty_dir_path() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target_file = dir.path().join("real_target.rlib");
+        fs::write(&target_file, b"symlinked-rlib").unwrap();
+        let target_subdir = dir.path().join("real_subdir");
+        fs::create_dir(&target_subdir).unwrap();
+
+        let mut search_dirs = Vec::new();
+        for idx in 0..DIR_FILE_INDEX_MIN_DIRS {
+            let p = dir.path().join(format!("d{idx}"));
+            fs::create_dir_all(&p).unwrap();
+            search_dirs.push(SearchDir { path: p, idx });
+        }
+
+        // File symlink -> indexed; dir symlink & broken symlink -> skipped.
+        symlink(&target_file, search_dirs[1].path.join("liblinked.rlib")).unwrap();
+        symlink(&target_subdir, search_dirs[1].path.join("libdirlink.rlib")).unwrap();
+        symlink(
+            dir.path().join("does-not-exist"),
+            search_dirs[1].path.join("libbroken.rlib"),
+        )
+        .unwrap();
+        // Real subdirectory with a crate-like name -> skipped.
+        fs::create_dir(search_dirs[1].path.join("librealdir.rlib")).unwrap();
+
+        let idx = DirFileIndex::build(&search_dirs);
+        assert_eq!(idx.slots_for("liblinked.rlib"), &[1]);
+        assert!(idx.slots_for("libdirlink.rlib").is_empty());
+        assert!(idx.slots_for("libbroken.rlib").is_empty());
+        assert!(idx.slots_for("librealdir.rlib").is_empty());
+
+        // Empty dir.path falls back to "." for read_dir while yielding relative candidate paths.
+        let mut empty_dirs = vec![SearchDir {
+            path: PathBuf::new(),
+            idx: 0,
+        }];
+        for idx in 1..DIR_FILE_INDEX_MIN_DIRS {
+            empty_dirs.push(SearchDir {
+                path: dir.path().join(format!("empty_pad_{idx}")),
+                idx,
+            });
+        }
+        if let Some(cwd_file_name) = fs::read_dir(".")
+            .ok()
+            .and_then(|rd| {
+                rd.flatten().find_map(|e| {
+                    let is_file = e.file_type().map(|ft| ft.is_file()).unwrap_or(false);
+                    if is_file {
+                        e.file_name().to_str().map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+            })
+        {
+            let mut lookup = DirFileLookup::new(&empty_dirs);
+            let mut seen = Vec::new();
+            lookup.for_each_existing_candidate(&cwd_file_name, |dir_idx, candidate| {
+                seen.push((dir_idx, candidate.to_path_buf()));
+                false
+            });
+            assert_eq!(seen, vec![(0, PathBuf::from(&cwd_file_name))]);
+        }
+    }
+
+    #[test]
+    fn dir_file_index_case_folded_preserves_dir_precedence_and_case_sensitive_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut search_dirs = Vec::new();
+        for idx in 0..DIR_FILE_INDEX_MIN_DIRS {
+            let p = dir.path().join(format!("d{idx}"));
+            fs::create_dir_all(&p).unwrap();
+            search_dirs.push(SearchDir { path: p, idx });
+        }
+
+        // Case-variant in dir 0, exact-case in dir 1, uppercase in dir 2,
+        // plus non-ASCII Unicode case variant in dir 3.
+        fs::write(search_dirs[0].path.join("LibFoo.rlib"), b"dir0").unwrap();
+        fs::write(search_dirs[1].path.join("libfoo.rlib"), b"dir1").unwrap();
+        fs::write(search_dirs[2].path.join("LIBFOO.RLIB"), b"dir2").unwrap();
+        fs::write(search_dirs[3].path.join("lib\u{00C9}.rlib"), b"dir3-unicode").unwrap();
+
+        let idx = DirFileIndex::build_with_case_folding(&search_dirs, true);
+        // Must preserve strict dir_list order [0, 1, 2] without short-circuiting on exact dir 1.
+        assert_eq!(idx.slots_for("libfoo.rlib"), &[0, 1, 2]);
+        assert_eq!(idx.slots_for("LibFoo.rlib"), &[0, 1, 2]);
+        // Unicode to_lowercase() folding matches É <-> é.
+        assert_eq!(idx.slots_for("lib\u{00E9}.rlib"), &[3]);
+
+        // Verify DirFileLookup::for_each_existing_candidate with case-folded index matches
+        // Direct's exact candidate set (on both case-sensitive and case-insensitive volumes).
+        let mut direct = DirFileLookup::Direct(&search_dirs);
+        let mut direct_hits = Vec::new();
+        direct.for_each_existing_candidate("libfoo.rlib", |dir_idx, candidate| {
+            direct_hits.push((dir_idx, candidate.to_path_buf()));
+            false
+        });
+
+        let mut lazy = DirFileLookup::LazyIndex {
+            dir_list: &search_dirs,
+            index: Some(idx),
+        };
+        let mut lazy_hits = Vec::new();
+        lazy.for_each_existing_candidate("libfoo.rlib", |dir_idx, candidate| {
+            lazy_hits.push((dir_idx, candidate.to_path_buf()));
+            false
+        });
+        assert_eq!(lazy_hits, direct_hits);
     }
 }
