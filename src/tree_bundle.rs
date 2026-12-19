@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
@@ -576,7 +576,7 @@ pub(crate) fn tree_dir_allowed(
     true
 }
 
-fn is_versioned_shared_object_name(file_name: &str) -> bool {
+pub(crate) fn is_versioned_shared_object_name(file_name: &str) -> bool {
     let Some((prefix, suffix)) = file_name.split_once(".so.") else {
         return false;
     };
@@ -1093,20 +1093,18 @@ pub fn pack_directory(
     }))
 }
 
-/// Unpacks a validated `MRTB0001` bundle into `dest_dir` and marks files, subdirs, and `dest_dir` read-only.
-pub fn unpack_to_readonly_dir(
-    bundle_bytes: &[u8],
+fn unpack_entries_inner(
+    entries: &[TreeEntry],
     dest_dir: &Path,
-    max_total_file_bytes: u64,
+    readonly: bool,
 ) -> anyhow::Result<u64> {
-    let entries = decode_tree_bundle(bundle_bytes, max_total_file_bytes)?;
     fs::create_dir_all(dest_dir)
         .with_context(|| format!("failed to create unpack dest_dir {}", dest_dir.display()))?;
 
     let mut created_dirs: HashSet<PathBuf> = HashSet::new();
     let mut total_file_bytes: u64 = 0;
 
-    for entry in &entries {
+    for entry in entries {
         let rel_path = Path::new(&entry.rel_path);
         let dest = dest_dir.join(rel_path);
 
@@ -1151,10 +1149,22 @@ pub fn unpack_to_readonly_dir(
                 is_executable,
                 data,
             } => {
-                fs::write(&dest, data)
+                let mut opts = fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                opts.custom_flags(libc::O_NOFOLLOW);
+                let mut file = opts
+                    .open(&dest)
+                    .with_context(|| format!("failed to create unpacked file {}", dest.display()))?;
+                file.write_all(data)
                     .with_context(|| format!("failed to write unpacked file {}", dest.display()))?;
-                let mode = if *is_executable { 0o555 } else { 0o444 };
-                crate::platform::set_unix_mode(&dest, mode).with_context(
+                let mode = match (readonly, *is_executable) {
+                    (true, true) => 0o555,
+                    (true, false) => 0o444,
+                    (false, true) => 0o755,
+                    (false, false) => 0o644,
+                };
+                crate::platform::set_file_unix_mode(&file, mode).with_context(
                     || format!("failed to chmod unpacked file {}", dest.display()),
                 )?;
                 total_file_bytes = total_file_bytes
@@ -1175,6 +1185,7 @@ pub fn unpack_to_readonly_dir(
         }
     }
 
+    let dir_mode = if readonly { 0o555 } else { 0o755 };
     let mut dirs: Vec<PathBuf> = created_dirs.into_iter().collect();
     dirs.sort_by(|a, b| {
         b.components()
@@ -1183,13 +1194,72 @@ pub fn unpack_to_readonly_dir(
             .then_with(|| b.cmp(a))
     });
     for dir in dirs {
-        crate::platform::set_unix_mode(&dir, 0o555)
-            .with_context(|| format!("failed to chmod 0o555 dir {}", dir.display()))?;
+        crate::platform::set_unix_mode(&dir, dir_mode)
+            .with_context(|| format!("failed to chmod {dir_mode:#o} dir {}", dir.display()))?;
     }
-    crate::platform::set_unix_mode(dest_dir, 0o555)
-        .with_context(|| format!("failed to chmod 0o555 root dir {}", dest_dir.display()))?;
+    crate::platform::set_unix_mode(dest_dir, dir_mode).with_context(|| {
+        format!(
+            "failed to chmod {dir_mode:#o} root dir {}",
+            dest_dir.display()
+        )
+    })?;
 
     Ok(total_file_bytes)
+}
+
+/// Unpacks a validated `MRTB0001` bundle into `dest_dir` and marks files, subdirs, and `dest_dir` read-only.
+pub fn unpack_to_readonly_dir(
+    bundle_bytes: &[u8],
+    dest_dir: &Path,
+    max_total_file_bytes: u64,
+) -> anyhow::Result<u64> {
+    let entries = decode_tree_bundle(bundle_bytes, max_total_file_bytes)?;
+    unpack_entries_inner(&entries, dest_dir, true)
+}
+
+/// Unpacks already-decoded `TreeEntry`s into an empty writable `dest_dir`
+/// (`0o755` executable / `0o644` regular files, `0o755` directories — never read-only).
+/// Re-validates every entry (`validate_bundle_rel_path`, `validate_bundle_symlink_target`,
+/// `check_no_prefix_collisions`, `max_total_file_bytes`), creates files with
+/// `OpenOptions::new().write(true).create_new(true)` + `O_NOFOLLOW` on Unix, and
+/// shares the core unpack implementation with `unpack_to_readonly_dir`.
+pub fn unpack_entries_to_writable_dir(
+    entries: &[TreeEntry],
+    dest_dir: &Path,
+    max_total_file_bytes: u64,
+) -> anyhow::Result<u64> {
+    if entries.len() > MAX_TREE_BUNDLE_ENTRIES as usize {
+        anyhow::bail!(
+            "tree bundle entry count {} exceeds max {}",
+            entries.len(),
+            MAX_TREE_BUNDLE_ENTRIES
+        );
+    }
+    let mut seen_paths: HashSet<&str> = HashSet::with_capacity(entries.len());
+    let mut total_file_bytes: u64 = 0;
+    for entry in entries {
+        validate_bundle_rel_path(&entry.rel_path)?;
+        if !seen_paths.insert(entry.rel_path.as_str()) {
+            anyhow::bail!("duplicate tree bundle rel_path: {:?}", entry.rel_path);
+        }
+        match &entry.kind {
+            TreeEntryKind::Regular { data, .. } => {
+                total_file_bytes = total_file_bytes
+                    .checked_add(data.len() as u64)
+                    .ok_or_else(|| anyhow::anyhow!("tree bundle file byte total overflow"))?;
+                if total_file_bytes > max_total_file_bytes {
+                    anyhow::bail!(
+                        "tree bundle total file bytes {total_file_bytes} exceeds max {max_total_file_bytes}"
+                    );
+                }
+            }
+            TreeEntryKind::Symlink { target } => {
+                validate_bundle_symlink_target(&entry.rel_path, target)?;
+            }
+        }
+    }
+    check_no_prefix_collisions(entries)?;
+    unpack_entries_inner(entries, dest_dir, false)
 }
 
 #[cfg(test)]
@@ -2058,5 +2128,121 @@ mod tests {
 
         let same = PathBuf::from("a").join("b");
         assert_eq!(relative_path_from_to(&base, &same), ".");
+    }
+
+    #[test]
+    fn unpack_entries_to_writable_dir_leaves_writable_perms_and_rejects_escapes() {
+        let dir = TempDir::new().unwrap();
+
+        // 1. Writable unpack leaves 0o644 / 0o755 files and 0o755 dirs, modifiable & deletable.
+        let out_dir = dir.path().join("writable-out");
+        let entries = vec![
+            TreeEntry {
+                rel_path: "sub/data.txt".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"hello".to_vec(),
+                },
+            },
+            TreeEntry {
+                rel_path: "sub/tool.sh".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: true,
+                    data: b"#!/bin/sh\n".to_vec(),
+                },
+            },
+            #[cfg(unix)]
+            TreeEntry {
+                rel_path: "sub/link.txt".to_string(),
+                kind: TreeEntryKind::Symlink {
+                    target: "data.txt".to_string(),
+                },
+            },
+        ];
+
+        let total = unpack_entries_to_writable_dir(&entries, &out_dir, 1024).unwrap();
+        assert_eq!(total, 15);
+        assert_eq!(fs::read(out_dir.join("sub/data.txt")).unwrap(), b"hello");
+
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::metadata(&out_dir).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            assert_eq!(
+                fs::metadata(out_dir.join("sub"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+            assert_eq!(
+                fs::metadata(out_dir.join("sub/data.txt"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o644
+            );
+            assert_eq!(
+                fs::metadata(out_dir.join("sub/tool.sh"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+        }
+
+        // Modify and delete unpacked files without needing chmod.
+        fs::write(out_dir.join("sub/data.txt"), b"updated").unwrap();
+        fs::write(out_dir.join("sub/extra.txt"), b"more").unwrap();
+        fs::remove_dir_all(&out_dir).unwrap();
+
+        // 2. Rejects escaping symlinks.
+        let escape_dir = dir.path().join("escape");
+        let escape_entries = vec![TreeEntry {
+            rel_path: "sub/bad".to_string(),
+            kind: TreeEntryKind::Symlink {
+                target: "../../outside".to_string(),
+            },
+        }];
+        assert!(unpack_entries_to_writable_dir(&escape_entries, &escape_dir, 1024).is_err());
+        assert!(!escape_dir.exists());
+
+        // 3. Rejects prefix collisions.
+        let collision_dir = dir.path().join("collision");
+        let collision_entries = vec![
+            TreeEntry {
+                rel_path: "a".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"1".to_vec(),
+                },
+            },
+            TreeEntry {
+                rel_path: "a/b".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"2".to_vec(),
+                },
+            },
+        ];
+        assert!(unpack_entries_to_writable_dir(&collision_entries, &collision_dir, 1024).is_err());
+        assert!(!collision_dir.exists());
+
+        // 4. Rejects cap overflows.
+        let cap_dir = dir.path().join("cap");
+        let cap_entries = vec![TreeEntry {
+            rel_path: "big.bin".to_string(),
+            kind: TreeEntryKind::Regular {
+                is_executable: false,
+                data: vec![0u8; 64],
+            },
+        }];
+        assert!(unpack_entries_to_writable_dir(&cap_entries, &cap_dir, 32).is_err());
+        assert!(!cap_dir.exists());
     }
 }

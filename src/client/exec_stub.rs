@@ -14,7 +14,8 @@ use crate::client::daemon::{CasBlobRequest, DaemonClient, HydrateOutcome, Hydrat
 use crate::config::Config;
 use crate::stub::{
     ExecStubMetadata, MAX_EXEC_STUB_BYTES, StubArtifactKind, StubMetadata,
-    hydrate_exec_stub_from_file, read_exec_stub_file,
+    has_build_script_stub_header, hydrate_exec_stub_from_file, read_build_script_stub_file,
+    read_exec_stub_file,
 };
 use crate::transport::CoordinatorClientTransport;
 
@@ -40,6 +41,23 @@ where
     let user_args = &raw_os_args[2..];
     let target_path = fs::canonicalize(&invoked_path)
         .with_context(|| format!("failed to resolve stub path {}", invoked_path.display()))?;
+
+    if let Some(bs_meta) = read_build_script_stub_file(&target_path)? {
+        return crate::client::build_script_cache::run_build_script_trampoline_cli(
+            &target_path,
+            &invoked_path,
+            user_args,
+            &bs_meta,
+            load_config,
+        );
+    }
+    if has_build_script_stub_header(&target_path) {
+        eprintln!(
+            "shardc-exec-stub: refusing to execute corrupted or tampered SHARDC_BUILD_SCRIPT_STUB_V1 stub {}; rebuild to regenerate it",
+            target_path.display()
+        );
+        return Ok(1);
+    }
 
     let Some(meta) = read_exec_stub_file(&target_path)? else {
         if has_exec_stub_shebang(&target_path) {
@@ -350,7 +368,7 @@ fn stage_exec_stub_copy_for_readonly(
     Ok(staged_path)
 }
 
-fn exec_replacing_process(
+pub(crate) fn exec_replacing_process(
     exec_path: &Path,
     invoked_path: &Path,
     user_args: &[OsString],
@@ -456,9 +474,102 @@ mod tests {
         assert!(!has_exec_stub_shebang_bytes(b"#!   \n"));
         assert!(!has_exec_stub_shebang_bytes(b""));
     }
+
+    #[test]
+    fn corrupted_and_oversized_build_script_stub_is_rejected_without_exec_loop() {
+        let tmp = TempDir::new().unwrap();
+        let corrupt_path = tmp.path().join("corrupt_bs_stub");
+        let corrupt_content = format!(
+            "#!/usr/local/bin/{EXEC_STUB_BIN_NAME}\n{}\n# payload={{\"tampered\":true}}\n# checksum={}\n",
+            crate::stub::BUILD_SCRIPT_STUB_HEADER,
+            "0".repeat(32),
+        );
+        fs::write(&corrupt_path, corrupt_content).unwrap();
+        fs::set_permissions(&corrupt_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let code = run_exec_stub_cli_with_config_loader(
+            &[
+                OsString::from(EXEC_STUB_BIN_NAME),
+                corrupt_path.into_os_string(),
+            ],
+            || panic!("load_config must not be called for corrupted build-script stub"),
+        )
+        .unwrap();
+        assert_eq!(code, 1);
+
+        let oversized_path = tmp.path().join("oversized_bs_stub");
+        let mut oversized_content = format!(
+            "#!/usr/local/bin/{EXEC_STUB_BIN_NAME}\n{}\n# payload={{\"pad\":\"",
+            crate::stub::BUILD_SCRIPT_STUB_HEADER,
+        );
+        oversized_content.push_str(&"a".repeat(crate::stub::MAX_BUILD_SCRIPT_STUB_BYTES + 128));
+        oversized_content.push_str("\"}\n");
+        fs::write(&oversized_path, oversized_content).unwrap();
+        fs::set_permissions(&oversized_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let code2 = run_exec_stub_cli_with_config_loader(
+            &[
+                OsString::from(EXEC_STUB_BIN_NAME),
+                oversized_path.into_os_string(),
+            ],
+            || panic!("load_config must not be called for oversized build-script stub"),
+        )
+        .unwrap();
+        assert_eq!(code2, 1);
+    }
+
+    #[test]
+    fn valid_build_script_stub_with_missing_or_corrupted_real_binary_returns_one() {
+        let tmp = TempDir::new().unwrap();
+        let stub_path = tmp.path().join("build_script_build-123");
+        let shebang_path = PathBuf::from(format!("/tmp/{EXEC_STUB_BIN_NAME}"));
+        let real_path = tmp.path().join("build_script_build-123.shardc-real");
+        let real_digest = blake3::hash(b"expected-real-binary").to_hex().to_string();
+        let meta = crate::stub::BuildScriptStubMetadata {
+            real_sibling_filename: "build_script_build-123.shardc-real".to_string(),
+            original_real_abs_path: real_path.to_string_lossy().into_owned(),
+            real_binary_digest: real_digest,
+            build_script_compile_digest: "a".repeat(64),
+            package_sha256: "b".repeat(64),
+            crate_name: "demo".to_string(),
+            crate_version: "1.0.0".to_string(),
+            rustc_release: "1.86.0".to_string(),
+            rustc_commit_hash: "05f9846f893b09a1be1fc8560e33fc3c815cfecb".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            host_target_profile_dir: tmp.path().to_string_lossy().into_owned(),
+            rustc_sysroot: Some("/tmp/sysroot".to_string()),
+        };
+        crate::stub::write_build_script_stub_atomic(&stub_path, &shebang_path, &meta).unwrap();
+
+        // Missing `.shardc-real` -> Ok(1)
+        let code_missing = run_exec_stub_cli_with_config_loader(
+            &[
+                OsString::from(EXEC_STUB_BIN_NAME),
+                stub_path.clone().into_os_string(),
+            ],
+            || panic!("load_config must not be called when .shardc-real is missing"),
+        )
+        .unwrap();
+        assert_eq!(code_missing, 1);
+
+        // Corrupted `.shardc-real` -> Ok(1)
+        fs::write(&real_path, b"tampered-binary-bytes").unwrap();
+        fs::set_permissions(&real_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let code_corrupt = run_exec_stub_cli_with_config_loader(
+            &[
+                OsString::from(EXEC_STUB_BIN_NAME),
+                stub_path.into_os_string(),
+            ],
+            || panic!("load_config must not be called when .shardc-real digest mismatches"),
+        )
+        .unwrap();
+        assert_eq!(code_corrupt, 1);
+    }
 }
 }
 
+#[cfg(unix)]
+pub(crate) use unix_impl::exec_replacing_process;
 #[cfg(unix)]
 pub use unix_impl::run_exec_stub_cli;
 

@@ -259,7 +259,7 @@ fn path_matches_competing_wrapper(path: &Path) -> bool {
 /// Returns true if `path` is a known competing compiler/cargo wrapper shim (e.g. `kache` or
 /// `sccache`, including symlinks resolving to `kache`/`sccache` or paths inside
 /// `.../kache/shims*` or `/usr/lib/kache/`).
-pub(crate) fn is_competing_wrapper_path(path: &Path) -> bool {
+pub fn is_competing_wrapper_path(path: &Path) -> bool {
     if path.as_os_str().is_empty() {
         return false;
     }
