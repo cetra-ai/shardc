@@ -1,8 +1,13 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+use std::ffi::OsStr;
+#[cfg(unix)]
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(all(unix, test))]
@@ -1707,7 +1712,26 @@ fn validate_rerun_if_changed_path(
             let in_out = out_canon.is_some_and(|oc| canon.starts_with(oc));
             in_manifest || in_out
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut cur = lexical_resolved.parent();
+            while let Some(anc) = cur {
+                match fs::symlink_metadata(anc) {
+                    Ok(_) => {
+                        let Ok(canon) = canonicalize_clean(anc) else {
+                            return false;
+                        };
+                        let in_manifest = manifest_canon.is_some_and(|mc| canon.starts_with(mc));
+                        let in_out = out_canon.is_some_and(|oc| canon.starts_with(oc));
+                        return in_manifest || in_out;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        cur = anc.parent();
+                    }
+                    Err(_) => return false,
+                }
+            }
+            false
+        }
         Err(_) => false,
     }
 }
@@ -2377,6 +2401,9 @@ pub async fn run_build_script_trampoline_with_backend(
         if variant.watched_env_vars.len() > MAX_BUILD_SCRIPT_WATCHED_ENV_VARS {
             continue;
         }
+        if has_non_utf8_watched_env(&variant.watched_env_vars, raw_env) {
+            continue;
+        }
         let concrete_key = compute_tier1_concrete_key(
             &tier1_manifest_key,
             &variant.watched_env_vars,
@@ -2491,7 +2518,8 @@ pub async fn run_build_script_trampoline_with_backend(
             &run.stderr,
             env,
             meta,
-        ) {
+        ) && !has_non_utf8_watched_env(&watched_env_vars, raw_env)
+        {
             let concrete_key = compute_tier1_concrete_key(
                 &tier1_manifest_key,
                 &watched_env_vars,
@@ -2558,11 +2586,14 @@ fn verify_real_binary_candidate(path: &Path, expected_digest: &str) -> anyhow::R
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
         }
-        hasher.update(&buf[..n]);
     }
     let actual_digest = hasher.finalize().to_hex().to_string();
     if actual_digest != expected_digest {
@@ -2713,19 +2744,59 @@ fn env_flag_enabled(name: &str) -> bool {
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn has_non_utf8_critical_env(raw_env: &[(OsString, OsString)]) -> bool {
+fn has_non_utf8_critical_env(
+    raw_env: &[(OsString, OsString)],
+    meta: &BuildScriptStubMetadata,
+) -> bool {
+    let crate_prefix = (!meta.crate_name.is_empty())
+        .then(|| format!("{}_", meta.crate_name.replace('-', "_").to_ascii_uppercase()));
+    let links_prefix = raw_env
+        .iter()
+        .find(|(k, _)| k.as_bytes() == b"CARGO_MANIFEST_LINKS")
+        .and_then(|(_, v)| v.to_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{}_", s.replace('-', "_").to_ascii_uppercase()));
+
     raw_env.iter().any(|(k, v)| {
-        let is_critical_key = k.as_encoded_bytes().starts_with(b"DEP_")
-            || k.to_str().is_some_and(|ks| {
-                matches!(
-                    ks,
-                    "LD_LIBRARY_PATH"
-                        | "CARGO_ENCODED_RUSTFLAGS"
-                        | "OUT_DIR"
-                        | "CARGO_MANIFEST_DIR"
-                )
-            });
+        let kb = k.as_bytes();
+        let is_critical_key = matches!(
+            kb,
+            b"TARGET"
+                | b"HOST"
+                | b"PROFILE"
+                | b"OPT_LEVEL"
+                | b"DEBUG"
+                | b"CARGO_MANIFEST_LINKS"
+                | b"RUSTC_BOOTSTRAP"
+                | b"DOCS_RS"
+                | b"SOURCE_DATE_EPOCH"
+                | b"ZERO_AR_DATE"
+                | b"RUSTC_WRAPPER"
+                | b"LD_LIBRARY_PATH"
+                | b"CARGO_ENCODED_RUSTFLAGS"
+                | b"OUT_DIR"
+                | b"CARGO_MANIFEST_DIR"
+        ) || kb.starts_with(b"CARGO_PKG_")
+            || kb.starts_with(b"CARGO_FEATURE_")
+            || kb.starts_with(b"CARGO_CFG_")
+            || kb.starts_with(b"DEP_")
+            || crate_prefix
+                .as_deref()
+                .is_some_and(|p| kb.starts_with(p.as_bytes()))
+            || links_prefix
+                .as_deref()
+                .is_some_and(|p| kb.starts_with(p.as_bytes()));
         is_critical_key && (k.to_str().is_none() || v.to_str().is_none())
+    })
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn has_non_utf8_watched_env(watched: &[String], raw_env: &[(OsString, OsString)]) -> bool {
+    watched.iter().any(|name| {
+        let target = OsStr::new(name);
+        raw_env
+            .iter()
+            .any(|(k, v)| k.as_os_str() == target && v.to_str().is_none())
     })
 }
 
@@ -2780,7 +2851,7 @@ where
             || env_flag_enabled("SHARDC_DISABLE_BUILD_SCRIPT_CACHE")
             || ld_preload_nonempty
             || ld_audit_nonempty
-            || has_non_utf8_critical_env(&raw_env);
+            || has_non_utf8_critical_env(&raw_env, meta);
 
         if bypass_before_config {
             return crate::client::exec_stub::exec_replacing_process(
@@ -2904,7 +2975,7 @@ where
             shardc_readonly_paths.push(exe);
         }
         if let Some(cfg_path) = env.get("SHARDC_CONFIG").filter(|s| !s.is_empty()) {
-            shardc_readonly_paths.push(PathBuf::from(cfg_path));
+            shardc_readonly_paths.push(lexical_normalize(&cwd.join(cfg_path)));
         }
         if let Some(cfg_dir) =
             crate::config::Config::resolved_config_dir_with_env(&|k| env.get(k).cloned())
@@ -2912,10 +2983,10 @@ where
             shardc_readonly_paths.push(cfg_dir);
         }
         if let Some(ref p) = config.client.auth_token_file {
-            shardc_readonly_paths.push(p.clone());
+            shardc_readonly_paths.push(lexical_normalize(&cwd.join(p)));
         }
         if let Some(ref p) = config.client.tls_ca_cert {
-            shardc_readonly_paths.push(p.clone());
+            shardc_readonly_paths.push(lexical_normalize(&cwd.join(p)));
         }
         shardc_readonly_paths.push(config.client_bin_dir());
 
@@ -2994,6 +3065,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn build_script_compile_digest_strict_allowlist_and_transitive_rmeta_filtering() {
         let tmp = TempDir::new().unwrap();
@@ -3263,6 +3335,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn tier1_manifest_key_dep_tail_preservation_and_ld_library_path_separation() {
         // Relocatable DEP_* classification checks
@@ -3522,6 +3595,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn capture_rejects_cargo_error_native_artifacts_residual_leaks_and_non_utf8_leaks() {
         let tmp = TempDir::new().unwrap();
@@ -3716,9 +3790,30 @@ mod tests {
                 .unwrap()
                 .is_none()
             );
+
+            // Missing path under an escaping symlink ancestor (`sub_link/missing` where `sub_link -> outside`)
+            // must also fail closed.
+            let outside_dir = tmp.path().join("outside_dir");
+            fs::create_dir_all(&outside_dir).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, manifest_dir.join("sub_link")).unwrap();
+            assert!(
+                capture_tier1_build_script_result(
+                    &out_dir,
+                    &linked_manifest_dir,
+                    &priv_dir,
+                    None,
+                    b"cargo::rerun-if-changed=sub_link/missing.txt\n",
+                    b"",
+                    &env,
+                    &meta,
+                )
+                .unwrap()
+                .is_none()
+            );
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn replay_atomic_validates_before_clearing_and_preserves_empty_dirs_and_rewrites() {
         let tmp = TempDir::new().unwrap();
@@ -4550,5 +4645,254 @@ fn main() {
             "external-mutating build.rs must NOT populate cache"
         );
         h_ext.shutdown().await;
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn non_utf8_manifest_keyed_and_watched_env_vars_fail_closed() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let meta = sample_stub_meta("my-crate", &"77".repeat(32));
+        let non_utf8 = OsString::from_vec(vec![0xff]);
+
+        // Unrelated non-UTF-8 env var does not trigger critical-env bypass.
+        assert!(!has_non_utf8_critical_env(
+            &[(OsString::from("UNRELATED_ENV"), non_utf8.clone())],
+            &meta,
+        ));
+
+        // All manifest-keyed exact keys & prefixes fail closed on non-UTF-8 value.
+        for key in [
+            "TARGET",
+            "HOST",
+            "PROFILE",
+            "OPT_LEVEL",
+            "DEBUG",
+            "CARGO_MANIFEST_LINKS",
+            "RUSTC_BOOTSTRAP",
+            "DOCS_RS",
+            "SOURCE_DATE_EPOCH",
+            "ZERO_AR_DATE",
+            "RUSTC_WRAPPER",
+            "LD_LIBRARY_PATH",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "OUT_DIR",
+            "CARGO_MANIFEST_DIR",
+            "CARGO_PKG_DESCRIPTION",
+            "CARGO_FEATURE_DEFAULT",
+            "CARGO_CFG_UNIX",
+            "DEP_Z_INCLUDE",
+            "MY_CRATE_STATIC",
+        ] {
+            assert!(
+                has_non_utf8_critical_env(&[(OsString::from(key), non_utf8.clone())], &meta),
+                "expected non-UTF-8 value on {key} to fail closed"
+            );
+        }
+
+        // Crate-scoped CARGO_MANIFEST_LINKS prefix also fails closed.
+        assert!(has_non_utf8_critical_env(
+            &[
+                (
+                    OsString::from("CARGO_MANIFEST_LINKS"),
+                    OsString::from("z-sys"),
+                ),
+                (OsString::from("Z_SYS_NO_VENDOR"), non_utf8.clone()),
+            ],
+            &meta,
+        ));
+
+        // Non-UTF-8 keys starting with critical prefixes (`b"DEP_"`, `b"CARGO_CFG_"`) fail closed.
+        assert!(has_non_utf8_critical_env(
+            &[(OsString::from_vec(b"DEP_\xff".to_vec()), OsString::from("1"))],
+            &meta,
+        ));
+        assert!(has_non_utf8_critical_env(
+            &[(
+                OsString::from_vec(b"CARGO_CFG_\xff".to_vec()),
+                OsString::from("1"),
+            )],
+            &meta,
+        ));
+
+        // Watched env var check catches non-UTF-8 values on watched vars only.
+        let watched = vec!["CUSTOM_WATCH".to_string()];
+        assert!(!has_non_utf8_watched_env(
+            &watched,
+            &[(OsString::from("OTHER_VAR"), non_utf8.clone())],
+        ));
+        assert!(has_non_utf8_watched_env(
+            &watched,
+            &[(OsString::from("CUSTOM_WATCH"), non_utf8)],
+        ));
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn trampoline_skips_lookup_and_publish_on_non_utf8_watched_env_var() {
+        use std::os::unix::ffi::OsStringExt;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct GuardMockBackend {
+            manifests: Mutex<HashMap<String, Vec<Vec<u8>>>>,
+            results: Mutex<HashMap<String, Vec<u8>>>,
+            cas: Mutex<HashMap<String, Vec<u8>>>,
+            put_manifest_calls: Mutex<usize>,
+            put_result_calls: Mutex<usize>,
+            put_cas_calls: Mutex<usize>,
+        }
+
+        #[async_trait::async_trait]
+        impl BuildScriptLocalBackend for GuardMockBackend {
+            async fn get_manifest(&self, key: &str) -> anyhow::Result<Vec<Vec<u8>>> {
+                Ok(self
+                    .manifests
+                    .lock()
+                    .unwrap()
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_default())
+            }
+            async fn put_manifest(&self, key: &str, blob: Vec<u8>) -> anyhow::Result<bool> {
+                *self.put_manifest_calls.lock().unwrap() += 1;
+                self.manifests
+                    .lock()
+                    .unwrap()
+                    .entry(key.to_string())
+                    .or_default()
+                    .push(blob);
+                Ok(true)
+            }
+            async fn get_result(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+                Ok(self.results.lock().unwrap().get(key).cloned())
+            }
+            async fn put_result(&self, key: &str, bytes: Vec<u8>) -> anyhow::Result<bool> {
+                *self.put_result_calls.lock().unwrap() += 1;
+                self.results.lock().unwrap().insert(key.to_string(), bytes);
+                Ok(true)
+            }
+            async fn delete_result(&self, _key: &str) -> anyhow::Result<bool> {
+                Ok(false)
+            }
+            async fn put_cas_blob(&self, digest: &str, bytes: Vec<u8>) -> anyhow::Result<bool> {
+                *self.put_cas_calls.lock().unwrap() += 1;
+                self.cas.lock().unwrap().insert(digest.to_string(), bytes);
+                Ok(true)
+            }
+            async fn get_cas_blob(&self, digest: &str) -> anyhow::Result<Option<Vec<u8>>> {
+                Ok(self.cas.lock().unwrap().get(digest).cloned())
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let src_out = tmp.path().join("src_out");
+        let dst_out = tmp.path().join("dst_out");
+        let manifest_dir = tmp.path().join("crate");
+        let priv_dir = tmp.path().join("priv");
+        fs::create_dir_all(&src_out).unwrap();
+        fs::create_dir_all(&dst_out).unwrap();
+        fs::create_dir_all(&manifest_dir).unwrap();
+        fs::create_dir_all(&priv_dir).unwrap();
+        fs::write(src_out.join("poison.txt"), b"from-none-entry").unwrap();
+
+        let meta = sample_stub_meta("demo", &"77".repeat(32));
+        let empty_env: HashMap<String, String> = HashMap::new();
+        let (result, zstd_blob, watched) = capture_tier1_build_script_result(
+            &src_out,
+            &manifest_dir,
+            &priv_dir,
+            None,
+            b"cargo::rerun-if-env-changed=CUSTOM_WATCH\n",
+            b"",
+            &empty_env,
+            &meta,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(watched, vec!["CUSTOM_WATCH".to_string()]);
+
+        let t1_key = compute_tier1_manifest_key(&meta, &empty_env, &[]).unwrap();
+        let self_exe = tmp.path().join("shardc");
+        let data_dir = tmp.path().join("data");
+        // Seed a cached entry keyed with CUSTOM_WATCH = None.
+        let none_concrete_key =
+            compute_tier1_concrete_key(&t1_key, &watched, &empty_env, &self_exe, &data_dir);
+
+        let backend = GuardMockBackend::default();
+        backend
+            .cas
+            .lock()
+            .unwrap()
+            .insert(result.out_dir_tree_digest.clone(), zstd_blob);
+        backend
+            .results
+            .lock()
+            .unwrap()
+            .insert(none_concrete_key, serde_json::to_vec(&result).unwrap());
+        let variant = LocalBuildScriptManifestVariant {
+            watched_env_vars: watched,
+            concrete_key: String::new(),
+        };
+        backend
+            .manifests
+            .lock()
+            .unwrap()
+            .insert(t1_key, vec![serde_json::to_vec(&variant).unwrap()]);
+
+        let raw_env = vec![
+            (
+                OsString::from("CUSTOM_WATCH"),
+                OsString::from_vec(vec![0xff]),
+            ),
+            (
+                OsString::from("PATH"),
+                std::env::var_os("PATH").unwrap_or_default(),
+            ),
+        ];
+        let obs_cfg = crate::client::build_script_observer::ObserverConfig {
+            manifest_dir: manifest_dir.clone(),
+            out_dir: dst_out.clone(),
+            private_tmp_parent: priv_dir,
+            real_binary_path: PathBuf::from("/bin/sh"),
+            rustc_sysroot: None,
+            cargo_host_target_lib_dirs: Vec::new(),
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: Vec::new(),
+            shardc_rw_dirs: Vec::new(),
+            shardc_staging_dir: None,
+            daemon_socket_path: None,
+            daemon_socket_parent_dir: None,
+            outer_path_entries: Vec::new(),
+            allow_tier2: false,
+        };
+
+        let code = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta,
+            Path::new("/bin/sh"),
+            Path::new("/bin/sh"),
+            &[
+                OsString::from("-c"),
+                OsString::from("printf 'cargo::rerun-if-env-changed=CUSTOM_WATCH\\n'"),
+            ],
+            &manifest_dir,
+            &dst_out,
+            &manifest_dir,
+            &empty_env,
+            &raw_env,
+            &self_exe,
+            &data_dir,
+            &[],
+            obs_cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        // Must NOT have matched the `None` cached entry and must NOT have published a new entry!
+        assert!(!dst_out.join("poison.txt").exists());
+        assert_eq!(*backend.put_cas_calls.lock().unwrap(), 0);
+        assert_eq!(*backend.put_result_calls.lock().unwrap(), 0);
+        assert_eq!(*backend.put_manifest_calls.lock().unwrap(), 0);
     }
 }

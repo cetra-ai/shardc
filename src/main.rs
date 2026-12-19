@@ -37,7 +37,7 @@ fn is_rustdoc_wrapper_no_config(candidate: &Path, self_exe: &Path) -> bool {
     if candidate == self_exe {
         return true;
     }
-    if cfg!(not(unix)) && shardc::platform::files_match_by_identity_or_hash(candidate, self_exe) {
+    if shardc::platform::files_match_by_identity_or_hash(candidate, self_exe) {
         return true;
     }
     if let Ok(canon_candidate) = shardc::platform::canonicalize_clean(candidate)
@@ -49,26 +49,42 @@ fn is_rustdoc_wrapper_no_config(candidate: &Path, self_exe: &Path) -> bool {
     false
 }
 
-fn resolve_real_rustdoc_no_config(cwd: &Path) -> std::path::PathBuf {
-    let real_rustdoc_env = std::env::var_os("SHARDC_REAL_RUSTDOC");
-    let path_env = std::env::var_os("PATH");
-    let self_exe = std::env::current_exe().unwrap_or_default();
-
-    if let Some(raw_val) = real_rustdoc_env.as_deref().filter(|s| !s.is_empty()) {
+fn resolve_real_rustdoc_no_config_with_env(
+    cwd: &Path,
+    real_rustdoc_env: Option<&std::ffi::OsStr>,
+    path_env: Option<&std::ffi::OsStr>,
+    self_exe: &Path,
+) -> anyhow::Result<std::path::PathBuf> {
+    if let Some(raw_val) = real_rustdoc_env.filter(|s| !s.is_empty()) {
         let raw_str = raw_val.to_string_lossy();
-        let candidate = if raw_str.contains('/') || raw_str.contains('\\') {
-            shardc::client::classify::lexical_normalize(&cwd.join(Path::new(raw_val)))
-        } else {
-            std::path::PathBuf::from(raw_val)
-        };
-        if !is_rustdoc_wrapper_no_config(&candidate, &self_exe)
-            && !shardc::client::cargo_cmd::is_competing_wrapper_path(&candidate)
-        {
-            return candidate;
+        if raw_str.contains('/') || raw_str.contains('\\') {
+            let candidate = shardc::client::classify::lexical_normalize(&cwd.join(Path::new(raw_val)));
+            if !is_rustdoc_wrapper_no_config(&candidate, self_exe)
+                && !shardc::client::cargo_cmd::is_competing_wrapper_path(&candidate)
+            {
+                return Ok(candidate);
+            }
+        } else if let Some(path_val) = path_env.filter(|s| !s.is_empty()) {
+            for dir in std::env::split_paths(path_val) {
+                let base = if dir.as_os_str().is_empty() {
+                    cwd.to_path_buf()
+                } else if dir.is_relative() {
+                    cwd.join(&dir)
+                } else {
+                    dir
+                };
+                let candidate = shardc::client::classify::lexical_normalize(&base.join(raw_val));
+                if shardc::platform::is_executable_file(&candidate)
+                    && !is_rustdoc_wrapper_no_config(&candidate, self_exe)
+                    && !shardc::client::cargo_cmd::is_competing_wrapper_path(&candidate)
+                {
+                    return Ok(candidate);
+                }
+            }
         }
     }
 
-    if let Some(path_val) = path_env.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(path_val) = path_env.filter(|s| !s.is_empty()) {
         for dir in std::env::split_paths(path_val) {
             let base = if dir.as_os_str().is_empty() {
                 cwd.to_path_buf()
@@ -81,15 +97,27 @@ fn resolve_real_rustdoc_no_config(cwd: &Path) -> std::path::PathBuf {
                 &base.join(shardc::platform::exe_name("rustdoc")),
             );
             if shardc::platform::is_executable_file(&candidate)
-                && !is_rustdoc_wrapper_no_config(&candidate, &self_exe)
+                && !is_rustdoc_wrapper_no_config(&candidate, self_exe)
                 && !shardc::client::cargo_cmd::is_competing_wrapper_path(&candidate)
             {
-                return candidate;
+                return Ok(candidate);
             }
         }
     }
 
-    std::path::PathBuf::from(shardc::platform::exe_name("rustdoc"))
+    anyhow::bail!("could not locate a non-wrapper rustdoc executable in PATH")
+}
+
+fn resolve_real_rustdoc_no_config(cwd: &Path) -> anyhow::Result<std::path::PathBuf> {
+    let real_rustdoc_env = std::env::var_os("SHARDC_REAL_RUSTDOC");
+    let path_env = std::env::var_os("PATH");
+    let self_exe = std::env::current_exe().unwrap_or_default();
+    resolve_real_rustdoc_no_config_with_env(
+        cwd,
+        real_rustdoc_env.as_deref(),
+        path_env.as_deref(),
+        &self_exe,
+    )
 }
 
 fn init_tracing(default_level: &str) {
@@ -243,7 +271,13 @@ fn run() -> anyhow::Result<i32> {
             }
             Invocation::Rustdoc { args } => {
                 let cwd = std::env::current_dir()?;
-                let rustdoc_bin = resolve_real_rustdoc_no_config(&cwd);
+                let rustdoc_bin = match resolve_real_rustdoc_no_config(&cwd) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        eprintln!("Error: {err:#}");
+                        return Ok(127);
+                    }
+                };
                 let status = std::process::Command::new(&rustdoc_bin)
                     .args(args)
                     .env_remove("SHARDC_AUTH_TOKEN")
@@ -1274,5 +1308,171 @@ fn main() -> ExitCode {
             eprintln!("Error: {err:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn make_exec(path: &Path, contents: &[u8]) {
+        fs::write(path, contents).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn resolve_real_rustdoc_no_config_honors_explicit_and_bare_env_and_skips_wrappers() {
+        let tmp = TempDir::new().unwrap();
+        let self_exe = tmp.path().join("shardc");
+        make_exec(&self_exe, b"self-shardc-binary");
+
+        let explicit_dir = tmp.path().join("explicit");
+        let path_a = tmp.path().join("path_a");
+        let path_b = tmp.path().join("path_b");
+        fs::create_dir_all(&explicit_dir).unwrap();
+        fs::create_dir_all(&path_a).unwrap();
+        fs::create_dir_all(&path_b).unwrap();
+
+        let custom_rustdoc = explicit_dir.join(shardc::platform::exe_name("custom-rustdoc"));
+        make_exec(&custom_rustdoc, b"real-custom-rustdoc");
+
+        // Explicit path works.
+        let resolved = resolve_real_rustdoc_no_config_with_env(
+            tmp.path(),
+            Some(custom_rustdoc.as_os_str()),
+            None,
+            &self_exe,
+        )
+        .unwrap();
+        assert_eq!(resolved, custom_rustdoc);
+
+        // Explicit wrapper path (`shardc-rustdoc` or competing wrapper) is skipped.
+        let bad_wrapper = explicit_dir.join(shardc::platform::exe_name("shardc-rustdoc"));
+        make_exec(&bad_wrapper, b"wrapper");
+        let fallback_rustdoc = path_b.join(shardc::platform::exe_name("rustdoc"));
+        make_exec(&fallback_rustdoc, b"real-rustdoc");
+        let path_joined = std::env::join_paths([&path_a, &path_b]).unwrap();
+        let resolved_fallback = resolve_real_rustdoc_no_config_with_env(
+            tmp.path(),
+            Some(bad_wrapper.as_os_str()),
+            Some(&path_joined),
+            &self_exe,
+        )
+        .unwrap();
+        assert_eq!(resolved_fallback, fallback_rustdoc);
+
+        // Bare filename in SHARDC_REAL_RUSTDOC scans PATH (never returning unresolved bare name),
+        // skipping copies of self_exe and selecting real executable in path_b.
+        let bare_name = shardc::platform::exe_name("my-rustdoc");
+        make_exec(&path_a.join(&bare_name), b"self-shardc-binary");
+        let real_bare = path_b.join(&bare_name);
+        make_exec(&real_bare, b"real-my-rustdoc");
+        let resolved_bare = resolve_real_rustdoc_no_config_with_env(
+            tmp.path(),
+            Some(OsStr::new(&bare_name)),
+            Some(&path_joined),
+            &self_exe,
+        )
+        .unwrap();
+        assert_eq!(resolved_bare, real_bare);
+
+        // Bare filename matching only competing wrapper (`sccache`) fails to resolve it and falls back or errors.
+        let sccache_name = shardc::platform::exe_name("sccache");
+        make_exec(&path_a.join(&sccache_name), b"competing");
+        let resolved_competing = resolve_real_rustdoc_no_config_with_env(
+            tmp.path(),
+            Some(OsStr::new(&sccache_name)),
+            Some(path_a.as_os_str()),
+            &self_exe,
+        );
+        assert!(resolved_competing.is_err());
+    }
+
+    #[test]
+    fn resolve_real_rustdoc_no_config_skips_hardlink_copy_and_competing_wrappers_in_path() {
+        let tmp = TempDir::new().unwrap();
+        let self_exe = tmp.path().join("shardc");
+        make_exec(&self_exe, b"self-shardc-binary-unique");
+
+        let dir_copy = tmp.path().join("dir_copy");
+        let dir_hardlink = tmp.path().join("dir_hardlink");
+        let dir_sccache = tmp.path().join("dir_sccache");
+        let dir_real = tmp.path().join("dir_real");
+        for d in [&dir_copy, &dir_hardlink, &dir_sccache, &dir_real] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let rustdoc_name = shardc::platform::exe_name("rustdoc");
+        // Byte copy of self_exe named `rustdoc`
+        make_exec(&dir_copy.join(&rustdoc_name), b"self-shardc-binary-unique");
+        // Hardlink to self_exe named `rustdoc`
+        fs::hard_link(&self_exe, dir_hardlink.join(&rustdoc_name)).unwrap();
+        // Competing wrapper directory (`.../kache/shims/rustdoc`) and symlink to `sccache`
+        let kache_shims = dir_sccache.join("kache").join("shims");
+        fs::create_dir_all(&kache_shims).unwrap();
+        make_exec(&kache_shims.join(&rustdoc_name), b"competing-kache");
+        #[cfg(unix)]
+        let sccache_link_dir = {
+            let d = dir_sccache.join("sccache_links");
+            fs::create_dir_all(&d).unwrap();
+            let target = d.join("sccache");
+            make_exec(&target, b"competing-sccache");
+            std::os::unix::fs::symlink(&target, d.join(&rustdoc_name)).unwrap();
+            d
+        };
+        // Real rustdoc
+        let real_rustdoc = dir_real.join(&rustdoc_name);
+        make_exec(&real_rustdoc, b"real-rustdoc-binary");
+
+        #[cfg(unix)]
+        let path_joined = std::env::join_paths([
+            &dir_copy,
+            &dir_hardlink,
+            &kache_shims,
+            &sccache_link_dir,
+            &dir_real,
+        ])
+        .unwrap();
+        #[cfg(not(unix))]
+        let path_joined =
+            std::env::join_paths([&dir_copy, &dir_hardlink, &kache_shims, &dir_real]).unwrap();
+        let resolved =
+            resolve_real_rustdoc_no_config_with_env(tmp.path(), None, Some(&path_joined), &self_exe)
+                .unwrap();
+        assert_eq!(resolved, real_rustdoc);
+    }
+
+    #[test]
+    fn resolve_real_rustdoc_no_config_errors_when_no_real_rustdoc_exists() {
+        let tmp = TempDir::new().unwrap();
+        let self_exe = tmp.path().join("shardc");
+        make_exec(&self_exe, b"self-shardc-binary");
+
+        let only_copy_dir = tmp.path().join("only_copy");
+        fs::create_dir_all(&only_copy_dir).unwrap();
+        make_exec(
+            &only_copy_dir.join(shardc::platform::exe_name("rustdoc")),
+            b"self-shardc-binary",
+        );
+
+        let err = resolve_real_rustdoc_no_config_with_env(
+            tmp.path(),
+            None,
+            Some(only_copy_dir.as_os_str()),
+            &self_exe,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("non-wrapper rustdoc"));
+
+        let err_empty =
+            resolve_real_rustdoc_no_config_with_env(tmp.path(), None, None, &self_exe).unwrap_err();
+        assert!(err_empty.to_string().contains("non-wrapper rustdoc"));
     }
 }

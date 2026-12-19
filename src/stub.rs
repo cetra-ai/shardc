@@ -2032,6 +2032,7 @@ mod tests {
         assert_eq!(parse_pe_exec_stub_bytes(&encoded), Some(meta));
     }
 
+    #[cfg(unix)]
     #[test]
     fn build_script_stub_roundtrip_tamper_and_16k_cap() {
         let dir = TempDir::new().unwrap();

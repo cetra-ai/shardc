@@ -764,10 +764,23 @@ async fn maybe_install_build_script_trampoline(
     };
     let real_sibling_filename = format!("{binary_file_name}.shardc-real");
     let real_path = eligible.binary_path.with_file_name(&real_sibling_filename);
+    let Some(original_real_abs_path) = real_path.to_str().map(str::to_string) else {
+        return;
+    };
+    let Some(host_target_profile_dir) = eligible
+        .host_target_profile_dir
+        .to_str()
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let Some(rustc_sysroot_str) = sysroot.to_str().map(str::to_string) else {
+        return;
+    };
 
     let meta = crate::stub::BuildScriptStubMetadata {
         real_sibling_filename,
-        original_real_abs_path: real_path.to_string_lossy().into_owned(),
+        original_real_abs_path,
         real_binary_digest,
         build_script_compile_digest: eligible.build_script_compile_digest,
         package_sha256: pkg_info.package_sha256,
@@ -776,8 +789,8 @@ async fn maybe_install_build_script_trampoline(
         rustc_release: probed.release,
         rustc_commit_hash: probed.commit_hash,
         host_triple: probed.host_triple,
-        host_target_profile_dir: eligible.host_target_profile_dir.to_string_lossy().into_owned(),
-        rustc_sysroot: Some(sysroot.to_string_lossy().into_owned()),
+        host_target_profile_dir,
+        rustc_sysroot: Some(rustc_sysroot_str),
     };
 
     if let Err(err) = fs::rename(&eligible.binary_path, &real_path) {
