@@ -43,6 +43,7 @@ const BUILD_SCRIPT_COMPILE_DIGEST_DOMAIN: &str = "shardc-build-script-compile-v1
 const TIER1_MANIFEST_KEY_DOMAIN: &str = "shardc-build-script-t1-manifest-v1";
 pub const TIER2_MANIFEST_KEY_DOMAIN: &str = "shardc-build-script-t2-manifest-v1";
 const TIER1_CONCRETE_KEY_DOMAIN: &str = "shardc-build-script-result-v1";
+pub const DIR_LISTING_DIGEST_DOMAIN: &str = "shardc-build-script-dir-listing-v1";
 const DEP_PLACEHOLDER_PREFIX: &[u8] = b"/__shardc__/dep/";
 
 /// Encodes `variant` as prost bytes and zstd-compresses at level 3 (matching
@@ -2345,6 +2346,598 @@ pub fn compute_tier1_concrete_key(
     )
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_blake3_hex(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[2 * i])?;
+        let lo = hex_nibble(bytes[2 * i + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// Computes bounded sorted-names BLAKE3 (`<= 4_096` entries) for `DirListing`.
+/// Returns `Ok(None)` if the directory is missing, not a directory, unreadable
+/// (`NotFound`/`NotADirectory`/`PermissionDenied`), or contains `> 4_096` entries.
+pub fn compute_dir_listing_digest(dir: &Path) -> anyhow::Result<Option<[u8; 32]>> {
+    use crate::client::build_script_observer::MAX_EXTERNAL_DIR_LISTING_ENTRIES;
+
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::NotADirectory
+                    | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if names.len() >= MAX_EXTERNAL_DIR_LISTING_ENTRIES {
+            return Ok(None);
+        }
+        names.push(entry.file_name().as_encoded_bytes().to_vec());
+    }
+
+    names.sort_unstable();
+    let mut hasher = blake3::Hasher::new();
+    hash_str(&mut hasher, DIR_LISTING_DIGEST_DOMAIN);
+    hasher.update(&(names.len() as u64).to_le_bytes());
+    for name in &names {
+        hash_bytes(&mut hasher, name);
+    }
+    Ok(Some(*hasher.finalize().as_bytes()))
+}
+
+fn validate_path_spec_proto(spec: &crate::proto::BuildScriptPathSpec) -> bool {
+    use crate::client::build_script_observer::MAX_TRACEE_PATH_BYTES;
+    use crate::proto::build_script_path_spec::Kind;
+
+    match spec.kind.as_ref() {
+        Some(Kind::AbsolutePath(p)) => {
+            !p.is_empty()
+                && p.starts_with('/')
+                && p.len() <= MAX_TRACEE_PATH_BYTES
+                && !p.contains('\0')
+        }
+        Some(Kind::DepRoot(dr)) => {
+            dr.env_key.starts_with("DEP_")
+                && dr.env_key.len() > "DEP_".len()
+                && dr.env_key.len() <= 256
+                && !dr.env_key.contains(['=', '/', '\0'])
+                && (dr.rel_path.is_empty() || validate_bundle_rel_path(&dr.rel_path).is_ok())
+        }
+        None => false,
+    }
+}
+
+fn validate_external_dep_proto_list(deps: &[crate::proto::BuildScriptExternalDep]) -> bool {
+    use crate::client::build_script_observer::{
+        MAX_EXTERNAL_DIR_LISTINGS, MAX_EXTERNAL_EXISTING_FILES, MAX_EXTERNAL_MISSING_PATHS,
+        MAX_TRACEE_PATH_BYTES,
+    };
+    use crate::proto::build_script_external_dep::Kind;
+
+    let mut existing_count: usize = 0;
+    let mut missing_count: usize = 0;
+    let mut dir_listing_count: usize = 0;
+
+    for dep in deps {
+        match dep.kind.as_ref() {
+            Some(Kind::FileExists(fe)) => {
+                existing_count += 1;
+                if existing_count > MAX_EXTERNAL_EXISTING_FILES {
+                    return false;
+                }
+                let Some(spec) = fe.path_spec.as_ref() else {
+                    return false;
+                };
+                if !validate_path_spec_proto(spec) || fe.blake3_digest.len() != 32 {
+                    return false;
+                }
+            }
+            Some(Kind::DirExists(spec)) => {
+                existing_count += 1;
+                if existing_count > MAX_EXTERNAL_EXISTING_FILES {
+                    return false;
+                }
+                if !validate_path_spec_proto(spec) {
+                    return false;
+                }
+            }
+            Some(Kind::PathMissing(pm)) => {
+                missing_count += 1;
+                if missing_count > MAX_EXTERNAL_MISSING_PATHS {
+                    return false;
+                }
+                let Some(spec) = pm.path_spec.as_ref() else {
+                    return false;
+                };
+                if !validate_path_spec_proto(spec) {
+                    return false;
+                }
+            }
+            Some(Kind::SymlinkTarget(st)) => {
+                existing_count += 1;
+                if existing_count > MAX_EXTERNAL_EXISTING_FILES {
+                    return false;
+                }
+                let Some(spec) = st.path_spec.as_ref() else {
+                    return false;
+                };
+                if !validate_path_spec_proto(spec) {
+                    return false;
+                }
+                if st.target.is_empty()
+                    || st.target.len() > MAX_TRACEE_PATH_BYTES
+                    || st.target.contains('\0')
+                {
+                    return false;
+                }
+            }
+            Some(Kind::PathExecutable(pe)) => {
+                if pe.name.is_empty()
+                    || pe.name.len() > 256
+                    || pe.name == "."
+                    || pe.name == ".."
+                    || pe.name.contains('/')
+                    || pe.name.contains('\0')
+                {
+                    return false;
+                }
+                if pe.resolved_path.is_some() != pe.blake3_digest.is_some() {
+                    return false;
+                }
+                if let (Some(resolved), Some(digest)) = (&pe.resolved_path, &pe.blake3_digest) {
+                    existing_count += 1;
+                    if existing_count > MAX_EXTERNAL_EXISTING_FILES {
+                        return false;
+                    }
+                    if resolved.is_empty()
+                        || !resolved.starts_with('/')
+                        || resolved.len() > MAX_TRACEE_PATH_BYTES
+                        || resolved.contains('\0')
+                        || digest.len() != 32
+                    {
+                        return false;
+                    }
+                } else {
+                    missing_count += 1;
+                    if missing_count > MAX_EXTERNAL_MISSING_PATHS {
+                        return false;
+                    }
+                }
+            }
+            Some(Kind::DirListing(dl)) => {
+                dir_listing_count += 1;
+                if dir_listing_count > MAX_EXTERNAL_DIR_LISTINGS {
+                    return false;
+                }
+                let Some(spec) = dl.path_spec.as_ref() else {
+                    return false;
+                };
+                if !validate_path_spec_proto(spec) || dl.sorted_names_blake3.len() != 32 {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+    }
+
+    true
+}
+
+fn observed_path_spec_to_proto(
+    spec: &crate::client::build_script_observer::ObservedPathSpec,
+) -> Option<crate::proto::BuildScriptPathSpec> {
+    use crate::client::build_script_observer::{MAX_TRACEE_PATH_BYTES, ObservedPathSpec};
+    use crate::proto::{BuildScriptDepRootPath, BuildScriptPathSpec, build_script_path_spec::Kind};
+
+    let proto_spec = match spec {
+        ObservedPathSpec::Absolute(p) => {
+            let s = p.to_str()?;
+            if s.is_empty()
+                || !s.starts_with('/')
+                || s.len() > MAX_TRACEE_PATH_BYTES
+                || s.contains('\0')
+            {
+                return None;
+            }
+            BuildScriptPathSpec {
+                kind: Some(Kind::AbsolutePath(s.to_string())),
+            }
+        }
+        ObservedPathSpec::DepRoot { env_key, rel_path } => BuildScriptPathSpec {
+            kind: Some(Kind::DepRoot(BuildScriptDepRootPath {
+                env_key: env_key.clone(),
+                rel_path: rel_path.clone(),
+            })),
+        },
+    };
+    validate_path_spec_proto(&proto_spec).then_some(proto_spec)
+}
+
+/// Converts M1a's raw post-exit `BTreeSet<RawExternalObs>` into canonically sorted,
+/// server-validatable `Vec<BuildScriptExternalDep>` using ONE batched `backend.hash_files`
+/// call and bounded `compute_dir_listing_digest` (`<= 4_096` entries/dir).
+/// Returns `Ok(None)` (fail-closed, do not cache) if any file vanished (`hash_files` -> `None`),
+/// any path/symlink target is non-UTF-8 or exceeds `4_096` bytes, any `DepRoot` or
+/// `PathExecutable.name` fails server-parity validation, any `DirListing` fails or exceeds
+/// `4_096` entries, or deduplicated counts exceed `MAX_EXTERNAL_*` caps.
+/// (Cross-platform: `RawExternalObs` is unconditional across OSes.)
+pub async fn finalize_observed_external_deps(
+    raw_obs: &BTreeSet<crate::client::build_script_observer::RawExternalObs>,
+    backend: &dyn BuildScriptCacheBackend,
+) -> anyhow::Result<Option<Vec<crate::proto::BuildScriptExternalDep>>> {
+    use crate::client::build_script_observer::{MAX_TRACEE_PATH_BYTES, RawExternalObs};
+    use crate::proto::{
+        BuildScriptDirListing, BuildScriptExternalDep, BuildScriptFileExists,
+        BuildScriptPathExecutable, BuildScriptPathMissing, BuildScriptSymlinkTarget,
+        build_script_external_dep::Kind,
+    };
+
+    let mut unique_paths: Vec<PathBuf> = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    for obs in raw_obs {
+        let maybe_path = match obs {
+            RawExternalObs::FileExists { local_path, .. } => Some(local_path),
+            RawExternalObs::PathExecutable { resolved_path, .. } => resolved_path.as_ref(),
+            RawExternalObs::DirExists { .. }
+            | RawExternalObs::PathMissing { .. }
+            | RawExternalObs::SymlinkTarget { .. }
+            | RawExternalObs::DirListing { .. } => None,
+        };
+        if let Some(p) = maybe_path
+            && seen_paths.insert(p.clone())
+        {
+            unique_paths.push(p.clone());
+        }
+    }
+
+    let mut hashed: HashMap<PathBuf, [u8; 32]> = HashMap::with_capacity(unique_paths.len());
+    if !unique_paths.is_empty() {
+        let hashes = backend.hash_files(&unique_paths).await?;
+        if hashes.len() != unique_paths.len() {
+            return Ok(None);
+        }
+        for (path, opt_hex) in unique_paths.into_iter().zip(hashes.into_iter()) {
+            let Some(hex) = opt_hex else {
+                return Ok(None);
+            };
+            let Some(digest) = decode_blake3_hex(&hex) else {
+                return Ok(None);
+            };
+            hashed.insert(path, digest);
+        }
+    }
+
+    let mut deps: Vec<BuildScriptExternalDep> = Vec::with_capacity(raw_obs.len());
+    for obs in raw_obs {
+        let dep_kind = match obs {
+            RawExternalObs::FileExists { spec, local_path } => {
+                let Some(path_spec) = observed_path_spec_to_proto(spec) else {
+                    return Ok(None);
+                };
+                let Some(&digest) = hashed.get(local_path) else {
+                    return Ok(None);
+                };
+                Kind::FileExists(BuildScriptFileExists {
+                    path_spec: Some(path_spec),
+                    blake3_digest: digest.to_vec(),
+                })
+            }
+            RawExternalObs::DirExists { spec } => {
+                let Some(path_spec) = observed_path_spec_to_proto(spec) else {
+                    return Ok(None);
+                };
+                Kind::DirExists(path_spec)
+            }
+            RawExternalObs::PathMissing {
+                spec,
+                follow_symlinks,
+            } => {
+                let Some(path_spec) = observed_path_spec_to_proto(spec) else {
+                    return Ok(None);
+                };
+                Kind::PathMissing(BuildScriptPathMissing {
+                    path_spec: Some(path_spec),
+                    follow_symlinks: *follow_symlinks,
+                })
+            }
+            RawExternalObs::SymlinkTarget { spec, target } => {
+                let Some(path_spec) = observed_path_spec_to_proto(spec) else {
+                    return Ok(None);
+                };
+                let Some(target_str) = target.to_str() else {
+                    return Ok(None);
+                };
+                if target_str.is_empty()
+                    || target_str.len() > MAX_TRACEE_PATH_BYTES
+                    || target_str.contains('\0')
+                {
+                    return Ok(None);
+                }
+                Kind::SymlinkTarget(BuildScriptSymlinkTarget {
+                    path_spec: Some(path_spec),
+                    target: target_str.to_string(),
+                })
+            }
+            RawExternalObs::PathExecutable {
+                name,
+                resolved_path,
+            } => {
+                let (resolved_str, digest_bytes) = match resolved_path {
+                    Some(p) => {
+                        let Some(s) = p.to_str() else {
+                            return Ok(None);
+                        };
+                        let Some(&digest) = hashed.get(p) else {
+                            return Ok(None);
+                        };
+                        (Some(s.to_string()), Some(digest.to_vec()))
+                    }
+                    None => (None, None),
+                };
+                Kind::PathExecutable(BuildScriptPathExecutable {
+                    name: name.clone(),
+                    resolved_path: resolved_str,
+                    blake3_digest: digest_bytes,
+                })
+            }
+            RawExternalObs::DirListing { spec, local_path } => {
+                let Some(path_spec) = observed_path_spec_to_proto(spec) else {
+                    return Ok(None);
+                };
+                let Ok(Some(digest)) = compute_dir_listing_digest(local_path) else {
+                    return Ok(None);
+                };
+                Kind::DirListing(BuildScriptDirListing {
+                    path_spec: Some(path_spec),
+                    sorted_names_blake3: digest.to_vec(),
+                })
+            }
+        };
+        deps.push(BuildScriptExternalDep {
+            kind: Some(dep_kind),
+        });
+    }
+
+    canonical_sort_external_deps(&mut deps);
+    if !validate_external_dep_proto_list(&deps) {
+        return Ok(None);
+    }
+    Ok(Some(deps))
+}
+
+fn resolve_dep_path(
+    spec: &crate::proto::BuildScriptPathSpec,
+    env: &HashMap<String, String>,
+) -> Option<PathBuf> {
+    match spec.kind.as_ref()? {
+        crate::proto::build_script_path_spec::Kind::AbsolutePath(p) => Some(PathBuf::from(p)),
+        crate::proto::build_script_path_spec::Kind::DepRoot(dr) => {
+            if !dr.rel_path.is_empty() && validate_bundle_rel_path(&dr.rel_path).is_err() {
+                return None;
+            }
+            let val = env.get(&dr.env_key)?;
+            parse_relocatable_dep_root(&dr.env_key, val)?;
+            let joined = if dr.rel_path.is_empty() {
+                PathBuf::from(val)
+            } else {
+                Path::new(val).join(&dr.rel_path)
+            };
+            Some(lexical_normalize(&joined))
+        }
+    }
+}
+
+/// Verifies all `observed_external_deps` of a candidate `Tier2Observed` manifest variant
+/// against the live host filesystem, outer `$PATH`, and relocatable `DEP_*` env vars,
+/// batching file hashes through `backend.hash_files` and memoizing into `hash_memo` across
+/// variants of the same lookup! Validates untrusted proto invariants upfront (returning
+/// `Ok(false)` on any malformed entry or cap overflow). Returns `Ok(true)` iff EVERY
+/// dependency matches.
+pub async fn verify_observed_external_deps(
+    deps: &[crate::proto::BuildScriptExternalDep],
+    env: &HashMap<String, String>,
+    outer_path_entries: &[PathBuf],
+    backend: &dyn BuildScriptCacheBackend,
+    hash_memo: &mut HashMap<PathBuf, Option<[u8; 32]>>,
+) -> anyhow::Result<bool> {
+    use crate::proto::build_script_external_dep::Kind;
+
+    if !validate_external_dep_proto_list(deps) {
+        return Ok(false);
+    }
+
+    let mut pending_hashes: Vec<(PathBuf, [u8; 32])> = Vec::new();
+    for dep in deps {
+        match dep.kind.as_ref() {
+            Some(Kind::FileExists(fe)) => {
+                let Some(spec) = fe.path_spec.as_ref() else {
+                    return Ok(false);
+                };
+                let Some(p) = resolve_dep_path(spec, env) else {
+                    return Ok(false);
+                };
+                let Ok(expected_digest): Result<[u8; 32], _> = fe.blake3_digest.as_slice().try_into()
+                else {
+                    return Ok(false);
+                };
+                if let Some(&cached) = hash_memo.get(&p)
+                    && cached != Some(expected_digest)
+                {
+                    return Ok(false);
+                }
+                pending_hashes.push((p, expected_digest));
+            }
+            Some(Kind::DirExists(spec)) => {
+                let Some(p) = resolve_dep_path(spec, env) else {
+                    return Ok(false);
+                };
+                if !fs::metadata(&p).is_ok_and(|m| m.is_dir()) {
+                    return Ok(false);
+                }
+            }
+            Some(Kind::PathMissing(pm)) => {
+                let Some(spec) = pm.path_spec.as_ref() else {
+                    return Ok(false);
+                };
+                let Some(p) = resolve_dep_path(spec, env) else {
+                    return Ok(false);
+                };
+                let meta_res = if pm.follow_symlinks {
+                    fs::metadata(&p)
+                } else {
+                    fs::symlink_metadata(&p)
+                };
+                match meta_res {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) => {}
+                    _ => return Ok(false),
+                }
+            }
+            Some(Kind::SymlinkTarget(st)) => {
+                let Some(spec) = st.path_spec.as_ref() else {
+                    return Ok(false);
+                };
+                let Some(p) = resolve_dep_path(spec, env) else {
+                    return Ok(false);
+                };
+                if fs::read_link(&p).ok().as_deref() != Some(Path::new(&st.target)) {
+                    return Ok(false);
+                }
+            }
+            Some(Kind::PathExecutable(pe)) => {
+                if outer_path_entries.is_empty() {
+                    return Ok(false);
+                }
+                if let (Some(expected_path), Some(digest_bytes)) =
+                    (&pe.resolved_path, &pe.blake3_digest)
+                {
+                    let mut matched: Option<PathBuf> = None;
+                    for dir in outer_path_entries {
+                        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                            return Ok(false);
+                        }
+                        let cand = lexical_normalize(&dir.join(&pe.name));
+                        if crate::platform::is_executable_file(&cand) {
+                            matched = Some(cand);
+                            break;
+                        }
+                    }
+                    let Some(cand) = matched else {
+                        return Ok(false);
+                    };
+                    if cand != Path::new(expected_path) {
+                        return Ok(false);
+                    }
+                    let Ok(expected_digest): Result<[u8; 32], _> =
+                        digest_bytes.as_slice().try_into()
+                    else {
+                        return Ok(false);
+                    };
+                    if let Some(&cached) = hash_memo.get(&cand)
+                        && cached != Some(expected_digest)
+                    {
+                        return Ok(false);
+                    }
+                    pending_hashes.push((cand, expected_digest));
+                } else {
+                    for dir in outer_path_entries {
+                        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                            return Ok(false);
+                        }
+                        let cand = lexical_normalize(&dir.join(&pe.name));
+                        if crate::platform::is_executable_file(&cand) {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            Some(Kind::DirListing(dl)) => {
+                let Some(spec) = dl.path_spec.as_ref() else {
+                    return Ok(false);
+                };
+                let Some(p) = resolve_dep_path(spec, env) else {
+                    return Ok(false);
+                };
+                if compute_dir_listing_digest(&p)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|d| d.as_slice() != dl.sorted_names_blake3.as_slice())
+                {
+                    return Ok(false);
+                }
+            }
+            None => return Ok(false),
+        }
+    }
+
+    let mut to_hash: Vec<PathBuf> = Vec::new();
+    let mut queued: HashSet<PathBuf> = HashSet::new();
+    for (path, _) in &pending_hashes {
+        if !hash_memo.contains_key(path) && queued.insert(path.clone()) {
+            to_hash.push(path.clone());
+        }
+    }
+
+    if !to_hash.is_empty() {
+        let hashes = backend.hash_files(&to_hash).await?;
+        if hashes.len() != to_hash.len() {
+            return Ok(false);
+        }
+        for (path, opt_hex) in to_hash.into_iter().zip(hashes.into_iter()) {
+            let decoded = opt_hex.as_deref().and_then(decode_blake3_hex);
+            hash_memo.insert(path, decoded);
+        }
+    }
+
+    for (path, expected_digest) in pending_hashes {
+        if hash_memo.get(&path).and_then(|o| *o) != Some(expected_digest) {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
 fn push_unique_path_needle(needles: &mut Vec<Vec<u8>>, seen: &mut HashSet<Vec<u8>>, path: &Path) {
     let lex = lexical_normalize(path);
     let raw_bytes = path.as_os_str().as_encoded_bytes();
@@ -2466,6 +3059,31 @@ fn is_disallowed_tier1_native_artifact(path: &Path, file_name: &str) -> bool {
     is_compiled_native_binary(path)
 }
 
+fn canonicalize_with_nonexistent_tail(path: &Path) -> Option<PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => canonicalize_clean(path).ok(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut cur = path.parent();
+            while let Some(anc) = cur {
+                match fs::symlink_metadata(anc) {
+                    Ok(_) => {
+                        let canon_anc = canonicalize_clean(anc).ok()?;
+                        let tail = path.strip_prefix(anc).ok()?;
+                        return Some(canon_anc.join(tail));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        cur = anc.parent();
+                    }
+                    Err(_) => return None,
+                }
+            }
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_rerun_if_changed_path(
     raw_path_str: &str,
     manifest_dir: &Path,
@@ -2473,6 +3091,8 @@ fn validate_rerun_if_changed_path(
     manifest_canon: Option<&Path>,
     out_lex: &Path,
     out_canon: Option<&Path>,
+    observed_external_deps: &[crate::proto::BuildScriptExternalDep],
+    env: &HashMap<String, String>,
 ) -> bool {
     if raw_path_str.contains('\0') {
         return false;
@@ -2516,41 +3136,99 @@ fn validate_rerun_if_changed_path(
         || manifest_canon.is_some_and(|c| lexical_resolved.starts_with(c))
         || lexical_resolved.starts_with(out_lex)
         || out_canon.is_some_and(|c| lexical_resolved.starts_with(c));
-    if !in_lexical_or_canon_root {
+    if in_lexical_or_canon_root {
+        return match fs::symlink_metadata(&lexical_resolved) {
+            Ok(_) => {
+                let Ok(canon) = canonicalize_clean(&lexical_resolved) else {
+                    return false; // Dangling symlink or canonicalize failure
+                };
+                let in_manifest = manifest_canon.is_some_and(|mc| canon.starts_with(mc));
+                let in_out = out_canon.is_some_and(|oc| canon.starts_with(oc));
+                in_manifest || in_out
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut cur = lexical_resolved.parent();
+                while let Some(anc) = cur {
+                    match fs::symlink_metadata(anc) {
+                        Ok(_) => {
+                            let Ok(canon) = canonicalize_clean(anc) else {
+                                return false;
+                            };
+                            let in_manifest =
+                                manifest_canon.is_some_and(|mc| canon.starts_with(mc));
+                            let in_out = out_canon.is_some_and(|oc| canon.starts_with(oc));
+                            return in_manifest || in_out;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            cur = anc.parent();
+                        }
+                        Err(_) => return false,
+                    }
+                }
+                false
+            }
+            Err(_) => false,
+        };
+    }
+
+    if observed_external_deps.is_empty() {
         return false;
     }
 
-    match fs::symlink_metadata(&lexical_resolved) {
-        Ok(_) => {
-            let Ok(canon) = canonicalize_clean(&lexical_resolved) else {
-                return false; // Dangling symlink or canonicalize failure
-            };
-            let in_manifest = manifest_canon.is_some_and(|mc| canon.starts_with(mc));
-            let in_out = out_canon.is_some_and(|oc| canon.starts_with(oc));
-            in_manifest || in_out
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let mut cur = lexical_resolved.parent();
-            while let Some(anc) = cur {
-                match fs::symlink_metadata(anc) {
-                    Ok(_) => {
-                        let Ok(canon) = canonicalize_clean(anc) else {
-                            return false;
-                        };
-                        let in_manifest = manifest_canon.is_some_and(|mc| canon.starts_with(mc));
-                        let in_out = out_canon.is_some_and(|oc| canon.starts_with(oc));
-                        return in_manifest || in_out;
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        cur = anc.parent();
-                    }
-                    Err(_) => return false,
-                }
-            }
-            false
-        }
-        Err(_) => false,
+    let Some(canon_resolved) = canonicalize_with_nonexistent_tail(&lexical_resolved) else {
+        return false;
+    };
+    if canon_resolved
+        .components()
+        .any(|c| matches!(c, Component::Normal(s) if s == ".git"))
+    {
+        return false;
     }
+
+    let mut tracked_paths: HashSet<PathBuf> = HashSet::new();
+    let mut insert_tracked = |p: &Path| {
+        let lex = lexical_normalize(p);
+        if let Some(canon) = canonicalize_with_nonexistent_tail(&lex) {
+            tracked_paths.insert(canon);
+        }
+        tracked_paths.insert(lex);
+    };
+
+    for dep in observed_external_deps {
+        use crate::proto::build_script_external_dep::Kind;
+        let maybe_path = match dep.kind.as_ref() {
+            Some(Kind::FileExists(fe)) => fe
+                .path_spec
+                .as_ref()
+                .filter(|s| validate_path_spec_proto(s))
+                .and_then(|s| resolve_dep_path(s, env)),
+            Some(Kind::DirExists(spec)) => Some(spec)
+                .filter(|s| validate_path_spec_proto(s))
+                .and_then(|s| resolve_dep_path(s, env)),
+            Some(Kind::PathMissing(pm)) => pm
+                .path_spec
+                .as_ref()
+                .filter(|s| validate_path_spec_proto(s))
+                .and_then(|s| resolve_dep_path(s, env)),
+            Some(Kind::SymlinkTarget(st)) => st
+                .path_spec
+                .as_ref()
+                .filter(|s| validate_path_spec_proto(s))
+                .and_then(|s| resolve_dep_path(s, env)),
+            Some(Kind::DirListing(dl)) => dl
+                .path_spec
+                .as_ref()
+                .filter(|s| validate_path_spec_proto(s))
+                .and_then(|s| resolve_dep_path(s, env)),
+            Some(Kind::PathExecutable(pe)) => pe.resolved_path.as_deref().map(PathBuf::from),
+            None => None,
+        };
+        if let Some(p) = maybe_path {
+            insert_tracked(&p);
+        }
+    }
+
+    tracked_paths.contains(&lexical_resolved) || tracked_paths.contains(&canon_resolved)
 }
 
 /// Captures, canonicalizes, leak-scans, and zstd-packs a Tier 1 `OUT_DIR` + stdio run.
@@ -2616,6 +3294,8 @@ pub fn capture_tier1_build_script_result(
                 manifest_canon.as_deref(),
                 &out_lex,
                 out_canon.as_deref(),
+                &[],
+                env,
             ) {
                 return Ok(CaptureTier1Outcome::Disqualified(
                     "invalid_rerun_if_changed",
@@ -6970,5 +7650,692 @@ fn main() {
             ));
         }
         assert_eq!(keys.len(), 7);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_deps_finalize_and_verify_all_6_kinds_and_dep_root_empty_rel_path() {
+        use crate::client::build_script_observer::{
+            MAX_EXTERNAL_DIR_LISTINGS, MAX_EXTERNAL_DIR_LISTING_ENTRIES, ObservedPathSpec,
+            RawExternalObs,
+        };
+        use crate::client::daemon::{BuildScriptHitSource, BuildScriptTelemetryEvent};
+        use crate::proto::{
+            BuildScriptDepRootPath, BuildScriptExternalDep, BuildScriptPathMissing,
+            BuildScriptPathSpec, build_script_external_dep::Kind,
+            build_script_path_spec::Kind as PathSpecKind,
+        };
+        use std::sync::Mutex;
+
+        struct HashCountingBackend {
+            calls: Mutex<Vec<Vec<PathBuf>>>,
+        }
+
+        impl HashCountingBackend {
+            fn new() -> Self {
+                Self {
+                    calls: Mutex::new(Vec::new()),
+                }
+            }
+            fn take_calls(&self) -> Vec<Vec<PathBuf>> {
+                std::mem::take(&mut *self.calls.lock().unwrap())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl BuildScriptCacheBackend for HashCountingBackend {
+            async fn lookup_manifest(
+                &self,
+                _tier1_manifest_key: &str,
+            ) -> anyhow::Result<ManifestLookupResult> {
+                unreachable!()
+            }
+            async fn fetch_result(
+                &self,
+                _cache_epoch: &str,
+                _concrete_key: &str,
+            ) -> anyhow::Result<
+                Option<(
+                    crate::proto::BuildScriptResult,
+                    Vec<u8>,
+                    BuildScriptHitSource,
+                )>,
+            > {
+                unreachable!()
+            }
+            async fn publish(
+                &self,
+                _cache_epoch: &str,
+                _manifest_key: &str,
+                _variant_zstd: Vec<u8>,
+                _concrete_key: &str,
+                _result: crate::proto::BuildScriptResult,
+                _zstd_tree_bytes: Vec<u8>,
+            ) -> anyhow::Result<(bool, bool)> {
+                unreachable!()
+            }
+            async fn record_event(&self, _event: BuildScriptTelemetryEvent) {}
+            async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
+                self.calls.lock().unwrap().push(paths.to_vec());
+                Ok(paths
+                    .iter()
+                    .map(|p| {
+                        fs::read(p)
+                            .ok()
+                            .map(|b| blake3::hash(&b).to_hex().to_string())
+                    })
+                    .collect())
+            }
+            async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>> {
+                Ok(None)
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let ext_dir = root.join("ext");
+        let list_dir = root.join("list_dir");
+        let path_dir1 = root.join("bin1");
+        let path_dir2 = root.join("bin2");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::create_dir_all(&list_dir).unwrap();
+        fs::create_dir_all(&path_dir1).unwrap();
+        fs::create_dir_all(&path_dir2).unwrap();
+
+        let ext_header = ext_dir.join("foo.h");
+        fs::write(&ext_header, b"#define FOO 1\n").unwrap();
+        fs::write(list_dir.join("a.xml"), b"<a/>").unwrap();
+        fs::write(list_dir.join("b.xml"), b"<b/>").unwrap();
+
+        let sym_rel = ext_dir.join("sym_rel");
+        let sym_abs = ext_dir.join("sym_abs");
+        let sym_dangling = ext_dir.join("sym_dangling");
+        std::os::unix::fs::symlink("foo.h", &sym_rel).unwrap();
+        std::os::unix::fs::symlink(&ext_header, &sym_abs).unwrap();
+        std::os::unix::fs::symlink(ext_dir.join("does_not_exist"), &sym_dangling).unwrap();
+
+        let tool_bin = path_dir2.join("my-tool");
+        fs::write(&tool_bin, b"#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&tool_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // DEP_* roots across Cargo build/ and registry/src/
+        let dep_build_v1 = root.join("target/debug/build/libfoo-0123456789abcdef/out/include");
+        fs::create_dir_all(&dep_build_v1).unwrap();
+        let dep_header_v1 = dep_build_v1.join("bar.h");
+        fs::write(&dep_header_v1, b"#define BAR 1\n").unwrap();
+
+        // DEP_* root itself as a symlink (rel_path == "")
+        let dep_sym_root_v1 = root.join("target/debug/build/libsym-0123456789abcdef/out/sym_root");
+        fs::create_dir_all(dep_sym_root_v1.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&dep_build_v1, &dep_sym_root_v1).unwrap();
+
+        let missing_path = ext_dir.join("missing.h");
+
+        let mut raw_obs = BTreeSet::new();
+        raw_obs.insert(RawExternalObs::FileExists {
+            spec: ObservedPathSpec::Absolute(ext_header.clone()),
+            local_path: ext_header.clone(),
+        });
+        raw_obs.insert(RawExternalObs::FileExists {
+            spec: ObservedPathSpec::DepRoot {
+                env_key: "DEP_FOO_INCLUDE".to_string(),
+                rel_path: "bar.h".to_string(),
+            },
+            local_path: dep_header_v1.clone(),
+        });
+        raw_obs.insert(RawExternalObs::DirExists {
+            spec: ObservedPathSpec::DepRoot {
+                env_key: "DEP_FOO_INCLUDE".to_string(),
+                rel_path: String::new(),
+            },
+        });
+        raw_obs.insert(RawExternalObs::SymlinkTarget {
+            spec: ObservedPathSpec::DepRoot {
+                env_key: "DEP_SYM_ROOT".to_string(),
+                rel_path: String::new(),
+            },
+            target: dep_build_v1.clone(),
+        });
+        raw_obs.insert(RawExternalObs::PathMissing {
+            spec: ObservedPathSpec::Absolute(missing_path.clone()),
+            follow_symlinks: false,
+        });
+        raw_obs.insert(RawExternalObs::PathMissing {
+            spec: ObservedPathSpec::Absolute(sym_dangling.clone()),
+            follow_symlinks: true,
+        });
+        raw_obs.insert(RawExternalObs::SymlinkTarget {
+            spec: ObservedPathSpec::Absolute(sym_rel.clone()),
+            target: PathBuf::from("foo.h"),
+        });
+        raw_obs.insert(RawExternalObs::SymlinkTarget {
+            spec: ObservedPathSpec::Absolute(sym_abs.clone()),
+            target: ext_header.clone(),
+        });
+        raw_obs.insert(RawExternalObs::PathExecutable {
+            name: "my-tool".to_string(),
+            resolved_path: Some(tool_bin.clone()),
+        });
+        raw_obs.insert(RawExternalObs::PathExecutable {
+            name: "absent-tool".to_string(),
+            resolved_path: None,
+        });
+        raw_obs.insert(RawExternalObs::DirListing {
+            spec: ObservedPathSpec::Absolute(list_dir.clone()),
+            local_path: list_dir.clone(),
+        });
+
+        let backend = HashCountingBackend::new();
+        let finalized = finalize_observed_external_deps(&raw_obs, &backend)
+            .await
+            .unwrap()
+            .expect("all observations should finalize");
+        // ONE batched hash_files call for the 3 unique existing files.
+        let calls = backend.take_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].len(), 3);
+
+        let mut env = HashMap::new();
+        env.insert(
+            "DEP_FOO_INCLUDE".to_string(),
+            dep_build_v1.to_string_lossy().into_owned(),
+        );
+        // Trailing slash on DEP_* with rel_path == "" must still normalize for read_link & memo.
+        env.insert(
+            "DEP_SYM_ROOT".to_string(),
+            format!("{}/", dep_sym_root_v1.display()),
+        );
+        let outer_path = vec![path_dir1.clone(), path_dir2.clone()];
+        let mut memo = HashMap::new();
+
+        assert!(
+            verify_observed_external_deps(&finalized, &env, &outer_path, &backend, &mut memo)
+                .await
+                .unwrap()
+        );
+        assert_eq!(backend.take_calls().len(), 1);
+
+        // Second verify with populated hash_memo performs 0 hash_files RPCs!
+        assert!(
+            verify_observed_external_deps(&finalized, &env, &outer_path, &backend, &mut memo)
+                .await
+                .unwrap()
+        );
+        assert_eq!(backend.take_calls().len(), 0);
+
+        // Relocate DEP_FOO_INCLUDE to both a new build/ hash and a registry/src/ tree!
+        let dep_build_v2 = root.join("target/debug/build/libfoo-fedcba9876543210/out/include");
+        fs::create_dir_all(&dep_build_v2).unwrap();
+        fs::write(dep_build_v2.join("bar.h"), b"#define BAR 1\n").unwrap();
+        let mut env_relocated = env.clone();
+        env_relocated.insert(
+            "DEP_FOO_INCLUDE".to_string(),
+            dep_build_v2.to_string_lossy().into_owned(),
+        );
+        assert!(
+            verify_observed_external_deps(
+                &finalized,
+                &env_relocated,
+                &outer_path,
+                &backend,
+                &mut memo
+            )
+            .await
+            .unwrap()
+        );
+
+        let dep_reg = root.join("cargo_home/registry/src/index.crates.io-1234/libfoo-1.2.3/include");
+        fs::create_dir_all(&dep_reg).unwrap();
+        fs::write(dep_reg.join("bar.h"), b"#define BAR 1\n").unwrap();
+        env_relocated.insert(
+            "DEP_FOO_INCLUDE".to_string(),
+            dep_reg.to_string_lossy().into_owned(),
+        );
+        assert!(
+            verify_observed_external_deps(
+                &finalized,
+                &env_relocated,
+                &outer_path,
+                &backend,
+                &mut memo
+            )
+            .await
+            .unwrap()
+        );
+
+        // PathMissing follow_symlinks = false on dangling symlink must NOT match!
+        let dangling_nofollow = vec![BuildScriptExternalDep {
+            kind: Some(Kind::PathMissing(BuildScriptPathMissing {
+                path_spec: Some(BuildScriptPathSpec {
+                    kind: Some(PathSpecKind::AbsolutePath(
+                        sym_dangling.to_string_lossy().into_owned(),
+                    )),
+                }),
+                follow_symlinks: false,
+            })),
+        }];
+        assert!(
+            !verify_observed_external_deps(
+                &dangling_nofollow,
+                &env,
+                &outer_path,
+                &backend,
+                &mut memo
+            )
+            .await
+            .unwrap()
+        );
+
+        // FileExists content change causes miss.
+        fs::write(&ext_header, b"#define FOO 2\n").unwrap();
+        memo.clear();
+        assert!(
+            !verify_observed_external_deps(&finalized, &env, &outer_path, &backend, &mut memo)
+                .await
+                .unwrap()
+        );
+        fs::write(&ext_header, b"#define FOO 1\n").unwrap();
+        memo.clear();
+        assert!(
+            verify_observed_external_deps(&finalized, &env, &outer_path, &backend, &mut memo)
+                .await
+                .unwrap()
+        );
+
+        // DirExists fails when directory is missing.
+        let temp_dir_obs = root.join("temp_dir_obs");
+        fs::create_dir_all(&temp_dir_obs).unwrap();
+        let dir_only_dep = vec![BuildScriptExternalDep {
+            kind: Some(Kind::DirExists(BuildScriptPathSpec {
+                kind: Some(PathSpecKind::AbsolutePath(
+                    temp_dir_obs.to_string_lossy().into_owned(),
+                )),
+            })),
+        }];
+        assert!(
+            verify_observed_external_deps(&dir_only_dep, &env, &outer_path, &backend, &mut memo)
+                .await
+                .unwrap()
+        );
+        fs::remove_dir(&temp_dir_obs).unwrap();
+        assert!(
+            !verify_observed_external_deps(&dir_only_dep, &env, &outer_path, &backend, &mut memo)
+                .await
+                .unwrap()
+        );
+
+        // PathMissing misses when missing path is created.
+        fs::write(&missing_path, b"created").unwrap();
+        assert!(
+            !verify_observed_external_deps(&finalized, &env, &outer_path, &backend, &mut memo)
+                .await
+                .unwrap()
+        );
+        fs::remove_file(&missing_path).unwrap();
+
+        // SymlinkTarget retargeting causes miss.
+        fs::remove_file(&sym_rel).unwrap();
+        std::os::unix::fs::symlink("other.h", &sym_rel).unwrap();
+        assert!(
+            !verify_observed_external_deps(&finalized, &env, &outer_path, &backend, &mut memo)
+                .await
+                .unwrap()
+        );
+        fs::remove_file(&sym_rel).unwrap();
+        std::os::unix::fs::symlink("foo.h", &sym_rel).unwrap();
+
+        // DirListing file added causes miss; missing dir causes miss.
+        fs::write(list_dir.join("c.xml"), b"<c/>").unwrap();
+        assert!(
+            !verify_observed_external_deps(&finalized, &env, &outer_path, &backend, &mut memo)
+                .await
+                .unwrap()
+        );
+        fs::remove_file(list_dir.join("c.xml")).unwrap();
+        assert!(
+            verify_observed_external_deps(&finalized, &env, &outer_path, &backend, &mut memo)
+                .await
+                .unwrap()
+        );
+
+        // PathExecutable shadowing by earlier $PATH dir, appearing negative tool, empty/relative $PATH.
+        let shadow_tool = path_dir1.join("my-tool");
+        fs::write(&shadow_tool, b"#!/bin/sh\necho shadow\n").unwrap();
+        fs::set_permissions(&shadow_tool, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !verify_observed_external_deps(&finalized, &env, &outer_path, &backend, &mut memo)
+                .await
+                .unwrap()
+        );
+        fs::remove_file(&shadow_tool).unwrap();
+
+        let appeared_tool = path_dir1.join("absent-tool");
+        fs::write(&appeared_tool, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&appeared_tool, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !verify_observed_external_deps(&finalized, &env, &outer_path, &backend, &mut memo)
+                .await
+                .unwrap()
+        );
+        fs::remove_file(&appeared_tool).unwrap();
+
+        assert!(
+            !verify_observed_external_deps(&finalized, &env, &[], &backend, &mut memo)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !verify_observed_external_deps(
+                &finalized,
+                &env,
+                &[PathBuf::from("relative_bin"), path_dir2.clone()],
+                &backend,
+                &mut memo,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !verify_observed_external_deps(
+                &finalized,
+                &env,
+                &[path_dir1.clone(), path_dir2.clone(), PathBuf::new()],
+                &backend,
+                &mut memo,
+            )
+            .await
+            .unwrap()
+        );
+
+        // Memoization of None for missing file in FileExists.
+        let vanished = ext_dir.join("vanished.h");
+        let missing_file_dep = vec![BuildScriptExternalDep {
+            kind: Some(Kind::FileExists(crate::proto::BuildScriptFileExists {
+                path_spec: Some(BuildScriptPathSpec {
+                    kind: Some(PathSpecKind::AbsolutePath(
+                        vanished.to_string_lossy().into_owned(),
+                    )),
+                }),
+                blake3_digest: vec![0xaa; 32],
+            })),
+        }];
+        backend.take_calls();
+        assert!(
+            !verify_observed_external_deps(&missing_file_dep, &env, &outer_path, &backend, &mut memo)
+                .await
+                .unwrap()
+        );
+        assert_eq!(backend.take_calls().len(), 1);
+        assert!(
+            !verify_observed_external_deps(&missing_file_dep, &env, &outer_path, &backend, &mut memo)
+                .await
+                .unwrap()
+        );
+        assert_eq!(backend.take_calls().len(), 0);
+
+        // Finalize fail-closed when observed file vanished before post-exit hashing.
+        let mut vanished_obs = BTreeSet::new();
+        vanished_obs.insert(RawExternalObs::FileExists {
+            spec: ObservedPathSpec::Absolute(vanished.clone()),
+            local_path: vanished,
+        });
+        assert!(
+            finalize_observed_external_deps(&vanished_obs, &backend)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // DirListing > 4_096 entries fails closed in both compute_dir_listing_digest and finalize.
+        let big_dir = root.join("big_dir");
+        fs::create_dir_all(&big_dir).unwrap();
+        for i in 0..=MAX_EXTERNAL_DIR_LISTING_ENTRIES {
+            fs::write(big_dir.join(format!("f_{i:04}")), b"").unwrap();
+        }
+        assert!(compute_dir_listing_digest(&big_dir).unwrap().is_none());
+        let mut big_dir_obs = BTreeSet::new();
+        big_dir_obs.insert(RawExternalObs::DirListing {
+            spec: ObservedPathSpec::Absolute(big_dir.clone()),
+            local_path: big_dir,
+        });
+        assert!(
+            finalize_observed_external_deps(&big_dir_obs, &backend)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Missing dir returns Ok(None) in compute_dir_listing_digest and Ok(false) in verify.
+        let missing_dir = root.join("no_such_dir");
+        assert!(compute_dir_listing_digest(&missing_dir).unwrap().is_none());
+        let missing_dir_listing = vec![BuildScriptExternalDep {
+            kind: Some(Kind::DirListing(crate::proto::BuildScriptDirListing {
+                path_spec: Some(BuildScriptPathSpec {
+                    kind: Some(PathSpecKind::AbsolutePath(
+                        missing_dir.to_string_lossy().into_owned(),
+                    )),
+                }),
+                sorted_names_blake3: vec![0x11; 32],
+            })),
+        }];
+        assert!(
+            !verify_observed_external_deps(
+                &missing_dir_listing,
+                &env,
+                &outer_path,
+                &backend,
+                &mut memo
+            )
+            .await
+            .unwrap()
+        );
+
+        // > 128 DirListing cap fails closed in finalize and verify.
+        let mut over_cap_obs = BTreeSet::new();
+        let mut over_cap_proto = Vec::new();
+        for i in 0..=MAX_EXTERNAL_DIR_LISTINGS {
+            let sub = root.join(format!("cap_dir_{i}"));
+            fs::create_dir_all(&sub).unwrap();
+            over_cap_obs.insert(RawExternalObs::DirListing {
+                spec: ObservedPathSpec::Absolute(sub.clone()),
+                local_path: sub.clone(),
+            });
+            over_cap_proto.push(BuildScriptExternalDep {
+                kind: Some(Kind::DirListing(crate::proto::BuildScriptDirListing {
+                    path_spec: Some(BuildScriptPathSpec {
+                        kind: Some(PathSpecKind::AbsolutePath(
+                            sub.to_string_lossy().into_owned(),
+                        )),
+                    }),
+                    sorted_names_blake3: vec![0x22; 32],
+                })),
+            });
+        }
+        assert!(
+            finalize_observed_external_deps(&over_cap_obs, &backend)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !verify_observed_external_deps(&over_cap_proto, &env, &outer_path, &backend, &mut memo)
+                .await
+                .unwrap()
+        );
+
+        // Untrusted proto injection: DepRoot { rel_path: "/etc/passwd" } or "../secret" -> Ok(false).
+        for bad_rel in ["/etc/passwd", "../secret"] {
+            let injected = vec![BuildScriptExternalDep {
+                kind: Some(Kind::DirExists(BuildScriptPathSpec {
+                    kind: Some(PathSpecKind::DepRoot(BuildScriptDepRootPath {
+                        env_key: "DEP_FOO_INCLUDE".to_string(),
+                        rel_path: bad_rel.to_string(),
+                    })),
+                })),
+            }];
+            assert!(
+                !verify_observed_external_deps(&injected, &env, &outer_path, &backend, &mut memo)
+                    .await
+                    .unwrap(),
+                "expected untrusted rel_path {bad_rel:?} to be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rerun_if_changed_tier2_accepts_tracked_external_and_symlinked_dep_root_and_rejects_untracked_or_git()
+    {
+        use crate::proto::{
+            BuildScriptDepRootPath, BuildScriptExternalDep, BuildScriptFileExists,
+            BuildScriptPathExecutable, BuildScriptPathMissing, BuildScriptPathSpec,
+            build_script_external_dep::Kind, build_script_path_spec::Kind as PathSpecKind,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let manifest_dir = root.join("crate");
+        let out_dir = root.join("out");
+        fs::create_dir_all(&manifest_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(manifest_dir.join("build.rs"), "fn main() {}\n").unwrap();
+
+        let real_ext = root.join("real_ext");
+        let sym_ext = root.join("sym_ext");
+        fs::create_dir_all(&real_ext).unwrap();
+        std::os::unix::fs::symlink(&real_ext, &sym_ext).unwrap();
+        let ext_header_real = real_ext.join("header.h");
+        let ext_header_sym = sym_ext.join("header.h");
+        let untracked_header = real_ext.join("untracked.h");
+        fs::write(&ext_header_real, b"// h").unwrap();
+        fs::write(&untracked_header, b"// u").unwrap();
+
+        let tool_path = root.join("usr_bin/pkg-config");
+        fs::create_dir_all(tool_path.parent().unwrap()).unwrap();
+        fs::write(&tool_path, b"#!/bin/sh\n").unwrap();
+
+        // Symlinked DEP_* root: sym_dep/.../build/foo-01234567/include -> real_dep/...
+        let real_dep_inc = root.join("real_dep/build/foo-01234567/include");
+        let sym_dep_parent = root.join("sym_dep/build/foo-01234567");
+        let sym_dep_inc = sym_dep_parent.join("include");
+        fs::create_dir_all(&real_dep_inc).unwrap();
+        fs::create_dir_all(&sym_dep_parent).unwrap();
+        std::os::unix::fs::symlink(&real_dep_inc, &sym_dep_inc).unwrap();
+        fs::write(real_dep_inc.join("a.h"), b"// a").unwrap();
+
+        // Symlink outside .git pointing to .git/HEAD
+        let git_dir = root.join("repo/.git");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        let link_to_git = real_ext.join("sneaky_head");
+        std::os::unix::fs::symlink(git_dir.join("HEAD"), &link_to_git).unwrap();
+
+        let missing_sym_path = sym_ext.join("absent/sub.h");
+        let missing_real_path = real_ext.join("absent/sub.h");
+
+        let mut env = HashMap::new();
+        env.insert(
+            "DEP_FOO_INCLUDE".to_string(),
+            format!("{}/", sym_dep_inc.display()),
+        );
+
+        let deps = vec![
+            BuildScriptExternalDep {
+                kind: Some(Kind::FileExists(BuildScriptFileExists {
+                    path_spec: Some(BuildScriptPathSpec {
+                        kind: Some(PathSpecKind::AbsolutePath(
+                            ext_header_sym.to_string_lossy().into_owned(),
+                        )),
+                    }),
+                    blake3_digest: vec![0x11; 32],
+                })),
+            },
+            BuildScriptExternalDep {
+                kind: Some(Kind::PathExecutable(BuildScriptPathExecutable {
+                    name: "pkg-config".to_string(),
+                    resolved_path: Some(tool_path.to_string_lossy().into_owned()),
+                    blake3_digest: Some(vec![0x22; 32]),
+                })),
+            },
+            BuildScriptExternalDep {
+                kind: Some(Kind::FileExists(BuildScriptFileExists {
+                    path_spec: Some(BuildScriptPathSpec {
+                        kind: Some(PathSpecKind::DepRoot(BuildScriptDepRootPath {
+                            env_key: "DEP_FOO_INCLUDE".to_string(),
+                            rel_path: "a.h".to_string(),
+                        })),
+                    }),
+                    blake3_digest: vec![0x33; 32],
+                })),
+            },
+            BuildScriptExternalDep {
+                kind: Some(Kind::DirExists(BuildScriptPathSpec {
+                    kind: Some(PathSpecKind::DepRoot(BuildScriptDepRootPath {
+                        env_key: "DEP_FOO_INCLUDE".to_string(),
+                        rel_path: String::new(),
+                    })),
+                })),
+            },
+            BuildScriptExternalDep {
+                kind: Some(Kind::PathMissing(BuildScriptPathMissing {
+                    path_spec: Some(BuildScriptPathSpec {
+                        kind: Some(PathSpecKind::AbsolutePath(
+                            missing_sym_path.to_string_lossy().into_owned(),
+                        )),
+                    }),
+                    follow_symlinks: true,
+                })),
+            },
+            // Even if sneaky_head somehow appeared in deps, canonical .git check must reject it!
+            BuildScriptExternalDep {
+                kind: Some(Kind::FileExists(BuildScriptFileExists {
+                    path_spec: Some(BuildScriptPathSpec {
+                        kind: Some(PathSpecKind::AbsolutePath(
+                            link_to_git.to_string_lossy().into_owned(),
+                        )),
+                    }),
+                    blake3_digest: vec![0x44; 32],
+                })),
+            },
+        ];
+
+        let manifest_lex = lexical_normalize(&manifest_dir);
+        let manifest_canon = canonicalize_clean(&manifest_dir).ok();
+        let out_lex = lexical_normalize(&out_dir);
+        let out_canon = canonicalize_clean(&out_dir).ok();
+
+        let check = |raw: &str, ext: &[BuildScriptExternalDep]| {
+            validate_rerun_if_changed_path(
+                raw,
+                &manifest_dir,
+                &manifest_lex,
+                manifest_canon.as_deref(),
+                &out_lex,
+                out_canon.as_deref(),
+                ext,
+                &env,
+            )
+        };
+
+        // Manifest-internal path still passes when external deps are non-empty.
+        assert!(check("build.rs", &deps));
+        // Tracked external header accepted via BOTH lexical symlink path and canonical path.
+        assert!(check(&ext_header_sym.to_string_lossy(), &deps));
+        assert!(check(&ext_header_real.to_string_lossy(), &deps));
+        // Rejected when observed_external_deps is empty (Tier 1).
+        assert!(!check(&ext_header_sym.to_string_lossy(), &[]));
+        // PathExecutable resolved_path accepted.
+        assert!(check(&tool_path.to_string_lossy(), &deps));
+        // Symlinked DEP_FOO_INCLUDE/a.h and DEP_FOO_INCLUDE root accepted via both lexical and canonical paths.
+        assert!(check(&sym_dep_inc.join("a.h").to_string_lossy(), &deps));
+        assert!(check(&real_dep_inc.join("a.h").to_string_lossy(), &deps));
+        assert!(check(&sym_dep_inc.to_string_lossy(), &deps));
+        assert!(check(&real_dep_inc.to_string_lossy(), &deps));
+        // Tracked nonexistent external path accepted via both lexical and canonical paths.
+        assert!(check(&missing_sym_path.to_string_lossy(), &deps));
+        assert!(check(&missing_real_path.to_string_lossy(), &deps));
+        // Untracked external path rejected.
+        assert!(!check(&untracked_header.to_string_lossy(), &deps));
+        // Symlink to .git/HEAD rejected.
+        assert!(!check(&link_to_git.to_string_lossy(), &deps));
     }
 }
