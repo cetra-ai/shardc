@@ -56,6 +56,9 @@ jobs:
           toolchain::tests
           cas::tests
           stub::tests
+          client::hydrate::pe_stub_discovery_tests
+          client::exec_stub::tests
+          client::wrap::exec_stub_target_tests
           tree_bundle::tests
           elf::tests
 

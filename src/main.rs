@@ -47,6 +47,13 @@ fn run() -> anyhow::Result<i32> {
     if invoked_exec_stub {
         return shardc::client::exec_stub::run_exec_stub_cli(&raw_os_args);
     }
+    #[cfg(windows)]
+    if raw_os_args
+        .get(1)
+        .is_some_and(|a| a == std::ffi::OsStr::new(shardc::stub::PE_EXEC_STUB_INTERNAL_SUBCOMMAND))
+    {
+        return shardc::client::exec_stub::run_exec_stub_cli(&raw_os_args[1..]);
+    }
 
     let raw_args: Vec<String> = std::env::args().collect();
     let wrapper_mode_env = std::env::var("SHARDC_WRAPPER_MODE").ok().as_deref() == Some("1");

@@ -56,8 +56,8 @@ use crate::proto::{
     MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, execute_event,
 };
 use crate::stub::{
-    ExecStubMetadata, StubArtifactKind, StubMetadata, is_exec_stub_eligible_output,
-    is_stub_eligible_output, write_exec_stub_atomic, write_stub_atomic,
+    ExecStubMetadata, ExecStubTarget, StubArtifactKind, StubMetadata, is_exec_stub_eligible_output,
+    is_stub_eligible_output, write_exec_stub_atomic, write_pe_exec_stub_atomic, write_stub_atomic,
 };
 use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
 
@@ -522,7 +522,7 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
     pipelined_emitted: Option<&EmittedPipelinedMetadata>,
     stream_stdio: bool,
     emit_stubs: bool,
-    exec_stub_target: Option<(&Path, &str)>,
+    exec_stub_target: Option<ExecStubTarget<'_>>,
     is_proc_macro_crate: bool,
     reject_manifest_path_env_dep: bool,
     reject_canonical_src_path_leak: bool,
@@ -575,7 +575,7 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
                 artifact_kind: StubArtifactKind::from_path(&rel_path),
                 linked_glibc,
             })
-        } else if let Some((_shebang, coord_url)) = exec_stub_target
+        } else if let Some(target) = exec_stub_target
             && is_exec_stub_eligible_output(&output.rel_path, output.is_executable)
         {
             CasStore::validate_digest(&output.digest)
@@ -583,7 +583,7 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
             StagedContent::ExecStub(ExecStubMetadata {
                 digest: output.digest.clone(),
                 size_bytes: output.size_bytes,
-                coordinator_url: coord_url.to_string(),
+                coordinator_url: target.coordinator_url().to_string(),
             })
         } else if let Some(raw) = output_blobs.get(&output.digest) {
             if raw.len() as u64 != output.size_bytes {
@@ -730,9 +730,22 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
                 write_stub_atomic(&dest, meta).map_err(MaterializeError::Other)?;
             }
             StagedContent::ExecStub(meta) => {
-                let (shebang, _) = exec_stub_target
+                let target = exec_stub_target
                     .expect("ExecStub content requires exec_stub_target");
-                write_exec_stub_atomic(&dest, shebang, meta).map_err(MaterializeError::Other)?;
+                match target {
+                    ExecStubTarget::UnixShebang { shebang, .. } => {
+                        write_exec_stub_atomic(&dest, shebang, meta)
+                            .map_err(MaterializeError::Other)?;
+                    }
+                    ExecStubTarget::WindowsPe {
+                        trampoline,
+                        target_hint,
+                        ..
+                    } => {
+                        write_pe_exec_stub_atomic(&dest, trampoline, meta, target_hint)
+                            .map_err(MaterializeError::Other)?;
+                    }
+                }
             }
             StagedContent::Real {
                 data,
@@ -1036,7 +1049,7 @@ pub(crate) fn try_finalize_remote(
     pipelined_emitted: Option<&EmittedPipelinedMetadata>,
     stream_stdio: bool,
     emit_stubs: bool,
-    exec_stub_target: Option<(&Path, &str)>,
+    exec_stub_target: Option<ExecStubTarget<'_>>,
     is_proc_macro_crate: bool,
     is_test_crate: bool,
     reject_manifest_path_env_dep: bool,

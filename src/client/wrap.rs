@@ -534,7 +534,8 @@ fn should_omit_output_blobs(
 }
 
 /// Returns whether a daemon-executed remote-linked binary should emit a lazy
-/// `SHARDC_EXEC_STUB_V1` executable stub instead of downloading the linked binary eagerly.
+/// executable stub (`SHARDC_EXEC_STUB_V1` on Unix or `SHARDC_PE_STUB_V1` on Windows)
+/// instead of downloading the linked binary eagerly.
 fn should_stub_linked_binary(
     thin_target_enabled: bool,
     mode: crate::config::ThinBinariesMode,
@@ -545,11 +546,16 @@ fn should_stub_linked_binary(
     thin_target_hydrate_crates: &[String],
 ) -> bool {
     use crate::config::ThinBinariesMode;
-    if cfg!(windows)
+    let host_target_compatible = if cfg!(windows) {
+        crate::toolchain::is_windows_msvc_target(target_triple)
+            && crate::stub::EMBEDDED_PE_TRAMPOLINE.is_some()
+    } else {
+        !target_triple.contains("-windows-")
+    };
+    if !host_target_compatible
         || !thin_target_enabled
         || no_cache
         || mode == ThinBinariesMode::Off
-        || target_triple.contains("-windows-")
         || crate::toolchain::is_self_contained_wasm_target(target_triple)
     {
         return false;
@@ -568,6 +574,7 @@ fn should_stub_linked_binary(
     !crate_matches_hydrate_list(crate_name, thin_target_hydrate_crates)
 }
 
+#[cfg(not(windows))]
 fn resolve_exec_stub_shebang_path(config: &Config) -> Option<PathBuf> {
     let coordinator_url = config.client.coordinator_url.as_str();
     if coordinator_url.is_empty()
@@ -650,6 +657,89 @@ fn resolve_exec_stub_shebang_path(config: &Config) -> Option<PathBuf> {
         return None;
     }
     Some(link_path)
+}
+
+enum OwnedExecStubTarget {
+    #[cfg(not(windows))]
+    UnixShebang {
+        shebang: PathBuf,
+        coordinator_url: String,
+    },
+    #[cfg(windows)]
+    WindowsPe {
+        trampoline: &'static [u8],
+        coordinator_url: String,
+        target_hint: Option<String>,
+    },
+}
+
+impl OwnedExecStubTarget {
+    fn as_target(&self) -> crate::stub::ExecStubTarget<'_> {
+        match self {
+            #[cfg(not(windows))]
+            Self::UnixShebang {
+                shebang,
+                coordinator_url,
+            } => crate::stub::ExecStubTarget::UnixShebang {
+                shebang: shebang.as_path(),
+                coordinator_url: coordinator_url.as_str(),
+            },
+            #[cfg(windows)]
+            Self::WindowsPe {
+                trampoline,
+                coordinator_url,
+                target_hint,
+            } => crate::stub::ExecStubTarget::WindowsPe {
+                trampoline,
+                coordinator_url: coordinator_url.as_str(),
+                target_hint: target_hint.as_deref(),
+            },
+        }
+    }
+}
+
+fn resolve_exec_stub_target(config: &Config, target_triple: &str) -> Option<OwnedExecStubTarget> {
+    #[cfg(windows)]
+    {
+        let coordinator_url = config.client.coordinator_url.as_str();
+        if !crate::stub::is_valid_exec_stub_coordinator_url(coordinator_url) {
+            tracing::debug!(
+                coordinator_url = %coordinator_url,
+                "coordinator_url is empty or contains whitespace/control chars for SHARDC_PE_STUB_V1; falling back to eager binary"
+            );
+            return None;
+        }
+        let trampoline = crate::stub::EMBEDDED_PE_TRAMPOLINE?;
+        let worst_case_meta = crate::stub::ExecStubMetadata {
+            digest: "0".repeat(64),
+            size_bytes: u64::MAX,
+            coordinator_url: coordinator_url.to_string(),
+        };
+        if let Err(err) = crate::stub::encode_pe_exec_stub_bytes(
+            trampoline,
+            &worst_case_meta,
+            Some(target_triple),
+        ) {
+            tracing::debug!(
+                error = %err,
+                "worst-case SHARDC_PE_STUB_V1 size or metadata invalid; falling back to eager binary"
+            );
+            return None;
+        }
+        Some(OwnedExecStubTarget::WindowsPe {
+            trampoline,
+            coordinator_url: coordinator_url.to_string(),
+            target_hint: Some(target_triple.to_string()),
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target_triple;
+        resolve_exec_stub_shebang_path(config).map(|shebang| OwnedExecStubTarget::UnixShebang {
+            shebang,
+            coordinator_url: config.client.coordinator_url.clone(),
+        })
+    }
 }
 
 pub async fn run_wrap_with_env(
@@ -2542,7 +2632,7 @@ async fn run_wrap_traced(
         classified.crate_name.as_deref(),
         &config.client.thin_target_hydrate_crates,
     );
-    let exec_stub_shebang = if daemon.is_some()
+    let owned_exec_stub_target = if daemon.is_some()
         && should_stub_linked_binary(
             thin_target_enabled,
             config.client.thin_binaries,
@@ -2552,14 +2642,14 @@ async fn run_wrap_traced(
             classified.crate_name.as_deref(),
             &config.client.thin_target_hydrate_crates,
         ) {
-        resolve_exec_stub_shebang_path(config)
+        resolve_exec_stub_target(config, &target_triple)
     } else {
         None
     };
-    let exec_stub_target = exec_stub_shebang
-        .as_deref()
-        .map(|p| (p, config.client.coordinator_url.as_str()));
-    let omit_output_blobs = emit_stubs || exec_stub_shebang.is_some();
+    let exec_stub_target = owned_exec_stub_target
+        .as_ref()
+        .map(OwnedExecStubTarget::as_target);
+    let omit_output_blobs = emit_stubs || exec_stub_target.is_some();
     let link_mode = match selected_link_mode {
         Some(mode) => mode as i32,
         None if is_remote_link => LinkMode::WorkerNativeLibc as i32,
@@ -8459,6 +8549,251 @@ async fn try_client_assembler_sharding(
                 }));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod exec_stub_target_tests {
+    use super::*;
+    use crate::client::remote_exec::materialize_remote_outputs_with_cas_pins;
+    use crate::config::ThinBinariesMode;
+    use crate::proto::{ActionResult, OutputFile};
+    use crate::stub::{ExecStubTarget, has_pe_exec_stub_magic_file, read_exec_stub_file};
+    use tempfile::TempDir;
+
+    #[test]
+    fn should_stub_linked_binary_respects_windows_pe_opt_in_and_unix_host_rules() {
+        let win_msvc = "x86_64-pc-windows-msvc";
+        let linux = "x86_64-unknown-linux-gnu";
+        let wasm = "wasm32-unknown-unknown";
+        let hydrate = vec!["pinned-app".to_string()];
+
+        let expected_win =
+            cfg!(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"));
+        let expected_unix = cfg!(not(windows));
+
+        assert_eq!(
+            should_stub_linked_binary(
+                true,
+                ThinBinariesMode::Tests,
+                RemoteLinkKind::Test,
+                win_msvc,
+                false,
+                Some("it_test"),
+                &hydrate,
+            ),
+            expected_win
+        );
+        assert_eq!(
+            should_stub_linked_binary(
+                true,
+                ThinBinariesMode::All,
+                RemoteLinkKind::Bin,
+                win_msvc,
+                false,
+                Some("my_bin"),
+                &hydrate,
+            ),
+            expected_win
+        );
+        assert!(!should_stub_linked_binary(
+            true,
+            ThinBinariesMode::Tests,
+            RemoteLinkKind::Bin,
+            win_msvc,
+            false,
+            Some("my_bin"),
+            &[],
+        ));
+        assert!(!should_stub_linked_binary(
+            true,
+            ThinBinariesMode::All,
+            RemoteLinkKind::Cdylib,
+            win_msvc,
+            false,
+            Some("my_dll"),
+            &[],
+        ));
+        assert!(!should_stub_linked_binary(
+            true,
+            ThinBinariesMode::All,
+            RemoteLinkKind::ProcMacro,
+            win_msvc,
+            false,
+            Some("my_macro"),
+            &[],
+        ));
+        assert!(!should_stub_linked_binary(
+            true,
+            ThinBinariesMode::All,
+            RemoteLinkKind::Bin,
+            win_msvc,
+            false,
+            Some("build_script_build"),
+            &[],
+        ));
+        assert!(!should_stub_linked_binary(
+            true,
+            ThinBinariesMode::All,
+            RemoteLinkKind::Bin,
+            win_msvc,
+            false,
+            Some("pinned_app"),
+            &hydrate,
+        ));
+        assert!(!should_stub_linked_binary(
+            true,
+            ThinBinariesMode::Off,
+            RemoteLinkKind::Test,
+            win_msvc,
+            false,
+            Some("it_test"),
+            &[],
+        ));
+
+        assert_eq!(
+            should_stub_linked_binary(
+                true,
+                ThinBinariesMode::Tests,
+                RemoteLinkKind::Test,
+                linux,
+                false,
+                Some("it_test"),
+                &[],
+            ),
+            expected_unix
+        );
+        assert_eq!(
+            should_stub_linked_binary(
+                true,
+                ThinBinariesMode::All,
+                RemoteLinkKind::Bin,
+                linux,
+                false,
+                Some("my_bin"),
+                &[],
+            ),
+            expected_unix
+        );
+        assert!(!should_stub_linked_binary(
+            true,
+            ThinBinariesMode::All,
+            RemoteLinkKind::Bin,
+            wasm,
+            false,
+            Some("my_bin"),
+            &[],
+        ));
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.data_dir = Some(tmp.path().to_path_buf());
+        config.client.coordinator_url = "http://127.0.0.1:8080/with space".to_string();
+        assert!(resolve_exec_stub_target(&config, win_msvc).is_none());
+
+        config.client.coordinator_url = "http://127.0.0.1:19999".to_string();
+        let resolved = resolve_exec_stub_target(&config, if cfg!(windows) { win_msvc } else { linux })
+            .expect("valid config should resolve exec stub target");
+        assert_eq!(resolved.as_target().coordinator_url(), "http://127.0.0.1:19999");
+    }
+
+    #[test]
+    fn materialize_remote_outputs_with_cas_pins_writes_windows_pe_exec_stub() {
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("target/debug");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+
+        let mut trampoline = vec![0u8; 128];
+        trampoline[0..2].copy_from_slice(b"MZ");
+
+        let exe_digest = blake3::hash(b"remote-linked-pe-exe").to_hex().to_string();
+        let dll_bytes = b"MZ-simulated-dll-bytes".to_vec();
+        let dll_digest = blake3::hash(&dll_bytes).to_hex().to_string();
+
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "my_app.exe".to_string(),
+                    digest: exe_digest.clone(),
+                    size_bytes: 4096,
+                    is_executable: true,
+                },
+                OutputFile {
+                    rel_path: "deps/helper.dll".to_string(),
+                    digest: dll_digest.clone(),
+                    size_bytes: dll_bytes.len() as u64,
+                    is_executable: true,
+                },
+            ],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let mut output_blobs = HashMap::new();
+        output_blobs.insert(dll_digest, dll_bytes.clone());
+
+        let mapping = PathMapping {
+            src_root,
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+
+        let out = materialize_remote_outputs_with_cas_pins(
+            &result,
+            &output_blobs,
+            &HashMap::new(),
+            &HashSet::new(),
+            &mapping,
+            &HashMap::new(),
+            &dag_store,
+            &[],
+            None,
+            false,
+            false,
+            Some(ExecStubTarget::WindowsPe {
+                trampoline: &trampoline,
+                coordinator_url: "http://127.0.0.1:19999",
+                target_hint: Some("x86_64-pc-windows-msvc"),
+            }),
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("PE exec-stub materialization should succeed"));
+        assert_eq!(out.exit_code, 0);
+
+        let exe_dest = emit_root.join("my_app.exe");
+        assert!(has_pe_exec_stub_magic_file(&exe_dest));
+        let parsed = read_exec_stub_file(&exe_dest)
+            .unwrap()
+            .expect("materialized .exe should parse as SHARDC_PE_STUB_V1");
+        assert_eq!(parsed.digest, exe_digest);
+        assert_eq!(parsed.size_bytes, 4096);
+        assert_eq!(parsed.coordinator_url, "http://127.0.0.1:19999");
+
+        let dll_dest = emit_root.join("deps/helper.dll");
+        assert_eq!(fs::read(&dll_dest).unwrap(), dll_bytes);
+        assert!(!has_pe_exec_stub_magic_file(&dll_dest));
     }
 }
 
