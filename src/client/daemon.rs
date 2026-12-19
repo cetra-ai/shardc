@@ -547,6 +547,8 @@ pub enum DaemonRequest {
         #[serde(default)]
         require_darwin_lld: bool,
         #[serde(default)]
+        require_msvc_lld: bool,
+        #[serde(default)]
         require_darwin_dsymutil: bool,
         #[serde(default)]
         require_self_contained_linking: bool,
@@ -879,6 +881,8 @@ pub enum DaemonResponse {
         has_sysroot_lld_worker: bool,
         #[serde(default)]
         has_darwin_lld_worker: bool,
+        #[serde(default)]
+        has_msvc_lld_worker: bool,
         #[serde(default)]
         has_darwin_dsymutil_worker: bool,
         #[serde(default)]
@@ -1499,6 +1503,7 @@ pub struct ClusterCapabilities {
     pub has_native_linking_worker: bool,
     pub has_sysroot_lld_worker: bool,
     pub has_darwin_lld_worker: bool,
+    pub has_msvc_lld_worker: bool,
     pub has_darwin_dsymutil_worker: bool,
     pub min_native_linking_glibc: Option<(u32, u32)>,
     pub has_manifest_dir_mount_worker: bool,
@@ -1527,6 +1532,12 @@ impl ClusterCapabilities {
                 && w.toolchains
                     .iter()
                     .any(|tc| tc.supports_darwin_lld_linking)
+        });
+        let has_msvc_lld_worker = status.workers.iter().any(|w| {
+            w.supports_tree_bundles
+                && w.toolchains
+                    .iter()
+                    .any(|tc| tc.supports_msvc_lld_linking)
         });
         let has_darwin_dsymutil_worker = status.workers.iter().any(|w| {
             w.supports_tree_bundles
@@ -1581,6 +1592,7 @@ impl ClusterCapabilities {
             has_native_linking_worker,
             has_sysroot_lld_worker,
             has_darwin_lld_worker,
+            has_msvc_lld_worker,
             has_darwin_dsymutil_worker,
             min_native_linking_glibc,
             has_manifest_dir_mount_worker,
@@ -1791,6 +1803,8 @@ impl ClusterHostSnapshot {
                 }
                 let require_darwin_lld =
                     crate::toolchain::is_darwin_target(&req.target_triple);
+                let require_msvc_lld =
+                    crate::toolchain::is_windows_msvc_target(&req.target_triple);
                 w.toolchains.iter().any(|tc| {
                     tc.commit_hash != "unknown"
                         && tc.rustc_release == req.rustc_release
@@ -1801,6 +1815,8 @@ impl ClusterHostSnapshot {
                         && (parsed_link_mode != crate::proto::LinkMode::ClientVirtualSysroot
                             || if require_darwin_lld {
                                 tc.supports_darwin_lld_linking
+                            } else if require_msvc_lld {
+                                tc.supports_msvc_lld_linking
                             } else {
                                 tc.supports_sysroot_lld_linking
                             })
@@ -4678,12 +4694,15 @@ impl DaemonState {
         }
         tokio::spawn(async move {
             let is_darwin = crate::toolchain::is_darwin_target(&target_triple);
+            let is_msvc = crate::toolchain::is_windows_msvc_target(&target_triple);
             let has_sysroot_lld = state
                 .resolve_cluster_host_snapshot(&coordinator_url)
                 .await
                 .is_some_and(|s| {
                     if is_darwin {
                         s.capabilities.has_darwin_lld_worker
+                    } else if is_msvc {
+                        s.capabilities.has_msvc_lld_worker
                     } else {
                         s.capabilities.has_sysroot_lld_worker
                     }
@@ -4849,7 +4868,10 @@ impl DaemonState {
         let darwin_ok = cfg!(target_os = "macos")
             && exec_req.target_triple == "aarch64-apple-darwin"
             && snap.capabilities.has_darwin_lld_worker;
-        if linux_ok || darwin_ok {
+        let windows_ok = cfg!(target_os = "windows")
+            && exec_req.target_triple == "x86_64-pc-windows-msvc"
+            && snap.capabilities.has_msvc_lld_worker;
+        if linux_ok || darwin_ok || windows_ok {
             DaemonState::spawn_sysroot_prewarm(
                 Arc::clone(state),
                 coordinator_url.to_string(),
@@ -5203,6 +5225,7 @@ async fn run_single_verify_pass(
 fn should_prewarm_sysroot_for_host(host_os: &str, target_triple: &str) -> bool {
     (host_os == "linux" && target_triple.contains("-linux-gnu"))
         || (host_os == "macos" && target_triple == "aarch64-apple-darwin")
+        || (host_os == "windows" && target_triple == "x86_64-pc-windows-msvc")
 }
 
 struct ConnGuard {
@@ -6680,6 +6703,7 @@ async fn handle_connection_with_guard(
             llvm_version,
             target_triple,
             require_darwin_lld,
+            require_msvc_lld,
             require_darwin_dsymutil,
             require_self_contained_linking,
             require_clippy,
@@ -6696,6 +6720,7 @@ async fn handle_connection_with_guard(
                     &llvm_version,
                     &target_triple,
                     require_darwin_lld,
+                    require_msvc_lld,
                     require_darwin_dsymutil,
                     require_self_contained_linking,
                     require_clippy,
@@ -6772,6 +6797,7 @@ async fn handle_connection_with_guard(
                     has_native_linking_worker: caps.has_native_linking_worker,
                     has_sysroot_lld_worker: caps.has_sysroot_lld_worker,
                     has_darwin_lld_worker: caps.has_darwin_lld_worker,
+                    has_msvc_lld_worker: caps.has_msvc_lld_worker,
                     has_darwin_dsymutil_worker: caps.has_darwin_dsymutil_worker,
                     min_native_linking_glibc: caps.min_native_linking_glibc,
                     has_manifest_dir_mount_worker: caps.has_manifest_dir_mount_worker,
@@ -8592,7 +8618,9 @@ pub fn linked_glibc_compatible_for_request(
             (Some(built), Some(max_g)) if (built.major, built.minor) <= (max_g.major, max_g.minor)
         ),
         Ok(crate::proto::LinkMode::ClientVirtualSysroot) => {
-            if crate::toolchain::is_darwin_target(&req.target_triple) {
+            if crate::toolchain::is_darwin_target(&req.target_triple)
+                || crate::toolchain::is_windows_msvc_target(&req.target_triple)
+            {
                 req.client_glibc.is_none() && result.linked_glibc.is_none()
             } else {
                 matches!(
@@ -14951,6 +14979,7 @@ impl DaemonClient {
             false,
             false,
             false,
+            false,
         )
         .await
     }
@@ -14964,6 +14993,7 @@ impl DaemonClient {
         llvm_version: &str,
         target_triple: &str,
         require_darwin_lld: bool,
+        require_msvc_lld: bool,
         require_darwin_dsymutil: bool,
         require_self_contained_linking: bool,
         require_clippy: bool,
@@ -14986,6 +15016,7 @@ impl DaemonClient {
                 llvm_version: llvm_version.to_string(),
                 target_triple: target_triple.to_string(),
                 require_darwin_lld,
+                require_msvc_lld,
                 require_darwin_dsymutil,
                 require_self_contained_linking,
                 require_clippy,
@@ -15116,6 +15147,7 @@ impl DaemonClient {
                 has_native_linking_worker,
                 has_sysroot_lld_worker,
                 has_darwin_lld_worker,
+                has_msvc_lld_worker,
                 has_darwin_dsymutil_worker,
                 min_native_linking_glibc,
                 has_manifest_dir_mount_worker,
@@ -15137,6 +15169,7 @@ impl DaemonClient {
                     has_native_linking_worker,
                     has_sysroot_lld_worker,
                     has_darwin_lld_worker,
+                    has_msvc_lld_worker,
                     has_darwin_dsymutil_worker,
                     min_native_linking_glibc,
                     has_manifest_dir_mount_worker,
@@ -20383,6 +20416,7 @@ esac
                 has_native_linking_worker: false,
                 has_sysroot_lld_worker: false,
                 has_darwin_lld_worker: false,
+                has_msvc_lld_worker: false,
                 has_darwin_dsymutil_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
@@ -20415,6 +20449,7 @@ esac
                 has_native_linking_worker: false,
                 has_sysroot_lld_worker: false,
                 has_darwin_lld_worker: false,
+                has_msvc_lld_worker: false,
                 has_darwin_dsymutil_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
@@ -23458,6 +23493,7 @@ esac
                 has_native_linking_worker: false,
                 has_sysroot_lld_worker: false,
                 has_darwin_lld_worker: false,
+                has_msvc_lld_worker: false,
                 has_darwin_dsymutil_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
@@ -23580,6 +23616,7 @@ esac
                 has_native_linking_worker: true,
                 has_sysroot_lld_worker: true,
                 has_darwin_lld_worker: false,
+                has_msvc_lld_worker: false,
                 has_darwin_dsymutil_worker: false,
                 min_native_linking_glibc: Some((2, 35)),
                 has_manifest_dir_mount_worker: false,
@@ -23723,6 +23760,7 @@ esac
                 has_native_linking_worker: true,
                 has_sysroot_lld_worker: true,
                 has_darwin_lld_worker: false,
+                has_msvc_lld_worker: false,
                 has_darwin_dsymutil_worker: false,
                 min_native_linking_glibc: Some((2, 35)),
                 has_manifest_dir_mount_worker: false,
@@ -23752,6 +23790,7 @@ esac
                 has_native_linking_worker: false,
                 has_sysroot_lld_worker: false,
                 has_darwin_lld_worker: false,
+                has_msvc_lld_worker: false,
                 has_darwin_dsymutil_worker: false,
                 min_native_linking_glibc: None,
                 has_manifest_dir_mount_worker: false,
@@ -24198,6 +24237,47 @@ esac
         ));
         assert!(linked_glibc_compatible_for_request(
             &linux_req,
+            &make_res(Some(g235))
+        ));
+    }
+
+    #[test]
+    fn linked_glibc_compatible_allows_none_for_windows_msvc_sysroot() {
+        let g235 = GlibcVersion {
+            major: 2,
+            minor: 35,
+        };
+        let make_res = |linked_glibc: Option<GlibcVersion>| ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: Vec::new(),
+            linked_glibc,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+
+        let mut win_req = make_client_test_request("1.99.1", false);
+        win_req.target_triple = "x86_64-pc-windows-msvc".to_string();
+        win_req.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        win_req.client_glibc = None;
+        assert!(linked_glibc_compatible_for_request(
+            &win_req,
+            &make_res(None)
+        ));
+        assert!(!linked_glibc_compatible_for_request(
+            &win_req,
+            &make_res(Some(g235))
+        ));
+        win_req.client_glibc = Some(g235);
+        assert!(!linked_glibc_compatible_for_request(
+            &win_req,
+            &make_res(None)
+        ));
+        assert!(!linked_glibc_compatible_for_request(
+            &win_req,
             &make_res(Some(g235))
         ));
     }
@@ -33455,6 +33535,119 @@ esac
         ));
     }
 
+    #[test]
+    fn daemon_windows_should_prewarm_sysroot_for_host_gates_os_and_target() {
+        assert!(should_prewarm_sysroot_for_host(
+            "windows",
+            "x86_64-pc-windows-msvc"
+        ));
+        assert!(!should_prewarm_sysroot_for_host(
+            "linux",
+            "x86_64-pc-windows-msvc"
+        ));
+        assert!(!should_prewarm_sysroot_for_host(
+            "windows",
+            "aarch64-pc-windows-msvc"
+        ));
+        assert!(!should_prewarm_sysroot_for_host(
+            "windows",
+            "x86_64-unknown-linux-gnu"
+        ));
+    }
+
+    #[test]
+    fn cluster_capabilities_propagates_has_msvc_lld_worker_and_filters_best_speed() {
+        use crate::proto::{ClusterStatus, ToolchainInfo, WorkerSummary};
+
+        let make_tc = |gnu_lld: bool, msvc_lld: bool| ToolchainInfo {
+            rustc_release: "1.99.1".to_string(),
+            commit_hash: "deadbeef".to_string(),
+            commit_date: "2026-11-01".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "23.1.5".to_string(),
+            target_triples: vec![
+                "x86_64-unknown-linux-gnu".to_string(),
+                "x86_64-pc-windows-msvc".to_string(),
+            ],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: gnu_lld,
+            supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: msvc_lld,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            clippy_supported: false,
+            rustdoc_supported: false,
+        };
+
+        let make_worker =
+            |id: &str, speed: f64, tree_bundles: bool, gnu_lld: bool, msvc_lld: bool| {
+                WorkerSummary {
+                    worker_id: id.to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    active_jobs: 0,
+                    toolchains: vec![make_tc(gnu_lld, msvc_lld)],
+                    glibc_version: None,
+                    speed_score: speed,
+                    auto_install_toolchains: false,
+                    last_heartbeat_ms_ago: 0,
+                    rtt_ms: 1.0,
+                    supports_tree_bundles: tree_bundles,
+                    supports_native_linking: false,
+                    supports_manifest_dir_mount: false,
+                    supports_out_dir_mount: false,
+                    supports_workspace_layout: false,
+                    supports_ws_manifest: false,
+                    supports_real_ws_manifest: false,
+                    supports_self_contained_linking: false,
+                    clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
+                }
+            };
+
+        let no_bundle_status = ClusterStatus {
+            workers: vec![make_worker("w-no-bundle", 9.0, false, false, true)],
+            ..Default::default()
+        };
+        let caps_no_bundle = ClusterCapabilities::from_status(&no_bundle_status);
+        assert!(!caps_no_bundle.has_msvc_lld_worker);
+
+        let gnu_only_status = ClusterStatus {
+            workers: vec![make_worker("w-gnu", 9.0, true, true, false)],
+            ..Default::default()
+        };
+        let caps_gnu = ClusterCapabilities::from_status(&gnu_only_status);
+        assert!(!caps_gnu.has_msvc_lld_worker);
+        assert!(caps_gnu.has_sysroot_lld_worker);
+
+        let mixed_status = ClusterStatus {
+            workers: vec![
+                make_worker("w-gnu-fast", 10.0, true, true, false),
+                make_worker("w-msvc-slow", 4.5, true, false, true),
+            ],
+            ..Default::default()
+        };
+        let caps_mixed = ClusterCapabilities::from_status(&mixed_status);
+        assert!(caps_mixed.has_msvc_lld_worker);
+        assert!(caps_mixed.has_sysroot_lld_worker);
+
+        let snap = ClusterHostSnapshot::from_status(&mixed_status);
+        let mut msvc_req = make_client_test_request("1.99.1", false);
+        msvc_req.rustc_commit_hash = "deadbeef".to_string();
+        msvc_req.llvm_version = "23.1.5".to_string();
+        msvc_req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        msvc_req.target_triple = "x86_64-pc-windows-msvc".to_string();
+        msvc_req.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        assert_eq!(
+            snap.best_eligible_worker_speed(&msvc_req, None, false),
+            Some(4.5)
+        );
+    }
+
     #[tokio::test]
     async fn daemon_darwin_two_mount_sysroot_rpc_caches_metadata_and_ext_blobs() {
         use crate::client::sysroot::{
@@ -33822,6 +34015,7 @@ esac
                 false,
                 false,
                 false,
+                false,
             )
             .await
             .unwrap()
@@ -33840,6 +34034,7 @@ esac
                 "22.1",
                 "aarch64-apple-darwin",
                 true,
+                false,
                 false,
                 false,
                 false,

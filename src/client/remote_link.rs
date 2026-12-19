@@ -180,6 +180,7 @@ impl SysrootManifestDigests {
 /// - Linux glibc: native `target == host`, `client_glibc.is_some()`, non-musl Linux.
 /// - Apple Silicon macOS: native `aarch64-apple-darwin`, only `bin`/`--test` (NOT `proc-macro` or `cdylib`),
 ///   and either `debuginfo_enabled == false` OR (`split_debuginfo != Some("off")` && `has_darwin_dsymutil_worker`).
+/// - Windows MSVC: native `x86_64-pc-windows-msvc`, only `bin`/`--test`/`cdylib` (NOT `proc-macro`).
 /// - Self-contained wasm (`wasm32-unknown-unknown`): only `bin`/`cdylib` from any host (no glibc needed).
 pub(crate) fn is_remote_link_target_eligible(
     host_triple: &str,
@@ -202,6 +203,18 @@ pub(crate) fn is_remote_link_target_eligible(
         }
         if debuginfo_enabled && (split_debuginfo == Some("off") || !has_darwin_dsymutil_worker) {
             return Err("darwin_debuginfo_local_link");
+        }
+        return Ok(());
+    }
+    if crate::toolchain::is_windows_msvc_target(target_triple) {
+        if target_triple != "x86_64-pc-windows-msvc" || host_triple != "x86_64-pc-windows-msvc" {
+            return Err("ineligible_remote_link_target");
+        }
+        if !matches!(
+            remote_link_kind,
+            RemoteLinkKind::Bin | RemoteLinkKind::Test | RemoteLinkKind::Cdylib
+        ) {
+            return Err("ineligible_remote_link_target");
         }
         return Ok(());
     }
@@ -246,15 +259,18 @@ pub(crate) fn should_prepare_base_sysroot(
         return false;
     }
     let is_darwin = crate::toolchain::is_darwin_target(target_triple);
+    let is_msvc = crate::toolchain::is_windows_msvc_target(target_triple);
     let has_lld = if is_darwin {
         caps.has_darwin_lld_worker
+    } else if is_msvc {
+        caps.has_msvc_lld_worker
     } else {
         caps.has_sysroot_lld_worker
     };
     if !caps.has_tree_bundle_worker || !has_lld {
         return false;
     }
-    if is_darwin {
+    if is_darwin || is_msvc {
         return !is_proc_macro;
     }
     client_glibc.is_some()
@@ -278,13 +294,16 @@ pub(crate) fn select_remote_link_mode(
             .then_some(LinkMode::SelfContained);
     }
     let is_darwin = crate::toolchain::is_darwin_target(target_triple);
+    let is_msvc = crate::toolchain::is_windows_msvc_target(target_triple);
     let has_lld = if is_darwin {
         caps.has_darwin_lld_worker
+    } else if is_msvc {
+        caps.has_msvc_lld_worker
     } else {
         caps.has_sysroot_lld_worker
     };
     let sysroot_compatible = caps.has_tree_bundle_worker && has_lld && has_base_sysroot;
-    if is_darwin {
+    if is_darwin || is_msvc {
         return (!is_proc_macro && sysroot_compatible).then_some(LinkMode::ClientVirtualSysroot);
     }
     if requires_virtual_sysroot {
@@ -328,7 +347,9 @@ pub(crate) fn should_prepare_base_sysroot_opt(
             requires_virtual_sysroot,
         ),
         None => {
-            if crate::toolchain::is_darwin_target(target_triple) {
+            if crate::toolchain::is_darwin_target(target_triple)
+                || crate::toolchain::is_windows_msvc_target(target_triple)
+            {
                 !is_proc_macro
             } else {
                 client_glibc.is_some()
@@ -359,10 +380,14 @@ pub(crate) fn select_remote_link_mode_opt(
                 return (!is_proc_macro && !requires_virtual_sysroot)
                     .then_some(LinkMode::SelfContained);
             }
-            let is_darwin = crate::toolchain::is_darwin_target(target_triple);
-            if has_base_sysroot && (is_darwin || client_glibc.is_some()) && (!is_darwin || !is_proc_macro) {
+            let is_virtual_only = crate::toolchain::is_darwin_target(target_triple)
+                || crate::toolchain::is_windows_msvc_target(target_triple);
+            if has_base_sysroot
+                && (is_virtual_only || client_glibc.is_some())
+                && (!is_virtual_only || !is_proc_macro)
+            {
                 Some(LinkMode::ClientVirtualSysroot)
-            } else if !is_darwin && !requires_virtual_sysroot && client_glibc.is_some() {
+            } else if !is_virtual_only && !requires_virtual_sysroot && client_glibc.is_some() {
                 Some(LinkMode::WorkerNativeLibc)
             } else {
                 None

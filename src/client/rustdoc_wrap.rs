@@ -11,9 +11,10 @@ use tempfile::NamedTempFile;
 
 use crate::client::classify::{
     ClassifiedRemote, CrateTimeKind, DirectExtern, RemoteLinkKind, SearchDir,
-    apply_remote_link_codegen_action, check_codegen_value, expand_response_files,
-    intern_search_dir, lexical_normalize, maybe_update_debuginfo, maybe_update_opt_level,
-    maybe_update_split_debuginfo, push_remap_for_root, strip_indices_and_remap, take_eq_or_next,
+    TargetLinkArgValidator, apply_remote_link_codegen_action, check_codegen_value,
+    expand_response_files, intern_search_dir, lexical_normalize, maybe_update_debuginfo,
+    maybe_update_opt_level, maybe_update_split_debuginfo, push_remap_for_root,
+    strip_indices_and_remap, take_eq_or_next,
 };
 use crate::client::collect::{
     CollectOptions, WorkspaceRootManifest, append_in_target_native_so_stubs_daemon,
@@ -326,6 +327,9 @@ pub(crate) fn classify_rustdoc_test_args(
     };
 
     let effective_target = pre_target_triple.as_deref().unwrap_or(host_triple);
+    if crate::toolchain::is_windows_msvc_target(effective_target) {
+        return RustdocClassification::LocalOnly("windows_rustdoc_local");
+    }
     if let Err(reason) = is_remote_link_target_eligible(
         host_triple,
         effective_target,
@@ -749,7 +753,11 @@ pub(crate) fn classify_rustdoc_test_args(
                 &mut remote_link_disqualified,
                 &mut remote_link_strip_indices,
                 &mut remote_link_value_replacements,
-                is_darwin.then_some(&mut darwin_link_arg_validator),
+                if is_darwin {
+                    TargetLinkArgValidator::Darwin(&mut darwin_link_arg_validator)
+                } else {
+                    TargetLinkArgValidator::Default
+                },
                 false,
             );
             normalized_args.push(arg.clone());
@@ -1731,6 +1739,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                 &toolchain.llvm_version,
                 effective_target,
                 true,  // require_darwin_lld
+                false, // require_msvc_lld
                 false, // require_darwin_dsymutil
                 false, // require_self_contained_linking
                 false, // require_clippy
@@ -3593,5 +3602,51 @@ mod tests {
                 &[s("-C"), s("split-debuginfo=off")]
             );
         }
+    }
+
+    #[test]
+    fn classify_rustdoc_windows_msvc_returns_local_only_windows_rustdoc_local() {
+        let dir = TempDir::new().unwrap();
+        let mdir = dir.path();
+        let args = vec![s("--edition"), s("2024"), s("--test"), s("src/lib.rs")];
+        assert!(matches!(
+            classify_rustdoc_test_args(
+                &args,
+                mdir,
+                Some(mdir),
+                None,
+                None,
+                &[],
+                "x86_64-pc-windows-msvc",
+                "1.99.1",
+                None,
+                false,
+            ),
+            RustdocClassification::LocalOnly("windows_rustdoc_local")
+        ));
+
+        let cross_args = vec![
+            s("--edition"),
+            s("2024"),
+            s("--test"),
+            s("--target"),
+            s("x86_64-pc-windows-msvc"),
+            s("src/lib.rs"),
+        ];
+        assert!(matches!(
+            classify_rustdoc_test_args(
+                &cross_args,
+                mdir,
+                Some(mdir),
+                None,
+                None,
+                &[],
+                "x86_64-unknown-linux-gnu",
+                "1.99.1",
+                linux_glibc(),
+                false,
+            ),
+            RustdocClassification::LocalOnly("windows_rustdoc_local")
+        ));
     }
 }

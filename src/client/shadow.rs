@@ -39,8 +39,11 @@ pub struct ShadowSubstitutionEntry {
 /// proc-macros and cross-compiling for `target_triple`. When `require_darwin_lld` is true,
 /// restricts eligible workers to toolchains that ALSO advertise `supports_darwin_lld_linking`
 /// (used when a Darwin `bin`/`--test` crate both uses proc-macros and links remotely). When
-/// `require_darwin_dsymutil` is true, also restricts eligible workers to those advertising
-/// `supports_darwin_dsymutil` (used when Darwin debug linking requires `.dSYM`).
+/// `require_msvc_lld` is true, restricts eligible workers to toolchains that ALSO advertise
+/// `supports_msvc_lld_linking` (used when a Windows MSVC `bin`/`--test`/`cdylib` crate both uses
+/// proc-macros and links remotely). When `require_darwin_dsymutil` is true, also restricts eligible
+/// workers to those advertising `supports_darwin_dsymutil` (used when Darwin debug linking requires
+/// `.dSYM`).
 /// When `require_self_contained_linking` is true, restricts eligible workers to those
 /// advertising `supports_self_contained_linking` (used for remote `wasm32-unknown-unknown` links).
 /// When `require_clippy` is true, restricts eligible toolchains to those advertising `clippy_supported`.
@@ -54,6 +57,7 @@ pub fn select_shadow_worker_host_for_link(
     llvm_version: &str,
     target_triple: &str,
     require_darwin_lld: bool,
+    require_msvc_lld: bool,
     require_darwin_dsymutil: bool,
     require_self_contained_linking: bool,
     require_clippy: bool,
@@ -88,6 +92,9 @@ pub fn select_shadow_worker_host_for_link(
                 continue;
             }
             if require_darwin_lld && !tc.supports_darwin_lld_linking {
+                continue;
+            }
+            if require_msvc_lld && !tc.supports_msvc_lld_linking {
                 continue;
             }
             if require_clippy && !tc.clippy_supported {
@@ -143,6 +150,7 @@ pub fn select_shadow_worker_host(
         commit_hash,
         llvm_version,
         target_triple,
+        false,
         false,
         false,
         false,
@@ -1487,6 +1495,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1501,6 +1510,7 @@ mod tests {
                 "22.1",
                 "aarch64-apple-darwin",
                 true,
+                false,
                 false,
                 false,
                 false,
@@ -1520,6 +1530,85 @@ mod tests {
                 "abc123",
                 "22.1",
                 "aarch64-apple-darwin",
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn select_shadow_worker_host_for_link_filters_on_msvc_lld_capability() {
+        let mut tc_arm = make_toolchain(
+            "aarch64-unknown-linux-gnu",
+            &["aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"],
+            "1.99.0",
+            "abc123",
+            "22.1",
+        );
+        tc_arm.supports_msvc_lld_linking = true;
+        let tc_x86 = make_toolchain(
+            "x86_64-unknown-linux-gnu",
+            &["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"],
+            "1.99.0",
+            "abc123",
+            "22.1",
+        );
+        let workers = vec![
+            make_worker("w-x86-no-msvc-lld", 8, true, true, Some((2, 35)), vec![tc_x86]),
+            make_worker("w-arm-msvc-lld", 8, true, true, Some((2, 31)), vec![tc_arm]),
+        ];
+
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &workers,
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "x86_64-pc-windows-msvc",
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Some(ShadowHostSelection {
+                worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                min_native_linking_glibc: (2, 35),
+            })
+        );
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &workers,
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "x86_64-pc-windows-msvc",
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+            ),
+            Some(ShadowHostSelection {
+                worker_host_triple: "aarch64-unknown-linux-gnu".to_string(),
+                min_native_linking_glibc: (2, 31),
+            })
+        );
+        assert_eq!(
+            select_shadow_worker_host_for_link(
+                &[workers[0].clone()],
+                "1.99.0",
+                "abc123",
+                "22.1",
+                "x86_64-pc-windows-msvc",
+                false,
                 true,
                 false,
                 false,
@@ -1581,6 +1670,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1597,6 +1687,7 @@ mod tests {
                 "22.1",
                 "aarch64-apple-darwin",
                 true,
+                false,
                 true,
                 false,
                 false,
@@ -1617,6 +1708,7 @@ mod tests {
                 "22.1",
                 "aarch64-apple-darwin",
                 true,
+                false,
                 true,
                 false,
                 false,
@@ -1675,6 +1767,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1690,6 +1783,7 @@ mod tests {
                 "abc123",
                 "22.1",
                 "aarch64-apple-darwin",
+                false,
                 false,
                 false,
                 false,
@@ -1710,6 +1804,7 @@ mod tests {
                 "abc123",
                 "22.1",
                 "aarch64-apple-darwin",
+                false,
                 false,
                 false,
                 false,
@@ -1769,6 +1864,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1784,6 +1880,7 @@ mod tests {
                 "abc123",
                 "22.1",
                 "aarch64-apple-darwin",
+                false,
                 false,
                 false,
                 false,
@@ -1804,6 +1901,7 @@ mod tests {
                 "abc123",
                 "22.1",
                 "aarch64-apple-darwin",
+                false,
                 false,
                 false,
                 false,
@@ -1862,6 +1960,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ),
             Some(ShadowHostSelection {
                 worker_host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -1876,6 +1975,7 @@ mod tests {
                 "abc123",
                 "22.1",
                 "wasm32-unknown-unknown",
+                false,
                 false,
                 false,
                 true,
@@ -1895,6 +1995,7 @@ mod tests {
                 "abc123",
                 "22.1",
                 "wasm32-unknown-unknown",
+                false,
                 false,
                 false,
                 true,

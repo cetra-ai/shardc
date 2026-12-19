@@ -2024,6 +2024,7 @@ async fn run_wrap_traced(
     } else if resolved_deps.has_dylib_inputs
         && (!is_remote_link
             || ((crate::toolchain::is_darwin_target(&target_triple)
+                || crate::toolchain::is_windows_msvc_target(&target_triple)
                 || crate::toolchain::is_self_contained_wasm_target(&target_triple))
                 && !classified.is_proc_macro_crate))
         && let Some(dc) = daemon
@@ -2040,6 +2041,7 @@ async fn run_wrap_traced(
                 &toolchain.llvm_version,
                 &target_triple,
                 is_remote_link && crate::toolchain::is_darwin_target(&target_triple),
+                is_remote_link && crate::toolchain::is_windows_msvc_target(&target_triple),
                 is_remote_link
                     && crate::toolchain::is_darwin_target(&target_triple)
                     && classified.debuginfo_enabled,
@@ -11694,6 +11696,7 @@ mod tests {
     fn select_remote_link_mode_artifact_aware_precedence() {
         let linux_target = "x86_64-unknown-linux-gnu";
         let darwin_target = "aarch64-apple-darwin";
+        let windows_target = "x86_64-pc-windows-msvc";
         let client_glibc = Some(GlibcVersion {
             major: 2,
             minor: 35,
@@ -11704,6 +11707,7 @@ mod tests {
             has_native_linking_worker: true,
             has_sysroot_lld_worker: true,
             has_darwin_lld_worker: false,
+            has_msvc_lld_worker: false,
             has_darwin_dsymutil_worker: false,
             min_native_linking_glibc: Some((2, 35)),
             has_manifest_dir_mount_worker: false,
@@ -11744,6 +11748,10 @@ mod tests {
         };
         let darwin_lld_caps = ClusterCapabilities {
             has_darwin_lld_worker: true,
+            ..older_or_equal_caps
+        };
+        let msvc_lld_caps = ClusterCapabilities {
+            has_msvc_lld_worker: true,
             ..older_or_equal_caps
         };
 
@@ -12047,6 +12055,41 @@ mod tests {
             None
         );
 
+        // 5b. Windows MSVC target with client_glibc = None: uses has_msvc_lld_worker, rejects proc-macro.
+        assert!(!should_prepare_base_sysroot(
+            false,
+            windows_target,
+            None,
+            older_or_equal_caps,
+            false
+        ));
+        assert!(should_prepare_base_sysroot(
+            false,
+            windows_target,
+            None,
+            msvc_lld_caps,
+            false
+        ));
+        assert!(!should_prepare_base_sysroot(
+            true,
+            windows_target,
+            None,
+            msvc_lld_caps,
+            true
+        ));
+        assert_eq!(
+            select_remote_link_mode(false, windows_target, None, msvc_lld_caps, true, false),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode(false, windows_target, None, older_or_equal_caps, true, false),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode(true, windows_target, None, msvc_lld_caps, true, false),
+            None
+        );
+
         // 6. Self-contained wasm32-unknown-unknown: never prepares base sysroot, selects
         //    LinkMode::SelfContained iff !is_proc_macro && !requires_virtual_sysroot &&
         //    has_self_contained_linking_worker.
@@ -12184,6 +12227,35 @@ mod tests {
         );
         assert_eq!(
             select_remote_link_mode_opt(true, darwin_target, None, None, true, false),
+            None
+        );
+
+        // Windows MSVC with unknown capabilities (None): prepares non-proc-macro sysroot, never selects WorkerNativeLibc.
+        let windows_target = "x86_64-pc-windows-msvc";
+        assert!(should_prepare_base_sysroot_opt(
+            false,
+            windows_target,
+            None,
+            None,
+            false
+        ));
+        assert!(!should_prepare_base_sysroot_opt(
+            true,
+            windows_target,
+            None,
+            None,
+            false
+        ));
+        assert_eq!(
+            select_remote_link_mode_opt(false, windows_target, None, None, true, false),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(false, windows_target, None, None, false, false),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(true, windows_target, None, None, true, false),
             None
         );
 
@@ -15527,6 +15599,64 @@ mod tests {
                 Err("ineligible_remote_link_target")
             );
         }
+
+        // Windows MSVC: native x86_64-pc-windows-msvc Bin, Test, and Cdylib are eligible
+        // (with or without debuginfo); ProcMacro, None, and cross-host targets are ineligible.
+        let win_msvc = "x86_64-pc-windows-msvc";
+        for kind in [RemoteLinkKind::Bin, RemoteLinkKind::Test, RemoteLinkKind::Cdylib] {
+            for dbg in [false, true] {
+                assert_eq!(
+                    is_remote_link_target_eligible(
+                        win_msvc,
+                        win_msvc,
+                        None,
+                        kind,
+                        dbg,
+                        None,
+                        false,
+                    ),
+                    Ok(())
+                );
+            }
+        }
+        for kind in [RemoteLinkKind::ProcMacro, RemoteLinkKind::None] {
+            assert_eq!(
+                is_remote_link_target_eligible(
+                    win_msvc,
+                    win_msvc,
+                    None,
+                    kind,
+                    false,
+                    None,
+                    false,
+                ),
+                Err("ineligible_remote_link_target")
+            );
+        }
+        assert_eq!(
+            is_remote_link_target_eligible(
+                linux,
+                win_msvc,
+                glibc,
+                RemoteLinkKind::Bin,
+                false,
+                None,
+                false,
+            ),
+            Err("ineligible_remote_link_target")
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                "aarch64-pc-windows-msvc",
+                "aarch64-pc-windows-msvc",
+                None,
+                RemoteLinkKind::Bin,
+                false,
+                None,
+                false,
+            ),
+            Err("ineligible_remote_link_target")
+        );
     }
 
     #[test]
@@ -16031,6 +16161,40 @@ mod tests {
 
         let err_span = build_crate_span_wire(&fallback, &err_out, cwd, &env);
         assert_eq!(err_span.offload_category, "");
+
+        let mut pe_nodbg = TraceSession::start(
+            None,
+            &[
+                "--crate-name".to_string(),
+                "win_app".to_string(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "--target".to_string(),
+                "x86_64-pc-windows-msvc".to_string(),
+            ],
+        );
+        pe_nodbg.set_link_mode(Some("client_virtual_sysroot"));
+        pe_nodbg.set_debuginfo_enabled(false);
+        pe_nodbg.set_outcome("remote_miss", None);
+        let pe_nodbg_span = build_crate_span_wire(&pe_nodbg, &ok_out, cwd, &env);
+        assert_eq!(pe_nodbg_span.offload_category, "remote_pe_link");
+
+        let mut pe_pdb = TraceSession::start(
+            None,
+            &[
+                "--crate-name".to_string(),
+                "win_app_dbg".to_string(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "--target".to_string(),
+                "x86_64-pc-windows-msvc".to_string(),
+            ],
+        );
+        pe_pdb.set_link_mode(Some("client_virtual_sysroot"));
+        pe_pdb.set_debuginfo_enabled(true);
+        pe_pdb.set_outcome("remote_hit", None);
+        let pe_pdb_span = build_crate_span_wire(&pe_pdb, &ok_out, cwd, &env);
+        assert_eq!(pe_pdb_span.offload_category, "remote_pe_link_pdb");
     }
 
     #[test]

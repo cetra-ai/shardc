@@ -129,6 +129,20 @@ pub const LINUX_STANDARD_RUNTIME_LIBS: &[&str] = &[
 pub const DARWIN_STANDARD_RUNTIME_LIBS: &[&str] = &[
     "System", "iconv", "resolv", "objc",
 ];
+pub const WINDOWS_MSVC_STANDARD_RUNTIME_LIBS: &[&str] = &[
+    "advapi32", "bcrypt", "bcryptprimitives", "cabinet", "cfgmgr32", "comctl32",
+    "comdlg32", "credui", "crypt32", "cryptnet", "d2d1", "d3d11", "d3d12",
+    "dbghelp", "delayimp", "dnsapi", "dwmapi", "dwrite", "dxgi", "gdi32",
+    "gdiplus", "hid", "httpapi", "imm32", "iphlpapi", "kernel32",
+    "legacy_stdio_definitions", "legacy_stdio_wide_specifiers", "libcmt",
+    "libvcruntime", "mmdevapi", "mpr", "msimg32", "msvcprt", "msvcrt", "mswsock",
+    "ncrypt", "netapi32", "ntdll", "odbc32", "oldnames", "ole32", "oleaut32",
+    "opengl32", "pdh", "powrprof", "propsys", "psapi", "rpcrt4", "runtimeobject",
+    "schannel", "secur32", "setupapi", "shcore", "shell32", "shlwapi",
+    "synchronization", "ucrt", "urlmon", "user32", "userenv", "uuid", "uxtheme",
+    "vcruntime", "version", "wevtapi", "winhttp", "wininet", "winmm",
+    "winspool", "wintrust", "ws2_32", "wtsapi32",
+];
 
 /// Path-independent native library link requirement observed from `-l` CLI flags.
 /// Never contains checkout-specific `-L native=` paths!
@@ -159,6 +173,21 @@ pub fn is_standard_os_runtime_lib_for_target(name: &str, target_triple: &str) ->
         false
     } else if crate::toolchain::is_darwin_target(target_triple) {
         DARWIN_STANDARD_RUNTIME_LIBS.contains(&name)
+    } else if crate::toolchain::is_windows_msvc_target(target_triple) {
+        let trimmed = name
+            .strip_suffix(".lib")
+            .or_else(|| name.strip_suffix(".LIB"))
+            .unwrap_or_else(|| {
+                if name.len() > 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".lib")
+                {
+                    &name[..name.len() - 4]
+                } else {
+                    name
+                }
+            });
+        WINDOWS_MSVC_STANDARD_RUNTIME_LIBS
+            .iter()
+            .any(|lib| lib.eq_ignore_ascii_case(trimmed))
     } else {
         is_standard_os_runtime_lib(name)
     }
@@ -3419,6 +3448,41 @@ mod tests {
                 "aarch64-apple-darwin"
             ));
         }
+    }
+
+    #[test]
+    fn windows_msvc_standard_runtime_libs_case_insensitive_and_lib_suffix() {
+        let win_msvc = "x86_64-pc-windows-msvc";
+        for lib in [
+            "kernel32",
+            "Kernel32",
+            "KERNEL32.LIB",
+            "Kernel32.Lib",
+            "ws2_32.lib",
+            "bcrypt",
+            "ntdll",
+            "legacy_stdio_definitions",
+            "ucrt",
+        ] {
+            assert!(
+                is_standard_os_runtime_lib_for_target(lib, win_msvc),
+                "expected {lib:?} to be standard Win32 runtime lib"
+            );
+        }
+        for non_std in ["custom_native", "foo.lib", ".lib", "ssl", "z"] {
+            assert!(
+                !is_standard_os_runtime_lib_for_target(non_std, win_msvc),
+                "expected {non_std:?} NOT to be standard Win32 runtime lib"
+            );
+        }
+        assert!(!is_standard_os_runtime_lib_for_target(
+            "kernel32",
+            "x86_64-unknown-linux-gnu"
+        ));
+        assert!(!is_standard_os_runtime_lib_for_target(
+            "kernel32",
+            "x86_64-pc-windows-gnu"
+        ));
     }
 
     #[test]
