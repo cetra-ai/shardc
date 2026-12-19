@@ -1350,6 +1350,10 @@ fn read_tracee_path_with_base(
 ) -> Result<ResolvedTraceePath, String> {
     let raw_bytes = if null_means_empty && path_ptr == 0 {
         Vec::new()
+    } else if path_ptr == 0 {
+        // Linux unconditionally returns -EFAULT on getname(NULL) without touching the
+        // filesystem (e.g., Rust std's `statx(0, NULL, 0, STATX_ALL, NULL)` weak probe).
+        return Ok(ResolvedTraceePath::NonFilesystemPseudo);
     } else {
         read_tracee_cstr(tid, path_ptr, MAX_TRACEE_PATH_BYTES)
             .ok_or_else(|| format!("failed reading tracee path string at 0x{path_ptr:x}"))?
@@ -1468,6 +1472,11 @@ fn dispatch_at_path_maybe_empty(
     let tgid = read_tracee_tgid(tid).unwrap_or(tid);
     let raw_bytes_res = if null_means_empty && path_ptr == 0 {
         Ok(Vec::new())
+    } else if path_ptr == 0 {
+        // Linux unconditionally returns -EFAULT on getname(NULL) without touching the
+        // filesystem (e.g., Rust std's `statx(0, NULL, 0, STATX_ALL, NULL)` weak probe).
+        let _ = validate_notif_or_discard(listener_fd, notif_id, state);
+        return;
     } else {
         read_tracee_cstr(tid, path_ptr, MAX_TRACEE_PATH_BYTES)
             .ok_or_else(|| format!("failed reading tracee path string at 0x{path_ptr:x}"))
