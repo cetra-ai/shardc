@@ -4674,6 +4674,7 @@ fn c_singleflight_key(namespace: &str, req: &ExecuteCRequest) -> Option<CSinglef
         language: req.language.clone(),
         compile_flags: req.compile_flags.clone(),
         preprocessed_digest: req.preprocessed_digest.clone(),
+        msvc_compat_version: req.msvc_compat_version.clone(),
     })
 }
 
@@ -24508,6 +24509,7 @@ mod tests {
             version_banner: "Ubuntu clang version 19.1.7".to_string(),
             supported_targets: vec!["aarch64-apple-darwin".to_string()],
             supported_languages: vec!["c".to_string()],
+            target_capabilities: Vec::new(),
         };
 
         let mut worker_client = WorkerServiceClient::new(InterceptedService::new(
@@ -24578,6 +24580,7 @@ mod tests {
             session_id: "sess-1".to_string(),
             local_idle_slots: 0,
             prefer_remote_queue: true,
+            msvc_compat_version: String::new(),
         };
 
         // 1. Prewarmer is forbidden from calling ExecuteC (D13-7).
@@ -24820,6 +24823,7 @@ mod tests {
                         version_banner: "Ubuntu clang version 19.1.7".to_string(),
                         supported_targets: vec!["aarch64-apple-darwin".to_string()],
                         supported_languages: vec!["c".to_string()],
+                        target_capabilities: Vec::new(),
                     }),
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -24860,6 +24864,7 @@ mod tests {
             session_id: String::new(),
             local_idle_slots: 0,
             prefer_remote_queue: true,
+            msvc_compat_version: String::new(),
         };
 
         let mut acme_exec = ExecutionServiceClient::new(InterceptedService::new(
@@ -25244,6 +25249,7 @@ mod tests {
                         version_banner: "Ubuntu clang version 19.1.7".to_string(),
                         supported_targets: vec!["aarch64-apple-darwin".to_string()],
                         supported_languages: vec!["c".to_string()],
+                        target_capabilities: Vec::new(),
                     }),
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
@@ -25284,6 +25290,7 @@ mod tests {
             session_id: String::new(),
             local_idle_slots: 0,
             prefer_remote_queue: true,
+            msvc_compat_version: String::new(),
         };
         let mut acme_exec = ExecutionServiceClient::new(InterceptedService::new(
             channel,

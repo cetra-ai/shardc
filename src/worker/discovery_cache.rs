@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::proto::{ClangToolchainInfo, ToolchainInfo};
+use crate::proto::{ClangTargetCapability, ClangToolchainInfo, ToolchainInfo};
 use crate::worker::clang::{
     DEFAULT_CLANG_DIRS, DEFAULT_CLANG_NAMES, DiscoveredClang, discover_clang, is_executable_file,
 };
@@ -12,7 +12,7 @@ use crate::worker::toolchain::{
     is_executable_tool_file,
 };
 
-pub const DISCOVERY_CACHE_SCHEMA_VERSION: u32 = 4;
+pub const DISCOVERY_CACHE_SCHEMA_VERSION: u32 = 5;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -149,6 +149,8 @@ struct CachedClangInfo {
     version_banner: String,
     supported_targets: Vec<String>,
     supported_languages: Vec<String>,
+    #[serde(default)]
+    target_capabilities: Vec<(String, Vec<String>)>,
 }
 
 impl From<&ClangToolchainInfo> for CachedClangInfo {
@@ -158,6 +160,11 @@ impl From<&ClangToolchainInfo> for CachedClangInfo {
             version_banner: info.version_banner.clone(),
             supported_targets: info.supported_targets.clone(),
             supported_languages: info.supported_languages.clone(),
+            target_capabilities: info
+                .target_capabilities
+                .iter()
+                .map(|cap| (cap.target_triple.clone(), cap.languages.clone()))
+                .collect(),
         }
     }
 }
@@ -169,6 +176,14 @@ impl From<CachedClangInfo> for ClangToolchainInfo {
             version_banner: info.version_banner,
             supported_targets: info.supported_targets,
             supported_languages: info.supported_languages,
+            target_capabilities: info
+                .target_capabilities
+                .into_iter()
+                .map(|(target_triple, languages)| ClangTargetCapability {
+                    target_triple,
+                    languages,
+                })
+                .collect(),
         }
     }
 }
@@ -1131,6 +1146,10 @@ mod tests {
                     version_banner: "clang version 20.1.0".to_string(),
                     supported_targets: vec![self.host_triple.clone()],
                     supported_languages: vec!["c".to_string(), "c++".to_string()],
+                    target_capabilities: vec![ClangTargetCapability {
+                        target_triple: self.host_triple.clone(),
+                        languages: vec!["c".to_string(), "c++".to_string()],
+                    }],
                 },
             }
         }
@@ -1934,7 +1953,7 @@ mod tests {
 
         let raw_json = std::fs::read_to_string(&fix.cache_path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
-        assert_eq!(parsed["schema_version"], 4);
+        assert_eq!(parsed["schema_version"], DISCOVERY_CACHE_SCHEMA_VERSION);
 
         let hit = discover_worker_capabilities_with_probes(
             Some(&fix.cache_path),
@@ -1952,5 +1971,92 @@ mod tests {
         assert!(hit.toolchains[0].info.supports_msvc_lld_linking);
         assert_eq!(hit.toolchains[0].msvc_lld_bin, Some(msvc_lld));
         assert_eq!(counters.tc.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn schema_v5_roundtrip_persists_target_capabilities() {
+        let fix = FakeEnvFixture::new();
+        let env = fix.env_map();
+        let counters = ProbeCounters::new();
+
+        let tc = fix.sample_toolchain();
+        let mut cl = fix.sample_clang();
+        cl.info.supported_targets = vec![
+            "aarch64-apple-darwin".to_string(),
+            "x86_64-pc-windows-msvc".to_string(),
+        ];
+        cl.info.supported_languages = vec!["c".to_string(), "c++".to_string()];
+        cl.info.target_capabilities = vec![
+            ClangTargetCapability {
+                target_triple: "aarch64-apple-darwin".to_string(),
+                languages: vec![
+                    "c".to_string(),
+                    "c++".to_string(),
+                    "objective-c".to_string(),
+                    "objective-c++".to_string(),
+                ],
+            },
+            ClangTargetCapability {
+                target_triple: "x86_64-pc-windows-msvc".to_string(),
+                languages: vec!["c".to_string(), "c++".to_string()],
+            },
+        ];
+        let dsym = fix.dsymutil_bin.clone();
+        let ar = fix.llvm_ar_bin.clone();
+        let probes = DiscoveryProbes {
+            rustc_toolchains: &|| {
+                counters.tc.fetch_add(1, Ordering::SeqCst);
+                vec![tc.clone()]
+            },
+            clang: &|_| {
+                counters.clang.fetch_add(1, Ordering::SeqCst);
+                Some(cl.clone())
+            },
+            dsymutil: &|_| {
+                counters.dsymutil.fetch_add(1, Ordering::SeqCst);
+                Some(dsym.clone())
+            },
+            llvm_ar: &|_| {
+                counters.llvm_ar.fetch_add(1, Ordering::SeqCst);
+                Some(ar.clone())
+            },
+        };
+
+        let first = discover_worker_capabilities_with_probes(
+            Some(&fix.cache_path),
+            Some(&fix.clang_bin),
+            Some(&fix.dsymutil_bin),
+            Some(&fix.llvm_ar_bin),
+            false,
+            true,
+            &|k| env.get(k).cloned(),
+            Some(&fix.shardc_exe),
+            &probes,
+        )
+        .unwrap();
+        assert!(!first.cache_hit);
+
+        let raw_json = std::fs::read_to_string(&fix.cache_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(parsed["schema_version"], 5);
+
+        let hit = discover_worker_capabilities_with_probes(
+            Some(&fix.cache_path),
+            Some(&fix.clang_bin),
+            Some(&fix.dsymutil_bin),
+            Some(&fix.llvm_ar_bin),
+            false,
+            true,
+            &|k| env.get(k).cloned(),
+            Some(&fix.shardc_exe),
+            &probes,
+        )
+        .unwrap();
+        assert!(hit.cache_hit);
+        assert_eq!(
+            hit.clang.as_ref().unwrap().info.target_capabilities,
+            cl.info.target_capabilities
+        );
+        assert_eq!(counters.clang.load(Ordering::SeqCst), 1);
     }
 }

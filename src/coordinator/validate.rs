@@ -1990,7 +1990,31 @@ pub const SUPPORTED_REMOTE_C_TARGETS: &[&str] = &[
     "aarch64-apple-darwin",
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
 ];
+
+pub fn supported_remote_c_languages_for_target(target_triple: &str) -> &'static [&'static str] {
+    if crate::toolchain::is_windows_msvc_target(target_triple) {
+        &["c", "c++"]
+    } else {
+        SUPPORTED_REMOTE_C_LANGUAGES
+    }
+}
+
+pub fn clang_supports_target_lang(
+    info: &crate::proto::ClangToolchainInfo,
+    target_triple: &str,
+    language: &str,
+) -> bool {
+    if !info.target_capabilities.is_empty() {
+        info.target_capabilities.iter().any(|cap| {
+            cap.target_triple == target_triple && cap.languages.iter().any(|l| l == language)
+        })
+    } else {
+        info.supported_targets.iter().any(|t| t == target_triple)
+            && info.supported_languages.iter().any(|l| l == language)
+    }
+}
 
 pub const MAX_REMOTE_C_PREPROCESSED_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 pub const MAX_REMOTE_C_OBJECT_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB execution bound (distinct from cache cap)
@@ -2213,6 +2237,219 @@ fn is_allowed_remote_c_flag(flag: &str) -> bool {
     )
 }
 
+/// Validates `msvc_compat_version` (`-fms-compatibility-version`):
+/// empty for non-MSVC targets; `major.minor[.patch]` with `major >= 19` for MSVC targets.
+pub fn validate_c_msvc_compat_version(
+    target_triple: &str,
+    msvc_compat_version: &str,
+) -> Result<(), String> {
+    if !crate::toolchain::is_windows_msvc_target(target_triple) {
+        if msvc_compat_version.is_empty() {
+            return Ok(());
+        }
+        return Err(format!(
+            "msvc_compat_version must be empty for non-MSVC target {target_triple:?}, got {msvc_compat_version:?}"
+        ));
+    }
+
+    if msvc_compat_version.is_empty() || msvc_compat_version.len() > 32 {
+        return Err(format!(
+            "msvc_compat_version must be 1..=32 bytes for MSVC target {target_triple:?}, got {msvc_compat_version:?}"
+        ));
+    }
+    let parts: Vec<&str> = msvc_compat_version.split('.').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return Err(format!(
+            "invalid msvc_compat_version {msvc_compat_version:?}: expected 2 or 3 dot-separated segments"
+        ));
+    }
+    for part in &parts {
+        if part.is_empty()
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (*part != "0" && part.starts_with('0'))
+        {
+            return Err(format!(
+                "invalid msvc_compat_version segment in {msvc_compat_version:?}"
+            ));
+        }
+        if part.parse::<u32>().is_err() {
+            return Err(format!(
+                "msvc_compat_version segment out of u32 range in {msvc_compat_version:?}"
+            ));
+        }
+    }
+    let major: u32 = parts[0].parse().map_err(|_| {
+        format!("invalid msvc_compat_version major version: {msvc_compat_version:?}")
+    })?;
+    if major < 19 {
+        return Err(format!(
+            "msvc_compat_version major version must be >= 19, got {msvc_compat_version:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Strict exact canonical `clang-cl` casing allowlist for remote MSVC C/C++ codegen flags.
+pub fn is_allowed_remote_msvc_c_flag(flag: &str) -> bool {
+    if !flag.is_ascii()
+        || flag.is_empty()
+        || flag.len() > 256
+        || flag.chars().any(|c| c.is_control() || c.is_whitespace())
+        || flag.contains('\\')
+        || flag.contains("..")
+        || flag.contains('@')
+    {
+        return false;
+    }
+    let Some(body) = flag.strip_prefix('/').or_else(|| flag.strip_prefix('-')) else {
+        return false;
+    };
+    if body.contains('/') {
+        return false;
+    }
+
+    if matches!(
+        body,
+        // Optimization & codegen
+        "O1" | "O2"
+            | "Od"
+            | "Ox"
+            | "Os"
+            | "Ot"
+            | "Oi"
+            | "Oi-"
+            | "Oy"
+            | "Oy-"
+            | "Ob0"
+            | "Ob1"
+            | "Ob2"
+            | "Ob3"
+            | "Gy"
+            | "Gy-"
+            | "Gw"
+            | "Gw-"
+            | "GF"
+            | "GF-"
+            | "GS"
+            | "GS-"
+            | "GR"
+            | "GR-"
+            | "J"
+            | "bigobj"
+            | "nologo"
+            | "Brepro"
+            | "FS"
+            | "utf-8"
+            | "permissive"
+            | "permissive-"
+            // CRT selection
+            | "MD"
+            | "MT"
+            | "MDd"
+            | "MTd"
+            // CodeView embedded debuginfo
+            | "Z7"
+            // Exception handling
+            | "EHs"
+            | "EHsc"
+            | "EHa"
+            | "EHc"
+            | "EHc-"
+            | "EHs-"
+            | "EHa-"
+            // Warnings
+            | "w"
+            | "W0"
+            | "W1"
+            | "W2"
+            | "W3"
+            | "W4"
+            | "Wall"
+            | "WX"
+            | "WX-"
+            // Standards (exact canonical clang-cl lowercase across LLVM 19+)
+            | "std:c11"
+            | "std:c17"
+            | "std:c++14"
+            | "std:c++17"
+            | "std:c++20"
+            | "std:c++latest"
+            // Floating-point / arch / guard / volatile / diagnostics
+            | "fp:precise"
+            | "fp:fast"
+            | "fp:strict"
+            | "fp:except"
+            | "fp:except-"
+            | "arch:AVX"
+            | "arch:AVX2"
+            | "arch:AVX512"
+            | "guard:cf"
+            | "guard:cf-"
+            | "volatile:iso"
+            | "volatile:ms"
+            | "diagnostics:column"
+            | "diagnostics:caret"
+            | "diagnostics:classic"
+            // Conformance /Zc:*
+            | "Zc:__cplusplus"
+            | "Zc:inline"
+            | "Zc:wchar_t"
+            | "Zc:wchar_t-"
+            | "Zc:forScope"
+            | "Zc:rvalueCast"
+            | "Zc:strictStrings"
+            | "Zc:threadSafeInit"
+            | "Zc:threadSafeInit-"
+            | "Zc:alignedNew"
+            | "Zc:alignedNew-"
+            | "Zc:sizedDealloc"
+            | "Zc:sizedDealloc-"
+    ) {
+        return true;
+    }
+
+    if let Some(rest) = body
+        .strip_prefix("wd")
+        .or_else(|| body.strip_prefix("we"))
+        .or_else(|| body.strip_prefix("wl"))
+        .or_else(|| body.strip_prefix("wo"))
+        .or_else(|| body.strip_prefix("w1"))
+        .or_else(|| body.strip_prefix("w2"))
+        .or_else(|| body.strip_prefix("w3"))
+        .or_else(|| body.strip_prefix("w4"))
+    {
+        return (1..=6).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+
+    false
+}
+
+/// Validates every post-preprocess compile flag for `target_triple` against the
+/// target-appropriate strict allowlist (shared by Client pre-check, Coordinator, and Worker).
+pub fn validate_c_compile_flags_for_target(
+    target_triple: &str,
+    flags: &[String],
+) -> Result<(), String> {
+    if flags.len() > MAX_REMOTE_C_COMPILE_FLAGS {
+        return Err(format!(
+            "too many compile flags ({} > max {MAX_REMOTE_C_COMPILE_FLAGS})",
+            flags.len()
+        ));
+    }
+    if crate::toolchain::is_windows_msvc_target(target_triple) {
+        for flag in flags {
+            if !is_allowed_remote_msvc_c_flag(flag) {
+                return Err(format!(
+                    "MSVC compile flag not in remote allowlist: {flag:?}"
+                ));
+            }
+        }
+        Ok(())
+    } else {
+        validate_c_compile_flags(flags)
+    }
+}
+
 /// Validates every post-preprocess compile flag against a strict allowlist (shared by
 /// Client pre-check, Coordinator, and Worker defense-in-depth).
 pub fn validate_c_compile_flags(flags: &[String]) -> Result<(), String> {
@@ -2314,13 +2551,17 @@ pub fn validate_execute_c_request(req: &crate::proto::ExecuteCRequest) -> Result
             req.target_triple
         ));
     }
-    if clang_cpp_output_language(&req.language).is_none() {
+    if !supported_remote_c_languages_for_target(&req.target_triple)
+        .contains(&req.language.as_str())
+        || clang_cpp_output_language(&req.language).is_none()
+    {
         return Err(format!(
-            "unsupported remote C language: {:?}",
-            req.language
+            "unsupported remote C language {:?} for target {:?}",
+            req.language, req.target_triple
         ));
     }
     validate_c_deployment_target(&req.target_triple, &req.deployment_target)?;
+    validate_c_msvc_compat_version(&req.target_triple, &req.msvc_compat_version)?;
     crate::cas::CasStore::validate_digest(&req.preprocessed_digest)
         .map_err(|e| format!("invalid preprocessed_digest: {e}"))?;
     if req.preprocessed_size_bytes == 0
@@ -2340,7 +2581,7 @@ pub fn validate_execute_c_request(req: &crate::proto::ExecuteCRequest) -> Result
             req.output_rel_path
         ));
     }
-    validate_c_compile_flags(&req.compile_flags)?;
+    validate_c_compile_flags_for_target(&req.target_triple, &req.compile_flags)?;
     if let Some(ref inline) = req.inline_preprocessed {
         if inline.digest != req.preprocessed_digest {
             return Err(
@@ -3107,6 +3348,7 @@ mod tests {
             session_id: String::new(),
             local_idle_slots: 0,
             prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
         }
     }
 
@@ -3304,6 +3546,124 @@ mod tests {
         let mut del_out = base_valid_execute_c_request();
         del_out.output_rel_path = "bad\x7f.o".to_string();
         assert!(validate_execute_c_request(&del_out).is_err());
+    }
+
+    #[test]
+    fn validate_execute_c_request_msvc_accepts_safe_flags_and_rejects_paths_objc_and_bad_msc_ver() {
+        let msvc_base = crate::proto::ExecuteCRequest {
+            target_triple: "x86_64-pc-windows-msvc".to_string(),
+            deployment_target: String::new(),
+            language: "c++".to_string(),
+            compile_flags: vec![
+                "/O2".to_string(),
+                "-MD".to_string(),
+                "/Z7".to_string(),
+                "/EHsc".to_string(),
+                "/W4".to_string(),
+                "/wd4100".to_string(),
+                "/we4996".to_string(),
+                "/w14244".to_string(),
+                "/std:c++20".to_string(),
+                "/arch:AVX2".to_string(),
+                "/fp:precise".to_string(),
+                "/guard:cf".to_string(),
+                "/volatile:ms".to_string(),
+                "/diagnostics:caret".to_string(),
+                "/Zc:__cplusplus".to_string(),
+                "/Zc:wchar_t-".to_string(),
+                "/utf-8".to_string(),
+                "/permissive-".to_string(),
+                "/Brepro".to_string(),
+                "/bigobj".to_string(),
+                "/nologo".to_string(),
+            ],
+            output_rel_path: "sqlite3.obj".to_string(),
+            msvc_compat_version: "19.44.35207".to_string(),
+            ..base_valid_execute_c_request()
+        };
+        assert_eq!(validate_execute_c_request(&msvc_base), Ok(()));
+
+        let mut msvc_c_two_part = msvc_base.clone();
+        msvc_c_two_part.language = "c".to_string();
+        msvc_c_two_part.compile_flags = vec!["/O2".to_string(), "/std:c17".to_string()];
+        msvc_c_two_part.msvc_compat_version = "19.44".to_string();
+        assert_eq!(validate_execute_c_request(&msvc_c_two_part), Ok(()));
+
+        // Rejects objective-c / objective-c++ on MSVC targets.
+        for bad_lang in ["objective-c", "objective-c++"] {
+            let mut req = msvc_base.clone();
+            req.language = bad_lang.to_string();
+            assert!(
+                validate_execute_c_request(&req).is_err(),
+                "expected MSVC rejection for {bad_lang}"
+            );
+        }
+
+        // Rejects empty, malformed, leading-zero, or <19 msvc_compat_version on MSVC.
+        for bad_ver in ["", "19", "18.99", "19.04", "019.44", "19.44.1.2", "+19.44", "19.44."] {
+            let mut req = msvc_base.clone();
+            req.msvc_compat_version = bad_ver.to_string();
+            assert!(
+                validate_execute_c_request(&req).is_err(),
+                "expected rejection for msvc_compat_version {bad_ver:?}"
+            );
+        }
+        // Rejects non-empty msvc_compat_version on Linux/macOS targets.
+        let mut unix_with_msvc_ver = base_valid_execute_c_request();
+        unix_with_msvc_ver.msvc_compat_version = "19.44".to_string();
+        assert!(validate_execute_c_request(&unix_with_msvc_ver).is_err());
+
+        // Rejects forbidden MSVC flags, wrong-case flags, paths, and Unix flags on MSVC.
+        let forbidden_msvc_flags = [
+            "/TC",
+            "/TP",
+            "/Gt",
+            "/Qspectre",
+            "/Qpar",
+            "/MP",
+            "/await",
+            "/I/usr/include",
+            "/FIheader.h",
+            "/Foout.obj",
+            "/Fdout.pdb",
+            "/Feout.exe",
+            "/Faout.asm",
+            "/Fpout.pch",
+            "/Yc",
+            "/Yu",
+            "/Zi",
+            "/ZI",
+            "/GL",
+            "/clang:-O3",
+            "-Xclang",
+            "/imsvc/inc",
+            "/showIncludes",
+            "/FR",
+            "/Fr",
+            "/arch:avx2",
+            "/arch:SSE2",
+            "/std:C11",
+            "/std:c23",
+            "/std:c++23",
+            "//O2",
+            "/O2/bad",
+            "/wd",
+            "/wd1234567",
+            "/wdabc",
+            "@args.rsp",
+            "positional.c",
+            "-fPIC",
+            "/W4\\evil",
+            "/W4..evil",
+        ];
+        for bad in forbidden_msvc_flags {
+            let mut req = msvc_base.clone();
+            req.compile_flags = vec![bad.to_string()];
+            assert!(
+                validate_execute_c_request(&req).is_err(),
+                "expected MSVC rejection for flag {bad:?}"
+            );
+        }
     }
 
     #[test]

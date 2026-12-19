@@ -1053,6 +1053,7 @@ async fn e2e_trial_compile_cap_gates_compile_cache_cas_and_allows_status_usage_t
             session_id: String::new(),
             local_idle_slots: 0,
             prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
         })
         .await
         .unwrap_err();
@@ -1307,6 +1308,7 @@ async fn e2e_trial_expiry_deadline_rejects_with_expired_reason() {
             session_id: String::new(),
             local_idle_slots: 0,
             prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
         })
         .await
         .unwrap_err();

@@ -1080,6 +1080,8 @@ pub struct SerializedExecuteCRequest {
     pub no_cache: bool,
     pub local_idle_slots: u32,
     pub prefer_remote_queue: bool,
+    #[serde(default)]
+    pub msvc_compat_version: String,
 }
 
 #[derive(Debug)]
@@ -7076,8 +7078,11 @@ async fn handle_connection_with_guard(
                 .is_some_and(|snap| {
                     snap.workers.iter().any(|w| {
                         w.clang.as_ref().is_some_and(|c| {
-                            c.supported_targets.iter().any(|t| t == &target_triple)
-                                && c.supported_languages.iter().any(|l| l == &language)
+                            crate::coordinator::validate::clang_supports_target_lang(
+                                c,
+                                &target_triple,
+                                &language,
+                            )
                         })
                     })
                 });
@@ -7804,6 +7809,7 @@ async fn handle_execute_c_remote(
         session_id: session_id.clone(),
         local_idle_slots: request.local_idle_slots,
         prefer_remote_queue: request.prefer_remote_queue,
+        msvc_compat_version: request.msvc_compat_version,
     };
 
     for attempt in 0..2 {
@@ -15750,6 +15756,7 @@ impl DaemonClient {
             no_cache: request.no_cache,
             local_idle_slots: request.local_idle_slots,
             prefer_remote_queue: request.prefer_remote_queue,
+            msvc_compat_version: request.msvc_compat_version.clone(),
         };
 
         let mut stream = IpcStream::connect(&self.socket_path)
@@ -31370,6 +31377,7 @@ esac
                     "objective-c".to_string(),
                     "objective-c++".to_string(),
                 ],
+                target_capabilities: Vec::new(),
             }),
             ..Default::default()
         }];
@@ -31441,6 +31449,7 @@ esac
             session_id: String::new(),
             local_idle_slots: 0,
             prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
         };
         match client
             .execute_c_remote(&coord_url, &small_req, small_pp, &staging_dir)
@@ -31492,6 +31501,7 @@ esac
             session_id: String::new(),
             local_idle_slots: 0,
             prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
         };
         let unclaimed_path = match client
             .execute_c_remote(&coord_url, &large_req, &large_pp, &staging_dir)

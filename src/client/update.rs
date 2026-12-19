@@ -8,7 +8,8 @@ use sha2::{Digest, Sha256};
 
 #[cfg(not(unix))]
 use crate::client::cargo_cmd::{
-    ensure_canonical_shardc_bin, ensure_cargo_shim_symlink, ensure_rustdoc_wrapper_symlink,
+    CC_WRAP_SUBDIR, ensure_canonical_shardc_bin, ensure_cargo_shim_symlink,
+    ensure_rustdoc_wrapper_symlink, install_wrapper_symlink,
 };
 use crate::client::daemon_cli::{StopDaemonOutcome, stop_daemon_at_socket};
 use crate::config::Config;
@@ -636,6 +637,21 @@ fn refresh_windows_shims_after_update(
                 "warning: failed to refresh canonical shardc binary at {}: {err:#}",
                 bin_exe.display()
             );
+        }
+
+        let cc_wrap_dir = bin_dir.join(CC_WRAP_SUBDIR);
+        for name in ["cl.exe", "clang-cl.exe"] {
+            let shim_path = cc_wrap_dir.join(name);
+            if shim_path.exists()
+                && !crate::platform::files_match_by_identity_or_hash(&shim_path, target_exe)
+                && let Err(err) = install_wrapper_symlink(&cc_wrap_dir, target_exe, name)
+                && !json
+            {
+                eprintln!(
+                    "warning: failed to refresh cc-wrap shim at {}: {err:#}",
+                    shim_path.display()
+                );
+            }
         }
     }
 }

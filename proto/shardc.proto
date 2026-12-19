@@ -236,11 +236,17 @@ message GetClusterStatusRequest {
   optional string host_triple = 1;
 }
 
+message ClangTargetCapability {
+  string target_triple = 1;            // e.g. "x86_64-pc-windows-msvc"
+  repeated string languages = 2;       // e.g. ["c", "c++"]
+}
+
 message ClangToolchainInfo {
   string clang_version = 1;            // e.g. "19.1.7"
   string version_banner = 2;           // normalized first line of `clang --version`
   repeated string supported_targets = 3; // e.g. ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
   repeated string supported_languages = 4; // ["c", "c++", "objective-c", "objective-c++"]
+  repeated ClangTargetCapability target_capabilities = 5;
 }
 
 message WorkerSummary {
@@ -518,6 +524,7 @@ message ExecuteCRequest {
   string session_id = 11;
   uint32 local_idle_slots = 12;
   bool prefer_remote_queue = 13;
+  string msvc_compat_version = 14;     // e.g. "19.44" or "19.44.35207" for x86_64-pc-windows-msvc; empty for non-MSVC targets
 }
 
 message ExecuteCResponse {

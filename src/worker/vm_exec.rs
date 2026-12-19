@@ -1395,6 +1395,7 @@ mod tests {
                     session_id: String::new(),
                     local_idle_slots: 0,
                     prefer_remote_queue: false,
+                    msvc_compat_version: String::new(),
                 },
                 preprocessed_bytes: Vec::new(),
                 max_object_bytes: 1024,

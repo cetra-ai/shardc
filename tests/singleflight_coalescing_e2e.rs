@@ -319,6 +319,7 @@ fn sample_clang() -> ClangToolchainInfo {
         version_banner: "clang version 19.1.7".to_string(),
         supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
         supported_languages: vec!["c".to_string()],
+        target_capabilities: Vec::new(),
     }
 }
 
@@ -651,6 +652,7 @@ fn make_c_exec_request(tag: &str, session_id: &str) -> ExecuteCRequest {
         session_id: session_id.to_string(),
         local_idle_slots: 0,
         prefer_remote_queue: false,
+        msvc_compat_version: String::new(),
     }
 }
 

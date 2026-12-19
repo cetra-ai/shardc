@@ -39,6 +39,7 @@ pub enum Invocation {
     },
     CcWrapper {
         is_cxx: bool,
+        is_msvc: bool,
         args: Vec<String>,
     },
     CargoShim {
@@ -746,12 +747,21 @@ pub fn parse_invocation(
     if matches!(argv0_name.as_deref(), Some("shardc-cc" | "cc")) {
         return Ok(Invocation::CcWrapper {
             is_cxx: false,
+            is_msvc: false,
             args: raw_args[1..].to_vec(),
         });
     }
     if matches!(argv0_name.as_deref(), Some("shardc-cxx" | "c++")) {
         return Ok(Invocation::CcWrapper {
             is_cxx: true,
+            is_msvc: false,
+            args: raw_args[1..].to_vec(),
+        });
+    }
+    if matches!(argv0_name.as_deref(), Some("cl" | "clang-cl")) {
+        return Ok(Invocation::CcWrapper {
+            is_cxx: false,
+            is_msvc: true,
             args: raw_args[1..].to_vec(),
         });
     }
@@ -1472,11 +1482,44 @@ mod tests {
             )
             .unwrap();
             match inv {
-                Invocation::CcWrapper { is_cxx, args } => {
+                Invocation::CcWrapper {
+                    is_cxx,
+                    is_msvc,
+                    args,
+                } => {
                     assert_eq!(is_cxx, expected_cxx, "argv0={argv0}");
+                    assert!(!is_msvc, "argv0={argv0}");
                     assert_eq!(args, vec!["-c", "foo.c", "-o", "foo.o"]);
                 }
                 other => panic!("expected Invocation::CcWrapper for {argv0}, got {other:?}"),
+            }
+        }
+
+        for argv0 in [
+            "cl",
+            "cl.exe",
+            "CL.EXE",
+            r"C:\shardc\bin\cc-wrap\cl.exe",
+            "clang-cl",
+            "clang-cl.exe",
+            r"C:\shardc\bin\cc-wrap\clang-cl.exe",
+        ] {
+            let inv = parse_invocation(
+                &args(&[argv0, "/nologo", "/c", "foo.c", "/Fo:foo.obj"]),
+                false,
+            )
+            .unwrap();
+            match inv {
+                Invocation::CcWrapper {
+                    is_cxx,
+                    is_msvc,
+                    args,
+                } => {
+                    assert!(!is_cxx, "argv0={argv0}");
+                    assert!(is_msvc, "argv0={argv0}");
+                    assert_eq!(args, vec!["/nologo", "/c", "foo.c", "/Fo:foo.obj"]);
+                }
+                other => panic!("expected MSVC CcWrapper for {argv0}, got {other:?}"),
             }
         }
     }
@@ -3490,8 +3533,13 @@ mod tests {
             parse_invocation(&args(&[r"C:\shardc\bin\cc-wrap\shardc-cc.exe", "-c", "a.c"]), false)
                 .unwrap();
         match inv_cc {
-            Invocation::CcWrapper { is_cxx, args } => {
+            Invocation::CcWrapper {
+                is_cxx,
+                is_msvc,
+                args,
+            } => {
                 assert!(!is_cxx);
+                assert!(!is_msvc);
                 assert_eq!(args, vec!["-c", "a.c"]);
             }
             other => panic!("expected CcWrapper, got {other:?}"),

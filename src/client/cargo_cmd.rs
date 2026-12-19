@@ -1154,9 +1154,10 @@ pub fn ensure_exec_stub_symlink(bin_dir: &Path, self_exe: &Path) -> anyhow::Resu
 pub(crate) const CC_WRAP_SUBDIR: &str = "cc-wrap";
 
 /// Atomically creates or updates `<bin_dir>/cc-wrap/cc` and `<bin_dir>/cc-wrap/c++`
-/// pointing to canonical `self_exe`. Using standard `cc`/`c++` basenames inside a
-/// dedicated subdirectory prevents `autotools` from stripping a `-cc` suffix as a
-/// GNU cross-compiler `--host` triple prefix.
+/// on Unix (or `<bin_dir>/cc-wrap/cl.exe` on Windows per DW-3) pointing to canonical
+/// `self_exe`. Using standard `cc`/`c++` basenames inside a dedicated subdirectory
+/// prevents `autotools` from stripping a `-cc` suffix as a GNU cross-compiler `--host`
+/// triple prefix; using `cl.exe` on Windows preserves `cc-rs` MSVC flag semantics.
 pub fn ensure_cc_wrapper_symlinks(
     bin_dir: &Path,
     self_exe: &Path,
@@ -1168,13 +1169,21 @@ pub fn ensure_cc_wrapper_symlinks(
             cc_wrap_dir.display()
         )
     })?;
-    let canon_cc_wrap_dir =
-        std::fs::canonicalize(&cc_wrap_dir).unwrap_or_else(|_| lexical_normalize(&cc_wrap_dir));
-    let canon_self_exe =
-        std::fs::canonicalize(self_exe).unwrap_or_else(|_| lexical_normalize(self_exe));
-    let cc_link = install_wrapper_symlink(&canon_cc_wrap_dir, &canon_self_exe, "cc")?;
-    let cxx_link = install_wrapper_symlink(&canon_cc_wrap_dir, &canon_self_exe, "c++")?;
-    Ok((cc_link, cxx_link))
+    let canon_cc_wrap_dir = crate::platform::canonicalize_clean(&cc_wrap_dir)
+        .unwrap_or_else(|_| lexical_normalize(&cc_wrap_dir));
+    let canon_self_exe = crate::platform::canonicalize_clean(self_exe)
+        .unwrap_or_else(|_| lexical_normalize(self_exe));
+    #[cfg(windows)]
+    {
+        let cl_link = install_wrapper_symlink(&canon_cc_wrap_dir, &canon_self_exe, "cl.exe")?;
+        Ok((cl_link.clone(), cl_link))
+    }
+    #[cfg(not(windows))]
+    {
+        let cc_link = install_wrapper_symlink(&canon_cc_wrap_dir, &canon_self_exe, "cc")?;
+        let cxx_link = install_wrapper_symlink(&canon_cc_wrap_dir, &canon_self_exe, "c++")?;
+        Ok((cc_link, cxx_link))
+    }
 }
 
 /// Returns a user-facing notice when the cluster has online workers with auto-install enabled
@@ -1874,9 +1883,8 @@ pub async fn run_cargo(
 
     let is_non_project = is_non_project_cargo_invocation(cargo_args);
     let effective_no_cache = cli_no_cache || config.client.no_cache;
-    let cc_wrapper_eligible = !cfg!(windows)
-        && ((config.client.cache_c_compiles && !effective_no_cache)
-            || config.client.remote_c_compiles)
+    let cc_wrapper_eligible = ((config.client.cache_c_compiles && !effective_no_cache)
+        || config.client.remote_c_compiles)
         && !config.client.disable
         && !config.client.coordinator_url.trim().is_empty()
         && !is_non_project;
@@ -2030,11 +2038,29 @@ pub async fn run_cargo(
         host_triple = probe_host_triple_via_rustc(&rustc_bin, cwd).await;
     }
 
-    if cc_wrapper_eligible && let Some(ref triple) = host_triple {
+    if cc_wrapper_eligible
+        && let Some(ref triple) = host_triple
+        && (!cfg!(windows)
+            || (triple == "x86_64-pc-windows-msvc"
+                && crate::client::cc_wrap::has_discoverable_msvc_cl(
+                    &config.client_bin_dir(),
+                    &exe,
+                    std::env::var_os("PATH").as_deref(),
+                )))
+    {
         match ensure_cc_wrapper_symlinks(&config.client_bin_dir(), &exe) {
             Ok((cc_link, cxx_link)) => {
                 let triple_underscores = triple.replace('-', "_");
-                let env_lookup = |k: &str| client_env.get(k).cloned();
+                let env_lookup = |k: &str| {
+                    if cfg!(windows) {
+                        client_env
+                            .iter()
+                            .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+                            .map(|(_, v)| v.clone())
+                    } else {
+                        client_env.get(k).cloned()
+                    }
+                };
                 if should_inject_cc_wrapper_for_family(false, triple, &env_lookup) {
                     cmd.env("HOST_CC", &cc_link);
                     cmd.env(format!("CC_{triple_underscores}"), &cc_link);
@@ -2047,7 +2073,7 @@ pub async fn run_cargo(
             Err(err) => {
                 tracing::warn!(
                     error = %err,
-                    "failed to install cc-wrap/cc and c++ wrapper symlinks; leaving CC/CXX unchanged"
+                    "failed to install cc-wrap compiler wrapper shims; leaving CC/CXX unchanged"
                 );
             }
         }
