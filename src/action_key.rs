@@ -3013,6 +3013,7 @@ mod tests {
             target_triple: req.target_triple.clone(),
             default_defines_digest: "b".repeat(64),
             supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
         };
         let local_args = vec![
             "-O2".to_string(),
