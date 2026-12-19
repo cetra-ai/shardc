@@ -60,10 +60,15 @@ pub(crate) fn should_prefer_remote_queue(
 /// Returns `true` if `split_debuginfo` is supported for remote execution on `target_triple`.
 ///
 /// - `None | Some("off")`: supported everywhere.
-/// - `Some("packed" | "unpacked")`:
+/// - `Some("packed")`:
+///   - Always supported for metadata-only (`cargo check`), Apple (`-apple-`), and
+///     Windows MSVC (`-windows-msvc`) targets.
+///   - Supported on Linux targets when `allow_linux_normalize_to_off` is `true` (the remote
+///     client rewrites `-C split-debuginfo=packed` to `-C split-debuginfo=off`).
+/// - `Some("unpacked")`:
 ///   - Always supported for metadata-only (`cargo check`) and Apple (`-apple-`) targets.
 ///   - Supported on Linux targets when `allow_linux_normalize_to_off` is `true` (the remote
-///     client rewrites `-C split-debuginfo=unpacked|packed` to `-C split-debuginfo=off`).
+///     client rewrites `-C split-debuginfo=unpacked` to `-C split-debuginfo=off`).
 ///   - Rejected for `ShardableLocalLink` (`allow_linux_normalize_to_off == false`), where
 ///     local `rustc` links remote object shards directly.
 pub(crate) fn is_split_debuginfo_remote_supported(
@@ -74,7 +79,13 @@ pub(crate) fn is_split_debuginfo_remote_supported(
 ) -> bool {
     match mode {
         None | Some("off") => true,
-        Some("packed" | "unpacked") => {
+        Some("packed") => {
+            is_metadata_only
+                || target_triple.contains("-apple-")
+                || crate::toolchain::is_windows_msvc_target(target_triple)
+                || (allow_linux_normalize_to_off && target_triple.contains("linux"))
+        }
+        Some("unpacked") => {
             is_metadata_only
                 || target_triple.contains("-apple-")
                 || (allow_linux_normalize_to_off && target_triple.contains("linux"))
@@ -402,17 +413,15 @@ pub(crate) fn compute_needs_external_sysroot(
             ExternalLibKind::Dylib => {
                 l.verbatim || !is_standard_os_runtime_lib_for_target(&l.name, target_triple)
             }
-            ExternalLibKind::Static => {
-                let filename = if l.verbatim {
-                    l.name.clone()
-                } else {
-                    format!("lib{}.a", l.name)
-                };
-                !classified
-                    .native_search_dirs
-                    .iter()
-                    .any(|d| d.path.join(&filename).is_file())
-            }
+            ExternalLibKind::Static => !classified.native_search_dirs.iter().any(|d| {
+                crate::toolchain::find_static_lib_in_dir(
+                    &d.path,
+                    &l.name,
+                    l.verbatim,
+                    target_triple,
+                )
+                .is_some()
+            }),
             ExternalLibKind::Framework => {
                 !crate::toolchain::is_darwin_target(target_triple)
                     || !classified.external_framework_search_dirs.is_empty()

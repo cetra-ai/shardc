@@ -786,21 +786,22 @@ pub(crate) fn apply_remote_link_codegen_action(
 fn partition_static_libs_in_native_dirs(
     libs: &[(String, bool)],
     native_search_dirs: &[SearchDir],
+    target_triple: &str,
 ) -> (Vec<String>, bool) {
     let mut verbatim_static_files = Vec::new();
     let mut has_missing = false;
     for (name, is_verbatim) in libs {
-        let filename = if *is_verbatim {
-            name.clone()
-        } else {
-            format!("lib{name}.a")
-        };
-        let found = native_search_dirs
-            .iter()
-            .any(|d| d.path.join(&filename).is_file());
-        if found {
-            if *is_verbatim && !verbatim_static_files.contains(name) {
-                verbatim_static_files.push(name.clone());
+        let matched = native_search_dirs.iter().find_map(|d| {
+            crate::toolchain::find_static_lib_in_dir(&d.path, name, *is_verbatim, target_triple)
+        });
+        if let Some(matched_filename) = matched {
+            if *is_verbatim {
+                if !verbatim_static_files.contains(&matched_filename) {
+                    verbatim_static_files.push(matched_filename);
+                }
+                if !verbatim_static_files.contains(name) {
+                    verbatim_static_files.push(name.clone());
+                }
             }
         } else {
             has_missing = true;
@@ -812,9 +813,10 @@ fn partition_static_libs_in_native_dirs(
 fn resolve_static_libs_in_native_dirs(
     libs: &[(String, bool)],
     native_search_dirs: &[SearchDir],
+    target_triple: &str,
 ) -> Option<Vec<String>> {
     let (verbatim_static_files, has_missing) =
-        partition_static_libs_in_native_dirs(libs, native_search_dirs);
+        partition_static_libs_in_native_dirs(libs, native_search_dirs, target_triple);
     if has_missing {
         None
     } else {
@@ -2128,9 +2130,11 @@ pub fn classify_driver_args_for_host(
         && !emit_kinds.is_empty()
         && emit_kinds.iter().all(|k| k == "metadata" || k == "dep-info")
     {
-        let Some(verbatim_static_files) =
-            resolve_static_libs_in_native_dirs(&pending_static_libs, &native_search_dirs)
-        else {
+        let Some(verbatim_static_files) = resolve_static_libs_in_native_dirs(
+            &pending_static_libs,
+            &native_search_dirs,
+            effective_target,
+        ) else {
             local_only!("missing bundling static library in target native search dirs");
         };
         let mut strip_indices = linker_only_codegen_indices;
@@ -2194,9 +2198,11 @@ pub fn classify_driver_args_for_host(
         && crate_types.iter().all(|ct| ct == "lib" || ct == "rlib")
         && !(prefer_dynamic_enabled && crate_types.iter().any(|ct| ct == "lib"))
     {
-        let Some(verbatim_static_files) =
-            resolve_static_libs_in_native_dirs(&pending_static_libs, &native_search_dirs)
-        else {
+        let Some(verbatim_static_files) = resolve_static_libs_in_native_dirs(
+            &pending_static_libs,
+            &native_search_dirs,
+            effective_target,
+        ) else {
             local_only!("missing bundling static library in target native search dirs");
         };
         let mut strip_indices = linker_only_codegen_indices;
@@ -2285,7 +2291,11 @@ pub fn classify_driver_args_for_host(
         && !rpath_enabled
         && !(prefer_dynamic_enabled && remote_link_kind != RemoteLinkKind::ProcMacro);
     let (in_target_verbatim_static_files, has_external_static_lib) = if remote_link_eligible {
-        partition_static_libs_in_native_dirs(&remote_link_static_libs, &native_search_dirs)
+        partition_static_libs_in_native_dirs(
+            &remote_link_static_libs,
+            &native_search_dirs,
+            effective_target,
+        )
     } else {
         (Vec::new(), false)
     };
@@ -2883,7 +2893,7 @@ mod tests {
                 assert!(!ext.attached_eq);
                 assert_eq!(ext.prefix_with_eq, "noprelude:core=");
                 assert_eq!(ext.crate_name, "core");
-                assert_eq!(ext.path, PathBuf::from("/p/libcore.rlib"));
+                assert_eq!(ext.path, lexical_normalize(&cwd.join("/p/libcore.rlib")));
                 // --out-dir was prepended, so ext.arg_idx points to the value token in normalized_args.
                 assert_eq!(c.normalized_args[ext.arg_idx], "noprelude:core=/p/libcore.rlib");
             }
@@ -2936,7 +2946,10 @@ mod tests {
                 assert!(dag_ctx.is_proc_macro_crate);
                 assert!(dag_ctx.json_artifacts_requested);
                 assert!(!dag_ctx.has_untracked_externs);
-                assert_eq!(dag_ctx.direct_extern_paths, vec![PathBuf::from("/deps/libquote.rlib")]);
+                assert_eq!(
+                    dag_ctx.direct_extern_paths,
+                    vec![lexical_normalize(&cwd.join("/deps/libquote.rlib"))]
+                );
                 assert_eq!(dag_ctx.out_dir, cwd.join("target/debug/deps"));
             }
             Classification::RemoteEligible(_)
@@ -3865,8 +3878,8 @@ mod tests {
                 assert_eq!(
                     remote.external_native_search_dirs,
                     vec![
-                        PathBuf::from("/opt/ext/lib"),
-                        PathBuf::from("/opt/ext/other"),
+                        lexical_normalize(&cwd.join("/opt/ext/lib")),
+                        lexical_normalize(&cwd.join("/opt/ext/other")),
                     ]
                 );
                 assert!(
@@ -5040,7 +5053,7 @@ mod tests {
                 assert!(remote.requires_external_native_linking);
                 assert_eq!(
                     remote.external_framework_search_dirs,
-                    vec![PathBuf::from("/opt/homebrew/Frameworks")]
+                    vec![lexical_normalize(&cwd.join("/opt/homebrew/Frameworks"))]
                 );
                 assert!(
                     !remote
@@ -6320,5 +6333,97 @@ mod tests {
         );
 
         assert!(!is_safe_link_lib_name(r"foo\bar"));
+    }
+
+    #[test]
+    fn classify_windows_msvc_static_lib_resolves_dot_lib_and_fallback_dot_a() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+        let target_dir = cwd.join("target");
+        let native_dir = target_dir.join("debug/build/pkg/out");
+        fs::create_dir_all(&native_dir).unwrap();
+        fs::write(native_dir.join("foo.lib"), b"coff lib").unwrap();
+        fs::write(native_dir.join("libbar.a"), b"gnu ar").unwrap();
+        fs::write(native_dir.join("BAZ.LIB"), b"verbatim upper").unwrap();
+
+        let native_arg = format!("native={}", native_dir.display());
+        let out_dir = target_dir.join("debug/deps");
+        fs::create_dir_all(&out_dir).unwrap();
+        let out_dir_str = out_dir.display().to_string();
+
+        // 1. Resolves `.lib`, fallback `lib<name>.a`, and case-insensitive `+verbatim`.
+        let ok_args = s(&[
+            "--crate-name",
+            "win_consumer",
+            "--crate-type",
+            "rlib",
+            "--emit=dep-info,metadata,link",
+            "--target",
+            "x86_64-pc-windows-msvc",
+            "--out-dir",
+            &out_dir_str,
+            "-L",
+            &native_arg,
+            "-l",
+            "static=foo",
+            "-l",
+            "static=bar",
+            "-l",
+            "static:+verbatim=baz.lib",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&ok_args, cwd, Some(cwd), None, Some(&target_dir), &[]) {
+            Classification::RemoteEligible(c) => {
+                assert!(c.verbatim_static_files.contains(&"BAZ.LIB".to_string()));
+                assert!(c.verbatim_static_files.contains(&"baz.lib".to_string()));
+            }
+            other => panic!("expected RemoteEligible for Windows static libs, got {other:?}"),
+        }
+
+        // 2. Missing static lib on Windows falls back to LocalOnly.
+        let missing_args = s(&[
+            "--crate-name",
+            "win_consumer",
+            "--crate-type",
+            "rlib",
+            "--emit=dep-info,metadata,link",
+            "--target",
+            "x86_64-pc-windows-msvc",
+            "--out-dir",
+            &out_dir_str,
+            "-L",
+            &native_arg,
+            "-l",
+            "static=missing_lib",
+            "src/lib.rs",
+        ]);
+        assert!(matches!(
+            classify_rustc_args(&missing_args, cwd, Some(cwd), None, Some(&target_dir), &[]),
+            Classification::LocalOnly { .. }
+        ));
+
+        // 3. Remote-linkable bin with resolved `.lib` does not mark requires_external_native_linking.
+        let bin_args = s(&[
+            "--crate-name",
+            "win_bin",
+            "--crate-type",
+            "bin",
+            "--emit=dep-info,link",
+            "--target",
+            "x86_64-pc-windows-msvc",
+            "--out-dir",
+            &out_dir_str,
+            "-L",
+            &native_arg,
+            "-l",
+            "static=foo",
+            "src/main.rs",
+        ]);
+        match classify_rustc_args(&bin_args, cwd, Some(cwd), None, Some(&target_dir), &[]) {
+            Classification::RemoteLinkable { remote, .. } => {
+                assert!(!remote.requires_external_native_linking);
+            }
+            other => panic!("expected RemoteLinkable with resolved .lib, got {other:?}"),
+        }
     }
 }

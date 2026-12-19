@@ -1060,17 +1060,106 @@ fn native_dir_entry_allowed(
     out_dir_hygiene: bool,
 ) -> bool {
     let ext = path.extension().and_then(|e| e.to_str());
-    let is_archive_ext = if out_dir_hygiene {
-        matches!(ext, Some("a" | "lib"))
-    } else {
-        matches!(ext, Some("a" | "o" | "lib"))
-    };
+    let is_archive_ext = ext.is_some_and(|e| {
+        e.eq_ignore_ascii_case("a")
+            || e.eq_ignore_ascii_case("lib")
+            || (!out_dir_hygiene && (e.eq_ignore_ascii_case("o") || e.eq_ignore_ascii_case("obj")))
+    });
     let is_verbatim = classified
         .verbatim_static_files
         .iter()
-        .any(|v| v == filename);
+        .any(|v| v.eq_ignore_ascii_case(filename));
     let is_cli_ref = out_dir_hygiene && cli_ref_files.contains(filename);
     is_archive_ext || is_verbatim || is_cli_ref
+}
+
+/// Collects and sorts all allowed regular files in `dir` for deterministic emission.
+/// Returns `Ok(Vec::new())` if `dir` does not exist on disk.
+fn collect_allowed_native_dir_entries(
+    dir: &SearchDir,
+    classified: &ClassifiedRemote,
+    out_dir_hygiene: bool,
+) -> Result<Vec<(String, PathBuf, bool)>, InputCollectionError> {
+    let entries = match fs::read_dir(&dir.path) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(InputCollectionError::IoError),
+    };
+    let cli_ref_files = if out_dir_hygiene {
+        extract_native_dir_cli_referenced_files(dir, classified)
+    } else {
+        HashSet::new()
+    };
+    let mut collected = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|_| InputCollectionError::IoError)?;
+        let path = entry.path();
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(InputCollectionError::IoError),
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(filename) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if filename.contains('\0') {
+            continue;
+        }
+        if !native_dir_entry_allowed(&path, &filename, classified, &cli_ref_files, out_dir_hygiene)
+        {
+            continue;
+        }
+        let is_executable = crate::platform::metadata_is_unix_executable(&meta);
+        collected.push((filename, path, is_executable));
+    }
+    collected.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(collected)
+}
+
+/// Computes deterministic exact-case alias paths for `windows-msvc` static libs so
+/// case-sensitive Linux workers find the requested casing even when Windows disk casing differs.
+fn collect_windows_static_lib_aliases<'a, T>(
+    dir_idx: usize,
+    effective_target: &str,
+    cli_native_libs: &[crate::client::dag::NativeLibSpec],
+    seen_filenames: &mut HashSet<String>,
+    emitted_entries: &'a [(String, T, bool)],
+) -> Vec<(String, &'a T, bool)> {
+    let mut aliases = Vec::new();
+    if !crate::toolchain::is_windows_msvc_target(effective_target) {
+        return aliases;
+    }
+    for spec in cli_native_libs {
+        if spec.kind != crate::client::dag::NativeLibKind::Static {
+            continue;
+        }
+        for expected in crate::toolchain::static_lib_candidate_filenames(
+            &spec.name,
+            spec.verbatim,
+            effective_target,
+        ) {
+            if seen_filenames.contains(&expected) {
+                break;
+            }
+            if let Some((_, payload, is_executable)) = emitted_entries
+                .iter()
+                .find(|(fname, _, _)| fname.eq_ignore_ascii_case(&expected))
+            {
+                if seen_filenames.insert(expected.clone()) {
+                    aliases.push((
+                        format!("native/{dir_idx}/{expected}"),
+                        payload,
+                        *is_executable,
+                    ));
+                }
+                break;
+            }
+        }
+    }
+    aliases
 }
 
 pub fn collect_cargo_inputs(
@@ -1364,54 +1453,47 @@ pub fn try_collect_cargo_inputs_with_options(
         });
     }
 
+    let effective_target = classified
+        .target_triple
+        .as_deref()
+        .or(crate::toolchain::native_host_default_target_triple())
+        .unwrap_or("");
     for dir in &classified.native_search_dirs {
-        let entries = match fs::read_dir(&dir.path) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Err(InputCollectionError::IoError),
-        };
-        let cli_ref_files = if options.out_dir_hygiene {
-            extract_native_dir_cli_referenced_files(dir, classified)
-        } else {
-            HashSet::new()
-        };
-        for entry_res in entries {
-            let entry = entry_res.map_err(|_| InputCollectionError::IoError)?;
-            let path = entry.path();
-            let meta = match fs::metadata(&path) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => return Err(InputCollectionError::IoError),
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            let Some(filename) = entry.file_name().to_str().map(ToOwned::to_owned) else {
-                continue;
-            };
-            if filename.contains('\0') {
-                continue;
-            }
-            if !native_dir_entry_allowed(
-                &path,
-                &filename,
-                classified,
-                &cli_ref_files,
-                options.out_dir_hygiene,
-            ) {
-                continue;
-            }
-
+        let dir_entries =
+            collect_allowed_native_dir_entries(dir, classified, options.out_dir_hygiene)?;
+        if dir_entries.is_empty() {
+            continue;
+        }
+        let mut seen_filenames = HashSet::with_capacity(dir_entries.len());
+        let mut emitted_entries: Vec<(String, String, bool)> =
+            Vec::with_capacity(dir_entries.len());
+        for (filename, path, is_executable) in dir_entries {
             let bytes = fs::read(&path).map_err(|_| InputCollectionError::IoError)?;
             let digest = blake3::hash(&bytes).to_hex().to_string();
-            let is_executable = crate::platform::metadata_is_unix_executable(&meta);
             blob_bytes.entry(digest.clone()).or_insert(bytes);
             blob_paths.entry(digest.clone()).or_insert(path);
             input_manifest.push(InputFile {
                 canonical_path: format!("native/{}/{filename}", dir.idx),
                 kind: InputKind::Regular as i32,
                 is_executable,
-                digest,
+                digest: digest.clone(),
+                symlink_target: String::new(),
+            });
+            seen_filenames.insert(filename.clone());
+            emitted_entries.push((filename, digest, is_executable));
+        }
+        for (alias_canonical, matched_digest, matched_exec) in collect_windows_static_lib_aliases(
+            dir.idx,
+            effective_target,
+            &classified.cli_native_libs,
+            &mut seen_filenames,
+            &emitted_entries,
+        ) {
+            input_manifest.push(InputFile {
+                canonical_path: alias_canonical,
+                kind: InputKind::Regular as i32,
+                is_executable: matched_exec,
+                digest: matched_digest.clone(),
                 symlink_target: String::new(),
             });
         }
@@ -1689,49 +1771,37 @@ pub async fn try_collect_cargo_inputs_with_daemon_options(
         }
     }
 
+    let effective_target = classified
+        .target_triple
+        .as_deref()
+        .or(crate::toolchain::native_host_default_target_triple())
+        .unwrap_or("");
     for dir in &classified.native_search_dirs {
-        let entries = match fs::read_dir(&dir.path) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Err(InputCollectionError::IoError),
-        };
-        let cli_ref_files = if options.out_dir_hygiene {
-            extract_native_dir_cli_referenced_files(dir, classified)
-        } else {
-            HashSet::new()
-        };
-        for entry_res in entries {
-            let entry = entry_res.map_err(|_| InputCollectionError::IoError)?;
-            let path = entry.path();
-            let meta = match fs::metadata(&path) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => return Err(InputCollectionError::IoError),
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            let Some(filename) = entry.file_name().to_str().map(ToOwned::to_owned) else {
-                continue;
-            };
-            if filename.contains('\0') {
-                continue;
-            }
-            if !native_dir_entry_allowed(
-                &path,
-                &filename,
-                classified,
-                &cli_ref_files,
-                options.out_dir_hygiene,
-            ) {
-                continue;
-            }
-
-            let is_executable = crate::platform::metadata_is_unix_executable(&meta);
+        let dir_entries =
+            collect_allowed_native_dir_entries(dir, classified, options.out_dir_hygiene)?;
+        if dir_entries.is_empty() {
+            continue;
+        }
+        let mut seen_filenames = HashSet::with_capacity(dir_entries.len());
+        for (filename, path, is_executable) in &dir_entries {
             pending_files.push(PendingRegularFile {
-                path,
+                path: path.clone(),
                 canonical_path: format!("native/{}/{filename}", dir.idx),
-                is_executable,
+                is_executable: *is_executable,
+            });
+            seen_filenames.insert(filename.clone());
+        }
+        for (alias_canonical, matched_path, matched_exec) in collect_windows_static_lib_aliases(
+            dir.idx,
+            effective_target,
+            &classified.cli_native_libs,
+            &mut seen_filenames,
+            &dir_entries,
+        ) {
+            pending_files.push(PendingRegularFile {
+                path: matched_path.clone(),
+                canonical_path: alias_canonical,
+                is_executable: matched_exec,
             });
         }
     }
@@ -4087,5 +4157,153 @@ exclude = ["crates"]
         .unwrap_err();
         assert_eq!(outside_manifest, InputCollectionError::Other);
         assert_eq!(outside_manifest.fallback_reason(), "input_collection_failed");
+    }
+
+    #[tokio::test]
+    async fn collect_windows_msvc_native_dir_includes_uppercase_lib_and_aliases_requested_case() {
+        use crate::client::classify::{CrateTimeKind, RemoteLinkKind};
+        use crate::client::dag::{NativeLibKind, NativeLibSpec};
+
+        let tmp = TempDir::new().unwrap();
+        let pkg = tmp.path().join("pkg");
+        let src = pkg.join("src");
+        let native_dir = tmp.path().join("native");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&native_dir).unwrap();
+        fs::write(src.join("lib.rs"), "pub fn f() {}\n").unwrap();
+        fs::write(native_dir.join("FOO.LIB"), b"uppercase coff archive").unwrap();
+        fs::write(native_dir.join("exact.lib"), b"exact coff archive").unwrap();
+        fs::write(native_dir.join("extra.OBJ"), b"coff object").unwrap();
+        fs::write(native_dir.join("skip.txt"), b"not a native lib").unwrap();
+
+        let foo_digest = blake3::hash(b"uppercase coff archive").to_hex().to_string();
+        let exact_digest = blake3::hash(b"exact coff archive").to_hex().to_string();
+
+        let classified = ClassifiedRemote {
+            input_rs_abs: src.join("lib.rs"),
+            input_rs_arg_idx: 0,
+            input_rs_is_relative: true,
+            client_out_dir: tmp.path().join("target/debug/deps"),
+            derived_target_root: None,
+            cargo_target_dir: None,
+            target_triple: Some("x86_64-pc-windows-msvc".to_string()),
+            crate_name: Some("win_collect".to_string()),
+            opt_level: "0".to_string(),
+            split_debuginfo: None,
+            is_metadata_only: false,
+            is_proc_macro_crate: false,
+            crate_time_kind: CrateTimeKind::Lib,
+            remote_link_kind: RemoteLinkKind::None,
+            json_artifacts_requested: false,
+            direct_externs: Vec::new(),
+            dep_search_dirs: Vec::new(),
+            native_search_dirs: vec![SearchDir {
+                path: native_dir.clone(),
+                idx: 0,
+            }],
+            verbatim_static_files: Vec::new(),
+            cli_native_libs: vec![
+                NativeLibSpec {
+                    kind: NativeLibKind::Static,
+                    name: "foo".to_string(),
+                    verbatim: false,
+                    bundle: true,
+                },
+                NativeLibSpec {
+                    kind: NativeLibKind::Static,
+                    name: "exact".to_string(),
+                    verbatim: false,
+                    bundle: true,
+                },
+            ],
+            external_native_search_dirs: Vec::new(),
+            external_framework_search_dirs: Vec::new(),
+            requires_external_native_linking: false,
+            has_user_src_remap: false,
+            debuginfo_enabled: false,
+            extra_filename: None,
+            normalized_args: vec!["src/lib.rs".to_string()],
+        };
+
+        let unused_daemon = DaemonClient::for_socket(tmp.path().join("unused.sock"));
+
+        // 1. Check both sync and daemon-batched collection with out_dir_hygiene=true:
+        //    - `FOO.LIB` is emitted AND aliased as `native/0/foo.lib` with the same digest.
+        //    - `exact.lib` is emitted once without duplicate `native/0/exact.lib`.
+        //    - `libfoo.a` is NOT aliased since `foo.lib` matched.
+        //    - `extra.OBJ` is excluded when out_dir_hygiene=true.
+        for use_daemon in [false, true] {
+            let collected = if use_daemon {
+                try_collect_cargo_inputs_with_daemon_options(
+                    &classified,
+                    &empty_resolved_deps(),
+                    Some(&pkg),
+                    None,
+                    1024 * 1024,
+                    &unused_daemon,
+                    CollectOptions {
+                        use_tree_bundles: false,
+                        out_dir_hygiene: true,
+                    },
+                )
+                .await
+                .unwrap()
+            } else {
+                try_collect_cargo_inputs_with_options(
+                    &classified,
+                    &empty_resolved_deps(),
+                    Some(&pkg),
+                    None,
+                    1024 * 1024,
+                    CollectOptions {
+                        use_tree_bundles: false,
+                        out_dir_hygiene: true,
+                    },
+                )
+                .unwrap()
+            };
+
+            let native_entries: Vec<(&str, &str)> = collected
+                .input_manifest
+                .iter()
+                .filter(|f| f.canonical_path.starts_with("native/"))
+                .map(|f| (f.canonical_path.as_str(), f.digest.as_str()))
+                .collect();
+            assert_eq!(
+                native_entries,
+                vec![
+                    ("native/0/FOO.LIB", foo_digest.as_str()),
+                    ("native/0/exact.lib", exact_digest.as_str()),
+                    ("native/0/foo.lib", foo_digest.as_str()),
+                ],
+                "unexpected native entries for use_daemon={use_daemon}"
+            );
+        }
+
+        // 2. When out_dir_hygiene=false, `.OBJ` (case-insensitive) is also included.
+        let no_hygiene = try_collect_cargo_inputs_with_options(
+            &classified,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            None,
+            1024 * 1024,
+            CollectOptions {
+                use_tree_bundles: false,
+                out_dir_hygiene: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            no_hygiene
+                .input_manifest
+                .iter()
+                .any(|f| f.canonical_path == "native/0/extra.OBJ")
+        );
+        assert!(
+            !no_hygiene
+                .input_manifest
+                .iter()
+                .any(|f| f.canonical_path == "native/0/skip.txt")
+        );
     }
 }

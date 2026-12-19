@@ -324,7 +324,7 @@ async fn run_local_early_traced(
 ) -> anyhow::Result<WrapOutput> {
     let mut trace = start_trace_session(config, args, cwd, client_env, None);
     let dag_store = DagStore::new(config.client_dag_dir());
-    let is_clippy = rustc_path.file_name().and_then(|n| n.to_str()) == Some("clippy-driver");
+    let is_clippy = crate::toolchain::driver_basename_matches(rustc_path, "clippy-driver");
     if let Some(t) = trace.as_mut() {
         t.set_is_clippy(is_clippy);
     }
@@ -967,10 +967,8 @@ async fn run_shardable_or_local_fallback(
     if let Some(local_link) = shardable_fallback
         && emitted_pipelined_metadata.is_none()
         && let Some(dc) = daemon
-        && matches!(
-            rustc_path.file_name().and_then(|n| n.to_str()),
-            Some("rustc" | "clippy-driver")
-        )
+        && (crate::toolchain::driver_basename_matches(rustc_path, "rustc")
+            || crate::toolchain::driver_basename_matches(rustc_path, "clippy-driver"))
     {
         let (toolchain, daemon_glibc) = match dc.probe_driver(rustc_path, cwd, client_env).await {
             Ok((Some(tc), glibc)) => (
@@ -1205,7 +1203,7 @@ async fn run_wrap_traced(
     trace: &mut Option<TraceSession>,
 ) -> anyhow::Result<WrapOutput> {
     let dag_store = DagStore::new(config.client_dag_dir());
-    let is_clippy = rustc_path.file_name().and_then(|n| n.to_str()) == Some("clippy-driver");
+    let is_clippy = crate::toolchain::driver_basename_matches(rustc_path, "clippy-driver");
     if let Some(t) = trace.as_mut() {
         t.set_is_clippy(is_clippy);
     }
@@ -1317,8 +1315,7 @@ async fn run_wrap_traced(
         out_dir_env,
         cargo_target_dir_env,
         &config.client.exclude_crates,
-        cfg!(all(target_os = "macos", target_arch = "aarch64"))
-            .then_some("aarch64-apple-darwin"),
+        crate::toolchain::native_host_default_target_triple(),
         is_clippy,
     );
     if let (Some(t), Some(started)) = (trace.as_mut(), classify_started) {
@@ -1463,8 +1460,7 @@ async fn run_wrap_traced(
                 }) {
                     expanded.remove(0);
                 }
-                let default_target = cfg!(all(target_os = "macos", target_arch = "aarch64"))
-                    .then_some("aarch64-apple-darwin");
+                let default_target = crate::toolchain::native_host_default_target_triple();
                 let reclass = classify_driver_args_for_host(
                     &expanded,
                     cwd,
@@ -1663,10 +1659,9 @@ async fn run_wrap_traced(
         }
     }
 
-    if !matches!(
-        rustc_path.file_name().and_then(|n| n.to_str()),
-        Some("rustc" | "clippy-driver")
-    ) {
+    if !crate::toolchain::driver_basename_matches(rustc_path, "rustc")
+        && !crate::toolchain::driver_basename_matches(rustc_path, "clippy-driver")
+    {
         let reason = "probe_driver_unsupported";
         if let Some(t) = trace.as_mut() {
             t.set_fallback(reason);
@@ -5448,7 +5443,11 @@ fn maybe_record_local_json_artifact(
     let kind = ArtifactKind::from_path(&artifact_path);
     if !matches!(
         kind,
-        ArtifactKind::Rmeta | ArtifactKind::Rlib | ArtifactKind::So | ArtifactKind::Dylib
+        ArtifactKind::Rmeta
+            | ArtifactKind::Rlib
+            | ArtifactKind::So
+            | ArtifactKind::Dylib
+            | ArtifactKind::Dll
     ) {
         return None;
     }
@@ -5475,7 +5474,7 @@ fn maybe_record_local_json_artifact(
     }
     let dag_native_libs = filter_native_libs_for_dag_record(
         cli_native_libs,
-        is_proc_macro_crate || matches!(kind, ArtifactKind::So | ArtifactKind::Dylib),
+        is_proc_macro_crate || kind.is_host_dylib(),
     );
     if let Err(err) = dag_store.record_native_libs(&digest, &dag_native_libs) {
         tracing::warn!(
@@ -5684,7 +5683,10 @@ fn promote_speculative_result(
                 let hash_for_recipe = host_build_recipe.is_some()
                     && matches!(
                         kind,
-                        ArtifactKind::Rmeta | ArtifactKind::Rlib | ArtifactKind::Dylib
+                        ArtifactKind::Rmeta
+                            | ArtifactKind::Rlib
+                            | ArtifactKind::Dylib
+                            | ArtifactKind::Dll
                     );
                 let digest = if hash_for_dag || hash_for_recipe {
                     DagStore::hash_file(entry.path()).ok()
@@ -6349,7 +6351,7 @@ async fn run_local_with_dag(
     host_build_recipe: Option<&BuildRecipe>,
 ) -> anyhow::Result<WrapOutput> {
     const MAX_LOCAL_TELEMETRY_STDERR_BYTES: usize = 16 * 1024;
-    let kind = if rustc_path.file_name().and_then(|n| n.to_str()) == Some("clippy-driver") {
+    let kind = if crate::toolchain::driver_basename_matches(rustc_path, "clippy-driver") {
         LocalInvocationKind::ClippyDriver
     } else {
         LocalInvocationKind::Rustc
@@ -6632,6 +6634,7 @@ async fn run_local_with_dag(
                             | ArtifactKind::Rlib
                             | ArtifactKind::So
                             | ArtifactKind::Dylib
+                            | ArtifactKind::Dll
                     );
                     let info = if is_dag_artifact
                         && (dep_entries.is_some() || effective_host_build_recipe.is_some())
@@ -6662,7 +6665,7 @@ async fn run_local_with_dag(
                             }
                             let filtered_native = filter_native_libs_for_dag_record(
                                 native_libs_all,
-                                is_pm || matches!(kind, ArtifactKind::So | ArtifactKind::Dylib),
+                                is_pm || kind.is_host_dylib(),
                             );
                             if let Err(err) =
                                 dag_store.record_native_libs(&info.digest, &filtered_native)
@@ -6688,7 +6691,10 @@ async fn run_local_with_dag(
                         emitted.push((dest, kind, info.digest.clone()));
                         if matches!(
                             kind,
-                            ArtifactKind::Rlib | ArtifactKind::Dylib | ArtifactKind::So
+                            ArtifactKind::Rlib
+                                | ArtifactKind::Dylib
+                                | ArtifactKind::Dll
+                                | ArtifactKind::So
                         ) {
                             recipe_targets.push((kind, info.digest));
                         }
@@ -7070,6 +7076,7 @@ async fn run_local_with_dag(
                     ArtifactKind::Rlib
                         | ArtifactKind::Rmeta
                         | ArtifactKind::Dylib
+                        | ArtifactKind::Dll
                         | ArtifactKind::So
                 ) && let Err(err) = dag_store.record_build_recipe(digest, recipe)
                 {
@@ -9955,6 +9962,8 @@ mod tests {
                     for mode in ["unpacked", "packed"] {
                         let expected = is_meta
                             || target.contains("-apple-")
+                            || (mode == "packed"
+                                && crate::toolchain::is_windows_msvc_target(target))
                             || (allow_linux_norm && target.contains("linux"));
                         assert_eq!(
                             is_split_debuginfo_remote_supported(
@@ -10043,14 +10052,17 @@ mod tests {
             None
         );
 
-        // 2. maybe_record_local_json_artifact records .dylib with empty edges [] for proc-macro crates
+        // 2. maybe_record_local_json_artifact records .dylib and .dll with empty edges [] for proc-macro crates
         let tmp = TempDir::new().unwrap();
         let cwd = tmp.path();
         let dag_store = DagStore::new(cwd.join("dag"));
         let dylib_path = cwd.join("target/debug/deps/libpm_test.dylib");
+        let dll_path = cwd.join("target/debug/deps/pm_win_test.dll");
         fs::create_dir_all(dylib_path.parent().unwrap()).unwrap();
         fs::write(&dylib_path, b"fake mach-o dylib").unwrap();
+        fs::write(&dll_path, b"fake pe dll").unwrap();
         let dylib_digest = DagStore::hash_file(&dylib_path).unwrap();
+        let dll_digest = DagStore::hash_file(&dll_path).unwrap();
 
         let pm_ctx = DagLocalContext {
             is_proc_macro_crate: true,
@@ -10063,28 +10075,35 @@ mod tests {
         let pm_entries = pre_hash_direct_externs(&pm_ctx).unwrap();
         assert!(pm_entries.is_empty());
 
-        let json_line = format!(
-            r#"{{"$message_type":"artifact","artifact":"{}","emit":"link"}}"#,
-            dylib_path.display()
-        );
-        maybe_record_local_json_artifact(
-            json_line.as_bytes(),
-            cwd,
-            &dag_store,
-            &pm_entries,
-            None,
-            &pm_ctx.cli_native_libs,
-            pm_ctx.is_proc_macro_crate,
-        );
-        let recorded = dag_store
-            .load(&dylib_digest)
-            .unwrap()
-            .expect(".dylib DAG entry should be recorded");
-        assert!(recorded.is_empty());
-        assert_eq!(
-            dag_store.load_native_libs(&dylib_digest).unwrap(),
-            Some(Vec::new())
-        );
+        for (label, path, digest) in [
+            (".dylib", &dylib_path, &dylib_digest),
+            (".dll", &dll_path, &dll_digest),
+        ] {
+            let json_line = serde_json::json!({
+                "$message_type": "artifact",
+                "artifact": path.to_string_lossy(),
+                "emit": "link",
+            })
+            .to_string();
+            maybe_record_local_json_artifact(
+                json_line.as_bytes(),
+                cwd,
+                &dag_store,
+                &pm_entries,
+                None,
+                &pm_ctx.cli_native_libs,
+                pm_ctx.is_proc_macro_crate,
+            );
+            let recorded = dag_store
+                .load(digest)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{label} DAG entry should be recorded"));
+            assert!(recorded.is_empty());
+            assert_eq!(
+                dag_store.load_native_libs(digest).unwrap(),
+                Some(Vec::new())
+            );
+        }
 
         // 3. format_cluster_status displays [+extra_targets] when present and omits when only host_triple
         let status = ClusterStatus {
@@ -15128,6 +15147,75 @@ mod tests {
                 name: "framework:".to_string(),
                 verbatim: false,
             }
+        );
+    }
+
+    #[test]
+    fn compute_needs_external_sysroot_resolves_windows_msvc_static_lib_in_native_dir() {
+        let tmp = TempDir::new().unwrap();
+        let native_dir = tmp.path().join("native");
+        fs::create_dir_all(&native_dir).unwrap();
+        fs::write(native_dir.join("FOO.LIB"), b"coff lib").unwrap();
+        fs::write(native_dir.join("libbar.a"), b"fallback gnu ar").unwrap();
+
+        let classified = ClassifiedRemote {
+            input_rs_abs: tmp.path().join("src/main.rs"),
+            input_rs_arg_idx: 0,
+            input_rs_is_relative: true,
+            client_out_dir: tmp.path().join("target/debug"),
+            derived_target_root: None,
+            cargo_target_dir: None,
+            target_triple: Some("x86_64-pc-windows-msvc".to_string()),
+            crate_name: Some("win_app".to_string()),
+            opt_level: "0".to_string(),
+            split_debuginfo: None,
+            is_metadata_only: false,
+            is_proc_macro_crate: false,
+            crate_time_kind: CrateTimeKind::Bin,
+            remote_link_kind: RemoteLinkKind::Bin,
+            json_artifacts_requested: false,
+            direct_externs: Vec::new(),
+            dep_search_dirs: Vec::new(),
+            native_search_dirs: vec![SearchDir {
+                path: native_dir,
+                idx: 0,
+            }],
+            verbatim_static_files: Vec::new(),
+            cli_native_libs: Vec::new(),
+            external_native_search_dirs: Vec::new(),
+            external_framework_search_dirs: Vec::new(),
+            requires_external_native_linking: false,
+            has_user_src_remap: false,
+            debuginfo_enabled: false,
+            extra_filename: None,
+            normalized_args: Vec::new(),
+        };
+
+        let resolved_reqs = vec![
+            ExternalLibRequest {
+                kind: ExternalLibKind::Static,
+                name: "foo".to_string(),
+                verbatim: false,
+            },
+            ExternalLibRequest {
+                kind: ExternalLibKind::Static,
+                name: "bar".to_string(),
+                verbatim: false,
+            },
+        ];
+        assert_eq!(
+            compute_needs_external_sysroot(&classified, &resolved_reqs, "x86_64-pc-windows-msvc"),
+            (false, false)
+        );
+
+        let missing_reqs = vec![ExternalLibRequest {
+            kind: ExternalLibKind::Static,
+            name: "missing".to_string(),
+            verbatim: false,
+        }];
+        assert_eq!(
+            compute_needs_external_sysroot(&classified, &missing_reqs, "x86_64-pc-windows-msvc"),
+            (true, false)
         );
     }
 

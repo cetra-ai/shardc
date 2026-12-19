@@ -842,9 +842,7 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
                     "failed to record remote DAG native_libs"
                 );
             }
-        } else if is_proc_macro_crate
-            && matches!(entry.kind, ArtifactKind::So | ArtifactKind::Dylib)
-        {
+        } else if is_proc_macro_crate && entry.kind.is_host_dylib() {
             if let Err(err) = dag_store.record(entry.digest, &[]) {
                 tracing::warn!(
                     error = %err,
@@ -884,7 +882,7 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
             }
             if matches!(
                 entry.kind,
-                ArtifactKind::Rlib | ArtifactKind::Rmeta | ArtifactKind::Dylib
+                ArtifactKind::Rlib | ArtifactKind::Rmeta | ArtifactKind::Dylib | ArtifactKind::Dll
             ) && let Err(err) = dag_store.record_build_recipe(entry.digest, recipe)
             {
                 tracing::warn!(

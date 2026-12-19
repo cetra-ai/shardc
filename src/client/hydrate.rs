@@ -719,7 +719,7 @@ enum OverlayRebuildOutcome {
 }
 
 fn local_invocation_kind_for_rustc_path(rustc_path: &Path) -> LocalInvocationKind {
-    if rustc_path.file_name().and_then(|n| n.to_str()) == Some("clippy-driver") {
+    if crate::toolchain::driver_basename_matches(rustc_path, "clippy-driver") {
         LocalInvocationKind::ClippyDriver
     } else {
         LocalInvocationKind::Rustc

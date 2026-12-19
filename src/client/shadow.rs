@@ -151,15 +151,29 @@ pub fn select_shadow_worker_host(
     )
 }
 
-fn has_darwin_cfg_token(val: &str) -> bool {
-    val.to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| {
-            matches!(
-                tok,
-                "macos" | "darwin" | "apple" | "ios" | "objc" | "cocoa" | "framework"
-            )
-        })
+fn host_only_cfg_reject_reason(val: &str) -> Option<&'static str> {
+    let lower = val.to_ascii_lowercase();
+    let mut is_windows = false;
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if matches!(
+            tok,
+            "macos" | "darwin" | "apple" | "ios" | "objc" | "cocoa" | "framework"
+        ) {
+            return Some("darwin_specific_cfg_or_link_arg");
+        }
+        if matches!(
+            tok,
+            "windows" | "win32" | "winapi" | "msvc" | "ntdll" | "kernel32"
+        ) {
+            is_windows = true;
+        }
+    }
+    is_windows.then_some("windows_specific_cfg_or_link_arg")
+}
+
+fn is_shadowable_host_dylib_path(path: &str) -> bool {
+    path.ends_with(".dylib")
+        || (path.len() >= 4 && path.as_bytes()[path.len() - 4..].eq_ignore_ascii_case(b".dll"))
 }
 
 fn is_unsupported_shadow_codegen_val(val: &str) -> bool {
@@ -192,13 +206,13 @@ pub fn check_recipe_shadow_eligibility(recipe: &BuildRecipe) -> Result<(), &'sta
     for (i, arg) in args.iter().enumerate() {
         if arg == "--cfg" {
             if let Some(val) = args.get(i + 1)
-                && has_darwin_cfg_token(val)
+                && let Some(reason) = host_only_cfg_reject_reason(val)
             {
-                return Err("darwin_specific_cfg_or_link_arg");
+                return Err(reason);
             }
         } else if let Some(val) = arg.strip_prefix("--cfg=") {
-            if has_darwin_cfg_token(val) {
-                return Err("darwin_specific_cfg_or_link_arg");
+            if let Some(reason) = host_only_cfg_reject_reason(val) {
+                return Err(reason);
             }
         } else if arg == "-C" || arg == "--codegen" {
             if let Some(val) = args.get(i + 1)
@@ -232,7 +246,22 @@ pub fn check_recipe_shadow_eligibility(recipe: &BuildRecipe) -> Result<(), &'sta
 }
 
 pub fn dylib_filename_to_so(filename: &str) -> Option<String> {
-    filename.strip_suffix(".dylib").map(|stem| format!("{stem}.so"))
+    let (dir_prefix, base) = match filename.rfind('/') {
+        Some(idx) => (&filename[..=idx], &filename[idx + 1..]),
+        None => ("", filename),
+    };
+    if let Some(stem) = base.strip_suffix(".dylib")
+        && !stem.is_empty()
+    {
+        return Some(format!("{dir_prefix}{stem}.so"));
+    }
+    let bytes = base.as_bytes();
+    if bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".dll") {
+        let stem = &base[..bytes.len() - 4];
+        // Windows dll-prefix is ""; Linux dll-prefix is always "lib" (even for crate `libfoo` -> `liblibfoo-<h>.so`).
+        return Some(format!("{dir_prefix}lib{stem}.so"));
+    }
+    None
 }
 
 /// Rewrites any `-C split-debuginfo=...`, `-Csplit-debuginfo=...`, `--codegen=split-debuginfo=...`,
@@ -267,7 +296,7 @@ pub fn apply_shadow_substitutions_to_resolved_deps(
     substitutions: &HashMap<String, (ShadowArtifactEntry, (u32, u32))>,
 ) -> Result<Vec<ShadowSubstitutionEntry>, &'static str> {
     for f in &resolved_deps.files {
-        if f.canonical_path.ends_with(".dylib") {
+        if is_shadowable_host_dylib_path(&f.canonical_path) {
             if !substitutions.contains_key(&f.digest) {
                 return Err("missing_shadow_mapping");
             }
@@ -279,7 +308,7 @@ pub fn apply_shadow_substitutions_to_resolved_deps(
 
     let mut entries = Vec::new();
     for f in &mut resolved_deps.files {
-        if !f.canonical_path.ends_with(".dylib") {
+        if !is_shadowable_host_dylib_path(&f.canonical_path) {
             continue;
         }
         let macos_digest = f.digest.clone();
@@ -531,7 +560,7 @@ async fn resolve_shadow_node_inner(
     let mut nested_min_glibc: Option<GlibcVersion> = None;
 
     for ext in &recipe.direct_externs {
-        let dep_is_dylib = ext.artifact_kind == ArtifactKind::Dylib;
+        let dep_is_dylib = ext.artifact_kind.is_shadowable_host_dylib();
         let dep_target_digest = if !dep_is_dylib && ext.artifact_kind == ArtifactKind::Rmeta {
             match ctx.dag_store.load_rlib_pair(&ext.digest) {
                 Ok(Some(pair))
@@ -598,9 +627,7 @@ async fn resolve_shadow_node_inner(
                 }
             }
             for trans in &dep_mapping.transitive_rlibs {
-                if trans.artifact_kind == ArtifactKind::Dylib
-                    || trans.artifact_kind == ArtifactKind::So
-                {
+                if trans.artifact_kind.is_host_dylib() {
                     continue;
                 }
                 let key = (trans.filename.clone(), trans.digest.clone());
@@ -1069,7 +1096,9 @@ pub async fn resolve_shadow_proc_macros(
     let mut unique_dylib_digests = Vec::new();
     let mut seen_dylibs = HashSet::new();
     for f in &resolved_deps.files {
-        if f.canonical_path.ends_with(".dylib") && seen_dylibs.insert(f.digest.clone()) {
+        if is_shadowable_host_dylib_path(&f.canonical_path)
+            && seen_dylibs.insert(f.digest.clone())
+        {
             unique_dylib_digests.push(f.digest.clone());
         }
     }
@@ -3120,5 +3149,103 @@ mod tests {
         assert!(is_shadow_mapping_usable(&m_2_35, &ctx_2_35, true));
         assert!(!is_shadow_mapping_usable(&m_2_38, &ctx_2_35, true));
         assert!(!is_shadow_mapping_usable(&m_none, &ctx_2_38, true));
+    }
+
+    #[test]
+    fn dylib_filename_to_so_maps_windows_dll_with_dir_prefix_and_rejects_windows_cfgs() {
+        assert_eq!(
+            dylib_filename_to_so("pm_macro-abc.dll").as_deref(),
+            Some("libpm_macro-abc.so")
+        );
+        assert_eq!(
+            dylib_filename_to_so("deps/0/pm_macro-abc.DLL").as_deref(),
+            Some("deps/0/libpm_macro-abc.so")
+        );
+        assert_eq!(
+            dylib_filename_to_so("deps/0/libfoo-123.dll").as_deref(),
+            Some("deps/0/liblibfoo-123.so")
+        );
+        assert_eq!(
+            dylib_filename_to_so("deps/0/libpm-abc.dylib").as_deref(),
+            Some("deps/0/libpm-abc.so")
+        );
+        assert_eq!(dylib_filename_to_so(".dll"), None);
+        assert_eq!(dylib_filename_to_so("deps/.dylib"), None);
+
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src/lib.rs");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, "").unwrap();
+        let ok_recipe = base_recipe(&src, Some(tmp.path()), None);
+        assert_eq!(check_recipe_shadow_eligibility(&ok_recipe), Ok(()));
+
+        for bad_win_cfg in [
+            vec!["--cfg".to_string(), "windows".to_string()],
+            vec!["--cfg=msvc".to_string()],
+            vec!["--cfg".to_string(), "win32".to_string()],
+            vec!["--cfg=winapi".to_string()],
+            vec!["--cfg".to_string(), "ntdll".to_string()],
+            vec!["--cfg=kernel32".to_string()],
+            vec!["--cfg".to_string(), "target_os=\"windows\"".to_string()],
+        ] {
+            let mut r = ok_recipe.clone();
+            r.normalized_args.extend(bad_win_cfg);
+            assert_eq!(
+                check_recipe_shadow_eligibility(&r),
+                Err("windows_specific_cfg_or_link_arg")
+            );
+        }
+
+        // Apply shadow substitutions to a Windows `.dll` dep entry.
+        let win_digest = "win_dll_digest".to_string();
+        let shadow_so = ShadowArtifactEntry {
+            filename: "libpm_macro-abc.so".to_string(),
+            digest: "shadow_so_digest".to_string(),
+            size_bytes: 512,
+            is_executable: true,
+            artifact_kind: ArtifactKind::So,
+            source_macos_digest: win_digest.clone(),
+        };
+        let mut substitutions = HashMap::new();
+        substitutions.insert(win_digest.clone(), (shadow_so, (2, 35)));
+
+        let dll_local = tmp.path().join("pm_macro-abc.dll");
+        let mut resolved_deps = ResolvedDeps {
+            files: vec![crate::client::dag::ResolvedDepFile {
+                local_path: dll_local.clone(),
+                canonical_path: "deps/0/pm_macro-abc.dll".to_string(),
+                digest: win_digest,
+                size_bytes: 1024,
+                is_executable: false,
+                is_so: false,
+                is_stub: false,
+                linked_glibc: None,
+            }],
+            direct_dep_entries: Vec::new(),
+            direct_extern_canonical: HashMap::from([(
+                dll_local.clone(),
+                format!("{CANONICAL_PREFIX}/deps/0/pm_macro-abc.dll"),
+            )]),
+            extra_dep_dirs: Vec::new(),
+            has_so_inputs: false,
+            has_dylib_inputs: true,
+            stub_bytes_to_hydrate: 0,
+            native_libs: Vec::new(),
+            has_shadow_tainted_inputs: false,
+        };
+        let sub_entries =
+            apply_shadow_substitutions_to_resolved_deps(&mut resolved_deps, &substitutions)
+                .unwrap();
+        assert_eq!(sub_entries.len(), 1);
+        assert!(!resolved_deps.has_dylib_inputs);
+        assert!(resolved_deps.has_so_inputs);
+        assert_eq!(
+            resolved_deps.files[0].canonical_path,
+            "deps/0/libpm_macro-abc.so"
+        );
+        assert_eq!(
+            resolved_deps.direct_extern_canonical.get(&dll_local).map(String::as_str),
+            Some(format!("{CANONICAL_PREFIX}/deps/0/libpm_macro-abc.so").as_str())
+        );
     }
 }

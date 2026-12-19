@@ -1585,7 +1585,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
     }
 
     let real_rustdoc = resolve_real_rustdoc(config, cwd);
-    if real_rustdoc.file_name().and_then(|n| n.to_str()) != Some("rustdoc") {
+    if !crate::toolchain::driver_basename_matches(&real_rustdoc, "rustdoc") {
         return finish_rustdoc_local_fallback(
             trace,
             config,
