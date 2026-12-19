@@ -1,3 +1,4 @@
+pub mod build_script_observer;
 pub mod cache;
 pub mod cargo_cmd;
 pub mod cc_wrap;
