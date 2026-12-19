@@ -34,8 +34,9 @@ use crate::client::remote_link::{
     upsert_sysroot_manifest_entries,
 };
 use crate::client::rewrite::{
-    PathMapping, extract_missing_compile_env_keys, find_manifest_path_env_dep,
-    rewrite_dep_info_and_verify_env, rewrite_stderr, should_fallback_on_compile_error,
+    EnvDepMismatch, PathMapping, extract_missing_compile_env_keys, find_manifest_path_env_dep,
+    rewrite_dep_info_and_verify_env_collecting_mismatches, rewrite_stderr,
+    should_fallback_on_compile_error,
 };
 use crate::client::sysroot::{
     BaseSysrootCacheData, ElfStubCache, ExternalLibRequest, SysrootFlavor,
@@ -531,6 +532,53 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
     host_build_recipe: Option<&BuildRecipe>,
     shadow_taint_record: Option<&ShadowTaintRecord>,
 ) -> Result<WrapOutput, MaterializeError> {
+    materialize_remote_outputs_with_cas_pins_inner(
+        result,
+        output_blobs,
+        staged_output_files,
+        cas_pinned_digests,
+        mapping,
+        client_env,
+        dag_store,
+        direct_dep_entries,
+        pipelined_emitted,
+        stream_stdio,
+        emit_stubs,
+        exec_stub_target,
+        is_proc_macro_crate,
+        reject_manifest_path_env_dep,
+        reject_canonical_src_path_leak,
+        reject_canonical_out_path_leak,
+        dag_native_libs,
+        host_build_recipe,
+        shadow_taint_record,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_remote_outputs_with_cas_pins_inner(
+    result: &ActionResult,
+    output_blobs: &HashMap<String, Vec<u8>>,
+    staged_output_files: &HashMap<String, PathBuf>,
+    cas_pinned_digests: &HashSet<String>,
+    mapping: &PathMapping,
+    client_env: &HashMap<String, String>,
+    dag_store: &DagStore,
+    direct_dep_entries: &[DepEntry],
+    pipelined_emitted: Option<&EmittedPipelinedMetadata>,
+    stream_stdio: bool,
+    emit_stubs: bool,
+    exec_stub_target: Option<ExecStubTarget<'_>>,
+    is_proc_macro_crate: bool,
+    reject_manifest_path_env_dep: bool,
+    reject_canonical_src_path_leak: bool,
+    reject_canonical_out_path_leak: bool,
+    dag_native_libs: &[NativeLibSpec],
+    host_build_recipe: Option<&BuildRecipe>,
+    shadow_taint_record: Option<&ShadowTaintRecord>,
+    mut env_dep_mismatches_out: Option<&mut Vec<EnvDepMismatch>>,
+) -> Result<WrapOutput, MaterializeError> {
     enum StagedContent<'a> {
         Stub(StubMetadata),
         ExecStub(ExecStubMetadata),
@@ -600,10 +648,18 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
                 {
                     return Err(MaterializeError::ManifestEnvDep(key));
                 }
-                std::borrow::Cow::Owned(
-                    rewrite_dep_info_and_verify_env(raw, mapping, client_env)
-                        .map_err(MaterializeError::EnvDepMismatch)?,
-                )
+                let (rewritten, mismatches) =
+                    rewrite_dep_info_and_verify_env_collecting_mismatches(
+                        raw,
+                        mapping,
+                        client_env,
+                        env_dep_mismatches_out.is_some(),
+                    )
+                    .map_err(MaterializeError::EnvDepMismatch)?;
+                if let Some(out_vec) = env_dep_mismatches_out.as_deref_mut() {
+                    out_vec.extend(mismatches);
+                }
+                std::borrow::Cow::Owned(rewritten)
             } else {
                 std::borrow::Cow::Borrowed(raw.as_slice())
             };
@@ -635,8 +691,17 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
                 {
                     return Err(MaterializeError::ManifestEnvDep(key));
                 }
-                let rewritten = rewrite_dep_info_and_verify_env(&raw, mapping, client_env)
+                let (rewritten, mismatches) =
+                    rewrite_dep_info_and_verify_env_collecting_mismatches(
+                        &raw,
+                        mapping,
+                        client_env,
+                        env_dep_mismatches_out.is_some(),
+                    )
                     .map_err(MaterializeError::EnvDepMismatch)?;
+                if let Some(out_vec) = env_dep_mismatches_out.as_deref_mut() {
+                    out_vec.extend(mismatches);
+                }
                 StagedContent::Real {
                     data: std::borrow::Cow::Owned(rewritten),
                     is_executable: output.is_executable,
@@ -1016,6 +1081,10 @@ pub(crate) struct PipelinedLearnedHints {
     pub manifest_env_key: Option<&'static str>,
     pub canonical_src_path_leak: bool,
     pub canonical_out_path_leak: bool,
+    /// Sorted, deduplicated env keys that hit `EnvDepMismatch` after pipelined `.rmeta`
+    /// had already been emitted (kept SVH-consistent remote `.rlib` for this build;
+    /// recorded in daemon `learned_env` so subsequent builds forward or defer pipelining).
+    pub env_dep_mismatch_keys: Vec<String>,
 }
 
 pub(crate) enum FinalizeRemoteOutcome {
@@ -1091,7 +1160,8 @@ pub(crate) fn try_finalize_remote(
                 let effective_reject_out_leak =
                     reject_canonical_out_path_leak && !pipelined_already_emitted;
                 let effective_exec_stub = if cas_retained { exec_stub_target } else { None };
-                let mat_res = materialize_remote_outputs_with_cas_pins(
+                let mut env_dep_mismatches: Vec<EnvDepMismatch> = Vec::new();
+                let mat_res = materialize_remote_outputs_with_cas_pins_inner(
                     &result,
                     &output_blobs,
                     &staged_output_files,
@@ -1111,6 +1181,11 @@ pub(crate) fn try_finalize_remote(
                     dag_native_libs,
                     host_build_recipe,
                     shadow_taint_record,
+                    if pipelined_already_emitted {
+                        Some(&mut env_dep_mismatches)
+                    } else {
+                        None
+                    },
                 );
                 let pipelined_learned_hints = if mat_res.is_ok() && pipelined_already_emitted {
                     let manifest_env_key = if reject_manifest_path_env_dep {
@@ -1133,21 +1208,28 @@ pub(crate) fn try_finalize_remote(
                     } else {
                         None
                     };
+                    let mut env_dep_mismatch_keys: Vec<String> =
+                        env_dep_mismatches.into_iter().map(|m| m.key).collect();
+                    env_dep_mismatch_keys.sort();
+                    env_dep_mismatch_keys.dedup();
                     let hints = PipelinedLearnedHints {
                         manifest_env_key,
                         canonical_src_path_leak: reject_canonical_src_path_leak
                             && result.embeds_canonical_src_path,
                         canonical_out_path_leak: reject_canonical_out_path_leak
                             && result.embeds_canonical_out_path,
+                        env_dep_mismatch_keys,
                     };
                     if hints.manifest_env_key.is_some()
                         || hints.canonical_src_path_leak
                         || hints.canonical_out_path_leak
+                        || !hints.env_dep_mismatch_keys.is_empty()
                     {
                         tracing::warn!(
                             manifest_env_key = ?hints.manifest_env_key,
                             canonical_src_path_leak = hints.canonical_src_path_leak,
                             canonical_out_path_leak = hints.canonical_out_path_leak,
+                            env_dep_mismatch_keys = ?hints.env_dep_mismatch_keys,
                             "pipelined .rmeta was already emitted; keeping SVH-consistent remote .rlib and recording learned env keys for subsequent builds"
                         );
                     }
@@ -1179,7 +1261,8 @@ pub(crate) fn try_finalize_remote(
                             "remote output failed # env-dep verification; falling back locally"
                         );
                         if mismatch.expected_local != mismatch.observed_remote
-                            && client_env.contains_key(&mismatch.key)
+                            && crate::client::env::get_env_for_platform(client_env, &mismatch.key)
+                                .is_some()
                         {
                             fallback_missing_env_keys = vec![mismatch.key.clone()];
                         }

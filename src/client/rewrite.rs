@@ -655,6 +655,21 @@ pub fn rewrite_dep_info_and_verify_env(
     mapping: &PathMapping,
     client_env: &HashMap<String, String>,
 ) -> Result<Vec<u8>, EnvDepMismatch> {
+    rewrite_dep_info_and_verify_env_collecting_mismatches(dep_info, mapping, client_env, false)
+        .map(|(out, _)| out)
+}
+
+/// Like `rewrite_dep_info_and_verify_env`, but when `allow_mismatch` is `true`
+/// (used only when pipelined `.rmeta` was already emitted to Cargo and falling back
+/// locally would corrupt the crate's SVH), records every `EnvDepMismatch` into the
+/// returned `Vec<EnvDepMismatch>` while keeping the rewritten remote `# env-dep:`
+/// value in the `.d` file so Cargo detects the mismatch and rebuilds cleanly next time.
+pub fn rewrite_dep_info_and_verify_env_collecting_mismatches(
+    dep_info: &[u8],
+    mapping: &PathMapping,
+    client_env: &HashMap<String, String>,
+    allow_mismatch: bool,
+) -> Result<(Vec<u8>, Vec<EnvDepMismatch>), EnvDepMismatch> {
     let unescaped_pairs = mapping.replacement_pairs();
     let escaped_pairs: Vec<(Vec<u8>, Vec<u8>)> = unescaped_pairs
         .iter()
@@ -671,24 +686,40 @@ pub fn rewrite_dep_info_and_verify_env(
         .collect();
 
     let mut out = Vec::with_capacity(dep_info.len());
+    let mut mismatches = Vec::new();
     for line in dep_info.split_inclusive(|&b| b == b'\n') {
         let (body, ending) = split_line_and_ending(line);
 
         if let Some(rest) = body.strip_prefix(b"# env-dep:") {
-            let (key, rewritten_remote_val) = verify_and_rewrite_env_dep_rest(
+            match verify_and_rewrite_env_dep_rest(
                 rest,
                 &unescaped_rules,
                 client_env,
                 mapping.synthetic_clippy_conf_dir.as_deref(),
-            )?;
-
-            out.extend_from_slice(b"# env-dep:");
-            out.extend_from_slice(key.as_bytes());
-            if let Some(val) = rewritten_remote_val {
-                out.push(b'=');
-                out.extend_from_slice(escape_env_dep(&val).as_bytes());
+            ) {
+                Ok((key, rewritten_remote_val)) => {
+                    out.extend_from_slice(b"# env-dep:");
+                    out.extend_from_slice(key.as_bytes());
+                    if let Some(val) = rewritten_remote_val {
+                        out.push(b'=');
+                        out.extend_from_slice(escape_env_dep(&val).as_bytes());
+                    }
+                    out.extend_from_slice(ending);
+                }
+                Err(mismatch) => {
+                    if !allow_mismatch {
+                        return Err(mismatch);
+                    }
+                    out.extend_from_slice(b"# env-dep:");
+                    out.extend_from_slice(mismatch.key.as_bytes());
+                    if let Some(val) = &mismatch.observed_remote {
+                        out.push(b'=');
+                        out.extend_from_slice(escape_env_dep(val).as_bytes());
+                    }
+                    out.extend_from_slice(ending);
+                    mismatches.push(mismatch);
+                }
             }
-            out.extend_from_slice(ending);
         } else if body.starts_with(b"#") {
             let rewritten =
                 rewrite_prefixes_with_win_sep(body, &unescaped_rules, WinSepTailMode::CommentLine);
@@ -705,7 +736,7 @@ pub fn rewrite_dep_info_and_verify_env(
         }
     }
 
-    Ok(out)
+    Ok((out, mismatches))
 }
 
 fn strip_ansi_csi(s: &str) -> String {
@@ -2230,6 +2261,55 @@ mod tests {
                 &unix_env,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn rewrite_dep_info_collecting_mismatches_preserves_remote_val_when_allowed_and_errors_when_strict()
+     {
+        let mapping = sample_mapping();
+        let mut client_env = HashMap::new();
+        client_env.insert("CARGO".to_string(), "/usr/bin/cargo".to_string());
+        client_env.insert("UNSET_REMOTE".to_string(), "val".to_string());
+
+        let dep_cargo = b"/__shardc__/emit/libfoo.rlib: /__shardc__/src/lib.rs\n# env-dep:CARGO=/__shardc__/bin/shardc-cargo-locate\n";
+
+        let err = rewrite_dep_info_and_verify_env_collecting_mismatches(
+            dep_cargo,
+            &mapping,
+            &client_env,
+            false,
+        )
+        .expect_err("strict mode must fail on CARGO mismatch");
+        assert_eq!(err.key, "CARGO");
+
+        let (rewritten, mismatches) = rewrite_dep_info_and_verify_env_collecting_mismatches(
+            dep_cargo,
+            &mapping,
+            &client_env,
+            true,
+        )
+        .expect("allow_mismatch=true must succeed");
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].key, "CARGO");
+        let rewritten_str = String::from_utf8(rewritten).unwrap();
+        assert!(rewritten_str.contains("# env-dep:CARGO=/__shardc__/bin/shardc-cargo-locate\n"));
+        assert!(!rewritten_str.contains("/usr/bin/cargo"));
+
+        let dep_unset = b"# env-dep:UNSET_REMOTE\n";
+        let (rewritten_unset, unset_mismatches) =
+            rewrite_dep_info_and_verify_env_collecting_mismatches(
+                dep_unset,
+                &mapping,
+                &client_env,
+                true,
+            )
+            .expect("allow_mismatch=true must preserve unset remote env-dep");
+        assert_eq!(unset_mismatches.len(), 1);
+        assert_eq!(unset_mismatches[0].key, "UNSET_REMOTE");
+        assert_eq!(
+            String::from_utf8(rewritten_unset).unwrap(),
+            "# env-dep:UNSET_REMOTE\n"
         );
     }
 }
