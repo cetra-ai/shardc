@@ -662,7 +662,8 @@ fn validate_driver_for_probe(
     allow_rustdoc: bool,
 ) -> Option<ValidatedDriverProbe> {
     let requested_name = rustc_path.file_name().and_then(|n| n.to_str())?;
-    let driver_kind = match requested_name {
+    let requested_stem = crate::platform::strip_exe_suffix(requested_name).to_ascii_lowercase();
+    let driver_kind = match requested_stem.as_str() {
         "rustc" => ProbeDriverKind::Rustc,
         "clippy-driver" => ProbeDriverKind::Clippy,
         "rustdoc" if allow_rustdoc => ProbeDriverKind::Rustdoc,
@@ -670,30 +671,35 @@ fn validate_driver_for_probe(
     };
 
     let driver_path = resolve_driver_path(rustc_path, cwd, client_env)?;
-    if driver_path.file_name().and_then(|n| n.to_str()) != Some(requested_name) {
+    let resolved_stem = driver_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| crate::platform::strip_exe_suffix(n).to_ascii_lowercase());
+    if resolved_stem.as_deref() != Some(requested_stem.as_str()) {
         return None;
     }
 
-    let canonical_path = std::fs::canonicalize(&driver_path).ok()?;
+    let canonical_path = crate::platform::canonicalize_clean(&driver_path).ok()?;
     let canonical_name = canonical_path.file_name().and_then(|n| n.to_str())?;
+    let canonical_stem = crate::platform::strip_exe_suffix(canonical_name).to_ascii_lowercase();
     let allowed_canonical = match driver_kind {
         ProbeDriverKind::Clippy => {
-            canonical_name == "clippy-driver"
-                || canonical_name == "rustup"
-                || canonical_name.starts_with("clippy-driver-")
-                || canonical_name.starts_with("rustup")
+            canonical_stem == "clippy-driver"
+                || canonical_stem == "rustup"
+                || canonical_stem.starts_with("clippy-driver-")
+                || canonical_stem.starts_with("rustup")
         }
         ProbeDriverKind::Rustc => {
-            canonical_name == "rustc"
-                || canonical_name == "rustup"
-                || canonical_name.starts_with("rustc-")
-                || canonical_name.starts_with("rustup")
+            canonical_stem == "rustc"
+                || canonical_stem == "rustup"
+                || canonical_stem.starts_with("rustc-")
+                || canonical_stem.starts_with("rustup")
         }
         ProbeDriverKind::Rustdoc => {
-            canonical_name == "rustdoc"
-                || canonical_name == "rustup"
-                || canonical_name.starts_with("rustdoc-")
-                || canonical_name.starts_with("rustup")
+            canonical_stem == "rustdoc"
+                || canonical_stem == "rustup"
+                || canonical_stem.starts_with("rustdoc-")
+                || canonical_stem.starts_with("rustup")
         }
     };
     if !allowed_canonical {
@@ -701,11 +707,11 @@ fn validate_driver_for_probe(
     }
 
     let driver_stat = FileStatStamp::from_regular_file(&driver_path)?;
-    let is_rustup_shim = canonical_name == "rustup"
-        || canonical_name.starts_with("rustup")
+    let is_rustup_shim = canonical_stem == "rustup"
+        || canonical_stem.starts_with("rustup")
         || driver_path
             .parent()
-            .map(|p| p.join("rustup"))
+            .map(|p| p.join(crate::platform::exe_name("rustup")))
             .and_then(|p| FileStatStamp::from_regular_file(&p))
             .is_some_and(|st| st.dev == driver_stat.dev && st.ino == driver_stat.ino);
 
@@ -715,9 +721,20 @@ fn validate_driver_for_probe(
         ino: driver_stat.ino,
         full_mtime_nsec: driver_stat.full_mtime_nsec,
         size: driver_stat.size,
-        rustup_toolchain: client_env.get("RUSTUP_TOOLCHAIN").cloned(),
-        rustup_home: client_env.get("RUSTUP_HOME").cloned(),
-        home: client_env.get("HOME").cloned(),
+        rustup_toolchain: crate::client::env::get_env_case_insensitive(
+            client_env,
+            "RUSTUP_TOOLCHAIN",
+        )
+        .cloned(),
+        rustup_home: crate::client::env::get_env_case_insensitive(client_env, "RUSTUP_HOME")
+            .cloned(),
+        home: crate::client::env::get_env_case_insensitive(client_env, "HOME")
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                crate::client::env::get_env_case_insensitive(client_env, "USERPROFILE")
+                    .filter(|s| !s.is_empty())
+            })
+            .cloned(),
         cwd: cwd.to_path_buf(),
         driver_kind,
     };
@@ -912,7 +929,7 @@ fn resolve_driver_path(
     client_env: &HashMap<String, String>,
 ) -> Option<PathBuf> {
     if !has_path_separator(rustc_path) {
-        let path_var = client_env.get("PATH")?;
+        let path_var = crate::client::env::get_env_case_insensitive(client_env, "PATH")?;
         for dir in std::env::split_paths(path_var) {
             let base = if dir.as_os_str().is_empty() {
                 cwd.to_path_buf()
@@ -925,14 +942,38 @@ fn resolve_driver_path(
             if is_executable_file(&candidate) {
                 return Some(candidate);
             }
+            if cfg!(windows)
+                && candidate
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| crate::platform::strip_exe_suffix(n).len() == n.len())
+            {
+                let with_exe = crate::platform::append_os_suffix(&candidate, ".exe");
+                if is_executable_file(&with_exe) {
+                    return Some(with_exe);
+                }
+            }
         }
         None
-    } else if rustc_path.is_relative() {
-        let candidate = lexical_normalize(&cwd.join(rustc_path));
-        is_executable_file(&candidate).then_some(candidate)
     } else {
-        let candidate = lexical_normalize(rustc_path);
-        is_executable_file(&candidate).then_some(candidate)
+        let candidate = if rustc_path.is_relative() {
+            lexical_normalize(&cwd.join(rustc_path))
+        } else {
+            lexical_normalize(rustc_path)
+        };
+        if is_executable_file(&candidate) {
+            Some(candidate)
+        } else if cfg!(windows)
+            && candidate
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| crate::platform::strip_exe_suffix(n).len() == n.len())
+        {
+            let with_exe = crate::platform::append_os_suffix(&candidate, ".exe");
+            is_executable_file(&with_exe).then_some(with_exe)
+        } else {
+            None
+        }
     }
 }
 
@@ -940,7 +981,10 @@ fn resolve_settings_toml_path(
     cwd: &Path,
     client_env: &HashMap<String, String>,
 ) -> Option<PathBuf> {
-    if let Some(rh) = client_env.get("RUSTUP_HOME").filter(|s| !s.is_empty()) {
+    if let Some(rh) =
+        crate::client::env::get_env_case_insensitive(client_env, "RUSTUP_HOME")
+            .filter(|s| !s.is_empty())
+    {
         let rh_path = Path::new(rh);
         let base = if rh_path.is_relative() {
             lexical_normalize(&cwd.join(rh_path))
@@ -949,9 +993,12 @@ fn resolve_settings_toml_path(
         };
         Some(base.join("settings.toml"))
     } else {
-        client_env
-            .get("HOME")
+        crate::client::env::get_env_case_insensitive(client_env, "HOME")
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                crate::client::env::get_env_case_insensitive(client_env, "USERPROFILE")
+                    .filter(|s| !s.is_empty())
+            })
             .map(|h| PathBuf::from(h).join(".rustup").join("settings.toml"))
     }
 }
@@ -1053,8 +1100,8 @@ async fn execute_driver_probe(
             }
 
             let bin_name = match driver_kind {
-                ProbeDriverKind::Rustc => "rustc",
-                ProbeDriverKind::Clippy => "clippy-driver",
+                ProbeDriverKind::Rustc => crate::platform::exe_name("rustc"),
+                ProbeDriverKind::Clippy => crate::platform::exe_name("clippy-driver"),
                 ProbeDriverKind::Rustdoc => unreachable!(),
             };
             let sysroot_rustc = PathBuf::from(sysroot).join("bin").join(bin_name);
@@ -1064,7 +1111,9 @@ async fn execute_driver_probe(
         ProbeDriverKind::Rustdoc => {
             let mut resolved = None;
             if is_rustup_shim
-                && let Some(sibling) = driver_path.parent().map(|p| p.join("rustc"))
+                && let Some(sibling) = driver_path
+                    .parent()
+                    .map(|p| p.join(crate::platform::exe_name("rustc")))
                 && is_executable_file(&sibling)
                 && let Ok(sysroot_out) = driver_probe_command(&sibling, cwd, client_env)
                     .args(["--print", "sysroot"])
@@ -1076,7 +1125,9 @@ async fn execute_driver_probe(
                     .trim()
                     .to_string();
                 if !sysroot.is_empty() {
-                    let cand = PathBuf::from(sysroot).join("bin").join("rustdoc");
+                    let cand = PathBuf::from(sysroot)
+                        .join("bin")
+                        .join(crate::platform::exe_name("rustdoc"));
                     if let Some(stat) = FileStatStamp::from_regular_file(&cand) {
                         resolved = Some((cand, stat));
                     }

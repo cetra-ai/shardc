@@ -448,17 +448,18 @@ fn relative_path_from_to(base_rel: &Path, target_rel: &Path) -> String {
         common += 1;
     }
 
-    let mut out = PathBuf::new();
+    let mut parts: Vec<String> =
+        Vec::with_capacity((base_comps.len() - common) + (target_comps.len() - common));
     for _ in 0..(base_comps.len() - common) {
-        out.push("..");
+        parts.push("..".to_string());
     }
     for comp in &target_comps[common..] {
-        out.push(comp);
+        parts.push(comp.to_string_lossy().into_owned());
     }
-    if out.as_os_str().is_empty() {
+    if parts.is_empty() {
         ".".to_string()
     } else {
-        out.to_string_lossy().into_owned()
+        parts.join("/")
     }
 }
 
@@ -2038,5 +2039,15 @@ mod tests {
                 "libx.so.rs",
             ]
         );
+    }
+
+    #[test]
+    fn relative_path_from_to_always_uses_forward_slashes() {
+        let base = PathBuf::from("a").join("b");
+        let target = PathBuf::from("a").join("c").join("d.rs");
+        assert_eq!(relative_path_from_to(&base, &target), "../c/d.rs");
+
+        let same = PathBuf::from("a").join("b");
+        assert_eq!(relative_path_from_to(&base, &same), ".");
     }
 }

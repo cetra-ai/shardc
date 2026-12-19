@@ -117,7 +117,8 @@ pub(crate) fn resolve_driver_path(
         let path_var = if inherit_os_env {
             std::env::var_os("PATH")?
         } else {
-            client_env.get("PATH").map(std::ffi::OsString::from)?
+            crate::client::env::get_env_case_insensitive(client_env, "PATH")
+                .map(std::ffi::OsString::from)?
         };
         for dir in std::env::split_paths(&path_var) {
             let base = if dir.as_os_str().is_empty() {
@@ -131,12 +132,38 @@ pub(crate) fn resolve_driver_path(
             if is_executable_file(&candidate) {
                 return Some(candidate);
             }
+            if cfg!(windows)
+                && candidate
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| crate::platform::strip_exe_suffix(n).len() == n.len())
+            {
+                let with_exe = crate::platform::append_os_suffix(&candidate, ".exe");
+                if is_executable_file(&with_exe) {
+                    return Some(with_exe);
+                }
+            }
         }
         None
-    } else if rustc_path.is_relative() {
-        Some(cwd.join(rustc_path))
     } else {
-        Some(rustc_path.to_path_buf())
+        let candidate = if rustc_path.is_relative() {
+            cwd.join(rustc_path)
+        } else {
+            rustc_path.to_path_buf()
+        };
+        if cfg!(windows)
+            && !is_executable_file(&candidate)
+            && candidate
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| crate::platform::strip_exe_suffix(n).len() == n.len())
+        {
+            let with_exe = crate::platform::append_os_suffix(&candidate, ".exe");
+            if is_executable_file(&with_exe) {
+                return Some(with_exe);
+            }
+        }
+        Some(candidate)
     }
 }
 
@@ -176,7 +203,8 @@ fn resolve_and_verify_driver_path(
     allow_rustdoc: bool,
 ) -> Option<(PathBuf, VerifiedDriverKind)> {
     let driver_basename = rustc_path.file_name().and_then(|n| n.to_str())?;
-    let kind = match driver_basename {
+    let driver_stem = crate::platform::strip_exe_suffix(driver_basename).to_ascii_lowercase();
+    let kind = match driver_stem.as_str() {
         "rustc" => VerifiedDriverKind::Rustc,
         "clippy-driver" => VerifiedDriverKind::Clippy,
         "rustdoc" if allow_rustdoc => VerifiedDriverKind::Rustdoc,
@@ -184,23 +212,24 @@ fn resolve_and_verify_driver_path(
     };
 
     let driver_path = resolve_driver_path(rustc_path, cwd, client_env, inherit_os_env)?;
-    let canonical_path = fs::canonicalize(&driver_path).ok()?;
+    let canonical_path = crate::platform::canonicalize_clean(&driver_path).ok()?;
     let canonical_name = canonical_path.file_name().and_then(|n| n.to_str())?;
+    let canonical_stem = crate::platform::strip_exe_suffix(canonical_name).to_ascii_lowercase();
     let canonical_ok = match kind {
         VerifiedDriverKind::Clippy => {
-            canonical_name == "clippy-driver"
-                || canonical_name.starts_with("clippy-driver-")
-                || canonical_name.starts_with("rustup")
+            canonical_stem == "clippy-driver"
+                || canonical_stem.starts_with("clippy-driver-")
+                || canonical_stem.starts_with("rustup")
         }
         VerifiedDriverKind::Rustdoc => {
-            canonical_name == "rustdoc"
-                || canonical_name.starts_with("rustdoc-")
-                || canonical_name.starts_with("rustup")
+            canonical_stem == "rustdoc"
+                || canonical_stem.starts_with("rustdoc-")
+                || canonical_stem.starts_with("rustup")
         }
         VerifiedDriverKind::Rustc => {
-            canonical_name == "rustc"
-                || canonical_name.starts_with("rustc-")
-                || canonical_name.starts_with("rustup")
+            canonical_stem == "rustc"
+                || canonical_stem.starts_with("rustc-")
+                || canonical_stem.starts_with("rustup")
         }
     };
     if !canonical_ok {

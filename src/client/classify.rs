@@ -103,8 +103,9 @@ pub enum Classification {
 }
 
 pub fn lexical_normalize(path: &Path) -> PathBuf {
+    let cleaned = crate::platform::strip_verbatim_prefix(path.to_path_buf());
     let mut out = PathBuf::new();
-    for comp in path.components() {
+    for comp in cleaned.components() {
         match comp {
             Component::Prefix(p) => out.push(p.as_os_str()),
             Component::RootDir => out.push(comp.as_os_str()),
@@ -233,6 +234,7 @@ fn is_safe_link_lib_name(name: &str) -> bool {
         && name != "."
         && !name.contains("..")
         && !name.contains('/')
+        && !name.contains('\\')
         && !name.contains('\0')
         && !name.contains('"')
         && !name.chars().any(char::is_control)
@@ -1129,13 +1131,25 @@ pub(crate) fn intern_search_dir(dirs: &mut Vec<SearchDir>, path: PathBuf) -> usi
     }
 }
 
+pub(crate) fn path_to_unix_rel_string(path: &Path) -> String {
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::ParentDir => parts.push("..".to_string()),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    parts.join("/")
+}
+
 fn join_remap_target(to: &str, rel_suffix: &str) -> String {
     if rel_suffix.is_empty() {
         to.to_string()
     } else if to.is_empty() {
         rel_suffix.to_string()
     } else {
-        format!("{}/{}", to.trim_end_matches('/'), rel_suffix)
+        format!("{}/{}", to.trim_end_matches(['/', '\\']), rel_suffix)
     }
 }
 
@@ -1147,13 +1161,14 @@ pub(crate) fn push_remap_for_root(
     canon_root: &str,
 ) {
     if let Ok(rel_suffix) = root.strip_prefix(from_abs) {
-        let suffix_str = rel_suffix.to_string_lossy();
+        let suffix_str = path_to_unix_rel_string(rel_suffix);
         let target = join_remap_target(to, &suffix_str);
         normalized_args.push("--remap-path-prefix".to_string());
         normalized_args.push(format!("{canon_root}={target}"));
     } else if let Ok(subpath) = from_abs.strip_prefix(root) {
+        let subpath_str = path_to_unix_rel_string(subpath);
         normalized_args.push("--remap-path-prefix".to_string());
-        normalized_args.push(format!("{canon_root}/{}={to}", subpath.to_string_lossy()));
+        normalized_args.push(format!("{canon_root}/{subpath_str}={to}"));
     }
 }
 
@@ -6258,5 +6273,52 @@ mod tests {
                 "expected remote linking disqualified for {disqualifying:?}, got {class:?}"
             );
         }
+    }
+
+    #[test]
+    fn path_to_unix_rel_string_and_push_remap_emit_forward_slashes() {
+        let rel = PathBuf::from("crates").join("sub").join("lib.rs");
+        assert_eq!(path_to_unix_rel_string(&rel), "crates/sub/lib.rs");
+
+        let parent_rel = PathBuf::from("..").join("shared").join("mod.rs");
+        assert_eq!(path_to_unix_rel_string(&parent_rel), "../shared/mod.rs");
+
+        let mut args = Vec::new();
+        let from_abs = PathBuf::from("ws").join("crates").join("foo");
+        let root = PathBuf::from("ws");
+        push_remap_for_root(
+            &mut args,
+            &from_abs,
+            r"/__shardc__/ws/crates/foo\",
+            &root,
+            "/__shardc__/ws",
+        );
+        assert_eq!(
+            args,
+            vec![
+                "--remap-path-prefix",
+                r"/__shardc__/ws/crates/foo=/__shardc__/ws/crates/foo\",
+            ]
+        );
+
+        let mut args2 = Vec::new();
+        let root_sub = PathBuf::from("ws").join("crates").join("foo");
+        let from_parent = PathBuf::from("ws");
+        push_remap_for_root(
+            &mut args2,
+            &from_parent,
+            r"/__shardc__/src\",
+            &root_sub,
+            "/__shardc__/ws",
+        );
+        assert_eq!(
+            args2,
+            vec![
+                "--remap-path-prefix",
+                "/__shardc__/ws=/__shardc__/src/crates/foo",
+            ]
+        );
+
+        assert!(!is_safe_link_lib_name(r"foo\bar"));
     }
 }

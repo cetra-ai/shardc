@@ -214,6 +214,118 @@ pub fn rewrite_prefixes_boundary_safe(input: &[u8], replacements: &[(&[u8], &[u8
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WinSepTailMode {
+    /// Non-comment `.d` Makefile lines: convert `/` -> `\`, preserve `\ `, stop at unescaped ASCII whitespace or `:`.
+    MakefileEscaped,
+    /// General `# ...` comments: convert `/` -> `\`, stop at ASCII whitespace, `"`, `'`, `\0`.
+    CommentLine,
+    /// `# env-dep:` values (may contain spaces in Windows paths like `C:\Users\Jane Doe\proj\sub dir\Cargo.toml`!):
+    /// convert `/` -> `\`, stop ONLY at `\0`, `\r`, `\n`, `"`, `'`, `;` (NOT spaces; `;` allows semicolon-delimited multi-path values!).
+    EnvValue,
+}
+
+fn is_windows_path_replacement(rep: &[u8]) -> bool {
+    rep.starts_with(b"\\\\")
+        || (rep.len() >= 3 && rep[0].is_ascii_alphabetic() && rep[1] == b':' && rep[2] == b'\\')
+}
+
+fn rewrite_prefixes_with_win_sep(
+    input: &[u8],
+    replacements: &[(&[u8], &[u8])],
+    mode: WinSepTailMode,
+) -> Vec<u8> {
+    let mut sorted: Vec<(&[u8], &[u8])> = replacements.to_vec();
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let before_ok =
+            i == 0 || !is_path_segment_char(input[i - 1]) || ends_with_ansi_csi(&input[..i]);
+        let mut matched = None;
+        if before_ok {
+            for &(prefix, replacement) in &sorted {
+                if prefix.is_empty() || !input[i..].starts_with(prefix) {
+                    continue;
+                }
+                let after = i + prefix.len();
+                let after_ok = after == input.len() || !is_path_segment_char(input[after]);
+                if after_ok {
+                    matched = Some((prefix.len(), replacement, after));
+                    break;
+                }
+            }
+        }
+        if let Some((plen, replacement, after)) = matched {
+            if is_windows_path_replacement(replacement) {
+                out.extend_from_slice(replacement);
+                let mut j = after;
+                if replacement.ends_with(b"\\") && input.get(j) == Some(&b'/') {
+                    j += 1;
+                }
+                match mode {
+                    WinSepTailMode::MakefileEscaped => {
+                        while j < input.len() {
+                            let b = input[j];
+                            if b == b'\\' && input.get(j + 1) == Some(&b' ') {
+                                out.extend_from_slice(b"\\ ");
+                                j += 2;
+                            } else if b.is_ascii_whitespace() || b == b':' || b == b'\0' {
+                                break;
+                            } else if b == b'/' {
+                                out.push(b'\\');
+                                j += 1;
+                            } else {
+                                out.push(b);
+                                j += 1;
+                            }
+                        }
+                    }
+                    WinSepTailMode::CommentLine => {
+                        while j < input.len() {
+                            let b = input[j];
+                            if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'\0') {
+                                break;
+                            } else if b == b'/' {
+                                out.push(b'\\');
+                                j += 1;
+                            } else {
+                                out.push(b);
+                                j += 1;
+                            }
+                        }
+                    }
+                    WinSepTailMode::EnvValue => {
+                        while j < input.len() {
+                            let b = input[j];
+                            if matches!(b, b'\0' | b'\r' | b'\n' | b'"' | b'\'' | b';') {
+                                break;
+                            } else if b == b'/' {
+                                out.push(b'\\');
+                                j += 1;
+                            } else {
+                                out.push(b);
+                                j += 1;
+                            }
+                        }
+                    }
+                }
+                i = j;
+            } else {
+                if !(replacement == b"/" && input.get(after) == Some(&b'/')) {
+                    out.extend_from_slice(replacement);
+                }
+                i += plen;
+            }
+        } else {
+            out.push(input[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn split_line_and_ending(line: &[u8]) -> (&[u8], &[u8]) {
     if let Some(without_lf) = line.strip_suffix(b"\n") {
         if let Some(without_crlf) = without_lf.strip_suffix(b"\r") {
@@ -300,11 +412,16 @@ pub fn rewrite_dep_info_paths(dep_info: &[u8], rules: &[(&[u8], &[u8])]) -> Vec<
     for line in dep_info.split_inclusive(|&b| b == b'\n') {
         let (body, ending) = split_line_and_ending(line);
         if body.starts_with(b"#") {
-            let rewritten = rewrite_prefixes_boundary_safe(body, rules);
+            let rewritten =
+                rewrite_prefixes_with_win_sep(body, rules, WinSepTailMode::CommentLine);
             out.extend_from_slice(&rewritten);
             out.extend_from_slice(ending);
         } else {
-            let rewritten = rewrite_prefixes_boundary_safe(body, &escaped_rules);
+            let rewritten = rewrite_prefixes_with_win_sep(
+                body,
+                &escaped_rules,
+                WinSepTailMode::MakefileEscaped,
+            );
             out.extend_from_slice(&rewritten);
             out.extend_from_slice(ending);
         }
@@ -374,7 +491,11 @@ fn verify_and_rewrite_env_dep_rest(
         && let Some(expected_synthetic) = synthetic_clippy_conf_dir
     {
         if remote_val.as_deref() == Some(expected_synthetic) {
-            return Ok((key.to_string(), client_env.get("CLIPPY_CONF_DIR").cloned()));
+            return Ok((
+                key.to_string(),
+                crate::client::env::get_env_case_insensitive(client_env, "CLIPPY_CONF_DIR")
+                    .cloned(),
+            ));
         }
         return Err(EnvDepMismatch {
             key: key.to_string(),
@@ -383,11 +504,12 @@ fn verify_and_rewrite_env_dep_rest(
         });
     }
     let rewritten_remote_val = remote_val.map(|v| {
-        let rewritten = rewrite_prefixes_boundary_safe(v.as_bytes(), unescaped_rules);
+        let rewritten =
+            rewrite_prefixes_with_win_sep(v.as_bytes(), unescaped_rules, WinSepTailMode::EnvValue);
         String::from_utf8_lossy(&rewritten).into_owned()
     });
 
-    let expected_local = client_env.get(key);
+    let expected_local = crate::client::env::get_env_for_platform(client_env, key);
     if expected_local.map(String::as_str) != rewritten_remote_val.as_deref() {
         return Err(EnvDepMismatch {
             key: key.to_string(),
@@ -516,11 +638,16 @@ pub fn rewrite_dep_info_and_verify_env(
             }
             out.extend_from_slice(ending);
         } else if body.starts_with(b"#") {
-            let rewritten = rewrite_prefixes_boundary_safe(body, &unescaped_rules);
+            let rewritten =
+                rewrite_prefixes_with_win_sep(body, &unescaped_rules, WinSepTailMode::CommentLine);
             out.extend_from_slice(&rewritten);
             out.extend_from_slice(ending);
         } else {
-            let rewritten = rewrite_prefixes_boundary_safe(body, &escaped_rules);
+            let rewritten = rewrite_prefixes_with_win_sep(
+                body,
+                &escaped_rules,
+                WinSepTailMode::MakefileEscaped,
+            );
             out.extend_from_slice(&rewritten);
             out.extend_from_slice(ending);
         }
@@ -696,7 +823,9 @@ fn extract_missing_file_candidates(text: &str) -> Vec<String> {
             }
             if let Some(close) = scan_slice[after_q..].find(q) {
                 let inner = clean_extracted_path(&scan_slice[after_q..after_q + close]);
-                if !inner.is_empty() && (inner.contains('/') || inner.contains('.')) {
+                if !inner.is_empty()
+                    && (inner.contains('/') || inner.contains('\\') || inner.contains('.'))
+                {
                     candidates.push(inner.to_string());
                 }
                 offset = after_q + close + q.len_utf8();
@@ -706,7 +835,7 @@ fn extract_missing_file_candidates(text: &str) -> Vec<String> {
         }
         for tok in scan_slice.split_whitespace() {
             let cleaned = clean_extracted_path(tok);
-            if cleaned.contains('/') {
+            if cleaned.contains('/') || cleaned.contains('\\') {
                 candidates.push(cleaned.to_string());
             }
         }
@@ -777,7 +906,7 @@ fn extract_missing_compile_env_keys_from_texts(
                     let key = &without_close[open_idx + 1..];
                     if !key.is_empty()
                         && !key.contains(char::is_whitespace)
-                        && client_env.contains_key(key)
+                        && crate::client::env::get_env_for_platform(client_env, key).is_some()
                         && seen.insert(key.to_string())
                     {
                         keys.push(key.to_string());
@@ -1850,5 +1979,68 @@ mod tests {
         assert!(build_extra_filename_emit_renames(None, Some("-abc")).is_empty());
         assert!(build_extra_filename_emit_renames(Some("foo"), None).is_empty());
         assert!(build_extra_filename_emit_renames(Some("foo"), Some("")).is_empty());
+    }
+
+    #[test]
+    fn rewrite_dep_info_and_env_dep_converts_slashes_for_windows_host_paths_including_spaces_without_breaking_unix_escaped_spaces() {
+        let mut win_mapping = sample_mapping();
+        win_mapping.src_root = PathBuf::from(r"C:\Users\Jane Doe\proj");
+        win_mapping.out_dir_root = Some(PathBuf::from(r"C:\Users\Jane Doe\proj\target\out"));
+        win_mapping.emit_root = PathBuf::from(r"C:\Users\Jane Doe\proj\target\deps");
+
+        let mut env = HashMap::new();
+        env.insert(
+            "CARGO_MANIFEST_PATH".to_string(),
+            r"C:\Users\Jane Doe\proj\sub dir\Cargo.toml".to_string(),
+        );
+        env.insert(
+            "MULTI_PATHS".to_string(),
+            r"C:\Users\Jane Doe\proj\a b\one.txt;C:\Users\Jane Doe\proj\c\two.txt".to_string(),
+        );
+
+        let dep_in = concat!(
+            "/__shardc__/emit/libfoo.rlib: /__shardc__/src/src/lib.rs /__shardc__/src/sub\\ dir/mod.rs\n",
+            "# comment /__shardc__/src/src/lib.rs \"/__shardc__/out/gen.rs\"\n",
+            "# env-dep:CARGO_MANIFEST_PATH=/__shardc__/src/sub dir/Cargo.toml\n",
+            "# env-dep:MULTI_PATHS=/__shardc__/src/a b/one.txt;/__shardc__/src/c/two.txt\n",
+        );
+
+        let dep_out =
+            rewrite_dep_info_and_verify_env(dep_in.as_bytes(), &win_mapping, &env).unwrap();
+        let dep_out_str = String::from_utf8(dep_out).unwrap();
+        assert_eq!(
+            dep_out_str,
+            concat!(
+                r"C:\Users\Jane\ Doe\proj\target\deps\libfoo.rlib: C:\Users\Jane\ Doe\proj\src\lib.rs C:\Users\Jane\ Doe\proj\sub\ dir\mod.rs",
+                "\n",
+                r#"# comment C:\Users\Jane Doe\proj\src\lib.rs "C:\Users\Jane Doe\proj\target\out\gen.rs""#,
+                "\n",
+                r"# env-dep:CARGO_MANIFEST_PATH=C:\\Users\\Jane Doe\\proj\\sub dir\\Cargo.toml",
+                "\n",
+                r"# env-dep:MULTI_PATHS=C:\\Users\\Jane Doe\\proj\\a b\\one.txt;C:\\Users\\Jane Doe\\proj\\c\\two.txt",
+                "\n",
+            )
+        );
+
+        // Drive-root replacement must not emit double backslash (`C:\\foo`).
+        let drive_rules: &[(&[u8], &[u8])] = &[(b"/__shardc__/src", b"C:\\")];
+        let drive_dep = rewrite_dep_info_paths(
+            b"/__shardc__/src/src/main.rs: /__shardc__/src/lib.rs\n",
+            drive_rules,
+        );
+        assert_eq!(
+            String::from_utf8(drive_dep).unwrap(),
+            "C:\\src\\main.rs: C:\\lib.rs\n"
+        );
+
+        // Unix host path containing `\ ` must NOT trigger Windows backslash conversion!
+        let unix_mapping = sample_mapping(); // src_root = "/client/my proj"
+        let unix_dep_in = b"/__shardc__/emit/libfoo.rlib: /__shardc__/src/sub\\ dir/lib.rs\n";
+        let unix_dep_out =
+            rewrite_dep_info_and_verify_env(unix_dep_in, &unix_mapping, &HashMap::new()).unwrap();
+        assert_eq!(
+            String::from_utf8(unix_dep_out).unwrap(),
+            "/client/my\\ proj/target/debug/deps/libfoo.rlib: /client/my\\ proj/sub\\ dir/lib.rs\n"
+        );
     }
 }

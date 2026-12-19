@@ -141,17 +141,18 @@ fn relative_path_from_to(base_rel: &Path, target_rel: &Path) -> String {
         common += 1;
     }
 
-    let mut out = PathBuf::new();
+    let mut parts: Vec<String> =
+        Vec::with_capacity((base_comps.len() - common) + (target_comps.len() - common));
     for _ in 0..(base_comps.len() - common) {
-        out.push("..");
+        parts.push("..".to_string());
     }
     for comp in &target_comps[common..] {
-        out.push(comp);
+        parts.push(comp.to_string_lossy().into_owned());
     }
-    if out.as_os_str().is_empty() {
+    if parts.is_empty() {
         ".".to_string()
     } else {
-        out.to_string_lossy().into_owned()
+        parts.join("/")
     }
 }
 
@@ -388,7 +389,10 @@ pub fn discover_clippy_config(
     client_env: &HashMap<String, String>,
     max_file_bytes: u64,
 ) -> anyhow::Result<ClippyConfigSource> {
-    let found = if let Some(raw_dir) = client_env.get("CLIPPY_CONF_DIR").filter(|s| !s.is_empty()) {
+    let found = if let Some(raw_dir) =
+        crate::client::env::get_env_case_insensitive(client_env, "CLIPPY_CONF_DIR")
+            .filter(|s| !s.is_empty())
+    {
         let dir = lexical_normalize(&cwd.join(raw_dir));
         match find_clippy_toml_in_dir(&dir)? {
             Some(hit) => Some(hit),
@@ -414,7 +418,7 @@ pub fn discover_clippy_config(
 
     let lmeta = fs::symlink_metadata(&candidate)
         .with_context(|| format!("failed to stat clippy config {}", candidate.display()))?;
-    let canonical_candidate = fs::canonicalize(&candidate).with_context(|| {
+    let canonical_candidate = crate::platform::canonicalize_clean(&candidate).with_context(|| {
         format!(
             "failed to canonicalize clippy config {}",
             candidate.display()
@@ -445,12 +449,12 @@ pub fn discover_clippy_config(
         let mdir_norm = lexical_normalize(&cwd.join(mdir));
         if !lmeta.file_type().is_symlink()
             && candidate.parent() == Some(mdir_norm.as_path())
-            && let Ok(canonical_mdir) = fs::canonicalize(&mdir_norm)
+            && let Ok(canonical_mdir) = crate::platform::canonicalize_clean(&mdir_norm)
             && canonical_candidate.starts_with(&canonical_mdir)
         {
             let excluded_canonical_dirs: Vec<PathBuf> = workspace_excluded_member_dirs(&mdir_norm)
                 .into_iter()
-                .filter_map(|p| fs::canonicalize(p).ok())
+                .filter_map(|p| crate::platform::canonicalize_clean(&p).ok())
                 .collect();
             !excluded_canonical_dirs
                 .iter()
@@ -912,7 +916,7 @@ fn build_out_dir_tree_exclusions(
         return crate::tree_bundle::TreePackExclusions::default();
     }
 
-    let odir_canon = fs::canonicalize(odir_norm).ok();
+    let odir_canon = crate::platform::canonicalize_clean(odir_norm).ok();
 
     let mut dedup_archive_rel_dirs = Vec::new();
     for dir in &classified.native_search_dirs {
@@ -923,7 +927,7 @@ fn build_out_dir_tree_exclusions(
             .map(Path::to_path_buf)
             .or_else(|| {
                 odir_canon.as_ref().and_then(|odir_c| {
-                    fs::canonicalize(&dir.path)
+                    crate::platform::canonicalize_clean(&dir.path)
                         .ok()
                         .and_then(|c| c.strip_prefix(odir_c).ok().map(Path::to_path_buf))
                 })
@@ -960,7 +964,7 @@ fn build_out_dir_tree_exclusions(
                             .ok()
                             .map(Path::to_path_buf)
                             .or_else(|| {
-                                fs::canonicalize(&tok_norm)
+                                crate::platform::canonicalize_clean(&tok_norm)
                                     .ok()
                                     .and_then(|c| c.strip_prefix(odir_c).ok().map(Path::to_path_buf))
                             })
@@ -1000,7 +1004,7 @@ fn extract_native_dir_cli_referenced_files(
     classified: &ClassifiedRemote,
 ) -> HashSet<String> {
     let dir_norm = lexical_normalize(&dir.path);
-    let dir_canon = fs::canonicalize(&dir.path).ok();
+    let dir_canon = crate::platform::canonicalize_clean(&dir.path).ok();
     let canon_native_prefix = format!("{}/native/{}/", crate::proto::CANONICAL_PREFIX, dir.idx);
     let mut out = HashSet::new();
 
@@ -1027,7 +1031,7 @@ fn extract_native_dir_cli_referenced_files(
                             .ok()
                             .map(Path::to_path_buf)
                             .or_else(|| {
-                                fs::canonicalize(&tok_norm)
+                                crate::platform::canonicalize_clean(&tok_norm)
                                     .ok()
                                     .and_then(|c| c.strip_prefix(dir_c).ok().map(Path::to_path_buf))
                             })
@@ -2099,16 +2103,18 @@ pub fn detect_is_workspace_crate(
         return false;
     };
     let mdir_norm = lexical_normalize(mdir);
-    let mdir_canon = fs::canonicalize(mdir).ok();
+    let mdir_canon = crate::platform::canonicalize_clean(mdir).ok();
 
-    let cargo_home = client_env
-        .get("CARGO_HOME")
+    let cargo_home = crate::client::env::get_env_case_insensitive(client_env, "CARGO_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            client_env
-                .get("HOME")
+            crate::client::env::get_env_case_insensitive(client_env, "HOME")
                 .filter(|h| !h.is_empty())
+                .or_else(|| {
+                    crate::client::env::get_env_case_insensitive(client_env, "USERPROFILE")
+                        .filter(|h| !h.is_empty())
+                })
                 .map(|h| PathBuf::from(h).join(".cargo"))
         });
 
@@ -2120,8 +2126,10 @@ pub fn detect_is_workspace_crate(
             if mdir_norm.starts_with(lexical_normalize(&sub)) {
                 return false;
             }
-            if let (Some(mc), Ok(sc)) = (mdir_canon.as_ref(), fs::canonicalize(&sub))
-                && mc.starts_with(sc)
+            if let (Some(mc), Ok(sc)) = (
+                mdir_canon.as_ref(),
+                crate::platform::canonicalize_clean(&sub),
+            ) && mc.starts_with(sc)
             {
                 return false;
             }

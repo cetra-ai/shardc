@@ -12,11 +12,39 @@ const MAX_CARGO_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_ENV_KEY_LEN: usize = 128;
 const MAX_NON_LITERAL_MACRO_SPAN_BYTES: usize = 256;
 
+/// Looks up `key` in `env` using an O(1) exact lookup first, then an ASCII
+/// case-insensitive scan. Used for known system/tool keys (`PATH`, `HOME`,
+/// `USERPROFILE`, `CARGO_HOME`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN`, `CLIPPY_CONF_DIR`).
+pub fn get_env_case_insensitive<'a>(
+    env: &'a HashMap<String, String>,
+    key: &str,
+) -> Option<&'a String> {
+    env.get(key).or_else(|| {
+        env.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v)
+    })
+}
+
+/// Looks up `key` in `env` using Windows case-insensitive semantics when
+/// `cfg!(windows)` and exact case-sensitive semantics on Unix.
+pub fn get_env_for_platform<'a>(
+    env: &'a HashMap<String, String>,
+    key: &str,
+) -> Option<&'a String> {
+    if cfg!(windows) {
+        get_env_case_insensitive(env, key)
+    } else {
+        env.get(key)
+    }
+}
+
 /// Returns `true` if `key` is unconditionally excluded from remote forwarding,
 /// even when listed in `client.forward_env`.
 pub fn is_hard_denied_env(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
     matches!(
-        key,
+        upper.as_str(),
         "CARGO_MAKEFLAGS"
             | "MAKEFLAGS"
             | "MFLAGS"
@@ -24,25 +52,22 @@ pub fn is_hard_denied_env(key: &str) -> bool {
             | "SHARDC_AUTH_TOKEN"
             | "SHARDC_BUILD_ID"
             | "SHARDC_HYDRATION_RUN_ID"
-    ) || key.eq_ignore_ascii_case("RUSTDOC")
-        || key.eq_ignore_ascii_case("RUSTDOCFLAGS")
-        || key
-            .as_bytes()
-            .get(..8)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"RUSTDOC_"))
+            | "RUSTDOC"
+            | "RUSTDOCFLAGS"
+    ) || upper.starts_with("RUSTDOC_")
 }
 
 /// Returns `true` if `key` looks like a secret, credential, or connection string
 /// that must never be automatically forwarded without explicit `client.forward_env` opt-in.
 pub fn is_secret_env(key: &str) -> bool {
-    if key.starts_with("CARGO_BIN_EXE_")
-        || key == "CARGO_TARGET_TMPDIR"
-        || is_allowlisted_cargo_env(key)
+    let upper = key.to_ascii_uppercase();
+    if upper.starts_with("CARGO_BIN_EXE_")
+        || upper == "CARGO_TARGET_TMPDIR"
+        || is_allowlisted_cargo_env(&upper)
     {
         return false;
     }
 
-    let upper = key.to_ascii_uppercase();
     const PREFIXES: &[&str] = &[
         "AWS_",
         "GCP_",
@@ -106,15 +131,16 @@ pub fn is_secret_env(key: &str) -> bool {
 /// Returns `true` if `key` is volatile host/session noise that varies across
 /// client machines and must never be auto-forwarded.
 pub fn is_host_noise_env(key: &str) -> bool {
-    if key.starts_with("CARGO_BIN_EXE_")
-        || key == "CARGO_TARGET_TMPDIR"
-        || is_allowlisted_cargo_env(key)
+    let upper = key.to_ascii_uppercase();
+    if upper.starts_with("CARGO_BIN_EXE_")
+        || upper == "CARGO_TARGET_TMPDIR"
+        || is_allowlisted_cargo_env(&upper)
     {
         return false;
     }
 
     if matches!(
-        key,
+        upper.as_str(),
         "PATH"
             | "HOME"
             | "USER"
@@ -144,6 +170,49 @@ pub fn is_host_noise_env(key: &str) -> bool {
             | "HOSTNAME"
             | "MAIL"
             | "WINDOWID"
+            | "USERPROFILE"
+            | "APPDATA"
+            | "LOCALAPPDATA"
+            | "COMPUTERNAME"
+            | "USERNAME"
+            | "USERDOMAIN"
+            | "USERDOMAIN_ROAMINGPROFILE"
+            | "SESSIONNAME"
+            | "LOGONSERVER"
+            | "COMSPEC"
+            | "PATHEXT"
+            | "WINDIR"
+            | "SYSTEMROOT"
+            | "SYSTEMDRIVE"
+            | "HOMEDRIVE"
+            | "HOMEPATH"
+            | "PSMODULEPATH"
+            | "WT_SESSION"
+            | "WT_PROFILE_ID"
+            | "NUMBER_OF_PROCESSORS"
+            | "OS"
+            | "PROGRAMFILES"
+            | "PROGRAMFILES(X86)"
+            | "PROGRAMW6432"
+            | "PROGRAMDATA"
+            | "COMMONPROGRAMFILES"
+            | "COMMONPROGRAMFILES(X86)"
+            | "COMMONPROGRAMW6432"
+            | "PUBLIC"
+            | "ALLUSERSPROFILE"
+            | "VCINSTALLDIR"
+            | "VSINSTALLDIR"
+            | "VCTOOLSINSTALLDIR"
+            | "WINDOWSSDKDIR"
+            | "WINDOWSSDKVERSION"
+            | "WINDOWSSDKLIBVERSION"
+            | "INCLUDE"
+            | "LIB"
+            | "LIBPATH"
+            | "PROMPT"
+            | "CHOCOLATEYINSTALL"
+            | "SCOOP"
+            | "MSYSTEM"
     ) {
         return true;
     }
@@ -160,8 +229,14 @@ pub fn is_host_noise_env(key: &str) -> bool {
         "ANTIGRAVITY_",
         "TERM_",
         "SHARDC_",
+        "PROCESSOR_",
+        "VSCMD_",
+        "VS140",
+        "VS150",
+        "VS160",
+        "VS170",
     ];
-    PREFIXES.iter().any(|p| key.starts_with(p))
+    PREFIXES.iter().any(|p| upper.starts_with(p))
 }
 
 /// Returns `true` if `key` may be automatically forwarded when discovered by
@@ -940,13 +1015,12 @@ fn discover_cargo_config_env_keys(
     let mut keys = HashSet::new();
     let mut relative_path_keys = HashSet::new();
 
-    let cargo_home = client_env
-        .get("CARGO_HOME")
+    let cargo_home = get_env_case_insensitive(client_env, "CARGO_HOME")
         .filter(|s| !s.is_empty())
         .map(|s| lexical_normalize(Path::new(s)));
-    let home_dot_cargo = client_env
-        .get("HOME")
+    let home_dot_cargo = get_env_case_insensitive(client_env, "HOME")
         .filter(|s| !s.is_empty())
+        .or_else(|| get_env_case_insensitive(client_env, "USERPROFILE").filter(|s| !s.is_empty()))
         .map(|s| lexical_normalize(&Path::new(s).join(".cargo")));
 
     let norm_manifest = lexical_normalize(manifest_dir);
@@ -1066,6 +1140,42 @@ pub fn parse_build_script_env_keys(output_file: &Path) -> Vec<String> {
     keys
 }
 
+fn is_windows_root(root: &str) -> bool {
+    root.starts_with(r"\\")
+        || (root.len() >= 3
+            && root.as_bytes()[0].is_ascii_alphabetic()
+            && root.as_bytes()[1] == b':'
+            && matches!(root.as_bytes()[2], b'\\' | b'/'))
+}
+
+fn strip_root_to_unix_rel(val: &str, root: &str) -> Option<Option<String>> {
+    if cfg!(windows) || is_windows_root(root) {
+        let val_norm = val.replace('\\', "/");
+        let root_norm = root.replace('\\', "/");
+        let root_trimmed = root_norm.trim_end_matches('/');
+        if root_trimmed.is_empty() {
+            return None;
+        }
+        if val_norm.trim_end_matches('/') == root_trimmed {
+            return Some(None);
+        }
+        let suffix = val_norm
+            .strip_prefix(root_trimmed)
+            .and_then(|rest| rest.strip_prefix('/'))?;
+        if suffix.is_empty() {
+            Some(None)
+        } else {
+            Some(Some(suffix.to_string()))
+        }
+    } else if val == root {
+        Some(None)
+    } else {
+        val.strip_prefix(root)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .map(|suffix| Some(suffix.to_string()))
+    }
+}
+
 fn normalize_env_path_value(
     val: &str,
     out_dir_norm: Option<&str>,
@@ -1073,34 +1183,25 @@ fn normalize_env_path_value(
     canonical_manifest_dir: Option<&str>,
     preserve_out_dir_env_path: bool,
 ) -> String {
-    if let Some(root) = out_dir_norm {
-        if val == root {
-            if preserve_out_dir_env_path {
-                return val.to_string();
-            }
-            return format!("{CANONICAL_PREFIX}/out");
+    if let Some(root) = out_dir_norm
+        && let Some(rel) = strip_root_to_unix_rel(val, root)
+    {
+        if preserve_out_dir_env_path {
+            return val.to_string();
         }
-        if let Some(suffix) = val
-            .strip_prefix(root)
-            .and_then(|rest| rest.strip_prefix('/'))
-        {
-            if preserve_out_dir_env_path {
-                return val.to_string();
-            }
-            return format!("{CANONICAL_PREFIX}/out/{suffix}");
-        }
+        return match rel {
+            None => format!("{CANONICAL_PREFIX}/out"),
+            Some(suffix) => format!("{CANONICAL_PREFIX}/out/{suffix}"),
+        };
     }
-    if let Some(root) = manifest_dir_norm {
+    if let Some(root) = manifest_dir_norm
+        && let Some(rel) = strip_root_to_unix_rel(val, root)
+    {
         let canon_src = canonical_manifest_dir.unwrap_or(crate::action_key::CANONICAL_SRC_DIR);
-        if val == root {
-            return canon_src.to_string();
-        }
-        if let Some(suffix) = val
-            .strip_prefix(root)
-            .and_then(|rest| rest.strip_prefix('/'))
-        {
-            return format!("{canon_src}/{suffix}");
-        }
+        return match rel {
+            None => canon_src.to_string(),
+            Some(suffix) => format!("{canon_src}/{suffix}"),
+        };
     }
     val.to_string()
 }
@@ -1132,6 +1233,9 @@ pub fn can_use_real_manifest_dir_mount_any_crate(
     manifest_dir: Option<&Path>,
     client_env: &HashMap<String, String>,
 ) -> bool {
+    if cfg!(windows) {
+        return false;
+    }
     let Some(mdir_str) = manifest_dir.and_then(Path::to_str) else {
         return false;
     };
@@ -1169,6 +1273,9 @@ pub fn can_use_real_out_dir_mount(
     out_dir_env: Option<&Path>,
     client_env: &HashMap<String, String>,
 ) -> bool {
+    if cfg!(windows) {
+        return false;
+    }
     let Some(odir_str) = out_dir_env.and_then(Path::to_str) else {
         return false;
     };
@@ -2460,12 +2567,18 @@ fn main() {
         );
 
         // Workspace crate with matching CARGO_MANIFEST_DIR and valid CARGO_MANIFEST_PATH.
-        assert!(can_use_real_manifest_dir_mount(Some(&ws_crate), &env));
+        assert_eq!(
+            can_use_real_manifest_dir_mount(Some(&ws_crate), &env),
+            !cfg!(windows)
+        );
 
         // Without CARGO_MANIFEST_PATH is also valid.
         let mut env_no_mpath = env.clone();
         env_no_mpath.remove("CARGO_MANIFEST_PATH");
-        assert!(can_use_real_manifest_dir_mount(Some(&ws_crate), &env_no_mpath));
+        assert_eq!(
+            can_use_real_manifest_dir_mount(Some(&ws_crate), &env_no_mpath),
+            !cfg!(windows)
+        );
 
         // Registry crate is rejected.
         let mut reg_env = env.clone();
@@ -2543,10 +2656,10 @@ fn main() {
         );
 
         assert!(!can_use_real_manifest_dir_mount(Some(&reg_crate), &reg_env));
-        assert!(can_use_real_manifest_dir_mount_any_crate(
-            Some(&reg_crate),
-            &reg_env
-        ));
+        assert_eq!(
+            can_use_real_manifest_dir_mount_any_crate(Some(&reg_crate), &reg_env),
+            !cfg!(windows)
+        );
 
         let mut mismatch_env = reg_env.clone();
         mismatch_env.insert(
@@ -3166,7 +3279,10 @@ pub fn dummy() {}
         let sibling_str = sibling_out.to_string_lossy().into_owned();
         let mut env = HashMap::new();
         env.insert("OUT_DIR".to_string(), sibling_str.clone());
-        assert!(can_use_real_out_dir_mount(Some(&sibling_out), &env));
+        assert_eq!(
+            can_use_real_out_dir_mount(Some(&sibling_out), &env),
+            !cfg!(windows)
+        );
         assert!(!can_use_real_out_dir_mount(None, &env));
 
         // Mismatch between out_dir_env and client_env["OUT_DIR"] is rejected.
@@ -3392,6 +3508,136 @@ pub fn dummy() {}
         assert!(
             !od_bytes_res.truncated,
             "byte-truncated on_demand_satisfied scan must keep truncated == false"
+        );
+    }
+
+    #[test]
+    fn case_insensitive_deny_secret_and_windows_noise_vars() {
+        assert!(is_hard_denied_env("ld_library_path"));
+        assert!(is_hard_denied_env("Shardc_Auth_Token"));
+        assert!(is_hard_denied_env("rustdoc_custom"));
+
+        assert!(!is_secret_env("cargo_bin_exe_api_key"));
+        assert!(!is_secret_env("cargo_target_tmpdir"));
+        assert!(!is_secret_env("cargo_pkg_description"));
+        assert!(is_secret_env("aws_secret_access_key"));
+
+        assert!(!is_host_noise_env("cargo_bin_exe_my_tool"));
+        assert!(!is_host_noise_env("cargo_manifest_dir"));
+        for var in [
+            "userprofile",
+            "AppData",
+            "LOCALAPPDATA",
+            "ComSpec",
+            "PATHEXT",
+            "SystemRoot",
+            "SystemDrive",
+            "PSModulePath",
+            "WT_SESSION",
+            "NUMBER_OF_PROCESSORS",
+            "ProgramFiles(x86)",
+            "VCINSTALLDIR",
+            "WindowsSdkDir",
+            "PROCESSOR_ARCHITECTURE",
+            "VSCMD_VER",
+            "VS170COMNTOOLS",
+            "Path",
+        ] {
+            assert!(is_host_noise_env(var), "expected host noise for {var}");
+        }
+        assert!(is_auto_forward_allowed_env("MY_APP_FEATURE_FLAG"));
+        assert!(!is_auto_forward_allowed_env("SystemRoot"));
+
+        let mut env = HashMap::new();
+        env.insert("Path".to_string(), r"C:\Windows\System32".to_string());
+        env.insert("UserProfile".to_string(), r"C:\Users\alice".to_string());
+        assert_eq!(
+            get_env_case_insensitive(&env, "PATH").map(String::as_str),
+            Some(r"C:\Windows\System32")
+        );
+        assert_eq!(
+            get_env_case_insensitive(&env, "USERPROFILE").map(String::as_str),
+            Some(r"C:\Users\alice")
+        );
+    }
+
+    #[test]
+    fn normalize_env_path_value_rewrites_windows_backslash_and_mixed_paths_to_canonical_unix() {
+        // Drive-root exact and subpath match (no trailing slash on exact match).
+        assert_eq!(
+            normalize_env_path_value(r"C:\", None, Some(r"C:\"), None, false),
+            "/__shardc__/src"
+        );
+        assert_eq!(
+            normalize_env_path_value(r"C:\src\lib.rs", None, Some(r"C:\"), None, false),
+            "/__shardc__/src/src/lib.rs"
+        );
+
+        // Windows directory with mixed separators and nested OUT_DIR.
+        let mdir = r"C:\Users\Jane Doe\proj";
+        let odir = r"C:\Users\Jane Doe\proj\target\debug\build\foo\out";
+        assert_eq!(
+            normalize_env_path_value(
+                r"C:\Users\Jane Doe\proj\Cargo.toml",
+                Some(odir),
+                Some(mdir),
+                None,
+                false,
+            ),
+            "/__shardc__/src/Cargo.toml"
+        );
+        assert_eq!(
+            normalize_env_path_value(
+                r"C:\Users\Jane Doe\proj/assets\icon.png",
+                Some(odir),
+                Some(mdir),
+                None,
+                false,
+            ),
+            "/__shardc__/src/assets/icon.png"
+        );
+        assert_eq!(
+            normalize_env_path_value(
+                r"C:\Users\Jane Doe\proj\target\debug\build\foo\out\gen/out.rs",
+                Some(odir),
+                Some(mdir),
+                None,
+                false,
+            ),
+            "/__shardc__/out/gen/out.rs"
+        );
+        // Preserving OUT_DIR prevents falling back to manifest_dir rewrite.
+        assert_eq!(
+            normalize_env_path_value(
+                r"C:\Users\Jane Doe\proj\target\debug\build\foo\out\gen.rs",
+                Some(odir),
+                Some(mdir),
+                None,
+                true,
+            ),
+            r"C:\Users\Jane Doe\proj\target\debug\build\foo\out\gen.rs"
+        );
+        // Sibling prefix must not falsely match.
+        assert_eq!(
+            normalize_env_path_value(
+                r"C:\Users\Jane Doe\proj2\file.txt",
+                Some(odir),
+                Some(mdir),
+                None,
+                false,
+            ),
+            r"C:\Users\Jane Doe\proj2\file.txt"
+        );
+        // UNC root normalization.
+        assert_eq!(
+            normalize_env_path_value(
+                r"\\server\share\proj\sub\a.txt",
+                None,
+                Some(r"\\server\share\proj"),
+                None,
+                false,
+            ),
+            "/__shardc__/src/sub/a.txt"
         );
     }
 }
