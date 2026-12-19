@@ -2,6 +2,8 @@ pub mod admin_cli;
 pub mod admin_events;
 pub mod auth;
 #[cfg(unix)]
+pub(crate) mod build_script_service;
+#[cfg(unix)]
 pub mod builds;
 #[cfg(unix)]
 pub mod cas_visibility;
