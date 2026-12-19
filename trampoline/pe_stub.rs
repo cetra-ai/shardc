@@ -14,6 +14,7 @@ const PATH_BUF_CHARS: usize = 32768;
 const CMDLINE_BUF_CHARS: usize = 65536;
 
 #[repr(C)]
+#[allow(dead_code)]
 struct StartupInfoW {
     cb: u32,
     lp_reserved: *mut u16,
@@ -36,6 +37,7 @@ struct StartupInfoW {
 }
 
 #[repr(C)]
+#[allow(dead_code)]
 struct ProcessInformation {
     h_process: *mut c_void,
     h_thread: *mut c_void,
@@ -84,6 +86,23 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 
 #[unsafe(no_mangle)]
 pub static _fltused: i32 = 0;
+
+/// Stub unwind handler referenced by prebuilt `libcore` `.pdata`/`.xdata` metadata on MSVC;
+/// never invoked at runtime under `-C panic=abort`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __CxxFrameHandler3() -> i32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+#[allow(unknown_lints, suspicious_runtime_symbol_definitions)]
+pub unsafe extern "C" fn wcslen(s: *const u16) -> usize {
+    let mut len = 0;
+    while unsafe { core::ptr::read_volatile(s.add(len)) } != 0 {
+        len += 1;
+    }
+    len
+}
 
 #[unsafe(no_mangle)]
 #[allow(unknown_lints, suspicious_runtime_symbol_definitions)]
@@ -232,7 +251,22 @@ fn fold_ascii_and_slash(ch: u16) -> u16 {
     }
 }
 
+fn strip_verbatim_prefix(p: &[u16]) -> &[u16] {
+    if p.len() >= 4
+        && p[0] == b'\\' as u16
+        && p[1] == b'\\' as u16
+        && p[2] == b'?' as u16
+        && p[3] == b'\\' as u16
+    {
+        &p[4..]
+    } else {
+        p
+    }
+}
+
 fn paths_equal_ascii_ci(a: &[u16], b: &[u16]) -> bool {
+    let a = strip_verbatim_prefix(a);
+    let b = strip_verbatim_prefix(b);
     if a.len() != b.len() {
         return false;
     }
@@ -316,6 +350,9 @@ fn try_env_candidate(
         GetEnvironmentVariableW(var_name.as_ptr(), env_buf.as_mut_ptr(), env_buf.len() as u32)
     } as usize;
     if len == 0 || len >= env_buf.len() {
+        return None;
+    }
+    if !is_absolute_dir(&env_buf[..len]) {
         return None;
     }
     join_and_check_candidate(&env_buf[..len], suffix_with_leading_slash, cand_buf, self_path)
@@ -407,29 +444,24 @@ unsafe fn extract_rest_args<'a>(cmd_ptr: *const u16) -> &'a [u16] {
     if first == 0 {
         return &[];
     }
-    if first == b'"' as u16 {
+    let mut in_quotes = false;
+    loop {
+        let ch = unsafe { core::ptr::read_volatile(cmd_ptr.add(idx)) };
+        if ch == 0 {
+            break;
+        }
+        if ch == b'"' as u16 {
+            in_quotes = !in_quotes;
+            idx += 1;
+            continue;
+        }
+        if !in_quotes && (ch == b' ' as u16 || ch == b'\t' as u16) {
+            break;
+        }
         idx += 1;
-        loop {
-            let ch = unsafe { *cmd_ptr.add(idx) };
-            if ch == 0 {
-                break;
-            }
-            idx += 1;
-            if ch == b'"' as u16 {
-                break;
-            }
-        }
-    } else {
-        loop {
-            let ch = unsafe { *cmd_ptr.add(idx) };
-            if ch == 0 || ch == b' ' as u16 || ch == b'\t' as u16 {
-                break;
-            }
-            idx += 1;
-        }
     }
     loop {
-        let ch = unsafe { *cmd_ptr.add(idx) };
+        let ch = unsafe { core::ptr::read_volatile(cmd_ptr.add(idx)) };
         if ch != b' ' as u16 && ch != b'\t' as u16 {
             break;
         }
@@ -437,7 +469,7 @@ unsafe fn extract_rest_args<'a>(cmd_ptr: *const u16) -> &'a [u16] {
     }
     let start_ptr = unsafe { cmd_ptr.add(idx) };
     let mut rest_len = 0usize;
-    while unsafe { *start_ptr.add(rest_len) } != 0 {
+    while unsafe { core::ptr::read_volatile(start_ptr.add(rest_len)) } != 0 {
         rest_len += 1;
     }
     unsafe { core::slice::from_raw_parts(start_ptr, rest_len) }
