@@ -46,19 +46,21 @@ use crate::proto::build_telemetry_service_client::BuildTelemetryServiceClient;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
-    ActionResult, BatchDownloadBlobsRequest, BlobChunk, BuildScriptResult, BuildSourceProto,
-    BuildStatusProto, CHUNK_SIZE_BYTES, CObjectResult, ClusterStatus, CrateOutcomeProto,
-    CrateSpanProto, CratesIoHint, DirectBlobHint, DownloadBlobRequest, ExecuteCRequest,
-    ExecuteRequest, ExecuteShardsRequest, FindMissingBlobsRequest, GetActionResultRequest,
-    GetBuildScriptManifestRequest, GetBuildScriptResultRequest, GetCObjectResultRequest,
-    GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES,
-    InlineBlob, InputKind, MAX_CONCURRENT_CAS_TRANSFERS, MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES,
-    MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_BLOBS,
-    MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS,
-    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PrepareActionRequest,
-    PutBuildScriptManifestRequest, PutBuildScriptResultRequest, PutCObjectResultRequest,
-    ReleaseSessionLeaseRequest, RemapOverride, RenewSessionLeaseRequest, ReportBuildRequest,
-    ShardObjectsEvent, batch_download_blob_event, execute_event, execute_shards_event,
+    ActionResult, BatchDownloadBlobsRequest, BlobChunk, BuildScriptEventProto,
+    BuildScriptOutcomeProto, BuildScriptResult, BuildScriptSummaryProto, BuildScriptTier,
+    BuildSourceProto, BuildStatusProto, CHUNK_SIZE_BYTES, CObjectResult, ClusterStatus,
+    CrateOutcomeProto, CrateSpanProto, CratesIoHint, DirectBlobHint, DownloadBlobRequest,
+    ExecuteCRequest, ExecuteRequest, ExecuteShardsRequest, FindMissingBlobsRequest,
+    GetActionResultRequest, GetBuildScriptManifestRequest, GetBuildScriptResultRequest,
+    GetCObjectResultRequest, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
+    HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind, MAX_CONCURRENT_CAS_TRANSFERS,
+    MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES, MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
+    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
+    MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PrepareActionRequest, PutBuildScriptManifestRequest,
+    PutBuildScriptResultRequest, PutCObjectResultRequest, ReleaseSessionLeaseRequest,
+    RemapOverride, RenewSessionLeaseRequest, ReportBuildRequest, ShardObjectsEvent,
+    batch_download_blob_event, execute_event, execute_shards_event,
 };
 use crate::stub::{StubMetadata, hydrate_stub_from_file, is_stub_eligible_output};
 use crate::transport::{
@@ -111,6 +113,7 @@ const IMPLICIT_BUILD_IDLE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const EXPLICIT_BUILD_STALE_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_BUILD_STDERR_BYTES: usize = 64 * 1024;
 const MAX_IN_MEMORY_SPANS_PER_BUILD: usize = 4096;
+const MAX_IN_MEMORY_BUILD_SCRIPT_EVENTS_PER_BUILD: usize = 4096;
 const TRIAL_NOTICE_COOLDOWN: Duration = Duration::from_secs(30);
 const SESSION_LEASE_LIVENESS_SAFETY_MARGIN: Duration = Duration::from_secs(5);
 const VERIFY_AND_PIN_AWAIT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -493,6 +496,18 @@ pub enum BuildScriptHitSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BuildScriptEventMeta {
+    pub crate_name: String,
+    #[serde(default)]
+    pub crate_version: String,
+    /// `crate::proto::BuildScriptTier as i32` (`0` = unspecified, `1` = tier1, `2` = tier2).
+    #[serde(default)]
+    pub tier: i32,
+    #[serde(default)]
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BuildScriptTelemetryEvent {
     LocalHit,
     RemoteHit { inline_fast_path: bool },
@@ -804,7 +819,11 @@ pub enum DaemonRequest {
         source_path: PathBuf,
     },
     RecordBuildScriptEvent {
+        #[serde(default)]
+        build_id: Option<String>,
         event: BuildScriptTelemetryEvent,
+        #[serde(default)]
+        meta: Option<BuildScriptEventMeta>,
     },
     GetInfo,
     Shutdown,
@@ -2853,6 +2872,31 @@ impl Drop for StagedFilesGuard {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct BuildScriptSummaryAccumulator {
+    local_hits: u32,
+    remote_hits: u32,
+    inline_fast_path_hits: u32,
+    misses: u32,
+    published: u32,
+    bypasses: u32,
+    disqualifications: u32,
+    tier1_hits: u32,
+    tier2_hits: u32,
+    disqualification_reasons: HashMap<String, u32>,
+    bypass_reasons: HashMap<String, u32>,
+}
+
+#[derive(Debug, Clone)]
+struct BuildScriptEventWire {
+    crate_name: String,
+    crate_version: String,
+    tier: i32,
+    outcome: i32,
+    reason_code: String,
+    duration_ms: u64,
+}
+
 #[derive(Debug)]
 struct ActiveExplicitBuild {
     coordinator_url: String,
@@ -2865,6 +2909,8 @@ struct ActiveExplicitBuild {
     last_span_at: Instant,
     local_cores: u32,
     spans: Vec<CrateSpanWire>,
+    build_script_summary: BuildScriptSummaryAccumulator,
+    build_script_events: Vec<BuildScriptEventWire>,
 }
 
 #[derive(Debug)]
@@ -2902,6 +2948,64 @@ fn push_bounded_span(spans: &mut Vec<CrateSpanWire>, span: CrateSpanWire) {
         spans.remove(pos);
         spans.push(span);
     }
+}
+
+fn push_bounded_build_script_event(
+    events: &mut Vec<BuildScriptEventWire>,
+    ev: BuildScriptEventWire,
+) {
+    if events.len() < MAX_IN_MEMORY_BUILD_SCRIPT_EVENTS_PER_BUILD {
+        events.push(ev);
+    } else if ev.outcome == BuildScriptOutcomeProto::BuildScriptOutcomeDisqualified as i32
+        || ev.outcome == BuildScriptOutcomeProto::BuildScriptOutcomeBypass as i32
+    {
+        if let Some(pos) = events.iter().position(|e| {
+            e.outcome == BuildScriptOutcomeProto::BuildScriptOutcomeLocalHit as i32
+                || e.outcome == BuildScriptOutcomeProto::BuildScriptOutcomeRemoteHit as i32
+                || e.outcome == BuildScriptOutcomeProto::BuildScriptOutcomeUnspecified as i32
+        }) {
+            events[pos] = ev;
+        } else if let Some(pos) = events.iter().position(|e| {
+            e.outcome == BuildScriptOutcomeProto::BuildScriptOutcomeMiss as i32
+                || e.outcome == BuildScriptOutcomeProto::BuildScriptOutcomePublished as i32
+        }) {
+            events[pos] = ev;
+        }
+    }
+}
+
+fn increment_build_script_reason_bucket(map: &mut HashMap<String, u32>, reason: &str) {
+    if reason.is_empty() {
+        return;
+    }
+    if let Some(count) = map.get_mut(reason) {
+        *count = count.saturating_add(1);
+    } else if map.len() < MAX_BUILD_SCRIPT_DISQUAL_REASON_BUCKETS - 1 {
+        map.insert(reason.to_string(), 1);
+    } else {
+        let entry = map.entry("other".to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+}
+
+fn scrub_build_script_reason_counts(raw: HashMap<String, u32>) -> HashMap<String, u32> {
+    let mut out: HashMap<String, u32> = HashMap::new();
+    for (raw_key, count) in raw {
+        if count == 0 {
+            continue;
+        }
+        let scrubbed = crate::telemetry::scrub_secrets_and_paths(
+            &raw_key,
+            &[],
+            crate::telemetry::MAX_REASON_STR_BYTES,
+        );
+        if scrubbed.is_empty() {
+            continue;
+        }
+        let entry = out.entry(scrubbed).or_insert(0);
+        *entry = entry.saturating_add(count);
+    }
+    out
 }
 
 fn retain_bounded_spans(spans: &[CrateSpanWire]) -> Vec<&CrateSpanWire> {
@@ -2973,6 +3077,8 @@ fn build_report_request_from_spans(
     header: BuildReportHeader,
     spans: Vec<CrateSpanWire>,
     local_speed_score: f64,
+    build_script_summary: Option<BuildScriptSummaryAccumulator>,
+    build_script_events: Vec<BuildScriptEventWire>,
 ) -> ReportBuildRequest {
     let wall_ms = header.wall_ms.max(1);
     let total_crates = u32::try_from(spans.len()).unwrap_or(u32::MAX);
@@ -3124,6 +3230,66 @@ fn build_report_request_from_spans(
         });
     }
 
+    let build_script_summary = build_script_summary.and_then(|summary| {
+        if summary.local_hits == 0
+            && summary.remote_hits == 0
+            && summary.misses == 0
+            && summary.bypasses == 0
+            && summary.disqualifications == 0
+        {
+            return None;
+        }
+        Some(BuildScriptSummaryProto {
+            local_hits: summary.local_hits,
+            remote_hits: summary.remote_hits,
+            inline_fast_path_hits: summary.inline_fast_path_hits,
+            misses: summary.misses,
+            published: summary.published,
+            bypasses: summary.bypasses,
+            disqualifications: summary.disqualifications,
+            tier1_hits: summary.tier1_hits,
+            tier2_hits: summary.tier2_hits,
+            disqualification_reasons: scrub_build_script_reason_counts(
+                summary.disqualification_reasons,
+            ),
+            bypass_reasons: scrub_build_script_reason_counts(summary.bypass_reasons),
+        })
+    });
+
+    let retained_bs_indices = crate::telemetry::select_priority_build_script_event_indices(
+        &build_script_events,
+        crate::telemetry::MAX_BUILD_SCRIPT_EVENTS,
+        |e| e.outcome,
+        |e| e.duration_ms,
+        |e| &e.crate_name,
+    );
+    let proto_bs_events = retained_bs_indices
+        .into_iter()
+        .map(|idx| {
+            let ev = &build_script_events[idx];
+            BuildScriptEventProto {
+                crate_name: crate::telemetry::scrub_secrets_and_paths(
+                    &ev.crate_name,
+                    &[],
+                    crate::telemetry::MAX_METADATA_STR_BYTES,
+                ),
+                crate_version: crate::telemetry::scrub_secrets_and_paths(
+                    &ev.crate_version,
+                    &[],
+                    crate::telemetry::MAX_CRATE_VERSION_BYTES,
+                ),
+                tier: ev.tier,
+                outcome: ev.outcome,
+                reason_code: crate::telemetry::scrub_secrets_and_paths(
+                    &ev.reason_code,
+                    &[],
+                    crate::telemetry::MAX_REASON_STR_BYTES,
+                ),
+                duration_ms: ev.duration_ms,
+            }
+        })
+        .collect();
+
     ReportBuildRequest {
         repo: crate::telemetry::scrub_secrets_and_paths(
             &header.repo,
@@ -3158,8 +3324,8 @@ fn build_report_request_from_spans(
         offload_category_counts,
         fallback_reason_counts,
         client_version: env!("CARGO_PKG_VERSION").to_string(),
-        build_script_summary: None,
-        build_script_events: Vec::new(),
+        build_script_summary,
+        build_script_events: proto_bs_events,
     }
 }
 
@@ -3188,6 +3354,8 @@ fn finalize_explicit_build(
         },
         build.spans,
         local_speed_score,
+        Some(build.build_script_summary),
+        build.build_script_events,
     );
     (build.coordinator_url, req)
 }
@@ -3255,6 +3423,8 @@ fn finalize_implicit_build(
         },
         build.spans,
         local_speed_score,
+        None,
+        Vec::new(),
     );
     (build.coordinator_url, req)
 }
@@ -3288,6 +3458,8 @@ impl BuildTelemetryAggregator {
                 last_span_at: now,
                 local_cores,
                 spans: Vec::new(),
+                build_script_summary: BuildScriptSummaryAccumulator::default(),
+                build_script_events: Vec::new(),
             },
         );
     }
@@ -3326,6 +3498,110 @@ impl BuildTelemetryAggregator {
             entry.source = source;
         }
         push_bounded_span(&mut entry.spans, span);
+    }
+
+    fn record_build_script_event(
+        &mut self,
+        build_id: &str,
+        event: &BuildScriptTelemetryEvent,
+        meta: Option<BuildScriptEventMeta>,
+    ) {
+        let Some(build) = self.explicit_builds.get_mut(build_id) else {
+            return;
+        };
+        build.last_span_at = Instant::now();
+
+        let record_hit_tier = |summary: &mut BuildScriptSummaryAccumulator, tier: Option<i32>| {
+            if tier == Some(BuildScriptTier::Tier1Portable as i32) {
+                summary.tier1_hits = summary.tier1_hits.saturating_add(1);
+            } else if tier == Some(BuildScriptTier::Tier2Observed as i32) {
+                summary.tier2_hits = summary.tier2_hits.saturating_add(1);
+            }
+        };
+        let meta_tier = meta.as_ref().map(|m| m.tier);
+
+        match event {
+            BuildScriptTelemetryEvent::LocalHit => {
+                build.build_script_summary.local_hits =
+                    build.build_script_summary.local_hits.saturating_add(1);
+                record_hit_tier(&mut build.build_script_summary, meta_tier);
+            }
+            BuildScriptTelemetryEvent::RemoteHit { inline_fast_path } => {
+                build.build_script_summary.remote_hits =
+                    build.build_script_summary.remote_hits.saturating_add(1);
+                if *inline_fast_path {
+                    build.build_script_summary.inline_fast_path_hits = build
+                        .build_script_summary
+                        .inline_fast_path_hits
+                        .saturating_add(1);
+                }
+                record_hit_tier(&mut build.build_script_summary, meta_tier);
+            }
+            BuildScriptTelemetryEvent::Miss => {
+                build.build_script_summary.misses =
+                    build.build_script_summary.misses.saturating_add(1);
+            }
+            BuildScriptTelemetryEvent::Published => {
+                build.build_script_summary.published =
+                    build.build_script_summary.published.saturating_add(1);
+            }
+            BuildScriptTelemetryEvent::Bypass { reason } => {
+                build.build_script_summary.bypasses =
+                    build.build_script_summary.bypasses.saturating_add(1);
+                increment_build_script_reason_bucket(
+                    &mut build.build_script_summary.bypass_reasons,
+                    reason,
+                );
+            }
+            BuildScriptTelemetryEvent::Disqualified { reason } => {
+                build.build_script_summary.disqualifications =
+                    build.build_script_summary.disqualifications.saturating_add(1);
+                increment_build_script_reason_bucket(
+                    &mut build.build_script_summary.disqualification_reasons,
+                    reason,
+                );
+            }
+        }
+
+        if let Some(m) = meta {
+            let (outcome, reason_code) = match event {
+                BuildScriptTelemetryEvent::LocalHit => (
+                    BuildScriptOutcomeProto::BuildScriptOutcomeLocalHit as i32,
+                    String::new(),
+                ),
+                BuildScriptTelemetryEvent::RemoteHit { .. } => (
+                    BuildScriptOutcomeProto::BuildScriptOutcomeRemoteHit as i32,
+                    String::new(),
+                ),
+                BuildScriptTelemetryEvent::Published => (
+                    BuildScriptOutcomeProto::BuildScriptOutcomePublished as i32,
+                    String::new(),
+                ),
+                BuildScriptTelemetryEvent::Miss => (
+                    BuildScriptOutcomeProto::BuildScriptOutcomeMiss as i32,
+                    String::new(),
+                ),
+                BuildScriptTelemetryEvent::Bypass { reason } => (
+                    BuildScriptOutcomeProto::BuildScriptOutcomeBypass as i32,
+                    reason.clone(),
+                ),
+                BuildScriptTelemetryEvent::Disqualified { reason } => (
+                    BuildScriptOutcomeProto::BuildScriptOutcomeDisqualified as i32,
+                    reason.clone(),
+                ),
+            };
+            push_bounded_build_script_event(
+                &mut build.build_script_events,
+                BuildScriptEventWire {
+                    crate_name: m.crate_name,
+                    crate_version: m.crate_version,
+                    tier: m.tier,
+                    outcome,
+                    reason_code,
+                    duration_ms: m.duration_ms,
+                },
+            );
+        }
     }
 
     fn finish_build(
@@ -3431,7 +3707,7 @@ impl Drop for BgTelemetryInFlightGuard {
 
 async fn upload_build_report(state: &DaemonState, coordinator_url: &str, req: ReportBuildRequest) {
     if !state.transport.has_auth_token()
-        || req.total_crates == 0
+        || (req.total_crates == 0 && req.build_script_summary.is_none())
         || coordinator_url.trim().is_empty()
     {
         return;
@@ -7871,19 +8147,23 @@ async fn handle_connection_with_guard(
             write_json_frame(&mut write_half, &resp).await?;
         }
 
-        DaemonRequest::RecordBuildScriptEvent { event } => {
+        DaemonRequest::RecordBuildScriptEvent {
+            build_id,
+            event,
+            meta,
+        } => {
             {
                 let mut stats = state
                     .build_script_stats
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
-                match event {
+                match &event {
                     BuildScriptTelemetryEvent::LocalHit => {
                         stats.local_hits += 1;
                     }
                     BuildScriptTelemetryEvent::RemoteHit { inline_fast_path } => {
                         stats.remote_hits += 1;
-                        if inline_fast_path {
+                        if *inline_fast_path {
                             stats.inline_fast_path_hits += 1;
                         }
                     }
@@ -7899,11 +8179,14 @@ async fn handle_connection_with_guard(
                     }
                     BuildScriptTelemetryEvent::Disqualified { reason } => {
                         stats.disqualifications += 1;
-                        if stats.disqualification_reasons.contains_key(&reason)
+                        if stats.disqualification_reasons.contains_key(reason.as_str())
                             || stats.disqualification_reasons.len()
                                 < MAX_BUILD_SCRIPT_DISQUAL_REASON_BUCKETS - 1
                         {
-                            *stats.disqualification_reasons.entry(reason).or_insert(0) += 1;
+                            *stats
+                                .disqualification_reasons
+                                .entry(reason.clone())
+                                .or_insert(0) += 1;
                         } else {
                             *stats
                                 .disqualification_reasons
@@ -7912,6 +8195,13 @@ async fn handle_connection_with_guard(
                         }
                     }
                 }
+            }
+            if let Some(bid) = build_id.as_deref().filter(|s| !s.is_empty()) {
+                state
+                    .build_telemetry
+                    .lock()
+                    .await
+                    .record_build_script_event(bid, &event, meta);
             }
             write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
         }
@@ -17032,18 +17322,30 @@ impl DaemonClient {
         }
     }
 
-    pub async fn record_build_script_event(
+    pub async fn record_build_script_event_with_meta(
         &self,
         event: BuildScriptTelemetryEvent,
+        meta: Option<BuildScriptEventMeta>,
     ) -> anyhow::Result<()> {
         match self
-            .send_local_bs_request(&DaemonRequest::RecordBuildScriptEvent { event })
+            .send_local_bs_request(&DaemonRequest::RecordBuildScriptEvent {
+                build_id: self.build_id.clone(),
+                event,
+                meta,
+            })
             .await?
         {
             DaemonResponse::Ack => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
+    }
+
+    pub async fn record_build_script_event(
+        &self,
+        event: BuildScriptTelemetryEvent,
+    ) -> anyhow::Result<()> {
+        self.record_build_script_event_with_meta(event, None).await
     }
 
     pub async fn hydrate_stubs_direct(
@@ -34919,6 +35221,8 @@ esac
             },
             spans,
             1.0,
+            None,
+            Vec::new(),
         );
 
         assert_eq!(req.total_crates, 600);
@@ -35013,6 +35317,8 @@ esac
             },
             spans,
             1.0,
+            None,
+            Vec::new(),
         );
 
         assert_eq!(req.spans.len(), 3);
@@ -35064,6 +35370,8 @@ esac
             },
             spans,
             1.0,
+            None,
+            Vec::new(),
         );
 
         assert_eq!(req.spans.len(), 1);
@@ -35072,6 +35380,309 @@ esac
         assert_eq!(req.spans[0].compile_ms, 1_650);
         assert_eq!(req.spans[0].download_ms, 610);
         assert_eq!(req.spans[0].download_bytes, 52_428_800);
+    }
+
+    #[test]
+    fn build_telemetry_aggregator_records_and_finalizes_build_script_events() {
+        let mut agg = BuildTelemetryAggregator::default();
+        let ws = PathBuf::from("/tmp/ws-bs-telemetry");
+
+        // Unknown build_id is a silent no-op.
+        agg.record_build_script_event(
+            "bld-unknown",
+            &BuildScriptTelemetryEvent::LocalHit,
+            Some(BuildScriptEventMeta {
+                crate_name: "ignored".to_string(),
+                crate_version: "0.1.0".to_string(),
+                tier: BuildScriptTier::Tier1Portable as i32,
+                duration_ms: 5,
+            }),
+        );
+
+        agg.start_build(
+            "bld-empty-bs".to_string(),
+            "https://coord.example:9876".to_string(),
+            ws.clone(),
+            "my-repo".to_string(),
+            "main".to_string(),
+            "abc123".to_string(),
+            "cargo build".to_string(),
+            BuildSourceProto::BuildSourceLaptop as i32,
+            1_000,
+            4,
+        );
+        let (_, empty_req) = agg.finish_build("bld-empty-bs", 0, 50, 1.0).unwrap();
+        assert!(empty_req.build_script_summary.is_none());
+        assert!(empty_req.build_script_events.is_empty());
+
+        agg.start_build(
+            "bld-bs-1".to_string(),
+            "https://coord.example:9876".to_string(),
+            ws,
+            "my-repo".to_string(),
+            "main".to_string(),
+            "abc123".to_string(),
+            "cargo build".to_string(),
+            BuildSourceProto::BuildSourceLaptop as i32,
+            1_000,
+            4,
+        );
+
+        // 1. LocalHit (Tier 1)
+        agg.record_build_script_event(
+            "bld-bs-1",
+            &BuildScriptTelemetryEvent::LocalHit,
+            Some(BuildScriptEventMeta {
+                crate_name: "serde_derive".to_string(),
+                crate_version: "1.0.210".to_string(),
+                tier: BuildScriptTier::Tier1Portable as i32,
+                duration_ms: 8,
+            }),
+        );
+        // 2. RemoteHit (Tier 2, inline = false)
+        agg.record_build_script_event(
+            "bld-bs-1",
+            &BuildScriptTelemetryEvent::RemoteHit {
+                inline_fast_path: false,
+            },
+            Some(BuildScriptEventMeta {
+                crate_name: "openssl-sys".to_string(),
+                crate_version: "0.9.104".to_string(),
+                tier: BuildScriptTier::Tier2Observed as i32,
+                duration_ms: 35,
+            }),
+        );
+        // 3. RemoteHit (Tier 1, inline = true)
+        agg.record_build_script_event(
+            "bld-bs-1",
+            &BuildScriptTelemetryEvent::RemoteHit {
+                inline_fast_path: true,
+            },
+            Some(BuildScriptEventMeta {
+                crate_name: "libc".to_string(),
+                crate_version: "0.2.159".to_string(),
+                tier: BuildScriptTier::Tier1Portable as i32,
+                duration_ms: 12,
+            }),
+        );
+        // 4. Published miss deduplication: (Miss, None) + (Published, Some(meta))
+        agg.record_build_script_event("bld-bs-1", &BuildScriptTelemetryEvent::Miss, None);
+        agg.record_build_script_event(
+            "bld-bs-1",
+            &BuildScriptTelemetryEvent::Published,
+            Some(BuildScriptEventMeta {
+                crate_name: "ring".to_string(),
+                crate_version: "0.17.8".to_string(),
+                tier: BuildScriptTier::Tier2Observed as i32,
+                duration_ms: 210,
+            }),
+        );
+        // 5. Unstored miss: (Miss, Some(meta))
+        agg.record_build_script_event(
+            "bld-bs-1",
+            &BuildScriptTelemetryEvent::Miss,
+            Some(BuildScriptEventMeta {
+                crate_name: "zstd-sys".to_string(),
+                crate_version: "2.0.13".to_string(),
+                tier: BuildScriptTier::Tier2Observed as i32,
+                duration_ms: 180,
+            }),
+        );
+        // 6. Bypass
+        agg.record_build_script_event(
+            "bld-bs-1",
+            &BuildScriptTelemetryEvent::Bypass {
+                reason: "non_empty_out_dir".to_string(),
+            },
+            Some(BuildScriptEventMeta {
+                crate_name: "prepop".to_string(),
+                crate_version: "0.1.0".to_string(),
+                tier: BuildScriptTier::Unspecified as i32,
+                duration_ms: 42,
+            }),
+        );
+        // 7. Disqualified
+        agg.record_build_script_event(
+            "bld-bs-1",
+            &BuildScriptTelemetryEvent::Disqualified {
+                reason: "side_effect_outside_out_dir".to_string(),
+            },
+            Some(BuildScriptEventMeta {
+                crate_name: "dirty_sys".to_string(),
+                crate_version: "0.3.1".to_string(),
+                tier: BuildScriptTier::Unspecified as i32,
+                duration_ms: 95,
+            }),
+        );
+
+        let (_, req) = agg.finish_build("bld-bs-1", 0, 500, 1.0).unwrap();
+        let summary = req.build_script_summary.expect("build_script_summary");
+        assert_eq!(summary.local_hits, 1);
+        assert_eq!(summary.remote_hits, 2);
+        assert_eq!(summary.inline_fast_path_hits, 1);
+        assert_eq!(summary.misses, 2);
+        assert_eq!(summary.published, 1);
+        assert_eq!(summary.bypasses, 1);
+        assert_eq!(summary.disqualifications, 1);
+        assert_eq!(summary.tier1_hits, 2);
+        assert_eq!(summary.tier2_hits, 1);
+        assert_eq!(
+            summary
+                .disqualification_reasons
+                .get("side_effect_outside_out_dir")
+                .copied(),
+            Some(1)
+        );
+        assert_eq!(
+            summary.bypass_reasons.get("non_empty_out_dir").copied(),
+            Some(1)
+        );
+
+        assert_eq!(req.build_script_events.len(), 7);
+        assert_eq!(
+            req.build_script_events
+                .iter()
+                .map(|e| (e.crate_name.as_str(), e.outcome, e.reason_code.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "dirty_sys",
+                    BuildScriptOutcomeProto::BuildScriptOutcomeDisqualified as i32,
+                    "side_effect_outside_out_dir",
+                ),
+                (
+                    "prepop",
+                    BuildScriptOutcomeProto::BuildScriptOutcomeBypass as i32,
+                    "non_empty_out_dir",
+                ),
+                (
+                    "ring",
+                    BuildScriptOutcomeProto::BuildScriptOutcomePublished as i32,
+                    "",
+                ),
+                (
+                    "zstd-sys",
+                    BuildScriptOutcomeProto::BuildScriptOutcomeMiss as i32,
+                    "",
+                ),
+                (
+                    "openssl-sys",
+                    BuildScriptOutcomeProto::BuildScriptOutcomeRemoteHit as i32,
+                    "",
+                ),
+                (
+                    "libc",
+                    BuildScriptOutcomeProto::BuildScriptOutcomeRemoteHit as i32,
+                    "",
+                ),
+                (
+                    "serde_derive",
+                    BuildScriptOutcomeProto::BuildScriptOutcomeLocalHit as i32,
+                    "",
+                ),
+            ]
+        );
+        // Verify no duplicate Published+Miss row for "ring".
+        assert_eq!(
+            req.build_script_events
+                .iter()
+                .filter(|e| e.crate_name == "ring")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn build_telemetry_aggregator_caps_build_script_events_prioritizing_disqualifications() {
+        let mut agg = BuildTelemetryAggregator::default();
+        agg.start_build(
+            "bld-bs-cap".to_string(),
+            "https://coord.example:9876".to_string(),
+            PathBuf::from("/tmp/ws-bs-cap"),
+            "my-repo".to_string(),
+            "main".to_string(),
+            "abc123".to_string(),
+            "cargo build".to_string(),
+            BuildSourceProto::BuildSourceLaptop as i32,
+            1_000,
+            4,
+        );
+
+        // Exceed both MAX_IN_MEMORY_BUILD_SCRIPT_EVENTS_PER_BUILD (4096) and MAX_BUILD_SCRIPT_EVENTS (512).
+        for idx in 0..4100u64 {
+            agg.record_build_script_event(
+                "bld-bs-cap",
+                &BuildScriptTelemetryEvent::LocalHit,
+                Some(BuildScriptEventMeta {
+                    crate_name: format!("hit_crate_{idx:04}"),
+                    crate_version: "1.0.0".to_string(),
+                    tier: BuildScriptTier::Tier1Portable as i32,
+                    duration_ms: 100 + idx,
+                }),
+            );
+        }
+
+        for idx in 0..3u64 {
+            agg.record_build_script_event(
+                "bld-bs-cap",
+                &BuildScriptTelemetryEvent::Disqualified {
+                    reason: "non_zero_exit".to_string(),
+                },
+                Some(BuildScriptEventMeta {
+                    crate_name: format!("disq_{idx}"),
+                    crate_version: "0.1.0".to_string(),
+                    tier: BuildScriptTier::Unspecified as i32,
+                    duration_ms: 10 + idx,
+                }),
+            );
+        }
+        for idx in 0..2u64 {
+            agg.record_build_script_event(
+                "bld-bs-cap",
+                &BuildScriptTelemetryEvent::Bypass {
+                    reason: "non_empty_out_dir".to_string(),
+                },
+                Some(BuildScriptEventMeta {
+                    crate_name: format!("bypass_{idx}"),
+                    crate_version: "0.2.0".to_string(),
+                    tier: BuildScriptTier::Unspecified as i32,
+                    duration_ms: 5 + idx,
+                }),
+            );
+        }
+
+        let (_, req) = agg.finish_build("bld-bs-cap", 1, 2_000, 1.0).unwrap();
+        let summary = req.build_script_summary.expect("build_script_summary");
+        assert_eq!(summary.local_hits, 4100);
+        assert_eq!(summary.tier1_hits, 4100);
+        assert_eq!(summary.disqualifications, 3);
+        assert_eq!(summary.bypasses, 2);
+        assert_eq!(
+            summary
+                .disqualification_reasons
+                .get("non_zero_exit")
+                .copied(),
+            Some(3)
+        );
+        assert_eq!(
+            summary.bypass_reasons.get("non_empty_out_dir").copied(),
+            Some(2)
+        );
+
+        assert_eq!(
+            req.build_script_events.len(),
+            crate::telemetry::MAX_BUILD_SCRIPT_EVENTS
+        );
+        let bucket0_names: Vec<&str> = req
+            .build_script_events
+            .iter()
+            .take(5)
+            .map(|e| e.crate_name.as_str())
+            .collect();
+        assert_eq!(
+            bucket0_names,
+            vec!["disq_2", "disq_1", "disq_0", "bypass_1", "bypass_0"]
+        );
     }
 
     #[test]
@@ -43526,6 +44137,211 @@ esac
 
         task_a.abort();
         task_b.abort();
+        coord_task.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_record_build_script_event_updates_both_global_stats_and_active_build() {
+        use crate::coordinator::auth::{AuthRole, CreateTokenParams};
+        use crate::coordinator::service::serve_coordinator_on_listener;
+        use crate::coordinator::state::CoordinatorState;
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let coord_dir = dir.path().join("coord");
+        std::fs::create_dir_all(&coord_dir).unwrap();
+        let mut coord_cfg = Config {
+            data_dir: Some(coord_dir),
+            ..Config::default()
+        };
+        coord_cfg.coordinator.multi_tenant = true;
+        let coord_state = CoordinatorState::open(&coord_cfg).unwrap();
+        let tenant_tok = coord_state
+            .auth_store
+            .as_ref()
+            .unwrap()
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("tenant-a".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "tenant-a".to_string(),
+            })
+            .unwrap();
+        let token_file = dir.path().join("tenant-a.tok");
+        std::fs::write(&token_file, tenant_tok.plaintext_token.as_str()).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let coord_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", coord_listener.local_addr().unwrap());
+        let coord_srv = Arc::clone(&coord_state);
+        let coord_task = tokio::spawn(async move {
+            let _ = serve_coordinator_on_listener(coord_listener, coord_srv).await;
+        });
+
+        let daemon_dir = dir.path().join("daemon");
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+        let socket_path = daemon_dir.join("daemon.sock");
+        let mut daemon_cfg = test_config(&daemon_dir, Some(2));
+        daemon_cfg.client.coordinator_url = coord_url.clone();
+        daemon_cfg.client.auth_token_file = Some(token_file);
+        daemon_cfg.client.allow_insecure_http_token = true;
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let daemon_sock = socket_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&daemon_cfg, daemon_sock, Duration::from_secs(30), shutdown_rx)
+                .await
+        });
+        wait_socket_ready(&socket_path).await;
+
+        let build_id = "bld-sock-bs-1".to_string();
+        let bld_client =
+            DaemonClient::for_socket(&socket_path).with_build_id(Some(build_id.clone()));
+        bld_client
+            .start_build(
+                build_id.clone(),
+                coord_url.clone(),
+                dir.path().to_path_buf(),
+                "my-repo".to_string(),
+                "main".to_string(),
+                "deadbeef".to_string(),
+                "cargo build".to_string(),
+                BuildSourceProto::BuildSourceLaptop as i32,
+                1_000,
+                4,
+                "ws-bs-sock".to_string(),
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+
+        bld_client
+            .record_build_script_event_with_meta(
+                BuildScriptTelemetryEvent::LocalHit,
+                Some(BuildScriptEventMeta {
+                    crate_name: "serde".to_string(),
+                    crate_version: "1.0.200".to_string(),
+                    tier: BuildScriptTier::Tier1Portable as i32,
+                    duration_ms: 9,
+                }),
+            )
+            .await
+            .unwrap();
+        bld_client
+            .record_build_script_event_with_meta(BuildScriptTelemetryEvent::Miss, None)
+            .await
+            .unwrap();
+        bld_client
+            .record_build_script_event_with_meta(
+                BuildScriptTelemetryEvent::Published,
+                Some(BuildScriptEventMeta {
+                    crate_name: "ring".to_string(),
+                    crate_version: "0.17.8".to_string(),
+                    tier: BuildScriptTier::Tier2Observed as i32,
+                    duration_ms: 120,
+                }),
+            )
+            .await
+            .unwrap();
+        bld_client
+            .record_build_script_event_with_meta(
+                BuildScriptTelemetryEvent::Disqualified {
+                    reason: "side_effect_outside_out_dir".to_string(),
+                },
+                Some(BuildScriptEventMeta {
+                    crate_name: "bad_sys".to_string(),
+                    crate_version: "0.1.0".to_string(),
+                    tier: BuildScriptTier::Unspecified as i32,
+                    duration_ms: 45,
+                }),
+            )
+            .await
+            .unwrap();
+
+        // An unattached event (build_id == None) updates global stats only.
+        let bare_client = DaemonClient::for_socket(&socket_path);
+        bare_client
+            .record_build_script_event(BuildScriptTelemetryEvent::Bypass {
+                reason: "non_empty_out_dir".to_string(),
+            })
+            .await
+            .unwrap();
+
+        let info = bld_client.get_info(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(info.build_script_stats.local_hits, 1);
+        assert_eq!(info.build_script_stats.misses, 1);
+        assert_eq!(info.build_script_stats.published, 1);
+        assert_eq!(info.build_script_stats.disqualifications, 1);
+        assert_eq!(info.build_script_stats.bypasses, 1);
+        assert_eq!(
+            info.build_script_stats
+                .disqualification_reasons
+                .get("side_effect_outside_out_dir")
+                .copied(),
+            Some(1)
+        );
+
+        // Finish build with 0 rustc spans: upload_build_report must still upload because build_script_summary is Some.
+        bld_client.finish_build(build_id, 1, 350).await.unwrap();
+
+        let page = coord_state
+            .builds
+            .list_builds("tenant-a", 10, None, None, None, None, None)
+            .unwrap();
+        assert_eq!(page.builds.len(), 1);
+        let stored_summary = page.builds[0]
+            .build_script_summary
+            .as_ref()
+            .expect("uploaded build_script_summary");
+        assert_eq!(stored_summary.local_hits, 1);
+        assert_eq!(stored_summary.misses, 1);
+        assert_eq!(stored_summary.published, 1);
+        assert_eq!(stored_summary.disqualifications, 1);
+        assert_eq!(stored_summary.bypasses, 0);
+        assert_eq!(stored_summary.tier1_hits, 1);
+        assert_eq!(
+            stored_summary
+                .disqualification_reasons
+                .get("side_effect_outside_out_dir")
+                .copied(),
+            Some(1)
+        );
+
+        let detail = coord_state
+            .builds
+            .get_build("tenant-a", &page.builds[0].build_id)
+            .unwrap()
+            .expect("stored build detail");
+        assert_eq!(detail.build_script_events.len(), 3);
+        assert_eq!(
+            detail
+                .build_script_events
+                .iter()
+                .map(|e| (e.crate_name.as_str(), e.outcome))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "bad_sys",
+                    BuildScriptOutcomeProto::BuildScriptOutcomeDisqualified as i32
+                ),
+                (
+                    "ring",
+                    BuildScriptOutcomeProto::BuildScriptOutcomePublished as i32
+                ),
+                (
+                    "serde",
+                    BuildScriptOutcomeProto::BuildScriptOutcomeLocalHit as i32
+                ),
+            ]
+        );
+
+        let _ = shutdown_tx.send(());
+        let _ = daemon_task.await;
         coord_task.abort();
     }
 }
