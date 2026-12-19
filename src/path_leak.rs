@@ -48,6 +48,9 @@ const COFF_BIGOBJ_CLASS_ID: [u8; 16] = [
     0xc7, 0xa1, 0xba, 0xd1, 0xee, 0xba, 0xa9, 0x4b, 0xaf, 0x20, 0xfa, 0xf6, 0x6a, 0xa4, 0xdc, 0xb8,
 ];
 const MAX_COFF_STRING_TABLE_BYTES: u64 = 16 * 1024 * 1024;
+const PE_OPTIONAL_HDR64_MAGIC: u16 = 0x020b;
+const PE_DOS_HEADER_LEN: u64 = 64;
+const PE_HEADER_PREFIX_LEN: u64 = 26;
 const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
 const IMAGE_SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
 const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
@@ -336,6 +339,114 @@ fn scan_object_range(
         scan_coff_x86_64_range(reader, base, len, false, needles, out);
     } else if magic == COFF_BIGOBJ_MAGIC {
         scan_coff_x86_64_range(reader, base, len, true, needles, out);
+    } else if magic[0] == b'M' && magic[1] == b'Z' {
+        scan_pe32plus_x86_64_range(reader, base, len, needles, out);
+    }
+}
+
+fn scan_pe32plus_x86_64_range(
+    reader: &dyn RandomRead,
+    base: u64,
+    len: u64,
+    needles: &PathLeakNeedles,
+    out: &mut CanonicalPathLeaks,
+) {
+    if out.both() || len < PE_DOS_HEADER_LEN || base.checked_add(len).is_none_or(|end| end > reader.len()) {
+        return;
+    }
+
+    let mut lfanew_buf = [0u8; 4];
+    if !reader.read_exact_at(base + 0x3c, &mut lfanew_buf) {
+        return;
+    }
+    let e_lfanew = u64::from(Endian::Little.read_u32(&lfanew_buf, 0));
+    if e_lfanew < PE_DOS_HEADER_LEN
+        || e_lfanew
+            .checked_add(PE_HEADER_PREFIX_LEN)
+            .is_none_or(|end| end > len)
+    {
+        return;
+    }
+
+    let mut hdr = [0u8; 26];
+    if !reader.read_exact_at(base + e_lfanew, &mut hdr) {
+        return;
+    }
+    if &hdr[0..4] != b"PE\0\0" {
+        return;
+    }
+    let machine = Endian::Little.read_u16(&hdr, 4);
+    let num_sections = u64::from(Endian::Little.read_u16(&hdr, 6));
+    let size_of_opt_header = u64::from(Endian::Little.read_u16(&hdr, 20));
+    let opt_magic = Endian::Little.read_u16(&hdr, 24);
+    if machine != COFF_MACHINE_AMD64
+        || num_sections == 0
+        || num_sections > MAX_SECTIONS
+        || size_of_opt_header < 2
+        || opt_magic != PE_OPTIONAL_HDR64_MAGIC
+    {
+        return;
+    }
+
+    let Some(sec_table_off) = e_lfanew
+        .checked_add(24)
+        .and_then(|o| o.checked_add(size_of_opt_header))
+    else {
+        return;
+    };
+    let Some(sec_table_bytes) = num_sections.checked_mul(COFF_SECTION_HEADER_LEN) else {
+        return;
+    };
+    let Some(sec_table_end) = sec_table_off.checked_add(sec_table_bytes) else {
+        return;
+    };
+    if sec_table_end > len {
+        return;
+    }
+
+    for idx in 0..num_sections {
+        if out.both() {
+            break;
+        }
+        let sec_hdr_off = base + sec_table_off + idx * COFF_SECTION_HEADER_LEN;
+        let mut shdr = [0u8; 40];
+        if !reader.read_exact_at(sec_hdr_off, &mut shdr) {
+            break;
+        }
+
+        let size_of_raw_data = u64::from(Endian::Little.read_u32(&shdr, 16));
+        let ptr_to_raw_data = u64::from(Endian::Little.read_u32(&shdr, 20));
+        let characteristics = Endian::Little.read_u32(&shdr, 36);
+
+        if size_of_raw_data == 0
+            || ptr_to_raw_data == 0
+            || (characteristics & IMAGE_SCN_CNT_INITIALIZED_DATA) == 0
+            || (characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0
+            || (characteristics & IMAGE_SCN_MEM_READ) == 0
+        {
+            continue;
+        }
+
+        let name = trim_cstr_field(&shdr[0..8]);
+        if !is_scannable_coff_section_name(name) {
+            continue;
+        }
+
+        if ptr_to_raw_data < sec_table_end
+            || !ptr_to_raw_data
+                .checked_add(size_of_raw_data)
+                .is_some_and(|end| end <= len)
+        {
+            continue;
+        }
+
+        scan_range_streaming(
+            reader,
+            base + ptr_to_raw_data,
+            size_of_raw_data,
+            needles,
+            out,
+        );
     }
 }
 
@@ -2277,6 +2388,121 @@ mod tests {
         bad_strtab_refs[sec1_off..sec1_off + 8].copy_from_slice(b"/99999\0\0");
         assert_eq!(
             scan_bytes_for_canonical_path_leaks(&bad_strtab_refs, &needles),
+            CanonicalPathLeaks::default()
+        );
+    }
+
+    fn build_synthetic_pe32plus_x86_64(sections: &[SyntheticCoffSection<'_>]) -> Vec<u8> {
+        let e_lfanew: usize = 0x80;
+        let size_of_opt_header: usize = 240;
+        let sec_table_off = e_lfanew + 24 + size_of_opt_header;
+        let sec_table_len = sections.len() * (COFF_SECTION_HEADER_LEN as usize);
+        let mut raw_data_cursor = sec_table_off + sec_table_len;
+
+        let mut out = vec![0u8; raw_data_cursor];
+        out[0..2].copy_from_slice(b"MZ");
+        out[0x3c..0x40].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+
+        out[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
+        out[e_lfanew + 4..e_lfanew + 6].copy_from_slice(&COFF_MACHINE_AMD64.to_le_bytes());
+        out[e_lfanew + 6..e_lfanew + 8].copy_from_slice(&(sections.len() as u16).to_le_bytes());
+        out[e_lfanew + 20..e_lfanew + 22]
+            .copy_from_slice(&(size_of_opt_header as u16).to_le_bytes());
+        out[e_lfanew + 22..e_lfanew + 24].copy_from_slice(&0x0022u16.to_le_bytes()); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+        out[e_lfanew + 24..e_lfanew + 26].copy_from_slice(&PE_OPTIONAL_HDR64_MAGIC.to_le_bytes());
+
+        for (idx, sec) in sections.iter().enumerate() {
+            let sh_off = sec_table_off + idx * (COFF_SECTION_HEADER_LEN as usize);
+            let mut name_buf = [0u8; 8];
+            let copy_len = sec.name.len().min(8);
+            name_buf[..copy_len].copy_from_slice(&sec.name[..copy_len]);
+            out[sh_off..sh_off + 8].copy_from_slice(&name_buf);
+            out[sh_off + 16..sh_off + 20].copy_from_slice(&(sec.data.len() as u32).to_le_bytes());
+            out[sh_off + 20..sh_off + 24].copy_from_slice(&(raw_data_cursor as u32).to_le_bytes());
+            out[sh_off + 36..sh_off + 40].copy_from_slice(&sec.characteristics.to_le_bytes());
+            out.extend_from_slice(sec.data);
+            raw_data_cursor += sec.data.len();
+        }
+        out
+    }
+
+    #[test]
+    fn pe32plus_x86_64_detects_src_and_out_leaks_in_rdata_and_ignores_debug_and_code() {
+        let needles = PathLeakNeedles::canonical_bwrap();
+        let ro_flags = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+        let rw_flags = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | 0x8000_0000;
+
+        let pe = build_synthetic_pe32plus_x86_64(&[
+            SyntheticCoffSection {
+                name: b".rdata",
+                characteristics: ro_flags,
+                data: b"prefix/__shardc__/src/win_main.rs\0",
+            },
+            SyntheticCoffSection {
+                name: b".data",
+                characteristics: rw_flags,
+                data: b"out=/__shardc__/out/win_build.dll\0",
+            },
+            SyntheticCoffSection {
+                name: b".debug_s",
+                characteristics: ro_flags | IMAGE_SCN_MEM_DISCARDABLE,
+                data: b"/__shardc__/src/ignored_debug.rs\0",
+            },
+            SyntheticCoffSection {
+                name: b".text",
+                characteristics: 0x0000_0020 | 0x2000_0000 | IMAGE_SCN_MEM_READ,
+                data: b"/__shardc__/out/ignored_code.rs\0",
+            },
+        ]);
+        assert_eq!(
+            scan_bytes_for_canonical_path_leaks(&pe, &needles),
+            CanonicalPathLeaks {
+                embeds_src: true,
+                embeds_out: true,
+            }
+        );
+
+        // Also verify file-backed scanning via scan_file_for_canonical_path_leaks
+        let mut tmp = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut tmp, &pe).unwrap();
+        assert_eq!(
+            scan_file_for_canonical_path_leaks(&tmp, pe.len() as u64, &needles),
+            CanonicalPathLeaks {
+                embeds_src: true,
+                embeds_out: true,
+            }
+        );
+
+        // Ignored sections alone yield no leaks
+        let clean_pe = build_synthetic_pe32plus_x86_64(&[
+            SyntheticCoffSection {
+                name: b".debug_s",
+                characteristics: ro_flags | IMAGE_SCN_MEM_DISCARDABLE,
+                data: b"/__shardc__/src/ignored_debug.rs\0",
+            },
+            SyntheticCoffSection {
+                name: b".text",
+                characteristics: 0x0000_0020 | 0x2000_0000 | IMAGE_SCN_MEM_READ,
+                data: b"/__shardc__/out/ignored_code.rs\0",
+            },
+        ]);
+        assert_eq!(
+            scan_bytes_for_canonical_path_leaks(&clean_pe, &needles),
+            CanonicalPathLeaks::default()
+        );
+
+        // PE32 (0x010b) and non-AMD64 machine must be ignored safely
+        let mut pe32 = pe.clone();
+        pe32[0x80 + 24..0x80 + 26].copy_from_slice(&0x010bu16.to_le_bytes());
+        assert_eq!(
+            scan_bytes_for_canonical_path_leaks(&pe32, &needles),
+            CanonicalPathLeaks::default()
+        );
+
+        let mut arm64_pe = pe;
+        arm64_pe[0x80 + 4..0x80 + 6].copy_from_slice(&0xaa64u16.to_le_bytes());
+        assert_eq!(
+            scan_bytes_for_canonical_path_leaks(&arm64_pe, &needles),
             CanonicalPathLeaks::default()
         );
     }

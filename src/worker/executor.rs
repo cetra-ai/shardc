@@ -573,10 +573,175 @@ pub fn validate_macho_arm64_executable_header(
     Ok(())
 }
 
+const PE_DOS_HEADER_BYTES: usize = 64;
+const PE_HEADER_PREFIX_BYTES: usize = 26;
+const PE_MACHINE_AMD64: u16 = 0x8664;
+const PE_FILE_EXECUTABLE_IMAGE: u16 = 0x0002;
+const PE_OPT_HEADER_MAGIC_PE32PLUS: u16 = 0x020b;
+const PE_SECTION_HEADER_BYTES: u64 = 40;
+
+fn validate_pe32plus_amd64_headers(
+    dos_hdr: &[u8; PE_DOS_HEADER_BYTES],
+    file_size: u64,
+    read_pe_hdr: impl FnOnce(u64) -> Result<[u8; PE_HEADER_PREFIX_BYTES], String>,
+) -> Result<(), String> {
+    if file_size < PE_DOS_HEADER_BYTES as u64 {
+        return Err(format!("PE32+ output too small ({file_size} bytes)"));
+    }
+    if &dos_hdr[0..2] != b"MZ" {
+        return Err(format!("unexpected DOS magic {:02x?}", &dos_hdr[0..2]));
+    }
+    let e_lfanew = u64::from(u32::from_le_bytes([
+        dos_hdr[0x3c],
+        dos_hdr[0x3d],
+        dos_hdr[0x3e],
+        dos_hdr[0x3f],
+    ]));
+    if e_lfanew < PE_DOS_HEADER_BYTES as u64 {
+        return Err(format!("invalid PE e_lfanew {e_lfanew} (< 64)"));
+    }
+    if e_lfanew
+        .checked_add(PE_HEADER_PREFIX_BYTES as u64)
+        .is_none_or(|end| end > file_size)
+    {
+        return Err(format!(
+            "PE header at {e_lfanew} exceeds file size {file_size}"
+        ));
+    }
+    let hdr = read_pe_hdr(e_lfanew)?;
+    if &hdr[0..4] != b"PE\0\0" {
+        return Err(format!("unexpected PE signature {:02x?}", &hdr[0..4]));
+    }
+    let machine = u16::from_le_bytes([hdr[4], hdr[5]]);
+    if machine != PE_MACHINE_AMD64 {
+        return Err(format!(
+            "unexpected PE machine 0x{machine:04x} (expected AMD64 0x8664)"
+        ));
+    }
+    let num_sections = u64::from(u16::from_le_bytes([hdr[6], hdr[7]]));
+    if num_sections == 0 {
+        return Err("PE image has zero sections".to_string());
+    }
+    let size_of_opt_header = u64::from(u16::from_le_bytes([hdr[20], hdr[21]]));
+    if size_of_opt_header < 2 {
+        return Err(format!(
+            "PE SizeOfOptionalHeader {size_of_opt_header} too small"
+        ));
+    }
+    let characteristics = u16::from_le_bytes([hdr[22], hdr[23]]);
+    if (characteristics & PE_FILE_EXECUTABLE_IMAGE) == 0 {
+        return Err(format!(
+            "PE characteristics 0x{characteristics:04x} missing IMAGE_FILE_EXECUTABLE_IMAGE"
+        ));
+    }
+    let opt_magic = u16::from_le_bytes([hdr[24], hdr[25]]);
+    if opt_magic != PE_OPT_HEADER_MAGIC_PE32PLUS {
+        return Err(format!(
+            "unexpected PE optional header magic 0x{opt_magic:04x} (expected PE32+ 0x020b)"
+        ));
+    }
+    let sec_table_end = e_lfanew
+        .checked_add(24)
+        .and_then(|o| o.checked_add(size_of_opt_header))
+        .and_then(|o| {
+            num_sections
+                .checked_mul(PE_SECTION_HEADER_BYTES)
+                .and_then(|bytes| o.checked_add(bytes))
+        })
+        .ok_or_else(|| "PE section table offset overflow".to_string())?;
+    if sec_table_end > file_size {
+        return Err(format!(
+            "PE section table end {sec_table_end} exceeds file size {file_size}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates that `data` is a PE32+ AMD64 image (`MZ`, `e_lfanew >= 64`, `PE\0\0`,
+/// `Machine == 0x8664`, `IMAGE_FILE_EXECUTABLE_IMAGE`, `NumberOfSections >= 1`,
+/// `SizeOfOptionalHeader >= 2`, optional magic `0x020b`, and section table within bounds).
+pub fn validate_pe32plus_amd64_image_bytes(data: &[u8]) -> Result<(), String> {
+    let file_size = data.len() as u64;
+    if data.len() < PE_DOS_HEADER_BYTES {
+        return Err(format!("PE32+ output too small ({file_size} bytes)"));
+    }
+    let mut dos_hdr = [0u8; PE_DOS_HEADER_BYTES];
+    dos_hdr.copy_from_slice(&data[..PE_DOS_HEADER_BYTES]);
+    validate_pe32plus_amd64_headers(&dos_hdr, file_size, |e_lfanew| {
+        let start = usize::try_from(e_lfanew)
+            .map_err(|_| "PE e_lfanew exceeds address space".to_string())?;
+        let end = start
+            .checked_add(PE_HEADER_PREFIX_BYTES)
+            .ok_or_else(|| "PE header offset overflow".to_string())?;
+        let slice = data
+            .get(start..end)
+            .ok_or_else(|| format!("PE header at {e_lfanew} exceeds file size {file_size}"))?;
+        let mut hdr = [0u8; PE_HEADER_PREFIX_BYTES];
+        hdr.copy_from_slice(slice);
+        Ok(hdr)
+    })
+}
+
+/// Validates an already-opened PE32+ AMD64 image file using positioned `read_at` calls
+/// so the caller's file cursor is never mutated.
+pub fn validate_pe32plus_amd64_image_file(
+    file: &std::fs::File,
+    file_size: u64,
+) -> Result<(), String> {
+    fn read_exact_at_file(
+        file: &std::fs::File,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<(), String> {
+        let mut read = 0usize;
+        while read < buf.len() {
+            let pos = offset
+                .checked_add(read as u64)
+                .ok_or_else(|| "PE file offset overflow".to_string())?;
+            match std::os::unix::fs::FileExt::read_at(file, &mut buf[read..], pos) {
+                Ok(0) => {
+                    return Err("unexpected EOF reading PE header".to_string());
+                }
+                Ok(n) => read += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("I/O error reading PE header: {e}")),
+            }
+        }
+        Ok(())
+    }
+
+    if file_size < PE_DOS_HEADER_BYTES as u64 {
+        return Err(format!("PE32+ output too small ({file_size} bytes)"));
+    }
+    let mut dos_hdr = [0u8; PE_DOS_HEADER_BYTES];
+    read_exact_at_file(file, 0, &mut dos_hdr)?;
+    validate_pe32plus_amd64_headers(&dos_hdr, file_size, |e_lfanew| {
+        let mut hdr = [0u8; PE_HEADER_PREFIX_BYTES];
+        read_exact_at_file(file, e_lfanew, &mut hdr)?;
+        Ok(hdr)
+    })
+}
+
+pub(crate) fn is_msvc_pe_image_candidate(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    !lower.ends_with(".d")
+        && !lower.ends_with(".rmeta")
+        && !lower.ends_with(".rlib")
+        && !lower.ends_with(".pdb")
+        && !lower.ends_with(".lib")
+        && !lower.ends_with(".exp")
+}
+
+pub(crate) fn is_msvc_skip_leak_scan_ext(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.ends_with(".pdb") || lower.ends_with(".exp")
+}
+
 pub(crate) fn parse_lld_missing_native_libs(stderr: &[u8]) -> Vec<String> {
     const GNU_NEEDLE: &str = "unable to find library -l";
     const DARWIN_LIB_NEEDLE: &str = "library not found for -l";
     const DARWIN_FW_NEEDLE: &str = "framework not found ";
+    const MSVC_MISSING_NEEDLE: &str = "could not open '";
 
     let lossy = String::from_utf8_lossy(stderr);
     let mut texts = Vec::new();
@@ -660,6 +825,30 @@ pub(crate) fn parse_lld_missing_native_libs(stderr: &[u8]) -> Vec<String> {
                     }
                 }
                 offset = start + consumed_prefix + token_end;
+            }
+
+            let mut offset = 0;
+            while let Some(pos) = diag_line[offset..].find(MSVC_MISSING_NEEDLE) {
+                let start = offset + pos + MSVC_MISSING_NEEDLE.len();
+                let rest = &diag_line[start..];
+                let Some(end_rel) = rest.find('\'') else {
+                    break;
+                };
+                let lib_name = &rest[..end_rel];
+                if !lib_name.starts_with(':')
+                    && lib_name.len() > 4
+                    && lib_name.as_bytes()[lib_name.len() - 4..].eq_ignore_ascii_case(b".lib")
+                    && is_valid_missing_native_lib_component(lib_name)
+                {
+                    let emit = format!(":{lib_name}");
+                    if seen.insert(emit.clone()) {
+                        libs.push(emit);
+                        if libs.len() >= MAX_MISSING_NATIVE_LIBS {
+                            return libs;
+                        }
+                    }
+                }
+                offset = start + end_rel + 1;
             }
         }
     }
@@ -2198,6 +2387,7 @@ enum CollectedEmitFile {
         size_bytes: u64,
         leaks: crate::path_leak::CanonicalPathLeaks,
         is_valid_macho_exe: bool,
+        is_valid_pe_image: bool,
     },
 }
 
@@ -2328,7 +2518,7 @@ impl Executor for LocalProcessExecutor {
             env_fallback_file: String,
             host_driver_exe: Option<PathBuf>,
             dsymutil_bin: Option<PathBuf>,
-            is_darwin: bool,
+            flavor: crate::client::sysroot::SysrootFlavor,
         }
 
         let (sysroot_lld_env, sysroot_client_glibc, has_lld_fallback_sentinel) =
@@ -2368,7 +2558,7 @@ impl Executor for LocalProcessExecutor {
                         missing_native_libs: Vec::new(),
                     };
                 }
-                let is_darwin = sysroot_meta.flavor == crate::client::sysroot::SysrootFlavor::Darwin;
+                let flavor = sysroot_meta.flavor;
                 let sysroot_client_glibc = sysroot_meta
                     .linux_client_glibc()
                     .map(|(major, minor)| GlibcVersion { major, minor });
@@ -2393,7 +2583,7 @@ impl Executor for LocalProcessExecutor {
                         env_fallback_file: format!("{CANONICAL_PREFIX}/ctl/lld_fallback.txt"),
                         host_driver_exe: Some(canon_driver),
                         dsymutil_bin: lld_cfg.dsymutil_bin.clone(),
-                        is_darwin,
+                        flavor,
                     }
                 } else {
                     SysrootLldEnv {
@@ -2409,7 +2599,7 @@ impl Executor for LocalProcessExecutor {
                             .into_owned(),
                         host_driver_exe: None,
                         dsymutil_bin: lld_cfg.dsymutil_bin.clone(),
-                        is_darwin,
+                        flavor,
                     }
                 };
                 (Some(env_cfg), sysroot_client_glibc, true)
@@ -2779,7 +2969,9 @@ impl Executor for LocalProcessExecutor {
                             .unwrap_or(Path::new("/usr"))
                             .to_path_buf()
                     });
-                let is_darwin_sysroot = sysroot_lld_env.as_ref().is_some_and(|e| e.is_darwin);
+                let is_darwin_sysroot = sysroot_lld_env
+                    .as_ref()
+                    .is_some_and(|e| e.flavor == crate::client::sysroot::SysrootFlavor::Darwin);
                 let is_rustdoc_test = ctx.rustdoc_test.is_some();
                 let mut env_vars: Vec<(String, String)> = ctx
                     .normalized_env
@@ -2822,7 +3014,7 @@ impl Executor for LocalProcessExecutor {
                         crate::worker::lld_driver::ENV_LLD_THREADS.to_string(),
                         current_held_slots.to_string(),
                     ));
-                    if lld_env.is_darwin {
+                    if lld_env.flavor == crate::client::sysroot::SysrootFlavor::Darwin {
                         env_vars.push((
                             "SDKROOT".to_string(),
                             format!("{}/sdk", lld_env.env_sysroot_dir),
@@ -2906,7 +3098,9 @@ impl Executor for LocalProcessExecutor {
                     .expect("non_ns_child_cwd initialized when !is_linux_ns");
                 let mut cmd = tokio::process::Command::new(&ctx.rustc_bin);
                 cmd.args(&spawn_args).env_clear().current_dir(child_cwd);
-                let is_darwin_sysroot = sysroot_lld_env.as_ref().is_some_and(|e| e.is_darwin);
+                let is_darwin_sysroot = sysroot_lld_env
+                    .as_ref()
+                    .is_some_and(|e| e.flavor == crate::client::sysroot::SysrootFlavor::Darwin);
                 let is_rustdoc_test = ctx.rustdoc_test.is_some();
                 for env in &ctx.normalized_env {
                     if (is_darwin_sysroot && env.key == "SDKROOT")
@@ -3032,7 +3226,7 @@ impl Executor for LocalProcessExecutor {
                             crate::worker::lld_driver::ENV_LLD_THREADS,
                             current_held_slots.to_string(),
                         );
-                    if lld_env.is_darwin {
+                    if lld_env.flavor == crate::client::sysroot::SysrootFlavor::Darwin {
                         cmd.env("SDKROOT", format!("{}/sdk", lld_env.env_sysroot_dir));
                     }
                 }
@@ -4550,12 +4744,18 @@ impl Executor for LocalProcessExecutor {
             crate::path_leak::PathLeakNeedles::for_non_ns_sandbox(sandbox_root_str)
         });
         let mut path_leaks = crate::path_leak::CanonicalPathLeaks::default();
-        let is_darwin_sysroot = sysroot_lld_env.as_ref().is_some_and(|e| e.is_darwin);
+        let is_darwin_sysroot = sysroot_lld_env
+            .as_ref()
+            .is_some_and(|e| e.flavor == crate::client::sysroot::SysrootFlavor::Darwin);
+        let is_msvc_sysroot = sysroot_lld_env
+            .as_ref()
+            .is_some_and(|e| e.flavor == crate::client::sysroot::SysrootFlavor::WindowsMsvc);
         let expects_darwin_dsym = is_darwin_sysroot
             && crate::action_key::args_request_packed_split_debuginfo(&ctx.normalized_args)
             && crate::action_key::args_enable_debuginfo(&ctx.normalized_args);
         let mut saw_valid_macho_exe = false;
         let mut valid_macho_exe_count: usize = 0;
+        let mut saw_valid_pe_image = false;
         let mut saw_dsym_dwarf = false;
         let mut to_upload: Vec<OutputUploadEntry> = Vec::with_capacity(emitted.len());
         let mut outputs = Vec::with_capacity(emitted.len());
@@ -4577,9 +4777,14 @@ impl Executor for LocalProcessExecutor {
                 && !rel_path.contains(".dSYM/")
                 && !(ctx.rustdoc_test.is_some()
                     && rel_path == crate::doctest::DOCTEST_MANIFEST_FILENAME);
+            let is_pe_image_candidate = is_msvc_sysroot
+                && is_msvc_pe_image_candidate(&rel_path)
+                && !(ctx.rustdoc_test.is_some()
+                    && rel_path == crate::doctest::DOCTEST_MANIFEST_FILENAME);
             let should_scan_leak = !is_depfile
                 && !rel_path.ends_with(".rmeta")
                 && !(is_darwin_sysroot && rel_path.contains(".dSYM/"))
+                && !(is_msvc_sysroot && is_msvc_skip_leak_scan_ext(&rel_path))
                 && !path_leaks.both();
             let needles_c = Arc::clone(&leak_needles);
             let remaining_emit_bytes = MAX_EMIT_DIR_TOTAL_BYTES.saturating_sub(emit_total_bytes);
@@ -4634,7 +4839,7 @@ impl Executor for LocalProcessExecutor {
                             leaks,
                         })
                     } else {
-                        let is_valid_macho_exe = if is_macho_exe_candidate {
+                        let (is_valid_macho_exe, is_valid_pe_image) = if is_macho_exe_candidate {
                             let mut header = [0u8; MACHO_HEADER_64_BYTES];
                             let mut read = 0usize;
                             while read < header.len() {
@@ -4666,9 +4871,21 @@ impl Executor for LocalProcessExecutor {
                                     missing_native_libs: Vec::new(),
                                 });
                             }
-                            true
+                            (true, false)
+                        } else if is_pe_image_candidate {
+                            if let Err(reason) = validate_pe32plus_amd64_image_file(&file, size_bytes)
+                            {
+                                return Err(ExecutionOutcome::LinkFallback {
+                                    reason: format!(
+                                        "invalid Windows PE32+ output {rel_c}: {reason}"
+                                    ),
+                                    missing_native_libs: Vec::new(),
+                                });
+                            }
+                            (false, true)
                         } else {
                             if !is_darwin_sysroot
+                                && !is_msvc_sysroot
                                 && matches!(
                                     link_mode,
                                     LinkMode::WorkerNativeLibc | LinkMode::ClientVirtualSysroot
@@ -4676,7 +4893,7 @@ impl Executor for LocalProcessExecutor {
                             {
                                 inspect_opened_elf(&file, &rel_c, &full_c, enforce_os_dt_needed)?;
                             }
-                            false
+                            (false, false)
                         };
                         let (digest, actual_size) = safe_fs::hash_opened_file_streaming(&mut file)
                             .map_err(|e| {
@@ -4700,6 +4917,7 @@ impl Executor for LocalProcessExecutor {
                             size_bytes: actual_size,
                             leaks,
                             is_valid_macho_exe,
+                            is_valid_pe_image,
                         })
                     }
                 },
@@ -4757,7 +4975,18 @@ impl Executor for LocalProcessExecutor {
                         }
                         saw_valid_macho_exe = true;
                         valid_macho_exe_count += 1;
+                    } else if is_pe_image_candidate {
+                        if let Err(reason) = validate_pe32plus_amd64_image_bytes(&data) {
+                            return ExecutionOutcome::LinkFallback {
+                                reason: format!(
+                                    "invalid Windows PE32+ output {rel_path}: {reason}"
+                                ),
+                                missing_native_libs: Vec::new(),
+                            };
+                        }
+                        saw_valid_pe_image = true;
                     } else if !is_darwin_sysroot
+                        && !is_msvc_sysroot
                         && matches!(
                             ctx.link_mode,
                             LinkMode::WorkerNativeLibc | LinkMode::ClientVirtualSysroot
@@ -4828,10 +5057,14 @@ impl Executor for LocalProcessExecutor {
                     size_bytes,
                     leaks,
                     is_valid_macho_exe,
+                    is_valid_pe_image,
                 } => {
                     if is_valid_macho_exe {
                         saw_valid_macho_exe = true;
                         valid_macho_exe_count += 1;
+                    }
+                    if is_valid_pe_image {
+                        saw_valid_pe_image = true;
                     }
                     path_leaks.merge(leaks);
                     if seen_digests.insert(digest.clone()) && !already_uploaded.contains(&digest) {
@@ -4870,6 +5103,13 @@ impl Executor for LocalProcessExecutor {
         if expects_darwin_dsym && !saw_dsym_dwarf {
             return ExecutionOutcome::LinkFallback {
                 reason: "Darwin packed split-debuginfo link produced no .dSYM DWARF bundle"
+                    .to_string(),
+                missing_native_libs: Vec::new(),
+            };
+        }
+        if is_msvc_sysroot && !saw_valid_pe_image {
+            return ExecutionOutcome::LinkFallback {
+                reason: "Windows MSVC ClientVirtualSysroot link produced no valid PE32+ AMD64 image"
                     .to_string(),
                 missing_native_libs: Vec::new(),
             };
@@ -10250,6 +10490,84 @@ rust-lld: error: framework not found for -framework ../Evil\n\
         // Truncated load commands (32 + sizeofcmds > file_size)
         let trunc = make_test_macho_arm64_header(MACHO_CPU_TYPE_ARM64, MACHO_FILETYPE_EXECUTE, 100);
         assert!(validate_macho_arm64_executable_header(&trunc, 128).is_err());
+    }
+
+    fn make_test_pe32plus_amd64_image(
+        e_lfanew: u32,
+        machine: u16,
+        characteristics: u16,
+        num_sections: u16,
+        size_of_opt_header: u16,
+        opt_magic: u16,
+    ) -> Vec<u8> {
+        let total = (e_lfanew as usize)
+            + 24
+            + (size_of_opt_header as usize)
+            + (num_sections as usize) * 40;
+        let mut buf = vec![0u8; total.max(64)];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3c..0x40].copy_from_slice(&e_lfanew.to_le_bytes());
+        let off = e_lfanew as usize;
+        if off + 26 <= buf.len() {
+            buf[off..off + 4].copy_from_slice(b"PE\0\0");
+            buf[off + 4..off + 6].copy_from_slice(&machine.to_le_bytes());
+            buf[off + 6..off + 8].copy_from_slice(&num_sections.to_le_bytes());
+            buf[off + 20..off + 22].copy_from_slice(&size_of_opt_header.to_le_bytes());
+            buf[off + 22..off + 24].copy_from_slice(&characteristics.to_le_bytes());
+            buf[off + 24..off + 26].copy_from_slice(&opt_magic.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn validate_pe32plus_amd64_image_accepts_valid_pe_and_rejects_elf_coff_and_truncated() {
+        let valid = make_test_pe32plus_amd64_image(0x80, 0x8664, 0x0022, 2, 240, 0x020b);
+        assert!(validate_pe32plus_amd64_image_bytes(&valid).is_ok());
+        // DLL also has IMAGE_FILE_EXECUTABLE_IMAGE (0x2002)
+        let dll = make_test_pe32plus_amd64_image(0x80, 0x8664, 0x2022, 2, 240, 0x020b);
+        assert!(validate_pe32plus_amd64_image_bytes(&dll).is_ok());
+
+        // File-backed validation (using read_at)
+        let mut tmp = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut tmp, &valid).unwrap();
+        assert!(validate_pe32plus_amd64_image_file(&tmp, valid.len() as u64).is_ok());
+        assert!(validate_pe32plus_amd64_image_file(&tmp, (valid.len() - 1) as u64).is_err());
+
+        // Reject ELF, raw COFF object, truncated DOS/PE, PE32 (0x010b), ARM64, missing EXECUTABLE_IMAGE
+        assert!(validate_pe32plus_amd64_image_bytes(b"\x7fELF\x02\x01\x01\x00").is_err());
+        let mut coff_obj = vec![0u8; 128];
+        coff_obj[0..2].copy_from_slice(&0x8664u16.to_le_bytes());
+        assert!(validate_pe32plus_amd64_image_bytes(&coff_obj).is_err());
+        assert!(validate_pe32plus_amd64_image_bytes(&valid[..32]).is_err());
+        assert!(validate_pe32plus_amd64_image_bytes(&valid[..valid.len() - 4]).is_err());
+
+        let pe32 = make_test_pe32plus_amd64_image(0x80, 0x8664, 0x0022, 1, 224, 0x010b);
+        assert!(validate_pe32plus_amd64_image_bytes(&pe32).is_err());
+        let arm64 = make_test_pe32plus_amd64_image(0x80, 0xaa64, 0x0022, 1, 240, 0x020b);
+        assert!(validate_pe32plus_amd64_image_bytes(&arm64).is_err());
+        let no_exec = make_test_pe32plus_amd64_image(0x80, 0x8664, 0x0020, 1, 240, 0x020b);
+        assert!(validate_pe32plus_amd64_image_bytes(&no_exec).is_err());
+        let bad_lfanew = make_test_pe32plus_amd64_image(32, 0x8664, 0x0022, 1, 240, 0x020b);
+        assert!(validate_pe32plus_amd64_image_bytes(&bad_lfanew).is_err());
+    }
+
+    #[test]
+    fn parse_lld_missing_native_libs_extracts_msvc_could_not_open_lib_only() {
+        let stderr = b"\
+lld-link: error: could not open 'foo.lib': No such file or directory\n\
+lld-link: error: could not open 'Kernel32.LIB': No such file or directory\n\
+lld-link: error: could not open 'foo.lib': No such file or directory\n\
+lld-link: error: could not open 'bar.obj': No such file or directory\n\
+lld-link: error: could not open '/etc/evil.lib': No such file or directory\n\
+lld-link: error: could not open '../escape.lib': No such file or directory\n\
+lld-link: error: could not open ':already_colon.lib': No such file or directory\n\
+lld-link: error: could not open '.lib': No such file or directory\n\
+";
+        let parsed = parse_lld_missing_native_libs(stderr);
+        assert_eq!(
+            parsed,
+            vec![":foo.lib".to_string(), ":Kernel32.LIB".to_string()]
+        );
     }
 
     #[tokio::test]

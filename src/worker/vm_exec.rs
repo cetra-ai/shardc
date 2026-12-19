@@ -201,7 +201,7 @@ fn read_client_sysroot_metadata_bytes(
             .read_bytes(&CasBlobKey::new(&entry.digest, entry.is_executable))
             .map_err(|e| {
                 format!(
-                    "failed reading Darwin sysroot/metadata.json blob {} from host CAS: {e}",
+                    "failed reading split sysroot/metadata.json blob {} from host CAS: {e}",
                     entry.digest
                 )
             });
@@ -1153,6 +1153,52 @@ mod tests {
         assert!(darwin_spec.client_sysroot_glibc.is_none());
         assert!(darwin_spec.expects_darwin_dsym);
         assert!(!darwin_spec.enforce_os_dt_needed);
+
+        // 4. WindowsMsvc split sysroot/metadata.json.
+        let msvc_meta = SysrootMetadata {
+            version: crate::client::sysroot::SYSROOT_METADATA_VERSION,
+            flavor: SysrootFlavor::WindowsMsvc,
+            target_triple: "x86_64-pc-windows-msvc".to_string(),
+            client_glibc: None,
+            pt_interp: None,
+            has_pie_crt: false,
+            has_non_pie_crt: false,
+            sdk_version: Some("10.0.26100.0".to_string()),
+            min_macos_version: None,
+            arch: Some("x64".to_string()),
+            ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
+            msvc_version: Some("14.42.34433".to_string()),
+            sdk_lib_dirs: vec!["sdk/msvc/lib/x64".to_string()],
+        };
+        let msvc_meta_bytes = serde_json::to_vec(&msvc_meta).unwrap();
+        let msvc_digest = cas
+            .put_bytes(None, false, &msvc_meta_bytes, Duration::from_secs(60))
+            .unwrap();
+        let msvc_manifest = vec![InputFile {
+            canonical_path: "sysroot/metadata.json".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: msvc_digest,
+            symlink_target: String::new(),
+        }];
+        let msvc_spec = build_host_rustc_verify_spec_from_cas(
+            LinkMode::ClientVirtualSysroot,
+            "x86_64-pc-windows-msvc",
+            &[
+                "-Csplit-debuginfo=packed".to_string(),
+                "-Cdebuginfo=2".to_string(),
+            ],
+            &msvc_manifest,
+            &cas,
+            None,
+        )
+        .unwrap();
+        assert_eq!(msvc_spec.link_mode, LinkMode::ClientVirtualSysroot);
+        assert_eq!(msvc_spec.target_triple, "x86_64-pc-windows-msvc");
+        assert!(msvc_spec.client_sysroot_glibc.is_none());
+        assert!(!msvc_spec.expects_darwin_dsym);
+        assert!(!msvc_spec.enforce_os_dt_needed);
 
         // Missing sysroot metadata in manifest -> Err.
         assert!(

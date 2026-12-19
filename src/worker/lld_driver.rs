@@ -148,6 +148,143 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
+fn is_msvc_posix_abs_path(arg: &str) -> bool {
+    let Some(rest) = arg.strip_prefix('/') else {
+        return false;
+    };
+    let before_colon = rest.split_once(':').map_or(rest, |(head, _)| head);
+    before_colon.contains('/')
+}
+
+fn decode_response_file_bytes(
+    buf: &[u8],
+    path: &str,
+    is_msvc: bool,
+) -> Result<String, LldDriverError> {
+    if is_msvc && buf.starts_with(&[0xFF, 0xFE]) {
+        let body = &buf[2..];
+        if !body.len().is_multiple_of(2) {
+            return Err(LldDriverError::ResponseFile {
+                path: path.to_string(),
+                reason: "odd byte length in UTF-16LE response file".to_string(),
+            });
+        }
+        let units: Vec<u16> = body
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
+            .collect();
+        return String::from_utf16(&units).map_err(|e| LldDriverError::ResponseFile {
+            path: path.to_string(),
+            reason: format!("invalid UTF-16LE: {e}"),
+        });
+    }
+    let utf8_bytes = buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(buf);
+    String::from_utf8(utf8_bytes.to_vec()).map_err(|e| LldDriverError::ResponseFile {
+        path: path.to_string(),
+        reason: format!("invalid UTF-8: {e}"),
+    })
+}
+
+fn parse_msvc_response_file(contents: &str, path: &str) -> Result<Vec<String>, LldDriverError> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_quotes = false;
+    let mut chars = contents.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if !in_quotes && ch.is_ascii_whitespace() {
+            if in_token {
+                tokens.push(std::mem::take(&mut current));
+                in_token = false;
+            }
+            continue;
+        }
+
+        in_token = true;
+        match ch {
+            '\\' => {
+                let mut bs_count = 1usize;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    bs_count += 1;
+                }
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    for _ in 0..(bs_count / 2) {
+                        current.push('\\');
+                    }
+                    if !bs_count.is_multiple_of(2) {
+                        current.push('"');
+                    } else {
+                        in_quotes = !in_quotes;
+                    }
+                } else {
+                    for _ in 0..bs_count {
+                        current.push('\\');
+                    }
+                }
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+            }
+            c => current.push(c),
+        }
+    }
+
+    if in_quotes {
+        return Err(LldDriverError::ResponseFile {
+            path: path.to_string(),
+            reason: "unterminated double-quoted string".to_string(),
+        });
+    }
+    if in_token {
+        tokens.push(current);
+    }
+
+    Ok(tokens)
+}
+
+pub fn format_msvc_response_file(args: &[String]) -> String {
+    let mut out = String::with_capacity(args.iter().map(|a| a.len() + 3).sum());
+    for (idx, arg) in args.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let needs_quotes = arg.is_empty() || arg.chars().any(|c| c.is_ascii_whitespace() || c == '"');
+        if !needs_quotes {
+            out.push_str(arg);
+            continue;
+        }
+        out.push('"');
+        let mut bs_count = 0usize;
+        for ch in arg.chars() {
+            if ch == '\\' {
+                bs_count += 1;
+            } else if ch == '"' {
+                for _ in 0..(bs_count * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                bs_count = 0;
+            } else {
+                for _ in 0..bs_count {
+                    out.push('\\');
+                }
+                bs_count = 0;
+                out.push(ch);
+            }
+        }
+        for _ in 0..(bs_count * 2) {
+            out.push('\\');
+        }
+        out.push('"');
+    }
+    out
+}
+
 fn parse_gnu_response_file(contents: &str, path: &str) -> Result<Vec<String>, LldDriverError> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -225,6 +362,7 @@ fn expand_args_recursive(
     total_bytes: &mut usize,
     active_files: &mut HashSet<PathBuf>,
     prev_skips_at: &mut bool,
+    is_msvc: bool,
     out: &mut Vec<String>,
 ) -> Result<(), LldDriverError> {
     for arg in args {
@@ -270,11 +408,12 @@ fn expand_args_recursive(
                         ),
                     });
                 }
-                let text = String::from_utf8(buf).map_err(|e| LldDriverError::ResponseFile {
-                    path: rsp_path_str.to_string(),
-                    reason: format!("invalid UTF-8: {e}"),
-                })?;
-                parse_gnu_response_file(&text, rsp_path_str)
+                let text = decode_response_file_bytes(&buf, rsp_path_str, is_msvc)?;
+                if is_msvc {
+                    parse_msvc_response_file(&text, rsp_path_str)
+                } else {
+                    parse_gnu_response_file(&text, rsp_path_str)
+                }
             })();
 
             let nested = match read_res {
@@ -290,12 +429,15 @@ fn expand_args_recursive(
                 total_bytes,
                 active_files,
                 prev_skips_at,
+                is_msvc,
                 out,
             );
             active_files.remove(&canon);
             expand_res?;
         } else {
-            *prev_skips_at = !*prev_skips_at && matches!(arg.as_str(), "-Xlinker" | "-rpath");
+            *prev_skips_at = !is_msvc
+                && !*prev_skips_at
+                && matches!(arg.as_str(), "-Xlinker" | "-rpath");
             *total_bytes = total_bytes.saturating_add(arg.len().max(1));
             if *total_bytes > MAX_RSP_EXPANDED_BYTES {
                 return Err(LldDriverError::ResponseFile {
@@ -457,7 +599,7 @@ fn is_valid_darwin_rpath_value(val: &str) -> bool {
     })
 }
 
-fn absolutize_darwin_path(
+fn absolutize_linker_path(
     raw: &str,
     cwd: Option<&Path>,
     err_tok: &str,
@@ -475,6 +617,14 @@ fn absolutize_darwin_path(
         p.to_path_buf()
     };
     Ok(lexical_normalize(&joined))
+}
+
+fn absolutize_darwin_path(
+    raw: &str,
+    cwd: Option<&Path>,
+    err_tok: &str,
+) -> Result<PathBuf, LldDriverError> {
+    absolutize_linker_path(raw, cwd, err_tok)
 }
 
 fn is_darwin_paired_flag(tok: &str) -> bool {
@@ -764,6 +914,7 @@ fn translate_darwin_cc_args_to_lld(
         &mut total_bytes,
         &mut active_files,
         &mut prev_skips_at,
+        false,
         &mut expanded,
     )?;
 
@@ -954,6 +1105,374 @@ fn translate_darwin_cc_args_to_lld(
     Ok((prefix_args, lld_args))
 }
 
+pub fn generate_msvc_vfs_overlay_yaml(roots: &[PathBuf]) -> Result<String, LldDriverError> {
+    let mut seen_roots = HashSet::new();
+    let mut root_entries = Vec::new();
+
+    for root in roots {
+        let norm_root = lexical_normalize(root);
+        if !norm_root.is_absolute() || !seen_roots.insert(norm_root.clone()) {
+            continue;
+        }
+        if !norm_root.is_dir() {
+            continue;
+        }
+        let canon_root = match std::fs::canonicalize(&norm_root) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(LldDriverError::InvalidEnv(format!(
+                    "failed canonicalizing VFS overlay root {}: {e}",
+                    norm_root.display()
+                )));
+            }
+        };
+
+        let read_dir = match std::fs::read_dir(&norm_root) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(LldDriverError::InvalidEnv(format!(
+                    "failed reading VFS overlay root {}: {e}",
+                    norm_root.display()
+                )));
+            }
+        };
+
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        for entry_res in read_dir {
+            let entry = entry_res.map_err(|e| {
+                LldDriverError::InvalidEnv(format!(
+                    "failed iterating VFS overlay root {}: {e}",
+                    norm_root.display()
+                ))
+            })?;
+            let Some(file_name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                continue;
+            }
+            if ft.is_symlink() {
+                let Ok(canon_entry) = std::fs::canonicalize(entry.path()) else {
+                    continue;
+                };
+                if !canon_entry.starts_with(&canon_root) || !canon_entry.is_file() {
+                    continue;
+                }
+            } else if !ft.is_file() {
+                continue;
+            }
+            files.push((file_name.clone(), norm_root.join(&file_name)));
+        }
+
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut seen_lower = HashSet::with_capacity(files.len());
+        let mut contents = Vec::new();
+        for (file_name, abs_entry_path) in files {
+            if seen_lower.insert(file_name.to_ascii_lowercase()) {
+                contents.push(serde_json::json!({
+                    "type": "file",
+                    "name": file_name,
+                    "external-contents": abs_entry_path.to_string_lossy(),
+                }));
+            }
+        }
+
+        root_entries.push(serde_json::json!({
+            "type": "directory",
+            "name": norm_root.to_string_lossy(),
+            "contents": contents,
+        }));
+    }
+
+    let overlay = serde_json::json!({
+        "version": 0,
+        "case-sensitive": false,
+        "use-external-names": true,
+        "roots": root_entries,
+    });
+    serde_json::to_string(&overlay).map_err(|e| {
+        LldDriverError::InvalidEnv(format!("failed serializing VFS overlay JSON: {e}"))
+    })
+}
+
+fn is_bare_safe_lib_name(s: &str) -> bool {
+    crate::toolchain::is_safe_filename(s)
+        && s.len() > 4
+        && s.as_bytes()[s.len() - 4..].eq_ignore_ascii_case(b".lib")
+}
+
+fn is_safe_msvc_symbol(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'$' | b'?'))
+}
+
+fn has_bad_msvc_path_chars(s: &str) -> bool {
+    s.is_empty()
+        || s.contains('\\')
+        || s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translate_msvc_args_to_lld(
+    args: &[String],
+    lld_bin: &Path,
+    sysroot_dir: &Path,
+    rustc_sysroot: &Path,
+    meta: &crate::client::sysroot::SysrootMetadata,
+    strip_lto_flags: bool,
+    cwd: Option<&Path>,
+) -> Result<(Vec<String>, Vec<String>), LldDriverError> {
+    if meta.arch.as_deref() != Some("x64") {
+        return Err(LldDriverError::InvalidMetadata(
+            "expected arch=\"x64\"".into(),
+        ));
+    }
+    if meta.sdk_lib_dirs.is_empty() {
+        return Err(LldDriverError::InvalidMetadata(
+            "missing sdk_lib_dirs".into(),
+        ));
+    }
+    if !sysroot_dir.is_absolute() {
+        return Err(LldDriverError::InvalidEnv(format!(
+            "sysroot_dir must be absolute: {}",
+            sysroot_dir.display()
+        )));
+    }
+    if !rustc_sysroot.is_absolute() {
+        return Err(LldDriverError::InvalidEnv(format!(
+            "rustc_sysroot must be absolute: {}",
+            rustc_sysroot.display()
+        )));
+    }
+    let norm_sysroot = lexical_normalize(sysroot_dir);
+    let Some(parent) = norm_sysroot.parent() else {
+        return Err(LldDriverError::InvalidEnv(format!(
+            "sysroot_dir has no parent directory: {}",
+            sysroot_dir.display()
+        )));
+    };
+    let sandbox_root = lexical_normalize(parent);
+    if sandbox_root == Path::new("/") {
+        return Err(LldDriverError::InvalidEnv(
+            "sysroot_dir parent must not be '/'".to_string(),
+        ));
+    }
+    let rustlib_root = lexical_normalize(&rustc_sysroot.join("lib").join("rustlib"));
+
+    let mut expanded = Vec::with_capacity(args.len());
+    let mut total_bytes = 0usize;
+    let mut active_files = HashSet::new();
+    let mut prev_skips_at = false;
+    expand_args_recursive(
+        args,
+        0,
+        &mut total_bytes,
+        &mut active_files,
+        &mut prev_skips_at,
+        true,
+        &mut expanded,
+    )?;
+
+    let confine_to_sandbox = |raw: &str, err_tok: &str| -> Result<String, LldDriverError> {
+        if has_bad_msvc_path_chars(raw) {
+            return Err(LldDriverError::UnsupportedFlag(err_tok.to_string()));
+        }
+        let norm = absolutize_linker_path(raw, cwd, err_tok)?;
+        if norm.starts_with(&sandbox_root) {
+            Ok(norm.to_string_lossy().into_owned())
+        } else {
+            Err(LldDriverError::UnsupportedFlag(err_tok.to_string()))
+        }
+    };
+    let confine_to_sandbox_or_rustlib =
+        |raw: &str, err_tok: &str| -> Result<String, LldDriverError> {
+            if has_bad_msvc_path_chars(raw) {
+                return Err(LldDriverError::UnsupportedFlag(err_tok.to_string()));
+            }
+            let norm = absolutize_linker_path(raw, cwd, err_tok)?;
+            if norm.starts_with(&sandbox_root) || norm.starts_with(&rustlib_root) {
+                Ok(norm.to_string_lossy().into_owned())
+            } else {
+                Err(LldDriverError::UnsupportedFlag(err_tok.to_string()))
+            }
+        };
+
+    let mut translated_args = Vec::with_capacity(expanded.len());
+    for arg in &expanded {
+        if !arg.starts_with('-') && (!arg.starts_with('/') || is_msvc_posix_abs_path(arg)) {
+            if arg.starts_with('@') || has_bad_msvc_path_chars(arg) {
+                return Err(LldDriverError::UnsupportedFlag(arg.clone()));
+            }
+            if is_bare_safe_lib_name(arg) {
+                translated_args.push(arg.clone());
+            } else {
+                let confined = confine_to_sandbox_or_rustlib(arg, arg)?;
+                translated_args.push(confined);
+            }
+            continue;
+        }
+
+        let Some(body) = arg.strip_prefix('/').or_else(|| arg.strip_prefix('-')) else {
+            return Err(LldDriverError::UnsupportedFlag(arg.clone()));
+        };
+        let (raw_flag, opt_val) = match body.split_once(':') {
+            Some((f, v)) => (f, Some(v)),
+            None => (body, None),
+        };
+        if raw_flag.is_empty() || opt_val == Some("") {
+            return Err(LldDriverError::UnsupportedFlag(arg.clone()));
+        }
+        let flag = raw_flag.to_ascii_uppercase();
+
+        if matches!(
+            flag.as_str(),
+            "VFSOVERLAY"
+                | "MANIFESTINPUT"
+                | "MANIFESTFILE"
+                | "STUB"
+                | "WINSYSROOT"
+                | "WINSDKDIR"
+                | "VCTOOLSDIR"
+                | "DIASDKDIR"
+                | "REPRODUCE"
+                | "LINKREPRO"
+                | "LINKREPROFULLPATHRSP"
+                | "PDBSTREAM"
+                | "PDBSTRIPPED"
+                | "THINLTO-DISTRIBUTOR"
+                | "THINLTO-REMOTE-COMPILER"
+                | "LLDLTOCACHE"
+                | "LTO-OBJ-PATH"
+                | "CALL-GRAPH-ORDERING-FILE"
+                | "ORDER"
+                | "MAP"
+                | "-TIME-TRACE"
+                | "TIME-TRACE"
+        ) {
+            return Err(LldDriverError::UnsupportedFlag(arg.clone()));
+        }
+
+        match (flag.as_str(), opt_val) {
+            ("NOLOGO" | "LLDIGNOREENV", None) => continue,
+            ("PDBALTPATH", Some(v)) if v.eq_ignore_ascii_case("%_PDB%") => continue,
+            ("PDBALTPATH", _) => return Err(LldDriverError::UnsupportedFlag(arg.clone())),
+            ("LTCG" | "MLLVM", _) => {
+                if strip_lto_flags {
+                    continue;
+                }
+                return Err(LldDriverError::UnsupportedFlag(arg.clone()));
+            }
+            ("OPT", Some(val))
+                if val
+                    .split(',')
+                    .any(|item| item.to_ascii_uppercase().starts_with("LLDLTO")) =>
+            {
+                if !strip_lto_flags {
+                    return Err(LldDriverError::UnsupportedFlag(arg.clone()));
+                }
+                let kept: Vec<&str> = val
+                    .split(',')
+                    .filter(|item| !item.to_ascii_uppercase().starts_with("LLDLTO"))
+                    .collect();
+                if !kept.is_empty() {
+                    let rebuilt = format!("/OPT:{}", kept.join(","));
+                    if crate::coordinator::validate::MsvcLinkArgValidator
+                        .push_token(&rebuilt)
+                        .is_err()
+                    {
+                        return Err(LldDriverError::UnsupportedFlag(arg.clone()));
+                    }
+                    translated_args.push(rebuilt);
+                }
+                continue;
+            }
+            ("OUT" | "IMPLIB" | "PDB", Some(val)) => {
+                let confined = confine_to_sandbox(val, arg)?;
+                translated_args.push(format!("/{flag}:{confined}"));
+                continue;
+            }
+            ("LIBPATH" | "DEF" | "NATVIS", Some(val)) => {
+                let confined = confine_to_sandbox_or_rustlib(val, arg)?;
+                translated_args.push(format!("/{flag}:{confined}"));
+                continue;
+            }
+            ("WHOLEARCHIVE", None) => {
+                translated_args.push("/WHOLEARCHIVE".to_string());
+                continue;
+            }
+            ("WHOLEARCHIVE", Some(val)) => {
+                if has_bad_msvc_path_chars(val) {
+                    return Err(LldDriverError::UnsupportedFlag(arg.clone()));
+                }
+                if is_bare_safe_lib_name(val) {
+                    translated_args.push(format!("/WHOLEARCHIVE:{val}"));
+                } else {
+                    let confined = confine_to_sandbox_or_rustlib(val, arg)?;
+                    translated_args.push(format!("/WHOLEARCHIVE:{confined}"));
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        if crate::coordinator::validate::MsvcLinkArgValidator
+            .push_token(arg)
+            .is_ok()
+        {
+            translated_args.push(arg.clone());
+            continue;
+        }
+
+        let extra_allowed = match (flag.as_str(), opt_val) {
+            ("NOIMPLIB" | "NOENTRY" | "INTEGRITYCHECK" | "FIXED", None) => true,
+            ("SAFESEH", Some(val)) => val.eq_ignore_ascii_case("NO"),
+            ("INCLUDE", Some(val)) => is_safe_msvc_symbol(val),
+            ("ALTERNATENAME", Some(val)) => val
+                .split_once('=')
+                .is_some_and(|(lhs, rhs)| is_safe_msvc_symbol(lhs) && is_safe_msvc_symbol(rhs)),
+            _ => false,
+        };
+        if !extra_allowed {
+            return Err(LldDriverError::UnsupportedFlag(arg.clone()));
+        }
+        translated_args.push(arg.clone());
+    }
+
+    let prefix_args = if lld_bin.file_name().and_then(|n| n.to_str()) == Some("rust-lld") {
+        vec!["-flavor".to_string(), "link".to_string()]
+    } else {
+        Vec::new()
+    };
+
+    let mut lld_args = Vec::with_capacity(
+        3 + translated_args.len() + meta.ext_dirs.len() + meta.sdk_lib_dirs.len(),
+    );
+    lld_args.push("/NOLOGO".to_string());
+    lld_args.push("/lldignoreenv".to_string());
+    lld_args.push("/PDBALTPATH:%_PDB%".to_string());
+    lld_args.extend(translated_args);
+    for ext_dir in &meta.ext_dirs {
+        lld_args.push(format!(
+            "/LIBPATH:{}",
+            norm_sysroot.join(ext_dir).to_string_lossy()
+        ));
+    }
+    for sdk_lib_dir in &meta.sdk_lib_dirs {
+        lld_args.push(format!(
+            "/LIBPATH:{}",
+            norm_sysroot.join(sdk_lib_dir).to_string_lossy()
+        ));
+    }
+
+    Ok((prefix_args, lld_args))
+}
+
 /// Expands `@<response_file>` arguments (GNU/LLVM quoting: whitespace split, `'...'`, `"..."`
 /// with `\"`/`\\`, backslash escapes outside quotes, max nesting depth 8, max expanded total
 /// bytes 16 MiB) and translates `rustc` cc-flavor arguments into raw `ld.lld` / `ld64.lld`
@@ -1025,9 +1544,15 @@ pub fn translate_cc_args_to_lld_with_cwd(
             );
         }
         crate::client::sysroot::SysrootFlavor::WindowsMsvc => {
-            return Err(LldDriverError::UnsupportedFlavor(
-                "windows_msvc not yet wired".into(),
-            ));
+            return translate_msvc_args_to_lld(
+                args,
+                lld_bin,
+                sysroot_dir,
+                rustc_sysroot,
+                meta,
+                strip_lto_flags,
+                cwd,
+            );
         }
     };
     if !sysroot_dir.is_absolute() {
@@ -1080,6 +1605,7 @@ pub fn translate_cc_args_to_lld_with_cwd(
         &mut total_bytes,
         &mut active_files,
         &mut prev_skips_at,
+        false,
         &mut expanded,
     )?;
 
@@ -1414,26 +1940,45 @@ fn is_value_taking_lld_flag(arg: &str) -> bool {
     )
 }
 
-fn collect_bitcode_object_arg_indices(lld_args: &[String], cwd: &Path) -> Vec<(usize, PathBuf)> {
+fn collect_bitcode_object_arg_indices(
+    lld_args: &[String],
+    cwd: &Path,
+    flavor: crate::client::sysroot::SysrootFlavor,
+) -> Vec<(usize, PathBuf)> {
+    let is_msvc = flavor == crate::client::sysroot::SysrootFlavor::WindowsMsvc;
     let mut out = Vec::new();
     let mut i = 0;
     while i < lld_args.len() {
         let arg = &lld_args[i];
-        if arg == "-platform_version" {
-            i += 4;
-            continue;
+        if !is_msvc {
+            if arg == "-platform_version" {
+                i += 4;
+                continue;
+            }
+            if is_value_taking_lld_flag(arg) {
+                i += 2;
+                continue;
+            }
         }
-        if is_value_taking_lld_flag(arg) {
-            i += 2;
-            continue;
-        }
-        if !arg.starts_with('-') {
+        let is_positional = if is_msvc {
+            !arg.starts_with('-') && (!arg.starts_with('/') || is_msvc_posix_abs_path(arg))
+        } else {
+            !arg.starts_with('-')
+        };
+        if is_positional {
             let path = Path::new(arg);
-            if path
+            let is_obj_ext = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".o"))
-            {
+                .is_some_and(|n| {
+                    if is_msvc {
+                        let lower = n.to_ascii_lowercase();
+                        lower.ends_with(".o") || lower.ends_with(".obj")
+                    } else {
+                        n.ends_with(".o")
+                    }
+                });
+            if is_obj_ext {
                 let abs_path = if path.is_relative() {
                     cwd.join(path)
                 } else {
@@ -1576,8 +2121,28 @@ fn read_required_path_env(name: &str) -> Result<PathBuf, LldDriverError> {
     Ok(PathBuf::from(val))
 }
 
-fn apply_lld_thread_limit(lld_args: &mut Vec<String>, max_threads: usize) {
+fn apply_lld_thread_limit(
+    lld_args: &mut Vec<String>,
+    max_threads: usize,
+    flavor: crate::client::sysroot::SysrootFlavor,
+) {
     let mut filtered = Vec::with_capacity(lld_args.len() + 1);
+    if flavor == crate::client::sysroot::SysrootFlavor::WindowsMsvc {
+        for arg in lld_args.iter() {
+            let lower = arg.to_ascii_lowercase();
+            if lower.starts_with("/threads:")
+                || lower.starts_with("-threads:")
+                || lower.starts_with("/opt:lldltojobs=")
+                || lower.starts_with("-opt:lldltojobs=")
+            {
+                continue;
+            }
+            filtered.push(arg.clone());
+        }
+        filtered.push(format!("/threads:{}", max_threads.max(1)));
+        *lld_args = filtered;
+        return;
+    }
     let mut i = 0;
     while i < lld_args.len() {
         let arg = &lld_args[i];
@@ -1658,7 +2223,7 @@ fn run_lld_driver_inner(
     };
 
     if let Some(sock_path) = bitcode_ipc_sock {
-        let targets = collect_bitcode_object_arg_indices(&lld_args, &orig_cwd);
+        let targets = collect_bitcode_object_arg_indices(&lld_args, &orig_cwd, meta.flavor);
         if !targets.is_empty() {
             let mut seen = HashSet::new();
             let mut bitcode_objects = Vec::new();
@@ -1694,19 +2259,65 @@ fn run_lld_driver_inner(
     }
 
     if let Some(threads) = max_threads {
-        apply_lld_thread_limit(&mut lld_args, threads);
+        apply_lld_thread_limit(&mut lld_args, threads, meta.flavor);
+    }
+
+    let tmp_dir = std::env::var_os("TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+
+    let is_darwin = meta.flavor == crate::client::sysroot::SysrootFlavor::Darwin;
+    let is_msvc = meta.flavor == crate::client::sysroot::SysrootFlavor::WindowsMsvc;
+    let mut _vfs_guard: Option<tempfile::NamedTempFile> = None;
+    if is_msvc {
+        let vfs_roots: Vec<PathBuf> = lld_args
+            .iter()
+            .filter_map(|arg| {
+                let body = arg.strip_prefix('/').or_else(|| arg.strip_prefix('-'))?;
+                let (flag, val) = body.split_once(':')?;
+                if flag.eq_ignore_ascii_case("LIBPATH") && !val.is_empty() {
+                    Some(PathBuf::from(val))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let vfs_json = match generate_msvc_vfs_overlay_yaml(&vfs_roots) {
+            Ok(j) => j,
+            Err(e) => {
+                return record_fallback_and_report(
+                    fallback_ref,
+                    &format!("failed generating MSVC VFS overlay: {e}"),
+                    2,
+                );
+            }
+        };
+        let mut vfs_file = match tempfile::NamedTempFile::new_in(&tmp_dir) {
+            Ok(f) => f,
+            Err(e) => {
+                return record_fallback_and_report(
+                    fallback_ref,
+                    &format!("failed creating MSVC VFS overlay file in {}: {e}", tmp_dir.display()),
+                    2,
+                );
+            }
+        };
+        if let Err(e) = vfs_file.write_all(vfs_json.as_bytes()).and_then(|()| vfs_file.flush()) {
+            return record_fallback_and_report(
+                fallback_ref,
+                &format!("failed writing MSVC VFS overlay file: {e}"),
+                2,
+            );
+        }
+        lld_args.push(format!("/vfsoverlay:{}", vfs_file.path().display()));
+        _vfs_guard = Some(vfs_file);
     }
 
     let total_bytes: usize = lld_args.iter().map(String::len).sum();
     let mut _rsp_guard: Option<tempfile::NamedTempFile> = None;
     let mut _rsp_dir_guard: Option<tempfile::TempDir> = None;
     let mut _empty_cwd_guard: Option<tempfile::TempDir> = None;
-
-    let is_darwin = meta.flavor == crate::client::sysroot::SysrootFlavor::Darwin;
-    let tmp_dir = std::env::var_os("TMPDIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
 
     let mut cmd = Command::new(lld_bin);
     cmd.args(&prefix_args);
@@ -1764,7 +2375,11 @@ fn run_lld_driver_inner(
                     );
                 }
             };
-            let body = format_gnu_response_file(&lld_args);
+            let body = if is_msvc {
+                format_msvc_response_file(&lld_args)
+            } else {
+                format_gnu_response_file(&lld_args)
+            };
             if let Err(e) = rsp.write_all(body.as_bytes()).and_then(|()| rsp.flush()) {
                 return record_fallback_and_report(
                     fallback_ref,
@@ -2246,6 +2861,7 @@ mod tests {
             &mut total_bytes,
             &mut active_files,
             &mut prev_is_xlinker,
+            false,
             &mut out,
         )
         .unwrap_err();
@@ -2415,7 +3031,8 @@ mod tests {
             "missing.o".to_string(),
             rlib.to_string_lossy().into_owned(),
         ];
-        let detected = collect_bitcode_object_arg_indices(&lld_args, &work_dir);
+        let detected =
+            collect_bitcode_object_arg_indices(&lld_args, &work_dir, SysrootFlavor::Linux);
         assert_eq!(detected, vec![(1, bc_rel), (5, bc_abs)]);
     }
 
@@ -2586,7 +3203,7 @@ mod tests {
             "32".to_string(),
             "-lc".to_string(),
         ];
-        apply_lld_thread_limit(&mut args, 3);
+        apply_lld_thread_limit(&mut args, 3, SysrootFlavor::Linux);
         assert_eq!(
             args,
             vec![
@@ -2601,8 +3218,19 @@ mod tests {
 
         // Trailing 2-token flag without value and 0 clamps to 1.
         let mut edge = vec!["a.o".to_string(), "--threads".to_string()];
-        apply_lld_thread_limit(&mut edge, 0);
+        apply_lld_thread_limit(&mut edge, 0, SysrootFlavor::Linux);
         assert_eq!(edge, vec!["a.o", "--threads=1"]);
+
+        let mut msvc_args = vec![
+            "/NOLOGO".to_string(),
+            "/threads:16".to_string(),
+            "-THREADS:8".to_string(),
+            "/opt:lldltojobs=12".to_string(),
+            "-OPT:LLDLTOJOBS=4".to_string(),
+            "main.obj".to_string(),
+        ];
+        apply_lld_thread_limit(&mut msvc_args, 2, SysrootFlavor::WindowsMsvc);
+        assert_eq!(msvc_args, vec!["/NOLOGO", "main.obj", "/threads:2"]);
     }
 
     #[test]
@@ -3421,7 +4049,8 @@ mod tests {
             bc_obj.to_string_lossy().into_owned(), // skipped as 4th token of -platform_version
         ];
         synthetic_lld_args.extend(lld_args.clone());
-        let collected = collect_bitcode_object_arg_indices(&synthetic_lld_args, &work_dir);
+        let collected =
+            collect_bitcode_object_arg_indices(&synthetic_lld_args, &work_dir, SysrootFlavor::Darwin);
         assert_eq!(
             collected.len(),
             2,
@@ -3434,5 +4063,420 @@ mod tests {
             synthetic_lld_args[collected[1].0],
             wrapped_bc_obj.to_string_lossy()
         );
+    }
+
+    fn sample_msvc_meta() -> SysrootMetadata {
+        SysrootMetadata {
+            version: SYSROOT_METADATA_VERSION,
+            flavor: SysrootFlavor::WindowsMsvc,
+            target_triple: "x86_64-pc-windows-msvc".to_string(),
+            client_glibc: None,
+            pt_interp: None,
+            has_pie_crt: false,
+            has_non_pie_crt: false,
+            sdk_version: Some("10.0.26100.0".to_string()),
+            min_macos_version: None,
+            arch: Some("x64".to_string()),
+            ext_dirs: vec!["ext/0".to_string()],
+            framework_dirs: Vec::new(),
+            msvc_version: Some("14.42.34433".to_string()),
+            sdk_lib_dirs: vec![
+                "sdk/msvc/lib/x64".to_string(),
+                "sdk/ucrt/x64".to_string(),
+                "sdk/um/x64".to_string(),
+            ],
+        }
+    }
+
+    #[test]
+    fn decode_and_parse_utf16le_bom_msvc_response_file_with_spaces_and_quotes() {
+        let raw_text = r#"/NOLOGO "/OUT:dir with spaces/app.exe" "quoted\"arg" C:\path\with\single'quote "trail\\""#;
+        let mut utf16le_bytes = vec![0xFFu8, 0xFE];
+        for unit in raw_text.encode_utf16() {
+            utf16le_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let decoded = decode_response_file_bytes(&utf16le_bytes, "linker.rsp", true).unwrap();
+        assert_eq!(decoded, raw_text);
+
+        let parsed = parse_msvc_response_file(&decoded, "linker.rsp").unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                "/NOLOGO",
+                "/OUT:dir with spaces/app.exe",
+                "quoted\"arg",
+                "C:\\path\\with\\single'quote",
+                "trail\\",
+            ]
+        );
+
+        // Roundtrip format_msvc_response_file -> parse_msvc_response_file
+        let roundtrip_in = vec![
+            "".to_string(),
+            "simple.obj".to_string(),
+            "with space\\".to_string(),
+            "say \"hi\"".to_string(),
+            "a'b".to_string(),
+        ];
+        let formatted = format_msvc_response_file(&roundtrip_in);
+        let roundtrip_out = parse_msvc_response_file(&formatted, "rt.rsp").unwrap();
+        assert_eq!(roundtrip_out, roundtrip_in);
+
+        // Odd byte length UTF-16LE fails closed
+        let mut odd_bytes = utf16le_bytes.clone();
+        odd_bytes.push(0x00);
+        assert!(matches!(
+            decode_response_file_bytes(&odd_bytes, "odd.rsp", true),
+            Err(LldDriverError::ResponseFile { .. })
+        ));
+
+        // Invalid UTF-16LE surrogate fails closed
+        let bad_surrogate = vec![0xFF, 0xFE, 0x00, 0xD8];
+        assert!(matches!(
+            decode_response_file_bytes(&bad_surrogate, "surrogate.rsp", true),
+            Err(LldDriverError::ResponseFile { .. })
+        ));
+
+        // Unterminated quote fails closed
+        assert!(matches!(
+            parse_msvc_response_file(r#""unclosed"#, "bad.rsp"),
+            Err(LldDriverError::ResponseFile { .. })
+        ));
+
+        // UTF-8 BOM also works
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(b"/NOLOGO main.obj");
+        assert_eq!(
+            decode_response_file_bytes(&utf8_bom, "u8.rsp", true).unwrap(),
+            "/NOLOGO main.obj"
+        );
+    }
+
+    #[test]
+    fn generate_msvc_vfs_overlay_yaml_is_valid_case_insensitive_json_and_dedups_case_collisions() {
+        let dir = TempDir::new().unwrap();
+        let lib_a = dir.path().join("lib_a");
+        let lib_b = dir.path().join("lib_b");
+        let sub_dir = lib_a.join("subdir");
+        let outside_file = dir.path().join("outside.lib");
+        let missing_dir = dir.path().join("does_not_exist");
+        std::fs::create_dir_all(&lib_a).unwrap();
+        std::fs::create_dir_all(&lib_b).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(&outside_file, b"outside").unwrap();
+        std::fs::write(lib_a.join("Kernel32.lib"), b"k32-upper").unwrap();
+        std::fs::write(lib_a.join("kernel32.lib"), b"k32-lower").unwrap();
+        std::fs::write(lib_a.join("advapi32.lib"), b"adv").unwrap();
+        std::fs::write(lib_b.join("ucrt.lib"), b"ucrt").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(lib_a.join("advapi32.lib"), lib_a.join("alias.lib")).unwrap();
+            std::os::unix::fs::symlink(&outside_file, lib_a.join("escape.lib")).unwrap();
+            std::os::unix::fs::symlink(&sub_dir, lib_a.join("dir_link")).unwrap();
+        }
+
+        let roots = vec![
+            lib_a.clone(),
+            lib_a.join(".").join("../lib_a"), // normalized duplicate
+            missing_dir,
+            lib_b.clone(),
+        ];
+        let json_str = generate_msvc_vfs_overlay_yaml(&roots).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["version"], 0);
+        assert_eq!(parsed["case-sensitive"], false);
+        assert_eq!(parsed["use-external-names"], true);
+
+        let arr = parsed["roots"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["name"], lib_a.to_string_lossy().as_ref());
+        assert_eq!(arr[1]["name"], lib_b.to_string_lossy().as_ref());
+
+        let contents_a = arr[0]["contents"].as_array().unwrap();
+        let names_a: Vec<&str> = contents_a
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        // Kernel32.lib (ASCII 'K' < 'k') deduplicates kernel32.lib; subdir, escape.lib, dir_link skipped.
+        assert_eq!(names_a, vec!["Kernel32.lib", "advapi32.lib", "alias.lib"]);
+        assert!(!names_a.contains(&"kernel32.lib"));
+        assert!(!names_a.contains(&"escape.lib"));
+        assert!(!names_a.contains(&"subdir"));
+    }
+
+    #[test]
+    fn translate_msvc_args_injects_vfsoverlay_libpaths_in_precedence_order_pdbaltpath_lldignoreenv_and_threads()
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let sandbox_dir = dir.path().join("job_msvc");
+        let sysroot_dir = sandbox_dir.join("sysroot");
+        let deps_dir = sandbox_dir.join("deps").join("0");
+        let emit_dir = sandbox_dir.join("emit");
+        let src_dir = sandbox_dir.join("src");
+        let rustc_sysroot = dir.path().join("toolchain");
+        let rustlib_target = rustc_sysroot
+            .join("lib")
+            .join("rustlib")
+            .join("x86_64-pc-windows-msvc")
+            .join("lib");
+        let ext_0 = sysroot_dir.join("ext").join("0");
+        let sdk_msvc = sysroot_dir.join("sdk").join("msvc").join("lib").join("x64");
+        let sdk_ucrt = sysroot_dir.join("sdk").join("ucrt").join("x64");
+        let sdk_um = sysroot_dir.join("sdk").join("um").join("x64");
+        for d in [
+            &deps_dir,
+            &emit_dir,
+            &src_dir,
+            &rustlib_target,
+            &ext_0,
+            &sdk_msvc,
+            &sdk_ucrt,
+            &sdk_um,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(sdk_um.join("Kernel32.lib"), b"k32").unwrap();
+
+        let meta = sample_msvc_meta();
+        std::fs::write(
+            sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        // Create UTF-16LE BOM response file as rustc does on windows-msvc
+        let rsp_path = sandbox_dir.join("linker.rsp");
+        let rsp_args = format!(
+            "/NOLOGO\n/LIBPATH:{}\n/LIBPATH:{}\n{}/main.rcgu.o\nkernel32.lib\n/WHOLEARCHIVE:foo.lib\n/INCLUDE:__fltused\n/ALTERNATENAME:__imp_a=b\n/SAFESEH:NO\n/NOIMPLIB\n/OUT:{}/app.exe\n/PDB:{}/app.pdb\n/IMPLIB:{}/app.lib\n",
+            deps_dir.display(),
+            rustlib_target.display(),
+            emit_dir.display(),
+            emit_dir.display(),
+            emit_dir.display(),
+            emit_dir.display(),
+        );
+        let mut rsp_bytes = vec![0xFFu8, 0xFE];
+        for unit in rsp_args.encode_utf16() {
+            rsp_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&rsp_path, &rsp_bytes).unwrap();
+
+        let rust_lld = dir.path().join("rust-lld");
+        let (prefix_args, lld_args) = translate_cc_args_to_lld_with_cwd(
+            &[format!("@{}", rsp_path.display())],
+            &rust_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            &meta,
+            false,
+            Some(&src_dir),
+        )
+        .unwrap();
+        assert_eq!(prefix_args, vec!["-flavor", "link"]);
+        assert_eq!(
+            &lld_args[..3],
+            &["/NOLOGO", "/lldignoreenv", "/PDBALTPATH:%_PDB%"]
+        );
+        assert!(lld_args.contains(&"kernel32.lib".to_string()));
+        assert!(lld_args.contains(&"/WHOLEARCHIVE:foo.lib".to_string()));
+        assert!(lld_args.contains(&"/INCLUDE:__fltused".to_string()));
+        assert!(lld_args.contains(&"/ALTERNATENAME:__imp_a=b".to_string()));
+        assert!(lld_args.contains(&"/SAFESEH:NO".to_string()));
+        assert!(lld_args.contains(&"/NOIMPLIB".to_string()));
+
+        let libpaths: Vec<&str> = lld_args
+            .iter()
+            .filter_map(|a| a.strip_prefix("/LIBPATH:"))
+            .collect();
+        assert_eq!(
+            libpaths,
+            vec![
+                deps_dir.to_string_lossy().as_ref(),
+                rustlib_target.to_string_lossy().as_ref(),
+                ext_0.to_string_lossy().as_ref(),
+                sdk_msvc.to_string_lossy().as_ref(),
+                sdk_ucrt.to_string_lossy().as_ref(),
+                sdk_um.to_string_lossy().as_ref(),
+            ]
+        );
+
+        // Now run through run_lld_driver_inner and verify /vfsoverlay:<path> and /threads:<N>
+        let recorded_args_path = dir.path().join("recorded_msvc_args.txt");
+        let captured_vfs_path = dir.path().join("captured_vfs.json");
+        let fake_lld = dir.path().join("lld-link");
+        std::fs::write(
+            &fake_lld,
+            format!(
+                "#!/bin/sh\n: > '{}'\nfor a in \"$@\"; do\n  printf '%s\\n' \"$a\" >> '{}'\n  case \"$a\" in\n    /vfsoverlay:*) cp \"${{a#/vfsoverlay:}}\" '{}' ;;\n  esac\ndone\n",
+                recorded_args_path.display(),
+                recorded_args_path.display(),
+                captured_vfs_path.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_lld, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fallback_file = dir.path().join("fallback.txt");
+        let code = run_lld_driver_inner(
+            &[format!("@{}", rsp_path.display())],
+            &fake_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            None,
+            None,
+            Some(3),
+            None,
+        );
+        assert_eq!(code, 0);
+        assert!(!fallback_file.exists());
+
+        let recorded = std::fs::read_to_string(&recorded_args_path).unwrap();
+        let recorded_lines: Vec<&str> = recorded.lines().collect();
+        assert!(recorded_lines.contains(&"/NOLOGO"));
+        assert!(recorded_lines.contains(&"/lldignoreenv"));
+        assert!(recorded_lines.contains(&"/PDBALTPATH:%_PDB%"));
+        assert!(recorded_lines.contains(&"/threads:3"));
+        assert!(recorded_lines.iter().any(|l| l.starts_with("/vfsoverlay:")));
+
+        let vfs_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&captured_vfs_path).unwrap()).unwrap();
+        assert_eq!(vfs_json["case-sensitive"], false);
+        let vfs_roots = vfs_json["roots"].as_array().unwrap();
+        assert!(
+            vfs_roots
+                .iter()
+                .any(|r| r["name"] == sdk_um.to_string_lossy().as_ref()
+                    && r["contents"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|f| f["name"] == "Kernel32.lib"))
+        );
+    }
+
+    #[test]
+    fn translate_msvc_args_distinguishes_posix_sandbox_paths_from_msvc_flags_and_rejects_forbidden_and_host_paths()
+    {
+        assert!(is_msvc_posix_abs_path("/__shardc__/emit/foo.rcgu.o"));
+        assert!(is_msvc_posix_abs_path("/opt/rust/lib/libstd.rlib"));
+        assert!(!is_msvc_posix_abs_path("/NOLOGO"));
+        assert!(!is_msvc_posix_abs_path("/OUT:/__shardc__/emit/app.exe"));
+        assert!(!is_msvc_posix_abs_path("/LIBPATH:/__shardc__/deps/0"));
+        assert!(!is_msvc_posix_abs_path("kernel32.lib"));
+
+        let dir = TempDir::new().unwrap();
+        let sandbox_dir = dir.path().join("job_msvc_sec");
+        let sysroot_dir = sandbox_dir.join("sysroot");
+        let emit_dir = sandbox_dir.join("emit");
+        let src_dir = sandbox_dir.join("src");
+        let rustc_sysroot = dir.path().join("toolchain");
+        let rustlib_target = rustc_sysroot
+            .join("lib")
+            .join("rustlib")
+            .join("x86_64-pc-windows-msvc")
+            .join("lib");
+        for d in [&sysroot_dir, &emit_dir, &src_dir, &rustlib_target] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let meta = sample_msvc_meta();
+        let lld_link = PathBuf::from("/usr/bin/lld-link");
+
+        // Confined POSIX paths (sandbox + rustlib) and bare .lib succeed
+        let (prefix, translated) = translate_cc_args_to_lld_with_cwd(
+            &[
+                format!("{}/foo.rcgu.o", emit_dir.display()),
+                format!("{}/libstd.rlib", rustlib_target.display()),
+                "bcrypt.lib".to_string(),
+                format!("/OUT:{}/out.exe", emit_dir.display()),
+                format!("/LIBPATH:{}", rustlib_target.display()),
+            ],
+            &lld_link,
+            &sysroot_dir,
+            &rustc_sysroot,
+            &meta,
+            false,
+            Some(&src_dir),
+        )
+        .unwrap();
+        assert!(prefix.is_empty());
+        assert!(translated.contains(&format!("{}/foo.rcgu.o", emit_dir.display())));
+        assert!(translated.contains(&format!("{}/libstd.rlib", rustlib_target.display())));
+
+        // Output flags must NOT target rustlib_root
+        assert!(
+            translate_cc_args_to_lld_with_cwd(
+                &[format!("/OUT:{}/evil.exe", rustlib_target.display())],
+                &lld_link,
+                &sysroot_dir,
+                &rustc_sysroot,
+                &meta,
+                false,
+                Some(&src_dir),
+            )
+            .is_err()
+        );
+
+        // Reject host paths, traversal, backslashes, and forbidden MSVC flags
+        let bad_cases = [
+            "/etc/passwd".to_string(),
+            "/LIBPATH:/usr/lib".to_string(),
+            format!("/OUT:{}/../../escape.exe", emit_dir.display()),
+            "/OUT:C:\\temp\\bad.exe".to_string(),
+            "/VFSOVERLAY:/tmp/evil.yaml".to_string(),
+            "/MANIFESTINPUT:/tmp/app.manifest".to_string(),
+            "/MANIFESTFILE:/tmp/out.manifest".to_string(),
+            "/STUB:/tmp/stub.exe".to_string(),
+            "/WINSYSROOT:/tmp/winsys".to_string(),
+            "/WINSDKDIR:/tmp/winsdk".to_string(),
+            "/VCTOOLSDIR:/tmp/vc".to_string(),
+            "/DIASDKDIR:/tmp/dia".to_string(),
+            "/REPRODUCE:/tmp/repro.tar".to_string(),
+            "/PDBALTPATH:C:\\secret".to_string(),
+            "/DELAYLOAD:foo.dll".to_string(),
+            "/WHOLEARCHIVE:/etc/passwd".to_string(),
+            "/LTCG".to_string(),
+            "/OPT:LLDLTO=2".to_string(),
+            "/MLLVM:-debug".to_string(),
+        ];
+        for bad in bad_cases {
+            let res = translate_cc_args_to_lld_with_cwd(
+                &[bad.clone()],
+                &lld_link,
+                &sysroot_dir,
+                &rustc_sysroot,
+                &meta,
+                false,
+                Some(&src_dir),
+            );
+            assert!(
+                matches!(res, Err(LldDriverError::UnsupportedFlag(_))),
+                "expected UnsupportedFlag for {bad:?}, got {res:?}"
+            );
+        }
+
+        // With strip_lto_flags = true, /LTCG, /MLLVM:..., and /OPT:REF,LLDLTO=2 are stripped/cleaned
+        let (_, lto_stripped) = translate_cc_args_to_lld_with_cwd(
+            &[
+                "/LTCG".to_string(),
+                "/MLLVM:-O2".to_string(),
+                "/OPT:LLDLTO=2".to_string(),
+                "/OPT:REF,LLDLTO=2,NOICF".to_string(),
+                format!("{}/foo.rcgu.o", emit_dir.display()),
+            ],
+            &lld_link,
+            &sysroot_dir,
+            &rustc_sysroot,
+            &meta,
+            true,
+            Some(&src_dir),
+        )
+        .unwrap();
+        assert!(!lto_stripped.iter().any(|a| a.contains("LTCG")));
+        assert!(!lto_stripped.iter().any(|a| a.contains("MLLVM")));
+        assert!(!lto_stripped.iter().any(|a| a.contains("LLDLTO")));
+        assert!(lto_stripped.contains(&"/OPT:REF,NOICF".to_string()));
     }
 }

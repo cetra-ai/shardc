@@ -32,10 +32,11 @@ use crate::worker::executor::{
     ExecutionOutcome, MAX_EMIT_DIR_DIRS, MAX_EMIT_DIR_FILES, MAX_EMIT_DIR_TOTAL_BYTES,
     MAX_MISSING_NATIVE_LIBS, MAX_PIPELINED_METADATA_EVENTS, MAX_PIPELINED_RMETA_BYTES,
     MAX_RUSTC_STDIO_BYTES, MAX_STDERR_LINE_BYTES, OutputUploadEntry, OutputUploadPayload,
-    inspect_opened_elf, is_valid_missing_native_lib_component,
-    validate_macho_arm64_executable_header,
+    inspect_opened_elf, is_msvc_pe_image_candidate, is_msvc_skip_leak_scan_ext,
+    is_valid_missing_native_lib_component, validate_macho_arm64_executable_header,
+    validate_pe32plus_amd64_image_bytes, validate_pe32plus_amd64_image_file,
 };
-use crate::worker::toolchain::is_darwin_target;
+use crate::worker::toolchain::{is_darwin_target, is_windows_msvc_target};
 
 const MAX_OUTPUT_REL_PATH_BYTES: usize = 4096;
 const MACHO_HEADER_64_BYTES: usize = 32;
@@ -965,9 +966,12 @@ impl HostOutputBlobReceiver {
 
                 let is_darwin_sysroot = spec.link_mode == LinkMode::ClientVirtualSysroot
                     && is_darwin_target(&spec.target_triple);
+                let is_msvc_sysroot = spec.link_mode == LinkMode::ClientVirtualSysroot
+                    && is_windows_msvc_target(&spec.target_triple);
                 let leak_needles = PathLeakNeedles::canonical_bwrap();
                 let mut path_leaks = CanonicalPathLeaks::default();
                 let mut saw_valid_macho_exe = false;
+                let mut saw_valid_pe_image = false;
                 let mut saw_dsym_dwarf = false;
 
                 for output in &done.outputs {
@@ -983,9 +987,12 @@ impl HostOutputBlobReceiver {
                         && !rel_path.ends_with(".rmeta")
                         && !rel_path.ends_with(".rlib")
                         && !rel_path.contains(".dSYM/");
+                    let is_pe_image_candidate =
+                        is_msvc_sysroot && is_msvc_pe_image_candidate(rel_path);
                     let should_scan_leak = !is_depfile
                         && !rel_path.ends_with(".rmeta")
                         && !(is_darwin_sysroot && rel_path.contains(".dSYM/"))
+                        && !(is_msvc_sysroot && is_msvc_skip_leak_scan_ext(rel_path))
                         && !path_leaks.both();
 
                     let Some(blob) = self.received_blobs.get(&output.digest) else {
@@ -1019,11 +1026,14 @@ impl HostOutputBlobReceiver {
                         blob,
                         spec,
                         is_darwin_sysroot,
+                        is_msvc_sysroot,
                         is_macho_exe_candidate,
+                        is_pe_image_candidate,
                         should_scan_leak,
                         &leak_needles,
                         &mut path_leaks,
                         &mut saw_valid_macho_exe,
+                        &mut saw_valid_pe_image,
                     )? {
                         return Ok(VerifiedRustcOutputs {
                             outcome: early_outcome,
@@ -1038,6 +1048,18 @@ impl HostOutputBlobReceiver {
                         outcome: ExecutionOutcome::LinkFallback {
                             reason:
                                 "Darwin ClientVirtualSysroot link produced no valid ARM64 Mach-O executable"
+                                    .to_string(),
+                            missing_native_libs: Vec::new(),
+                        },
+                        blobs_to_upload: Vec::new(),
+                        _staging_guard: None,
+                    });
+                }
+                if is_msvc_sysroot && !saw_valid_pe_image {
+                    return Ok(VerifiedRustcOutputs {
+                        outcome: ExecutionOutcome::LinkFallback {
+                            reason:
+                                "Windows MSVC ClientVirtualSysroot link produced no valid PE32+ AMD64 image"
                                     .to_string(),
                             missing_native_libs: Vec::new(),
                         },
@@ -1269,13 +1291,17 @@ fn inspect_output_binary_and_leaks(
     blob: &ReceivedBlob,
     spec: &HostRustcVerifySpec,
     is_darwin_sysroot: bool,
+    is_msvc_sysroot: bool,
     is_macho_exe_candidate: bool,
+    is_pe_image_candidate: bool,
     should_scan_leak: bool,
     leak_needles: &PathLeakNeedles,
     path_leaks: &mut CanonicalPathLeaks,
     saw_valid_macho_exe: &mut bool,
+    saw_valid_pe_image: &mut bool,
 ) -> Result<Option<ExecutionOutcome>, GuestProtocolViolation> {
     let check_elf = !is_darwin_sysroot
+        && !is_msvc_sysroot
         && matches!(
             spec.link_mode,
             LinkMode::WorkerNativeLibc | LinkMode::ClientVirtualSysroot
@@ -1292,6 +1318,14 @@ fn inspect_output_binary_and_leaks(
                     }));
                 }
                 *saw_valid_macho_exe = true;
+            } else if is_pe_image_candidate {
+                if let Err(reason) = validate_pe32plus_amd64_image_bytes(data) {
+                    return Ok(Some(ExecutionOutcome::LinkFallback {
+                        reason: format!("invalid Windows PE32+ output {rel_path}: {reason}"),
+                        missing_native_libs: Vec::new(),
+                    }));
+                }
+                *saw_valid_pe_image = true;
             } else if check_elf && is_elf_bytes(data) {
                 if spec.enforce_os_dt_needed {
                     match check_native_elf_dt_needed(data) {
@@ -1327,7 +1361,11 @@ fn inspect_output_binary_and_leaks(
             }
         }
         ReceivedBlobPayload::File { path, size_bytes } => {
-            if !is_macho_exe_candidate && !check_elf && !should_scan_leak {
+            if !is_macho_exe_candidate
+                && !is_pe_image_candidate
+                && !check_elf
+                && !should_scan_leak
+            {
                 return Ok(None);
             }
             let mut file = File::open(path).map_err(|e| {
@@ -1362,6 +1400,14 @@ fn inspect_output_binary_and_leaks(
                     }));
                 }
                 *saw_valid_macho_exe = true;
+            } else if is_pe_image_candidate {
+                if let Err(reason) = validate_pe32plus_amd64_image_file(&file, *size_bytes) {
+                    return Ok(Some(ExecutionOutcome::LinkFallback {
+                        reason: format!("invalid Windows PE32+ output {rel_path}: {reason}"),
+                        missing_native_libs: Vec::new(),
+                    }));
+                }
+                *saw_valid_pe_image = true;
             } else if check_elf
                 && let Err(outcome) =
                     inspect_opened_elf(&file, rel_path, path, spec.enforce_os_dt_needed)
@@ -2940,5 +2986,244 @@ mod tests {
             }
             other => panic!("expected Policy error, got {other:?}"),
         }
+    }
+
+    fn make_synthetic_pe32plus_amd64(total_len: usize, sections: &[(&[u8; 8], u32, &[u8])]) -> Vec<u8> {
+        let e_lfanew: usize = 0x80;
+        let size_of_opt_header: usize = 240;
+        let sec_table_off = e_lfanew + 24 + size_of_opt_header;
+        let sec_table_len = sections.len().max(1) * 40;
+        let mut cursor = sec_table_off + sec_table_len;
+        let data_len: usize = sections.iter().map(|s| s.2.len()).sum();
+        let mut buf = vec![0u8; total_len.max(cursor + data_len)];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3c..0x40].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+        buf[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
+        buf[e_lfanew + 4..e_lfanew + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+        buf[e_lfanew + 6..e_lfanew + 8]
+            .copy_from_slice(&(sections.len().max(1) as u16).to_le_bytes());
+        buf[e_lfanew + 20..e_lfanew + 22]
+            .copy_from_slice(&(size_of_opt_header as u16).to_le_bytes());
+        buf[e_lfanew + 22..e_lfanew + 24].copy_from_slice(&0x2022u16.to_le_bytes());
+        buf[e_lfanew + 24..e_lfanew + 26].copy_from_slice(&0x020bu16.to_le_bytes());
+        for (idx, (name, ch, data)) in sections.iter().enumerate() {
+            let sh = sec_table_off + idx * 40;
+            buf[sh..sh + 8].copy_from_slice(*name);
+            buf[sh + 16..sh + 20].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            buf[sh + 20..sh + 24].copy_from_slice(&(cursor as u32).to_le_bytes());
+            buf[sh + 36..sh + 40].copy_from_slice(&ch.to_le_bytes());
+            buf[cursor..cursor + data.len()].copy_from_slice(data);
+            cursor += data.len();
+        }
+        buf
+    }
+
+    #[test]
+    fn rustc_verifier_enforces_pe32plus_amd64_and_allows_pdb_lib_exp_auxiliary_outputs() {
+        let msvc_spec = HostRustcVerifySpec {
+            link_mode: LinkMode::ClientVirtualSysroot,
+            target_triple: "x86_64-pc-windows-msvc".to_string(),
+            guest_glibc: None,
+            client_sysroot_glibc: None,
+            expects_darwin_dsym: false,
+            enforce_os_dt_needed: false,
+        };
+
+        // 1. Valid inline Bytes PE32+ DLL + .pdb/.dll.lib/.dll.exp/.d auxiliary outputs
+        let ro_flags = 0x0000_0040 | 0x4000_0000;
+        let small_pe = make_synthetic_pe32plus_amd64(512, &[(b".rdata\0\0", ro_flags, b"ok\0")]);
+        let pdb_bytes = b"Microsoft C/C++ MSF 7.00 /__shardc__/src/ignored_pdb\0".to_vec();
+        let implib_bytes = b"!<arch>\n".to_vec();
+        let exp_bytes = b"export_table /__shardc__/out/ignored_exp\0".to_vec();
+        let dep_bytes = b"foo.dll:\n".to_vec();
+
+        let mut r = HostOutputBlobReceiver::new(None);
+        let mut outputs = Vec::new();
+        for (rel_path, bytes, is_exec) in [
+            ("foo.dll", &small_pe, true),
+            ("foo.pdb", &pdb_bytes, false),
+            ("foo.dll.lib", &implib_bytes, false),
+            ("foo.dll.exp", &exp_bytes, false),
+            ("foo.d", &dep_bytes, false),
+        ] {
+            let digest = blake3::hash(bytes).to_hex().to_string();
+            r.begin_blob(digest.clone(), is_exec, bytes.len() as u64)
+                .unwrap();
+            r.push_chunk(bytes, true).unwrap();
+            outputs.push(OutputFile {
+                rel_path: rel_path.to_string(),
+                digest,
+                size_bytes: bytes.len() as u64,
+                is_executable: is_exec,
+            });
+        }
+        let verified = r
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs,
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 5,
+                },
+                &msvc_spec,
+            )
+            .unwrap();
+        match verified.outcome {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(result.outputs.len(), 5);
+                assert!(!result.embeds_canonical_src_path);
+                assert!(!result.embeds_canonical_out_path);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // 2. Spilled large File payload: first blob triggers path_leaks.both() == true,
+        //    second blob (> MAX_INLINE_OUTPUT_FILE_BYTES -> ReceivedBlobPayload::File) is invalid PE
+        //    and MUST STILL be validated (not skipped by early-return guard!).
+        let leak_pe = make_synthetic_pe32plus_amd64(
+            512,
+            &[(
+                b".rdata\0\0",
+                ro_flags,
+                b"/__shardc__/src/a.rs /__shardc__/out/b.exe\0",
+            )],
+        );
+        let invalid_large_pe = vec![b'X'; MAX_INLINE_OUTPUT_FILE_BYTES + 1024];
+        let mut r2 = HostOutputBlobReceiver::new(None);
+        let leak_digest = blake3::hash(&leak_pe).to_hex().to_string();
+        r2.begin_blob(leak_digest.clone(), true, leak_pe.len() as u64)
+            .unwrap();
+        r2.push_chunk(&leak_pe, true).unwrap();
+        let bad_digest = blake3::hash(&invalid_large_pe).to_hex().to_string();
+        r2.begin_blob(bad_digest.clone(), true, invalid_large_pe.len() as u64)
+            .unwrap();
+        for chunk in invalid_large_pe.chunks(DEFAULT_GUEST_BLOB_CHUNK_BYTES) {
+            let is_last = std::ptr::eq(
+                chunk.as_ptr().wrapping_add(chunk.len()),
+                invalid_large_pe
+                    .as_ptr()
+                    .wrapping_add(invalid_large_pe.len()),
+            );
+            r2.push_chunk(chunk, is_last).unwrap();
+        }
+        let verified_bad = r2
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs: vec![
+                        OutputFile {
+                            rel_path: "good.exe".to_string(),
+                            digest: leak_digest,
+                            size_bytes: leak_pe.len() as u64,
+                            is_executable: true,
+                        },
+                        OutputFile {
+                            rel_path: "forged_large.exe".to_string(),
+                            digest: bad_digest,
+                            size_bytes: invalid_large_pe.len() as u64,
+                            is_executable: true,
+                        },
+                    ],
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 5,
+                },
+                &msvc_spec,
+            )
+            .unwrap();
+        assert!(matches!(
+            verified_bad.outcome,
+            ExecutionOutcome::LinkFallback { .. }
+        ));
+
+        // 3. Valid staged large File payload (> MAX_INLINE_OUTPUT_FILE_BYTES) succeeds even when path_leaks.both() is set
+        let valid_large_pe = make_synthetic_pe32plus_amd64(
+            MAX_INLINE_OUTPUT_FILE_BYTES + 2048,
+            &[(b".rdata\0\0", ro_flags, b"clean\0")],
+        );
+        let mut r3 = HostOutputBlobReceiver::new(None);
+        let leak_digest3 = blake3::hash(&leak_pe).to_hex().to_string();
+        r3.begin_blob(leak_digest3.clone(), true, leak_pe.len() as u64)
+            .unwrap();
+        r3.push_chunk(&leak_pe, true).unwrap();
+        let valid_large_digest = blake3::hash(&valid_large_pe).to_hex().to_string();
+        r3.begin_blob(
+            valid_large_digest.clone(),
+            true,
+            valid_large_pe.len() as u64,
+        )
+        .unwrap();
+        for chunk in valid_large_pe.chunks(DEFAULT_GUEST_BLOB_CHUNK_BYTES) {
+            let is_last = std::ptr::eq(
+                chunk.as_ptr().wrapping_add(chunk.len()),
+                valid_large_pe.as_ptr().wrapping_add(valid_large_pe.len()),
+            );
+            r3.push_chunk(chunk, is_last).unwrap();
+        }
+        let verified_large = r3
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs: vec![
+                        OutputFile {
+                            rel_path: "leak.exe".to_string(),
+                            digest: leak_digest3,
+                            size_bytes: leak_pe.len() as u64,
+                            is_executable: true,
+                        },
+                        OutputFile {
+                            rel_path: "big.exe".to_string(),
+                            digest: valid_large_digest,
+                            size_bytes: valid_large_pe.len() as u64,
+                            is_executable: true,
+                        },
+                    ],
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 5,
+                },
+                &msvc_spec,
+            )
+            .unwrap();
+        match verified_large.outcome {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert!(result.embeds_canonical_src_path);
+                assert!(result.embeds_canonical_out_path);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // 4. Only auxiliary outputs (no PE image) -> LinkFallback
+        let mut r4 = HostOutputBlobReceiver::new(None);
+        let pdb_digest = blake3::hash(&pdb_bytes).to_hex().to_string();
+        r4.begin_blob(pdb_digest.clone(), false, pdb_bytes.len() as u64)
+            .unwrap();
+        r4.push_chunk(&pdb_bytes, true).unwrap();
+        let verified_missing_pe = r4
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs: vec![OutputFile {
+                        rel_path: "only.pdb".to_string(),
+                        digest: pdb_digest,
+                        size_bytes: pdb_bytes.len() as u64,
+                        is_executable: false,
+                    }],
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 2,
+                },
+                &msvc_spec,
+            )
+            .unwrap();
+        assert!(matches!(
+            verified_missing_pe.outcome,
+            ExecutionOutcome::LinkFallback { .. }
+        ));
     }
 }
