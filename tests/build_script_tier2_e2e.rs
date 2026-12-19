@@ -798,7 +798,7 @@ fn main() {{
 }
 
 #[test]
-fn tier2_dep_root_relocation_shim_parity_non_shadowing_and_m3a_native_gate_e2e() {
+fn tier2_dep_root_relocation_shim_parity_non_shadowing_and_native_gate_e2e() {
     run_with_large_stack(run_tier2_dep_root_shim_non_shadowing_and_gate_e2e());
 }
 
@@ -1159,17 +1159,94 @@ fn main() {{
     assert_eq!(decoded_t1.tier, BuildScriptTier::Tier1Portable as i32);
     assert_eq!(decoded_t2.tier, BuildScriptTier::Tier2Observed as i32);
 
-    // 5. M3a native-artifact gate: a Tier 2 build.rs emitting libfoo.a is disqualified and not cached.
+    // 5a. Pure Tier 1 native-artifact gate: a pure Tier 1 build.rs writing libfoo.a
+    // enters Case A (`allow_native_artifacts = false`), is disqualified with
+    // `native_artifact_in_tier1`, and is NOT cached.
+    let tier1_native_build_rs = r#"use std::fs;
+use std::path::PathBuf;
+
+fn main() {
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    fs::write(out_dir.join("libfoo.a"), b"!<arch>\n").unwrap();
+    println!("cargo::rustc-link-lib=static=foo");
+}
+"#;
+    let tier1_native_manifest =
+        create_synthetic_crates_io_crate(root.path(), "tier1_native_gate", tier1_native_build_rs);
+    let ta_t1_native = ta
+        .compile_and_wrap_crate("tier1_native_gate", &tier1_native_manifest, "t1ng")
+        .await;
+
+    let out_t1n_1 = root.path().join("out_t1n_1");
+    let out_t1n_2 = root.path().join("out_t1n_2");
+    fs::create_dir_all(&out_t1n_1).unwrap();
+    fs::create_dir_all(&out_t1n_2).unwrap();
+
+    let s_before_t1_gate = ta.info().await.build_script_stats;
+    let res_t1n_1 = ta.run_stub(&ta_t1_native, &out_t1n_1, &[]).await;
+    assert!(res_t1n_1.status.success());
+    assert!(out_t1n_1.join("libfoo.a").is_file());
+    let s_after_t1_gate_1 = ta.info().await.build_script_stats;
+    assert_eq!(
+        s_after_t1_gate_1.disqualifications,
+        s_before_t1_gate.disqualifications + 1
+    );
+    assert!(
+        s_after_t1_gate_1
+            .disqualification_reasons
+            .get("native_artifact_in_tier1")
+            >= Some(&1)
+    );
+    assert_eq!(s_after_t1_gate_1.published, s_before_t1_gate.published);
+
+    let res_t1n_2 = ta.run_stub(&ta_t1_native, &out_t1n_2, &[]).await;
+    assert!(res_t1n_2.status.success());
+    assert!(out_t1n_2.join("libfoo.a").is_file());
+    let s_after_t1_gate_2 = ta.info().await.build_script_stats;
+    assert_eq!(
+        s_after_t1_gate_2.disqualifications,
+        s_before_t1_gate.disqualifications + 2
+    );
+    assert_eq!(
+        s_after_t1_gate_2
+            .disqualification_reasons
+            .get("native_artifact_in_tier1")
+            .copied(),
+        Some(2)
+    );
+    assert_eq!(s_after_t1_gate_2.misses, s_before_t1_gate.misses);
+    assert_eq!(s_after_t1_gate_2.local_hits, s_before_t1_gate.local_hits);
+    assert_eq!(s_after_t1_gate_2.remote_hits, s_before_t1_gate.remote_hits);
+
+    // 5b. Tier 2 native-artifact gate lifted: a Tier 2 build.rs writing a clean compiled
+    // `libfoo.a` into OUT_DIR enters Case B (`allow_native_artifacts = true`), publishes
+    // cleanly, and hits cache on Run 2.
     let native_ext = root.path().join("native_ext.h");
     fs::write(&native_ext, "#define NATIVE_HDR 1\n").unwrap();
     let native_build_rs = format!(
         r#"use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 
 fn main() {{
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let _hdr = fs::read_to_string({native_ext:?}).unwrap();
-    fs::write(out_dir.join("libfoo.a"), b"!<arch>\n").unwrap();
+    let obj_path = out_dir.join("foo.o");
+    let lib_path = out_dir.join("libfoo.a");
+    let cc_status = Command::new("cc")
+        .args(["-g", "-c", "foo.c", "-o"])
+        .arg(&obj_path)
+        .status()
+        .unwrap();
+    assert!(cc_status.success(), "cc failed compiling foo.c");
+    let ar_status = Command::new("ar")
+        .args(["rcs"])
+        .arg(&lib_path)
+        .arg(&obj_path)
+        .status()
+        .unwrap();
+    assert!(ar_status.success(), "ar failed creating libfoo.a");
+    println!("cargo::rustc-link-search=native={{}}", out_dir.display());
     println!("cargo::rustc-link-lib=static=foo");
 }}
 "#,
@@ -1177,6 +1254,11 @@ fn main() {{
     );
     let native_manifest =
         create_synthetic_crates_io_crate(root.path(), "native_gate", &native_build_rs);
+    fs::write(
+        native_manifest.join("foo.c"),
+        "int foo_val(void) { return 7; }\n",
+    )
+    .unwrap();
     let ta_native = ta
         .compile_and_wrap_crate("native_gate", &native_manifest, "ng1")
         .await;
@@ -1186,36 +1268,37 @@ fn main() {{
     fs::create_dir_all(&out_n1).unwrap();
     fs::create_dir_all(&out_n2).unwrap();
 
-    let s_before_gate = ta.info().await.build_script_stats;
     let res_n1 = ta.run_stub(&ta_native, &out_n1, &[]).await;
-    assert!(res_n1.status.success());
-    assert!(out_n1.join("libfoo.a").is_file());
-    let s_after_gate_1 = ta.info().await.build_script_stats;
-    assert_eq!(s_after_gate_1.disqualifications, s_before_gate.disqualifications + 1);
-    assert_eq!(
-        s_after_gate_1
-            .disqualification_reasons
-            .get("native_artifact_in_tier1")
-            .copied(),
-        Some(1)
+    assert!(
+        res_n1.status.success(),
+        "tier2 native gate run 1 failed: {}",
+        String::from_utf8_lossy(&res_n1.stderr)
     );
-    assert_eq!(s_after_gate_1.published, s_before_gate.published);
+    let lib_n1 = fs::read(out_n1.join("libfoo.a")).unwrap();
+    let stdout_n1 = String::from_utf8(res_n1.stdout).unwrap();
+    let s_after_gate_1 = ta.info().await.build_script_stats;
+    assert_eq!(s_after_gate_1.misses, s_after_t1_gate_2.misses + 1);
+    assert_eq!(s_after_gate_1.published, s_after_t1_gate_2.published + 1);
+    assert_eq!(
+        s_after_gate_1.disqualifications,
+        s_after_t1_gate_2.disqualifications
+    );
 
     let res_n2 = ta.run_stub(&ta_native, &out_n2, &[]).await;
-    assert!(res_n2.status.success());
-    assert!(out_n2.join("libfoo.a").is_file());
-    let s_after_gate_2 = ta.info().await.build_script_stats;
-    assert_eq!(s_after_gate_2.disqualifications, s_before_gate.disqualifications + 2);
-    assert_eq!(
-        s_after_gate_2
-            .disqualification_reasons
-            .get("native_artifact_in_tier1")
-            .copied(),
-        Some(2)
+    assert!(
+        res_n2.status.success(),
+        "tier2 native gate run 2 failed: {}",
+        String::from_utf8_lossy(&res_n2.stderr)
     );
-    assert_eq!(s_after_gate_2.misses, s_before_gate.misses);
-    assert_eq!(s_after_gate_2.local_hits, s_before_gate.local_hits);
-    assert_eq!(s_after_gate_2.remote_hits, s_before_gate.remote_hits);
+    assert_eq!(fs::read(out_n2.join("libfoo.a")).unwrap(), lib_n1);
+    assert_eq!(
+        String::from_utf8(res_n2.stdout).unwrap(),
+        stdout_n1.replace(&out_n1.display().to_string(), &out_n2.display().to_string()),
+    );
+    let s_after_gate_2 = ta.info().await.build_script_stats;
+    assert_eq!(s_after_gate_2.misses, s_after_gate_1.misses);
+    assert_eq!(s_after_gate_2.local_hits, s_after_gate_1.local_hits + 1);
+    assert_eq!(s_after_gate_2.remote_hits, s_after_t1_gate_2.remote_hits);
 
     ta2.shutdown().await;
     ta.shutdown().await;
