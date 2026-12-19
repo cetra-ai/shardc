@@ -3158,6 +3158,8 @@ fn build_report_request_from_spans(
         offload_category_counts,
         fallback_reason_counts,
         client_version: env!("CARGO_PKG_VERSION").to_string(),
+        build_script_summary: None,
+        build_script_events: Vec::new(),
     }
 }
 

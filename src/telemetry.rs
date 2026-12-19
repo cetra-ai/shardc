@@ -3,8 +3,10 @@
 
 pub const MAX_TELEMETRY_GRPC_DECODE_BYTES: usize = 512 * 1024;
 pub const MAX_BUILD_SPANS: usize = 512;
+pub const MAX_BUILD_SCRIPT_EVENTS: usize = 512;
 pub const MAX_STDERR_SNIPPET_BYTES: usize = 4 * 1024;
 pub const MAX_METADATA_STR_BYTES: usize = 256;
+pub const MAX_CRATE_VERSION_BYTES: usize = 64;
 pub const MAX_COMMAND_STR_BYTES: usize = 256;
 pub const MAX_REASON_STR_BYTES: usize = 256;
 pub const MAX_BUILDS_PER_TENANT: usize = 500;
@@ -530,6 +532,59 @@ pub fn select_priority_span_indices<T>(
     selected.into_iter().map(|m| m.idx).collect()
 }
 
+/// Selects up to `limit` indices from `events` prioritizing:
+/// 1. Disqualified / Bypass (priority bucket 0)
+/// 2. Miss / Published (priority bucket 1)
+/// 3. LocalHit / RemoteHit / Unspecified (priority bucket 2)
+///
+/// Always returns `Vec::new()` when `limit == 0 || events.is_empty()`.
+/// Otherwise sorts ALL indices deterministically by:
+/// `(bucket asc, duration_ms desc, crate_name asc, original_index asc)`
+/// and truncates to `limit` (no input-order short-circuit when `events.len() <= limit`,
+/// so stored and UI-displayed events are always priority-ordered).
+pub fn select_priority_build_script_event_indices<T, FOutcome, FDuration, FName>(
+    events: &[T],
+    limit: usize,
+    outcome_of: FOutcome,
+    duration_of: FDuration,
+    name_of: FName,
+) -> Vec<usize>
+where
+    FOutcome: Fn(&T) -> i32,
+    FDuration: Fn(&T) -> u64,
+    FName: Fn(&T) -> &str,
+{
+    if limit == 0 || events.is_empty() {
+        return Vec::new();
+    }
+
+    let bucket_of = |raw: i32| -> u8 {
+        match crate::proto::BuildScriptOutcomeProto::try_from(raw) {
+            Ok(
+                crate::proto::BuildScriptOutcomeProto::BuildScriptOutcomeDisqualified
+                | crate::proto::BuildScriptOutcomeProto::BuildScriptOutcomeBypass,
+            ) => 0,
+            Ok(
+                crate::proto::BuildScriptOutcomeProto::BuildScriptOutcomeMiss
+                | crate::proto::BuildScriptOutcomeProto::BuildScriptOutcomePublished,
+            ) => 1,
+            _ => 2,
+        }
+    };
+
+    let mut indices: Vec<usize> = (0..events.len()).collect();
+    indices.sort_by(|&a, &b| {
+        let ba = bucket_of(outcome_of(&events[a]));
+        let bb = bucket_of(outcome_of(&events[b]));
+        ba.cmp(&bb)
+            .then_with(|| duration_of(&events[b]).cmp(&duration_of(&events[a])))
+            .then_with(|| name_of(&events[a]).cmp(name_of(&events[b])))
+            .then_with(|| a.cmp(&b))
+    });
+    indices.truncate(limit);
+    indices
+}
+
 /// Returns `true` when any standard CI environment variable is set to a truthy value
 /// (non-empty and not `"0"` / `"false"`).
 pub fn is_ci_env<F, S>(mut get: F) -> bool
@@ -875,5 +930,111 @@ mod tests {
                 "expected CI for {k}={v}"
             );
         }
+    }
+
+    #[test]
+    fn select_priority_build_script_event_indices_prioritizes_disqualified_and_bypass_over_misses_and_hits() {
+        use crate::proto::BuildScriptOutcomeProto;
+
+        #[derive(Clone)]
+        struct Ev {
+            name: &'static str,
+            outcome: i32,
+            dur: u64,
+        }
+
+        let pick = |items: &[Ev], limit: usize| {
+            select_priority_build_script_event_indices(
+                items,
+                limit,
+                |e| e.outcome,
+                |e| e.dur,
+                |e| e.name,
+            )
+        };
+
+        assert!(pick(&[], 10).is_empty());
+        let one = [Ev {
+            name: "a",
+            outcome: BuildScriptOutcomeProto::BuildScriptOutcomeLocalHit as i32,
+            dur: 5,
+        }];
+        assert!(pick(&one, 0).is_empty());
+
+        // Even when len <= limit, results are sorted by (bucket asc, duration desc, name asc, idx asc).
+        let small = [
+            Ev {
+                name: "hit_crate",
+                outcome: BuildScriptOutcomeProto::BuildScriptOutcomeLocalHit as i32,
+                dur: 500,
+            },
+            Ev {
+                name: "miss_crate",
+                outcome: BuildScriptOutcomeProto::BuildScriptOutcomeMiss as i32,
+                dur: 10,
+            },
+            Ev {
+                name: "disq_crate",
+                outcome: BuildScriptOutcomeProto::BuildScriptOutcomeDisqualified as i32,
+                dur: 1,
+            },
+        ];
+        assert_eq!(pick(&small, 10), vec![2, 1, 0]);
+
+        // Bucket priority, duration desc, crate_name asc, original_index asc, and cap at limit.
+        let events = [
+            Ev {
+                name: "hit_slow",
+                outcome: BuildScriptOutcomeProto::BuildScriptOutcomeRemoteHit as i32,
+                dur: 9_000,
+            }, // [0] bucket 2
+            Ev {
+                name: "pub_mid",
+                outcome: BuildScriptOutcomeProto::BuildScriptOutcomePublished as i32,
+                dur: 300,
+            }, // [1] bucket 1
+            Ev {
+                name: "bypass_fast",
+                outcome: BuildScriptOutcomeProto::BuildScriptOutcomeBypass as i32,
+                dur: 50,
+            }, // [2] bucket 0, dur 50
+            Ev {
+                name: "disq_slow",
+                outcome: BuildScriptOutcomeProto::BuildScriptOutcomeDisqualified as i32,
+                dur: 200,
+            }, // [3] bucket 0, dur 200
+            Ev {
+                name: "miss_tie_b",
+                outcome: BuildScriptOutcomeProto::BuildScriptOutcomeMiss as i32,
+                dur: 300,
+            }, // [4] bucket 1, dur 300, "miss_tie_b"
+            Ev {
+                name: "miss_tie_a",
+                outcome: BuildScriptOutcomeProto::BuildScriptOutcomeMiss as i32,
+                dur: 300,
+            }, // [5] bucket 1, dur 300, "miss_tie_a"
+            Ev {
+                name: "unknown_outcome",
+                outcome: 999,
+                dur: 5_000,
+            }, // [6] bucket 2 (unknown -> bucket 2)
+            Ev {
+                name: "bypass_tie_z",
+                outcome: BuildScriptOutcomeProto::BuildScriptOutcomeBypass as i32,
+                dur: 50,
+            }, // [7] bucket 0, dur 50, "bypass_tie_z"
+            Ev {
+                name: "bypass_fast",
+                outcome: BuildScriptOutcomeProto::BuildScriptOutcomeBypass as i32,
+                dur: 50,
+            }, // [8] bucket 0, dur 50, "bypass_fast" (higher idx than 2)
+        ];
+
+        // Expected full order:
+        // bucket 0: [3] (200), [2] (50, "bypass_fast", idx 2), [8] (50, "bypass_fast", idx 8), [7] (50, "bypass_tie_z")
+        // bucket 1: [5] (300, "miss_tie_a"), [4] (300, "miss_tie_b"), [1] (300, "pub_mid")
+        // bucket 2: [0] (9000), [6] (5000)
+        assert_eq!(pick(&events, 9), vec![3, 2, 8, 7, 5, 4, 1, 0, 6]);
+        assert_eq!(pick(&events, 5), vec![3, 2, 8, 7, 5]);
     }
 }

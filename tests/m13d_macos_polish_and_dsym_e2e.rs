@@ -1877,6 +1877,8 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             offload_category_counts: expected_offload_counts.clone(),
             fallback_reason_counts: expected_fallback_counts.clone(),
             client_version: String::new(),
+            build_script_summary: None,
+            build_script_events: Vec::new(),
         })
         .await
         .unwrap()

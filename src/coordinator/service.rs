@@ -10731,13 +10731,19 @@ impl BuildTelemetryService for BuildTelemetryServiceImpl {
                 .map_err(|e| Status::internal(format!("get_build task failed: {e}")))?
                 .map_err(|e| Status::internal(format!("failed to get build telemetry: {e}")))?;
 
-        let Some((summary, spans)) = found else {
+        let Some(crate::coordinator::builds::BuildDetail {
+            summary,
+            spans,
+            build_script_events,
+        }) = found
+        else {
             return Err(Status::not_found("build not found"));
         };
 
         Ok(Response::new(GetBuildResponse {
             summary: Some(summary),
             spans,
+            build_script_events,
         }))
     }
 }
@@ -23132,6 +23138,8 @@ mod tests {
             offload_category_counts: std::collections::HashMap::new(),
             fallback_reason_counts: std::collections::HashMap::new(),
             client_version: String::new(),
+            build_script_summary: None,
+            build_script_events: Vec::new(),
         };
 
         // 1. Role checks: Worker & Prewarmer denied on all 3 RPCs; Admin denied on ReportBuild.
@@ -23553,6 +23561,159 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(leg_get.summary.unwrap().build_id, leg_id);
+    }
+
+    #[tokio::test]
+    async fn build_telemetry_service_roundtrips_build_script_summary_and_events() {
+        use crate::proto::build_telemetry_service_client::BuildTelemetryServiceClient;
+        use crate::proto::{
+            BuildScriptEventProto, BuildScriptOutcomeProto, BuildScriptSummaryProto,
+            BuildScriptTier,
+        };
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+        })
+        .await;
+        let auth_store = coord.state.auth_store.as_ref().unwrap();
+        let acme_tok = auth_store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "acme".to_string(),
+            })
+            .unwrap();
+
+        let mut acme_bt = BuildTelemetryServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            BearerAuthInterceptor::from_optional_token(Some(&acme_tok.plaintext_token)).unwrap(),
+        ));
+
+        let mut disq_reasons = HashMap::new();
+        disq_reasons.insert("side_effect_outside_out_dir".to_string(), 1);
+        let mut bypass_reasons = HashMap::new();
+        bypass_reasons.insert("non_empty_out_dir".to_string(), 1);
+
+        let build_id = acme_bt
+            .report_build(ReportBuildRequest {
+                repo: "acme/bs-grpc".to_string(),
+                branch: "main".to_string(),
+                commit_sha: "cafebabe".to_string(),
+                command: "cargo build".to_string(),
+                source: BuildSourceProto::BuildSourceLaptop as i32,
+                status: BuildStatusProto::BuildStatusPassed as i32,
+                started_at_unix_ms: 1_700_000_000_123,
+                wall_ms: 500,
+                estimated_local_ms: 1_500,
+                cache_hits: 0,
+                total_crates: 0,
+                thin_target_bytes_skipped: 0,
+                peak_cores: 4,
+                spans: Vec::new(),
+                offload_category_counts: HashMap::new(),
+                fallback_reason_counts: HashMap::new(),
+                client_version: String::new(),
+                build_script_summary: Some(BuildScriptSummaryProto {
+                    local_hits: 1,
+                    remote_hits: 1,
+                    inline_fast_path_hits: 1,
+                    misses: 1,
+                    published: 1,
+                    bypasses: 1,
+                    disqualifications: 1,
+                    tier1_hits: 1,
+                    tier2_hits: 1,
+                    disqualification_reasons: disq_reasons,
+                    bypass_reasons,
+                }),
+                build_script_events: vec![
+                    BuildScriptEventProto {
+                        crate_name: "alpha_hit".to_string(),
+                        crate_version: "1.0.0".to_string(),
+                        tier: BuildScriptTier::Tier1Portable as i32,
+                        outcome: BuildScriptOutcomeProto::BuildScriptOutcomeLocalHit as i32,
+                        reason_code: String::new(),
+                        duration_ms: 12,
+                    },
+                    BuildScriptEventProto {
+                        crate_name: "dirty_writer".to_string(),
+                        crate_version: "0.2.0".to_string(),
+                        tier: BuildScriptTier::Unspecified as i32,
+                        outcome: BuildScriptOutcomeProto::BuildScriptOutcomeDisqualified as i32,
+                        reason_code: "side_effect_outside_out_dir".to_string(),
+                        duration_ms: 45,
+                    },
+                    BuildScriptEventProto {
+                        crate_name: "bypass_crate".to_string(),
+                        crate_version: "0.3.0".to_string(),
+                        tier: BuildScriptTier::Unspecified as i32,
+                        outcome: BuildScriptOutcomeProto::BuildScriptOutcomeBypass as i32,
+                        reason_code: "non_empty_out_dir".to_string(),
+                        duration_ms: 18,
+                    },
+                ],
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .build_id;
+
+        let list_resp = acme_bt
+            .list_builds(ListBuildsRequest::default())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list_resp.builds.len(), 1);
+        let list_bs = list_resp.builds[0]
+            .build_script_summary
+            .as_ref()
+            .expect("list_builds must return build_script_summary");
+        assert_eq!(list_bs.local_hits, 1);
+        assert_eq!(list_bs.remote_hits, 1);
+        assert_eq!(list_bs.inline_fast_path_hits, 1);
+        assert_eq!(list_bs.misses, 1);
+        assert_eq!(list_bs.published, 1);
+        assert_eq!(list_bs.bypasses, 1);
+        assert_eq!(list_bs.disqualifications, 1);
+        assert_eq!(list_bs.tier1_hits, 1);
+        assert_eq!(list_bs.tier2_hits, 1);
+        assert_eq!(
+            list_bs
+                .disqualification_reasons
+                .get("side_effect_outside_out_dir"),
+            Some(&1)
+        );
+        assert_eq!(list_bs.bypass_reasons.get("non_empty_out_dir"), Some(&1));
+
+        let get_resp = acme_bt
+            .get_build(GetBuildRequest {
+                tenant_id: None,
+                build_id,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            get_resp
+                .summary
+                .as_ref()
+                .and_then(|s| s.build_script_summary.as_ref()),
+            Some(list_bs)
+        );
+        assert_eq!(get_resp.build_script_events.len(), 3);
+        assert_eq!(get_resp.build_script_events[0].crate_name, "dirty_writer");
+        assert_eq!(
+            get_resp.build_script_events[0].reason_code,
+            "side_effect_outside_out_dir"
+        );
+        assert_eq!(get_resp.build_script_events[1].crate_name, "bypass_crate");
+        assert_eq!(get_resp.build_script_events[2].crate_name, "alpha_hit");
     }
 
     #[tokio::test]

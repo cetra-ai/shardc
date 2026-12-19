@@ -9,13 +9,14 @@ use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::proto::{
-    BuildAggregatesProto, BuildSourceProto, BuildStatusProto, BuildSummaryProto, CrateKindProto,
+    BuildAggregatesProto, BuildScriptEventProto, BuildScriptOutcomeProto, BuildScriptSummaryProto,
+    BuildScriptTier, BuildSourceProto, BuildStatusProto, BuildSummaryProto, CrateKindProto,
     CrateOutcomeProto, CrateSpanProto, ReportBuildRequest,
 };
 use crate::telemetry::{
-    BUILD_RETENTION_SECS, MAX_BUILD_SPANS, MAX_BUILDS_PER_TENANT, MAX_COMMAND_STR_BYTES,
-    MAX_METADATA_STR_BYTES, MAX_REASON_STR_BYTES, MAX_STDERR_SNIPPET_BYTES,
-    scrub_secrets_and_paths,
+    BUILD_RETENTION_SECS, MAX_BUILD_SCRIPT_EVENTS, MAX_BUILD_SPANS, MAX_BUILDS_PER_TENANT,
+    MAX_COMMAND_STR_BYTES, MAX_CRATE_VERSION_BYTES, MAX_METADATA_STR_BYTES, MAX_REASON_STR_BYTES,
+    MAX_STDERR_SNIPPET_BYTES, scrub_secrets_and_paths,
 };
 
 const DEFAULT_REPORT_RATE_LIMIT_BURST: f64 = 30.0;
@@ -55,6 +56,8 @@ CREATE TABLE IF NOT EXISTS builds (
     offload_category_counts_json TEXT NOT NULL DEFAULT '{}',
     fallback_reason_counts_json TEXT NOT NULL DEFAULT '{}',
     client_version TEXT NOT NULL DEFAULT '',
+    build_script_summary_json TEXT NOT NULL DEFAULT '',
+    build_script_events_json TEXT NOT NULL DEFAULT '[]',
     created_at_unix_secs INTEGER NOT NULL,
     PRIMARY KEY (tenant_id, build_id)
 );
@@ -93,7 +96,8 @@ SELECT
     peak_cores,
     offload_category_counts_json,
     fallback_reason_counts_json,
-    client_version
+    client_version,
+    build_script_summary_json
  FROM builds
  WHERE (?1 IS NULL OR started_at_unix_ms >= ?1)
    AND (?2 IS NULL OR source = ?2)
@@ -133,7 +137,8 @@ SELECT
     peak_cores,
     offload_category_counts_json,
     fallback_reason_counts_json,
-    client_version
+    client_version,
+    build_script_summary_json
  FROM builds
  WHERE status = ?1
    AND (?2 IS NULL OR started_at_unix_ms >= ?2)
@@ -168,6 +173,13 @@ pub struct ListBuildsPage {
     pub aggregates: BuildAggregatesProto,
     pub next_cursor: Option<String>,
     pub has_more: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BuildDetail {
+    pub summary: BuildSummaryProto,
+    pub spans: Vec<CrateSpanProto>,
+    pub build_script_events: Vec<BuildScriptEventProto>,
 }
 
 fn encode_hex_lower(bytes: &[u8]) -> String {
@@ -314,6 +326,47 @@ struct StoredCrateSpan {
     download_bytes: u64,
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct StoredBuildScriptSummary {
+    #[serde(default)]
+    local_hits: u32,
+    #[serde(default)]
+    remote_hits: u32,
+    #[serde(default)]
+    inline_fast_path_hits: u32,
+    #[serde(default)]
+    misses: u32,
+    #[serde(default)]
+    published: u32,
+    #[serde(default)]
+    bypasses: u32,
+    #[serde(default)]
+    disqualifications: u32,
+    #[serde(default)]
+    tier1_hits: u32,
+    #[serde(default)]
+    tier2_hits: u32,
+    #[serde(default)]
+    disqualification_reasons: HashMap<String, u32>,
+    #[serde(default)]
+    bypass_reasons: HashMap<String, u32>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct StoredBuildScriptEvent {
+    crate_name: String,
+    #[serde(default)]
+    crate_version: String,
+    #[serde(default)]
+    tier: i32,
+    #[serde(default)]
+    outcome: i32,
+    #[serde(default)]
+    reason_code: String,
+    #[serde(default)]
+    duration_ms: u64,
+}
+
 struct TokenBucket {
     tokens: f64,
     last_refill: Instant,
@@ -390,6 +443,22 @@ fn normalize_crate_outcome(raw: i32) -> i32 {
     }
 }
 
+fn normalize_build_script_tier(raw: i32) -> i32 {
+    if BuildScriptTier::try_from(raw).is_ok() {
+        raw
+    } else {
+        BuildScriptTier::Unspecified as i32
+    }
+}
+
+fn normalize_build_script_outcome(raw: i32) -> i32 {
+    if BuildScriptOutcomeProto::try_from(raw).is_ok() {
+        raw
+    } else {
+        BuildScriptOutcomeProto::BuildScriptOutcomeUnspecified as i32
+    }
+}
+
 fn escape_like_pattern(query: &str) -> String {
     let mut escaped = String::with_capacity(query.len() + 4);
     escaped.push('%');
@@ -432,6 +501,14 @@ fn migrate_builds_schema(conn: &Connection) -> anyhow::Result<()> {
             "client_version",
             "ALTER TABLE builds ADD COLUMN client_version TEXT NOT NULL DEFAULT ''",
         ),
+        (
+            "build_script_summary_json",
+            "ALTER TABLE builds ADD COLUMN build_script_summary_json TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "build_script_events_json",
+            "ALTER TABLE builds ADD COLUMN build_script_events_json TEXT NOT NULL DEFAULT '[]'",
+        ),
     ] {
         if !existing_cols.contains(col) {
             conn.execute(ddl, [])?;
@@ -459,6 +536,153 @@ fn sanitize_count_map(raw: &HashMap<String, u32>, cap: usize) -> HashMap<String,
     entries.into_iter().collect()
 }
 
+fn sanitize_build_script_summary(raw: &BuildScriptSummaryProto) -> Option<StoredBuildScriptSummary> {
+    let local_hits = raw.local_hits;
+    let remote_hits = raw.remote_hits;
+    let inline_fast_path_hits = raw.inline_fast_path_hits.min(remote_hits);
+    let misses = raw.misses;
+    let published = raw.published.min(misses);
+    let bypasses = raw.bypasses;
+    let disqualifications = raw.disqualifications;
+
+    if local_hits == 0
+        && remote_hits == 0
+        && misses == 0
+        && bypasses == 0
+        && disqualifications == 0
+    {
+        return None;
+    }
+
+    let total_hits = local_hits.saturating_add(remote_hits);
+    let tier1_hits = raw.tier1_hits.min(total_hits);
+    let tier2_hits = raw.tier2_hits.min(total_hits.saturating_sub(tier1_hits));
+
+    Some(StoredBuildScriptSummary {
+        local_hits,
+        remote_hits,
+        inline_fast_path_hits,
+        misses,
+        published,
+        bypasses,
+        disqualifications,
+        tier1_hits,
+        tier2_hits,
+        disqualification_reasons: sanitize_count_map(
+            &raw.disqualification_reasons,
+            MAX_COUNT_MAP_KEYS,
+        ),
+        bypass_reasons: sanitize_count_map(&raw.bypass_reasons, MAX_COUNT_MAP_KEYS),
+    })
+}
+
+fn synthesize_build_script_summary(
+    events: &[BuildScriptEventProto],
+) -> Option<StoredBuildScriptSummary> {
+    let mut local_hits = 0u32;
+    let mut remote_hits = 0u32;
+    let mut misses = 0u32;
+    let mut published = 0u32;
+    let mut bypasses = 0u32;
+    let mut disqualifications = 0u32;
+    let mut tier1_hits = 0u32;
+    let mut tier2_hits = 0u32;
+    let mut raw_disqualification_reasons: HashMap<String, u32> = HashMap::new();
+    let mut raw_bypass_reasons: HashMap<String, u32> = HashMap::new();
+
+    for ev in events {
+        let outcome = normalize_build_script_outcome(ev.outcome);
+        let tier = normalize_build_script_tier(ev.tier);
+        let is_hit = match BuildScriptOutcomeProto::try_from(outcome) {
+            Ok(BuildScriptOutcomeProto::BuildScriptOutcomeLocalHit) => {
+                local_hits = local_hits.saturating_add(1);
+                true
+            }
+            Ok(BuildScriptOutcomeProto::BuildScriptOutcomeRemoteHit) => {
+                remote_hits = remote_hits.saturating_add(1);
+                true
+            }
+            Ok(BuildScriptOutcomeProto::BuildScriptOutcomeMiss) => {
+                misses = misses.saturating_add(1);
+                false
+            }
+            Ok(BuildScriptOutcomeProto::BuildScriptOutcomePublished) => {
+                misses = misses.saturating_add(1);
+                published = published.saturating_add(1);
+                false
+            }
+            Ok(BuildScriptOutcomeProto::BuildScriptOutcomeBypass) => {
+                bypasses = bypasses.saturating_add(1);
+                let reason = scrub_secrets_and_paths(&ev.reason_code, &[], MAX_REASON_STR_BYTES);
+                if !reason.is_empty() {
+                    let entry = raw_bypass_reasons.entry(reason).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+                false
+            }
+            Ok(BuildScriptOutcomeProto::BuildScriptOutcomeDisqualified) => {
+                disqualifications = disqualifications.saturating_add(1);
+                let reason = scrub_secrets_and_paths(&ev.reason_code, &[], MAX_REASON_STR_BYTES);
+                if !reason.is_empty() {
+                    let entry = raw_disqualification_reasons.entry(reason).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+                false
+            }
+            Ok(BuildScriptOutcomeProto::BuildScriptOutcomeUnspecified) | Err(_) => false,
+        };
+        if is_hit {
+            if tier == BuildScriptTier::Tier1Portable as i32 {
+                tier1_hits = tier1_hits.saturating_add(1);
+            } else if tier == BuildScriptTier::Tier2Observed as i32 {
+                tier2_hits = tier2_hits.saturating_add(1);
+            }
+        }
+    }
+
+    if local_hits == 0
+        && remote_hits == 0
+        && misses == 0
+        && bypasses == 0
+        && disqualifications == 0
+    {
+        return None;
+    }
+
+    Some(StoredBuildScriptSummary {
+        local_hits,
+        remote_hits,
+        inline_fast_path_hits: 0,
+        misses,
+        published,
+        bypasses,
+        disqualifications,
+        tier1_hits,
+        tier2_hits,
+        disqualification_reasons: sanitize_count_map(
+            &raw_disqualification_reasons,
+            MAX_COUNT_MAP_KEYS,
+        ),
+        bypass_reasons: sanitize_count_map(&raw_bypass_reasons, MAX_COUNT_MAP_KEYS),
+    })
+}
+
+fn stored_summary_to_proto(s: StoredBuildScriptSummary) -> BuildScriptSummaryProto {
+    BuildScriptSummaryProto {
+        local_hits: s.local_hits,
+        remote_hits: s.remote_hits,
+        inline_fast_path_hits: s.inline_fast_path_hits,
+        misses: s.misses,
+        published: s.published,
+        bypasses: s.bypasses,
+        disqualifications: s.disqualifications,
+        tier1_hits: s.tier1_hits,
+        tier2_hits: s.tier2_hits,
+        disqualification_reasons: s.disqualification_reasons,
+        bypass_reasons: s.bypass_reasons,
+    }
+}
+
 fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BuildSummaryProto> {
     let build_id: String = row.get(0)?;
     let tenant_id: String = row.get(1)?;
@@ -478,10 +702,18 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BuildSummaryPro
     let offload_category_counts_json: String = row.get(15)?;
     let fallback_reason_counts_json: String = row.get(16)?;
     let client_version: String = row.get(17)?;
+    let build_script_summary_json: String = row.get(18)?;
     let offload_category_counts: HashMap<String, u32> =
         serde_json::from_str(&offload_category_counts_json).unwrap_or_default();
     let fallback_reason_counts: HashMap<String, u32> =
         serde_json::from_str(&fallback_reason_counts_json).unwrap_or_default();
+    let build_script_summary = if build_script_summary_json.trim().is_empty() {
+        None
+    } else {
+        serde_json::from_str::<StoredBuildScriptSummary>(&build_script_summary_json)
+            .ok()
+            .map(stored_summary_to_proto)
+    };
 
     Ok(BuildSummaryProto {
         build_id,
@@ -502,6 +734,7 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BuildSummaryPro
         offload_category_counts,
         fallback_reason_counts,
         client_version,
+        build_script_summary,
     })
 }
 
@@ -770,6 +1003,60 @@ impl BuildStore {
                 download_bytes: span.download_bytes.min(MAX_THIN_TARGET_BYTES_SKIPPED),
             });
         }
+        let bounded_bs_in = &req.build_script_events[..req.build_script_events.len().min(4096)];
+        for ev in bounded_bs_in {
+            let crate_name = scrub_secrets_and_paths(&ev.crate_name, &[], MAX_METADATA_STR_BYTES);
+            let normalized_name = crate_name.trim().to_ascii_lowercase();
+            if !normalized_name.is_empty() {
+                crate_names.insert(normalized_name);
+            }
+        }
+        let stored_bs_summary = req
+            .build_script_summary
+            .as_ref()
+            .and_then(sanitize_build_script_summary)
+            .or_else(|| synthesize_build_script_summary(bounded_bs_in));
+        let selected_bs_indices = crate::telemetry::select_priority_build_script_event_indices(
+            bounded_bs_in,
+            MAX_BUILD_SCRIPT_EVENTS,
+            |e| normalize_build_script_outcome(e.outcome),
+            |e| e.duration_ms.min(MAX_BUILD_WALL_MS),
+            |e| e.crate_name.as_str(),
+        );
+        let stored_bs_events: Vec<StoredBuildScriptEvent> = selected_bs_indices
+            .into_iter()
+            .map(|idx| {
+                let ev = &bounded_bs_in[idx];
+                StoredBuildScriptEvent {
+                    crate_name: scrub_secrets_and_paths(
+                        &ev.crate_name,
+                        &[],
+                        MAX_METADATA_STR_BYTES,
+                    ),
+                    crate_version: scrub_secrets_and_paths(
+                        &ev.crate_version,
+                        &[],
+                        MAX_CRATE_VERSION_BYTES,
+                    ),
+                    tier: normalize_build_script_tier(ev.tier),
+                    outcome: normalize_build_script_outcome(ev.outcome),
+                    reason_code: scrub_secrets_and_paths(
+                        &ev.reason_code,
+                        &[],
+                        MAX_REASON_STR_BYTES,
+                    ),
+                    duration_ms: ev.duration_ms.min(MAX_BUILD_WALL_MS),
+                }
+            })
+            .collect();
+        let build_script_summary_json = match stored_bs_summary {
+            Some(ref summary) => serde_json::to_string(summary)
+                .context("failed to serialize build_script_summary")?,
+            None => String::new(),
+        };
+        let build_script_events_json = serde_json::to_string(&stored_bs_events)
+            .context("failed to serialize build_script_events")?;
+
         let crate_names_index = crate_names.into_iter().collect::<Vec<_>>().join(" ");
         let spans_json =
             serde_json::to_string(&stored_spans).context("failed to serialize build spans")?;
@@ -801,8 +1088,10 @@ impl BuildStore {
                 created_at_unix_secs,
                 offload_category_counts_json,
                 fallback_reason_counts_json,
-                client_version
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                client_version,
+                build_script_summary_json,
+                build_script_events_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 tenant_id,
                 build_id,
@@ -825,6 +1114,8 @@ impl BuildStore {
                 offload_category_counts_json,
                 fallback_reason_counts_json,
                 client_version,
+                build_script_summary_json,
+                build_script_events_json,
             ],
         )?;
 
@@ -941,7 +1232,8 @@ impl BuildStore {
                 peak_cores,
                 offload_category_counts_json,
                 fallback_reason_counts_json,
-                client_version
+                client_version,
+                build_script_summary_json
              FROM builds
              WHERE tenant_id = ?1
                AND (?2 IS NULL OR started_at_unix_ms >= ?2)
@@ -1098,12 +1390,12 @@ impl BuildStore {
         Ok(paginate_builds(builds, effective_limit, aggregates))
     }
 
-    /// Returns the full build summary and waterfall spans strictly scoped to `(tenant_id, build_id)`.
+    /// Returns the full build summary, waterfall spans, and build-script events strictly scoped to `(tenant_id, build_id)`.
     pub fn get_build(
         &self,
         tenant_id: &str,
         build_id: &str,
-    ) -> anyhow::Result<Option<(BuildSummaryProto, Vec<CrateSpanProto>)>> {
+    ) -> anyhow::Result<Option<BuildDetail>> {
         let conn = self
             .db
             .lock()
@@ -1130,15 +1422,23 @@ impl BuildStore {
                     offload_category_counts_json,
                     fallback_reason_counts_json,
                     client_version,
-                    spans_json
+                    build_script_summary_json,
+                    spans_json,
+                    build_script_events_json
                  FROM builds
                  WHERE tenant_id = ?1 AND build_id = ?2",
                 params![tenant_id, build_id],
-                |row| Ok((summary_from_row(row)?, row.get::<_, String>(18)?)),
+                |row| {
+                    Ok((
+                        summary_from_row(row)?,
+                        row.get::<_, String>(19)?,
+                        row.get::<_, String>(20)?,
+                    ))
+                },
             )
             .optional()?;
 
-        let Some((summary, spans_json)) = row else {
+        let Some((summary, spans_json, build_script_events_json)) = row else {
             return Ok(None);
         };
 
@@ -1169,7 +1469,30 @@ impl BuildStore {
             })
             .collect();
 
-        Ok(Some((summary, spans)))
+        let stored_bs_events: Vec<StoredBuildScriptEvent> =
+            if build_script_events_json.trim().is_empty() {
+                Vec::new()
+            } else {
+                serde_json::from_str(&build_script_events_json)
+                    .context("failed to deserialize build_script_events_json")?
+            };
+        let build_script_events = stored_bs_events
+            .into_iter()
+            .map(|ev| BuildScriptEventProto {
+                crate_name: ev.crate_name,
+                crate_version: ev.crate_version,
+                tier: normalize_build_script_tier(ev.tier),
+                outcome: normalize_build_script_outcome(ev.outcome),
+                reason_code: ev.reason_code,
+                duration_ms: ev.duration_ms,
+            })
+            .collect();
+
+        Ok(Some(BuildDetail {
+            summary,
+            spans,
+            build_script_events,
+        }))
     }
 
     /// Deletes build records older than `BUILD_RETENTION_SECS` relative to `now_unix_secs`.
@@ -1230,6 +1553,8 @@ mod tests {
             offload_category_counts: std::collections::HashMap::new(),
             fallback_reason_counts: std::collections::HashMap::new(),
             client_version: String::new(),
+            build_script_summary: None,
+            build_script_events: Vec::new(),
         }
     }
 
@@ -1263,7 +1588,7 @@ mod tests {
         clamp_req.cache_hits = 999; // clamped to total_crates (5)
         clamp_req.peak_cores = 100_000; // clamped to 65_536
         let clamp_id = mem.record_build("clamp_tenant", clamp_req).unwrap();
-        let (clamp_sum, _) = mem.get_build("clamp_tenant", &clamp_id).unwrap().unwrap();
+        let clamp_sum = mem.get_build("clamp_tenant", &clamp_id).unwrap().unwrap().summary;
         assert_eq!(clamp_sum.cache_hits, 5);
         assert_eq!(clamp_sum.peak_cores, 65_536);
 
@@ -1339,7 +1664,8 @@ mod tests {
         assert!(store.get_build("acme", &id_globex).unwrap().is_none());
 
         // GetBuild returns scrubbed & normalized fields.
-        let (sum1, spans1) = store.get_build("acme", &id1).unwrap().unwrap();
+        let detail1 = store.get_build("acme", &id1).unwrap().unwrap();
+        let (sum1, spans1) = (detail1.summary, detail1.spans);
         assert_eq!(sum1.tenant_id, "acme");
         assert_eq!(sum1.branch, "feat/[REDACTED]");
         assert_eq!(sum1.source, 0);
@@ -1352,7 +1678,7 @@ mod tests {
         assert_eq!(spans1[0].outcome, 0);
         assert_eq!(spans1[0].stderr_snippet, "Authorization: Bearer [REDACTED]");
 
-        let (_, spans2) = store.get_build("acme", &id2).unwrap().unwrap();
+        let spans2 = store.get_build("acme", &id2).unwrap().unwrap().spans;
         assert_eq!(spans2[0].stderr_snippet, "error: [REDACTED]");
 
         // ListBuilds ordering (newest first), aggregates, filters, and ESCAPE '\' LIKE search.
@@ -1596,7 +1922,7 @@ mod tests {
         });
 
         let build_id = store.record_build("acme", req).unwrap();
-        let (_summary, spans) = store.get_build("acme", &build_id).unwrap().unwrap();
+        let spans = store.get_build("acme", &build_id).unwrap().unwrap().spans;
         assert_eq!(spans.len(), MAX_BUILD_SPANS);
 
         let names: Vec<&str> = spans.iter().map(|s| s.crate_name.as_str()).collect();
@@ -1682,7 +2008,8 @@ mod tests {
         });
 
         let synth_id = store.record_build("acme", synth_req).unwrap();
-        let (synth_summary, synth_spans) = store.get_build("acme", &synth_id).unwrap().unwrap();
+        let synth_detail = store.get_build("acme", &synth_id).unwrap().unwrap();
+        let (synth_summary, synth_spans) = (synth_detail.summary, synth_detail.spans);
         assert_eq!(synth_spans.len(), MAX_BUILD_SPANS);
         assert_eq!(
             synth_summary.offload_category_counts.get("rust_rlib_remote"),
@@ -1738,7 +2065,7 @@ mod tests {
             download_bytes: 0,
         }];
         let c_id = store.record_build("acme", c_req).unwrap();
-        let (_, c_spans) = store.get_build("acme", &c_id).unwrap().unwrap();
+        let c_spans = store.get_build("acme", &c_id).unwrap().unwrap().spans;
         assert_eq!(c_spans[0].kind, CrateKindProto::CrateKindCObject as i32);
 
         // 2. Explicit count maps: scrubbing, colliding key sum, zero/empty drop, deterministic >32 cap.
@@ -1763,7 +2090,7 @@ mod tests {
             .fallback_reason_counts
             .insert("Authorization: Bearer secret_xyz".to_string(), 3);
         let cap_id = store.record_build("acme", cap_req).unwrap();
-        let (cap_summary, _) = store.get_build("acme", &cap_id).unwrap().unwrap();
+        let cap_summary = store.get_build("acme", &cap_id).unwrap().unwrap().summary;
         assert_eq!(cap_summary.offload_category_counts.len(), 32);
         assert_eq!(
             cap_summary.offload_category_counts.get("cat [REDACTED]"),
@@ -1847,10 +2174,11 @@ mod tests {
         }
 
         let migrated = BuildStore::open(&legacy_path).unwrap();
-        let (legacy_sum, legacy_spans) = migrated
+        let legacy_detail = migrated
             .get_build("legacy_tenant", "bld_old")
             .unwrap()
             .unwrap();
+        let (legacy_sum, legacy_spans) = (legacy_detail.summary, legacy_detail.spans);
         assert!(legacy_sum.offload_category_counts.is_empty());
         assert!(legacy_sum.fallback_reason_counts.is_empty());
         assert_eq!(legacy_sum.thin_target_bytes_skipped, 0);
@@ -2229,7 +2557,8 @@ mod tests {
         drop(store);
 
         let reopened = BuildStore::open(&db_path).unwrap();
-        let (summary, spans) = reopened.get_build("acme", &build_id).unwrap().unwrap();
+        let detail_doc = reopened.get_build("acme", &build_id).unwrap().unwrap();
+        let (summary, spans) = (detail_doc.summary, detail_doc.spans);
         assert_eq!(summary.command, "cargo test --doc --release");
         assert_eq!(summary.offload_category_counts.get("pure_rust"), Some(&515));
         assert_eq!(
@@ -2346,7 +2675,7 @@ mod tests {
         drop(store);
 
         let reopened = BuildStore::open(&db_path).unwrap();
-        let (_summary, spans) = reopened.get_build("acme", &build_id).unwrap().unwrap();
+        let spans = reopened.get_build("acme", &build_id).unwrap().unwrap().spans;
         assert_eq!(spans.len(), MAX_BUILD_SPANS);
 
         let fast_5_pos = spans
@@ -2416,7 +2745,7 @@ mod tests {
 
         // 2. BuildStore::open migrates the legacy table and defaults existing rows to "".
         let store = BuildStore::open(&db_path).unwrap();
-        let (legacy_summary, _) = store.get_build("acme", "bld_legacy").unwrap().unwrap();
+        let legacy_summary = store.get_build("acme", "bld_legacy").unwrap().unwrap().summary;
         assert_eq!(legacy_summary.client_version, "");
 
         // 3. Round-trip normalized, capped, and invalid client_version values.
@@ -2432,13 +2761,13 @@ mod tests {
         req_long.client_version = format!("0.3.6-{}", "x".repeat(40));
         let id_long = store.record_build("acme", req_long).unwrap();
 
-        let (got_norm, _) = store.get_build("acme", &id_norm).unwrap().unwrap();
+        let got_norm = store.get_build("acme", &id_norm).unwrap().unwrap().summary;
         assert_eq!(got_norm.client_version, "0.3.6-rc1");
 
-        let (got_invalid, _) = store.get_build("acme", &id_invalid).unwrap().unwrap();
+        let got_invalid = store.get_build("acme", &id_invalid).unwrap().unwrap().summary;
         assert_eq!(got_invalid.client_version, "");
 
-        let (got_long, _) = store.get_build("acme", &id_long).unwrap().unwrap();
+        let got_long = store.get_build("acme", &id_long).unwrap().unwrap().summary;
         assert_eq!(got_long.client_version.len(), 32);
         assert!(got_long.client_version.starts_with("0.3.6-"));
 
@@ -2669,10 +2998,11 @@ mod tests {
         }
 
         let store = BuildStore::open(&db_path).unwrap();
-        let (summary, _) = store
+        let summary = store
             .get_build("acme", "bld_legacy_bwob")
             .unwrap()
-            .expect("migrated row must still be readable");
+            .expect("migrated row must still be readable")
+            .summary;
         assert_eq!(summary.thin_target_bytes_skipped, 987_654);
 
         let page = store
@@ -2698,7 +3028,7 @@ mod tests {
         let new_id = reopened
             .record_build("acme", sample_req("org/new", 1_700_000_010_000))
             .unwrap();
-        let (new_sum, _) = reopened.get_build("acme", &new_id).unwrap().unwrap();
+        let new_sum = reopened.get_build("acme", &new_id).unwrap().unwrap().summary;
         assert_eq!(new_sum.thin_target_bytes_skipped, 2048);
     }
 
@@ -2752,7 +3082,7 @@ mod tests {
         ];
 
         let build_id = store.record_build("acme", req).unwrap();
-        let (_, spans) = store.get_build("acme", &build_id).unwrap().unwrap();
+        let spans = store.get_build("acme", &build_id).unwrap().unwrap().spans;
         assert_eq!(spans.len(), 2);
 
         assert_eq!(spans[0].upload_ms, 420);
@@ -2826,15 +3156,330 @@ mod tests {
             )
             .unwrap();
         }
-        let (_, spans) = store
+        let spans = store
             .get_build("acme", "bld_legacy_phases")
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .spans;
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].upload_ms, 0);
         assert_eq!(spans[0].queue_ms, 0);
         assert_eq!(spans[0].compile_ms, 0);
         assert_eq!(spans[0].download_ms, 0);
         assert_eq!(spans[0].download_bytes, 0);
+    }
+
+    #[test]
+    fn build_script_telemetry_roundtrips_clamps_scrubs_and_caps() {
+        let store = BuildStore::in_memory();
+        let mut req = sample_req("org/bs-telemetry", 1_700_000_080_000);
+
+        let mut disq_reasons = HashMap::new();
+        disq_reasons.insert("side_effect_outside_out_dir".to_string(), 2);
+        disq_reasons.insert("Bearer secret_tok_123".to_string(), 3);
+        disq_reasons.insert("zero_count".to_string(), 0);
+        disq_reasons.insert(String::new(), 5);
+        for i in 0..40u32 {
+            disq_reasons.insert(format!("r_{i:02}"), 1);
+        }
+
+        let mut bypass_reasons = HashMap::new();
+        bypass_reasons.insert("non_empty_out_dir".to_string(), 1);
+        bypass_reasons.insert("ghp_secret456".to_string(), 4);
+
+        req.build_script_summary = Some(BuildScriptSummaryProto {
+            local_hits: 3,
+            remote_hits: 2,
+            inline_fast_path_hits: 99, // clamped to remote_hits (2)
+            misses: 4,
+            published: 10, // clamped to misses (4)
+            bypasses: 5,
+            disqualifications: 2,
+            tier1_hits: 4,  // <= total_hits (5)
+            tier2_hits: 99, // clamped to total_hits - tier1_hits (1)
+            disqualification_reasons: disq_reasons,
+            bypass_reasons,
+        });
+
+        // 550 local hits + 3 high-priority events (Disqualified, Bypass, Published)
+        for i in 0..550u64 {
+            req.build_script_events.push(BuildScriptEventProto {
+                crate_name: format!("hit_crate_{i:03}"),
+                crate_version: "1.0.0".to_string(),
+                tier: BuildScriptTier::Tier1Portable as i32,
+                outcome: BuildScriptOutcomeProto::BuildScriptOutcomeLocalHit as i32,
+                reason_code: String::new(),
+                duration_ms: 10 + i,
+            });
+        }
+        req.build_script_events.push(BuildScriptEventProto {
+            crate_name: "dirty_sc_live_secret123".to_string(),
+            crate_version: format!("0.1.0-{}", "v".repeat(100)),
+            tier: 99, // unknown -> Unspecified (0)
+            outcome: BuildScriptOutcomeProto::BuildScriptOutcomeDisqualified as i32,
+            reason_code: "token Bearer super_secret_jwt".to_string(),
+            duration_ms: u64::MAX, // clamped to MAX_BUILD_WALL_MS
+        });
+        req.build_script_events.push(BuildScriptEventProto {
+            crate_name: "bypass_only_crate".to_string(),
+            crate_version: "2.3.4".to_string(),
+            tier: BuildScriptTier::Unspecified as i32,
+            outcome: BuildScriptOutcomeProto::BuildScriptOutcomeBypass as i32,
+            reason_code: "non_empty_out_dir".to_string(),
+            duration_ms: 25,
+        });
+        req.build_script_events.push(BuildScriptEventProto {
+            crate_name: "pub_crate".to_string(),
+            crate_version: "0.9.0".to_string(),
+            tier: BuildScriptTier::Tier2Observed as i32,
+            outcome: BuildScriptOutcomeProto::BuildScriptOutcomePublished as i32,
+            reason_code: String::new(),
+            duration_ms: 400,
+        });
+
+        let build_id = store.record_build("acme", req).unwrap();
+
+        // ListBuilds returns the sanitized & clamped summary.
+        let listed = store
+            .list_builds("acme", 10, None, None, None, None, None)
+            .unwrap()
+            .builds;
+        assert_eq!(listed.len(), 1);
+        let list_bs = listed[0]
+            .build_script_summary
+            .as_ref()
+            .expect("build_script_summary must be present in ListBuilds");
+        assert_eq!(list_bs.local_hits, 3);
+        assert_eq!(list_bs.remote_hits, 2);
+        assert_eq!(list_bs.inline_fast_path_hits, 2);
+        assert_eq!(list_bs.misses, 4);
+        assert_eq!(list_bs.published, 4);
+        assert_eq!(list_bs.bypasses, 5);
+        assert_eq!(list_bs.disqualifications, 2);
+        assert_eq!(list_bs.tier1_hits, 4);
+        assert_eq!(list_bs.tier2_hits, 1);
+        assert_eq!(list_bs.disqualification_reasons.len(), 32);
+        assert_eq!(
+            list_bs
+                .disqualification_reasons
+                .get("Bearer [REDACTED]"),
+            Some(&3)
+        );
+        assert!(!list_bs.disqualification_reasons.contains_key("zero_count"));
+        assert!(!list_bs.disqualification_reasons.contains_key(""));
+        assert_eq!(list_bs.bypass_reasons.get("[REDACTED]"), Some(&4));
+
+        // GetBuild returns matching summary and priority-ordered, scrubbed, capped events.
+        let detail = store.get_build("acme", &build_id).unwrap().unwrap();
+        assert_eq!(detail.summary.build_script_summary.as_ref(), Some(list_bs));
+        assert_eq!(detail.build_script_events.len(), MAX_BUILD_SCRIPT_EVENTS);
+
+        // Priority order: Disqualified/Bypass (bucket 0), Published (bucket 1), LocalHit (bucket 2).
+        assert_eq!(
+            detail.build_script_events[0].crate_name,
+            "dirty_[REDACTED]"
+        );
+        assert_eq!(
+            detail.build_script_events[0].crate_version.len(),
+            MAX_CRATE_VERSION_BYTES
+        );
+        assert_eq!(
+            detail.build_script_events[0].tier,
+            BuildScriptTier::Unspecified as i32
+        );
+        assert_eq!(
+            detail.build_script_events[0].outcome,
+            BuildScriptOutcomeProto::BuildScriptOutcomeDisqualified as i32
+        );
+        assert_eq!(
+            detail.build_script_events[0].reason_code,
+            "token Bearer [REDACTED]"
+        );
+        assert_eq!(detail.build_script_events[0].duration_ms, MAX_BUILD_WALL_MS);
+
+        assert_eq!(detail.build_script_events[1].crate_name, "bypass_only_crate");
+        assert_eq!(
+            detail.build_script_events[1].outcome,
+            BuildScriptOutcomeProto::BuildScriptOutcomeBypass as i32
+        );
+
+        assert_eq!(detail.build_script_events[2].crate_name, "pub_crate");
+        assert_eq!(
+            detail.build_script_events[2].outcome,
+            BuildScriptOutcomeProto::BuildScriptOutcomePublished as i32
+        );
+
+        // Search via crate_names_index finds a build-script-only crate name.
+        let search_hits = store
+            .list_builds("acme", 10, None, None, None, Some("bypass_only_crate"), None)
+            .unwrap()
+            .builds;
+        assert_eq!(search_hits.len(), 1);
+        assert_eq!(search_hits[0].build_id, build_id);
+    }
+
+    #[test]
+    fn build_script_telemetry_synthesizes_summary_when_omitted_and_omits_when_empty() {
+        let store = BuildStore::in_memory();
+
+        // 1. Omitted summary with events -> synthesized summary.
+        let mut req_events_only = sample_req("org/synth-bs", 1_700_000_090_000);
+        req_events_only.build_script_summary = None;
+        req_events_only.build_script_events = vec![
+            BuildScriptEventProto {
+                crate_name: "a".to_string(),
+                crate_version: "1.0.0".to_string(),
+                tier: BuildScriptTier::Tier1Portable as i32,
+                outcome: BuildScriptOutcomeProto::BuildScriptOutcomeLocalHit as i32,
+                reason_code: String::new(),
+                duration_ms: 5,
+            },
+            BuildScriptEventProto {
+                crate_name: "b".to_string(),
+                crate_version: "1.0.0".to_string(),
+                tier: BuildScriptTier::Tier2Observed as i32,
+                outcome: BuildScriptOutcomeProto::BuildScriptOutcomeRemoteHit as i32,
+                reason_code: String::new(),
+                duration_ms: 15,
+            },
+            BuildScriptEventProto {
+                crate_name: "c".to_string(),
+                crate_version: "1.0.0".to_string(),
+                tier: BuildScriptTier::Tier1Portable as i32,
+                outcome: BuildScriptOutcomeProto::BuildScriptOutcomePublished as i32,
+                reason_code: String::new(),
+                duration_ms: 50,
+            },
+            BuildScriptEventProto {
+                crate_name: "d".to_string(),
+                crate_version: "1.0.0".to_string(),
+                tier: BuildScriptTier::Unspecified as i32,
+                outcome: BuildScriptOutcomeProto::BuildScriptOutcomeMiss as i32,
+                reason_code: String::new(),
+                duration_ms: 40,
+            },
+            BuildScriptEventProto {
+                crate_name: "e".to_string(),
+                crate_version: "1.0.0".to_string(),
+                tier: BuildScriptTier::Unspecified as i32,
+                outcome: BuildScriptOutcomeProto::BuildScriptOutcomeBypass as i32,
+                reason_code: "non_empty_out_dir".to_string(),
+                duration_ms: 12,
+            },
+            BuildScriptEventProto {
+                crate_name: "f".to_string(),
+                crate_version: "1.0.0".to_string(),
+                tier: BuildScriptTier::Unspecified as i32,
+                outcome: BuildScriptOutcomeProto::BuildScriptOutcomeDisqualified as i32,
+                reason_code: "ghp_secret123".to_string(),
+                duration_ms: 20,
+            },
+        ];
+
+        let synth_id = store.record_build("acme", req_events_only).unwrap();
+        let synth_detail = store.get_build("acme", &synth_id).unwrap().unwrap();
+        let synth = synth_detail
+            .summary
+            .build_script_summary
+            .expect("summary should be synthesized from events");
+        assert_eq!(synth.local_hits, 1);
+        assert_eq!(synth.remote_hits, 1);
+        assert_eq!(synth.inline_fast_path_hits, 0);
+        assert_eq!(synth.misses, 2); // 1 Miss + 1 Published
+        assert_eq!(synth.published, 1);
+        assert_eq!(synth.bypasses, 1);
+        assert_eq!(synth.disqualifications, 1);
+        assert_eq!(synth.tier1_hits, 1);
+        assert_eq!(synth.tier2_hits, 1);
+        assert_eq!(synth.bypass_reasons.get("non_empty_out_dir"), Some(&1));
+        assert_eq!(synth.disqualification_reasons.get("[REDACTED]"), Some(&1));
+
+        // 2. Explicit all-zero summary and no events -> omitted (None).
+        let mut req_zero = sample_req("org/zero-bs", 1_700_000_091_000);
+        req_zero.build_script_summary = Some(BuildScriptSummaryProto::default());
+        req_zero.build_script_events.clear();
+        let zero_id = store.record_build("acme", req_zero).unwrap();
+        let zero_detail = store.get_build("acme", &zero_id).unwrap().unwrap();
+        assert!(zero_detail.summary.build_script_summary.is_none());
+        assert!(zero_detail.build_script_events.is_empty());
+    }
+
+    #[test]
+    fn build_script_telemetry_migrates_legacy_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_no_bs_cols.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE builds (
+                    tenant_id TEXT NOT NULL,
+                    build_id TEXT NOT NULL,
+                    repo TEXT NOT NULL,
+                    branch TEXT NOT NULL,
+                    commit_sha TEXT NOT NULL,
+                    command TEXT NOT NULL,
+                    source INTEGER NOT NULL,
+                    status INTEGER NOT NULL,
+                    started_at_unix_ms INTEGER NOT NULL,
+                    wall_ms INTEGER NOT NULL,
+                    estimated_local_ms INTEGER NOT NULL,
+                    cache_hits INTEGER NOT NULL,
+                    total_crates INTEGER NOT NULL,
+                    thin_target_bytes_skipped INTEGER NOT NULL,
+                    peak_cores INTEGER NOT NULL,
+                    crate_names_index TEXT NOT NULL,
+                    spans_json TEXT NOT NULL,
+                    offload_category_counts_json TEXT NOT NULL DEFAULT '{}',
+                    fallback_reason_counts_json TEXT NOT NULL DEFAULT '{}',
+                    client_version TEXT NOT NULL DEFAULT '',
+                    created_at_unix_secs INTEGER NOT NULL,
+                    PRIMARY KEY (tenant_id, build_id)
+                );
+                INSERT INTO builds (
+                    tenant_id, build_id, repo, branch, commit_sha, command,
+                    source, status, started_at_unix_ms, wall_ms, estimated_local_ms,
+                    cache_hits, total_crates, thin_target_bytes_skipped, peak_cores,
+                    crate_names_index, spans_json, created_at_unix_secs
+                ) VALUES (
+                    'acme', 'bld_pre_bs', 'org/app', 'main', 'abc123', 'cargo build',
+                    1, 1, 1700000000000, 100, 300,
+                    1, 1, 0, 4,
+                    'alpha', '[]', 1700000000
+                );",
+            )
+            .unwrap();
+        }
+
+        let store = BuildStore::open(&db_path).unwrap();
+        let legacy_detail = store.get_build("acme", "bld_pre_bs").unwrap().unwrap();
+        assert!(legacy_detail.summary.build_script_summary.is_none());
+        assert!(legacy_detail.build_script_events.is_empty());
+
+        let mut req = sample_req("org/new-bs", 1_700_000_095_000);
+        req.build_script_summary = Some(BuildScriptSummaryProto {
+            local_hits: 2,
+            tier1_hits: 2,
+            ..Default::default()
+        });
+        req.build_script_events = vec![BuildScriptEventProto {
+            crate_name: "openssl-sys".to_string(),
+            crate_version: "0.9.102".to_string(),
+            tier: BuildScriptTier::Tier1Portable as i32,
+            outcome: BuildScriptOutcomeProto::BuildScriptOutcomeLocalHit as i32,
+            reason_code: String::new(),
+            duration_ms: 8,
+        }];
+        let new_id = store.record_build("acme", req).unwrap();
+        let new_detail = store.get_build("acme", &new_id).unwrap().unwrap();
+        assert_eq!(
+            new_detail
+                .summary
+                .build_script_summary
+                .as_ref()
+                .map(|s| s.local_hits),
+            Some(2)
+        );
+        assert_eq!(new_detail.build_script_events.len(), 1);
+        assert_eq!(new_detail.build_script_events[0].crate_name, "openssl-sys");
     }
 }
