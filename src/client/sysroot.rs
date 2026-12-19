@@ -637,6 +637,7 @@ fn validate_single_filename(name: &str, label: &str) -> anyhow::Result<()> {
             && name != "."
             && name != ".."
             && !name.contains('/')
+            && !name.contains('\\')
             && !name.contains('\0')
             && !name.contains('"')
             && !name.chars().any(char::is_control),
@@ -823,7 +824,7 @@ fn rel_path_to_unix_string(rel_path: &Path) -> Option<String> {
 
 /// Probes the local host and synthesizes both the packed `BaseSysrootBundle`
 /// and its reusable `BaseSysrootCacheData`.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn build_client_base_sysroot_with_data(
     target_triple: &str,
 ) -> anyhow::Result<BaseSysrootCacheData> {
@@ -832,7 +833,7 @@ pub fn build_client_base_sysroot_with_data(
         "invalid target_triple: {target_triple:?}"
     );
     Err(anyhow::anyhow!(
-        "client virtual sysroot is only supported on Linux glibc and Apple Silicon macOS hosts"
+        "client virtual sysroot is only supported on Linux glibc, Apple Silicon macOS, and Windows MSVC hosts"
     ))
 }
 
@@ -872,6 +873,19 @@ pub fn build_client_base_sysroot_with_data(
     darwin::build_macos_host_base_sysroot_with_data(target_triple)
 }
 
+/// Probes the local Windows MSVC/SDK installation and synthesizes both the packed
+/// `BaseSysrootBundle` and its reusable `BaseSysrootCacheData`.
+#[cfg(target_os = "windows")]
+pub fn build_client_base_sysroot_with_data(
+    target_triple: &str,
+) -> anyhow::Result<BaseSysrootCacheData> {
+    anyhow::ensure!(
+        crate::toolchain::validate_toolchain_spec(target_triple),
+        "invalid target_triple: {target_triple:?}"
+    );
+    windows_msvc::build_windows_host_base_sysroot_with_data(target_triple)
+}
+
 /// Probes the local host and synthesizes a deterministic, job-path-independent
 /// Client Base Sysroot `TreeBundle`.
 pub fn build_client_base_sysroot(target_triple: &str) -> anyhow::Result<BaseSysrootBundle> {
@@ -906,22 +920,23 @@ pub fn build_augmented_sysroot(
             stub_cache,
             &darwin::default_tapi_stubify,
         ),
-        SysrootFlavor::WindowsMsvc => Err(ExternalSysrootError::Other(
-            "Windows MSVC augmented sysroot bundling not yet wired (W2b)".to_string(),
-        )),
+        SysrootFlavor::WindowsMsvc => {
+            let _ = stub_cache;
+            windows_msvc::build_augmented_sysroot_windows_msvc(base, req)
+        }
     }
 }
 
 /// Scans an in-target `-L native=<dir>` directory for shared objects / `.dylib`s and
 /// synthesizes minimal interface stubs + relative symlinks to mount in `native/<idx>/`
 /// alongside `.a` archives.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn collect_in_target_native_so_entries(
     _dir: &Path,
     _stub_cache: &mut ElfStubCache,
 ) -> anyhow::Result<Vec<InTargetNativeEntry>> {
     Err(anyhow::anyhow!(
-        "client virtual sysroot is only supported on Linux glibc and Apple Silicon macOS hosts"
+        "client virtual sysroot is only supported on Linux glibc, Apple Silicon macOS, and Windows MSVC hosts"
     ))
 }
 
@@ -948,6 +963,16 @@ pub fn collect_in_target_native_so_entries(
         stub_cache,
         &darwin::default_tapi_stubify,
     )
+}
+
+#[cfg(target_os = "windows")]
+pub fn collect_in_target_native_so_entries(
+    _dir: &Path,
+    _stub_cache: &mut ElfStubCache,
+) -> anyhow::Result<Vec<InTargetNativeEntry>> {
+    // Windows in-target `-L native=` directories hold `.lib`/`.a` archives already
+    // collected by `collect.rs`; no ELF/Mach-O interface stub generation is needed.
+    Ok(Vec::new())
 }
 
 #[cfg(target_os = "linux")]
@@ -3963,6 +3988,1311 @@ pub mod darwin {
     }
 }
 
+pub mod windows_msvc {
+    use std::collections::{BTreeSet, HashMap, HashSet};
+    use std::fs;
+    use std::path::{Component, Path, PathBuf};
+
+    use anyhow::Context;
+
+    use super::{
+        AugmentedSysrootRequest, BaseSysrootBundle, BaseSysrootCacheData, ExternalLibKind,
+        ExternalLibRequest, ExternalSysrootError, MAX_SYSROOT_EXT_DIRS,
+        MAX_SYSROOT_METADATA_BYTES, SYSROOT_METADATA_VERSION, StaticBudget, SysrootFlavor,
+        SysrootMetadata, deduplicate_entries, file_starts_with_ar_magic, read_magic_prefix,
+        validate_single_filename, validate_static_archive, validate_sysroot_metadata,
+        validate_windows_dotted_version,
+    };
+    use crate::client::classify::lexical_normalize;
+    use crate::tree_bundle::{
+        MAX_TREE_BUNDLE_ENTRIES, MAX_TREE_BUNDLE_EXTRACT_BYTES, TreeEntry, TreeEntryKind,
+        encode_tree_bundle,
+    };
+
+    /// Discovered local Visual Studio MSVC toolset and Windows 10/11 SDK directory layout.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct WindowsMsvcToolchainPaths {
+        pub vc_tools_dir: PathBuf,
+        pub msvc_version: String,
+        pub msvc_lib_x64: PathBuf,
+        pub msvc_bin_x64: PathBuf,
+        pub msvc_include_dir: PathBuf,
+        pub sdk_root: PathBuf,
+        pub sdk_version: String,
+        pub sdk_ucrt_lib_x64: PathBuf,
+        pub sdk_um_lib_x64: PathBuf,
+        pub sdk_include_dirs: Vec<PathBuf>,
+    }
+
+    /// Parses a 1-to-4 segment dotted numeric version string into `u64` segments for numeric
+    /// comparison, returning `None` if validation fails or any segment overflows `u64`.
+    pub fn parse_dotted_numeric_version(s: &str) -> Option<Vec<u64>> {
+        if validate_windows_dotted_version("version", s).is_err() {
+            return None;
+        }
+        s.split('.').map(|seg| seg.parse::<u64>().ok()).collect()
+    }
+
+    /// Finds a regular file (or symlink to a regular file) inside `dir` whose UTF-8 filename
+    /// matches `target_name` ASCII case-insensitively, choosing the lexicographically first match.
+    pub fn find_file_case_insensitive(dir: &Path, target_name: &str) -> Option<(String, PathBuf)> {
+        let read_dir = fs::read_dir(dir).ok()?;
+        let mut matches: Vec<(String, PathBuf)> = Vec::new();
+        for entry_res in read_dir {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let file_name_os = entry.file_name();
+            let Some(name) = file_name_os.to_str() else {
+                continue;
+            };
+            if !name.eq_ignore_ascii_case(target_name) {
+                continue;
+            }
+            let path = entry.path();
+            if fs::metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+                matches.push((name.to_string(), path));
+            }
+        }
+        matches.sort_by(|a, b| a.0.cmp(&b.0));
+        matches.into_iter().next()
+    }
+
+    /// Scans direct child directories of `vc_msvc_root` for the highest valid MSVC toolset
+    /// version containing `lib/x64/msvcrt.lib` (case-insensitive).
+    pub fn pick_highest_msvc_version_dir(vc_msvc_root: &Path) -> Option<(String, PathBuf)> {
+        let read_dir = fs::read_dir(vc_msvc_root).ok()?;
+        let mut best: Option<(Vec<u64>, String, PathBuf)> = None;
+        for entry_res in read_dir {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let path = entry.path();
+            if !fs::metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
+                continue;
+            }
+            let file_name_os = entry.file_name();
+            let Some(ver_str) = file_name_os.to_str() else {
+                continue;
+            };
+            let Some(parsed) = parse_dotted_numeric_version(ver_str) else {
+                continue;
+            };
+            let lib_x64 = path.join("lib").join("x64");
+            if find_file_case_insensitive(&lib_x64, "msvcrt.lib").is_none() {
+                continue;
+            }
+            let ver_owned = ver_str.to_string();
+            let replace = match &best {
+                None => true,
+                Some((best_parsed, best_ver, _)) => {
+                    (&parsed, &ver_owned) > (best_parsed, best_ver)
+                }
+            };
+            if replace {
+                best = Some((parsed, ver_owned, path));
+            }
+        }
+        best.map(|(_, ver, dir)| (ver, dir))
+    }
+
+    /// Scans direct child directories of `<kits_root>/Lib` for the highest valid Windows SDK
+    /// version containing both `ucrt/x64/ucrt.lib` and `um/x64/kernel32.lib`.
+    pub fn pick_highest_winsdk_version_dir(
+        kits_root: &Path,
+    ) -> Option<(String, PathBuf, PathBuf)> {
+        let lib_root = kits_root.join("Lib");
+        let read_dir = fs::read_dir(lib_root).ok()?;
+        let mut best: Option<(Vec<u64>, String, PathBuf, PathBuf)> = None;
+        for entry_res in read_dir {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let path = entry.path();
+            if !fs::metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
+                continue;
+            }
+            let file_name_os = entry.file_name();
+            let Some(ver_str) = file_name_os.to_str() else {
+                continue;
+            };
+            let Some(parsed) = parse_dotted_numeric_version(ver_str) else {
+                continue;
+            };
+            let ucrt_x64 = path.join("ucrt").join("x64");
+            let um_x64 = path.join("um").join("x64");
+            if find_file_case_insensitive(&ucrt_x64, "ucrt.lib").is_none()
+                || find_file_case_insensitive(&um_x64, "kernel32.lib").is_none()
+            {
+                continue;
+            }
+            let ver_owned = ver_str.to_string();
+            let replace = match &best {
+                None => true,
+                Some((best_parsed, best_ver, _, _)) => {
+                    (&parsed, &ver_owned) > (best_parsed, best_ver)
+                }
+            };
+            if replace {
+                best = Some((parsed, ver_owned, ucrt_x64, um_x64));
+            }
+        }
+        best.map(|(_, ver, ucrt, um)| (ver, ucrt, um))
+    }
+
+    fn normalize_path_key_ci(p: &Path) -> String {
+        lexical_normalize(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+    }
+
+    fn trim_version_hint(raw: &str) -> &str {
+        raw.trim_matches(|c: char| c.is_whitespace() || c == '/' || c == '\\')
+    }
+
+    /// Resolves `(msvc_version, vc_tools_dir)` from `VCToolsInstallDir`/`VCToolsVersion`,
+    /// `LIB` directories, and Visual Studio installation roots in priority order.
+    pub fn discover_msvc_from_hints(
+        vc_tools_install_dir: Option<&Path>,
+        vc_tools_version: Option<&str>,
+        lib_env_dirs: &[PathBuf],
+        vs_install_roots: &[PathBuf],
+    ) -> anyhow::Result<(String, PathBuf)> {
+        if let Some(raw_dir) = vc_tools_install_dir {
+            let dir = lexical_normalize(raw_dir);
+            if find_file_case_insensitive(&dir.join("lib").join("x64"), "msvcrt.lib").is_some() {
+                let ver_from_env = vc_tools_version
+                    .map(trim_version_hint)
+                    .filter(|v| parse_dotted_numeric_version(v).is_some())
+                    .map(str::to_string);
+                let ver_from_dir = dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|v| parse_dotted_numeric_version(v).is_some())
+                    .map(str::to_string);
+                if let Some(ver) = ver_from_env.or(ver_from_dir) {
+                    return Ok((ver, dir));
+                }
+            }
+        }
+
+        for raw_dir in lib_env_dirs {
+            let dir = lexical_normalize(raw_dir);
+            if find_file_case_insensitive(&dir, "msvcrt.lib").is_none() {
+                continue;
+            }
+            let comps: Vec<Component<'_>> = dir.components().collect();
+            let n = comps.len();
+            if n >= 4
+                && let (
+                    Component::Normal(msvc_os),
+                    Component::Normal(ver_os),
+                    Component::Normal(lib_os),
+                    Component::Normal(arch_os),
+                ) = (comps[n - 4], comps[n - 3], comps[n - 2], comps[n - 1])
+                && msvc_os.to_str().is_some_and(|s| s.eq_ignore_ascii_case("msvc"))
+                && lib_os.to_str().is_some_and(|s| s.eq_ignore_ascii_case("lib"))
+                && arch_os.to_str().is_some_and(|s| s.eq_ignore_ascii_case("x64"))
+                && let Some(ver) = ver_os
+                    .to_str()
+                    .filter(|v| parse_dotted_numeric_version(v).is_some())
+            {
+                let vc_tools_dir: PathBuf = comps[..n - 2].iter().collect();
+                if !vc_tools_dir.as_os_str().is_empty() {
+                    return Ok((ver.to_string(), vc_tools_dir));
+                }
+            }
+        }
+
+        let mut best: Option<(Vec<u64>, String, PathBuf)> = None;
+        for root in vs_install_roots {
+            let norm_root = lexical_normalize(root);
+            for candidate_msvc_root in [norm_root.join("VC").join("Tools").join("MSVC"), norm_root]
+            {
+                if let Some((ver, vc_tools_dir)) =
+                    pick_highest_msvc_version_dir(&candidate_msvc_root)
+                    && let Some(parsed) = parse_dotted_numeric_version(&ver)
+                {
+                    let replace = match &best {
+                        None => true,
+                        Some((best_parsed, best_ver, _)) => {
+                            (&parsed, &ver) > (best_parsed, best_ver)
+                        }
+                    };
+                    if replace {
+                        best = Some((parsed, ver, vc_tools_dir));
+                    }
+                }
+            }
+        }
+        if let Some((_, ver, vc_tools_dir)) = best {
+            return Ok((ver, vc_tools_dir));
+        }
+
+        anyhow::bail!(
+            "unable to locate MSVC x64 Build Tools (VC\\Tools\\MSVC\\<ver>\\lib\\x64\\msvcrt.lib); \
+             checked VCToolsInstallDir, LIB, and Visual Studio installation roots"
+        )
+    }
+
+    /// Resolves `(sdk_version, sdk_root, ucrt_lib_x64, um_lib_x64)` from
+    /// `WindowsSdkDir`/`WindowsSDKVersion`, `LIB` directories, and Windows Kits roots.
+    pub fn discover_winsdk_from_hints(
+        windows_sdk_dir: Option<&Path>,
+        windows_sdk_version: Option<&str>,
+        lib_env_dirs: &[PathBuf],
+        candidate_kits_roots: &[PathBuf],
+    ) -> anyhow::Result<(String, PathBuf, PathBuf, PathBuf)> {
+        if let Some(raw_root) = windows_sdk_dir {
+            let root = lexical_normalize(raw_root);
+            if let Some(ver) = windows_sdk_version
+                .map(trim_version_hint)
+                .filter(|v| parse_dotted_numeric_version(v).is_some())
+            {
+                let ucrt = root.join("Lib").join(ver).join("ucrt").join("x64");
+                let um = root.join("Lib").join(ver).join("um").join("x64");
+                if find_file_case_insensitive(&ucrt, "ucrt.lib").is_some()
+                    && find_file_case_insensitive(&um, "kernel32.lib").is_some()
+                {
+                    return Ok((ver.to_string(), root, ucrt, um));
+                }
+            }
+            if let Some((ver, ucrt, um)) = pick_highest_winsdk_version_dir(&root) {
+                return Ok((ver, root, ucrt, um));
+            }
+        }
+
+        struct PartialSdkPair {
+            sdk_root: PathBuf,
+            ucrt: Option<PathBuf>,
+            um: Option<PathBuf>,
+        }
+        let mut partial_pairs: HashMap<(String, String), PartialSdkPair> = HashMap::new();
+        for raw_dir in lib_env_dirs {
+            let dir = lexical_normalize(raw_dir);
+            let comps: Vec<Component<'_>> = dir.components().collect();
+            let n = comps.len();
+            if n < 5 {
+                continue;
+            }
+            let (
+                Component::Normal(lib_os),
+                Component::Normal(ver_os),
+                Component::Normal(sub_os),
+                Component::Normal(arch_os),
+            ) = (comps[n - 4], comps[n - 3], comps[n - 2], comps[n - 1])
+            else {
+                continue;
+            };
+            if !lib_os.to_str().is_some_and(|s| s.eq_ignore_ascii_case("lib"))
+                || !arch_os.to_str().is_some_and(|s| s.eq_ignore_ascii_case("x64"))
+            {
+                continue;
+            }
+            let Some(ver) = ver_os
+                .to_str()
+                .filter(|v| parse_dotted_numeric_version(v).is_some())
+            else {
+                continue;
+            };
+            let Some(sub) = sub_os.to_str() else {
+                continue;
+            };
+            let sdk_root: PathBuf = comps[..n - 4].iter().collect();
+            if sdk_root.as_os_str().is_empty() {
+                continue;
+            }
+
+            let is_ucrt = sub.eq_ignore_ascii_case("ucrt")
+                && find_file_case_insensitive(&dir, "ucrt.lib").is_some();
+            let is_um = sub.eq_ignore_ascii_case("um")
+                && find_file_case_insensitive(&dir, "kernel32.lib").is_some();
+            if !is_ucrt && !is_um {
+                continue;
+            }
+
+            let ver_owned = ver.to_string();
+            let key = (normalize_path_key_ci(&sdk_root), ver_owned.clone());
+            let entry = partial_pairs.entry(key).or_insert_with(|| PartialSdkPair {
+                sdk_root,
+                ucrt: None,
+                um: None,
+            });
+            if is_ucrt && entry.ucrt.is_none() {
+                entry.ucrt = Some(dir);
+            } else if is_um && entry.um.is_none() {
+                entry.um = Some(dir);
+            }
+            if let (Some(ucrt), Some(um)) = (&entry.ucrt, &entry.um) {
+                return Ok((
+                    ver_owned,
+                    entry.sdk_root.clone(),
+                    ucrt.clone(),
+                    um.clone(),
+                ));
+            }
+        }
+
+        let mut best: Option<(Vec<u64>, String, PathBuf, PathBuf, PathBuf)> = None;
+        for root in candidate_kits_roots {
+            let norm_root = lexical_normalize(root);
+            if let Some((ver, ucrt, um)) = pick_highest_winsdk_version_dir(&norm_root)
+                && let Some(parsed) = parse_dotted_numeric_version(&ver)
+            {
+                let replace = match &best {
+                    None => true,
+                    Some((best_parsed, best_ver, _, _, _)) => {
+                        (&parsed, &ver) > (best_parsed, best_ver)
+                    }
+                };
+                if replace {
+                    best = Some((parsed, ver, norm_root, ucrt, um));
+                }
+            }
+        }
+        if let Some((_, ver, sdk_root, ucrt, um)) = best {
+            return Ok((ver, sdk_root, ucrt, um));
+        }
+
+        anyhow::bail!(
+            "unable to locate Windows 10/11 SDK (Lib\\<ver>\\{{ucrt,um}}\\x64 with ucrt.lib and kernel32.lib); \
+             checked WindowsSdkDir, LIB, and Windows Kits roots"
+        )
+    }
+
+    /// Assembles full `WindowsMsvcToolchainPaths` including `bin/Hostx64/x64` and include paths.
+    pub fn assemble_windows_msvc_toolchain_paths(
+        msvc_version: String,
+        vc_tools_dir: PathBuf,
+        sdk_version: String,
+        sdk_root: PathBuf,
+        sdk_ucrt_lib_x64: PathBuf,
+        sdk_um_lib_x64: PathBuf,
+    ) -> WindowsMsvcToolchainPaths {
+        let msvc_lib_x64 = vc_tools_dir.join("lib").join("x64");
+        let msvc_bin_x64 = vc_tools_dir.join("bin").join("Hostx64").join("x64");
+        let msvc_include_dir = vc_tools_dir.join("include");
+        let sdk_include_base = sdk_root.join("Include").join(&sdk_version);
+        let sdk_include_dirs = ["ucrt", "shared", "um", "winrt", "cppwinrt"]
+            .into_iter()
+            .map(|sub| sdk_include_base.join(sub))
+            .filter(|dir| dir.is_dir())
+            .collect();
+        WindowsMsvcToolchainPaths {
+            vc_tools_dir,
+            msvc_version,
+            msvc_lib_x64,
+            msvc_bin_x64,
+            msvc_include_dir,
+            sdk_root,
+            sdk_version,
+            sdk_ucrt_lib_x64,
+            sdk_um_lib_x64,
+            sdk_include_dirs,
+        }
+    }
+
+    /// Returns `true` iff `filename` in `VC/Tools/MSVC/<ver>/lib/x64` should be included in the
+    /// sliced Windows MSVC base sysroot bundle (excluding sanitizers, static C++ stdlib, debug CRTs,
+    /// CLR, PGO, and AMP bloat).
+    pub fn should_include_msvc_sdk_lib(filename: &str) -> bool {
+        let lower = filename.to_ascii_lowercase();
+        if lower.len() <= 4 || !lower.ends_with(".lib") {
+            return false;
+        }
+        let s = &lower[..lower.len() - 4];
+        !(lower.starts_with("clang_rt.")
+            || s.starts_with("libcpmt")
+            || s.starts_with("libconcrt")
+            || s.starts_with("msvcmrt")
+            || s.starts_with("vccorlib")
+            || s.starts_with("vcamp")
+            || s.starts_with("vcasan")
+            || s.starts_with("libvcasan")
+            || s.starts_with("ptrustm")
+            || s.starts_with("sancov")
+            || s.starts_with("libsancov")
+            || s.starts_with("pgort")
+            || s.starts_with("pgobootrun")
+            || s == "stl_asan"
+            || matches!(
+                s,
+                "msvcrtd"
+                    | "msvcprtd"
+                    | "vcruntimed"
+                    | "libvcruntimed"
+                    | "libcmtd"
+                    | "concrtd"
+                    | "comsuppd"
+                    | "comsuppwd"
+                    | "libompd"
+                    | "vcompd"
+            ))
+    }
+
+    /// Returns `true` iff `filename` in `Lib/<ver>/ucrt/x64` should be included in the sliced
+    /// Windows MSVC base sysroot bundle (excluding static/debug UCRT archives).
+    pub fn should_include_ucrt_sdk_lib(filename: &str) -> bool {
+        let lower = filename.to_ascii_lowercase();
+        if lower.len() <= 4 || !lower.ends_with(".lib") {
+            return false;
+        }
+        let s = &lower[..lower.len() - 4];
+        !(s == "libucrt" || s == "libucrtd" || s == "ucrtd" || s.starts_with("ucrtd."))
+    }
+
+    /// Returns `true` iff `filename` in `Lib/<ver>/um/x64` should be included in the sliced
+    /// Windows MSVC base sysroot bundle (excluding giant NT stress-test libraries).
+    pub fn should_include_um_sdk_lib(filename: &str) -> bool {
+        let lower = filename.to_ascii_lowercase();
+        if lower.len() <= 4 || !lower.ends_with(".lib") {
+            return false;
+        }
+        let s = &lower[..lower.len() - 4];
+        !(s == "ntstc_msvcrt" || s == "ntstc_libcmt")
+    }
+
+    fn collect_windows_lib_dir(
+        dir: &Path,
+        bundle_prefix: &str,
+        required_file_ci: &str,
+        predicate: fn(&str) -> bool,
+        total_bytes: &mut u64,
+        entries: &mut Vec<TreeEntry>,
+    ) -> anyhow::Result<()> {
+        let read_dir = fs::read_dir(dir).with_context(|| {
+            format!("failed to read Windows SDK library directory {}", dir.display())
+        })?;
+        let mut candidates: Vec<(String, PathBuf, u64)> = Vec::new();
+        for entry_res in read_dir {
+            let entry = entry_res.with_context(|| {
+                format!("failed reading directory entry in {}", dir.display())
+            })?;
+            let file_name_os = entry.file_name();
+            let Some(name) = file_name_os.to_str() else {
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() || !predicate(name) {
+                continue;
+            }
+            validate_single_filename(name, "Windows SDK library")?;
+            candidates.push((name.to_string(), path, meta.len()));
+        }
+
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut seen_lower: HashSet<String> = HashSet::with_capacity(candidates.len());
+        let mut selected: Vec<(String, PathBuf, u64)> = Vec::with_capacity(candidates.len());
+        for (name, path, len) in candidates {
+            if seen_lower.insert(name.to_ascii_lowercase()) {
+                selected.push((name, path, len));
+            }
+        }
+
+        anyhow::ensure!(
+            seen_lower.contains(&required_file_ci.to_ascii_lowercase()),
+            "Windows SDK directory {} is missing required library {}",
+            dir.display(),
+            required_file_ci
+        );
+
+        for (name, path, file_len) in selected {
+            anyhow::ensure!(
+                entries.len() < MAX_TREE_BUNDLE_ENTRIES as usize,
+                "Windows MSVC base sysroot entry count exceeds max {MAX_TREE_BUNDLE_ENTRIES}"
+            );
+            let planned_total = total_bytes.checked_add(file_len).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Windows MSVC base sysroot total bytes overflows u64 at {}",
+                    path.display()
+                )
+            })?;
+            anyhow::ensure!(
+                planned_total <= MAX_TREE_BUNDLE_EXTRACT_BYTES,
+                "Windows MSVC base sysroot exceeds {} byte extract cap ({} bytes before reading {})",
+                MAX_TREE_BUNDLE_EXTRACT_BYTES,
+                planned_total,
+                path.display()
+            );
+
+            let data = fs::read(&path).with_context(|| {
+                format!("failed to read Windows SDK library {}", path.display())
+            })?;
+            let actual_total = total_bytes
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| anyhow::anyhow!("Windows MSVC base sysroot total bytes overflow"))?;
+            anyhow::ensure!(
+                actual_total <= MAX_TREE_BUNDLE_EXTRACT_BYTES,
+                "Windows MSVC base sysroot exceeds {} byte extract cap ({} bytes)",
+                MAX_TREE_BUNDLE_EXTRACT_BYTES,
+                actual_total
+            );
+            *total_bytes = actual_total;
+
+            validate_static_archive(&data, &path)?;
+            entries.push(TreeEntry {
+                rel_path: format!("{bundle_prefix}/{name}"),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data,
+                },
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Bundles a deterministic, `< 256 MiB` sliced `sysroot/sdk` + `sysroot/metadata.json` from
+    /// discovered local MSVC + Windows SDK directories.
+    pub fn build_windows_msvc_base_sysroot_from_dirs(
+        paths: &WindowsMsvcToolchainPaths,
+        target_triple: &str,
+    ) -> anyhow::Result<BaseSysrootCacheData> {
+        anyhow::ensure!(
+            target_triple == "x86_64-pc-windows-msvc",
+            "Windows MSVC base sysroot only supports x86_64-pc-windows-msvc, got {target_triple:?}"
+        );
+        validate_windows_dotted_version("msvc_version", &paths.msvc_version)?;
+        validate_windows_dotted_version("sdk_version", &paths.sdk_version)?;
+
+        let mut total_bytes: u64 = 0;
+        let mut entries: Vec<TreeEntry> = Vec::new();
+        collect_windows_lib_dir(
+            &paths.msvc_lib_x64,
+            "msvc/lib/x64",
+            "msvcrt.lib",
+            should_include_msvc_sdk_lib,
+            &mut total_bytes,
+            &mut entries,
+        )?;
+        collect_windows_lib_dir(
+            &paths.sdk_ucrt_lib_x64,
+            "ucrt/x64",
+            "ucrt.lib",
+            should_include_ucrt_sdk_lib,
+            &mut total_bytes,
+            &mut entries,
+        )?;
+        collect_windows_lib_dir(
+            &paths.sdk_um_lib_x64,
+            "um/x64",
+            "kernel32.lib",
+            should_include_um_sdk_lib,
+            &mut total_bytes,
+            &mut entries,
+        )?;
+
+        let mut deduped = deduplicate_entries(entries)?;
+        anyhow::ensure!(
+            deduped.len() <= MAX_TREE_BUNDLE_ENTRIES as usize,
+            "Windows MSVC base sysroot entry count {} exceeds max {MAX_TREE_BUNDLE_ENTRIES}",
+            deduped.len()
+        );
+
+        let sdk_bytes = encode_tree_bundle(&mut deduped)?;
+        let byte_len = sdk_bytes.len() as u64;
+        anyhow::ensure!(
+            byte_len <= MAX_TREE_BUNDLE_EXTRACT_BYTES,
+            "encoded Windows MSVC base sysroot ({byte_len} bytes) exceeds max {MAX_TREE_BUNDLE_EXTRACT_BYTES}"
+        );
+        let sdk_digest = blake3::hash(&sdk_bytes).to_hex().to_string();
+
+        let metadata = SysrootMetadata {
+            version: SYSROOT_METADATA_VERSION,
+            flavor: SysrootFlavor::WindowsMsvc,
+            target_triple: target_triple.to_string(),
+            client_glibc: None,
+            pt_interp: None,
+            has_pie_crt: false,
+            has_non_pie_crt: false,
+            sdk_version: Some(paths.sdk_version.clone()),
+            min_macos_version: None,
+            arch: Some("x64".to_string()),
+            ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
+            msvc_version: Some(paths.msvc_version.clone()),
+            sdk_lib_dirs: vec![
+                "sdk/msvc/lib/x64".to_string(),
+                "sdk/ucrt/x64".to_string(),
+                "sdk/um/x64".to_string(),
+            ],
+        };
+        validate_sysroot_metadata(&metadata)?;
+        let meta_bytes = serde_json::to_vec_pretty(&metadata)
+            .context("failed to serialize WindowsMsvc SysrootMetadata")?;
+        anyhow::ensure!(
+            meta_bytes.len() <= MAX_SYSROOT_METADATA_BYTES,
+            "serialized WindowsMsvc SysrootMetadata exceeds {MAX_SYSROOT_METADATA_BYTES} bytes"
+        );
+        let meta_digest = blake3::hash(&meta_bytes).to_hex().to_string();
+
+        Ok(BaseSysrootCacheData {
+            bundle: BaseSysrootBundle {
+                digest: sdk_digest,
+                bytes: sdk_bytes,
+                byte_len,
+                metadata,
+                metadata_digest: Some(meta_digest),
+                metadata_bytes: Some(meta_bytes),
+                ext_digest: None,
+                ext_bytes: None,
+                ext_byte_len: None,
+            },
+            entries: deduped,
+            cc_lib_dirs: vec![
+                paths.msvc_lib_x64.clone(),
+                paths.sdk_ucrt_lib_x64.clone(),
+                paths.sdk_um_lib_x64.clone(),
+            ],
+        })
+    }
+
+    fn capture_windows_msvc_lib(
+        path: &Path,
+        exact_name: &str,
+        primary_lld_name: Option<&str>,
+        dest_subdir: &str,
+        static_budget: &mut StaticBudget,
+        visited: &mut HashSet<(String, PathBuf, String)>,
+        entries: &mut Vec<TreeEntry>,
+    ) -> Result<(), ExternalSysrootError> {
+        validate_single_filename(exact_name, "library entry").map_err(|e| {
+            ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: e.to_string(),
+            }
+        })?;
+        let canonical =
+            fs::canonicalize(path).map_err(|e| ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: format!("failed to canonicalize library path: {e}"),
+            })?;
+
+        let visit_key = (
+            dest_subdir.to_string(),
+            canonical.clone(),
+            exact_name.to_ascii_lowercase(),
+        );
+        if visited.insert(visit_key) {
+            let meta = fs::metadata(&canonical).map_err(|e| {
+                ExternalSysrootError::InvalidLibrary {
+                    path: path.display().to_string(),
+                    reason: format!("failed to stat library: {e}"),
+                }
+            })?;
+            let (head_buf, head_len) =
+                read_magic_prefix(&canonical).map_err(|e| ExternalSysrootError::InvalidLibrary {
+                    path: path.display().to_string(),
+                    reason: format!("failed to read library header: {e}"),
+                })?;
+            let head = &head_buf[..head_len];
+            if head.starts_with(b"!<thin>\n") {
+                return Err(ExternalSysrootError::InvalidLibrary {
+                    path: path.display().to_string(),
+                    reason: "thin static archive is unsupported in virtual sysroot (would leak host paths)".to_string(),
+                });
+            }
+            if !head.starts_with(b"!<arch>\n") {
+                return Err(ExternalSysrootError::InvalidLibrary {
+                    path: path.display().to_string(),
+                    reason: "expected standard COFF/static archive (`!<arch>`)".to_string(),
+                });
+            }
+            static_budget.reserve(&canonical, meta.len())?;
+            let data = fs::read(&canonical).map_err(|e| ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: format!("failed to read library: {e}"),
+            })?;
+            validate_static_archive(&data, path).map_err(|e| {
+                ExternalSysrootError::InvalidLibrary {
+                    path: path.display().to_string(),
+                    reason: e.to_string(),
+                }
+            })?;
+            entries.push(TreeEntry {
+                rel_path: format!("{dest_subdir}/{exact_name}"),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data,
+                },
+            });
+        }
+
+        if let Some(primary) = primary_lld_name
+            && !exact_name.eq_ignore_ascii_case(primary)
+        {
+            validate_single_filename(primary, "library symlink").map_err(|e| {
+                ExternalSysrootError::InvalidLibrary {
+                    path: path.display().to_string(),
+                    reason: e.to_string(),
+                }
+            })?;
+            entries.push(TreeEntry {
+                rel_path: format!("{dest_subdir}/{primary}"),
+                kind: TreeEntryKind::Symlink {
+                    target: exact_name.to_string(),
+                },
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Builds an augmented Windows MSVC sysroot (`sysroot/sdk` unchanged + updated
+    /// `sysroot/metadata.json` + optional `sysroot/ext`).
+    pub fn build_augmented_sysroot_windows_msvc(
+        base: &BaseSysrootCacheData,
+        req: &AugmentedSysrootRequest<'_>,
+    ) -> Result<BaseSysrootBundle, ExternalSysrootError> {
+        if base.bundle.metadata.flavor != SysrootFlavor::WindowsMsvc {
+            return Err(ExternalSysrootError::Other(
+                "Windows MSVC augmented sysroot builder requires WindowsMsvc base sysroot"
+                    .to_string(),
+            ));
+        }
+
+        let mut deduped_libs: Vec<ExternalLibRequest> = Vec::new();
+        let mut seen_requests: HashSet<ExternalLibRequest> = HashSet::new();
+        for lib in req.libs {
+            validate_single_filename(&lib.name, "external library").map_err(|e| {
+                ExternalSysrootError::InvalidLibrary {
+                    path: lib.name.clone(),
+                    reason: e.to_string(),
+                }
+            })?;
+            if lib.kind == ExternalLibKind::Framework {
+                return Err(ExternalSysrootError::InvalidLibrary {
+                    path: lib.name.clone(),
+                    reason: "frameworks are only supported on Darwin sysroots".to_string(),
+                });
+            }
+            if !req.allow_external_dylibs && lib.kind == ExternalLibKind::Dylib {
+                return Err(ExternalSysrootError::DisallowedDylibForProcMacro {
+                    name: lib.name.clone(),
+                });
+            }
+            if seen_requests.insert(lib.clone()) {
+                deduped_libs.push(lib.clone());
+            }
+        }
+
+        let sdk_basenames_lower: HashSet<String> = base
+            .entries
+            .iter()
+            .map(|e| {
+                e.rel_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&e.rel_path)
+                    .to_ascii_lowercase()
+            })
+            .collect();
+        let base_cc_dir_keys: HashSet<String> = base
+            .cc_lib_dirs
+            .iter()
+            .map(|d| normalize_path_key_ci(d))
+            .collect();
+
+        let mut static_budget = StaticBudget::new(req.max_external_static_bytes);
+        let mut visited: HashSet<(String, PathBuf, String)> = HashSet::new();
+        let mut ext_entries: Vec<TreeEntry> = Vec::new();
+        let mut populated_ext_slots: BTreeSet<usize> = BTreeSet::new();
+
+        for lib in deduped_libs {
+            let (candidates, primary_lld_name): (Vec<String>, Option<String>) = if lib.verbatim
+                || (lib.name.len() > 4
+                    && lib.name.as_bytes()[lib.name.len() - 4..].eq_ignore_ascii_case(b".lib"))
+            {
+                (vec![lib.name.clone()], None)
+            } else if lib.kind == ExternalLibKind::Static {
+                let primary = format!("{}.lib", lib.name);
+                (vec![primary.clone(), format!("lib{}.a", lib.name)], Some(primary))
+            } else {
+                let primary = format!("{}.lib", lib.name);
+                (
+                    vec![
+                        primary.clone(),
+                        format!("{}.dll.lib", lib.name),
+                        format!("lib{}.a", lib.name),
+                    ],
+                    Some(primary),
+                )
+            };
+
+            let mut satisfied_in_target = false;
+            'in_target: for dir in req.in_target_native_dirs {
+                for cand in &candidates {
+                    if let Some((_, found_path)) = find_file_case_insensitive(dir, cand)
+                        && file_starts_with_ar_magic(&found_path)
+                    {
+                        satisfied_in_target = true;
+                        break 'in_target;
+                    }
+                }
+            }
+            if satisfied_in_target {
+                continue;
+            }
+
+            let mut resolved = false;
+            'ext_search: for (slot_idx, dir) in req.external_search_dirs.iter().enumerate() {
+                u32::try_from(slot_idx).map_err(|_| {
+                    ExternalSysrootError::Other(format!(
+                        "external search dir index {slot_idx} exceeds u32"
+                    ))
+                })?;
+                let dir_key = normalize_path_key_ci(dir);
+                for cand in &candidates {
+                    if let Some((exact_name, found_path)) = find_file_case_insensitive(dir, cand) {
+                        if base_cc_dir_keys.contains(&dir_key)
+                            && sdk_basenames_lower.contains(&exact_name.to_ascii_lowercase())
+                            && primary_lld_name
+                                .as_deref()
+                                .is_none_or(|p| exact_name.eq_ignore_ascii_case(p))
+                        {
+                            resolved = true;
+                            break 'ext_search;
+                        }
+                        let dest_subdir = slot_idx.to_string();
+                        capture_windows_msvc_lib(
+                            &found_path,
+                            &exact_name,
+                            primary_lld_name.as_deref(),
+                            &dest_subdir,
+                            &mut static_budget,
+                            &mut visited,
+                            &mut ext_entries,
+                        )?;
+                        populated_ext_slots.insert(slot_idx);
+                        resolved = true;
+                        break 'ext_search;
+                    }
+                }
+            }
+
+            if !resolved {
+                let sdk_lookup_lower = primary_lld_name
+                    .as_deref()
+                    .unwrap_or(&lib.name)
+                    .to_ascii_lowercase();
+                if sdk_basenames_lower.contains(&sdk_lookup_lower) {
+                    continue;
+                }
+
+                'cc_fallback: for (cc_idx, dir) in base.cc_lib_dirs.iter().enumerate() {
+                    let fallback_slot = req
+                        .external_search_dirs
+                        .len()
+                        .checked_add(cc_idx)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or_else(|| {
+                            ExternalSysrootError::Other(
+                                "fallback sysroot ext slot index exceeds u32".to_string(),
+                            )
+                        })? as usize;
+                    for cand in &candidates {
+                        if let Some((exact_name, found_path)) =
+                            find_file_case_insensitive(dir, cand)
+                        {
+                            let dest_subdir = fallback_slot.to_string();
+                            capture_windows_msvc_lib(
+                                &found_path,
+                                &exact_name,
+                                primary_lld_name.as_deref(),
+                                &dest_subdir,
+                                &mut static_budget,
+                                &mut visited,
+                                &mut ext_entries,
+                            )?;
+                            populated_ext_slots.insert(fallback_slot);
+                            resolved = true;
+                            break 'cc_fallback;
+                        }
+                    }
+                }
+
+                if !resolved {
+                    return Err(ExternalSysrootError::UnresolvedLibrary { name: lib.name });
+                }
+            }
+        }
+
+        let ext_dirs: Vec<String> = populated_ext_slots
+            .into_iter()
+            .map(|idx| format!("ext/{idx}"))
+            .collect();
+        if ext_dirs.len() > MAX_SYSROOT_EXT_DIRS {
+            return Err(ExternalSysrootError::Other(format!(
+                "augmented sysroot ext_dirs count {} exceeds max {MAX_SYSROOT_EXT_DIRS}",
+                ext_dirs.len()
+            )));
+        }
+
+        let (ext_digest, ext_bytes, ext_byte_len) = if ext_entries.is_empty() {
+            (None, None, None)
+        } else {
+            let mut deduped = deduplicate_entries(ext_entries)
+                .map_err(|e| ExternalSysrootError::Other(e.to_string()))?;
+            let bytes = encode_tree_bundle(&mut deduped)
+                .map_err(|e| ExternalSysrootError::Other(e.to_string()))?;
+            let byte_len = bytes.len() as u64;
+            if byte_len > MAX_TREE_BUNDLE_EXTRACT_BYTES {
+                return Err(ExternalSysrootError::Other(format!(
+                    "encoded Windows MSVC ext bundle ({byte_len} bytes) exceeds max {MAX_TREE_BUNDLE_EXTRACT_BYTES}"
+                )));
+            }
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            (Some(digest), Some(bytes), Some(byte_len))
+        };
+
+        let mut metadata = base.bundle.metadata.clone();
+        metadata.ext_dirs = ext_dirs;
+        validate_sysroot_metadata(&metadata)
+            .map_err(|e| ExternalSysrootError::Other(e.to_string()))?;
+
+        let meta_bytes = serde_json::to_vec_pretty(&metadata)
+            .map_err(|e| ExternalSysrootError::Other(format!("serialize metadata: {e}")))?;
+        if meta_bytes.len() > MAX_SYSROOT_METADATA_BYTES {
+            return Err(ExternalSysrootError::Other(format!(
+                "serialized SysrootMetadata exceeds {MAX_SYSROOT_METADATA_BYTES} bytes"
+            )));
+        }
+        let meta_digest = blake3::hash(&meta_bytes).to_hex().to_string();
+
+        Ok(BaseSysrootBundle {
+            digest: base.bundle.digest.clone(),
+            bytes: base.bundle.bytes.clone(),
+            byte_len: base.bundle.byte_len,
+            metadata,
+            metadata_digest: Some(meta_digest),
+            metadata_bytes: Some(meta_bytes),
+            ext_digest,
+            ext_bytes,
+            ext_byte_len,
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    fn non_empty_env_path(name: &str) -> Option<PathBuf> {
+        let val = std::env::var_os(name)?;
+        if val.to_string_lossy().trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(val))
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn non_empty_env_str(name: &str) -> Option<String> {
+        let val = std::env::var(name).ok()?;
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn run_vswhere_install_paths() -> Vec<PathBuf> {
+        use std::io::Read;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        const MAX_VSWHERE_STDOUT_BYTES: usize = 64 * 1024;
+
+        let vswhere_exe = ["ProgramFiles(x86)", "ProgramFiles"]
+            .into_iter()
+            .filter_map(non_empty_env_path)
+            .map(|pf| {
+                pf.join("Microsoft Visual Studio")
+                    .join("Installer")
+                    .join("vswhere.exe")
+            })
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("vswhere.exe"));
+
+        let Ok(mut child) = Command::new(&vswhere_exe)
+            .args([
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+                "-utf8",
+            ])
+            .env_remove("SHARDC_AUTH_TOKEN")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return Vec::new();
+        };
+
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Vec::new();
+        };
+
+        let reader_handle = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if captured.len() < MAX_VSWHERE_STDOUT_BYTES {
+                            let take = n.min(MAX_VSWHERE_STDOUT_BYTES - captured.len());
+                            captured.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            captured
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let exited_ok = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Vec::new();
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Vec::new();
+                }
+            }
+        };
+
+        if !exited_ok {
+            return Vec::new();
+        }
+
+        let output_bytes = reader_handle.join().unwrap_or_default();
+        String::from_utf8_lossy(&output_bytes)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn read_winsdk_kits_root_from_registry() -> Vec<PathBuf> {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{
+            HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, REG_EXPAND_SZ, REG_SZ,
+            REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+        };
+
+        const MAX_REG_VALUE_BYTES: u32 = 64 * 1024;
+
+        struct RegKeyGuard(HKEY);
+        impl Drop for RegKeyGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` is an open HKEY returned by `RegOpenKeyExW`.
+                    unsafe {
+                        RegCloseKey(self.0);
+                    }
+                }
+            }
+        }
+
+        fn to_wide_z(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        let subkey = to_wide_z("SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots");
+        let value_name = to_wide_z("KitsRoot10");
+        let mut roots = Vec::new();
+
+        for sam in [KEY_READ, KEY_READ | KEY_WOW64_32KEY] {
+            let mut hkey: HKEY = std::ptr::null_mut();
+            // SAFETY: `subkey` is null-terminated UTF-16; `hkey` receives the opened key handle.
+            let open_status = unsafe {
+                RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, sam, &mut hkey)
+            };
+            if open_status != ERROR_SUCCESS {
+                continue;
+            }
+            let _guard = RegKeyGuard(hkey);
+
+            let mut reg_type: REG_VALUE_TYPE = 0;
+            let mut byte_len: u32 = 0;
+            // SAFETY: `hkey` is valid; `lpdata` is null to query required buffer size and type.
+            let size_status = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    value_name.as_ptr(),
+                    std::ptr::null(),
+                    &mut reg_type,
+                    std::ptr::null_mut(),
+                    &mut byte_len,
+                )
+            };
+            if size_status != ERROR_SUCCESS
+                || byte_len == 0
+                || byte_len > MAX_REG_VALUE_BYTES
+                || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)
+            {
+                continue;
+            }
+
+            let mut buf: Vec<u16> = Vec::new();
+            let mut read_bytes: u32 = 0;
+            let mut succeeded = false;
+            for _ in 0..3 {
+                if byte_len == 0 || byte_len > MAX_REG_VALUE_BYTES {
+                    break;
+                }
+                let u16_len = (byte_len as usize).div_ceil(2);
+                buf.resize(u16_len, 0);
+                let Ok(mut buf_bytes) = u32::try_from(buf.len() * 2) else {
+                    break;
+                };
+                // SAFETY: `buf` is aligned for `u16` and sized to `buf_bytes` bytes.
+                let query_status = unsafe {
+                    RegQueryValueExW(
+                        hkey,
+                        value_name.as_ptr(),
+                        std::ptr::null(),
+                        &mut reg_type,
+                        buf.as_mut_ptr().cast::<u8>(),
+                        &mut buf_bytes,
+                    )
+                };
+                if query_status == ERROR_SUCCESS {
+                    read_bytes = buf_bytes;
+                    succeeded = true;
+                    break;
+                }
+                if query_status == ERROR_MORE_DATA {
+                    byte_len = buf_bytes;
+                    continue;
+                }
+                break;
+            }
+            if !succeeded
+                || read_bytes == 0
+                || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)
+            {
+                continue;
+            }
+
+            let valid_u16s = (read_bytes as usize) / 2;
+            let slice = &buf[..valid_u16s.min(buf.len())];
+            let trimmed_len = slice
+                .iter()
+                .rposition(|&c| c != 0)
+                .map_or(0, |idx| idx + 1);
+            let os_str = OsString::from_wide(&slice[..trimmed_len]);
+            let lossy = os_str.to_string_lossy();
+            let trimmed = lossy.trim();
+            if !trimmed.is_empty() {
+                roots.push(PathBuf::from(trimmed));
+            }
+        }
+
+        roots
+    }
+
+    /// Probes the local Windows host for Visual Studio MSVC Build Tools and Windows 10/11 SDK.
+    #[cfg(target_os = "windows")]
+    pub fn discover_windows_msvc_toolchain() -> anyhow::Result<WindowsMsvcToolchainPaths> {
+        let vc_tools_install_dir = non_empty_env_path("VCToolsInstallDir");
+        let vc_tools_version = non_empty_env_str("VCToolsVersion");
+        let windows_sdk_dir = non_empty_env_path("WindowsSdkDir");
+        let windows_sdk_version = non_empty_env_str("WindowsSDKVersion");
+        let lib_env_dirs: Vec<PathBuf> = std::env::var_os("LIB")
+            .map(|v| {
+                std::env::split_paths(&v)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut vs_install_roots = run_vswhere_install_paths();
+        for pf_var in ["ProgramFiles(x86)", "ProgramFiles"] {
+            if let Some(pf) = non_empty_env_path(pf_var) {
+                for year in ["2022", "2019"] {
+                    for edition in ["BuildTools", "Community", "Professional", "Enterprise"] {
+                        vs_install_roots.push(
+                            pf.join("Microsoft Visual Studio")
+                                .join(year)
+                                .join(edition),
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut candidate_kits_roots = read_winsdk_kits_root_from_registry();
+        for pf_var in ["ProgramFiles(x86)", "ProgramFiles"] {
+            if let Some(pf) = non_empty_env_path(pf_var) {
+                candidate_kits_roots.push(pf.join("Windows Kits").join("10"));
+            }
+        }
+
+        let (msvc_version, vc_tools_dir) = discover_msvc_from_hints(
+            vc_tools_install_dir.as_deref(),
+            vc_tools_version.as_deref(),
+            &lib_env_dirs,
+            &vs_install_roots,
+        )?;
+        let (sdk_version, sdk_root, sdk_ucrt_lib_x64, sdk_um_lib_x64) = discover_winsdk_from_hints(
+            windows_sdk_dir.as_deref(),
+            windows_sdk_version.as_deref(),
+            &lib_env_dirs,
+            &candidate_kits_roots,
+        )?;
+
+        Ok(assemble_windows_msvc_toolchain_paths(
+            msvc_version,
+            vc_tools_dir,
+            sdk_version,
+            sdk_root,
+            sdk_ucrt_lib_x64,
+            sdk_um_lib_x64,
+        ))
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn build_windows_host_base_sysroot_with_data(
+        target_triple: &str,
+    ) -> anyhow::Result<BaseSysrootCacheData> {
+        anyhow::ensure!(
+            target_triple == "x86_64-pc-windows-msvc",
+            "Windows MSVC client virtual sysroot only supports x86_64-pc-windows-msvc, got {target_triple:?}"
+        );
+        let paths = discover_windows_msvc_toolchain()?;
+        build_windows_msvc_base_sysroot_from_dirs(&paths, target_triple)
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -6094,5 +7424,490 @@ exports:
                 "expected msvc_version rejection for {bad_ver:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod windows_msvc_tests {
+    use super::windows_msvc::*;
+    use super::*;
+    use tempfile::TempDir;
+
+    fn write_fake_ar_lib(path: &Path, tag: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut bytes = b"!<arch>\n".to_vec();
+        bytes.extend_from_slice(tag);
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn windows_msvc_version_parsing_and_env_vs_directory_discovery_priority() {
+        assert_eq!(
+            parse_dotted_numeric_version("14.44.35207"),
+            Some(vec![14, 44, 35207])
+        );
+        assert!(
+            parse_dotted_numeric_version("14.44.35207").unwrap()
+                > parse_dotted_numeric_version("14.9.100").unwrap()
+        );
+        assert!(
+            parse_dotted_numeric_version("10.0.26100.0").unwrap()
+                > parse_dotted_numeric_version("10.0.19041.0").unwrap()
+        );
+        assert_eq!(
+            parse_dotted_numeric_version("99999999999999999999999"),
+            None
+        );
+        assert_eq!(parse_dotted_numeric_version("14.44.abc"), None);
+        assert_eq!(parse_dotted_numeric_version(""), None);
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        // Populate VS root with two MSVC versions (14.9.100 and 14.44.35207) and an older
+        // explicit VCToolsInstallDir target (14.38.33130).
+        let vs_root = root.join("VS2022");
+        let msvc_low = vs_root.join("VC/Tools/MSVC/14.9.100");
+        let msvc_high = vs_root.join("VC/Tools/MSVC/14.44.35207");
+        let msvc_env = root.join("CustomVC/14.38.33130");
+        write_fake_ar_lib(&msvc_low.join("lib/x64/msvcrt.lib"), b"low");
+        write_fake_ar_lib(&msvc_high.join("lib/x64/MSVCRT.LIB"), b"high");
+        write_fake_ar_lib(&msvc_env.join("lib/x64/msvcrt.lib"), b"env");
+
+        // Populate Kits roots with two SDK versions and an explicit WindowsSdkDir.
+        let kits_root = root.join("Kits10");
+        write_fake_ar_lib(
+            &kits_root.join("Lib/10.0.19041.0/ucrt/x64/ucrt.lib"),
+            b"ucrt-old",
+        );
+        write_fake_ar_lib(
+            &kits_root.join("Lib/10.0.19041.0/um/x64/kernel32.lib"),
+            b"um-old",
+        );
+        write_fake_ar_lib(
+            &kits_root.join("Lib/10.0.26100.0/ucrt/x64/UCRT.LIB"),
+            b"ucrt-new",
+        );
+        write_fake_ar_lib(
+            &kits_root.join("Lib/10.0.26100.0/um/x64/KERNEL32.LIB"),
+            b"um-new",
+        );
+
+        let sdk_env = root.join("EnvSdk");
+        write_fake_ar_lib(
+            &sdk_env.join("Lib/10.0.22621.0/ucrt/x64/ucrt.lib"),
+            b"ucrt-env",
+        );
+        write_fake_ar_lib(
+            &sdk_env.join("Lib/10.0.22621.0/um/x64/kernel32.lib"),
+            b"um-env",
+        );
+
+        // 1) VCToolsInstallDir / WindowsSdkDir take priority when valid.
+        let (ver, dir) = discover_msvc_from_hints(
+            Some(&msvc_env),
+            Some("14.38.33130\\"),
+            &[msvc_high.join("lib/x64")],
+            &[vs_root.clone()],
+        )
+        .unwrap();
+        assert_eq!(ver, "14.38.33130");
+        assert_eq!(dir, msvc_env);
+
+        let (sdk_ver, sdk_root, ucrt_dir, um_dir) = discover_winsdk_from_hints(
+            Some(&sdk_env),
+            Some("10.0.22621.0\\"),
+            &[
+                kits_root.join("Lib/10.0.26100.0/ucrt/x64"),
+                kits_root.join("Lib/10.0.26100.0/um/x64"),
+            ],
+            &[kits_root.clone()],
+        )
+        .unwrap();
+        assert_eq!(sdk_ver, "10.0.22621.0");
+        assert_eq!(sdk_root, sdk_env);
+        assert_eq!(ucrt_dir, sdk_env.join("Lib/10.0.22621.0/ucrt/x64"));
+        assert_eq!(um_dir, sdk_env.join("Lib/10.0.22621.0/um/x64"));
+
+        // 2) Stale VCToolsInstallDir / WindowsSdkDir fall through cleanly to LIB.
+        let stale = root.join("DoesNotExist");
+        let (ver_lib, dir_lib) = discover_msvc_from_hints(
+            Some(&stale),
+            Some("14.99.0"),
+            &[msvc_low.join("lib/x64")],
+            &[vs_root.clone()],
+        )
+        .unwrap();
+        assert_eq!(ver_lib, "14.9.100");
+        assert_eq!(dir_lib, msvc_low);
+
+        // LIB with lowercase `lib` and redundant `.`/`..` normalizes and pairs ucrt + um.
+        let lib_kits = root.join("LibKits");
+        write_fake_ar_lib(
+            &lib_kits.join("lib/10.0.26100.0/ucrt/x64/ucrt.lib"),
+            b"ucrt-lib",
+        );
+        write_fake_ar_lib(
+            &lib_kits.join("lib/10.0.26100.0/um/x64/kernel32.lib"),
+            b"um-lib",
+        );
+        let (sdk_ver_lib, sdk_root_lib, ucrt_lib, um_lib) = discover_winsdk_from_hints(
+            Some(&stale),
+            Some("10.0.19041.0\\"),
+            &[
+                lib_kits.join("sub/../lib/10.0.26100.0/ucrt/x64"),
+                lib_kits.join("lib/10.0.26100.0/um/x64"),
+            ],
+            &[kits_root.clone()],
+        )
+        .unwrap();
+        assert_eq!(sdk_ver_lib, "10.0.26100.0");
+        assert_eq!(sdk_root_lib, lib_kits);
+        assert_eq!(ucrt_lib, lib_kits.join("lib/10.0.26100.0/ucrt/x64"));
+        assert_eq!(um_lib, lib_kits.join("lib/10.0.26100.0/um/x64"));
+
+        // 3) Without env or LIB, directory discovery picks highest numeric version
+        // (14.44.35207 > 14.9.100 and 10.0.26100.0 > 10.0.19041.0).
+        let (ver_dir, vc_dir) =
+            discover_msvc_from_hints(None, None, &[], &[vs_root.clone()]).unwrap();
+        assert_eq!(ver_dir, "14.44.35207");
+        assert_eq!(vc_dir, msvc_high);
+
+        let (sdk_ver_dir, sdk_root_dir, _, _) =
+            discover_winsdk_from_hints(None, None, &[], &[kits_root.clone()]).unwrap();
+        assert_eq!(sdk_ver_dir, "10.0.26100.0");
+        assert_eq!(sdk_root_dir, kits_root);
+
+        // 4) Missing SDK and missing MSVC produce clear errors.
+        let empty_dir = root.join("Empty");
+        fs::create_dir_all(&empty_dir).unwrap();
+        assert!(discover_msvc_from_hints(None, None, &[], &[empty_dir.clone()]).is_err());
+        assert!(discover_winsdk_from_hints(None, None, &[], &[empty_dir]).is_err());
+    }
+
+    #[test]
+    fn windows_msvc_base_sysroot_slices_core_libs_excludes_bloat_and_is_deterministic() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let vc_dir = root.join("VC/Tools/MSVC/14.44.35207");
+        let sdk_root = root.join("Kits/10");
+        let sdk_ver = "10.0.26100.0";
+
+        let msvc_lib = vc_dir.join("lib/x64");
+        let ucrt_lib = sdk_root.join(format!("Lib/{sdk_ver}/ucrt/x64"));
+        let um_lib = sdk_root.join(format!("Lib/{sdk_ver}/um/x64"));
+        fs::create_dir_all(sdk_root.join(format!("Include/{sdk_ver}/ucrt"))).unwrap();
+
+        // Included core libs + bloat/bare files in MSVC dir.
+        write_fake_ar_lib(&msvc_lib.join("msvcrt.lib"), b"msvcrt");
+        write_fake_ar_lib(
+            &msvc_lib.join("clang_rt.fuzzer_MT-x86_64.lib"),
+            b"clang-rt",
+        );
+        write_fake_ar_lib(&msvc_lib.join("libcpmt.lib"), b"libcpmt");
+        write_fake_ar_lib(&msvc_lib.join("msvcrtd.lib"), b"msvcrtd");
+        write_fake_ar_lib(&msvc_lib.join(".lib"), b"bare");
+
+        // Included + excluded in UCRT dir.
+        write_fake_ar_lib(&ucrt_lib.join("ucrt.lib"), b"ucrt");
+        write_fake_ar_lib(&ucrt_lib.join("libucrt.lib"), b"libucrt");
+
+        // Included + excluded in UM dir.
+        write_fake_ar_lib(&um_lib.join("kernel32.lib"), b"kernel32");
+        write_fake_ar_lib(&um_lib.join("Uuid.Lib"), b"uuid");
+        write_fake_ar_lib(&um_lib.join("ntstc_msvcrt.lib"), b"ntstc");
+
+        let paths = assemble_windows_msvc_toolchain_paths(
+            "14.44.35207".to_string(),
+            vc_dir,
+            sdk_ver.to_string(),
+            sdk_root,
+            ucrt_lib.clone(),
+            um_lib.clone(),
+        );
+        assert_eq!(paths.sdk_include_dirs.len(), 1);
+
+        let a = build_windows_msvc_base_sysroot_from_dirs(&paths, "x86_64-pc-windows-msvc")
+            .unwrap();
+        let b = build_windows_msvc_base_sysroot_from_dirs(&paths, "x86_64-pc-windows-msvc")
+            .unwrap();
+        assert_eq!(a.bundle.digest, b.bundle.digest);
+        assert_eq!(a.bundle.bytes, b.bundle.bytes);
+        assert_eq!(a.bundle.metadata_digest, b.bundle.metadata_digest);
+        assert!(a.bundle.metadata_digest.is_some());
+        assert!(a.bundle.ext_digest.is_none());
+
+        let parsed_meta =
+            parse_sysroot_metadata_bytes(a.bundle.metadata_bytes.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed_meta.flavor, SysrootFlavor::WindowsMsvc);
+        assert_eq!(
+            parsed_meta.sdk_lib_dirs,
+            vec![
+                "sdk/msvc/lib/x64".to_string(),
+                "sdk/ucrt/x64".to_string(),
+                "sdk/um/x64".to_string(),
+            ]
+        );
+        assert_eq!(parsed_meta.msvc_version.as_deref(), Some("14.44.35207"));
+        assert_eq!(parsed_meta.sdk_version.as_deref(), Some(sdk_ver));
+
+        let decoded = crate::tree_bundle::decode_tree_bundle(
+            &a.bundle.bytes,
+            crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES,
+        )
+        .unwrap();
+        let rels: Vec<&str> = decoded.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec![
+                "msvc/lib/x64/msvcrt.lib",
+                "ucrt/x64/ucrt.lib",
+                "um/x64/Uuid.Lib",
+                "um/x64/kernel32.lib",
+            ]
+        );
+
+        // Thin archive in an included slot must be rejected fail-closed.
+        fs::write(msvc_lib.join("msvcrt.lib"), b"!<thin>\nfoo.obj/\n").unwrap();
+        let err = build_windows_msvc_base_sysroot_from_dirs(&paths, "x86_64-pc-windows-msvc")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("thin static archive"),
+            "unexpected thin archive error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn windows_msvc_augmented_sysroot_resolves_external_case_insensitive_sdk_hit_cc_fallback_and_static_cap()
+    {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let vc_dir = root.join("VC/Tools/MSVC/14.44.35207");
+        let sdk_root = root.join("Kits/10");
+        let sdk_ver = "10.0.26100.0";
+
+        let msvc_lib = vc_dir.join("lib/x64");
+        let ucrt_lib = sdk_root.join(format!("Lib/{sdk_ver}/ucrt/x64"));
+        let um_lib = sdk_root.join(format!("Lib/{sdk_ver}/um/x64"));
+        write_fake_ar_lib(&msvc_lib.join("msvcrt.lib"), b"msvcrt");
+        write_fake_ar_lib(&ucrt_lib.join("ucrt.lib"), b"ucrt");
+        // Excluded from base sysroot, present on disk for reactive cc_lib_dirs fallback:
+        write_fake_ar_lib(&ucrt_lib.join("libucrt.lib"), b"libucrt-static");
+        write_fake_ar_lib(&um_lib.join("kernel32.lib"), b"kernel32");
+        write_fake_ar_lib(&um_lib.join("Uuid.Lib"), b"uuid");
+
+        let paths = assemble_windows_msvc_toolchain_paths(
+            "14.44.35207".to_string(),
+            vc_dir,
+            sdk_ver.to_string(),
+            sdk_root,
+            ucrt_lib.clone(),
+            um_lib.clone(),
+        );
+        let base =
+            build_windows_msvc_base_sysroot_from_dirs(&paths, "x86_64-pc-windows-msvc").unwrap();
+
+        let ext0 = root.join("ext0");
+        write_fake_ar_lib(&ext0.join("MyExt.Lib"), b"myext");
+        write_fake_ar_lib(&ext0.join("foo.dll.lib"), b"foodll");
+        write_fake_ar_lib(&ext0.join("libbar.a"), b"libbar");
+
+        let search_dirs = vec![ext0.clone(), um_lib.clone()];
+        let libs = vec![
+            // Case-insensitive external .lib
+            ExternalLibRequest {
+                kind: ExternalLibKind::Static,
+                name: "myext".to_string(),
+                verbatim: false,
+            },
+            // Verbatim `foo.dll.lib` followed by non-verbatim `foo`: `visited` must not
+            // suppress the `0/foo.lib -> foo.dll.lib` symlink on the second request.
+            ExternalLibRequest {
+                kind: ExternalLibKind::Dylib,
+                name: "foo.dll.lib".to_string(),
+                verbatim: true,
+            },
+            ExternalLibRequest {
+                kind: ExternalLibKind::Dylib,
+                name: "foo".to_string(),
+                verbatim: false,
+            },
+            // `libbar.a` emits `0/bar.lib -> libbar.a`
+            ExternalLibRequest {
+                kind: ExternalLibKind::Static,
+                name: "bar".to_string(),
+                verbatim: false,
+            },
+            // Case-insensitive verbatim `:UUID.LIB` SDK pass-through (not duplicated in ext)
+            ExternalLibRequest {
+                kind: ExternalLibKind::AnyHint,
+                name: "UUID.LIB".to_string(),
+                verbatim: true,
+            },
+            // Reactive `:libucrt.lib` recovered from `base.cc_lib_dirs[1]` -> slot `search_dirs.len() + 1 = 3`
+            ExternalLibRequest {
+                kind: ExternalLibKind::AnyHint,
+                name: "libucrt.lib".to_string(),
+                verbatim: true,
+            },
+        ];
+
+        let req = AugmentedSysrootRequest {
+            external_search_dirs: &search_dirs,
+            external_framework_search_dirs: &[],
+            in_target_native_dirs: &[],
+            libs: &libs,
+            allow_external_dylibs: true,
+            max_external_static_bytes: 1024 * 1024,
+            min_macos_version: None,
+        };
+        let aug = build_augmented_sysroot_windows_msvc(&base, &req).unwrap();
+        assert_eq!(aug.digest, base.bundle.digest);
+        assert_eq!(
+            aug.metadata.ext_dirs,
+            vec!["ext/0".to_string(), "ext/3".to_string()]
+        );
+
+        let ext_entries = crate::tree_bundle::decode_tree_bundle(
+            aug.ext_bytes.as_deref().unwrap(),
+            crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES,
+        )
+        .unwrap();
+        let entry_map: HashMap<&str, &crate::tree_bundle::TreeEntryKind> = ext_entries
+            .iter()
+            .map(|e| (e.rel_path.as_str(), &e.kind))
+            .collect();
+        assert!(matches!(
+            entry_map.get("0/MyExt.Lib"),
+            Some(crate::tree_bundle::TreeEntryKind::Regular { .. })
+        ));
+        assert!(matches!(
+            entry_map.get("0/foo.dll.lib"),
+            Some(crate::tree_bundle::TreeEntryKind::Regular { .. })
+        ));
+        assert_eq!(
+            entry_map.get("0/foo.lib").copied(),
+            Some(&crate::tree_bundle::TreeEntryKind::Symlink {
+                target: "foo.dll.lib".to_string(),
+            })
+        );
+        assert!(matches!(
+            entry_map.get("0/libbar.a"),
+            Some(crate::tree_bundle::TreeEntryKind::Regular { .. })
+        ));
+        assert_eq!(
+            entry_map.get("0/bar.lib").copied(),
+            Some(&crate::tree_bundle::TreeEntryKind::Symlink {
+                target: "libbar.a".to_string(),
+            })
+        );
+        assert!(matches!(
+            entry_map.get("3/libucrt.lib"),
+            Some(crate::tree_bundle::TreeEntryKind::Regular { .. })
+        ));
+        assert!(!entry_map.keys().any(|k| k.to_ascii_lowercase().contains("uuid")));
+
+        // `allow_external_dylibs == false` rejects `ExternalLibKind::Dylib`
+        let disallowed_req = AugmentedSysrootRequest {
+            external_search_dirs: &search_dirs,
+            external_framework_search_dirs: &[],
+            in_target_native_dirs: &[],
+            libs: &[ExternalLibRequest {
+                kind: ExternalLibKind::Dylib,
+                name: "foo".to_string(),
+                verbatim: false,
+            }],
+            allow_external_dylibs: false,
+            max_external_static_bytes: 1024 * 1024,
+            min_macos_version: None,
+        };
+        assert!(matches!(
+            build_augmented_sysroot_windows_msvc(&base, &disallowed_req),
+            Err(ExternalSysrootError::DisallowedDylibForProcMacro { .. })
+        ));
+
+        // Framework rejection
+        let fw_req = AugmentedSysrootRequest {
+            external_search_dirs: &search_dirs,
+            external_framework_search_dirs: &[],
+            in_target_native_dirs: &[],
+            libs: &[ExternalLibRequest {
+                kind: ExternalLibKind::Framework,
+                name: "Security".to_string(),
+                verbatim: false,
+            }],
+            allow_external_dylibs: true,
+            max_external_static_bytes: 1024 * 1024,
+            min_macos_version: None,
+        };
+        assert!(matches!(
+            build_augmented_sysroot_windows_msvc(&base, &fw_req),
+            Err(ExternalSysrootError::InvalidLibrary { .. })
+        ));
+
+        // Thin archive rejection
+        fs::write(ext0.join("thin.lib"), b"!<thin>\nfoo.obj/\n").unwrap();
+        let thin_req = AugmentedSysrootRequest {
+            external_search_dirs: &search_dirs,
+            external_framework_search_dirs: &[],
+            in_target_native_dirs: &[],
+            libs: &[ExternalLibRequest {
+                kind: ExternalLibKind::Static,
+                name: "thin".to_string(),
+                verbatim: false,
+            }],
+            allow_external_dylibs: true,
+            max_external_static_bytes: 1024 * 1024,
+            min_macos_version: None,
+        };
+        assert!(matches!(
+            build_augmented_sysroot_windows_msvc(&base, &thin_req),
+            Err(ExternalSysrootError::InvalidLibrary { .. })
+        ));
+
+        // StaticCapExceeded
+        let cap_req = AugmentedSysrootRequest {
+            external_search_dirs: &search_dirs,
+            external_framework_search_dirs: &[],
+            in_target_native_dirs: &[],
+            libs: &[ExternalLibRequest {
+                kind: ExternalLibKind::Static,
+                name: "myext".to_string(),
+                verbatim: false,
+            }],
+            allow_external_dylibs: true,
+            max_external_static_bytes: 4,
+            min_macos_version: None,
+        };
+        assert!(matches!(
+            build_augmented_sysroot_windows_msvc(&base, &cap_req),
+            Err(ExternalSysrootError::StaticCapExceeded { .. })
+        ));
+
+        // Backslash rejection in `validate_single_filename`
+        let backslash_req = AugmentedSysrootRequest {
+            external_search_dirs: &search_dirs,
+            external_framework_search_dirs: &[],
+            in_target_native_dirs: &[],
+            libs: &[ExternalLibRequest {
+                kind: ExternalLibKind::Static,
+                name: "dir\\foo".to_string(),
+                verbatim: true,
+            }],
+            allow_external_dylibs: true,
+            max_external_static_bytes: 1024 * 1024,
+            min_macos_version: None,
+        };
+        assert!(matches!(
+            build_augmented_sysroot(&base, &backslash_req, &mut ElfStubCache::new()),
+            Err(ExternalSysrootError::InvalidLibrary { .. })
+        ));
+
+        // Top-level `build_augmented_sysroot` dispatch works for `SysrootFlavor::WindowsMsvc`.
+        let mut stub_cache = ElfStubCache::new();
+        let dispatched = build_augmented_sysroot(&base, &req, &mut stub_cache).unwrap();
+        assert_eq!(dispatched.ext_digest, aug.ext_digest);
     }
 }
