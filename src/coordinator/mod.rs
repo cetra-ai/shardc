@@ -10,6 +10,8 @@ pub mod cas_visibility;
 #[cfg(unix)]
 pub mod crates_io;
 #[cfg(unix)]
+pub mod dtlto_transient;
+#[cfg(unix)]
 pub mod metrics;
 #[cfg(unix)]
 pub mod prewarm;
