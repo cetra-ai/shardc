@@ -170,6 +170,21 @@ pub fn render_prometheus_metrics(state: &CoordinatorState) -> String {
         );
     }
 
+    let dtlto_cas_bytes: BTreeMap<&str, u64> = snap
+        .tenant_dtlto_cas_bytes
+        .iter()
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect();
+    let _ = writeln!(out, "# TYPE shardc_tenant_dtlto_cas_bytes gauge");
+    for (tenant, bytes) in dtlto_cas_bytes {
+        let _ = writeln!(
+            out,
+            "shardc_tenant_dtlto_cas_bytes{{tenant=\"{}\"}} {}",
+            escape_prom_label(tenant),
+            bytes
+        );
+    }
+
     let usage_totals: BTreeMap<&str, &UsageCounters> = snap
         .tenant_usage_totals
         .iter()
@@ -274,6 +289,28 @@ pub fn render_prometheus_metrics(state: &CoordinatorState) -> String {
         out,
         "shardc_singleflight_coalesced_total {}",
         snap.singleflight_coalesced_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP shardc_dtlto_cache_hits_total Total Cloud ThinLTO object cache hits."
+    );
+    let _ = writeln!(out, "# TYPE shardc_dtlto_cache_hits_total counter");
+    let _ = writeln!(
+        out,
+        "shardc_dtlto_cache_hits_total {}",
+        snap.dtlto_cache_hits_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP shardc_dtlto_cache_misses_total Total Cloud ThinLTO object cache misses."
+    );
+    let _ = writeln!(out, "# TYPE shardc_dtlto_cache_misses_total counter");
+    let _ = writeln!(
+        out,
+        "shardc_dtlto_cache_misses_total {}",
+        snap.dtlto_cache_misses_total
     );
 
     out
@@ -1081,6 +1118,48 @@ mod tests {
             assert!(
                 idle_rendered.contains(expected),
                 "missing `{expected}` in:\n{idle_rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn renders_dtlto_cache_and_tenant_cas_metrics() {
+        use crate::coordinator::cas_visibility::CasVisibilityStore;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(
+            tmp.path().join("cas"),
+            CasKeyMode::DigestOnly,
+            1024 * 1024,
+        )
+        .unwrap();
+        let ac = Arc::new(
+            ActionCache::open(&tmp.path().join("ac.db"), 100, 1024 * 1024).unwrap(),
+        );
+        let vis = CasVisibilityStore::open(&tmp.path().join("vis.db")).unwrap();
+        let d_obj = blake3::hash(b"dtlto-obj-metrics").to_hex().to_string();
+        vis.record_dtlto_blob("acme", &d_obj, 4096).unwrap();
+
+        let state = CoordinatorState::with_auth_and_visibility(
+            cas,
+            ac,
+            CoordinatorConfig::default(),
+            None,
+            None,
+            Some(vis),
+        );
+        let rendered = render_prometheus_metrics(&state);
+        for expected in [
+            "# TYPE shardc_dtlto_cache_hits_total counter",
+            "shardc_dtlto_cache_hits_total 0",
+            "# TYPE shardc_dtlto_cache_misses_total counter",
+            "shardc_dtlto_cache_misses_total 0",
+            "# TYPE shardc_tenant_dtlto_cas_bytes gauge",
+            "shardc_tenant_dtlto_cas_bytes{tenant=\"acme\"} 4096",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing `{expected}` in:\n{rendered}"
             );
         }
     }

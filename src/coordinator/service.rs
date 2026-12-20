@@ -629,6 +629,7 @@ fn spawn_s3_delete_guards(state: &Arc<CoordinatorState>, s3_guards: Vec<S3Inflig
                     .is_some_and(|vis| !vis.is_referenced(digest));
                 let still_safe = still_unreferenced
                     && !state_bg.is_session_s3_pinned(digest)
+                    && !state_bg.is_dtlto_s3_pinned(digest)
                     && !state_bg.cas.is_pinned(digest)
                     && !s3.contains(digest);
                 if !still_safe {
@@ -9518,6 +9519,13 @@ async fn run_execute_dispatch_body(
     }
 }
 
+enum DtltoSessionWork {
+    BatchSubmit(crate::proto::ThinLtoBatchSubmit),
+    BatchInputsReady(crate::proto::ThinLtoBatchInputsReady),
+    BatchCancel(crate::proto::ThinLtoBatchCancel),
+    BackendDone(crate::proto::ThinLtoBackendDone),
+}
+
 #[tonic::async_trait]
 impl WorkerService for WorkerServiceImpl {
     type WorkerSessionStream = ReceiverStream<Result<CoordinatorToWorker, Status>>;
@@ -9638,6 +9646,99 @@ impl WorkerService for WorkerServiceImpl {
             AuthPrincipal::Worker { token_id, .. } => Some(token_id.clone()),
             _ => None,
         };
+        let (dtlto_work_tx, mut dtlto_work_rx) = mpsc::unbounded_channel::<DtltoSessionWork>();
+        {
+            let dtlto_state = Arc::clone(&state);
+            let dtlto_worker_id = worker_id.clone();
+            let dtlto_token_id = worker_token_id.clone();
+            let dtlto_reliable_tx = reliable_tx.clone();
+            tokio::spawn(async move {
+                while let Some(item) = dtlto_work_rx.recv().await {
+                    let st = Arc::clone(&dtlto_state);
+                    let wid = dtlto_worker_id.clone();
+                    let tok = dtlto_token_id.clone();
+                    let rtx = dtlto_reliable_tx.clone();
+                    match item {
+                        DtltoSessionWork::BatchSubmit(submit) => {
+                            let res = tokio::task::spawn_blocking(move || {
+                                st.submit_dtlto_batch(&wid, session_id, tok.as_deref(), submit)
+                            })
+                            .await;
+                            if let Ok((req_blobs, hit_results)) = res {
+                                let _ = rtx.send(Ok(CoordinatorToWorker {
+                                    msg: Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(
+                                        req_blobs,
+                                    )),
+                                }));
+                                for hit in hit_results {
+                                    let _ = rtx.send(Ok(CoordinatorToWorker {
+                                        msg: Some(coordinator_to_worker::Msg::ThinLtoJobResult(
+                                            hit,
+                                        )),
+                                    }));
+                                }
+                            }
+                        }
+                        DtltoSessionWork::BatchInputsReady(ready) => {
+                            let batch_id = ready.batch_id;
+                            let parent_job_id = ready.parent_job_id;
+                            let b_id = batch_id.clone();
+                            let p_id = parent_job_id.clone();
+                            let res = tokio::task::spawn_blocking(move || {
+                                st.mark_dtlto_batch_inputs_ready(&wid, session_id, &b_id, &p_id)
+                            })
+                            .await;
+                            if let Ok(Err(reason)) = res {
+                                tracing::warn!(
+                                    worker_id = %dtlto_worker_id,
+                                    session_id,
+                                    %batch_id,
+                                    %parent_job_id,
+                                    %reason,
+                                    "DTLTO batch inputs ready rejected"
+                                );
+                                let _ = rtx.send(Ok(CoordinatorToWorker {
+                                    msg: Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(
+                                        ThinLtoRequestBlobs {
+                                            batch_id,
+                                            parent_job_id,
+                                            missing_digests: Vec::new(),
+                                            rejected_reason: reason,
+                                        },
+                                    )),
+                                }));
+                            }
+                        }
+                        DtltoSessionWork::BatchCancel(cancel) => {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                st.cancel_dtlto_batch(
+                                    &wid,
+                                    session_id,
+                                    &cancel.batch_id,
+                                    &cancel.parent_job_id,
+                                );
+                            })
+                            .await;
+                        }
+                        DtltoSessionWork::BackendDone(done) => {
+                            let st_for_guards = Arc::clone(&dtlto_state);
+                            let res = tokio::task::spawn_blocking(move || {
+                                st.complete_dtlto_backend_task(
+                                    &wid,
+                                    session_id,
+                                    tok.as_deref(),
+                                    done,
+                                )
+                            })
+                            .await;
+                            if let Ok(s3_guards) = res {
+                                spawn_s3_delete_guards(&st_for_guards, s3_guards);
+                            }
+                        }
+                    }
+                }
+            });
+        }
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -9900,67 +10001,20 @@ impl WorkerService for WorkerServiceImpl {
                                 }
                                 Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(submit)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
-                                    let reply = state.submit_dtlto_batch(
-                                        &worker_id,
-                                        session_id,
-                                        worker_token_id.as_deref(),
-                                        submit,
-                                    );
-                                    let msg = CoordinatorToWorker {
-                                        msg: Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(
-                                            reply,
-                                        )),
-                                    };
-                                    let _ = reliable_tx.send(Ok(msg));
+                                    let _ = dtlto_work_tx.send(DtltoSessionWork::BatchSubmit(submit));
                                 }
                                 Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(ready)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
-                                    if let Err(reason) = state.mark_dtlto_batch_inputs_ready(
-                                        &worker_id,
-                                        session_id,
-                                        &ready.batch_id,
-                                        &ready.parent_job_id,
-                                    ) {
-                                        tracing::warn!(
-                                            %worker_id,
-                                            session_id,
-                                            batch_id = %ready.batch_id,
-                                            parent_job_id = %ready.parent_job_id,
-                                            reason = %reason,
-                                            "DTLTO batch inputs ready rejected"
-                                        );
-                                        let msg = CoordinatorToWorker {
-                                            msg: Some(
-                                                coordinator_to_worker::Msg::ThinLtoRequestBlobs(
-                                                    ThinLtoRequestBlobs {
-                                                        batch_id: ready.batch_id,
-                                                        parent_job_id: ready.parent_job_id,
-                                                        missing_digests: Vec::new(),
-                                                        rejected_reason: reason,
-                                                    },
-                                                ),
-                                            ),
-                                        };
-                                        let _ = reliable_tx.send(Ok(msg));
-                                    }
+                                    let _ = dtlto_work_tx
+                                        .send(DtltoSessionWork::BatchInputsReady(ready));
                                 }
                                 Some(worker_to_coordinator::Msg::ThinLtoBatchCancel(cancel)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
-                                    state.cancel_dtlto_batch(
-                                        &worker_id,
-                                        session_id,
-                                        &cancel.batch_id,
-                                        &cancel.parent_job_id,
-                                    );
+                                    let _ = dtlto_work_tx.send(DtltoSessionWork::BatchCancel(cancel));
                                 }
                                 Some(worker_to_coordinator::Msg::ThinLtoBackendDone(done)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
-                                    state.complete_dtlto_backend_task(
-                                        &worker_id,
-                                        session_id,
-                                        worker_token_id.as_deref(),
-                                        done,
-                                    );
+                                    let _ = dtlto_work_tx.send(DtltoSessionWork::BackendDone(done));
                                 }
                                 Some(worker_to_coordinator::Msg::DtltoLeaderPark(req)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
@@ -10538,6 +10592,7 @@ impl AdminService for AdminServiceImpl {
                                     .is_some_and(|vis| !vis.is_referenced(digest));
                                 let still_safe = still_unreferenced
                                     && !state_bg.is_session_s3_pinned(digest)
+                                    && !state_bg.is_dtlto_s3_pinned(digest)
                                     && !state_bg.cas.is_pinned(digest)
                                     && !s3.contains(digest);
                                 if !still_safe {
@@ -30128,5 +30183,420 @@ mod tests {
             "unexpected error: {}",
             err.message()
         );
+    }
+
+    #[tokio::test]
+    async fn dtlto_worker_session_cloud_cache_hit_ordering_and_fast_path() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::proto::{
+            DtltoClangBackend, DtltoLeaderParkRequest, DtltoLeaderResumeRequest,
+            DtltoTransientChunk, ThinLtoBackendDone, ThinLtoBatchInputsReady, ThinLtoBatchSubmit,
+            ThinLtoJobSpec,
+        };
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.dtlto_transient_cas_max_bytes = 64 * 1024 * 1024;
+            cfg.coordinator.dtlto_max_parked_leaders_per_worker = 2;
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+
+        let tok_leader = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["pool-a".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "leader".to_string(),
+            })
+            .unwrap()
+            .plaintext_token;
+        let tok_peer = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["pool-a".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "peer".to_string(),
+            })
+            .unwrap()
+            .plaintext_token;
+        let tok_tenant = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["pool-a".to_string()],
+                worker_id_prefix: None,
+                quotas: Some(TenantQuotas::starter()),
+                expires_at_unix_secs: None,
+                label: "acme".to_string(),
+            })
+            .unwrap()
+            .plaintext_token;
+
+        let ic_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let mut tc = sample_toolchain();
+        tc.supports_dtlto_leader = true;
+        let connect_ns = |worker_id: &str,
+                          secret: &crate::transport::AuthTokenSecret,
+                          backends: Vec<DtltoClangBackend>| {
+            let chan = coord.channel.clone();
+            let toolchains = if backends.is_empty() {
+                vec![tc.clone()]
+            } else {
+                Vec::new()
+            };
+            let wid = worker_id.to_string();
+            let ic = ic_for(secret);
+            async move {
+                let mut ws_cli = WorkerServiceClient::new(InterceptedService::new(chan, ic));
+                let (tx, rx) = mpsc::channel(32);
+                tx.send(WorkerToCoordinator {
+                    msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                        worker_id: wid,
+                        cpu_cores: 1,
+                        max_concurrent_jobs: 1,
+                        speed_score: 10.0,
+                        sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                        tenant_pool: "pool-a".to_string(),
+                        toolchains,
+                        dtlto_clang_backends: backends,
+                        ..Default::default()
+                    })),
+                })
+                .await
+                .unwrap();
+                let mut stream = ws_cli
+                    .worker_session(ReceiverStream::new(rx))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                let _ = stream.message().await.unwrap().unwrap();
+                (tx, stream)
+            }
+        };
+
+        let (leader_tx, mut leader_rx) = connect_ns("w-leader", &tok_leader, Vec::new()).await;
+        let (peer_tx, mut peer_rx) = connect_ns(
+            "w-peer",
+            &tok_peer,
+            vec![DtltoClangBackend {
+                llvm_major: 22,
+                supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            }],
+        )
+        .await;
+
+        let mut exec_cli = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tok_tenant),
+        ));
+
+        async fn assign_and_park(
+            exec_cli: &mut ExecutionServiceClient<
+                InterceptedService<tonic::transport::Channel, BearerAuthInterceptor>,
+            >,
+            leader_tx: &mpsc::Sender<WorkerToCoordinator>,
+            leader_rx: &mut tonic::Streaming<CoordinatorToWorker>,
+        ) -> (tonic::Streaming<ExecuteEvent>, String) {
+            let mut req = sample_execute_request(Vec::new(), None);
+            req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+            req.allow_cgu_sharding = false;
+            req.no_cache = true;
+            let exec_stream = exec_cli.execute(req).await.unwrap().into_inner();
+            let parent_job_id =
+                match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap()
+                    .msg
+                {
+                    Some(coordinator_to_worker::Msg::AssignJob(j)) => j.job_id,
+                    other => panic!("expected AssignJob, got {other:?}"),
+                };
+            leader_tx
+                .send(WorkerToCoordinator {
+                    msg: Some(worker_to_coordinator::Msg::DtltoLeaderPark(
+                        DtltoLeaderParkRequest {
+                            job_id: parent_job_id.clone(),
+                        },
+                    )),
+                })
+                .await
+                .unwrap();
+            match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .msg
+            {
+                Some(coordinator_to_worker::Msg::DtltoLeaderParkAck(ack)) => assert!(ack.parked),
+                other => panic!("expected DtltoLeaderParkAck, got {other:?}"),
+            }
+            (exec_stream, parent_job_id)
+        }
+
+        let bc_bytes = b"service-cache-bc";
+        let idx_bytes = b"service-cache-idx";
+        let bc_digest = blake3::hash(bc_bytes).to_hex().to_string();
+        let idx_digest = blake3::hash(idx_bytes).to_hex().to_string();
+        let job_spec = ThinLtoJobSpec {
+            job_index: 0,
+            primary_bc_name: "mod0.bc".to_string(),
+            primary_bc_digest: bc_digest.clone(),
+            index_bc_name: "mod0.thinlto.bc".to_string(),
+            index_bc_digest: idx_digest.clone(),
+            imports: Vec::new(),
+        };
+
+        // 1. Cold miss round-trip -> inline `.o` ingested into cloud cache.
+        let (mut exec1, job1_id) =
+            assign_and_park(&mut exec_cli, &leader_tx, &mut leader_rx).await;
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(
+                    ThinLtoBatchSubmit {
+                        batch_id: "b-svc-1".to_string(),
+                        parent_job_id: job1_id.clone(),
+                        llvm_major: 22,
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        common_backend_args: vec!["-O2".to_string()],
+                        jobs: vec![job_spec.clone()],
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(req)) => {
+                assert!(req.rejected_reason.is_empty());
+                assert_eq!(req.missing_digests.len(), 2);
+            }
+            other => panic!("expected ThinLtoRequestBlobs, got {other:?}"),
+        }
+
+        let mut chunks = Vec::new();
+        for (d, bytes) in [(&bc_digest, bc_bytes.as_slice()), (&idx_digest, idx_bytes.as_slice())] {
+            for c in encode_blob_chunks(d, bytes).unwrap() {
+                chunks.push(DtltoTransientChunk {
+                    batch_id: "b-svc-1".to_string(),
+                    digest: d.clone(),
+                    total_size: bytes.len() as u64,
+                    offset: c.offset,
+                    zstd_data: c.zstd_data,
+                    raw_len: u64::from(c.raw_len),
+                });
+            }
+        }
+        let mut dtlto_cli = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tok_leader),
+        ));
+        let up = dtlto_cli
+            .upload_transient_blobs(tokio_stream::iter(chunks))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(up.blobs_uploaded, 2);
+
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(
+                    ThinLtoBatchInputsReady {
+                        batch_id: "b-svc-1".to_string(),
+                        parent_job_id: job1_id.clone(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let task = match tokio::time::timeout(Duration::from_secs(3), peer_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoBackendTask(t)) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        let obj_bytes = b"\x7fELF-svc-cached-obj".to_vec();
+        let obj_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+        let obj_inline = zstd::bulk::compress(&obj_bytes, ZSTD_LEVEL_DEFAULT).unwrap();
+        peer_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBackendDone(
+                    ThinLtoBackendDone {
+                        task_id: task.task_id,
+                        batch_id: "b-svc-1".to_string(),
+                        parent_job_id: job1_id.clone(),
+                        job_index: 0,
+                        ok: true,
+                        obj_digest: obj_digest.clone(),
+                        obj_raw_size: obj_bytes.len() as u64,
+                        obj_zstd_inline: obj_inline,
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoJobResult(res)) => assert!(!res.from_cache),
+            other => panic!("expected ThinLtoJobResult, got {other:?}"),
+        }
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::DtltoLeaderResume(
+                    DtltoLeaderResumeRequest {
+                        job_id: job1_id.clone(),
+                        desired_extra_slots: 0,
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: job1_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        ..Default::default()
+                    }),
+                    duration_ms: 5,
+                    inline_outputs: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+        let _ = recv_terminal_event(&mut exec1).await;
+
+        // 2. Second batch: 100% Cloud ThinLTO cache hit!
+        //    `ThinLtoRequestBlobs` (empty missing_digests) MUST arrive strictly BEFORE `ThinLtoJobResult { from_cache: true }`!
+        let (mut exec2, job2_id) =
+            assign_and_park(&mut exec_cli, &leader_tx, &mut leader_rx).await;
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(
+                    ThinLtoBatchSubmit {
+                        batch_id: "b-svc-2".to_string(),
+                        parent_job_id: job2_id.clone(),
+                        llvm_major: 22,
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        common_backend_args: vec!["-O2".to_string()],
+                        jobs: vec![job_spec],
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(req)) => {
+                assert!(req.rejected_reason.is_empty());
+                assert!(req.missing_digests.is_empty());
+            }
+            other => panic!("expected ThinLtoRequestBlobs BEFORE hit result, got {other:?}"),
+        }
+        match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoJobResult(res)) => {
+                assert!(res.from_cache);
+                assert!(!res.compile_locally);
+                assert_eq!(res.obj_digest, obj_digest);
+                assert_eq!(res.obj_raw_size, obj_bytes.len() as u64);
+                assert!(res.obj_zstd_inline.is_empty());
+            }
+            other => panic!("expected cached ThinLtoJobResult, got {other:?}"),
+        }
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(
+                    ThinLtoBatchInputsReady {
+                        batch_id: "b-svc-2".to_string(),
+                        parent_job_id: job2_id.clone(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::DtltoLeaderResume(
+                    DtltoLeaderResumeRequest {
+                        job_id: job2_id.clone(),
+                        desired_extra_slots: 0,
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: job2_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        ..Default::default()
+                    }),
+                    duration_ms: 5,
+                    inline_outputs: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+        let _ = recv_terminal_event(&mut exec2).await;
+
+        let snap = coord.state.metrics_snapshot();
+        assert_eq!(snap.dtlto_cache_hits_total, 1);
+        assert_eq!(snap.dtlto_cache_misses_total, 1);
+
+        drop(leader_tx);
+        drop(peer_tx);
     }
 }
