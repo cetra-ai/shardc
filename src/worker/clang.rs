@@ -19,16 +19,29 @@ use crate::worker::safe_fs;
 use crate::worker::toolchain::is_darwin_target;
 
 pub const MIN_REMOTE_CLANG_MAJOR: u32 = 19;
+pub const MIN_DTLTO_CLANG_MAJOR: u32 = 22;
 pub const MAX_C_OBJECT_STDIO_BYTES: usize = 64 * 1024;
 
 const PROBE_C_SOURCE: &[u8] = b"int shardc_probe(void) { return 0; }\n";
 pub(crate) const DEFAULT_CLANG_NAMES: &[&str] = &["clang-21", "clang-20", "clang-19", "clang"];
+pub(crate) const DEFAULT_DTLTO_CLANG_NAMES: &[&str] =
+    &["clang-25", "clang-24", "clang-23", "clang-22", "clang"];
 pub(crate) const DEFAULT_CLANG_DIRS: &[&str] = &["/usr/bin", "/usr/local/bin"];
+pub const SUPPORTED_DTLTO_TARGETS: &[&str] = &[
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+];
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredClang {
     pub clang_bin: PathBuf,
     pub info: ClangToolchainInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredDtltoClang {
+    pub clang_bin: PathBuf,
+    pub info: crate::proto::DtltoClangBackend,
 }
 
 /// Parses major version and normalized first-line banner from `clang --version` output.
@@ -294,12 +307,8 @@ fn probe_clang_target_lang(
     is_valid_object_for_target(&bytes, target_triple)
 }
 
-fn probe_clang_candidate(candidate: PathBuf) -> Option<DiscoveredClang> {
-    if !is_executable_file(&candidate) {
-        return None;
-    }
-
-    let ver_out = std::process::Command::new(&candidate)
+fn probe_clang_version_info(candidate: &Path) -> Option<(u32, String, String)> {
+    let ver_out = std::process::Command::new(candidate)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -311,7 +320,15 @@ fn probe_clang_candidate(candidate: PathBuf) -> Option<DiscoveredClang> {
     }
 
     let stdout_str = String::from_utf8_lossy(&ver_out.stdout);
-    let (_major, clang_version, version_banner) = parse_clang_version(&stdout_str)?;
+    parse_clang_version(&stdout_str)
+}
+
+fn probe_clang_candidate(candidate: PathBuf) -> Option<DiscoveredClang> {
+    if !is_executable_file(&candidate) {
+        return None;
+    }
+
+    let (_major, clang_version, version_banner) = probe_clang_version_info(&candidate)?;
 
     let probe_tmp = tempfile::Builder::new()
         .prefix("shardc-clang-probe-")
@@ -419,6 +436,70 @@ pub fn discover_clang(explicit_path: Option<&Path>) -> Option<DiscoveredClang> {
     }
 
     None
+}
+
+/// Discovers official versioned `clang` binaries (`major >= MIN_DTLTO_CLANG_MAJOR`) across
+/// `dirs` × `names`, probing C compilation for each target in `SUPPORTED_DTLTO_TARGETS`,
+/// deduplicating by canonical path and LLVM major version, and returning results sorted by
+/// `llvm_major` ascending.
+pub(crate) fn discover_dtlto_clang_backends_in_dirs(
+    dirs: &[&Path],
+    names: &[&str],
+) -> Vec<DiscoveredDtltoClang> {
+    let mut seen_canonical = HashSet::new();
+    let mut seen_majors = HashSet::new();
+    let mut discovered = Vec::new();
+
+    for &name in names {
+        for &dir in dirs {
+            let candidate = dir.join(name);
+            if !is_executable_file(&candidate) {
+                continue;
+            }
+            let canon = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+            if !seen_canonical.insert(canon) {
+                continue;
+            }
+            let Some((llvm_major, _, _)) = probe_clang_version_info(&candidate) else {
+                continue;
+            };
+            if llvm_major < MIN_DTLTO_CLANG_MAJOR || seen_majors.contains(&llvm_major) {
+                continue;
+            }
+            let Ok(probe_tmp) = tempfile::Builder::new()
+                .prefix("shardc-dtlto-clang-probe-")
+                .tempdir()
+            else {
+                continue;
+            };
+            let mut supported_targets = Vec::new();
+            for &target in SUPPORTED_DTLTO_TARGETS {
+                if probe_clang_target_lang(&candidate, probe_tmp.path(), target, "c") {
+                    supported_targets.push(target.to_string());
+                }
+            }
+            if !supported_targets.is_empty() {
+                seen_majors.insert(llvm_major);
+                discovered.push(DiscoveredDtltoClang {
+                    clang_bin: candidate,
+                    info: crate::proto::DtltoClangBackend {
+                        llvm_major,
+                        supported_targets,
+                    },
+                });
+            }
+        }
+    }
+
+    discovered.sort_by_key(|d| d.info.llvm_major);
+    discovered
+}
+
+/// Discovers DTLTO-capable `clang-22+` backends in `DEFAULT_CLANG_DIRS` using
+/// `DEFAULT_DTLTO_CLANG_NAMES`, sorted by `llvm_major` ascending.
+pub fn discover_dtlto_clang_backends() -> Vec<DiscoveredDtltoClang> {
+    let dirs: Vec<&Path> = DEFAULT_CLANG_DIRS.iter().map(Path::new).collect();
+    discover_dtlto_clang_backends_in_dirs(&dirs, DEFAULT_DTLTO_CLANG_NAMES)
 }
 
 /// Builds the exact `clang` argv for compiling `input_path` to `output_path`.
@@ -1468,5 +1549,109 @@ mod tests {
             .object_bytes
             .expect("MSVC compile must produce COFF object bytes");
         assert!(is_valid_object_for_target(&obj, "x86_64-pc-windows-msvc"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_dtlto_clang_backends_filters_major_and_dedups() {
+        assert_eq!(DEFAULT_CLANG_NAMES, &["clang-21", "clang-20", "clang-19", "clang"]);
+        assert!(DEFAULT_CLANG_NAMES.iter().position(|&n| n == "clang-19").is_some());
+
+        let write_fake_clang = |path: &Path, banner: &str| {
+            let script = format!(
+                r#"#!/bin/sh
+if [ "${{1:-}}" = "--version" ]; then
+  printf '%s\n' '{banner}'
+  exit 0
+fi
+target=""
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --target=*) target="${{1#--target=}}" ;;
+    -o) shift; out="${{1:-}}" ;;
+  esac
+  shift
+done
+if [ -z "$out" ]; then
+  exit 1
+fi
+case "$target" in
+  x86_64-unknown-linux-gnu)
+    printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\001\000\076\000' > "$out"
+    ;;
+  aarch64-unknown-linux-gnu)
+    printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\001\000\267\000' > "$out"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+dd if=/dev/zero bs=1 count=44 >> "$out" 2>/dev/null
+exit 0
+"#
+            );
+            let status = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "cat > \"$1\" && chmod 0755 \"$1\"",
+                    "sh",
+                    &path.to_string_lossy(),
+                ])
+                .stdin(Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    use std::io::Write as _;
+                    if let Some(mut stdin) = child.stdin.take() {
+                        stdin.write_all(script.as_bytes())?;
+                    }
+                    child.wait()
+                })
+                .expect("write fake clang via sh");
+            assert!(status.success());
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir_a = dir.path().join("bin_a");
+        let dir_b = dir.path().join("bin_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        // clang-19 (< 22) must be ignored.
+        write_fake_clang(&dir_a.join("clang-19"), "Ubuntu clang version 19.1.7");
+        // Apple clang must be ignored even if major >= 22.
+        write_fake_clang(&dir_a.join("clang-24"), "Apple clang version 24.0.0");
+        // clang-23 in dir_a and duplicate clang-23 in dir_b (same major -> deduped).
+        let clang_23_a = dir_a.join("clang-23");
+        write_fake_clang(&clang_23_a, "Ubuntu clang version 23.1.8");
+        write_fake_clang(&dir_b.join("clang-23"), "Ubuntu clang version 23.1.8");
+        // clang-22 in dir_a and symlink `clang -> clang-22` (same canonical path -> deduped).
+        let clang_22_a = dir_a.join("clang-22");
+        write_fake_clang(&clang_22_a, "Ubuntu clang version 22.1.8");
+        std::os::unix::fs::symlink(&clang_22_a, dir_a.join("clang")).unwrap();
+
+        let found = discover_dtlto_clang_backends_in_dirs(
+            &[dir_a.as_path(), dir_b.as_path()],
+            &["clang-24", "clang-23", "clang-22", "clang-19", "clang"],
+        );
+        assert_eq!(found.len(), 2, "expected 22 and 23 only, got: {found:?}");
+        assert_eq!(found[0].clang_bin, clang_22_a);
+        assert_eq!(found[0].info.llvm_major, 22);
+        assert_eq!(
+            found[0].info.supported_targets,
+            vec![
+                "x86_64-unknown-linux-gnu".to_string(),
+                "aarch64-unknown-linux-gnu".to_string(),
+            ]
+        );
+        assert_eq!(found[1].clang_bin, clang_23_a);
+        assert_eq!(found[1].info.llvm_major, 23);
+        assert_eq!(
+            found[1].info.supported_targets,
+            vec![
+                "x86_64-unknown-linux-gnu".to_string(),
+                "aarch64-unknown-linux-gnu".to_string(),
+            ]
+        );
     }
 }

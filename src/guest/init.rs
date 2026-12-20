@@ -645,6 +645,10 @@ mod linux_ops {
                             p,
                         )
                 });
+            let dtlto_clang_backends = crate::worker::clang::discover_dtlto_clang_backends()
+                .into_iter()
+                .map(|d| d.info)
+                .collect();
 
             Ok(GuestCapabilities {
                 host_triple,
@@ -661,7 +665,7 @@ mod linux_ops {
                 supports_self_contained_linking: true,
                 supports_msvc_lld,
                 supports_ws_extra_files: true,
-                dtlto_clang_backends: Vec::new(),
+                dtlto_clang_backends,
             })
         }
 

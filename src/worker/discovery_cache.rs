@@ -2,9 +2,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::proto::{ClangTargetCapability, ClangToolchainInfo, ToolchainInfo};
+use crate::proto::{ClangTargetCapability, ClangToolchainInfo, DtltoClangBackend, ToolchainInfo};
 use crate::worker::clang::{
-    DEFAULT_CLANG_DIRS, DEFAULT_CLANG_NAMES, DiscoveredClang, discover_clang, is_executable_file,
+    DEFAULT_CLANG_DIRS, DEFAULT_CLANG_NAMES, DEFAULT_DTLTO_CLANG_NAMES, DiscoveredClang,
+    DiscoveredDtltoClang, discover_clang, discover_dtlto_clang_backends, is_executable_file,
 };
 use crate::worker::toolchain::{
     DEFAULT_DARWIN_DSYMUTIL_NAMES, DEFAULT_DARWIN_LLVM_AR_NAMES, DEFAULT_LLVM_TOOL_DIRS,
@@ -12,7 +13,7 @@ use crate::worker::toolchain::{
     is_executable_tool_file,
 };
 
-pub const DISCOVERY_CACHE_SCHEMA_VERSION: u32 = 5;
+pub const DISCOVERY_CACHE_SCHEMA_VERSION: u32 = 6;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -44,6 +45,7 @@ pub struct WorkerDiscoveryResult {
     pub clang: Option<DiscoveredClang>,
     pub dsymutil_bin: Option<PathBuf>,
     pub llvm_ar_bin: Option<PathBuf>,
+    pub dtlto_clang_backends: Vec<DiscoveredDtltoClang>,
     pub cache_hit: bool,
     pub cache_miss_reason: Option<String>,
 }
@@ -53,6 +55,7 @@ pub(crate) struct DiscoveryProbes<'a> {
     pub clang: &'a (dyn Fn(Option<&Path>) -> Option<DiscoveredClang> + Sync),
     pub dsymutil: &'a (dyn Fn(Option<&Path>) -> Option<PathBuf> + Sync),
     pub llvm_ar: &'a (dyn Fn(Option<&Path>) -> Option<PathBuf> + Sync),
+    pub dtlto_clang_backends: &'a (dyn Fn() -> Vec<DiscoveredDtltoClang> + Sync),
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -73,6 +76,8 @@ struct CachedToolchainInfo {
     supports_msvc_lld_linking: bool,
     clippy_supported: bool,
     rustdoc_supported: bool,
+    supports_bundled_rust_lld: bool,
+    supports_dtlto_leader: bool,
 }
 
 impl From<&ToolchainInfo> for CachedToolchainInfo {
@@ -94,6 +99,8 @@ impl From<&ToolchainInfo> for CachedToolchainInfo {
             supports_msvc_lld_linking: info.supports_msvc_lld_linking,
             clippy_supported: info.clippy_supported,
             rustdoc_supported: info.rustdoc_supported,
+            supports_bundled_rust_lld: info.supports_bundled_rust_lld,
+            supports_dtlto_leader: info.supports_dtlto_leader,
         }
     }
 }
@@ -117,8 +124,8 @@ impl From<CachedToolchainInfo> for ToolchainInfo {
             supports_msvc_lld_linking: info.supports_msvc_lld_linking,
             clippy_supported: info.clippy_supported,
             rustdoc_supported: info.rustdoc_supported,
-            supports_bundled_rust_lld: false,
-            supports_dtlto_leader: false,
+            supports_bundled_rust_lld: info.supports_bundled_rust_lld,
+            supports_dtlto_leader: info.supports_dtlto_leader,
         }
     }
 }
@@ -197,6 +204,35 @@ struct CachedClangEntry {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CachedDtltoClangEntry {
+    clang_bin: PathBuf,
+    llvm_major: u32,
+    supported_targets: Vec<String>,
+}
+
+impl From<&DiscoveredDtltoClang> for CachedDtltoClangEntry {
+    fn from(d: &DiscoveredDtltoClang) -> Self {
+        Self {
+            clang_bin: d.clang_bin.clone(),
+            llvm_major: d.info.llvm_major,
+            supported_targets: d.info.supported_targets.clone(),
+        }
+    }
+}
+
+impl From<CachedDtltoClangEntry> for DiscoveredDtltoClang {
+    fn from(e: CachedDtltoClangEntry) -> Self {
+        Self {
+            clang_bin: e.clang_bin,
+            info: DtltoClangBackend {
+                llvm_major: e.llvm_major,
+                supported_targets: e.supported_targets,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct DiscoveryCacheFile {
     schema_version: u32,
     shardc_version: String,
@@ -216,6 +252,8 @@ struct DiscoveryCacheFile {
     configured_llvm_ar_path: Option<PathBuf>,
     llvm_ar_candidates: Vec<PathFingerprint>,
     llvm_ar_bin: Option<PathBuf>,
+    dtlto_clang_candidates: Vec<PathFingerprint>,
+    dtlto_clang_backends: Vec<CachedDtltoClangEntry>,
 }
 
 struct SysrootFingerprints {
@@ -241,6 +279,7 @@ struct EnvSnapshot {
     dsymutil_candidates: Vec<PathFingerprint>,
     configured_llvm_ar_path: Option<PathBuf>,
     llvm_ar_candidates: Vec<PathFingerprint>,
+    dtlto_clang_candidates: Vec<PathFingerprint>,
 }
 
 fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
@@ -470,6 +509,16 @@ fn snapshot_clang_candidates(
     out
 }
 
+fn snapshot_dtlto_clang_candidates() -> Vec<PathFingerprint> {
+    let mut out = Vec::with_capacity(DEFAULT_DTLTO_CLANG_NAMES.len() * DEFAULT_CLANG_DIRS.len());
+    for &name in DEFAULT_DTLTO_CLANG_NAMES {
+        for &dir in DEFAULT_CLANG_DIRS {
+            out.push(path_fingerprint(&Path::new(dir).join(name)));
+        }
+    }
+    out
+}
+
 fn snapshot_llvm_tool_candidates(
     configured: Option<&Path>,
     names: &[&str],
@@ -545,6 +594,7 @@ fn capture_env_snapshot(
             DEFAULT_DARWIN_LLVM_AR_NAMES,
             env,
         ),
+        dtlto_clang_candidates: snapshot_dtlto_clang_candidates(),
     }
 }
 
@@ -719,6 +769,9 @@ fn try_load_valid_cache(
     {
         return Err("llvm-ar configuration or candidates changed".to_string());
     }
+    if file.dtlto_clang_candidates != snap.dtlto_clang_candidates {
+        return Err("dtlto clang candidates changed".to_string());
+    }
 
     let clang = match file.clang {
         Some(c) => {
@@ -735,6 +788,17 @@ fn try_load_valid_cache(
         }
         None => None,
     };
+
+    let mut dtlto_clang_backends = Vec::with_capacity(file.dtlto_clang_backends.len());
+    for entry in file.dtlto_clang_backends {
+        if !is_executable_file(&entry.clang_bin) {
+            return Err(format!(
+                "cached dtlto clang binary is no longer executable: {}",
+                entry.clang_bin.display()
+            ));
+        }
+        dtlto_clang_backends.push(DiscoveredDtltoClang::from(entry));
+    }
 
     if let Some(ref bin) = file.dsymutil_bin
         && !is_executable_tool_file(bin)
@@ -758,6 +822,7 @@ fn try_load_valid_cache(
         clang,
         dsymutil_bin: file.dsymutil_bin,
         llvm_ar_bin: file.llvm_ar_bin,
+        dtlto_clang_backends,
         cache_hit: true,
         cache_miss_reason: None,
     })
@@ -769,6 +834,7 @@ fn build_cache_file(
     clang: Option<&DiscoveredClang>,
     dsymutil_bin: Option<&Path>,
     llvm_ar_bin: Option<&Path>,
+    dtlto_clang_backends: &[DiscoveredDtltoClang],
 ) -> anyhow::Result<DiscoveryCacheFile> {
     let mut cached_toolchains = Vec::with_capacity(toolchains.len());
     for tc in toolchains {
@@ -837,6 +903,11 @@ fn build_cache_file(
         configured_llvm_ar_path: snap.configured_llvm_ar_path.clone(),
         llvm_ar_candidates: snap.llvm_ar_candidates.clone(),
         llvm_ar_bin: llvm_ar_bin.map(Path::to_path_buf),
+        dtlto_clang_candidates: snap.dtlto_clang_candidates.clone(),
+        dtlto_clang_backends: dtlto_clang_backends
+            .iter()
+            .map(CachedDtltoClangEntry::from)
+            .collect(),
     })
 }
 
@@ -871,17 +942,22 @@ fn run_probes_in_parallel(
     Option<DiscoveredClang>,
     Option<PathBuf>,
     Option<PathBuf>,
+    Vec<DiscoveredDtltoClang>,
 ) {
     std::thread::scope(|s| {
         let h_tc = s.spawn(|| (probes.rustc_toolchains)());
         let h_clang = s.spawn(|| (probes.clang)(clang_path));
         let h_dsym = s.spawn(|| (probes.dsymutil)(dsymutil_path));
         let h_ar = s.spawn(|| (probes.llvm_ar)(llvm_ar_path));
+        let h_dtlto = s.spawn(|| (probes.dtlto_clang_backends)());
         (
             h_tc.join().expect("rustc toolchains probe thread panicked"),
             h_clang.join().expect("clang probe thread panicked"),
             h_dsym.join().expect("dsymutil probe thread panicked"),
             h_ar.join().expect("llvm-ar probe thread panicked"),
+            h_dtlto
+                .join()
+                .expect("dtlto clang backends probe thread panicked"),
         )
     })
 }
@@ -903,6 +979,7 @@ pub fn discover_worker_capabilities_cached(
         clang: &discover_clang,
         dsymutil: &discover_darwin_dsymutil,
         llvm_ar: &discover_darwin_llvm_ar,
+        dtlto_clang_backends: &discover_dtlto_clang_backends,
     };
     let current_exe = std::env::current_exe().ok();
     discover_worker_capabilities_with_probes(
@@ -933,13 +1010,14 @@ pub(crate) fn discover_worker_capabilities_with_probes(
     probes: &DiscoveryProbes<'_>,
 ) -> anyhow::Result<WorkerDiscoveryResult> {
     let Some(cache_path) = cache_path else {
-        let (toolchains, clang, dsymutil_bin, llvm_ar_bin) =
+        let (toolchains, clang, dsymutil_bin, llvm_ar_bin, dtlto_clang_backends) =
             run_probes_in_parallel(probes, clang_path, dsymutil_path, llvm_ar_path);
         return Ok(WorkerDiscoveryResult {
             toolchains,
             clang,
             dsymutil_bin,
             llvm_ar_bin,
+            dtlto_clang_backends,
             cache_hit: false,
             cache_miss_reason: Some("cache disabled".to_string()),
         });
@@ -955,7 +1033,7 @@ pub(crate) fn discover_worker_capabilities_with_probes(
         }
     };
 
-    let (toolchains, clang, dsymutil_bin, llvm_ar_bin) =
+    let (toolchains, clang, dsymutil_bin, llvm_ar_bin, dtlto_clang_backends) =
         run_probes_in_parallel(probes, clang_path, dsymutil_path, llvm_ar_path);
 
     match build_cache_file(
@@ -964,6 +1042,7 @@ pub(crate) fn discover_worker_capabilities_with_probes(
         clang.as_ref(),
         dsymutil_bin.as_deref(),
         llvm_ar_bin.as_deref(),
+        &dtlto_clang_backends,
     )
     .and_then(|cache_file| write_cache_atomic(cache_path, &cache_file))
     {
@@ -983,6 +1062,7 @@ pub(crate) fn discover_worker_capabilities_with_probes(
         clang,
         dsymutil_bin,
         llvm_ar_bin,
+        dtlto_clang_backends,
         cache_hit: false,
         cache_miss_reason: Some(miss_reason),
     })
@@ -1228,6 +1308,7 @@ mod tests {
                     Some(ar.clone())
                 }
             },
+            dtlto_clang_backends: &Vec::new,
         };
         discover_worker_capabilities_with_probes(
             Some(&fix.cache_path),
@@ -1770,6 +1851,7 @@ mod tests {
                 counters.llvm_ar.fetch_add(1, Ordering::SeqCst);
                 Some(ar.clone())
             },
+            dtlto_clang_backends: &Vec::new,
         };
 
         let disabled = discover_worker_capabilities_with_probes(
@@ -1850,6 +1932,7 @@ mod tests {
                 counters.llvm_ar.fetch_add(1, Ordering::SeqCst);
                 Some(ar.clone())
             },
+            dtlto_clang_backends: &Vec::new,
         };
 
         let first = discover_worker_capabilities_with_probes(
@@ -1937,6 +2020,7 @@ mod tests {
                 counters.llvm_ar.fetch_add(1, Ordering::SeqCst);
                 Some(ar.clone())
             },
+            dtlto_clang_backends: &Vec::new,
         };
 
         let first = discover_worker_capabilities_with_probes(
@@ -2024,6 +2108,7 @@ mod tests {
                 counters.llvm_ar.fetch_add(1, Ordering::SeqCst);
                 Some(ar.clone())
             },
+            dtlto_clang_backends: &Vec::new,
         };
 
         let first = discover_worker_capabilities_with_probes(
@@ -2042,7 +2127,7 @@ mod tests {
 
         let raw_json = std::fs::read_to_string(&fix.cache_path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
-        assert_eq!(parsed["schema_version"], 5);
+        assert_eq!(parsed["schema_version"], DISCOVERY_CACHE_SCHEMA_VERSION);
 
         let hit = discover_worker_capabilities_with_probes(
             Some(&fix.cache_path),
@@ -2062,5 +2147,183 @@ mod tests {
             cl.info.target_capabilities
         );
         assert_eq!(counters.clang.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_cache_v6_roundtrip_and_dtlto_invalidation() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let fix = FakeEnvFixture::new();
+        let env = fix.env_map();
+        let counters = ProbeCounters::new();
+
+        let mut tc = fix.sample_toolchain();
+        tc.info.supports_bundled_rust_lld = true;
+        tc.info.supports_dtlto_leader = true;
+        let cl = fix.sample_clang();
+        let dsym = fix.dsymutil_bin.clone();
+        let ar = fix.llvm_ar_bin.clone();
+
+        let fake_clang_22 = fix._tmp.path().join("bin").join("clang-22");
+        write_exec_file(&fake_clang_22, b"#!/bin/sh\nexit 0\n");
+        let fake_clang_23 = fix._tmp.path().join("bin").join("clang-23");
+        write_exec_file(&fake_clang_23, b"#!/bin/sh\nexit 0\n");
+        let dtlto_list = vec![
+            DiscoveredDtltoClang {
+                clang_bin: fake_clang_22.clone(),
+                info: DtltoClangBackend {
+                    llvm_major: 22,
+                    supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                },
+            },
+            DiscoveredDtltoClang {
+                clang_bin: fake_clang_23.clone(),
+                info: DtltoClangBackend {
+                    llvm_major: 23,
+                    supported_targets: vec![
+                        "x86_64-unknown-linux-gnu".to_string(),
+                        "aarch64-unknown-linux-gnu".to_string(),
+                    ],
+                },
+            },
+        ];
+
+        let dtlto_probe_calls = AtomicUsize::new(0);
+        let probes = DiscoveryProbes {
+            rustc_toolchains: &|| {
+                counters.tc.fetch_add(1, Ordering::SeqCst);
+                vec![tc.clone()]
+            },
+            clang: &|_| {
+                counters.clang.fetch_add(1, Ordering::SeqCst);
+                Some(cl.clone())
+            },
+            dsymutil: &|_| {
+                counters.dsymutil.fetch_add(1, Ordering::SeqCst);
+                Some(dsym.clone())
+            },
+            llvm_ar: &|_| {
+                counters.llvm_ar.fetch_add(1, Ordering::SeqCst);
+                Some(ar.clone())
+            },
+            dtlto_clang_backends: &|| {
+                dtlto_probe_calls.fetch_add(1, Ordering::SeqCst);
+                dtlto_list.clone()
+            },
+        };
+
+        // 1. Cold probe populates v6 cache with bundled rust-lld, DTLTO leader, and clang-22/23.
+        let first = discover_worker_capabilities_with_probes(
+            Some(&fix.cache_path),
+            Some(&fix.clang_bin),
+            Some(&fix.dsymutil_bin),
+            Some(&fix.llvm_ar_bin),
+            false,
+            true,
+            &|k| env.get(k).cloned(),
+            Some(&fix.shardc_exe),
+            &probes,
+        )
+        .unwrap();
+        assert!(!first.cache_hit);
+        assert_eq!(dtlto_probe_calls.load(Ordering::SeqCst), 1);
+
+        let raw_json = std::fs::read_to_string(&fix.cache_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(parsed["schema_version"], 6);
+
+        // 2. Warm hit preserves all DTLTO fields without invoking probes.
+        let hit = discover_worker_capabilities_with_probes(
+            Some(&fix.cache_path),
+            Some(&fix.clang_bin),
+            Some(&fix.dsymutil_bin),
+            Some(&fix.llvm_ar_bin),
+            false,
+            true,
+            &|k| env.get(k).cloned(),
+            Some(&fix.shardc_exe),
+            &probes,
+        )
+        .unwrap();
+        assert!(hit.cache_hit);
+        assert!(hit.toolchains[0].info.supports_bundled_rust_lld);
+        assert!(hit.toolchains[0].info.supports_dtlto_leader);
+        assert_eq!(hit.dtlto_clang_backends, dtlto_list);
+        assert_eq!(dtlto_probe_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Un-chmod'ing cached clang_bin invalidates the cache.
+        std::fs::set_permissions(&fake_clang_22, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let miss_unchmod = discover_worker_capabilities_with_probes(
+            Some(&fix.cache_path),
+            Some(&fix.clang_bin),
+            Some(&fix.dsymutil_bin),
+            Some(&fix.llvm_ar_bin),
+            false,
+            true,
+            &|k| env.get(k).cloned(),
+            Some(&fix.shardc_exe),
+            &probes,
+        )
+        .unwrap();
+        assert!(!miss_unchmod.cache_hit);
+        assert!(
+            miss_unchmod
+                .cache_miss_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("dtlto clang binary")),
+            "unexpected miss reason: {:?}",
+            miss_unchmod.cache_miss_reason
+        );
+        assert_eq!(dtlto_probe_calls.load(Ordering::SeqCst), 2);
+
+        // Restore permissions and warm cache again, then mutate dtlto_clang_candidates in JSON.
+        std::fs::set_permissions(&fake_clang_22, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rehit = discover_worker_capabilities_with_probes(
+            Some(&fix.cache_path),
+            Some(&fix.clang_bin),
+            Some(&fix.dsymutil_bin),
+            Some(&fix.llvm_ar_bin),
+            false,
+            true,
+            &|k| env.get(k).cloned(),
+            Some(&fix.shardc_exe),
+            &probes,
+        )
+        .unwrap();
+        assert!(rehit.cache_hit);
+
+        let mut json_mut: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&fix.cache_path).unwrap()).unwrap();
+        json_mut["dtlto_clang_candidates"][0]["meta"] = serde_json::json!({
+            "size": 12345,
+            "mtime_secs": 999,
+            "mtime_nanos": 0,
+            "mode": 33261
+        });
+        std::fs::write(&fix.cache_path, serde_json::to_vec(&json_mut).unwrap()).unwrap();
+
+        let miss_cand = discover_worker_capabilities_with_probes(
+            Some(&fix.cache_path),
+            Some(&fix.clang_bin),
+            Some(&fix.dsymutil_bin),
+            Some(&fix.llvm_ar_bin),
+            false,
+            true,
+            &|k| env.get(k).cloned(),
+            Some(&fix.shardc_exe),
+            &probes,
+        )
+        .unwrap();
+        assert!(!miss_cand.cache_hit);
+        assert!(
+            miss_cand
+                .cache_miss_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("dtlto clang candidates changed")),
+            "unexpected miss reason: {:?}",
+            miss_cand.cache_miss_reason
+        );
+        assert_eq!(dtlto_probe_calls.load(Ordering::SeqCst), 3);
     }
 }

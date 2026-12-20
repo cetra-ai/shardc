@@ -39,6 +39,8 @@ use crate::worker::guest_verify::{
 
 const WRITER_QUEUE_CAPACITY: usize = 128;
 const STREAM_QUEUE_CAPACITY: usize = 64;
+const MAX_GUEST_DTLTO_CLANG_BACKENDS: usize = 32;
+const MAX_GUEST_DTLTO_CLANG_TARGETS: usize = 128;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StageStats {
@@ -656,6 +658,20 @@ impl GuestControlClient {
                             "invalid GuestCapabilities.clang field bounds".to_string(),
                         ));
                     }
+                }
+                if caps.dtlto_clang_backends.len() > MAX_GUEST_DTLTO_CLANG_BACKENDS
+                    || !caps.dtlto_clang_backends.iter().all(|b| {
+                        (crate::worker::clang::MIN_DTLTO_CLANG_MAJOR..=1000).contains(&b.llvm_major)
+                            && !b.supported_targets.is_empty()
+                            && b.supported_targets.len() <= MAX_GUEST_DTLTO_CLANG_TARGETS
+                            && b.supported_targets.iter().all(|t| {
+                                t.len() <= 256 && crate::toolchain::validate_toolchain_spec(t)
+                            })
+                    })
+                {
+                    return Err(GuestProtocolViolation::Policy(
+                        "invalid GuestCapabilities.dtlto_clang_backends field bounds".to_string(),
+                    ));
                 }
                 Ok(caps)
             }
@@ -3300,5 +3316,96 @@ mod tests {
             .await
             .expect("server must receive CancelStream")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_capabilities_validates_dtlto_clang_backends_bounds() {
+        use crate::proto::DtltoClangBackend;
+
+        let run_probe = |backends: Vec<DtltoClangBackend>| async move {
+            let (client_end, server_end) = tokio::net::UnixStream::pair().unwrap();
+            let server_task = tokio::spawn(async move {
+                let mut s = GuestStream::Unix(server_end);
+                let req: ControlRequest = read_frame(&mut s).await.unwrap().unwrap();
+                let resp = ControlResponse {
+                    req_id: req.req_id,
+                    ok: true,
+                    error: String::new(),
+                    payload: Some(control_response::Payload::ProbeCapabilitiesAck(
+                        GuestCapabilities {
+                            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                            glibc_major: 2,
+                            glibc_minor: 39,
+                            has_glibc: true,
+                            supports_native_linking: false,
+                            clang: None,
+                            supports_darwin_dsymutil: false,
+                            supports_darwin_llvm_ar: false,
+                            supports_gnu_lld: false,
+                            supports_darwin_lld: false,
+                            supports_real_ws_manifest: true,
+                            supports_self_contained_linking: true,
+                            supports_msvc_lld: false,
+                            supports_ws_extra_files: true,
+                            dtlto_clang_backends: backends,
+                        },
+                    )),
+                };
+                write_frame(&mut s, &resp).await.unwrap();
+            });
+            let mut ctrl = GuestControlClient::from_stream(GuestStream::Unix(client_end));
+            let res = ctrl.probe_capabilities(Duration::from_secs(2)).await;
+            server_task.await.unwrap();
+            res
+        };
+
+        // Valid entry succeeds.
+        let valid = vec![DtltoClangBackend {
+            llvm_major: 22,
+            supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+        }];
+        assert!(run_probe(valid).await.is_ok());
+
+        // Invalid llvm_major < 22 fails.
+        let bad_major = vec![DtltoClangBackend {
+            llvm_major: 21,
+            supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+        }];
+        assert!(matches!(
+            run_probe(bad_major).await,
+            Err(GuestProtocolViolation::Policy(_))
+        ));
+
+        // Empty supported_targets fails.
+        let empty_targets = vec![DtltoClangBackend {
+            llvm_major: 22,
+            supported_targets: Vec::new(),
+        }];
+        assert!(matches!(
+            run_probe(empty_targets).await,
+            Err(GuestProtocolViolation::Policy(_))
+        ));
+
+        // Invalid target spec fails.
+        let bad_target = vec![DtltoClangBackend {
+            llvm_major: 22,
+            supported_targets: vec!["../escape".to_string()],
+        }];
+        assert!(matches!(
+            run_probe(bad_target).await,
+            Err(GuestProtocolViolation::Policy(_))
+        ));
+
+        // > 32 entries fails.
+        let too_many = (0..=MAX_GUEST_DTLTO_CLANG_BACKENDS)
+            .map(|_| DtltoClangBackend {
+                llvm_major: 22,
+                supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            })
+            .collect();
+        assert!(matches!(
+            run_probe(too_many).await,
+            Err(GuestProtocolViolation::Policy(_))
+        ));
     }
 }

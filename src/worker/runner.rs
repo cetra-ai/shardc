@@ -2054,6 +2054,7 @@ fn update_rtt_ewma(prev_ms: f64, sample_ms: f64) -> f64 {
 fn aggregate_toolchain_infos(
     toolchains: &[DiscoveredToolchain],
     allow_sysroot_lld: bool,
+    allow_dtlto_leader: bool,
     allow_rustdoc: bool,
 ) -> Vec<ToolchainInfo> {
     let mut aggregated: Vec<ToolchainInfo> = Vec::new();
@@ -2066,6 +2067,7 @@ fn aggregate_toolchain_infos(
             tc.info.llvm_version.clone(),
         );
         if let Some(&idx) = index.get(&key) {
+            let bundled_lld = allow_sysroot_lld && tc.info.supports_bundled_rust_lld;
             aggregated[idx].cgu_sharding_supported |= tc.info.cgu_sharding_supported;
             aggregated[idx].supports_sysroot_lld_linking |=
                 allow_sysroot_lld && tc.info.supports_sysroot_lld_linking;
@@ -2073,6 +2075,9 @@ fn aggregate_toolchain_infos(
                 allow_sysroot_lld && tc.info.supports_darwin_lld_linking;
             aggregated[idx].supports_msvc_lld_linking |=
                 allow_sysroot_lld && tc.info.supports_msvc_lld_linking;
+            aggregated[idx].supports_bundled_rust_lld |= bundled_lld;
+            aggregated[idx].supports_dtlto_leader |=
+                allow_dtlto_leader && bundled_lld && tc.info.supports_dtlto_leader;
             aggregated[idx].bitcode_sharding_supported |= tc.info.bitcode_sharding_supported;
             aggregated[idx].parallel_frontend_supported |= tc.info.parallel_frontend_supported;
             aggregated[idx].cranelift_supported |= tc.info.cranelift_supported;
@@ -2098,6 +2103,9 @@ fn aggregate_toolchain_infos(
                 allow_sysroot_lld && info.supports_darwin_lld_linking;
             info.supports_msvc_lld_linking =
                 allow_sysroot_lld && info.supports_msvc_lld_linking;
+            info.supports_bundled_rust_lld = allow_sysroot_lld && info.supports_bundled_rust_lld;
+            info.supports_dtlto_leader =
+                allow_dtlto_leader && info.supports_bundled_rust_lld && info.supports_dtlto_leader;
             info.rustdoc_supported = allow_rustdoc && info.rustdoc_supported;
             let mut dedup_targets = Vec::with_capacity(info.target_triples.len());
             for triple in info.target_triples {
@@ -2123,10 +2131,11 @@ fn aggregate_toolchain_infos(
 fn snapshot_toolchain_infos(
     toolchains: &RwLock<Vec<DiscoveredToolchain>>,
     allow_sysroot_lld: bool,
+    allow_dtlto_leader: bool,
     allow_rustdoc: bool,
 ) -> Vec<ToolchainInfo> {
     let guard = toolchains.read().expect("toolchains rwlock poisoned");
-    aggregate_toolchain_infos(&guard, allow_sysroot_lld, allow_rustdoc)
+    aggregate_toolchain_infos(&guard, allow_sysroot_lld, allow_dtlto_leader, allow_rustdoc)
 }
 
 fn hydrate_cached_cgu_plugins(toolchains: &mut [DiscoveredToolchain], plugins_dir: &Path) {
@@ -2148,6 +2157,7 @@ fn spawn_plugin_warmup_task(
     plugins_dir: PathBuf,
     auto_install_toolchains: bool,
     allow_sysroot_lld: bool,
+    allow_dtlto_leader: bool,
     allow_rustdoc: bool,
     install_lock: Arc<tokio::sync::Mutex<()>>,
     toolchains: Arc<RwLock<Vec<DiscoveredToolchain>>>,
@@ -2237,6 +2247,7 @@ fn spawn_plugin_warmup_task(
                             Some(aggregate_toolchain_infos(
                                 &guard,
                                 allow_sysroot_lld,
+                                allow_dtlto_leader,
                                 allow_rustdoc,
                             ))
                         } else {
@@ -2640,8 +2651,11 @@ fn apply_guest_capabilities_to_toolchain(
     caps: &GuestCapabilities,
 ) {
     let sysroot_dir = tc.sysroot();
-    let has_bundled_gnu_lld =
-        sysroot_dir.is_some_and(|s| tc.lld_bin.as_ref().is_some_and(|p| p.starts_with(s)));
+    let has_bundled_gnu_lld = sysroot_dir.is_some_and(|s| {
+        tc.lld_bin
+            .as_ref()
+            .is_some_and(|p| crate::worker::toolchain::is_lld_bin_inside_sysroot(p, s))
+    });
     let has_bundled_darwin_lld = sysroot_dir
         .is_some_and(|s| tc.darwin_lld_bin.as_ref().is_some_and(|p| p.starts_with(s)));
     let has_bundled_msvc_lld = sysroot_dir
@@ -2649,6 +2663,8 @@ fn apply_guest_capabilities_to_toolchain(
     tc.info.supports_sysroot_lld_linking = has_bundled_gnu_lld || caps.supports_gnu_lld;
     tc.info.supports_darwin_lld_linking = has_bundled_darwin_lld || caps.supports_darwin_lld;
     tc.info.supports_msvc_lld_linking = has_bundled_msvc_lld || caps.supports_msvc_lld;
+    tc.info.supports_bundled_rust_lld = has_bundled_gnu_lld && tc.info.supports_bundled_rust_lld;
+    tc.info.supports_dtlto_leader = false;
     tc.info.rustdoc_supported = false;
     tc.rustdoc_bin = None;
 }
@@ -3007,6 +3023,8 @@ async fn run_worker_inner(
         None => None,
     };
     let allow_sysroot_lld = is_microvm || driver_bin.is_some();
+    let allow_dtlto_leader =
+        allow_sysroot_lld && matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. });
     let doctest_capture_bin = match driver_target_exe.as_deref() {
         Some(exe) => match crate::worker::doctest_capture::ensure_doctest_capture_symlink(
             &config.worker_bin_dir(),
@@ -3079,9 +3097,16 @@ async fn run_worker_inner(
             tc.info.supports_sysroot_lld_linking = false;
             tc.info.supports_darwin_lld_linking = false;
             tc.info.supports_msvc_lld_linking = false;
+            tc.info.supports_bundled_rust_lld = false;
+            tc.info.supports_dtlto_leader = false;
             tc.lld_bin = None;
             tc.darwin_lld_bin = None;
             tc.msvc_lld_bin = None;
+        }
+    }
+    if !allow_dtlto_leader {
+        for tc in &mut discovered {
+            tc.info.supports_dtlto_leader = false;
         }
     }
     if !allow_rustdoc {
@@ -3186,6 +3211,11 @@ async fn run_worker_inner(
     let discovered_clang = Arc::new(discovery.clang);
     let dsymutil_bin = discovery.dsymutil_bin;
     let llvm_ar_bin = discovery.llvm_ar_bin;
+    let discovered_dtlto_clangs: Vec<crate::proto::DtltoClangBackend> = discovery
+        .dtlto_clang_backends
+        .into_iter()
+        .map(|d| d.info)
+        .collect();
     if let Some(ref kvm) = kvm_ctx {
         if let Some(ref clang) = kvm.guest_caps.clang {
             tracing::info!(
@@ -3267,6 +3297,7 @@ async fn run_worker_inner(
             plugins_dir.clone(),
             config.worker.auto_install_toolchains,
             allow_sysroot_lld,
+            allow_dtlto_leader,
             allow_rustdoc,
             Arc::clone(&install_lock),
             Arc::clone(&toolchains),
@@ -3492,7 +3523,12 @@ async fn run_worker_inner(
         let (reg_gen, toolchain_infos) = {
             let guard = toolchains.read().expect("toolchains rwlock poisoned");
             let gen_val = toolchain_gen.load(Ordering::SeqCst);
-            let infos = aggregate_toolchain_infos(&guard, allow_sysroot_lld, allow_rustdoc);
+            let infos = aggregate_toolchain_infos(
+                &guard,
+                allow_sysroot_lld,
+                allow_dtlto_leader,
+                allow_rustdoc,
+            );
             (gen_val, infos)
         };
         let toolchain_count = toolchain_infos.len();
@@ -3522,6 +3558,10 @@ async fn run_worker_inner(
             0
         };
 
+        let advertised_dtlto_clang_backends = kvm_ctx.as_ref().map_or_else(
+            || discovered_dtlto_clangs.clone(),
+            |k| k.guest_caps.dtlto_clang_backends.clone(),
+        );
         let (out_tx, out_rx) = mpsc::channel::<WorkerToCoordinator>(256);
         let reg_msg = WorkerToCoordinator {
             msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
@@ -3556,7 +3596,7 @@ async fn run_worker_inner(
                 supports_darwin_dsymutil: advertised_darwin_dsymutil,
                 supports_darwin_llvm_ar: advertised_darwin_llvm_ar,
                 max_job_memory_bytes: advertised_max_job_memory_bytes,
-                dtlto_clang_backends: Vec::new(),
+                dtlto_clang_backends: advertised_dtlto_clang_backends,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -3710,7 +3750,12 @@ async fn run_worker_inner(
             continue;
         }
         if toolchain_gen.load(Ordering::SeqCst) != reg_gen {
-            let infos = snapshot_toolchain_infos(&toolchains, allow_sysroot_lld, allow_rustdoc);
+            let infos = snapshot_toolchain_infos(
+                &toolchains,
+                allow_sysroot_lld,
+                allow_dtlto_leader,
+                allow_rustdoc,
+            );
             if out_tx
                 .send(WorkerToCoordinator {
                     msg: Some(worker_to_coordinator::Msg::UpdateToolchains(
@@ -4111,6 +4156,7 @@ async fn run_worker_inner(
                                         Some(aggregate_toolchain_infos(
                                             &guard,
                                             allow_sysroot_lld,
+                                            allow_dtlto_leader,
                                             allow_rustdoc,
                                         ))
                                     } else {
@@ -4227,6 +4273,7 @@ async fn run_worker_inner(
                                             Some(aggregate_toolchain_infos(
                                                 &guard,
                                                 allow_sysroot_lld,
+                                                allow_dtlto_leader,
                                                 allow_rustdoc,
                                             ))
                                         };
@@ -4376,9 +4423,14 @@ async fn run_worker_inner(
                                                 tc.info.supports_sysroot_lld_linking = false;
                                                 tc.info.supports_darwin_lld_linking = false;
                                                 tc.info.supports_msvc_lld_linking = false;
+                                                tc.info.supports_bundled_rust_lld = false;
+                                                tc.info.supports_dtlto_leader = false;
                                                 tc.lld_bin = None;
                                                 tc.darwin_lld_bin = None;
                                                 tc.msvc_lld_bin = None;
+                                            }
+                                            if !allow_dtlto_leader {
+                                                tc.info.supports_dtlto_leader = false;
                                             }
                                             if !allow_rustdoc {
                                                 tc.info.rustdoc_supported = false;
@@ -4440,6 +4492,7 @@ async fn run_worker_inner(
                                                 aggregate_toolchain_infos(
                                                     &guard,
                                                     allow_sysroot_lld,
+                                                    allow_dtlto_leader,
                                                     allow_rustdoc,
                                                 )
                                             };
@@ -7630,6 +7683,7 @@ fn find_matching_toolchain_inner(
     let require_rustdoc = crate::action_key::request_requires_rustdoc(req);
     let require_darwin_lld = crate::worker::toolchain::is_darwin_target(&req.target_triple);
     let require_msvc_lld = crate::worker::toolchain::is_windows_msvc_target(&req.target_triple);
+    let require_bundled_rust_lld = crate::action_key::request_requires_bundled_rust_lld(req);
     let matches = |tc: &&DiscoveredToolchain, require_host: bool| -> bool {
         tc.info.rustc_release == req.rustc_release
             && tc.info.commit_hash == req.rustc_commit_hash
@@ -7651,12 +7705,22 @@ fn find_matching_toolchain_inner(
             && (!require_cgu_plugin || tc.cgu_plugin_path.as_ref().is_some_and(|p| p.is_file()))
             && (!require_lld
                 || if require_darwin_lld {
-                    tc.info.supports_darwin_lld_linking
+                    !require_bundled_rust_lld
+                        && tc.info.supports_darwin_lld_linking
                         && (is_microvm
                             || tc.darwin_lld_bin.as_ref().is_some_and(|p| p.is_file()))
                 } else if require_msvc_lld {
-                    tc.info.supports_msvc_lld_linking
+                    !require_bundled_rust_lld
+                        && tc.info.supports_msvc_lld_linking
                         && (is_microvm || tc.msvc_lld_bin.as_ref().is_some_and(|p| p.is_file()))
+                } else if require_bundled_rust_lld {
+                    tc.info.supports_bundled_rust_lld
+                        && (is_microvm
+                            || tc.lld_bin.as_ref().is_some_and(|p| {
+                                tc.sysroot().is_some_and(|s| {
+                                    crate::worker::toolchain::is_lld_bin_inside_sysroot(p, s)
+                                })
+                            }))
                 } else {
                     tc.info.supports_sysroot_lld_linking
                         && (is_microvm || tc.lld_bin.as_ref().is_some_and(|p| p.is_file()))
@@ -9600,7 +9664,7 @@ mod tests {
         );
 
         let lock = RwLock::new(toolchains);
-        let aggregated = snapshot_toolchain_infos(&lock, true, false);
+        let aggregated = snapshot_toolchain_infos(&lock, true, false, false);
         assert_eq!(aggregated.len(), 1);
         assert_eq!(
             aggregated[0].target_triples,
@@ -9978,6 +10042,7 @@ mod tests {
             ],
             true,
             false,
+            false,
         );
         assert_eq!(aggregated.len(), 1);
         assert!(aggregated[0].cgu_sharding_supported);
@@ -10002,6 +10067,7 @@ mod tests {
             ],
             false,
             false,
+            false,
         );
         assert_eq!(aggregated_disallowed.len(), 1);
         assert!(!aggregated_disallowed[0].supports_sysroot_lld_linking);
@@ -10013,6 +10079,7 @@ mod tests {
                 make_tc(vec!["aarch64-unknown-linux-gnu"], "/opt/b/bin/rustc", false),
             ],
             true,
+            false,
             false,
         );
         assert_eq!(aggregated_false.len(), 1);
@@ -10063,6 +10130,7 @@ mod tests {
             ],
             false,
             false,
+            false,
         );
         assert_eq!(aggregated.len(), 1);
         assert!(aggregated[0].parallel_frontend_supported);
@@ -10072,6 +10140,7 @@ mod tests {
                 make_tc("/opt/a/bin/rustc", false),
                 make_tc("/opt/b/bin/rustc", false),
             ],
+            false,
             false,
             false,
         );
@@ -10120,6 +10189,7 @@ mod tests {
             ],
             false,
             false,
+            false,
         );
         assert_eq!(aggregated.len(), 1);
         assert!(aggregated[0].cranelift_supported);
@@ -10129,6 +10199,7 @@ mod tests {
                 make_tc("/opt/a/bin/rustc", false),
                 make_tc("/opt/b/bin/rustc", false),
             ],
+            false,
             false,
             false,
         );
@@ -10309,7 +10380,7 @@ mod tests {
             })
         );
 
-        let aggregated = aggregate_toolchain_infos(&toolchains, false, false);
+        let aggregated = aggregate_toolchain_infos(&toolchains, false, false, false);
         assert_eq!(aggregated.len(), 1);
         assert!(aggregated[0].clippy_supported);
     }
@@ -10412,11 +10483,11 @@ mod tests {
             })
         );
 
-        let masked = aggregate_toolchain_infos(&toolchains, false, false);
+        let masked = aggregate_toolchain_infos(&toolchains, false, false, false);
         assert_eq!(masked.len(), 1);
         assert!(!masked[0].rustdoc_supported);
 
-        let allowed = aggregate_toolchain_infos(&toolchains, false, true);
+        let allowed = aggregate_toolchain_infos(&toolchains, false, false, true);
         assert_eq!(allowed.len(), 1);
         assert!(allowed[0].rustdoc_supported);
     }
@@ -16740,6 +16811,206 @@ mod tests {
         assert_eq!(find_matching_toolchain(&tc_missing_file, &msvc_req, false), None);
         assert!(
             find_matching_toolchain_with_mode(&tc_missing_file, &msvc_req, false, true).is_some()
+        );
+    }
+
+    #[test]
+    fn aggregate_toolchain_infos_gates_dtlto_leader_by_sandbox_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let sysroot = dir.path().join("sysroot");
+        let host = "x86_64-unknown-linux-gnu";
+        let rustc_bin = sysroot.join("bin").join("rustc");
+        let bundled_lld = sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(host)
+            .join("bin")
+            .join("rust-lld");
+        std::fs::create_dir_all(rustc_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(bundled_lld.parent().unwrap()).unwrap();
+        std::fs::write(&rustc_bin, b"rustc").unwrap();
+        std::fs::write(&bundled_lld, b"rust-lld").unwrap();
+
+        let base_tc = DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.99.0".to_string(),
+                commit_hash: "deadbeef12345678".to_string(),
+                commit_date: "2026-09-01".to_string(),
+                host_triple: host.to_string(),
+                llvm_version: "22.0.0".to_string(),
+                target_triples: vec![host.to_string()],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: true,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported: false,
+                supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
+                clippy_supported: false,
+                rustdoc_supported: false,
+                supports_bundled_rust_lld: true,
+                supports_dtlto_leader: true,
+            },
+            rustc_bin,
+            clippy_bin: None,
+            rustdoc_bin: None,
+            cgu_plugin_path: None,
+            lld_bin: Some(bundled_lld),
+            darwin_lld_bin: None,
+            msvc_lld_bin: None,
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        };
+
+        // 1. linux-ns (allow_sysroot_lld=true, allow_dtlto_leader=true) preserves both.
+        let linux_ns = aggregate_toolchain_infos(&[base_tc.clone()], true, true, false);
+        assert_eq!(linux_ns.len(), 1);
+        assert!(linux_ns[0].supports_bundled_rust_lld);
+        assert!(linux_ns[0].supports_dtlto_leader);
+
+        // 2. none (allow_sysroot_lld=true, allow_dtlto_leader=false) clamps dtlto_leader=false
+        //    while preserving supports_bundled_rust_lld.
+        let sandbox_none = aggregate_toolchain_infos(&[base_tc.clone()], true, false, false);
+        assert_eq!(sandbox_none.len(), 1);
+        assert!(sandbox_none[0].supports_bundled_rust_lld);
+        assert!(!sandbox_none[0].supports_dtlto_leader);
+
+        // 3. No sysroot lld (allow_sysroot_lld=false) clears both even if allow_dtlto_leader=true.
+        let no_lld = aggregate_toolchain_infos(&[base_tc.clone()], false, true, false);
+        assert_eq!(no_lld.len(), 1);
+        assert!(!no_lld[0].supports_bundled_rust_lld);
+        assert!(!no_lld[0].supports_dtlto_leader);
+
+        // 4. kvm-microvm (apply_guest_capabilities_to_toolchain + allow_dtlto_leader=false)
+        //    clamps supports_dtlto_leader=false while preserving supports_bundled_rust_lld.
+        let mut kvm_tc = base_tc;
+        let guest_caps = GuestCapabilities {
+            host_triple: host.to_string(),
+            glibc_major: 2,
+            glibc_minor: 39,
+            has_glibc: true,
+            supports_native_linking: false,
+            clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
+            supports_gnu_lld: true,
+            supports_darwin_lld: false,
+            supports_real_ws_manifest: true,
+            supports_self_contained_linking: true,
+            supports_msvc_lld: false,
+            supports_ws_extra_files: true,
+            dtlto_clang_backends: Vec::new(),
+        };
+        apply_guest_capabilities_to_toolchain(&mut kvm_tc, &guest_caps);
+        assert!(kvm_tc.info.supports_bundled_rust_lld);
+        assert!(!kvm_tc.info.supports_dtlto_leader);
+        let kvm_agg = aggregate_toolchain_infos(&[kvm_tc], true, false, false);
+        assert!(kvm_agg[0].supports_bundled_rust_lld);
+        assert!(!kvm_agg[0].supports_dtlto_leader);
+    }
+
+    #[test]
+    fn find_matching_toolchain_rejects_system_lld_for_linker_plugin_lto() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = "x86_64-unknown-linux-gnu";
+        let sysroot = dir.path().join("sysroot");
+        let rustc_bin = sysroot.join("bin").join("rustc");
+        let bundled_lld = sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(host)
+            .join("bin")
+            .join("rust-lld");
+        let system_lld = dir.path().join("usr_bin").join("ld.lld");
+        std::fs::create_dir_all(rustc_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(bundled_lld.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(system_lld.parent().unwrap()).unwrap();
+        std::fs::write(&rustc_bin, b"rustc").unwrap();
+        std::fs::write(&bundled_lld, b"rust-lld").unwrap();
+        std::fs::write(&system_lld, b"system-ld.lld").unwrap();
+
+        let make_tc = |bundled: bool, lld_path: PathBuf| DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.99.0".to_string(),
+                commit_hash: "deadbeef12345678".to_string(),
+                commit_date: "2026-09-01".to_string(),
+                host_triple: host.to_string(),
+                llvm_version: "22.0.0".to_string(),
+                target_triples: vec![
+                    host.to_string(),
+                    "aarch64-apple-darwin".to_string(),
+                    "x86_64-pc-windows-msvc".to_string(),
+                ],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: true,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported: false,
+                supports_darwin_lld_linking: true,
+                supports_msvc_lld_linking: true,
+                clippy_supported: false,
+                rustdoc_supported: false,
+                supports_bundled_rust_lld: bundled,
+                supports_dtlto_leader: false,
+            },
+            rustc_bin: rustc_bin.clone(),
+            clippy_bin: None,
+            rustdoc_bin: None,
+            cgu_plugin_path: None,
+            lld_bin: Some(lld_path.clone()),
+            darwin_lld_bin: Some(lld_path.clone()),
+            msvc_lld_bin: Some(lld_path),
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        };
+
+        let lto_req = ExecuteRequest {
+            rustc_release: "1.99.0".to_string(),
+            rustc_commit_hash: "deadbeef12345678".to_string(),
+            host_triple: host.to_string(),
+            target_triple: host.to_string(),
+            llvm_version: "22.0.0".to_string(),
+            link_mode: LinkMode::ClientVirtualSysroot as i32,
+            normalized_args: vec!["-C".to_string(), "linker-plugin-lto".to_string()],
+            ..Default::default()
+        };
+
+        // System lld outside sysroot is rejected even if supports_sysroot_lld_linking=true
+        // or even if supports_bundled_rust_lld were erroneously true.
+        assert_eq!(
+            find_matching_toolchain(&[make_tc(false, system_lld.clone())], &lto_req, false),
+            None
+        );
+        assert_eq!(
+            find_matching_toolchain(&[make_tc(true, system_lld)], &lto_req, false),
+            None
+        );
+
+        // Bundled rust-lld inside sysroot with supports_bundled_rust_lld=false is rejected.
+        assert_eq!(
+            find_matching_toolchain(&[make_tc(false, bundled_lld.clone())], &lto_req, false),
+            None
+        );
+
+        // Bundled rust-lld inside sysroot with supports_bundled_rust_lld=true is accepted.
+        let matched = find_matching_toolchain(&[make_tc(true, bundled_lld.clone())], &lto_req, false)
+            .expect("bundled rust-lld inside sysroot should match");
+        assert_eq!(matched.lld_bin, Some(bundled_lld.clone()));
+
+        // Darwin & MSVC targets are always rejected for -C linker-plugin-lto.
+        let mut darwin_req = lto_req.clone();
+        darwin_req.target_triple = "aarch64-apple-darwin".to_string();
+        assert_eq!(
+            find_matching_toolchain(&[make_tc(true, bundled_lld.clone())], &darwin_req, false),
+            None
+        );
+        let mut msvc_req = lto_req;
+        msvc_req.target_triple = "x86_64-pc-windows-msvc".to_string();
+        assert_eq!(
+            find_matching_toolchain(&[make_tc(true, bundled_lld)], &msvc_req, false),
+            None
         );
     }
 }

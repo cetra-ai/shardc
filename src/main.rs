@@ -1045,10 +1045,16 @@ fn run() -> anyhow::Result<i32> {
                                 .as_ref()
                                 .map(|p| p.display().to_string())
                                 .unwrap_or_else(|| "none".to_string());
+                            let dtlto_majors: Vec<u32> = res
+                                .dtlto_clang_backends
+                                .iter()
+                                .map(|b| b.info.llvm_major)
+                                .collect();
                             println!(
-                                "Wrote worker discovery cache to {}: {} toolchains, clang={clang_ver}, dsymutil={dsymutil_str}, llvm-ar={llvm_ar_str}",
+                                "Wrote worker discovery cache to {}: {} toolchains, clang={clang_ver}, dtlto_clangs={} ({dtlto_majors:?}), dsymutil={dsymutil_str}, llvm-ar={llvm_ar_str}",
                                 cache_path.display(),
                                 res.toolchains.len(),
+                                res.dtlto_clang_backends.len(),
                             );
                         }
                         if prepack_erofs_toolchains {

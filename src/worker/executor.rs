@@ -2609,6 +2609,19 @@ impl Executor for LocalProcessExecutor {
                     };
                 }
                 let flavor = sysroot_meta.flavor;
+                if crate::action_key::args_have_linker_plugin_lto(&ctx.normalized_args)
+                    && (flavor != crate::client::sysroot::SysrootFlavor::Linux
+                        || !crate::worker::toolchain::is_lld_bin_inside_sysroot(
+                            &lld_cfg.lld_bin,
+                            rustc_sysroot,
+                        ))
+                {
+                    return ExecutionOutcome::LinkFallback {
+                        reason: "linker-plugin-lto requires toolchain-bundled Linux rust-lld"
+                            .to_string(),
+                        missing_native_libs: Vec::new(),
+                    };
+                }
                 let sysroot_client_glibc = sysroot_meta
                     .linux_client_glibc()
                     .map(|(major, minor)| GlibcVersion { major, minor });
@@ -12229,6 +12242,102 @@ done
         assert_eq!(
             max_bitcode_rlib_repack_bytes(&linux_ns(MAX_EMIT_DIR_TOTAL_BYTES * 2)),
             MAX_EMIT_DIR_TOTAL_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn linker_plugin_lto_fails_closed_when_lld_outside_sysroot() {
+        let dir = TempDir::new().unwrap();
+        let rustc_sysroot = dir.path().join("toolchain");
+        let fake_rustc = rustc_sysroot.join("bin").join("rustc");
+        std::fs::create_dir_all(fake_rustc.parent().unwrap()).unwrap();
+        std::fs::write(&fake_rustc, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        let outside_lld = dir.path().join("usr_bin").join("ld.lld");
+        std::fs::create_dir_all(outside_lld.parent().unwrap()).unwrap();
+        std::fs::write(&outside_lld, b"system-lld").unwrap();
+
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            32 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+        let sb = mgr.materialize("job_lto_outside_lld", &[]).unwrap();
+        let sysroot_dir = sb.job_dir.join("sysroot");
+        std::fs::create_dir_all(&sysroot_dir).unwrap();
+        let meta = crate::client::sysroot::SysrootMetadata {
+            version: crate::client::sysroot::SYSROOT_METADATA_VERSION,
+            flavor: crate::client::sysroot::SysrootFlavor::Linux,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            client_glibc: Some((2, 31)),
+            pt_interp: Some("/lib64/ld-linux-x86-64.so.2".to_string()),
+            has_pie_crt: true,
+            has_non_pie_crt: true,
+            sdk_version: None,
+            min_macos_version: None,
+            arch: None,
+            ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
+        };
+        std::fs::write(
+            sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let uploader = Arc::new(MockUploader::default());
+        let outcome = LocalProcessExecutor::new()
+            .execute(
+                ExecutionContext {
+                    job_id: "job_lto_outside_lld".to_string(),
+                    rustc_bin: fake_rustc,
+                    sandbox: sb,
+                    normalized_args: vec![
+                        "--crate-type".to_string(),
+                        "bin".to_string(),
+                        "-C".to_string(),
+                        "linker-plugin-lto".to_string(),
+                        "src/main.rs".to_string(),
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::ClientVirtualSysroot,
+                    worker_glibc: None,
+                    sysroot_lld: Some(SysrootLldConfig {
+                        lld_bin: outside_lld,
+                        driver_bin: dir.path().join("shardc-lld-driver"),
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        dsymutil_bin: None,
+                    }),
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    min_memory_bytes: 0,
+                    real_ws_manifest_root: None,
+                    slot_control_tx: None,
+                    rustdoc_test: None,
+                },
+                cancel_rx,
+                uploader,
+            )
+            .await;
+
+        assert!(
+            matches!(
+                outcome,
+                ExecutionOutcome::LinkFallback { ref reason, ref missing_native_libs }
+                if reason == "linker-plugin-lto requires toolchain-bundled Linux rust-lld"
+                    && missing_native_libs.is_empty()
+            ),
+            "expected LinkFallback for out-of-sysroot lld, got {outcome:?}"
         );
     }
 }

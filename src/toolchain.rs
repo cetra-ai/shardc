@@ -484,21 +484,17 @@ fn spawn_bounded_pipe_reader<R: std::io::Read + Send + 'static>(
     })
 }
 
-/// Probes `bin` (`rust-lld -flavor link /help` or `lld-link /help`) within 5 seconds
-/// to verify `/vfsoverlay` support.
-pub fn verify_lld_link_supports_vfsoverlay_within_5s(bin: &Path) -> bool {
+fn run_lld_help_probe_within_5s(
+    bin: &Path,
+    args: &[&str],
+    predicate: impl Fn(&[u8]) -> bool,
+) -> bool {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     if !is_executable_tool_file(bin) {
         return false;
     }
-
-    let args: &[&str] = if driver_basename_matches(bin, "rust-lld") {
-        &["-flavor", "link", "/help"]
-    } else {
-        &["/help"]
-    };
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut child = loop {
@@ -536,11 +532,7 @@ pub fn verify_lld_link_supports_vfsoverlay_within_5s(bin: &Path) -> bool {
                 }
                 let stdout_bytes = stdout_handle.join().unwrap_or_default();
                 let stderr_bytes = stderr_handle.join().unwrap_or_default();
-                let has_vfsoverlay = |bytes: &[u8]| {
-                    let lower = String::from_utf8_lossy(bytes).to_ascii_lowercase();
-                    lower.contains("/vfsoverlay") || lower.contains("-vfsoverlay")
-                };
-                return has_vfsoverlay(&stdout_bytes) || has_vfsoverlay(&stderr_bytes);
+                return predicate(&stdout_bytes) || predicate(&stderr_bytes);
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
@@ -557,6 +549,45 @@ pub fn verify_lld_link_supports_vfsoverlay_within_5s(bin: &Path) -> bool {
             }
         }
     }
+}
+
+/// Probes `bin` (`rust-lld -flavor link /help` or `lld-link /help`) within 5 seconds
+/// to verify `/vfsoverlay` support.
+pub fn verify_lld_link_supports_vfsoverlay_within_5s(bin: &Path) -> bool {
+    let args: &[&str] = if driver_basename_matches(bin, "rust-lld") {
+        &["-flavor", "link", "/help"]
+    } else {
+        &["/help"]
+    };
+    run_lld_help_probe_within_5s(bin, args, |bytes| {
+        let lower = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+        lower.contains("/vfsoverlay") || lower.contains("-vfsoverlay")
+    })
+}
+
+/// Returns `true` iff both `lld_bin` and `rustc_sysroot` canonicalize cleanly,
+/// the canonical `lld_bin` resides inside the canonical `rustc_sysroot`, and it is a file.
+pub fn is_lld_bin_inside_sysroot(lld_bin: &Path, rustc_sysroot: &Path) -> bool {
+    let (Ok(canon_lld), Ok(canon_sysroot)) = (
+        std::fs::canonicalize(lld_bin),
+        std::fs::canonicalize(rustc_sysroot),
+    ) else {
+        return false;
+    };
+    canon_lld.starts_with(&canon_sysroot) && canon_lld.is_file()
+}
+
+/// Probes `bin` (`rust-lld -flavor gnu --help` or `ld.lld --help`) within 5 seconds
+/// to verify `--thinlto-distributor` support.
+pub fn verify_gnu_lld_supports_dtlto_within_5s(bin: &Path) -> bool {
+    let args: &[&str] = if driver_basename_matches(bin, "rust-lld") {
+        &["-flavor", "gnu", "--help"]
+    } else {
+        &["--help"]
+    };
+    run_lld_help_probe_within_5s(bin, args, |bytes| {
+        String::from_utf8_lossy(bytes).contains("--thinlto-distributor")
+    })
 }
 
 fn discover_llvm_tool(configured: Option<&Path>, candidate_names: &[&str]) -> Option<PathBuf> {
@@ -638,6 +669,10 @@ pub struct ProbedLldBins {
     /// MSVC/PE-COFF-capable lld (`rust-lld` or `/usr/bin/lld-link` / `/bin/lld-link`)
     /// verified to support `/vfsoverlay`.
     pub msvc_lld_bin: Option<PathBuf>,
+    /// True iff `gnu_lld_bin` is bundled inside `<sysroot>/lib/rustlib/<host>/bin/` (never `/usr/bin/ld.lld`).
+    pub supports_bundled_rust_lld: bool,
+    /// True iff `supports_bundled_rust_lld` and the bundled GNU lld reports `--thinlto-distributor` in `--help`.
+    pub supports_dtlto_distributor: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -687,10 +722,10 @@ fn probe_non_msvc_lld_bins_with_system_candidates(
     host_triple: &str,
     gnu_system_candidates: &[&Path],
     darwin_system_candidates: &[&Path],
-) -> (Option<PathBuf>, Option<PathBuf>) {
+) -> (Option<PathBuf>, Option<PathBuf>, bool) {
     let rust_lld = rust_lld_bin_path(sysroot, host_triple);
     if rust_lld.is_file() {
-        return (Some(rust_lld.clone()), Some(rust_lld));
+        return (Some(rust_lld.clone()), Some(rust_lld), true);
     }
 
     let gcc_ld_lld = sysroot
@@ -700,13 +735,16 @@ fn probe_non_msvc_lld_bins_with_system_candidates(
         .join("bin")
         .join("gcc-ld")
         .join("ld.lld");
-    let gnu_lld_bin = if gcc_ld_lld.is_file() {
-        Some(gcc_ld_lld)
+    let (gnu_lld_bin, gnu_from_sysroot) = if gcc_ld_lld.is_file() {
+        (Some(gcc_ld_lld), true)
     } else {
-        gnu_system_candidates
-            .iter()
-            .find(|candidate| candidate.is_file())
-            .map(|candidate| candidate.to_path_buf())
+        (
+            gnu_system_candidates
+                .iter()
+                .find(|candidate| candidate.is_file())
+                .map(|candidate| candidate.to_path_buf()),
+            false,
+        )
     };
 
     let darwin_lld_bin = darwin_system_candidates
@@ -714,7 +752,7 @@ fn probe_non_msvc_lld_bins_with_system_candidates(
         .find(|candidate| candidate.is_file())
         .map(|candidate| candidate.to_path_buf());
 
-    (gnu_lld_bin, darwin_lld_bin)
+    (gnu_lld_bin, darwin_lld_bin, gnu_from_sysroot)
 }
 
 fn probe_lld_bins_with_system_candidates(
@@ -726,16 +764,27 @@ fn probe_lld_bins_with_system_candidates(
 ) -> ProbedLldBins {
     let rust_lld = rust_lld_bin_path(sysroot, host_triple);
     let msvc_lld_bin = probe_msvc_lld_candidate(&rust_lld, msvc_system_candidates);
-    let (gnu_lld_bin, darwin_lld_bin) = probe_non_msvc_lld_bins_with_system_candidates(
-        sysroot,
-        host_triple,
-        gnu_system_candidates,
-        darwin_system_candidates,
-    );
+    let (gnu_lld_bin, darwin_lld_bin, gnu_from_sysroot) =
+        probe_non_msvc_lld_bins_with_system_candidates(
+            sysroot,
+            host_triple,
+            gnu_system_candidates,
+            darwin_system_candidates,
+        );
+    let supports_bundled_rust_lld = gnu_from_sysroot
+        && gnu_lld_bin
+            .as_deref()
+            .is_some_and(|p| is_lld_bin_inside_sysroot(p, sysroot));
+    let supports_dtlto_distributor = supports_bundled_rust_lld
+        && gnu_lld_bin
+            .as_deref()
+            .is_some_and(verify_gnu_lld_supports_dtlto_within_5s);
     ProbedLldBins {
         gnu_lld_bin,
         darwin_lld_bin,
         msvc_lld_bin,
+        supports_bundled_rust_lld,
+        supports_dtlto_distributor,
     }
 }
 
@@ -756,12 +805,13 @@ pub fn probe_non_msvc_lld_bins_for_toolchain(
     sysroot: &Path,
     host_triple: &str,
 ) -> (Option<PathBuf>, Option<PathBuf>) {
-    probe_non_msvc_lld_bins_with_system_candidates(
+    let (gnu_lld_bin, darwin_lld_bin, _) = probe_non_msvc_lld_bins_with_system_candidates(
         sysroot,
         host_triple,
         &[Path::new("/usr/bin/ld.lld"), Path::new("/bin/ld.lld")],
         &[Path::new("/usr/bin/ld64.lld"), Path::new("/bin/ld64.lld")],
-    )
+    );
+    (gnu_lld_bin, darwin_lld_bin)
 }
 
 /// Probes an MSVC/PE-COFF-capable `lld` binary (`rust-lld` or system `lld-link`) verified
@@ -958,6 +1008,8 @@ pub fn probe_rustc_binary_in_dir(
     let supports_sysroot_lld_linking = probed_lld.gnu_lld_bin.is_some();
     let supports_darwin_lld_linking = probed_lld.darwin_lld_bin.is_some();
     let supports_msvc_lld_linking = probed_lld.msvc_lld_bin.is_some();
+    let supports_bundled_rust_lld = probed_lld.supports_bundled_rust_lld;
+    let supports_dtlto_leader = probed_lld.supports_dtlto_distributor;
     #[cfg(unix)]
     let (bitcode_sharding_supported, llvm_lib_path, llvm_targets) = {
         let llvm_probe = if llvm_version_supports_bitcode_sharding(&llvm_version) {
@@ -1003,8 +1055,8 @@ pub fn probe_rustc_binary_in_dir(
             supports_msvc_lld_linking,
             clippy_supported,
             rustdoc_supported,
-            supports_bundled_rust_lld: false,
-            supports_dtlto_leader: false,
+            supports_bundled_rust_lld,
+            supports_dtlto_leader,
         },
         rustc_bin: direct_bin,
         clippy_bin,
@@ -1040,6 +1092,8 @@ fn merge_into_existing(existing: &mut DiscoveredToolchain, tc: DiscoveredToolcha
     existing.info.cranelift_supported |= tc.info.cranelift_supported;
     existing.info.clippy_supported |= tc.info.clippy_supported;
     existing.info.rustdoc_supported |= tc.info.rustdoc_supported;
+    existing.info.supports_bundled_rust_lld |= tc.info.supports_bundled_rust_lld;
+    existing.info.supports_dtlto_leader |= tc.info.supports_dtlto_leader;
     if existing.clippy_bin.is_none() && tc.clippy_bin.is_some() {
         existing.clippy_bin = tc.clippy_bin;
     }
@@ -2439,6 +2493,8 @@ release: 1.88.0
                 gnu_lld_bin: None,
                 darwin_lld_bin: None,
                 msvc_lld_bin: None,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_distributor: false,
             }
         );
 
@@ -2458,6 +2514,8 @@ release: 1.88.0
                 gnu_lld_bin: Some(gcc_ld.clone()),
                 darwin_lld_bin: None,
                 msvc_lld_bin: None,
+                supports_bundled_rust_lld: true,
+                supports_dtlto_distributor: false,
             }
         );
 
@@ -2481,6 +2539,8 @@ release: 1.88.0
                 gnu_lld_bin: Some(gcc_ld),
                 darwin_lld_bin: Some(sys_ld64_lld.clone()),
                 msvc_lld_bin: None,
+                supports_bundled_rust_lld: true,
+                supports_dtlto_distributor: false,
             }
         );
         // If only gnu system candidate is given as darwin candidate? No, test that ld.lld alone
@@ -2498,6 +2558,8 @@ release: 1.88.0
                 gnu_lld_bin: Some(sys_ld_lld),
                 darwin_lld_bin: None,
                 msvc_lld_bin: None,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_distributor: false,
             }
         );
 
@@ -2522,6 +2584,8 @@ release: 1.88.0
                 gnu_lld_bin: Some(rust_lld.clone()),
                 darwin_lld_bin: Some(rust_lld.clone()),
                 msvc_lld_bin: None,
+                supports_bundled_rust_lld: true,
+                supports_dtlto_distributor: false,
             }
         );
 
@@ -3789,7 +3853,93 @@ esac
                 gnu_lld_bin: Some(old_rust_lld.clone()),
                 darwin_lld_bin: Some(old_rust_lld),
                 msvc_lld_bin: Some(good_lld_link),
+                supports_bundled_rust_lld: true,
+                supports_dtlto_distributor: false,
             }
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_lld_bin_inside_sysroot_accepts_bundled_and_rejects_system_and_symlink_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let sysroot = dir.path().join("sysroot");
+        let host = "x86_64-unknown-linux-gnu";
+        let bundled = rust_lld_bin_path(&sysroot, host);
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, b"bundled").unwrap();
+        assert!(is_lld_bin_inside_sysroot(&bundled, &sysroot));
+
+        let outside = dir.path().join("usr_bin").join("ld.lld");
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, b"system").unwrap();
+        assert!(!is_lld_bin_inside_sysroot(&outside, &sysroot));
+
+        let escaped = sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(host)
+            .join("bin")
+            .join("escaped-lld");
+        std::os::unix::fs::symlink(&outside, &escaped).unwrap();
+        assert!(!is_lld_bin_inside_sysroot(&escaped, &sysroot));
+
+        assert!(!is_lld_bin_inside_sysroot(
+            &dir.path().join("missing"),
+            &sysroot
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_lld_bins_distinguishes_bundled_rust_lld_from_system_lld() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = "x86_64-unknown-linux-gnu";
+
+        // 1. Fake sysroot rust-lld echoing --thinlto-distributor sets both flags.
+        let sysroot_dtlto = dir.path().join("sysroot-dtlto");
+        let rust_lld_dtlto = rust_lld_bin_path(&sysroot_dtlto, host);
+        std::fs::create_dir_all(rust_lld_dtlto.parent().unwrap()).unwrap();
+        write_exec_script_via_child(
+            &rust_lld_dtlto,
+            "#!/bin/sh\nif [ \"$1\" = \"-flavor\" ] && [ \"$2\" = \"gnu\" ] && [ \"$3\" = \"--help\" ]; then\n  echo '  --thinlto-distributor=<value>  DTLTO distributor'\n  exit 0\nfi\nexit 1\n",
+        );
+        let probed_dtlto = probe_lld_bins_with_system_candidates(&sysroot_dtlto, host, &[], &[], &[]);
+        assert!(probed_dtlto.supports_bundled_rust_lld);
+        assert!(probed_dtlto.supports_dtlto_distributor);
+        assert_eq!(probed_dtlto.gnu_lld_bin, Some(rust_lld_dtlto));
+
+        // 2. Fake sysroot rust-lld without --thinlto-distributor sets bundled=true, dtlto=false.
+        let sysroot_old = dir.path().join("sysroot-old");
+        let rust_lld_old = rust_lld_bin_path(&sysroot_old, host);
+        std::fs::create_dir_all(rust_lld_old.parent().unwrap()).unwrap();
+        write_exec_script_via_child(
+            &rust_lld_old,
+            "#!/bin/sh\nif [ \"$1\" = \"-flavor\" ] && [ \"$2\" = \"gnu\" ] && [ \"$3\" = \"--help\" ]; then\n  echo '  --thinlto-jobs=<value>'\n  exit 0\nfi\nexit 1\n",
+        );
+        let probed_old = probe_lld_bins_with_system_candidates(&sysroot_old, host, &[], &[], &[]);
+        assert!(probed_old.supports_bundled_rust_lld);
+        assert!(!probed_old.supports_dtlto_distributor);
+        assert_eq!(probed_old.gnu_lld_bin, Some(rust_lld_old));
+
+        // 3. System-only ld.lld (even if it echoes --thinlto-distributor) sets both false.
+        let sysroot_empty = dir.path().join("sysroot-empty");
+        std::fs::create_dir_all(&sysroot_empty).unwrap();
+        let sys_lld = dir.path().join("system-bin").join("ld.lld");
+        std::fs::create_dir_all(sys_lld.parent().unwrap()).unwrap();
+        write_exec_script_via_child(
+            &sys_lld,
+            "#!/bin/sh\necho '  --thinlto-distributor=<value>'\nexit 0\n",
+        );
+        let probed_sys = probe_lld_bins_with_system_candidates(
+            &sysroot_empty,
+            host,
+            &[sys_lld.as_path()],
+            &[],
+            &[],
+        );
+        assert!(!probed_sys.supports_bundled_rust_lld);
+        assert!(!probed_sys.supports_dtlto_distributor);
+        assert_eq!(probed_sys.gnu_lld_bin, Some(sys_lld));
     }
 }
