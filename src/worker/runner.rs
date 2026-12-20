@@ -13,10 +13,10 @@ use uuid::Uuid;
 
 use crate::action_key::{request_link_mode, request_requires_host_abi};
 use crate::cas::{
-    CasBlobKey, CasError, CasStore, CasWriter, PinGuard, adaptive_zstd_level, decode_inline_blob,
-    decode_inline_blobs_bounded, decompress_chunk, encode_blob_chunks, encode_inline_blob,
-    resolve_download_zstd_level, spawn_stream_encode_file_chunks,
-    spawn_stream_encode_file_chunks_with_level,
+    CasBlobKey, CasError, CasStore, CasWriter, PinGuard, adaptive_zstd_level,
+    compress_chunk_level, decode_inline_blob, decode_inline_blobs_bounded, decompress_chunk,
+    encode_blob_chunks, encode_inline_blob, resolve_download_zstd_level,
+    spawn_stream_encode_file_chunks, spawn_stream_encode_file_chunks_with_level,
 };
 use crate::config::{
     Config, SANDBOX_MODE_LINUX_NS, is_microvm_mode, is_sandboxed_mode,
@@ -29,12 +29,14 @@ use crate::direct_fetch::{
 use crate::guest_proto::{GuestCapabilities, GuestRustDriver};
 use crate::jobserver::{EpochJobserver, JobserverLease};
 use crate::proto::cas_service_client::CasServiceClient;
+use crate::proto::dtlto_service_client::DtltoServiceClient;
 use crate::proto::worker_service_client::WorkerServiceClient;
 use crate::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BitcodeCguDone, BitcodeCguEmit,
     BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk, CANONICAL_PREFIX,
-    CJobCompleted, CObjectResult, ConfirmPresignedUploadsRequest, DeliverShardObjects,
-    DownloadBlobRequest, ExecuteCRequest, ExecuteRequest, GetPresignedDownloadUrlsRequest,
+    CHUNK_SIZE_BYTES, CJobCompleted, CObjectResult, ConfirmPresignedUploadsRequest,
+    DeliverShardObjects, DownloadBlobRequest, DtltoLeaderParkRequest, DtltoLeaderResumeRequest,
+    DtltoTransientChunk, ExecuteCRequest, ExecuteRequest, GetPresignedDownloadUrlsRequest,
     GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile,
     InputKind, JobCompleted, JobExecutionError, JobLinkFallback, JobPipelinedMetadata,
     JobSlotsReleased, JobSlotsRequest, LinkMode, MAX_CONCURRENT_CAS_TRANSFERS,
@@ -42,9 +44,10 @@ use crate::proto::{
     MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES,
     MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PresignedUploadItem,
     RequestPresignedUploadUrlsRequest, ShardCompileError, ShardCompleted, ShardRole, ShardSpec,
-    ThinLtoBackendDone, ThinLtoBackendTask, ToolchainInfo, UpdateToolchains, UploadBlobLiveAck,
-    UploadBlobLiveStage, WorkerDraining, WorkerHeartbeat, WorkerRegister, WorkerToCoordinator,
-    batch_download_blob_event, coordinator_to_worker, worker_to_coordinator,
+    ThinLtoBackendDone, ThinLtoBackendTask, ThinLtoBatchCancel, ThinLtoBatchInputsReady,
+    ThinLtoBatchSubmit, ThinLtoJobResult, ThinLtoRequestBlobs, ToolchainInfo, UpdateToolchains,
+    UploadBlobLiveAck, UploadBlobLiveStage, WorkerDraining, WorkerHeartbeat, WorkerRegister,
+    WorkerToCoordinator, batch_download_blob_event, coordinator_to_worker, worker_to_coordinator,
 };
 use crate::s3_cas::MAX_PRESIGNED_RPC_ITEMS;
 use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
@@ -58,9 +61,10 @@ use crate::worker::codegen_plugin::{
     sysroot_has_rustc_dev,
 };
 use crate::worker::executor::{
-    BitcodeShardExecutionConfig, ExecutionContext, ExecutionOutcome, Executor,
-    LocalProcessExecutor, OutputUploadEntry, OutputUploadPayload, OutputUploader,
-    PipelinedMetadataEmit, ShardExecutionConfig, ShardExecutionRole, SlotControlMsg,
+    BitcodeShardExecutionConfig, ConfinedHostFile, DtltoBatchExecutionOutcome, DtltoHostBridge,
+    DtltoLinkLeaderConfig, ExecutionContext, ExecutionOutcome, Executor, LocalProcessExecutor,
+    OutputUploadEntry, OutputUploadPayload, OutputUploader, PipelinedMetadataEmit,
+    ShardExecutionConfig, ShardExecutionRole, SlotControlMsg,
 };
 use crate::worker::imds::{DEFAULT_IMDS_BASE_URL, DEFAULT_IMDS_POLL_INTERVAL};
 use crate::worker::erofs_store::{
@@ -1901,6 +1905,759 @@ async fn send_job_slots_released(
         .is_ok()
 }
 
+enum DtltoBatchEvent {
+    RequestBlobs(ThinLtoRequestBlobs),
+    JobResult(ThinLtoJobResult),
+}
+
+type DtltoBatchMailboxMap = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<DtltoBatchEvent>>>>;
+type DtltoParkMailboxMap = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
+type DtltoResumeMailboxMap = Arc<Mutex<HashMap<String, oneshot::Sender<u32>>>>;
+
+struct DtltoBatchMailboxGuard {
+    mailboxes: DtltoBatchMailboxMap,
+    batch_id: String,
+    disarmed: bool,
+}
+
+impl DtltoBatchMailboxGuard {
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for DtltoBatchMailboxGuard {
+    fn drop(&mut self) {
+        if !self.disarmed
+            && let Ok(mut map) = self.mailboxes.lock()
+        {
+            map.remove(&self.batch_id);
+        }
+    }
+}
+
+struct DtltoParkMailboxGuard {
+    mailboxes: DtltoParkMailboxMap,
+    job_id: String,
+}
+
+impl Drop for DtltoParkMailboxGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.mailboxes.lock() {
+            map.remove(&self.job_id);
+        }
+    }
+}
+
+struct DtltoResumeMailboxGuard {
+    mailboxes: DtltoResumeMailboxMap,
+    job_id: String,
+}
+
+impl Drop for DtltoResumeMailboxGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.mailboxes.lock() {
+            map.remove(&self.job_id);
+        }
+    }
+}
+
+async fn send_dtlto_leader_resume_request(
+    out_tx: &mpsc::Sender<WorkerToCoordinator>,
+    job_id: &str,
+    desired_extra_slots: u32,
+) -> bool {
+    out_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::DtltoLeaderResume(
+                DtltoLeaderResumeRequest {
+                    job_id: job_id.to_string(),
+                    desired_extra_slots,
+                },
+            )),
+        })
+        .await
+        .is_ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_slot_control_task(
+    job_id: String,
+    resident_permit: tokio::sync::OwnedSemaphorePermit,
+    mut extra_permits: Option<tokio::sync::OwnedSemaphorePermit>,
+    semaphore: Arc<Semaphore>,
+    out_tx: mpsc::Sender<WorkerToCoordinator>,
+    slot_grant_mailboxes: SlotGrantMailboxMap,
+    dtlto_park_mailboxes: DtltoParkMailboxMap,
+    dtlto_resume_mailboxes: DtltoResumeMailboxMap,
+) -> (
+    mpsc::UnboundedSender<SlotControlMsg>,
+    tokio::task::JoinHandle<(
+        Option<tokio::sync::OwnedSemaphorePermit>,
+        Option<tokio::sync::OwnedSemaphorePermit>,
+    )>,
+) {
+    let (tx, mut rx) = mpsc::unbounded_channel::<SlotControlMsg>();
+    let handle = tokio::spawn(async move {
+        let mut resident_permit = Some(resident_permit);
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                SlotControlMsg::Release(n) => {
+                    let to_drop = extra_permits
+                        .as_ref()
+                        .map_or(0, |p| (n as usize).min(p.num_permits()));
+                    if to_drop > 0 {
+                        if let Some(ref mut p) = extra_permits {
+                            drop(p.split(to_drop));
+                        }
+                        if !send_job_slots_released(&out_tx, &job_id, to_drop as u32).await {
+                            break;
+                        }
+                    }
+                }
+                SlotControlMsg::RequestBoost {
+                    desired_extra,
+                    mut reply_tx,
+                } => {
+                    if resident_permit.is_none() || desired_extra == 0 {
+                        let _ = reply_tx.send(0);
+                        continue;
+                    }
+                    let (grant_tx, mut grant_rx) = oneshot::channel::<u32>();
+                    slot_grant_mailboxes
+                        .lock()
+                        .expect("slot_grant_mailboxes mutex poisoned")
+                        .insert(job_id.clone(), grant_tx);
+                    let mailbox_guard = SlotGrantMailboxGuard {
+                        mailboxes: Arc::clone(&slot_grant_mailboxes),
+                        job_id: job_id.clone(),
+                    };
+                    if out_tx
+                        .send(WorkerToCoordinator {
+                            msg: Some(worker_to_coordinator::Msg::JobSlotsRequest(
+                                JobSlotsRequest {
+                                    job_id: job_id.clone(),
+                                    desired_extra_slots: desired_extra,
+                                },
+                            )),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        drop(mailbox_guard);
+                        let _ = reply_tx.send(0);
+                        break;
+                    }
+
+                    let wait_res = tokio::select! {
+                        biased;
+                        _ = reply_tx.closed() => None,
+                        res = tokio::time::timeout(Duration::from_millis(500), &mut grant_rx) => Some(res),
+                    };
+                    drop(mailbox_guard);
+
+                    let granted = match wait_res {
+                        None => {
+                            grant_rx.close();
+                            if let Ok(late_g) = grant_rx.try_recv()
+                                && late_g > 0
+                            {
+                                let _ = send_job_slots_released(&out_tx, &job_id, late_g).await;
+                            }
+                            continue;
+                        }
+                        Some(Err(_elapsed)) => {
+                            grant_rx.close();
+                            if let Ok(late_g) = grant_rx.try_recv()
+                                && late_g > 0
+                            {
+                                let _ = send_job_slots_released(&out_tx, &job_id, late_g).await;
+                            }
+                            let _ = reply_tx.send(0);
+                            continue;
+                        }
+                        Some(Ok(Err(_closed))) => {
+                            let _ = reply_tx.send(0);
+                            continue;
+                        }
+                        Some(Ok(Ok(g))) => g,
+                    };
+
+                    if granted == 0 {
+                        let _ = reply_tx.send(0);
+                        continue;
+                    }
+
+                    let acquired = match Arc::clone(&semaphore).try_acquire_many_owned(granted) {
+                        Ok(p) => Some(p),
+                        Err(_) => tokio::time::timeout(
+                            Duration::from_millis(50),
+                            Arc::clone(&semaphore).acquire_many_owned(granted),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok),
+                    };
+
+                    if let Some(p) = acquired {
+                        if reply_tx.send(granted).is_ok() {
+                            if let Some(ref mut existing) = extra_permits {
+                                existing.merge(p);
+                            } else {
+                                extra_permits = Some(p);
+                            }
+                        } else {
+                            drop(p);
+                            let _ = send_job_slots_released(&out_tx, &job_id, granted).await;
+                        }
+                    } else {
+                        let _ = send_job_slots_released(&out_tx, &job_id, granted).await;
+                        let _ = reply_tx.send(0);
+                    }
+                }
+                SlotControlMsg::ParkDtlto { mut reply_tx } => {
+                    if resident_permit.is_none() {
+                        let _ = reply_tx.send(false);
+                        continue;
+                    }
+                    let (park_tx, mut park_rx) = oneshot::channel::<bool>();
+                    dtlto_park_mailboxes
+                        .lock()
+                        .expect("dtlto_park_mailboxes mutex poisoned")
+                        .insert(job_id.clone(), park_tx);
+                    let mailbox_guard = DtltoParkMailboxGuard {
+                        mailboxes: Arc::clone(&dtlto_park_mailboxes),
+                        job_id: job_id.clone(),
+                    };
+                    if out_tx
+                        .send(WorkerToCoordinator {
+                            msg: Some(worker_to_coordinator::Msg::DtltoLeaderPark(
+                                DtltoLeaderParkRequest {
+                                    job_id: job_id.clone(),
+                                },
+                            )),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        drop(mailbox_guard);
+                        let _ = reply_tx.send(false);
+                        break;
+                    }
+
+                    let wait_res = tokio::select! {
+                        biased;
+                        _ = reply_tx.closed() => None,
+                        res = tokio::time::timeout(Duration::from_secs(5), &mut park_rx) => Some(res),
+                    };
+                    drop(mailbox_guard);
+
+                    match wait_res {
+                        None => {
+                            park_rx.close();
+                            if matches!(park_rx.try_recv(), Ok(true)) {
+                                drop(extra_permits.take());
+                                let _ =
+                                    send_dtlto_leader_resume_request(&out_tx, &job_id, 0).await;
+                            }
+                            continue;
+                        }
+                        Some(Err(_elapsed)) => {
+                            park_rx.close();
+                            if matches!(park_rx.try_recv(), Ok(true)) {
+                                drop(extra_permits.take());
+                                drop(resident_permit.take());
+                                let _ = reply_tx.send(true);
+                            } else {
+                                let _ = reply_tx.send(false);
+                            }
+                            continue;
+                        }
+                        Some(Ok(Err(_))) | Some(Ok(Ok(false))) => {
+                            let _ = reply_tx.send(false);
+                            continue;
+                        }
+                        Some(Ok(Ok(true))) => {
+                            drop(extra_permits.take());
+                            drop(resident_permit.take());
+                            let _ = reply_tx.send(true);
+                        }
+                    }
+                }
+                SlotControlMsg::ResumeDtlto {
+                    desired_extra,
+                    mut reply_tx,
+                } => {
+                    if let Some(ref res) = resident_permit {
+                        let held = (res.num_permits()
+                            + extra_permits.as_ref().map_or(0, |p| p.num_permits()))
+                            as u32;
+                        let _ = reply_tx.send(held);
+                        continue;
+                    }
+                    let (grant_tx, mut grant_rx) = oneshot::channel::<u32>();
+                    dtlto_resume_mailboxes
+                        .lock()
+                        .expect("dtlto_resume_mailboxes mutex poisoned")
+                        .insert(job_id.clone(), grant_tx);
+                    let mailbox_guard = DtltoResumeMailboxGuard {
+                        mailboxes: Arc::clone(&dtlto_resume_mailboxes),
+                        job_id: job_id.clone(),
+                    };
+                    if !send_dtlto_leader_resume_request(&out_tx, &job_id, desired_extra).await {
+                        drop(mailbox_guard);
+                        let _ = reply_tx.send(0);
+                        break;
+                    }
+
+                    let wait_res = tokio::select! {
+                        biased;
+                        _ = reply_tx.closed() => None,
+                        res = &mut grant_rx => Some(res),
+                    };
+                    drop(mailbox_guard);
+
+                    let granted_slots = match wait_res {
+                        None => continue,
+                        Some(Err(_closed)) => {
+                            let _ = reply_tx.send(0);
+                            continue;
+                        }
+                        Some(Ok(g)) => g,
+                    };
+                    if granted_slots == 0 {
+                        let _ = reply_tx.send(0);
+                        continue;
+                    }
+
+                    let acq_res = tokio::select! {
+                        biased;
+                        _ = reply_tx.closed() => {
+                            break;
+                        }
+                        res = Arc::clone(&semaphore).acquire_many_owned(granted_slots) => res,
+                    };
+                    let Ok(mut acquired) = acq_res else {
+                        let _ = reply_tx.send(0);
+                        break;
+                    };
+                    let extra = if granted_slots > 1 {
+                        acquired.split((granted_slots - 1) as usize)
+                    } else {
+                        None
+                    };
+                    resident_permit = Some(acquired);
+                    extra_permits = extra;
+                    let _ = reply_tx.send(granted_slots);
+                }
+            }
+        }
+        (resident_permit, extra_permits)
+    });
+    (tx, handle)
+}
+
+struct GrpcDtltoHostBridge {
+    out_tx: mpsc::Sender<WorkerToCoordinator>,
+    dtlto_client: DtltoServiceClient<CoordinatorChannel>,
+    cas_pool: Arc<WorkerCasPool>,
+    sandbox_mgr: Arc<SandboxManager>,
+    batch_mailboxes: DtltoBatchMailboxMap,
+    active_rxs: Mutex<HashMap<String, mpsc::UnboundedReceiver<DtltoBatchEvent>>>,
+}
+
+#[async_trait::async_trait]
+impl DtltoHostBridge for GrpcDtltoHostBridge {
+    async fn submit_and_upload_missing(
+        &self,
+        submit: ThinLtoBatchSubmit,
+        digest_to_host_file: HashMap<String, ConfinedHostFile>,
+    ) -> Result<(), String> {
+        let batch_id = submit.batch_id.clone();
+        let parent_job_id = submit.parent_job_id.clone();
+        let (tx, mut rx) = mpsc::unbounded_channel::<DtltoBatchEvent>();
+        self.batch_mailboxes
+            .lock()
+            .expect("dtlto_batch_mailboxes mutex poisoned")
+            .insert(batch_id.clone(), tx);
+        let mut mb_guard = DtltoBatchMailboxGuard {
+            mailboxes: Arc::clone(&self.batch_mailboxes),
+            batch_id: batch_id.clone(),
+            disarmed: false,
+        };
+
+        if self
+            .out_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(submit)),
+            })
+            .await
+            .is_err()
+        {
+            return Err("coordinator session closed sending ThinLtoBatchSubmit".to_string());
+        }
+
+        let req_blobs = loop {
+            match rx.recv().await {
+                Some(DtltoBatchEvent::RequestBlobs(req)) => break req,
+                Some(DtltoBatchEvent::JobResult(_)) => {
+                    return Err("unexpected ThinLtoJobResult before ThinLtoRequestBlobs".to_string());
+                }
+                None => {
+                    return Err(
+                        "coordinator session closed waiting for ThinLtoRequestBlobs".to_string(),
+                    );
+                }
+            }
+        };
+
+        if req_blobs.batch_id != batch_id || req_blobs.parent_job_id != parent_job_id {
+            return Err(format!(
+                "ThinLtoRequestBlobs mismatch: got ({}, {}), expected ({batch_id}, {parent_job_id})",
+                req_blobs.batch_id, req_blobs.parent_job_id
+            ));
+        }
+        if !req_blobs.rejected_reason.is_empty() {
+            return Err(req_blobs.rejected_reason);
+        }
+
+        if !req_blobs.missing_digests.is_empty() {
+            let expected_blobs = req_blobs.missing_digests.len();
+            let mut upload_items = Vec::with_capacity(expected_blobs);
+            for digest in req_blobs.missing_digests {
+                let Some(host_file) = digest_to_host_file.get(&digest).cloned() else {
+                    self.cancel_batch(
+                        &batch_id,
+                        &parent_job_id,
+                        "missing ConfinedHostFile for requested DTLTO digest",
+                    )
+                    .await;
+                    return Err(format!(
+                        "missing ConfinedHostFile for requested DTLTO digest {digest}"
+                    ));
+                };
+                upload_items.push((digest, host_file));
+            }
+
+            let (chunk_tx, chunk_rx) = mpsc::channel::<DtltoTransientChunk>(8);
+            let batch_id_c = batch_id.clone();
+            let prod_handle = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                use std::io::Read as _;
+
+                for (digest, host_file) in upload_items {
+                    let mut file = crate::worker::safe_fs::open_confined_regular_file(
+                        &host_file.root_dir,
+                        &host_file.rel_path,
+                    )
+                    .map_err(|e| format!("failed opening confined DTLTO blob {digest}: {e}"))?;
+                    let meta_len = file
+                        .metadata()
+                        .map_err(|e| format!("failed stat on confined DTLTO blob {digest}: {e}"))?
+                        .len();
+                    if meta_len != host_file.size_bytes {
+                        return Err(format!(
+                            "DTLTO blob {digest} size changed: expected {}, got {meta_len}",
+                            host_file.size_bytes
+                        ));
+                    }
+                    let level = adaptive_zstd_level(host_file.size_bytes);
+                    if host_file.size_bytes == 0 {
+                        let mut extra = [0u8; 1];
+                        let n = file.read(&mut extra).map_err(|e| {
+                            format!("failed verifying empty DTLTO blob {digest} EOF: {e}")
+                        })?;
+                        if n != 0 {
+                            return Err(format!("DTLTO blob {digest} grew past 0 bytes"));
+                        }
+                        let chunk = DtltoTransientChunk {
+                            batch_id: batch_id_c.clone(),
+                            digest,
+                            total_size: 0,
+                            offset: 0,
+                            zstd_data: Vec::new(),
+                            raw_len: 0,
+                        };
+                        if chunk_tx.blocking_send(chunk).is_err() {
+                            return Err("DTLTO transient upload stream closed early".to_string());
+                        }
+                        continue;
+                    }
+
+                    let mut offset: u64 = 0;
+                    let mut chunk_idx: usize = 0;
+                    let mut buf = vec![0u8; CHUNK_SIZE_BYTES];
+                    while offset < host_file.size_bytes {
+                        let want =
+                            (host_file.size_bytes - offset).min(CHUNK_SIZE_BYTES as u64) as usize;
+                        let mut filled = 0usize;
+                        while filled < want {
+                            match file.read(&mut buf[filled..want]) {
+                                Ok(0) => {
+                                    return Err(format!(
+                                        "DTLTO blob {digest} truncated before expected {} bytes (got {})",
+                                        host_file.size_bytes,
+                                        offset + filled as u64
+                                    ));
+                                }
+                                Ok(n) => filled += n,
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(e) => {
+                                    return Err(format!(
+                                        "failed reading confined DTLTO blob {digest}: {e}"
+                                    ));
+                                }
+                            }
+                        }
+                        let zstd_data =
+                            compress_chunk_level(&buf[..filled], level).map_err(|e| {
+                                format!("failed compressing DTLTO blob {digest} chunk: {e}")
+                            })?;
+                        let chunk = DtltoTransientChunk {
+                            batch_id: if chunk_idx == 0 {
+                                batch_id_c.clone()
+                            } else {
+                                String::new()
+                            },
+                            digest: if chunk_idx == 0 {
+                                digest.clone()
+                            } else {
+                                String::new()
+                            },
+                            total_size: if chunk_idx == 0 {
+                                host_file.size_bytes
+                            } else {
+                                0
+                            },
+                            offset,
+                            zstd_data,
+                            raw_len: filled as u64,
+                        };
+                        if chunk_tx.blocking_send(chunk).is_err() {
+                            return Err("DTLTO transient upload stream closed early".to_string());
+                        }
+                        offset += filled as u64;
+                        chunk_idx += 1;
+                    }
+                    let mut extra = [0u8; 1];
+                    loop {
+                        match file.read(&mut extra) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                return Err(format!(
+                                    "DTLTO blob {digest} grew past {}",
+                                    host_file.size_bytes
+                                ));
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                return Err(format!(
+                                    "failed verifying DTLTO blob {digest} EOF: {e}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            });
+
+            let mut client = self.dtlto_client.clone();
+            let (rpc_res, prod_res) = tokio::join!(
+                client.upload_transient_blobs(ReceiverStream::new(chunk_rx)),
+                prod_handle
+            );
+            let upload_check: Result<(), String> = match (prod_res, rpc_res) {
+                (Ok(Ok(())), Ok(resp)) => {
+                    let uploaded = resp.into_inner().blobs_uploaded as usize;
+                    if uploaded == expected_blobs {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "DTLTO transient upload count mismatch: uploaded {uploaded}, expected {expected_blobs}"
+                        ))
+                    }
+                }
+                (Ok(Err(prod_err)), _) => Err(prod_err),
+                (Err(join_err), _) => Err(format!("DTLTO transient upload producer panicked: {join_err}")),
+                (Ok(Ok(())), Err(status)) => Err(format!(
+                    "DTLTO UploadTransientBlobs RPC failed: {status}"
+                )),
+            };
+            if let Err(err) = upload_check {
+                self.cancel_batch(&batch_id, &parent_job_id, "transient upload failed")
+                    .await;
+                return Err(err);
+            }
+        }
+
+        self.active_rxs
+            .lock()
+            .expect("dtlto active_rxs mutex poisoned")
+            .insert(batch_id, rx);
+        mb_guard.disarm();
+        Ok(())
+    }
+
+    async fn run_batch_and_collect_results(
+        &self,
+        batch_id: &str,
+        parent_job_id: &str,
+        job_count: usize,
+    ) -> Result<DtltoBatchExecutionOutcome, String> {
+        let _mb_guard = DtltoBatchMailboxGuard {
+            mailboxes: Arc::clone(&self.batch_mailboxes),
+            batch_id: batch_id.to_string(),
+            disarmed: false,
+        };
+        let rx_opt = self
+            .active_rxs
+            .lock()
+            .expect("dtlto active_rxs mutex poisoned")
+            .remove(batch_id);
+        let Some(mut rx) = rx_opt else {
+            self.cancel_batch(batch_id, parent_job_id, "missing DTLTO batch receiver")
+                .await;
+            return Err("missing DTLTO batch receiver".to_string());
+        };
+
+        if self
+            .out_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(
+                    ThinLtoBatchInputsReady {
+                        batch_id: batch_id.to_string(),
+                        parent_job_id: parent_job_id.to_string(),
+                    },
+                )),
+            })
+            .await
+            .is_err()
+        {
+            self.cancel_batch(
+                batch_id,
+                parent_job_id,
+                "coordinator session closed sending ThinLtoBatchInputsReady",
+            )
+            .await;
+            return Err("coordinator session closed sending ThinLtoBatchInputsReady".to_string());
+        }
+
+        let mut results = Vec::with_capacity(job_count);
+        while results.len() < job_count {
+            match rx.recv().await {
+                Some(DtltoBatchEvent::JobResult(res)) => {
+                    if res.batch_id != batch_id || res.parent_job_id != parent_job_id {
+                        self.cancel_batch(batch_id, parent_job_id, "ThinLtoJobResult mismatch")
+                            .await;
+                        return Err(format!(
+                            "ThinLtoJobResult mismatch: got ({}, {}), expected ({batch_id}, {parent_job_id})",
+                            res.batch_id, res.parent_job_id
+                        ));
+                    }
+                    results.push(res);
+                }
+                Some(DtltoBatchEvent::RequestBlobs(late)) => {
+                    let reason = if late.rejected_reason.is_empty() {
+                        "DTLTO batch rejected at inputs-ready".to_string()
+                    } else {
+                        late.rejected_reason
+                    };
+                    self.cancel_batch(batch_id, parent_job_id, &reason).await;
+                    return Err(reason);
+                }
+                None => {
+                    self.cancel_batch(
+                        batch_id,
+                        parent_job_id,
+                        "coordinator session closed during DTLTO batch",
+                    )
+                    .await;
+                    return Err("coordinator session closed during DTLTO batch".to_string());
+                }
+            }
+        }
+
+        Ok(DtltoBatchExecutionOutcome { results })
+    }
+
+    async fn download_output_object(
+        &self,
+        digest: &str,
+        expected_raw_size: u64,
+    ) -> Result<Vec<u8>, String> {
+        if !crate::dtlto_validate::is_valid_blake3_hex(digest) {
+            return Err(format!("invalid DTLTO output digest {digest:?}"));
+        }
+        if expected_raw_size == 0
+            || expected_raw_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+        {
+            return Err(format!(
+                "invalid DTLTO output expected_raw_size {expected_raw_size}"
+            ));
+        }
+        let pins =
+            pull_digests_into_cas_singleflight(&self.cas_pool, &self.sandbox_mgr, [digest.to_string()])
+                .await
+                .map_err(|e| format!("failed downloading DTLTO output {digest}: {e:#}"))?;
+        let sandbox_mgr_c = Arc::clone(&self.sandbox_mgr);
+        let digest_owned = digest.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+            let _keep_pins = pins;
+            let key = CasBlobKey::new(&digest_owned, false);
+            let path = sandbox_mgr_c.cas.blob_path(&key).map_err(|e| {
+                format!("missing CAS blob path for DTLTO output {digest_owned}: {e}")
+            })?;
+            let parent = path
+                .parent()
+                .ok_or_else(|| format!("invalid CAS blob path for {digest_owned}"))?;
+            let file_name = path
+                .file_name()
+                .ok_or_else(|| format!("invalid CAS blob filename for {digest_owned}"))?;
+            let mut file =
+                crate::worker::safe_fs::open_confined_regular_file(parent, Path::new(file_name))
+                    .map_err(|e| {
+                        format!("failed opening confined CAS blob for {digest_owned}: {e}")
+                    })?;
+            let bytes = crate::worker::safe_fs::read_opened_file_bounded(
+                &mut file,
+                crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES,
+            )
+            .map_err(|e| format!("failed reading CAS blob for {digest_owned}: {e}"))?;
+            if bytes.len() as u64 != expected_raw_size {
+                return Err(format!(
+                    "DTLTO output {digest_owned} size mismatch: expected {expected_raw_size}, got {}",
+                    bytes.len()
+                ));
+            }
+            Ok(bytes)
+        })
+        .await
+        .map_err(|e| format!("DTLTO output read task panicked: {e}"))?
+    }
+
+    async fn cancel_batch(&self, batch_id: &str, parent_job_id: &str, reason: &str) {
+        self.batch_mailboxes
+            .lock()
+            .expect("dtlto_batch_mailboxes mutex poisoned")
+            .remove(batch_id);
+        self.active_rxs
+            .lock()
+            .expect("dtlto active_rxs mutex poisoned")
+            .remove(batch_id);
+        let _ = self
+            .out_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchCancel(
+                    ThinLtoBatchCancel {
+                        batch_id: batch_id.to_string(),
+                        parent_job_id: parent_job_id.to_string(),
+                        reason: reason.to_string(),
+                    },
+                )),
+            })
+            .await;
+    }
+}
+
 struct CancelKeyGuard {
     active_cancels: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
     key: String,
@@ -3472,6 +4229,12 @@ async fn run_worker_inner(
                 .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         };
+        let dtlto_client = DtltoServiceClient::new(InterceptedService::new(
+            first_cas_channel.clone(),
+            auth_interceptor.clone(),
+        ))
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         let mut cas_clients = Vec::with_capacity(WORKER_CAS_POOL_SIZE);
         cas_clients.push(wrap_cas_client(first_cas_channel));
 
@@ -3804,6 +4567,9 @@ async fn run_worker_inner(
         let bitcode_result_mailboxes: BitcodeResultMailboxMap =
             Arc::new(Mutex::new(HashMap::new()));
         let slot_grant_mailboxes: SlotGrantMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+        let dtlto_batch_mailboxes: DtltoBatchMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+        let dtlto_park_mailboxes: DtltoParkMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+        let dtlto_resume_mailboxes: DtltoResumeMailboxMap = Arc::new(Mutex::new(HashMap::new()));
         let bg_uploads = Arc::new(BackgroundUploadSupervisor::new(
             sandbox_mgr.work_dir.join(UPLOAD_STAGING_DIR_NAME),
         ));
@@ -4052,6 +4818,12 @@ async fn run_worker_inner(
                                 let local_cas_c =
                                     direct_cas_auth.as_ref().map(|_| Arc::clone(&sandbox_mgr.cas));
                                 let slot_grant_mailboxes_c = Arc::clone(&slot_grant_mailboxes);
+                                let dtlto_batch_mailboxes_c = Arc::clone(&dtlto_batch_mailboxes);
+                                let dtlto_park_mailboxes_c = Arc::clone(&dtlto_park_mailboxes);
+                                let dtlto_resume_mailboxes_c = Arc::clone(&dtlto_resume_mailboxes);
+                                let dtlto_clangs_c = Arc::clone(&discovered_dtlto_clangs);
+                                let dtlto_client_c = dtlto_client.clone();
+                                let sandbox_mode_c = resolved_sandbox_mode.clone();
                                 let kvm_ctx_c = kvm_ctx.clone();
 
                                 job_tasks.spawn(async move {
@@ -4095,6 +4867,12 @@ async fn run_worker_inner(
                                         slot_grant_mailboxes_c,
                                         tenant_id,
                                         kvm_ctx_c,
+                                        sandbox_mode_c,
+                                        dtlto_clangs_c,
+                                        Some(dtlto_client_c),
+                                        dtlto_batch_mailboxes_c,
+                                        dtlto_park_mailboxes_c,
+                                        dtlto_resume_mailboxes_c,
                                     )
                                     .await;
                                 });
@@ -4841,11 +5619,56 @@ async fn run_worker_inner(
                                     .await;
                                 });
                             }
+                            Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(req)) => {
+                                let maybe_tx = dtlto_batch_mailboxes
+                                    .lock()
+                                    .expect("dtlto_batch_mailboxes mutex poisoned")
+                                    .get(&req.batch_id)
+                                    .cloned();
+                                if let Some(tx) = maybe_tx {
+                                    let _ = tx.send(DtltoBatchEvent::RequestBlobs(req));
+                                }
+                            }
+                            Some(coordinator_to_worker::Msg::ThinLtoJobResult(res)) => {
+                                let maybe_tx = dtlto_batch_mailboxes
+                                    .lock()
+                                    .expect("dtlto_batch_mailboxes mutex poisoned")
+                                    .get(&res.batch_id)
+                                    .cloned();
+                                if let Some(tx) = maybe_tx {
+                                    let _ = tx.send(DtltoBatchEvent::JobResult(res));
+                                }
+                            }
+                            Some(coordinator_to_worker::Msg::DtltoLeaderParkAck(ack)) => {
+                                let delivered = dtlto_park_mailboxes
+                                    .lock()
+                                    .expect("dtlto_park_mailboxes mutex poisoned")
+                                    .remove(&ack.job_id)
+                                    .is_some_and(|tx| tx.send(ack.parked).is_ok());
+                                if !delivered && ack.parked {
+                                    tracing::warn!(
+                                        job_id = %ack.job_id,
+                                        "late DtltoLeaderParkAck(parked=true) arrived with no active waiter; cancelling job to prevent slot desync"
+                                    );
+                                    let maybe_tx = active_cancels
+                                        .lock()
+                                        .expect("active_cancels mutex poisoned")
+                                        .remove(&ack.job_id);
+                                    if let Some(tx) = maybe_tx {
+                                        let _ = tx.send(());
+                                    }
+                                }
+                            }
+                            Some(coordinator_to_worker::Msg::DtltoLeaderResumeGrant(grant)) => {
+                                if let Some(tx) = dtlto_resume_mailboxes
+                                    .lock()
+                                    .expect("dtlto_resume_mailboxes mutex poisoned")
+                                    .remove(&grant.job_id)
+                                {
+                                    let _ = tx.send(grant.granted_slots);
+                                }
+                            }
                             Some(coordinator_to_worker::Msg::Registered(_))
-                            | Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(_))
-                            | Some(coordinator_to_worker::Msg::ThinLtoJobResult(_))
-                            | Some(coordinator_to_worker::Msg::DtltoLeaderParkAck(_))
-                            | Some(coordinator_to_worker::Msg::DtltoLeaderResumeGrant(_))
                             | None => {}
                         },
                         Ok(None) => {
@@ -5015,6 +5838,18 @@ async fn run_worker_inner(
         slot_grant_mailboxes
             .lock()
             .expect("slot_grant_mailboxes mutex poisoned")
+            .clear();
+        dtlto_batch_mailboxes
+            .lock()
+            .expect("dtlto_batch_mailboxes mutex poisoned")
+            .clear();
+        dtlto_park_mailboxes
+            .lock()
+            .expect("dtlto_park_mailboxes mutex poisoned")
+            .clear();
+        dtlto_resume_mailboxes
+            .lock()
+            .expect("dtlto_resume_mailboxes mutex poisoned")
             .clear();
         while job_tasks.join_next().await.is_some() {}
         bg_uploads.shutdown().await;
@@ -6884,6 +7719,12 @@ async fn run_assigned_job(
     slot_grant_mailboxes: SlotGrantMailboxMap,
     tenant_id: String,
     kvm_ctx: Option<Arc<KvmRuntimeContext>>,
+    resolved_sandbox_mode: WorkerSandboxMode,
+    discovered_dtlto_clangs: Arc<Vec<DiscoveredDtltoClang>>,
+    dtlto_client: Option<DtltoServiceClient<CoordinatorChannel>>,
+    dtlto_batch_mailboxes: DtltoBatchMailboxMap,
+    dtlto_park_mailboxes: DtltoParkMailboxMap,
+    dtlto_resume_mailboxes: DtltoResumeMailboxMap,
 ) {
     if let Err(reason) = crate::coordinator::validate::validate_execute_request_args_and_env(&req) {
         remove_cancel(&active_cancels, &job_id);
@@ -7181,6 +8022,7 @@ async fn run_assigned_job(
     let is_rustc_driver = req.driver_kind == crate::proto::DriverKind::Rustc as i32;
     let requires_clippy = crate::action_key::request_requires_clippy(&req);
     let requires_rustdoc = crate::action_key::request_requires_rustdoc(&req);
+    let requires_bundled_rust_lld = crate::action_key::request_requires_bundled_rust_lld(&req);
     let MatchedToolchain {
         rustc_bin,
         clippy_bin,
@@ -7190,6 +8032,7 @@ async fn run_assigned_job(
         lld_bin: matched_lld_bin,
         llvm_lib_path: matched_llvm_lib_path,
         parallel_frontend_supported: matched_parallel_frontend_supported,
+        supports_dtlto_leader: matched_supports_dtlto_leader,
         rustup_toolchain_name: _,
     } = matched;
     let (driver_exec_bin, rustdoc_test) = if requires_rustdoc {
@@ -7538,7 +8381,7 @@ async fn run_assigned_job(
                     mb_rx,
                     spec.shard_total,
                     dir,
-                    cas_pool,
+                    Arc::clone(&cas_pool),
                     Arc::clone(&sandbox_mgr),
                     Arc::clone(&decision_slot),
                 ));
@@ -7644,151 +8487,74 @@ async fn run_assigned_job(
         (None, None)
     };
 
-    let (slot_control_tx, slot_control_task) = if is_sandboxed
+    let (slot_control_tx, slot_control_task, mut fallback_resident_permit) = if is_sandboxed
         && ((effective_cpu_slots >= 2 && !is_sharded && codegen_slot_cap > 1)
             || link_mode == LinkMode::ClientVirtualSysroot)
     {
-        let mut extra_permits =
+        let extra_permits =
             if !is_sharded && !(can_pipeline_rmeta && codegen_slot_cap == 1) && semaphore_permits > 1
             {
                 permit.split((semaphore_permits - 1) as usize)
             } else {
                 None
             };
-        let (tx, mut rx) = mpsc::unbounded_channel::<SlotControlMsg>();
-        let out_tx_c = out_tx.clone();
-        let job_id_c = job_id.clone();
-        let semaphore_c = Arc::clone(&semaphore);
-        let handle = tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                match msg {
-                    SlotControlMsg::Release(n) => {
-                        let to_drop = extra_permits
-                            .as_ref()
-                            .map_or(0, |p| (n as usize).min(p.num_permits()));
-                        if to_drop > 0 {
-                            if let Some(ref mut p) = extra_permits {
-                                drop(p.split(to_drop));
-                            }
-                            if !send_job_slots_released(&out_tx_c, &job_id_c, to_drop as u32).await
-                            {
-                                break;
-                            }
-                        }
-                    }
-                    SlotControlMsg::RequestBoost {
-                        desired_extra,
-                        mut reply_tx,
-                    } => {
-                        if desired_extra == 0 {
-                            let _ = reply_tx.send(0);
-                            continue;
-                        }
-                        let (grant_tx, mut grant_rx) = oneshot::channel::<u32>();
-                        slot_grant_mailboxes
-                            .lock()
-                            .expect("slot_grant_mailboxes mutex poisoned")
-                            .insert(job_id_c.clone(), grant_tx);
-                        let mailbox_guard = SlotGrantMailboxGuard {
-                            mailboxes: Arc::clone(&slot_grant_mailboxes),
-                            job_id: job_id_c.clone(),
-                        };
-                        if out_tx_c
-                            .send(WorkerToCoordinator {
-                                msg: Some(worker_to_coordinator::Msg::JobSlotsRequest(
-                                    JobSlotsRequest {
-                                        job_id: job_id_c.clone(),
-                                        desired_extra_slots: desired_extra,
-                                    },
-                                )),
-                            })
-                            .await
-                            .is_err()
-                        {
-                            drop(mailbox_guard);
-                            let _ = reply_tx.send(0);
-                            break;
-                        }
-
-                        let wait_res = tokio::select! {
-                            biased;
-                            _ = reply_tx.closed() => None,
-                            res = tokio::time::timeout(Duration::from_millis(500), &mut grant_rx) => Some(res),
-                        };
-                        drop(mailbox_guard);
-
-                        let granted = match wait_res {
-                            None => {
-                                grant_rx.close();
-                                if let Ok(late_g) = grant_rx.try_recv()
-                                    && late_g > 0
-                                {
-                                    let _ = send_job_slots_released(&out_tx_c, &job_id_c, late_g)
-                                        .await;
-                                }
-                                continue;
-                            }
-                            Some(Err(_elapsed)) => {
-                                grant_rx.close();
-                                if let Ok(late_g) = grant_rx.try_recv()
-                                    && late_g > 0
-                                {
-                                    let _ = send_job_slots_released(&out_tx_c, &job_id_c, late_g)
-                                        .await;
-                                }
-                                let _ = reply_tx.send(0);
-                                continue;
-                            }
-                            Some(Ok(Err(_closed))) => {
-                                let _ = reply_tx.send(0);
-                                continue;
-                            }
-                            Some(Ok(Ok(g))) => g,
-                        };
-
-                        if granted == 0 {
-                            let _ = reply_tx.send(0);
-                            continue;
-                        }
-
-                        let acquired = match Arc::clone(&semaphore_c).try_acquire_many_owned(granted)
-                        {
-                            Ok(p) => Some(p),
-                            Err(_) => tokio::time::timeout(
-                                Duration::from_millis(50),
-                                Arc::clone(&semaphore_c).acquire_many_owned(granted),
-                            )
-                            .await
-                            .ok()
-                            .and_then(Result::ok),
-                        };
-
-                        if let Some(p) = acquired {
-                            if reply_tx.send(granted).is_ok() {
-                                if let Some(ref mut existing) = extra_permits {
-                                    existing.merge(p);
-                                } else {
-                                    extra_permits = Some(p);
-                                }
-                            } else {
-                                drop(p);
-                                let _ =
-                                    send_job_slots_released(&out_tx_c, &job_id_c, granted).await;
-                            }
-                        } else {
-                            let _ = send_job_slots_released(&out_tx_c, &job_id_c, granted).await;
-                            let _ = reply_tx.send(0);
-                        }
-                    }
-                }
-            }
-        });
-        (Some(tx), Some(handle))
+        let (tx, handle) = spawn_slot_control_task(
+            job_id.clone(),
+            permit,
+            extra_permits,
+            Arc::clone(&semaphore),
+            out_tx.clone(),
+            slot_grant_mailboxes,
+            dtlto_park_mailboxes,
+            dtlto_resume_mailboxes,
+        );
+        (Some(tx), Some(handle), None)
     } else {
-        (None, None)
+        (None, None, Some(permit))
     };
 
-    let _permit = permit;
+    let parsed_llvm_major = req
+        .llvm_version
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let dtlto_config = if matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. })
+        && link_mode == LinkMode::ClientVirtualSysroot
+        && requires_bundled_rust_lld
+        && matched_supports_dtlto_leader
+        && crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&req.target_triple.as_str())
+        && rustdoc_test.is_none()
+        && !is_sharded
+        && parsed_llvm_major >= 22
+        && let Some(dtlto_client) = dtlto_client
+    {
+        let local_clang_bin = discovered_dtlto_clangs
+            .iter()
+            .find(|d| {
+                d.info.llvm_major == parsed_llvm_major
+                    && d.info.supported_targets.iter().any(|t| t == &req.target_triple)
+            })
+            .map(|d| d.clang_bin.clone());
+        let bridge: Arc<dyn DtltoHostBridge> = Arc::new(GrpcDtltoHostBridge {
+            out_tx: out_tx.clone(),
+            dtlto_client,
+            cas_pool: Arc::clone(&cas_pool),
+            sandbox_mgr: Arc::clone(&sandbox_mgr),
+            batch_mailboxes: dtlto_batch_mailboxes,
+            active_rxs: Mutex::new(HashMap::new()),
+        });
+        Some(DtltoLinkLeaderConfig {
+            llvm_major: parsed_llvm_major,
+            target_triple: req.target_triple.clone(),
+            bridge,
+            local_clang_bin,
+            work_dir: sandbox_mgr.work_dir.clone(),
+        })
+    } else {
+        None
+    };
+
     let normalized_args =
         ensure_worker_target_arg(req.normalized_args, &tc_host_triple, &req.target_triple);
     let start = Instant::now();
@@ -7870,6 +8636,7 @@ async fn run_assigned_job(
                     min_memory_bytes: requested_min_memory_bytes,
                     slot_control_tx,
                     rustdoc_test,
+                    dtlto_config,
                     real_ws_manifest_root: (!req.real_ws_manifest_root.is_empty())
                         .then_some(req.real_ws_manifest_root),
                 },
@@ -7880,9 +8647,11 @@ async fn run_assigned_job(
     };
     let duration_ms = start.elapsed().as_millis() as u64;
 
-    if let Some(handle) = slot_control_task {
-        let _ = handle.await;
-    }
+    let _held_permits = if let Some(handle) = slot_control_task {
+        handle.await.ok()
+    } else {
+        Some((fallback_resident_permit.take(), None))
+    };
 
     if let Some(handle) = bc_emit_forwarder {
         handle.abort();
@@ -8079,6 +8848,7 @@ struct MatchedToolchain {
     lld_bin: Option<PathBuf>,
     llvm_lib_path: Option<PathBuf>,
     parallel_frontend_supported: bool,
+    supports_dtlto_leader: bool,
     rustup_toolchain_name: Option<String>,
 }
 
@@ -8243,6 +9013,7 @@ fn find_matching_toolchain_inner(
                     },
                     llvm_lib_path: tc.llvm_lib_path.clone(),
                     parallel_frontend_supported: tc.info.parallel_frontend_supported,
+                    supports_dtlto_leader: tc.info.supports_dtlto_leader,
                     rustup_toolchain_name: tc.rustup_toolchain_name.clone(),
                 },
                 canonical_toolchain_key(tc),
@@ -10152,6 +10923,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -10171,6 +10943,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -10262,6 +11035,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -10310,6 +11084,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -10865,6 +11640,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -10888,6 +11664,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -10968,6 +11745,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -10991,6 +11769,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -11197,6 +11976,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -11213,6 +11993,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -12214,6 +12995,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -12269,6 +13051,7 @@ mod tests {
                 lld_bin: Some(real_lld),
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -12430,6 +13213,12 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             String::new(),
             None,
+            WorkerSandboxMode::None,
+            Arc::new(Vec::new()),
+            None,
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
         )
         .await;
 
@@ -12627,6 +13416,12 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             String::new(),
             None,
+            WorkerSandboxMode::None,
+            Arc::new(Vec::new()),
+            None,
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
         )
         .await;
 
@@ -12709,6 +13504,12 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             String::new(),
             None,
+            WorkerSandboxMode::None,
+            Arc::new(Vec::new()),
+            None,
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
         )
         .await;
         let msg = out_rx.recv().await.expect("expected JobCompleted");
@@ -14619,6 +15420,7 @@ mod tests {
                 lld_bin: Some(lld_path),
                 llvm_lib_path: Some(llvm_path),
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -17237,6 +18039,7 @@ mod tests {
                 lld_bin: None,
                 llvm_lib_path: None,
                 parallel_frontend_supported: false,
+                supports_dtlto_leader: false,
                 rustup_toolchain_name: None,
             })
         );
@@ -17892,4 +18695,331 @@ mod tests {
             server_task.abort();
         }
     }
+
+    #[tokio::test]
+    async fn slot_control_park_and_resume_dtlto_releases_and_reacquires_resident_permit() {
+            // Part A: ParkDtlto drops N -> 0 permits, RequestBoost returns 0 while parked,
+            // ResumeDtlto reacquires granted_slots, and returned permits stay alive until dropped.
+            let semaphore = Arc::new(Semaphore::new(4));
+            let mut initial_permit = Arc::clone(&semaphore).acquire_many_owned(2).await.unwrap();
+            let extra = initial_permit.split(1);
+            assert_eq!(semaphore.available_permits(), 2);
+
+            let (out_tx, mut out_rx) = mpsc::channel::<WorkerToCoordinator>(8);
+            let slot_grant_mailboxes: SlotGrantMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+            let dtlto_park_mailboxes: DtltoParkMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+            let dtlto_resume_mailboxes: DtltoResumeMailboxMap =
+                Arc::new(Mutex::new(HashMap::new()));
+
+            let (ctrl_tx, ctrl_handle) = spawn_slot_control_task(
+                "job-park-1".to_string(),
+                initial_permit,
+                extra,
+                Arc::clone(&semaphore),
+                out_tx,
+                slot_grant_mailboxes,
+                Arc::clone(&dtlto_park_mailboxes),
+                Arc::clone(&dtlto_resume_mailboxes),
+            );
+
+            // 1. ParkDtlto -> sends DtltoLeaderParkRequest, releases all permits on ParkAck(true).
+            let (park_reply_tx, park_reply_rx) = oneshot::channel();
+            ctrl_tx
+                .send(SlotControlMsg::ParkDtlto {
+                    reply_tx: park_reply_tx,
+                })
+                .unwrap();
+            let park_msg = out_rx.recv().await.expect("expected DtltoLeaderPark");
+            assert!(matches!(
+                park_msg.msg,
+                Some(worker_to_coordinator::Msg::DtltoLeaderPark(ref p)) if p.job_id == "job-park-1"
+            ));
+            let park_mb = dtlto_park_mailboxes
+                .lock()
+                .unwrap()
+                .remove("job-park-1")
+                .expect("park mailbox registered");
+            park_mb.send(true).unwrap();
+            assert!(park_reply_rx.await.unwrap());
+            assert_eq!(
+                semaphore.available_permits(),
+                4,
+                "ParkDtlto must release all N -> 0 permits"
+            );
+
+            // 2. RequestBoost while parked must immediately return 0.
+            let (boost_reply_tx, boost_reply_rx) = oneshot::channel();
+            ctrl_tx
+                .send(SlotControlMsg::RequestBoost {
+                    desired_extra: 2,
+                    reply_tx: boost_reply_tx,
+                })
+                .unwrap();
+            assert_eq!(boost_reply_rx.await.unwrap(), 0);
+            assert!(out_rx.try_recv().is_err());
+
+            // 3. ResumeDtlto -> sends DtltoLeaderResumeRequest, acquires granted_slots on grant.
+            let (resume_reply_tx, resume_reply_rx) = oneshot::channel();
+            ctrl_tx
+                .send(SlotControlMsg::ResumeDtlto {
+                    desired_extra: 2,
+                    reply_tx: resume_reply_tx,
+                })
+                .unwrap();
+            let resume_msg = out_rx.recv().await.expect("expected DtltoLeaderResume");
+            assert!(matches!(
+                resume_msg.msg,
+                Some(worker_to_coordinator::Msg::DtltoLeaderResume(ref r))
+                    if r.job_id == "job-park-1" && r.desired_extra_slots == 2
+            ));
+            let resume_mb = dtlto_resume_mailboxes
+                .lock()
+                .unwrap()
+                .remove("job-park-1")
+                .expect("resume mailbox registered");
+            resume_mb.send(3).unwrap();
+            assert_eq!(resume_reply_rx.await.unwrap(), 3);
+            assert_eq!(semaphore.available_permits(), 1);
+
+            // Dropping ctrl_tx returns (resident, extra) permits without dropping them early.
+            drop(ctrl_tx);
+            let (ret_res, ret_ext) = ctrl_handle.await.unwrap();
+            assert_eq!(ret_res.as_ref().map(|p| p.num_permits()), Some(1));
+            assert_eq!(ret_ext.as_ref().map(|p| p.num_permits()), Some(2));
+            assert_eq!(semaphore.available_permits(), 1);
+            drop((ret_res, ret_ext));
+            assert_eq!(semaphore.available_permits(), 4);
+
+            // Part B: Cancel during blocked acquire_many_owned exits promptly without hanging.
+            let sem_b = Arc::new(Semaphore::new(3));
+            let blocker = Arc::clone(&sem_b).acquire_many_owned(2).await.unwrap();
+            let p_b = Arc::clone(&sem_b).acquire_many_owned(1).await.unwrap();
+            let (out_tx_b, mut out_rx_b) = mpsc::channel::<WorkerToCoordinator>(8);
+            let park_mb_b: DtltoParkMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+            let resume_mb_b: DtltoResumeMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+            let (ctrl_tx_b, ctrl_handle_b) = spawn_slot_control_task(
+                "job-park-cancel".to_string(),
+                p_b,
+                None,
+                Arc::clone(&sem_b),
+                out_tx_b,
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::clone(&park_mb_b),
+                Arc::clone(&resume_mb_b),
+            );
+            let (ptx_b, prx_b) = oneshot::channel();
+            ctrl_tx_b
+                .send(SlotControlMsg::ParkDtlto { reply_tx: ptx_b })
+                .unwrap();
+            let _ = out_rx_b.recv().await.unwrap();
+            park_mb_b
+                .lock()
+                .unwrap()
+                .remove("job-park-cancel")
+                .unwrap()
+                .send(true)
+                .unwrap();
+            assert!(prx_b.await.unwrap());
+
+            let (rtx_b, rrx_b) = oneshot::channel();
+            ctrl_tx_b
+                .send(SlotControlMsg::ResumeDtlto {
+                    desired_extra: 2,
+                    reply_tx: rtx_b,
+                })
+                .unwrap();
+            let _ = out_rx_b.recv().await.unwrap();
+            resume_mb_b
+                .lock()
+                .unwrap()
+                .remove("job-park-cancel")
+                .unwrap()
+                .send(3)
+                .unwrap();
+            // Give slot_control_task a moment to enter blocked acquire_many_owned(3), then cancel.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(rrx_b);
+            drop(ctrl_tx_b);
+            let (b_res, b_ext) = tokio::time::timeout(Duration::from_secs(2), ctrl_handle_b)
+                .await
+                .expect("slot_control_task must not hang when cancelled during acquire_many_owned")
+                .unwrap();
+            assert!(b_res.is_none());
+            assert!(b_ext.is_none());
+            drop(blocker);
+            assert_eq!(sem_b.available_permits(), 3);
+
+            // Part C: Returned permits in run_assigned_job stay alive until JobCompleted is sent.
+            struct MockCompleteExec;
+            #[async_trait::async_trait]
+            impl Executor for MockCompleteExec {
+                async fn execute(
+                    &self,
+                    _ctx: ExecutionContext,
+                    _cancel: oneshot::Receiver<()>,
+                    _cas_uploader: Arc<dyn OutputUploader>,
+                ) -> ExecutionOutcome {
+                    ExecutionOutcome::Completed {
+                        result: crate::proto::ActionResult {
+                            exit_code: 0,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            outputs: Vec::new(),
+                            linked_glibc: None,
+                            orig_compile_ms: 0,
+                            orig_worker_speed_score: 0.0,
+                            embeds_canonical_src_path: false,
+                            embeds_canonical_out_path: false,
+                        },
+                        inline_outputs: Vec::new(),
+                    }
+                }
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let fake_lld = dir.path().join("rust-lld");
+            std::fs::write(&fake_lld, b"").unwrap();
+            let sandbox_mgr = Arc::new(
+                SandboxManager::new(
+                    dir.path().join("cas"),
+                    dir.path().join("work"),
+                    10 * 1024 * 1024,
+                    true,
+                )
+                .unwrap(),
+            );
+            let jobserver = EpochJobserver::new(dir.path().join("jobserver"), 1).unwrap();
+            let tc = DiscoveredToolchain {
+                info: ToolchainInfo {
+                    rustc_release: "1.88.0".to_string(),
+                    commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+                    commit_date: "2025-06-23".to_string(),
+                    host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    llvm_version: "20.1.5".to_string(),
+                    target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                    cgu_sharding_supported: false,
+                    supports_sysroot_lld_linking: true,
+                    bitcode_sharding_supported: false,
+                    llvm_targets: Vec::new(),
+                    parallel_frontend_supported: false,
+                    cranelift_supported: false,
+                    supports_darwin_lld_linking: false,
+                    supports_msvc_lld_linking: false,
+                    clippy_supported: false,
+                    rustdoc_supported: false,
+                    supports_bundled_rust_lld: true,
+                    supports_dtlto_leader: false,
+                },
+                rustc_bin: PathBuf::from("/opt/rustc/bin/rustc"),
+                clippy_bin: None,
+                rustdoc_bin: None,
+                cgu_plugin_path: None,
+                lld_bin: Some(fake_lld),
+                darwin_lld_bin: None,
+                msvc_lld_bin: None,
+                llvm_lib_path: None,
+                rustup_toolchain_name: None,
+            };
+            let toolchains = Arc::new(RwLock::new(vec![tc]));
+            let lazy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+            let cas_client =
+                CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(lazy_ch));
+            let cas_pool = Arc::new(WorkerCasPool::from_single(cas_client));
+            let sem_c = Arc::new(Semaphore::new(1));
+            let (out_tx_c, mut out_rx_c) = mpsc::channel::<WorkerToCoordinator>(1);
+            // Pre-fill channel so out_tx_c.send(JobCompleted) blocks until we drain it.
+            out_tx_c
+                .send(WorkerToCoordinator { msg: None })
+                .await
+                .unwrap();
+            let active_cancels_c = Arc::new(Mutex::new(HashMap::new()));
+            let (_ctx_c, crx_c) = oneshot::channel();
+            active_cancels_c
+                .lock()
+                .unwrap()
+                .insert("job-hold-permit".to_string(), _ctx_c);
+
+            let req_c = ExecuteRequest {
+                rustc_release: "1.88.0".to_string(),
+                rustc_commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "20.1.5".to_string(),
+                link_mode: LinkMode::ClientVirtualSysroot as i32,
+                ..Default::default()
+            };
+
+            let sem_c_obs = Arc::clone(&sem_c);
+            let job_handle = tokio::spawn(async move {
+                run_assigned_job(
+                    "job-hold-permit".to_string(),
+                    req_c,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    crx_c,
+                    cas_pool,
+                    sandbox_mgr,
+                    toolchains,
+                    None,
+                    sem_c,
+                    jobserver,
+                    Arc::new(AtomicU32::new(0)),
+                    active_cancels_c,
+                    Arc::new(MockCompleteExec),
+                    out_tx_c,
+                    Duration::from_secs(10),
+                    Arc::new(AtomicU64::new(1.0f64.to_bits())),
+                    1.0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    0,
+                    true,
+                    false,
+                    1,
+                    0,
+                    1,
+                    1,
+                    Arc::new(Mutex::new(HashMap::new())),
+                    String::new(),
+                    None,
+                    WorkerSandboxMode::None,
+                    Arc::new(Vec::new()),
+                    None,
+                    Arc::new(Mutex::new(HashMap::new())),
+                    Arc::new(Mutex::new(HashMap::new())),
+                    Arc::new(Mutex::new(HashMap::new())),
+                )
+                .await;
+            });
+
+            // Wait briefly for MockCompleteExec to return and run_assigned_job to block on out_tx_c.send(JobCompleted).
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                sem_c_obs.available_permits(),
+                0,
+                "resident permit must remain held until JobCompleted is sent"
+            );
+            let sentinel = out_rx_c.recv().await.unwrap();
+            assert!(sentinel.msg.is_none());
+            let completed = out_rx_c.recv().await.unwrap();
+            assert!(matches!(
+                completed.msg,
+                Some(worker_to_coordinator::Msg::JobCompleted(ref jc)) if jc.job_id == "job-hold-permit"
+            ));
+            job_handle.await.unwrap();
+            assert_eq!(
+                sem_c_obs.available_permits(),
+                1,
+                "resident permit must be released after run_assigned_job finishes"
+            );
+        }
 }

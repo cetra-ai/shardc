@@ -14,6 +14,7 @@ pub mod guest_verify;
 pub mod imds;
 pub mod kvm_probe;
 pub mod lld_driver;
+pub mod rlib_unpack;
 pub mod runner;
 pub mod safe_fs;
 pub mod sandbox;

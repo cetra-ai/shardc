@@ -16,6 +16,11 @@ pub const ENV_LLD_BITCODE_IPC_SOCKET: &str = "SHARDC_LLD_BITCODE_IPC_SOCKET";
 pub const ENV_LLD_BITCODE_ERROR_FILE: &str = "SHARDC_LLD_BITCODE_ERROR_FILE";
 pub const ENV_LLD_THREADS: &str = "SHARDC_LLD_THREADS";
 pub const ENV_LLD_BOOST_IPC_SOCKET: &str = "SHARDC_LLD_BOOST_IPC_SOCKET";
+pub const ENV_LLD_DTLTO_IPC_SOCKET: &str = "SHARDC_LLD_DTLTO_IPC_SOCKET";
+pub const ENV_LLD_DTLTO_DIR: &str = "SHARDC_LLD_DTLTO_DIR";
+pub const ENV_LLD_DTLTO_HELPER: &str = "SHARDC_LLD_DTLTO_HELPER";
+pub const ENV_LLD_DTLTO_FALLBACK_SENTINEL: &str = "SHARDC_LLD_DTLTO_FALLBACK_SENTINEL";
+pub const DTLTO_REMOTE_COMPILER_MARKER: &str = "/__shardc__/dtlto-clang";
 pub const DEFAULT_LINK_BOOST_SLOTS: u32 = 8;
 pub const LLD_DRIVER_BIN_NAME: &str = "shardc-lld-driver";
 
@@ -24,6 +29,31 @@ const MAX_RSP_EXPANDED_BYTES: usize = 16 * 1024 * 1024;
 const DRIVER_RSP_THRESHOLD_BYTES: usize = 64 * 1024;
 const MAX_BITCODE_IPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LLD_BOOST_IPC_RESPONSE_BYTES: usize = 4096;
+pub const MAX_DTLTO_IPC_RESPONSE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LldDtltoIpcRequest {
+    Distribute { dist_file_path: String },
+    CleanupForFallback { reason: String },
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LldDtltoIpcResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub fallback_whole_link: bool,
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Clone, Copy)]
+struct DtltoDriverConfig<'a> {
+    ipc_sock: &'a Path,
+    dtlto_dir: &'a Path,
+    helper: &'a Path,
+    fallback_sentinel: Option<&'a Path>,
+}
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct LldLinkBoostRequest {
@@ -453,8 +483,44 @@ fn expand_args_recursive(
     Ok(())
 }
 
+fn is_disallowed_thinlto_raw_flag(arg: &str) -> bool {
+    let Some(rest) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
+        return false;
+    };
+    if matches!(
+        rest,
+        "thinlto-distributor"
+            | "thinlto-distributor-arg"
+            | "thinlto-remote-compiler"
+            | "thinlto-remote-compiler-arg"
+            | "thinlto-remote-compiler-prepend-arg"
+            | "thinlto-index-only"
+            | "thinlto-emit-imports-files"
+            | "thinlto-emit-index-files"
+            | "thinlto-prefix-replace"
+            | "thinlto-object-suffix-replace"
+            | "thinlto-single-module"
+    ) || rest.starts_with("thinlto-distributor=")
+        || rest.starts_with("thinlto-distributor-arg=")
+        || rest.starts_with("thinlto-remote-compiler=")
+        || rest.starts_with("thinlto-remote-compiler-arg=")
+        || rest.starts_with("thinlto-remote-compiler-prepend-arg=")
+        || rest.starts_with("thinlto-index-only=")
+        || rest.starts_with("thinlto-emit-imports-files=")
+        || rest.starts_with("thinlto-emit-index-files=")
+        || rest.starts_with("thinlto-prefix-replace=")
+        || rest.starts_with("thinlto-object-suffix-replace=")
+        || rest.starts_with("thinlto-single-module=")
+    {
+        return true;
+    }
+    rest.strip_prefix("plugin-opt=")
+        .is_some_and(|val| val.starts_with("thinlto-"))
+}
+
 fn is_disallowed_raw_ld_flag(arg: &str) -> bool {
     arg.starts_with('@')
+        || is_disallowed_thinlto_raw_flag(arg)
         || matches!(
             arg,
             "-static"
@@ -1714,6 +1780,19 @@ pub fn translate_cc_args_to_lld_with_cwd(
                         continue;
                     }
                 }
+                if is_two_token_lto_flag(next) {
+                    if expanded.get(i + 2).map(String::as_str) == Some("-Xlinker")
+                        && let Some(val) = expanded.get(i + 3)
+                        && val.starts_with("thinlto-")
+                    {
+                        return Err(LldDriverError::UnsupportedFlag(format!("{next} {val}")));
+                    }
+                    if let Some(val) = expanded.get(i + 2)
+                        && val.starts_with("thinlto-")
+                    {
+                        return Err(LldDriverError::UnsupportedFlag(format!("{next} {val}")));
+                    }
+                }
                 if matches!(
                     next.as_str(),
                     "-L" | "-library-path" | "--library-path"
@@ -1779,6 +1858,12 @@ pub fn translate_cc_args_to_lld_with_cwd(
                         continue;
                     }
                 }
+                if is_two_token_lto_flag(tok)
+                    && let Some(&val) = parts.get(j + 1)
+                    && val.starts_with("thinlto-")
+                {
+                    return Err(LldDriverError::UnsupportedFlag(format!("{tok} {val}")));
+                }
                 if matches!(tok, "-L" | "-library-path" | "--library-path") {
                     let Some(&dir) = parts.get(j + 1) else {
                         return Err(LldDriverError::UnsupportedFlag(tok.to_string()));
@@ -1807,12 +1892,28 @@ pub fn translate_cc_args_to_lld_with_cwd(
             continue;
         }
 
+        if is_two_token_lto_flag(arg)
+            && let Some(val) = expanded.get(i + 1)
+            && val.starts_with("thinlto-")
+        {
+            return Err(LldDriverError::UnsupportedFlag(format!("{arg} {val}")));
+        }
+
         if is_disallowed_standalone_flag(arg) {
             return Err(LldDriverError::UnsupportedFlag(arg.clone()));
         }
 
         translated_args.push(arg.clone());
         i += 1;
+    }
+
+    for w in translated_args.windows(2) {
+        if is_two_token_lto_flag(&w[0]) && w[1].starts_with("thinlto-") {
+            return Err(LldDriverError::UnsupportedFlag(format!(
+                "{} {}",
+                w[0], w[1]
+            )));
+        }
     }
 
     let prefix_args = if lld_bin.file_name().and_then(|n| n.to_str()) == Some("rust-lld") {
@@ -1902,42 +2003,20 @@ pub fn format_gnu_response_file(args: &[String]) -> String {
 }
 
 fn is_value_taking_lld_flag(arg: &str) -> bool {
-    matches!(
-        arg,
-        "-o" | "--output"
-            | "-L"
-            | "--library-path"
-            | "-library-path"
-            | "--dynamic-linker"
-            | "-dynamic-linker"
-            | "-soname"
-            | "--soname"
-            | "-h"
-            | "-rpath"
-            | "--rpath"
-            | "--version-script"
-            | "-version-script"
-            | "-z"
-            | "-u"
-            | "--undefined"
-            | "-e"
-            | "--entry"
-            | "-m"
-            | "-l"
-            | "--library"
-            | "-Map"
-            | "--Map"
-            | "-arch"
-            | "-syslibroot"
-            | "-F"
-            | "-framework"
-            | "-weak_framework"
-            | "-undefined"
-            | "-exported_symbols_list"
-            | "-object_path_lto"
-            | "-cache_path_lto"
-            | "-force_load"
-    )
+    crate::worker::rlib_unpack::is_value_taking_gnu_lld_flag(arg)
+        || matches!(
+            arg,
+            "-arch"
+                | "-syslibroot"
+                | "-F"
+                | "-framework"
+                | "-weak_framework"
+                | "-undefined"
+                | "-exported_symbols_list"
+                | "-object_path_lto"
+                | "-cache_path_lto"
+                | "-force_load"
+        )
 }
 
 fn collect_bitcode_object_arg_indices(
@@ -2114,6 +2193,296 @@ fn request_link_boost_over_uds(sock_path: &Path, desired_threads: u32) -> Result
     Ok(resp.threads)
 }
 
+fn write_fallback_sentinel(sentinel_path: Option<&Path>, reason: &str) {
+    if let Some(path) = sentinel_path {
+        let _ = std::fs::write(path, reason);
+    }
+}
+
+fn write_fallback_sentinel_if_set(reason: &str) {
+    let sentinel = std::env::var_os(ENV_LLD_DTLTO_FALLBACK_SENTINEL).filter(|v| !v.is_empty());
+    write_fallback_sentinel(sentinel.as_deref().map(Path::new), reason);
+}
+
+fn run_dtlto_distributor_inner(
+    args: &[String],
+    sock_path: Option<&Path>,
+    fallback_sentinel: Option<&Path>,
+) -> i32 {
+    let Some(raw_dist_path) = args
+        .iter()
+        .rev()
+        .find(|a| !a.is_empty() && !a.starts_with('-'))
+    else {
+        let msg = "missing dist-file.json argument";
+        write_fallback_sentinel(fallback_sentinel, msg);
+        eprintln!("{LLD_DRIVER_BIN_NAME} (dtlto): {msg}");
+        return 1;
+    };
+
+    let dist_file_path = {
+        let p = Path::new(raw_dist_path);
+        let joined = if p.is_relative() {
+            match std::env::current_dir() {
+                Ok(cwd) => cwd.join(p),
+                Err(e) => {
+                    let msg = format!("failed reading current_dir for DTLTO dist file: {e}");
+                    write_fallback_sentinel(fallback_sentinel, &msg);
+                    eprintln!("{LLD_DRIVER_BIN_NAME} (dtlto): {msg}");
+                    return 1;
+                }
+            }
+        } else {
+            p.to_path_buf()
+        };
+        lexical_normalize(&joined).to_string_lossy().into_owned()
+    };
+
+    let Some(sock_path) = sock_path else {
+        let msg = format!("missing {ENV_LLD_DTLTO_IPC_SOCKET}");
+        write_fallback_sentinel(fallback_sentinel, &msg);
+        eprintln!("{LLD_DRIVER_BIN_NAME} (dtlto): {msg}");
+        return 1;
+    };
+
+    let ipc_res: Result<LldDtltoIpcResponse, String> = (|| {
+        let mut stream = UnixStream::connect(sock_path).map_err(|e| {
+            format!(
+                "failed connecting to DTLTO IPC socket {}: {e}",
+                sock_path.display()
+            )
+        })?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(30)))
+            .map_err(|e| format!("failed setting DTLTO IPC write timeout: {e}"))?;
+        stream
+            .set_read_timeout(None)
+            .map_err(|e| format!("failed clearing DTLTO IPC read timeout: {e}"))?;
+
+        let req = LldDtltoIpcRequest::Distribute { dist_file_path };
+        let mut payload = serde_json::to_string(&req)
+            .map_err(|e| format!("failed serializing DTLTO distribute request: {e}"))?;
+        payload.push('\n');
+        stream
+            .write_all(payload.as_bytes())
+            .and_then(|()| stream.flush())
+            .map_err(|e| format!("failed sending DTLTO distribute request: {e}"))?;
+
+        let mut reader = BufReader::new(stream.take(MAX_DTLTO_IPC_RESPONSE_BYTES as u64 + 1));
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("failed reading DTLTO distribute response: {e}"))?;
+        if n == 0 {
+            return Err("DTLTO IPC socket closed before response".to_string());
+        }
+        if line.len() > MAX_DTLTO_IPC_RESPONSE_BYTES {
+            return Err("DTLTO distribute response exceeded 64 KiB limit".to_string());
+        }
+        serde_json::from_str::<LldDtltoIpcResponse>(line.trim_end_matches(['\r', '\n']))
+            .map_err(|e| format!("invalid DTLTO distribute response JSON: {e}"))
+    })();
+
+    match ipc_res {
+        Ok(resp) => {
+            if resp.ok {
+                0
+            } else if resp.fallback_whole_link {
+                let msg = if resp.error.is_empty() {
+                    "DTLTO distribute requested whole-link fallback"
+                } else {
+                    &resp.error
+                };
+                write_fallback_sentinel(fallback_sentinel, msg);
+                eprintln!("{LLD_DRIVER_BIN_NAME} (dtlto): {msg}");
+                1
+            } else {
+                let msg = if resp.error.is_empty() {
+                    "DTLTO distribute failed without whole-link fallback"
+                } else {
+                    &resp.error
+                };
+                eprintln!("{LLD_DRIVER_BIN_NAME} (dtlto): {msg}");
+                1
+            }
+        }
+        Err(err) => {
+            write_fallback_sentinel(fallback_sentinel, &err);
+            eprintln!("{LLD_DRIVER_BIN_NAME} (dtlto): {err}");
+            1
+        }
+    }
+}
+
+pub fn run_dtlto_distributor_from_args(args: &[String]) -> i32 {
+    if std::env::var_os(ENV_LLD_DTLTO_IPC_SOCKET)
+        .filter(|v| !v.is_empty())
+        .is_none()
+    {
+        let msg = format!("missing {ENV_LLD_DTLTO_IPC_SOCKET}");
+        write_fallback_sentinel_if_set(&msg);
+        eprintln!("{LLD_DRIVER_BIN_NAME} (dtlto): {msg}");
+        return 1;
+    }
+    let sock_path = std::env::var_os(ENV_LLD_DTLTO_IPC_SOCKET)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let fallback_sentinel = std::env::var_os(ENV_LLD_DTLTO_FALLBACK_SENTINEL)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    run_dtlto_distributor_inner(args, sock_path.as_deref(), fallback_sentinel.as_deref())
+}
+
+fn send_cleanup_for_fallback_and_wait(sock_path: &Path, reason: &str) {
+    let res: Result<(), String> = (|| {
+        let mut stream = UnixStream::connect(sock_path).map_err(|e| {
+            format!(
+                "failed connecting to DTLTO IPC socket {} for cleanup: {e}",
+                sock_path.display()
+            )
+        })?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+
+        let req = LldDtltoIpcRequest::CleanupForFallback {
+            reason: reason.to_string(),
+        };
+        let mut payload = serde_json::to_string(&req)
+            .map_err(|e| format!("failed serializing DTLTO cleanup request: {e}"))?;
+        payload.push('\n');
+        stream
+            .write_all(payload.as_bytes())
+            .and_then(|()| stream.flush())
+            .map_err(|e| format!("failed sending DTLTO cleanup request: {e}"))?;
+
+        let mut reader = BufReader::new(stream.take(MAX_DTLTO_IPC_RESPONSE_BYTES as u64 + 1));
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("failed reading DTLTO cleanup response: {e}"))?;
+        if n == 0 {
+            return Err("DTLTO IPC socket closed before cleanup response".to_string());
+        }
+        if line.len() > MAX_DTLTO_IPC_RESPONSE_BYTES {
+            return Err("DTLTO cleanup response exceeded 64 KiB limit".to_string());
+        }
+        let resp: LldDtltoIpcResponse =
+            serde_json::from_str(line.trim_end_matches(['\r', '\n']))
+                .map_err(|e| format!("invalid DTLTO cleanup response JSON: {e}"))?;
+        if !resp.ok && !resp.error.is_empty() {
+            return Err(format!("DTLTO cleanup returned error: {}", resp.error));
+        }
+        Ok(())
+    })();
+    if let Err(err) = res {
+        eprintln!("{LLD_DRIVER_BIN_NAME} (dtlto): cleanup warning: {err}");
+    }
+}
+
+fn spawn_lld_with_optional_rsp(
+    lld_bin: &Path,
+    prefix_args: &[String],
+    lld_args: &[String],
+    tmp_dir: &Path,
+    flavor: crate::client::sysroot::SysrootFlavor,
+    fallback_ref: Option<&Path>,
+) -> i32 {
+    let is_darwin = flavor == crate::client::sysroot::SysrootFlavor::Darwin;
+    let is_msvc = flavor == crate::client::sysroot::SysrootFlavor::WindowsMsvc;
+    let total_bytes: usize = lld_args.iter().map(String::len).sum();
+    let mut _rsp_guard: Option<tempfile::NamedTempFile> = None;
+    let mut _rsp_dir_guard: Option<tempfile::TempDir> = None;
+    let mut _empty_cwd_guard: Option<tempfile::TempDir> = None;
+
+    let mut cmd = Command::new(lld_bin);
+    cmd.args(prefix_args);
+    if is_darwin {
+        let empty_cwd = match tempfile::TempDir::new_in(tmp_dir) {
+            Ok(d) => d,
+            Err(e) => {
+                return record_fallback_and_report(
+                    fallback_ref,
+                    &format!(
+                        "failed creating empty Darwin lld cwd in {}: {e}",
+                        tmp_dir.display()
+                    ),
+                    2,
+                );
+            }
+        };
+        cmd.current_dir(empty_cwd.path());
+        _empty_cwd_guard = Some(empty_cwd);
+    }
+    if total_bytes > DRIVER_RSP_THRESHOLD_BYTES {
+        if is_darwin {
+            let rsp_dir = match tempfile::TempDir::new_in(tmp_dir) {
+                Ok(d) => d,
+                Err(e) => {
+                    return record_fallback_and_report(
+                        fallback_ref,
+                        &format!(
+                            "failed creating isolated Darwin rsp dir in {}: {e}",
+                            tmp_dir.display()
+                        ),
+                        2,
+                    );
+                }
+            };
+            let rsp_path = rsp_dir.path().join("args.rsp");
+            let body = format_gnu_response_file(lld_args);
+            if let Err(e) = std::fs::write(&rsp_path, body.as_bytes()) {
+                return record_fallback_and_report(
+                    fallback_ref,
+                    &format!("failed writing lld response file {}: {e}", rsp_path.display()),
+                    2,
+                );
+            }
+            cmd.arg(format!("@{}", rsp_path.display()));
+            _rsp_dir_guard = Some(rsp_dir);
+        } else {
+            let mut rsp = match tempfile::NamedTempFile::new_in(tmp_dir) {
+                Ok(f) => f,
+                Err(e) => {
+                    return record_fallback_and_report(
+                        fallback_ref,
+                        &format!("failed creating lld response file in {}: {e}", tmp_dir.display()),
+                        2,
+                    );
+                }
+            };
+            let body = if is_msvc {
+                format_msvc_response_file(lld_args)
+            } else {
+                format_gnu_response_file(lld_args)
+            };
+            if let Err(e) = rsp.write_all(body.as_bytes()).and_then(|()| rsp.flush()) {
+                return record_fallback_and_report(
+                    fallback_ref,
+                    &format!("failed writing lld response file: {e}"),
+                    2,
+                );
+            }
+            cmd.arg(format!("@{}", rsp.path().display()));
+            _rsp_guard = Some(rsp);
+        }
+    } else {
+        cmd.args(lld_args);
+    }
+
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    match cmd.status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(e) => record_fallback_and_report(
+            fallback_ref,
+            &format!("failed spawning {}: {e}", lld_bin.display()),
+            1,
+        ),
+    }
+}
+
 fn read_required_path_env(name: &str) -> Result<PathBuf, LldDriverError> {
     let val = std::env::var_os(name).filter(|v| !v.is_empty()).ok_or_else(|| {
         LldDriverError::InvalidEnv(format!("missing required environment variable {name}"))
@@ -2186,6 +2555,7 @@ fn run_lld_driver_inner(
     bitcode_err_file: Option<&Path>,
     mut max_threads: Option<usize>,
     lld_boost_sock: Option<&Path>,
+    dtlto: Option<DtltoDriverConfig<'_>>,
 ) -> i32 {
     let meta = match crate::client::sysroot::load_sysroot_metadata(sysroot_dir) {
         Ok(m) => m,
@@ -2251,6 +2621,7 @@ fn run_lld_driver_inner(
         }
     }
 
+    let initial_max_threads = max_threads;
     if let Some(boost_sock) = lld_boost_sock
         && let Ok(threads) = request_link_boost_over_uds(boost_sock, DEFAULT_LINK_BOOST_SLOTS)
         && threads >= 1
@@ -2258,16 +2629,126 @@ fn run_lld_driver_inner(
         max_threads = Some(threads as usize);
     }
 
-    if let Some(threads) = max_threads {
-        apply_lld_thread_limit(&mut lld_args, threads, meta.flavor);
-    }
-
     let tmp_dir = std::env::var_os("TMPDIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
 
-    let is_darwin = meta.flavor == crate::client::sysroot::SysrootFlavor::Darwin;
+    let dtlto_armed = dtlto.filter(|_| {
+        meta.flavor == crate::client::sysroot::SysrootFlavor::Linux
+            && bitcode_ipc_sock.is_none()
+            && prefix_args.len() == 2
+            && prefix_args[0] == "-flavor"
+            && prefix_args[1] == "gnu"
+    });
+    if let Some(dtlto_cfg) = dtlto_armed {
+        let mut original_lld_args = lld_args.clone();
+        match crate::worker::rlib_unpack::unpack_rlibs_for_dtlto(
+            &original_lld_args,
+            dtlto_cfg.dtlto_dir,
+            crate::dtlto_validate::DTLTO_CANONICAL_DIR,
+            crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            &orig_cwd,
+        ) {
+            Ok(outcome) if outcome.staged_bitcode_count > 0 => {
+                let mut dtlto_args = outcome.rewritten_args;
+                dtlto_args.push(format!(
+                    "--thinlto-distributor={}",
+                    dtlto_cfg.helper.display()
+                ));
+                dtlto_args.push(format!(
+                    "--thinlto-distributor-arg={}",
+                    crate::cli::INTERNAL_DTLTO_DISTRIBUTOR_SUBCOMMAND
+                ));
+                dtlto_args.push(format!(
+                    "--thinlto-remote-compiler={DTLTO_REMOTE_COMPILER_MARKER}"
+                ));
+                if let Some(threads) = max_threads {
+                    apply_lld_thread_limit(&mut dtlto_args, threads, meta.flavor);
+                }
+                if let Some(sentinel) = dtlto_cfg.fallback_sentinel {
+                    let _ = std::fs::remove_file(sentinel);
+                }
+                let code = spawn_lld_with_optional_rsp(
+                    lld_bin,
+                    &prefix_args,
+                    &dtlto_args,
+                    &tmp_dir,
+                    meta.flavor,
+                    fallback_ref,
+                );
+                if code == 0 {
+                    return 0;
+                }
+                let fallback_reason = dtlto_cfg.fallback_sentinel.and_then(|sentinel| {
+                    if sentinel.exists() {
+                        let reason = std::fs::read_to_string(sentinel)
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "DTLTO distributor requested whole-link fallback (exit {code})"
+                                )
+                            });
+                        let _ = std::fs::remove_file(sentinel);
+                        Some(reason)
+                    } else {
+                        None
+                    }
+                });
+                let Some(reason) = fallback_reason else {
+                    return code;
+                };
+                eprintln!(
+                    "{LLD_DRIVER_BIN_NAME} (dtlto): falling back to single-worker rust-lld: {reason}"
+                );
+                send_cleanup_for_fallback_and_wait(dtlto_cfg.ipc_sock, &reason);
+                let fallback_threads = lld_boost_sock
+                    .and_then(|boost_sock| {
+                        request_link_boost_over_uds(boost_sock, DEFAULT_LINK_BOOST_SLOTS)
+                            .ok()
+                            .filter(|&t| t >= 1)
+                            .map(|t| t as usize)
+                    })
+                    .or(initial_max_threads);
+                if let Some(threads) = fallback_threads {
+                    apply_lld_thread_limit(&mut original_lld_args, threads, meta.flavor);
+                }
+                return spawn_lld_with_optional_rsp(
+                    lld_bin,
+                    &prefix_args,
+                    &original_lld_args,
+                    &tmp_dir,
+                    meta.flavor,
+                    fallback_ref,
+                );
+            }
+            Ok(_outcome) => {}
+            Err(crate::worker::rlib_unpack::UnpackRlibsError::Fallback(reason)) => {
+                eprintln!(
+                    "{LLD_DRIVER_BIN_NAME} (dtlto): unpack fallback to single-worker rust-lld: {reason}"
+                );
+                send_cleanup_for_fallback_and_wait(dtlto_cfg.ipc_sock, &reason);
+                if let Some(threads) = max_threads {
+                    apply_lld_thread_limit(&mut original_lld_args, threads, meta.flavor);
+                }
+                return spawn_lld_with_optional_rsp(
+                    lld_bin,
+                    &prefix_args,
+                    &original_lld_args,
+                    &tmp_dir,
+                    meta.flavor,
+                    fallback_ref,
+                );
+            }
+        }
+    }
+
+    if let Some(threads) = max_threads {
+        apply_lld_thread_limit(&mut lld_args, threads, meta.flavor);
+    }
+
     let is_msvc = meta.flavor == crate::client::sysroot::SysrootFlavor::WindowsMsvc;
     let mut _vfs_guard: Option<tempfile::NamedTempFile> = None;
     if is_msvc {
@@ -2314,98 +2795,14 @@ fn run_lld_driver_inner(
         _vfs_guard = Some(vfs_file);
     }
 
-    let total_bytes: usize = lld_args.iter().map(String::len).sum();
-    let mut _rsp_guard: Option<tempfile::NamedTempFile> = None;
-    let mut _rsp_dir_guard: Option<tempfile::TempDir> = None;
-    let mut _empty_cwd_guard: Option<tempfile::TempDir> = None;
-
-    let mut cmd = Command::new(lld_bin);
-    cmd.args(&prefix_args);
-    if is_darwin {
-        let empty_cwd = match tempfile::TempDir::new_in(&tmp_dir) {
-            Ok(d) => d,
-            Err(e) => {
-                return record_fallback_and_report(
-                    fallback_ref,
-                    &format!(
-                        "failed creating empty Darwin lld cwd in {}: {e}",
-                        tmp_dir.display()
-                    ),
-                    2,
-                );
-            }
-        };
-        cmd.current_dir(empty_cwd.path());
-        _empty_cwd_guard = Some(empty_cwd);
-    }
-    if total_bytes > DRIVER_RSP_THRESHOLD_BYTES {
-        if is_darwin {
-            let rsp_dir = match tempfile::TempDir::new_in(&tmp_dir) {
-                Ok(d) => d,
-                Err(e) => {
-                    return record_fallback_and_report(
-                        fallback_ref,
-                        &format!(
-                            "failed creating isolated Darwin rsp dir in {}: {e}",
-                            tmp_dir.display()
-                        ),
-                        2,
-                    );
-                }
-            };
-            let rsp_path = rsp_dir.path().join("args.rsp");
-            let body = format_gnu_response_file(&lld_args);
-            if let Err(e) = std::fs::write(&rsp_path, body.as_bytes()) {
-                return record_fallback_and_report(
-                    fallback_ref,
-                    &format!("failed writing lld response file {}: {e}", rsp_path.display()),
-                    2,
-                );
-            }
-            cmd.arg(format!("@{}", rsp_path.display()));
-            _rsp_dir_guard = Some(rsp_dir);
-        } else {
-            let mut rsp = match tempfile::NamedTempFile::new_in(&tmp_dir) {
-                Ok(f) => f,
-                Err(e) => {
-                    return record_fallback_and_report(
-                        fallback_ref,
-                        &format!("failed creating lld response file in {}: {e}", tmp_dir.display()),
-                        2,
-                    );
-                }
-            };
-            let body = if is_msvc {
-                format_msvc_response_file(&lld_args)
-            } else {
-                format_gnu_response_file(&lld_args)
-            };
-            if let Err(e) = rsp.write_all(body.as_bytes()).and_then(|()| rsp.flush()) {
-                return record_fallback_and_report(
-                    fallback_ref,
-                    &format!("failed writing lld response file: {e}"),
-                    2,
-                );
-            }
-            cmd.arg(format!("@{}", rsp.path().display()));
-            _rsp_guard = Some(rsp);
-        }
-    } else {
-        cmd.args(&lld_args);
-    }
-
-    cmd.stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-
-    match cmd.status() {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(e) => record_fallback_and_report(
-            fallback_ref,
-            &format!("failed spawning {}: {e}", lld_bin.display()),
-            1,
-        ),
-    }
+    spawn_lld_with_optional_rsp(
+        lld_bin,
+        &prefix_args,
+        &lld_args,
+        &tmp_dir,
+        meta.flavor,
+        fallback_ref,
+    )
 }
 
 /// Entry point invoked synchronously from `main.rs` when `argv[0]` is `shardc-lld-driver`.
@@ -2470,6 +2867,28 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
     let lld_boost_sock = std::env::var_os(ENV_LLD_BOOST_IPC_SOCKET)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+    let dtlto_ipc_sock = std::env::var_os(ENV_LLD_DTLTO_IPC_SOCKET)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let dtlto_dir = std::env::var_os(ENV_LLD_DTLTO_DIR)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let dtlto_helper = std::env::var_os(ENV_LLD_DTLTO_HELPER)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let dtlto_fallback_sentinel = std::env::var_os(ENV_LLD_DTLTO_FALLBACK_SENTINEL)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let dtlto_cfg = match (dtlto_ipc_sock.as_deref(), dtlto_dir.as_deref(), dtlto_helper.as_deref())
+    {
+        (Some(ipc_sock), Some(dtlto_dir), Some(helper)) => Some(DtltoDriverConfig {
+            ipc_sock,
+            dtlto_dir,
+            helper,
+            fallback_sentinel: dtlto_fallback_sentinel.as_deref(),
+        }),
+        _ => None,
+    };
 
     run_lld_driver_inner(
         args,
@@ -2481,6 +2900,7 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
         bitcode_err_file.as_deref(),
         max_threads,
         lld_boost_sock.as_deref(),
+        dtlto_cfg,
     )
 }
 
@@ -2921,6 +3341,10 @@ mod tests {
         let rustc_sysroot = dir.path().join("toolchain");
         let work_dir = dir.path().join("work");
         std::fs::create_dir_all(&sysroot_dir).unwrap();
+        std::fs::create_dir_all(sysroot_dir.join("crt")).unwrap();
+        for crt in ["Scrt1.o", "crti.o", "crtbeginS.o", "crtendS.o", "crtn.o"] {
+            std::fs::write(sysroot_dir.join("crt").join(crt), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        }
         std::fs::create_dir_all(&rustc_sysroot).unwrap();
         std::fs::create_dir_all(&work_dir).unwrap();
 
@@ -3046,6 +3470,10 @@ mod tests {
         let sysroot_dir = sandbox_dir.join("sysroot");
         let rustc_sysroot = dir.path().join("toolchain");
         std::fs::create_dir_all(&sysroot_dir).unwrap();
+        std::fs::create_dir_all(sysroot_dir.join("crt")).unwrap();
+        for crt in ["Scrt1.o", "crti.o", "crtbeginS.o", "crtendS.o", "crtn.o"] {
+            std::fs::write(sysroot_dir.join("crt").join(crt), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        }
         std::fs::create_dir_all(&rustc_sysroot).unwrap();
 
         let meta = sample_meta(true);
@@ -3118,6 +3546,7 @@ mod tests {
             Some(&bitcode_err_file),
             None,
             None,
+            None,
         );
         server_ok.join().unwrap();
         let _ = std::fs::remove_file(&sock_ok);
@@ -3162,6 +3591,7 @@ mod tests {
             Some(&fallback_file),
             Some(&sock_err),
             Some(&bitcode_err_file),
+            None,
             None,
             None,
         );
@@ -3299,6 +3729,7 @@ mod tests {
             None,
             Some(2),
             Some(&sock_ok),
+            None,
         );
         server_ok.join().unwrap();
         let _ = std::fs::remove_file(&sock_ok);
@@ -3323,6 +3754,7 @@ mod tests {
             None,
             Some(2),
             Some(&missing_sock),
+            None,
         );
         assert_eq!(code_fb, 0);
         assert!(!fallback_file.exists());
@@ -3378,6 +3810,10 @@ mod tests {
         let sysroot_dir = sandbox_dir.join("sysroot");
         let rustc_sysroot = dir.path().join("rustc-sysroot");
         std::fs::create_dir_all(&sysroot_dir).unwrap();
+        std::fs::create_dir_all(sysroot_dir.join("crt")).unwrap();
+        for crt in ["Scrt1.o", "crti.o", "crtbeginS.o", "crtendS.o", "crtn.o"] {
+            std::fs::write(sysroot_dir.join("crt").join(crt), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        }
         std::fs::create_dir_all(&rustc_sysroot).unwrap();
 
         let base_darwin = sample_darwin_meta();
@@ -3842,6 +4278,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(small_code, 0);
         assert!(!fallback_file.exists());
@@ -3875,6 +4312,7 @@ mod tests {
             &sysroot_dir,
             &rustc_sysroot,
             Some(&fallback_file),
+            None,
             None,
             None,
             None,
@@ -4329,6 +4767,7 @@ mod tests {
             None,
             Some(3),
             None,
+            None,
         );
         assert_eq!(code, 0);
         assert!(!fallback_file.exists());
@@ -4478,5 +4917,417 @@ mod tests {
         assert!(!lto_stripped.iter().any(|a| a.contains("MLLVM")));
         assert!(!lto_stripped.iter().any(|a| a.contains("LLDLTO")));
         assert!(lto_stripped.contains(&"/OPT:REF,NOICF".to_string()));
+    }
+
+    fn build_test_ar(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = b"!<arch>\n".to_vec();
+        for (name, data) in members {
+            let hdr = format!(
+                "{name:<16}0           0     0     644     {:<10}`\n",
+                data.len()
+            );
+            assert_eq!(hdr.len(), 60);
+            out.extend_from_slice(hdr.as_bytes());
+            out.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                out.push(b'\n');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn dtlto_distributor_ipc_and_tier2_whole_link_fallback() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let dir = TempDir::new().unwrap();
+        let sentinel_path = dir.path().join("dtlto_fallback.sentinel");
+
+        // 1. Missing dist-file.json arg -> writes sentinel and returns 1.
+        let _ = std::fs::remove_file(&sentinel_path);
+        assert_eq!(
+            run_dtlto_distributor_inner(&[], None, Some(&sentinel_path)),
+            1
+        );
+        assert!(sentinel_path.exists());
+
+        // 2. Relative dist_file_path is absolutized & lexically normalized; ok: true -> exit 0, no sentinel.
+        let sock_dist = std::env::temp_dir().join(format!(
+            "mr-test-dtlto-dist-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let _ = std::fs::remove_file(&sock_dist);
+        let listener = UnixListener::bind(&sock_dist).unwrap();
+        let expected_abs_dist = lexical_normalize(
+            &std::env::current_dir()
+                .unwrap()
+                .join("sub/dist-file.json"),
+        )
+        .to_string_lossy()
+        .into_owned();
+        let server_dist = std::thread::spawn(move || {
+            // (a) ok: true
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut r1 = BufReader::new(&mut s1);
+            let mut l1 = String::new();
+            r1.read_line(&mut l1).unwrap();
+            let req1: LldDtltoIpcRequest = serde_json::from_str(l1.trim()).unwrap();
+            match req1 {
+                LldDtltoIpcRequest::Distribute { dist_file_path } => {
+                    assert_eq!(dist_file_path, expected_abs_dist);
+                }
+                other => panic!("expected Distribute, got {other:?}"),
+            }
+            let mut resp1 = serde_json::to_string(&LldDtltoIpcResponse {
+                ok: true,
+                fallback_whole_link: false,
+                error: String::new(),
+            })
+            .unwrap();
+            resp1.push('\n');
+            s1.write_all(resp1.as_bytes()).unwrap();
+            s1.flush().unwrap();
+
+            // (b) ok: false, fallback_whole_link: true
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut r2 = BufReader::new(&mut s2);
+            let mut l2 = String::new();
+            r2.read_line(&mut l2).unwrap();
+            let mut resp2 = serde_json::to_string(&LldDtltoIpcResponse {
+                ok: false,
+                fallback_whole_link: true,
+                error: "transient cap reached".to_string(),
+            })
+            .unwrap();
+            resp2.push('\n');
+            s2.write_all(resp2.as_bytes()).unwrap();
+            s2.flush().unwrap();
+
+            // (c) IPC transport error (close without writing)
+            let (s3, _) = listener.accept().unwrap();
+            drop(s3);
+
+            // (d) ok: false, fallback_whole_link: false (no sentinel!)
+            let (mut s4, _) = listener.accept().unwrap();
+            let mut r4 = BufReader::new(&mut s4);
+            let mut l4 = String::new();
+            r4.read_line(&mut l4).unwrap();
+            let mut resp4 = serde_json::to_string(&LldDtltoIpcResponse {
+                ok: false,
+                fallback_whole_link: false,
+                error: "fatal user error".to_string(),
+            })
+            .unwrap();
+            resp4.push('\n');
+            s4.write_all(resp4.as_bytes()).unwrap();
+            s4.flush().unwrap();
+        });
+
+        let _ = std::fs::remove_file(&sentinel_path);
+        assert_eq!(
+            run_dtlto_distributor_inner(
+                &["./sub/./../sub/dist-file.json".to_string()],
+                Some(&sock_dist),
+                Some(&sentinel_path),
+            ),
+            0
+        );
+        assert!(!sentinel_path.exists());
+
+        assert_eq!(
+            run_dtlto_distributor_inner(
+                &["/abs/dist-file.json".to_string()],
+                Some(&sock_dist),
+                Some(&sentinel_path),
+            ),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sentinel_path).unwrap(),
+            "transient cap reached"
+        );
+
+        let _ = std::fs::remove_file(&sentinel_path);
+        assert_eq!(
+            run_dtlto_distributor_inner(
+                &["/abs/dist-file.json".to_string()],
+                Some(&sock_dist),
+                Some(&sentinel_path),
+            ),
+            1
+        );
+        assert!(sentinel_path.exists(), "IPC EOF must write fallback sentinel");
+
+        let _ = std::fs::remove_file(&sentinel_path);
+        assert_eq!(
+            run_dtlto_distributor_inner(
+                &["/abs/dist-file.json".to_string()],
+                Some(&sock_dist),
+                Some(&sentinel_path),
+            ),
+            1
+        );
+        assert!(
+            !sentinel_path.exists(),
+            "explicit fallback_whole_link=false must NOT write fallback sentinel"
+        );
+        server_dist.join().unwrap();
+        let _ = std::fs::remove_file(&sock_dist);
+
+        // 3. Disallowed flags: --thinlto-*, -plugin-opt=thinlto-*, --plugin-opt=thinlto-*,
+        //    and two-token -plugin-opt / --plugin-opt thinlto-* (single, -Wl,, -Xlinker).
+        let sandbox_dir = dir.path().join("job_dtlto_flags");
+        let sysroot_dir = sandbox_dir.join("sysroot");
+        let rustc_sysroot = dir.path().join("toolchain");
+        let src_dir = sandbox_dir.join("src");
+        std::fs::create_dir_all(&sysroot_dir).unwrap();
+        std::fs::create_dir_all(sysroot_dir.join("crt")).unwrap();
+        for crt in ["Scrt1.o", "crti.o", "crtbeginS.o", "crtendS.o", "crtn.o"] {
+            std::fs::write(sysroot_dir.join("crt").join(crt), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        }
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let meta = sample_meta(true);
+        std::fs::write(
+            sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        for disallowed in [
+            vec!["-Wl,--thinlto-distributor=/bin/sh"],
+            vec!["-Wl,--thinlto-remote-compiler=/bin/sh"],
+            vec!["-Wl,--thinlto-index-only"],
+            vec!["-Wl,--thinlto-emit-imports-files"],
+            vec!["-Wl,--thinlto-emit-index-files"],
+            vec!["-Wl,--thinlto-emit-index-files=foo"],
+            vec!["--thinlto-emit-index-files"],
+            vec!["-Wl,--thinlto-prefix-replace=a;b"],
+            vec!["-Wl,--thinlto-object-suffix-replace=.a;.b"],
+            vec!["-Wl,--thinlto-single-module=foo"],
+            vec!["-Wl,-plugin-opt=thinlto-index-only"],
+            vec!["-Wl,--plugin-opt=thinlto-index-only"],
+            vec!["-plugin-opt", "thinlto-index-only"],
+            vec!["--plugin-opt", "thinlto-emit-imports-files"],
+            vec!["-Wl,-plugin-opt,thinlto-index-only"],
+            vec!["-Wl,-plugin-opt", "-Wl,thinlto-index-only"],
+            vec!["-Xlinker", "-plugin-opt", "-Wl,thinlto-index-only"],
+            vec!["-Xlinker", "-plugin-opt", "-Xlinker", "thinlto-index-only"],
+        ] {
+            let owned: Vec<String> = disallowed.iter().map(|s| (*s).to_string()).collect();
+            let res = translate_cc_args_to_lld_with_cwd(
+                &owned,
+                Path::new("/usr/bin/rust-lld"),
+                &sysroot_dir,
+                &rustc_sysroot,
+                &meta,
+                false,
+                Some(&src_dir),
+            );
+            assert!(
+                matches!(res, Err(LldDriverError::UnsupportedFlag(_))),
+                "expected UnsupportedFlag for {disallowed:?}, got {res:?}"
+            );
+        }
+        assert!(!is_disallowed_raw_ld_flag("--plugin-opt=thinlto"));
+        assert!(!is_disallowed_raw_ld_flag("--thinlto-jobs=4"));
+
+        // 4. run_lld_driver_inner DTLTO unpack + distributor sentinel Tier-2 fallback:
+        //    verifies CleanupForFallback wait BEFORE Tier-2 rust-lld, boost re-query, and thread limit.
+        let dtlto_dir = sandbox_dir.join("dtlto");
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+        let mut bc_payload = crate::worker::bitcode::LLVM_BITCODE_MAGIC.to_vec();
+        bc_payload.extend_from_slice(b"bitcode-body");
+        let rlib_bytes = build_test_ar(&[("dep.rcgu.o/", &bc_payload)]);
+        let rlib_path = sandbox_dir.join("libdep.rlib");
+        std::fs::write(&rlib_path, &rlib_bytes).unwrap();
+        let main_o = sandbox_dir.join("main.o");
+        std::fs::write(&main_o, b"\x7fELF\x02\x01\x01\x00").unwrap();
+
+        let fake_rust_lld = dir.path().join("rust-lld");
+        let inv1_args_file = dir.path().join("inv1_args.txt");
+        let inv2_args_file = dir.path().join("inv2_args.txt");
+        let cleanup_marker = dir.path().join("cleanup_acked.marker");
+        let driver_sentinel = dir.path().join("driver_dtlto.sentinel");
+        let fake_helper = dir.path().join("shardc-helper");
+        std::fs::write(&fake_helper, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        std::fs::write(
+            &fake_rust_lld,
+            format!(
+                r#"#!/bin/sh
+set -eu
+is_dtlto=0
+for a in "$@"; do
+  case "$a" in
+    --thinlto-distributor=*) is_dtlto=1 ;;
+  esac
+done
+if [ "$is_dtlto" = "1" ]; then
+  printf '%s\n' "$@" > '{inv1}'
+  printf 'peer OOM fallback' > '{sentinel}'
+  exit 1
+fi
+if [ ! -f '{cleanup_marker}' ]; then
+  echo "CleanupForFallback was not awaited before Tier-2 spawn!" >&2
+  exit 99
+fi
+printf '%s\n' "$@" > '{inv2}'
+exit 0
+"#,
+                inv1 = inv1_args_file.display(),
+                inv2 = inv2_args_file.display(),
+                sentinel = driver_sentinel.display(),
+                cleanup_marker = cleanup_marker.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rust_lld, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ipc_sock = std::env::temp_dir().join(format!(
+            "mr-test-dtlto-ipc-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let boost_sock = std::env::temp_dir().join(format!(
+            "mr-test-dtlto-boost-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let _ = std::fs::remove_file(&ipc_sock);
+        let _ = std::fs::remove_file(&boost_sock);
+        let ipc_listener = UnixListener::bind(&ipc_sock).unwrap();
+        let boost_listener = UnixListener::bind(&boost_sock).unwrap();
+
+        let cleanup_marker_c = cleanup_marker.clone();
+        let ipc_server = std::thread::spawn(move || {
+            // Expect 2 CleanupForFallback requests: (a) distributor sentinel, (b) thin-archive unpack fallback.
+            for _ in 0..2 {
+                let (mut stream, _) = ipc_listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: LldDtltoIpcRequest = serde_json::from_str(line.trim()).unwrap();
+                assert!(matches!(req, LldDtltoIpcRequest::CleanupForFallback { .. }));
+                std::thread::sleep(Duration::from_millis(25));
+                std::fs::write(&cleanup_marker_c, b"acked").unwrap();
+                let mut resp = serde_json::to_string(&LldDtltoIpcResponse {
+                    ok: true,
+                    fallback_whole_link: false,
+                    error: String::new(),
+                })
+                .unwrap();
+                resp.push('\n');
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let boost_server = std::thread::spawn(move || {
+            for threads in [6u32, 4u32, 5u32] {
+                let (mut stream, _) = boost_listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut resp = serde_json::to_string(&LldLinkBoostResponse { threads }).unwrap();
+                resp.push('\n');
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let fallback_file = dir.path().join("fallback.txt");
+        let code_a = run_lld_driver_inner(
+            &[
+                "-pie".to_string(),
+                main_o.to_string_lossy().into_owned(),
+                rlib_path.to_string_lossy().into_owned(),
+            ],
+            &fake_rust_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            None,
+            None,
+            Some(2),
+            Some(&boost_sock),
+            Some(DtltoDriverConfig {
+                ipc_sock: &ipc_sock,
+                dtlto_dir: &dtlto_dir,
+                helper: &fake_helper,
+                fallback_sentinel: Some(&driver_sentinel),
+            }),
+        );
+        assert_eq!(code_a, 0);
+        assert!(!fallback_file.exists());
+        assert!(!driver_sentinel.exists(), "sentinel must be removed after fallback");
+
+        let inv1: Vec<String> = std::fs::read_to_string(&inv1_args_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(inv1.contains(&format!(
+            "--thinlto-distributor={}",
+            fake_helper.display()
+        )));
+        assert!(inv1.contains(&format!(
+            "--thinlto-distributor-arg={}",
+            crate::cli::INTERNAL_DTLTO_DISTRIBUTOR_SUBCOMMAND
+        )));
+        assert!(inv1.contains(&format!(
+            "--thinlto-remote-compiler={DTLTO_REMOTE_COMPILER_MARKER}"
+        )));
+        assert!(inv1.contains(&"--threads=6".to_string()));
+        assert!(inv1.contains(&"--start-lib".to_string()));
+        assert!(inv1.contains(&"--end-lib".to_string()));
+        assert!(inv1.iter().any(|a| a.starts_with("/__shardc__/dtlto/") && a.ends_with(".bc")));
+
+        let inv2: Vec<String> = std::fs::read_to_string(&inv2_args_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(!inv2.iter().any(|a| a.starts_with("--thinlto-distributor")));
+        assert!(inv2.contains(&rlib_path.to_string_lossy().into_owned()));
+        assert!(inv2.contains(&"--threads=4".to_string()));
+
+        // 5. Unpack failure (thin archive) -> waits for CleanupForFallback, falls back cleanly.
+        let _ = std::fs::remove_file(&cleanup_marker);
+        let thin_rlib = sandbox_dir.join("libthin.rlib");
+        std::fs::write(&thin_rlib, b"!<thin>\n").unwrap();
+        let code_b = run_lld_driver_inner(
+            &[
+                "-pie".to_string(),
+                main_o.to_string_lossy().into_owned(),
+                thin_rlib.to_string_lossy().into_owned(),
+            ],
+            &fake_rust_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            None,
+            None,
+            Some(2),
+            Some(&boost_sock),
+            Some(DtltoDriverConfig {
+                ipc_sock: &ipc_sock,
+                dtlto_dir: &dtlto_dir,
+                helper: &fake_helper,
+                fallback_sentinel: Some(&driver_sentinel),
+            }),
+        );
+        assert_eq!(code_b, 0);
+        let inv2_b: Vec<String> = std::fs::read_to_string(&inv2_args_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(inv2_b.contains(&thin_rlib.to_string_lossy().into_owned()));
+        assert!(inv2_b.contains(&"--threads=5".to_string()));
+
+        ipc_server.join().unwrap();
+        boost_server.join().unwrap();
+        let _ = std::fs::remove_file(&ipc_sock);
+        let _ = std::fs::remove_file(&boost_sock);
     }
 }

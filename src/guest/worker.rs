@@ -668,6 +668,12 @@ fn spawn_slot_forwarder(
                         break;
                     }
                 }
+                SlotControlMsg::ParkDtlto { reply_tx } => {
+                    let _ = reply_tx.send(false);
+                }
+                SlotControlMsg::ResumeDtlto { reply_tx, .. } => {
+                    let _ = reply_tx.send(0);
+                }
             }
         }
     })
@@ -1362,6 +1368,7 @@ async fn execute_rustc_job(
         min_memory_bytes: req.min_memory_bytes,
         slot_control_tx,
         rustdoc_test: None,
+        dtlto_config: None,
         real_ws_manifest_root: (!req.real_ws_manifest_root.is_empty())
             .then_some(req.real_ws_manifest_root),
     };
