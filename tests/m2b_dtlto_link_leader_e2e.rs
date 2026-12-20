@@ -2616,6 +2616,7 @@ fn main() {
                 duration_ms: 10,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await

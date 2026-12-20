@@ -20457,6 +20457,7 @@ esac
                                 duration_ms: 1,
                                 inline_outputs: Vec::new(),
                                 dtlto_telemetry: None,
+                                dtlto_fallback: false,
                             })),
                         })
                         .await
@@ -20524,6 +20525,7 @@ esac
             driver_kind: crate::proto::DriverKind::Rustc as i32,
             rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
             real_ws_manifest_root: String::new(),
+            thinlto_mode: 0,
         };
 
         // Run 1: dep_digest is unknown -> inlined and marked known on completion.
@@ -21507,6 +21509,7 @@ esac
             driver_kind: crate::proto::DriverKind::Rustc as i32,
             rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
             real_ws_manifest_root: String::new(),
+            thinlto_mode: 0,
         }
     }
 
@@ -27184,6 +27187,7 @@ esac
             driver_kind: DriverKind::Rustc as i32,
             rustdoc_merge_mode: RustdocMergeMode::RustdocMergeDefault as i32,
             real_ws_manifest_root: String::new(),
+            thinlto_mode: 0,
         };
         assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(4.0));
         req.driver_kind = DriverKind::Clippy as i32;
@@ -27324,6 +27328,7 @@ esac
             driver_kind: DriverKind::Rustc as i32,
             rustdoc_merge_mode: RustdocMergeMode::RustdocMergeDefault as i32,
             real_ws_manifest_root: String::new(),
+            thinlto_mode: 0,
         };
         assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(4.0));
         req.driver_kind = DriverKind::RustdocTest as i32;
@@ -27551,6 +27556,7 @@ esac
             driver_kind: DriverKind::Rustc as i32,
             rustdoc_merge_mode: RustdocMergeMode::RustdocMergeDefault as i32,
             real_ws_manifest_root: String::new(),
+            thinlto_mode: 0,
         };
         assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(6.0));
         req.normalized_args = vec!["-C".to_string(), "linker-plugin-lto".to_string()];

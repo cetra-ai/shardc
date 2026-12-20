@@ -618,6 +618,7 @@ impl MockNightlyWorker {
                     inline_outputs: vec![encode_inline_blob(digest, bytes.to_vec())],
                     duration_ms: 15,
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -643,6 +644,7 @@ impl MockNightlyWorker {
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -812,6 +814,7 @@ fn make_nightly_execute_request(
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     }
 }
 

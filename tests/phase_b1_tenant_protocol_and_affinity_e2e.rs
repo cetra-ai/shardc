@@ -476,6 +476,7 @@ impl MockWorker {
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -557,6 +558,7 @@ fn sample_rust_execute_request(
         driver_kind: 0,
         rustdoc_merge_mode: 0,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     }
 }
 
@@ -1819,6 +1821,7 @@ async fn b1_e2e_live_worker_debounced_warm_tenants_heartbeat_and_pressure_ack() 
         driver_kind: 0,
         rustdoc_merge_mode: 0,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     };
 
     let mut alpha_exec =
@@ -1884,6 +1887,7 @@ async fn b1_e2e_live_worker_debounced_warm_tenants_heartbeat_and_pressure_ack() 
         driver_kind: 0,
         rustdoc_merge_mode: 0,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     };
 
     let mut beta_exec =

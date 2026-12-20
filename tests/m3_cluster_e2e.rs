@@ -563,6 +563,7 @@ fn make_rs_request(
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     }
 }
 
@@ -623,6 +624,7 @@ async fn send_success_completion(
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -975,6 +977,7 @@ async fn e2e_worker_disconnect_and_execution_error_retry_failover() {
                 duration_ms: 4,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -1568,6 +1571,7 @@ async fn e2e_speculative_hedge_killed_cleanly_when_remote_wins() {
                 duration_ms: 10,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await

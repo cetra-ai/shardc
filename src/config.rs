@@ -174,6 +174,7 @@ pub struct ClientConfig {
     pub local_overlay_hydration: bool,
     pub thin_binaries: ThinBinariesMode,
     pub cache_build_scripts: bool,
+    pub transparent_thinlto: bool,
 }
 
 impl Default for ClientConfig {
@@ -229,6 +230,7 @@ impl Default for ClientConfig {
             local_overlay_hydration: true,
             thin_binaries: ThinBinariesMode::default(),
             cache_build_scripts: true,
+            transparent_thinlto: true,
         }
     }
 }
@@ -870,6 +872,10 @@ impl Config {
             && parse_env_bool("SHARDC_DISABLE_BUILD_SCRIPT_CACHE", &val)?
         {
             config.client.cache_build_scripts = false;
+        }
+        if let Some(val) = env("SHARDC_TRANSPARENT_THINLTO") {
+            config.client.transparent_thinlto =
+                parse_env_bool("SHARDC_TRANSPARENT_THINLTO", &val)?;
         }
         if let Some(val) = env("SHARDC_CLIENT_PARALLEL_FRONTEND_THREADS") {
             config.client.parallel_frontend_threads =
@@ -6496,5 +6502,44 @@ allow_client_build_script_cache_writes = false
             _ => None,
         });
         assert!(too_low.is_err());
+    }
+
+    #[test]
+    fn transparent_thinlto_defaults_true_and_respects_env_kill_switch() {
+        assert!(ClientConfig::default().transparent_thinlto);
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.client.transparent_thinlto);
+
+        for off in ["0", "false"] {
+            let disabled = Config::load_with_env(None, &|k| match k {
+                "SHARDC_TRANSPARENT_THINLTO" => Some(off.to_string()),
+                _ => None,
+            })
+            .unwrap();
+            assert!(
+                !disabled.client.transparent_thinlto,
+                "expected SHARDC_TRANSPARENT_THINLTO={off} to disable"
+            );
+        }
+
+        for on in ["1", "true"] {
+            let enabled = Config::load_with_env(None, &|k| match k {
+                "SHARDC_TRANSPARENT_THINLTO" => Some(on.to_string()),
+                _ => None,
+            })
+            .unwrap();
+            assert!(
+                enabled.client.transparent_thinlto,
+                "expected SHARDC_TRANSPARENT_THINLTO={on} to enable"
+            );
+        }
+
+        assert!(
+            Config::load_with_env(None, &|k| match k {
+                "SHARDC_TRANSPARENT_THINLTO" => Some("invalid".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
     }
 }

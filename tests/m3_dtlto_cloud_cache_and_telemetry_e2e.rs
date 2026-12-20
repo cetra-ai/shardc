@@ -496,6 +496,7 @@ async fn finish_parent_job(
                     local_fallback_jobs: 0,
                     fallback_reason: String::new(),
                 }),
+                dtlto_fallback: false,
             })),
         })
         .await

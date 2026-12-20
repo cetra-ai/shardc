@@ -34,6 +34,14 @@ pub fn is_valid_blake3_hex(digest: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+pub fn parse_llvm_major(version: &str) -> u32 {
+    version
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
 pub fn validate_dtlto_id(label: &str, id: &str) -> Result<(), String> {
     if id.is_empty() {
         return Err(format!("{label} must not be empty"));

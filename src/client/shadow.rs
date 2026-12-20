@@ -936,6 +936,7 @@ async fn resolve_shadow_node_inner(
         driver_kind: crate::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     };
 
     let outcome = ctx

@@ -1063,6 +1063,7 @@ fn make_rlib_execute_request(
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     }
 }
 
@@ -1720,6 +1721,7 @@ async fn m7c3_e2e_ssrf_invalid_advertise_url_rejected_across_layers() {
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await

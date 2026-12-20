@@ -1599,6 +1599,7 @@ async fn m14a_e2e_coordinator_security_validation_and_clippy_worker_matching() {
                 inline_outputs: Vec::new(),
                 duration_ms: 10,
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await

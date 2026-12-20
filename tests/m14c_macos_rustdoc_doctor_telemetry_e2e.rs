@@ -1119,6 +1119,7 @@ fn build_darwin_rustdoc_request(
         driver_kind: DriverKind::RustdocTest as i32,
         rustdoc_merge_mode: RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     }
 }
 

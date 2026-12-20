@@ -376,6 +376,7 @@ fn sample_execute_request(manifest: Vec<InputFile>, args: Vec<String>) -> Execut
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     }
 }
 
@@ -527,6 +528,7 @@ async fn complete_next_job(
                 duration_ms,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -726,6 +728,7 @@ async fn m11_e2e_cross_glibc_proc_macro_public_hit_and_monotonic_guard() {
                 duration_ms: 25,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -872,6 +875,7 @@ async fn m11_e2e_cross_glibc_proc_macro_public_hit_and_monotonic_guard() {
                 duration_ms: 20,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -905,6 +909,7 @@ async fn m11_e2e_cross_glibc_proc_macro_public_hit_and_monotonic_guard() {
                 duration_ms: 20,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -976,6 +981,7 @@ async fn m11_e2e_cross_glibc_proc_macro_public_hit_and_monotonic_guard() {
                 duration_ms: 20,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await

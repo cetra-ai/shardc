@@ -8772,6 +8772,7 @@ async fn run_assigned_job(
                             duration_ms,
                             inline_outputs,
                             dtlto_telemetry: None,
+                            dtlto_fallback: false,
                         })),
                     })
                     .await;

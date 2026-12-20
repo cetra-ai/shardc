@@ -3217,6 +3217,7 @@ async fn run_wrap_traced(
                 },
                 rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
                 real_ws_manifest_root,
+                thinlto_mode: 0,
             };
 
             let mut mapping = PathMapping {
@@ -4534,6 +4535,7 @@ async fn run_wrap_traced(
         },
         rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     };
 
     let emit_renames = build_extra_filename_emit_renames(
@@ -8112,6 +8114,7 @@ async fn try_client_assembler_sharding(
             driver_kind: crate::proto::DriverKind::Rustc as i32,
             rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
         };
 
         let mapping = PathMapping {

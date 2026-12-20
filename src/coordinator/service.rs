@@ -5980,6 +5980,7 @@ async fn handle_w0_terminal_event(
             mut result,
             inline_outputs,
             duration_ms,
+            dtlto_fallback: _,
             dtlto_telemetry: _,
         }) => {
             cancel_remaining_shards(state, None, pending_remote_shards, "assembler completed")
@@ -6664,6 +6665,7 @@ async fn run_bitcode_sharded_attempt(
                         mut result,
                         inline_outputs,
                         duration_ms,
+                        dtlto_fallback: _,
                         dtlto_telemetry: _,
                     }) => {
                         let ice_under_parallel_frontend =
@@ -9100,6 +9102,7 @@ async fn run_execute_dispatch_body(
                     mut result,
                     inline_outputs,
                     duration_ms,
+                    dtlto_fallback,
                     dtlto_telemetry,
                 }) => {
                     if result.exit_code == 0 {
@@ -9196,6 +9199,7 @@ async fn run_execute_dispatch_body(
                             state.config.max_cached_binary_bytes,
                             &result.outputs,
                         );
+                        let should_write_ac = should_write_ac && !dtlto_fallback;
                         let worker_tids: Vec<&str> =
                             worker_owner_token.as_deref().into_iter().collect();
                         match verify_and_pin_outputs_or_live(
@@ -9814,6 +9818,7 @@ impl WorkerService for WorkerServiceImpl {
                                             result: res,
                                             inline_outputs: done.inline_outputs,
                                             duration_ms: done.duration_ms,
+                                            dtlto_fallback: done.dtlto_fallback,
                                             dtlto_telemetry: done.dtlto_telemetry,
                                         },
                                         None => JobEvent::Failed(
@@ -11920,6 +11925,7 @@ mod tests {
             driver_kind: crate::proto::DriverKind::Rustc as i32,
             rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
             real_ws_manifest_root: String::new(),
+            thinlto_mode: 0,
         }
     }
 
@@ -12377,6 +12383,7 @@ mod tests {
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -12579,6 +12586,7 @@ mod tests {
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -12889,6 +12897,7 @@ mod tests {
                     duration_ms: 4,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -13427,6 +13436,7 @@ mod tests {
                 duration_ms: 3,
                 inline_outputs: vec![encode_inline_blob(out_digest.clone(), out_bytes.clone())],
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -13592,6 +13602,7 @@ mod tests {
                     rlib_bytes.clone(),
                 )],
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -13770,6 +13781,7 @@ mod tests {
                     encode_inline_blob(dep_digest.clone(), dep_bytes.clone()),
                 ],
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -13996,6 +14008,7 @@ mod tests {
                     duration_ms,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -16762,6 +16775,7 @@ mod tests {
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -16853,6 +16867,7 @@ mod tests {
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -17224,6 +17239,7 @@ mod tests {
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -17298,6 +17314,7 @@ mod tests {
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -18566,6 +18583,7 @@ mod tests {
                     inline_outputs: vec![encode_inline_blob(rlib_digest, rlib_bytes)],
                     duration_ms: 42,
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -18792,6 +18810,7 @@ mod tests {
                 duration_ms: 55,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -19233,6 +19252,7 @@ mod tests {
                     inline_outputs: vec![encode_inline_blob(bin_digest, bin_bytes)],
                     duration_ms: 25,
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -19469,6 +19489,7 @@ mod tests {
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -19531,6 +19552,7 @@ mod tests {
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -19618,6 +19640,7 @@ mod tests {
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -19698,6 +19721,7 @@ mod tests {
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -19984,6 +20008,7 @@ mod tests {
                 inline_outputs: Vec::new(),
                 duration_ms: 10,
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -20016,6 +20041,7 @@ mod tests {
                 inline_outputs: vec![encode_inline_blob(rlib_digest, rlib_bytes)],
                 duration_ms: 20,
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -20107,6 +20133,7 @@ mod tests {
                 inline_outputs: Vec::new(),
                 duration_ms: 15,
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -20218,6 +20245,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     duration_ms: 20,
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -20265,6 +20293,7 @@ mod tests {
                     inline_outputs: vec![encode_inline_blob(bin_digest, bin_bytes)],
                     duration_ms: 30,
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -22268,6 +22297,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -22345,6 +22375,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -22523,6 +22554,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -22581,6 +22613,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -23264,6 +23297,7 @@ mod tests {
                 inline_outputs: Vec::new(),
                 duration_ms: 250,
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -23318,6 +23352,7 @@ mod tests {
                 inline_outputs: Vec::new(),
                 duration_ms: 100,
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -24632,6 +24667,7 @@ mod tests {
                     duration_ms: 10,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -24672,6 +24708,7 @@ mod tests {
                     duration_ms: 10,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -27859,6 +27896,7 @@ mod tests {
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -27894,6 +27932,7 @@ mod tests {
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -27932,6 +27971,7 @@ mod tests {
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -28024,6 +28064,7 @@ mod tests {
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -28142,6 +28183,7 @@ mod tests {
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -28241,6 +28283,7 @@ mod tests {
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -28453,6 +28496,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     duration_ms: 20,
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -28488,6 +28532,7 @@ mod tests {
                     inline_outputs: vec![encode_inline_blob(bin_digest, bin_bytes)],
                     duration_ms: 30,
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -28615,6 +28660,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     duration_ms: 20,
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -28886,6 +28932,7 @@ mod tests {
                     duration_ms: 1,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -28916,6 +28963,7 @@ mod tests {
                     duration_ms: 1,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -29875,6 +29923,7 @@ mod tests {
                     duration_ms: 10,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -30578,6 +30627,7 @@ mod tests {
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -30670,6 +30720,7 @@ mod tests {
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -30682,5 +30733,170 @@ mod tests {
 
         drop(leader_tx);
         drop(peer_tx);
+    }
+
+    #[tokio::test]
+    async fn dtlto_fallback_delivers_binary_and_skips_action_cache_write() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+            cfg.coordinator.max_cached_binary_bytes = 1024 * 1024;
+        })
+        .await;
+        let mut exec_cli = exec_client(coord.channel.clone());
+        let mut w_cli = worker_client(coord.channel.clone());
+        let mut tc = sample_toolchain();
+        tc.llvm_version = "22.1.0".to_string();
+        tc.supports_sysroot_lld_linking = true;
+        tc.supports_bundled_rust_lld = true;
+        tc.supports_dtlto_leader = true;
+
+        let (w_tx, w_rx_init) = mpsc::channel(32);
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: "w-dtlto-fallback".to_string(),
+                cpu_cores: 2,
+                max_concurrent_jobs: 2,
+                toolchains: vec![tc],
+                glibc_version: Some(GlibcVersion {
+                    major: 2,
+                    minor: 35,
+                }),
+                auto_install_toolchains: false,
+                speed_score: 10.0,
+                rtt_ms: 0.0,
+                supports_tree_bundles: true,
+                supports_native_linking: false,
+                cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: true,
+                sandbox_mode: "linux-ns".to_string(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+        let mut w_rx = w_cli
+            .worker_session(ReceiverStream::new(w_rx_init))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            w_rx.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+
+        let sysroot_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, b"M4-sysroot-bundle", CAS_PIN_GRACE)
+            .unwrap();
+        let bin_bytes = vec![0x7fu8; 64];
+        let bin_digest = coord
+            .state
+            .cas
+            .put_bytes(None, true, &bin_bytes, CAS_PIN_GRACE)
+            .unwrap();
+
+        let mut req = sample_execute_request(
+            vec![InputFile {
+                canonical_path: "sysroot".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: sysroot_digest,
+                symlink_target: String::new(),
+            }],
+            None,
+        );
+        req.llvm_version = "22.1.0".to_string();
+        req.link_mode = LinkMode::ClientVirtualSysroot as i32;
+        req.thinlto_mode = crate::proto::ThinLtoMode::TransparentDtlto as i32;
+        req.normalized_args = vec![
+            "--crate-name".to_string(),
+            "app".to_string(),
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "--out-dir".to_string(),
+            "/__shardc__/emit".to_string(),
+            "-C".to_string(),
+            "lto=thin".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+        let action_key = crate::action_key::compute_action_key(&req);
+
+        let mut stream = exec_cli.execute(req).await.unwrap().into_inner();
+        let aj = match tokio::time::timeout(Duration::from_secs(3), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: aj.job_id,
+                result: Some(ActionResult {
+                    exit_code: 0,
+                    outputs: vec![OutputFile {
+                        rel_path: "app".to_string(),
+                        digest: bin_digest.clone(),
+                        size_bytes: 64,
+                        is_executable: true,
+                    }],
+                    ..Default::default()
+                }),
+                duration_ms: 12,
+                inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
+                dtlto_fallback: true,
+            })),
+        })
+        .await
+        .unwrap();
+
+        let ev = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), stream.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match msg.event {
+                Some(
+                    execute_event::Event::AcceptedJobId(_)
+                    | execute_event::Event::InstallingToolchain(_),
+                ) => continue,
+                Some(_) => break msg,
+                None => panic!("ExecuteEvent with None"),
+            }
+        };
+        assert_eq!(ev.matched_action_key, None);
+        match ev.event {
+            Some(execute_event::Event::Completed(res)) => {
+                assert_eq!(res.exit_code, 0);
+                assert_eq!(res.outputs.len(), 1);
+                assert_eq!(res.outputs[0].rel_path, "app");
+                assert_eq!(res.outputs[0].digest, bin_digest);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // Action Cache entry for the TransparentDtlto key must NOT be written on fallback.
+        let gar = exec_cli
+            .get_action_result(GetActionResultRequest {
+                action_key,
+                secondary_action_key: None,
+                omit_output_blobs: false,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                bitcode_action_key: None,
+                is_linked_binary: true,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!gar.hit);
+        assert_eq!(gar.matched_action_key, None);
     }
 }

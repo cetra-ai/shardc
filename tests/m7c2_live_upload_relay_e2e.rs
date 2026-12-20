@@ -826,6 +826,7 @@ fn make_execute_request_from_toolchain(
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     }
 }
 
@@ -1260,6 +1261,7 @@ async fn m7c2_e2e_mid_stream_live_upload_abort_returns_data_loss_and_preserves_c
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -1315,6 +1317,7 @@ async fn m7c2_e2e_mid_stream_live_upload_abort_returns_data_loss_and_preserves_c
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -1547,6 +1550,7 @@ async fn m7c2_e2e_cached_and_thin_target_actions_do_not_overlap_before_commit() 
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -1615,6 +1619,7 @@ async fn m7c2_e2e_cached_and_thin_target_actions_do_not_overlap_before_commit() 
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -1719,6 +1724,7 @@ async fn m7c2_e2e_cached_and_thin_target_actions_do_not_overlap_before_commit() 
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -1784,6 +1790,7 @@ async fn m7c2_e2e_cached_and_thin_target_actions_do_not_overlap_before_commit() 
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
