@@ -2158,8 +2158,9 @@ async fn run_wrap_traced(
         Some(g) => g,
         None => detect_glibc_version(),
     };
-    let has_darwin_dsymutil_worker =
-        daemon_caps.map_or(daemon.is_none(), |c| c.has_darwin_dsymutil_worker);
+    let has_darwin_dsymutil_worker = daemon_caps
+        .as_ref()
+        .map_or(daemon.is_none(), |c| c.has_darwin_dsymutil_worker);
     if is_remote_link
         && let Err(reason) = is_remote_link_target_eligible(
             &toolchain.host_triple,
@@ -2539,11 +2540,14 @@ async fn run_wrap_traced(
         .collect();
 
     let daemon_can_mount_real_manifest = daemon_caps
+        .as_ref()
         .is_some_and(|c| real_manifest_mount_eligible && c.has_manifest_dir_mount_worker);
     let daemon_can_mount_real_manifest_any_crate = daemon_caps
+        .as_ref()
         .is_some_and(|c| real_manifest_mount_any_crate_eligible && c.has_manifest_dir_mount_worker);
-    let daemon_can_mount_real_out_dir =
-        daemon_caps.is_some_and(|c| real_out_dir_mount_eligible && c.has_out_dir_mount_worker);
+    let daemon_can_mount_real_out_dir = daemon_caps
+        .as_ref()
+        .is_some_and(|c| real_out_dir_mount_eligible && c.has_out_dir_mount_worker);
     if daemon.is_some()
         && let Some(key) = proactive_manifest_env_key
         && is_test_crate
@@ -2584,7 +2588,7 @@ async fn run_wrap_traced(
     {
         let sysroot_req = DaemonSysrootRequest {
             daemon: dc,
-            caps: daemon_caps,
+            caps: daemon_caps.as_ref(),
             client_glibc,
             is_proc_macro_crate: classified.is_proc_macro_crate,
             target_triple: &target_triple,
@@ -2694,8 +2698,9 @@ async fn run_wrap_traced(
         && learned_out_dir_env
         && !(preserve_manifest_env_paths
             && real_manifest_and_out_dir_mounts_overlap(manifest_dir, out_dir_env));
-    let daemon_has_ws_layout_worker =
-        daemon_caps.is_some_and(|c| c.has_workspace_layout_worker);
+    let daemon_has_ws_layout_worker = daemon_caps
+        .as_ref()
+        .is_some_and(|c| c.has_workspace_layout_worker);
     let active_ws_rel_for = |client_src_root: &Path,
                              preserve_manifest: bool,
                              has_ws_worker: bool|
@@ -2909,6 +2914,15 @@ async fn run_wrap_traced(
         config.client.thin_target_max_local_hydrate_bytes,
     );
 
+    let thinlto_mode = crate::client::remote_link::select_request_thinlto_mode(
+        config.client.transparent_thinlto,
+        classified.transparent_thinlto_eligible_args,
+        selected_link_mode,
+        &target_triple,
+        &toolchain.llvm_version,
+        daemon_caps.as_ref(),
+    );
+
     if let Some(dc) = daemon {
         enum AttemptOutcome {
             Completed {
@@ -2936,8 +2950,10 @@ async fn run_wrap_traced(
         let mut cached_ws_extra_files: Option<Vec<WorkspaceExtraFile>> = None;
 
         for bundle_attempt in 0..2 {
-            let use_bundles_this_attempt =
-                daemon_caps.is_none_or(|c| c.has_tree_bundle_worker) && bundle_attempt == 0;
+            let use_bundles_this_attempt = daemon_caps
+                .as_ref()
+                .is_none_or(|c| c.has_tree_bundle_worker)
+                && bundle_attempt == 0;
             let collect_started = trace.is_some().then(Instant::now);
             let collected_res = try_collect_cargo_inputs_with_daemon_options(
                 &classified,
@@ -3030,7 +3046,9 @@ async fn run_wrap_traced(
                 client_env,
                 config.client.max_source_bytes,
                 use_bundles_this_attempt
-                    && daemon_caps.is_some_and(|c| c.supports_crates_io_fetch),
+                    && daemon_caps
+                        .as_ref()
+                        .is_some_and(|c| c.supports_crates_io_fetch),
             );
 
             let mut ws_rel = active_ws_rel_for(
@@ -3077,7 +3095,9 @@ async fn run_wrap_traced(
                     &mut ws_manifest_host_path,
                     &mut ws_manifest_bytes_len,
                     &mut cached_ws_manifest,
-                    daemon_caps.is_some_and(|c| c.has_real_ws_manifest_worker),
+                    daemon_caps
+                        .as_ref()
+                        .is_some_and(|c| c.has_real_ws_manifest_worker),
                     is_workspace_crate,
                     classified.has_user_src_remap,
                     manifest_dir,
@@ -3087,7 +3107,9 @@ async fn run_wrap_traced(
                     config.client.max_source_bytes,
                     trace.as_mut(),
                 );
-            } else if daemon_caps.is_some_and(|c| c.has_ws_manifest_worker)
+            } else if daemon_caps
+                .as_ref()
+                .is_some_and(|c| c.has_ws_manifest_worker)
                 && ws_rel
                     .as_deref()
                     .is_some_and(crate::action_key::can_stage_ws_manifest_for_rel)
@@ -3114,7 +3136,9 @@ async fn run_wrap_traced(
                 ws_manifest_host_path = Some(wm.host_path.clone());
             }
             if !preserve_manifest_env_paths
-                && daemon_caps.is_some_and(|c| c.has_ws_extra_files_worker)
+                && daemon_caps
+                    .as_ref()
+                    .is_some_and(|c| c.has_ws_extra_files_worker)
                 && let Some(rel) = ws_rel.as_deref().filter(|r| !r.is_empty())
                 && let Some(mdir) = manifest_dir
             {
@@ -3217,7 +3241,7 @@ async fn run_wrap_traced(
                 },
                 rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
                 real_ws_manifest_root,
-                thinlto_mode: 0,
+                thinlto_mode,
             };
 
             let mut mapping = PathMapping {
@@ -3246,6 +3270,7 @@ async fn run_wrap_traced(
             let mut current_sysroot_digests =
                 base_sysroot_meta.as_ref().map(SysrootManifestDigests::from_cached_meta);
             let mut pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
+            let mut transparent_dtlto_retry_done = false;
 
             let attempt_outcome = 'reactive: loop {
                 let reject_manifest_path_env_dep = !preserve_manifest_env_paths
@@ -3977,7 +4002,9 @@ async fn run_wrap_traced(
                                 &mut mapping.ws_manifest_host_path,
                                 &mut ws_manifest_bytes_len,
                                 &mut cached_ws_manifest,
-                                daemon_caps.is_some_and(|c| c.has_real_ws_manifest_worker),
+                                daemon_caps
+                                    .as_ref()
+                                    .is_some_and(|c| c.has_real_ws_manifest_worker),
                                 is_workspace_crate,
                                 classified.has_user_src_remap,
                                 manifest_dir,
@@ -4077,7 +4104,9 @@ async fn run_wrap_traced(
                                     &mut mapping.ws_manifest_host_path,
                                     &mut ws_manifest_bytes_len,
                                     &mut cached_ws_manifest,
-                                    daemon_caps.is_some_and(|c| c.has_real_ws_manifest_worker),
+                                    daemon_caps
+                                        .as_ref()
+                                        .is_some_and(|c| c.has_real_ws_manifest_worker),
                                     is_workspace_crate,
                                     classified.has_user_src_remap,
                                     manifest_dir,
@@ -4188,7 +4217,9 @@ async fn run_wrap_traced(
                                 &mut mapping.ws_manifest_host_path,
                                 &mut ws_manifest_bytes_len,
                                 &mut cached_ws_manifest,
-                                daemon_caps.is_some_and(|c| c.has_real_ws_manifest_worker),
+                                daemon_caps
+                                    .as_ref()
+                                    .is_some_and(|c| c.has_real_ws_manifest_worker),
                                 is_workspace_crate,
                                 classified.has_user_src_remap,
                                 manifest_dir,
@@ -4294,7 +4325,7 @@ async fn run_wrap_traced(
                             && try_reactive_daemon_sysroot_upgrade(
                                 &DaemonSysrootRequest {
                                     daemon: dc,
-                                    caps: daemon_caps,
+                                    caps: daemon_caps.as_ref(),
                                     client_glibc,
                                     is_proc_macro_crate: classified.is_proc_macro_crate,
                                     target_triple: &target_triple,
@@ -4320,6 +4351,20 @@ async fn run_wrap_traced(
                             .await
                         {
                             reactive_retry_count = 1;
+                            continue 'reactive;
+                        }
+                        if req.thinlto_mode == crate::proto::ThinLtoMode::TransparentDtlto as i32
+                            && !transparent_dtlto_retry_done
+                            && pipelined_emitted.is_none()
+                            && reason
+                                .as_deref()
+                                .is_some_and(|r| r.to_ascii_lowercase().contains("no eligible"))
+                        {
+                            let _ = dc
+                                .invalidate_cluster_status(&config.client.coordinator_url)
+                                .await;
+                            req.thinlto_mode = crate::proto::ThinLtoMode::Default as i32;
+                            transparent_dtlto_retry_done = true;
                             continue 'reactive;
                         }
                         break 'reactive AttemptOutcome::Fallback {
@@ -4612,6 +4657,7 @@ async fn run_wrap_traced(
         clippy_env_options,
         ws_manifest: ws_manifest.as_ref(),
         ws_extra_files: &ws_extra_files,
+        transparent_thinlto_eligible_args: classified.transparent_thinlto_eligible_args,
     };
 
     match try_remote_execute(
@@ -7943,7 +7989,7 @@ async fn try_client_assembler_sharding(
 
     for bundle_attempt in 0..2 {
         let use_bundles_this_attempt =
-            caps.is_none_or(|c| c.has_tree_bundle_worker) && bundle_attempt == 0;
+            caps.as_ref().is_none_or(|c| c.has_tree_bundle_worker) && bundle_attempt == 0;
         let collect_started = trace.is_some().then(Instant::now);
         let collected_res = try_collect_cargo_inputs_with_daemon_options(
             &local_link.remote_shard,
@@ -8076,7 +8122,8 @@ async fn try_client_assembler_sharding(
             &collected.input_manifest,
             client_env,
             config.client.max_source_bytes,
-            use_bundles_this_attempt && caps.is_some_and(|c| c.supports_crates_io_fetch),
+            use_bundles_this_attempt
+                && caps.as_ref().is_some_and(|c| c.supports_crates_io_fetch),
         );
 
         let req = ExecuteRequest {
@@ -12650,54 +12697,56 @@ mod tests {
             has_bundled_rust_lld_worker: false,
             has_dtlto_leader_worker: false,
             has_dtlto_clang_backend_worker: false,
+            dtlto_leader_targets: Vec::new(),
+            dtlto_peer_targets: Vec::new(),
         };
         let newer_worker_caps = ClusterCapabilities {
             min_native_linking_glibc: Some((2, 39)),
-            ..older_or_equal_caps
+            ..older_or_equal_caps.clone()
         };
         let no_lld_caps = ClusterCapabilities {
             has_sysroot_lld_worker: false,
-            ..older_or_equal_caps
+            ..older_or_equal_caps.clone()
         };
         let no_bundle_caps = ClusterCapabilities {
             has_tree_bundle_worker: false,
-            ..older_or_equal_caps
+            ..older_or_equal_caps.clone()
         };
         let no_native_caps = ClusterCapabilities {
             has_native_linking_worker: false,
             min_native_linking_glibc: None,
-            ..older_or_equal_caps
+            ..older_or_equal_caps.clone()
         };
         let unknown_native_glibc_caps = ClusterCapabilities {
             has_native_linking_worker: true,
             min_native_linking_glibc: None,
-            ..older_or_equal_caps
+            ..older_or_equal_caps.clone()
         };
         let strictly_older_worker_caps = ClusterCapabilities {
             min_native_linking_glibc: Some((2, 31)),
-            ..older_or_equal_caps
+            ..older_or_equal_caps.clone()
         };
         let darwin_lld_caps = ClusterCapabilities {
             has_darwin_lld_worker: true,
-            ..older_or_equal_caps
+            ..older_or_equal_caps.clone()
         };
         let msvc_lld_caps = ClusterCapabilities {
             has_msvc_lld_worker: true,
-            ..older_or_equal_caps
+            ..older_or_equal_caps.clone()
         };
 
         // 1. bin / --test (`is_proc_macro == false`): prefers CLIENT_VIRTUAL_SYSROOT whenever
         //    sysroot_compatible, even if an equal/older-glibc WORKER_NATIVE_LIBC worker exists.
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, true, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, &older_or_equal_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, newer_worker_caps, true, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, &newer_worker_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, no_native_caps, true, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, &no_native_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
 
@@ -12705,20 +12754,20 @@ mod tests {
         // sysroot is unavailable or lld/bundles are unsupported, iff worker_glibc <= client_glibc
         // AND requires_virtual_sysroot == false.
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, false, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, &older_or_equal_caps, false, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, no_lld_caps, true, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, &no_lld_caps, true, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, no_bundle_caps, true, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, &no_bundle_caps, true, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         // Newer worker + no sysroot/lld -> None (local fallback).
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, newer_worker_caps, false, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, &newer_worker_caps, false, false, false),
             None
         );
         assert_eq!(
@@ -12726,9 +12775,9 @@ mod tests {
                 false,
                 linux_target,
                 client_glibc,
-                ClusterCapabilities {
+                &ClusterCapabilities {
                     has_sysroot_lld_worker: false,
-                    ..newer_worker_caps
+                    ..newer_worker_caps.clone()
                 },
                 true,
                 false,
@@ -12741,36 +12790,36 @@ mod tests {
         //    min_native_linking_glibc <= client_glibc, even if sysroot_lld + base_sysroot exist
         //    (when requires_virtual_sysroot == false).
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, true, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, &older_or_equal_caps, true, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, false, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, &older_or_equal_caps, false, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, no_lld_caps, false, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, &no_lld_caps, false, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
 
         // proc-macro falls back to CLIENT_VIRTUAL_SYSROOT when only newer-glibc workers exist
         // (or no native-linking workers exist) and sysroot_compatible is true.
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, newer_worker_caps, true, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, &newer_worker_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, no_native_caps, true, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, &no_native_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
 
         // proc-macro returns None when neither native_compatible nor sysroot_compatible holds.
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, newer_worker_caps, false, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, &newer_worker_caps, false, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, no_native_caps, false, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, &no_native_caps, false, false, false),
             None
         );
         assert_eq!(
@@ -12778,9 +12827,9 @@ mod tests {
                 true,
                 linux_target,
                 client_glibc,
-                ClusterCapabilities {
+                &ClusterCapabilities {
                     has_sysroot_lld_worker: false,
-                    ..newer_worker_caps
+                    ..newer_worker_caps.clone()
                 },
                 true,
                 false,
@@ -12789,71 +12838,71 @@ mod tests {
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, ClusterCapabilities::default(), true, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, &ClusterCapabilities::default(), true, false, false),
             None
         );
 
         // Native-linking worker with unknown glibc (`min_native_linking_glibc: None`) is treated as
         // incompatible for native linking and falls back to ClientVirtualSysroot / None.
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, unknown_native_glibc_caps, true, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, &unknown_native_glibc_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, unknown_native_glibc_caps, false, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, &unknown_native_glibc_caps, false, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, unknown_native_glibc_caps, true, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, &unknown_native_glibc_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, unknown_native_glibc_caps, false, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, &unknown_native_glibc_caps, false, false, false),
             None
         );
 
         // Strictly older worker glibc (2.31 < 2.35): proc-macro picks WorkerNativeLibc, bin picks ClientVirtualSysroot.
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, strictly_older_worker_caps, true, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, &strictly_older_worker_caps, true, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, strictly_older_worker_caps, true, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, &strictly_older_worker_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
 
         // 3. When requires_virtual_sysroot == true, NEVER selects WorkerNativeLibc for either
         //    bin/--test or proc-macro!
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, true, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, &older_or_equal_caps, true, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, false, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, &older_or_equal_caps, false, true, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, no_lld_caps, true, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, &no_lld_caps, true, true, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, no_bundle_caps, true, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, &no_bundle_caps, true, true, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, true, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, &older_or_equal_caps, true, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, false, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, &older_or_equal_caps, false, true, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, strictly_older_worker_caps, true, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, &strictly_older_worker_caps, true, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, no_lld_caps, true, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, &no_lld_caps, true, true, false),
             None
         );
 
@@ -12864,7 +12913,7 @@ mod tests {
             false,
             linux_target,
             client_glibc,
-            older_or_equal_caps,
+            &older_or_equal_caps,
             false,
             false
         ));
@@ -12872,7 +12921,7 @@ mod tests {
             false,
             linux_target,
             client_glibc,
-            newer_worker_caps,
+            &newer_worker_caps,
             false,
             false
         ));
@@ -12880,7 +12929,7 @@ mod tests {
             false,
             linux_target,
             client_glibc,
-            no_lld_caps,
+            &no_lld_caps,
             false,
             false
         ));
@@ -12888,7 +12937,7 @@ mod tests {
             false,
             linux_target,
             client_glibc,
-            no_bundle_caps,
+            &no_bundle_caps,
             false,
             false
         ));
@@ -12896,7 +12945,7 @@ mod tests {
             true,
             linux_target,
             client_glibc,
-            older_or_equal_caps,
+            &older_or_equal_caps,
             false,
             false
         ));
@@ -12904,7 +12953,7 @@ mod tests {
             true,
             linux_target,
             client_glibc,
-            older_or_equal_caps,
+            &older_or_equal_caps,
             true,
             false
         ));
@@ -12912,7 +12961,7 @@ mod tests {
             true,
             linux_target,
             client_glibc,
-            no_lld_caps,
+            &no_lld_caps,
             true,
             false
         ));
@@ -12920,7 +12969,7 @@ mod tests {
             false,
             linux_target,
             client_glibc,
-            no_bundle_caps,
+            &no_bundle_caps,
             true,
             false
         ));
@@ -12928,7 +12977,7 @@ mod tests {
             true,
             linux_target,
             client_glibc,
-            newer_worker_caps,
+            &newer_worker_caps,
             false,
             false
         ));
@@ -12936,7 +12985,7 @@ mod tests {
             true,
             linux_target,
             client_glibc,
-            no_native_caps,
+            &no_native_caps,
             false,
             false
         ));
@@ -12944,9 +12993,9 @@ mod tests {
             true,
             linux_target,
             client_glibc,
-            ClusterCapabilities {
+            &ClusterCapabilities {
                 has_sysroot_lld_worker: false,
-                ..newer_worker_caps
+                ..newer_worker_caps.clone()
             },
             false,
             false,
@@ -12958,7 +13007,7 @@ mod tests {
             false,
             darwin_target,
             None,
-            older_or_equal_caps,
+            &older_or_equal_caps,
             false,
             false
         ));
@@ -12966,7 +13015,7 @@ mod tests {
             false,
             darwin_target,
             None,
-            darwin_lld_caps,
+            &darwin_lld_caps,
             false,
             false
         ));
@@ -12974,32 +13023,32 @@ mod tests {
             true,
             darwin_target,
             None,
-            darwin_lld_caps,
+            &darwin_lld_caps,
             true,
             false
         ));
         assert_eq!(
-            select_remote_link_mode(false, darwin_target, None, darwin_lld_caps, true, false, false),
+            select_remote_link_mode(false, darwin_target, None, &darwin_lld_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, darwin_target, None, older_or_equal_caps, true, false, false),
+            select_remote_link_mode(false, darwin_target, None, &older_or_equal_caps, true, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, darwin_target, None, darwin_lld_caps, true, false, false),
+            select_remote_link_mode(true, darwin_target, None, &darwin_lld_caps, true, false, false),
             None
         );
         assert!(!should_prepare_base_sysroot(
             false,
             linux_target,
             None,
-            older_or_equal_caps,
+            &older_or_equal_caps,
             false,
             false
         ));
         assert_eq!(
-            select_remote_link_mode(false, linux_target, None, older_or_equal_caps, true, false, false),
+            select_remote_link_mode(false, linux_target, None, &older_or_equal_caps, true, false, false),
             None
         );
 
@@ -13008,7 +13057,7 @@ mod tests {
             false,
             windows_target,
             None,
-            older_or_equal_caps,
+            &older_or_equal_caps,
             false,
             false
         ));
@@ -13016,7 +13065,7 @@ mod tests {
             false,
             windows_target,
             None,
-            msvc_lld_caps,
+            &msvc_lld_caps,
             false,
             false
         ));
@@ -13024,20 +13073,20 @@ mod tests {
             true,
             windows_target,
             None,
-            msvc_lld_caps,
+            &msvc_lld_caps,
             true,
             false
         ));
         assert_eq!(
-            select_remote_link_mode(false, windows_target, None, msvc_lld_caps, true, false, false),
+            select_remote_link_mode(false, windows_target, None, &msvc_lld_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, windows_target, None, older_or_equal_caps, true, false, false),
+            select_remote_link_mode(false, windows_target, None, &older_or_equal_caps, true, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, windows_target, None, msvc_lld_caps, true, false, false),
+            select_remote_link_mode(true, windows_target, None, &msvc_lld_caps, true, false, false),
             None
         );
 
@@ -13053,7 +13102,7 @@ mod tests {
             false,
             wasm_target,
             None,
-            self_contained_caps,
+            &self_contained_caps,
             false,
             false
         ));
@@ -13061,24 +13110,24 @@ mod tests {
             false,
             wasm_target,
             client_glibc,
-            self_contained_caps,
+            &self_contained_caps,
             false,
             false
         ));
         assert_eq!(
-            select_remote_link_mode(false, wasm_target, None, self_contained_caps, false, false, false),
+            select_remote_link_mode(false, wasm_target, None, &self_contained_caps, false, false, false),
             Some(LinkMode::SelfContained)
         );
         assert_eq!(
-            select_remote_link_mode(false, wasm_target, None, older_or_equal_caps, false, false, false),
+            select_remote_link_mode(false, wasm_target, None, &older_or_equal_caps, false, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(false, wasm_target, None, self_contained_caps, false, true, false),
+            select_remote_link_mode(false, wasm_target, None, &self_contained_caps, false, true, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, wasm_target, None, self_contained_caps, false, false, false),
+            select_remote_link_mode(true, wasm_target, None, &self_contained_caps, false, false, false),
             None
         );
     }
@@ -13226,12 +13275,12 @@ mod tests {
             false,
             linux_target,
             client_glibc,
-            Some(empty_caps),
+            Some(&empty_caps),
             false,
             false
         ));
         assert_eq!(
-            select_remote_link_mode_opt(false, linux_target, client_glibc, Some(empty_caps), true, false, false),
+            select_remote_link_mode_opt(false, linux_target, client_glibc, Some(&empty_caps), true, false, false),
             None
         );
 
@@ -13260,7 +13309,7 @@ mod tests {
             None
         );
         assert_eq!(
-            select_remote_link_mode_opt(false, wasm_target, None, Some(empty_caps), false, false, false),
+            select_remote_link_mode_opt(false, wasm_target, None, Some(&empty_caps), false, false, false),
             None
         );
     }
@@ -13363,6 +13412,7 @@ mod tests {
             has_user_src_remap: false,
             debuginfo_enabled: false,
             linker_plugin_lto: false,
+            transparent_thinlto_eligible_args: false,
             extra_filename: None,
             normalized_args: Vec::new(),
         };
@@ -16021,6 +16071,7 @@ mod tests {
             has_user_src_remap: false,
             debuginfo_enabled: false,
             linker_plugin_lto: false,
+            transparent_thinlto_eligible_args: false,
             extra_filename: None,
             normalized_args: Vec::new(),
         };
@@ -16234,6 +16285,7 @@ mod tests {
             has_user_src_remap: false,
             debuginfo_enabled: false,
             linker_plugin_lto: false,
+            transparent_thinlto_eligible_args: false,
             extra_filename: None,
             normalized_args: Vec::new(),
         };

@@ -1774,6 +1774,7 @@ pub(crate) struct DirectManifestEnvCtx<'a> {
     pub(crate) clippy_env_options: Option<ClippyEnvOptions<'a>>,
     pub(crate) ws_manifest: Option<&'a WorkspaceRootManifest>,
     pub(crate) ws_extra_files: &'a [WorkspaceExtraFile],
+    pub(crate) transparent_thinlto_eligible_args: bool,
 }
 
 /// Returns `Some(real_ws_root_string)` iff `wm.host_path.parent()` is a valid strict
@@ -2193,7 +2194,7 @@ pub(crate) async fn try_remote_execute(
             is_proc_macro_crate,
             &req.target_triple,
             req.client_glibc,
-            caps,
+            &caps,
             needs_external_sysroot,
             requires_bundled_rust_lld,
         ) {
@@ -2270,7 +2271,7 @@ pub(crate) async fn try_remote_execute(
             is_proc_macro_crate,
             &req.target_triple,
             req.client_glibc,
-            caps,
+            &caps,
             initial_sysroot_bundle.is_some(),
             needs_external_sysroot,
             requires_bundled_rust_lld,
@@ -2335,10 +2336,19 @@ pub(crate) async fn try_remote_execute(
                     reason: Some("in_target_native_stubs_failed".to_string()),
                 });
             }
+            req.thinlto_mode = crate::client::remote_link::select_request_thinlto_mode(
+                config.client.transparent_thinlto,
+                manifest_env_ctx.transparent_thinlto_eligible_args,
+                selected_mode,
+                &req.target_triple,
+                &req.llvm_version,
+                Some(&caps),
+            );
         }
     }
 
     let mut reactive_retry_count: u8 = 0;
+    let mut transparent_dtlto_retry_done = false;
     'reactive: loop {
         let reject_manifest_path_env_dep =
             !preserve_manifest_env_paths && (is_test_crate || can_mount_real_manifest);
@@ -2848,6 +2858,18 @@ pub(crate) async fn try_remote_execute(
                         });
                     }
                     Some(execute_event::Event::UnavailableReason(reason)) => {
+                        if req.thinlto_mode == crate::proto::ThinLtoMode::TransparentDtlto as i32
+                            && !transparent_dtlto_retry_done
+                            && reason.to_ascii_lowercase().contains("no eligible")
+                        {
+                            tracing::debug!(
+                                %reason,
+                                "transparent DTLTO had no eligible worker; retrying once with ThinLtoMode::Default"
+                            );
+                            req.thinlto_mode = crate::proto::ThinLtoMode::Default as i32;
+                            transparent_dtlto_retry_done = true;
+                            continue 'reactive;
+                        }
                         tracing::warn!(%reason, "coordinator unavailable for job");
                         return Ok(RemoteExecuteOutcome::Fallback {
                             disable_shardable_fallback: preserve_manifest_env_paths

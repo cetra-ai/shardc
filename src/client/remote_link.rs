@@ -252,7 +252,7 @@ pub(crate) fn is_remote_link_target_eligible(
 
 fn is_native_worker_glibc_compatible(
     client_glibc: Option<GlibcVersion>,
-    caps: ClusterCapabilities,
+    caps: &ClusterCapabilities,
 ) -> bool {
     let Some(cg) = client_glibc else {
         return false;
@@ -266,7 +266,7 @@ pub(crate) fn should_prepare_base_sysroot(
     is_proc_macro: bool,
     target_triple: &str,
     client_glibc: Option<GlibcVersion>,
-    caps: ClusterCapabilities,
+    caps: &ClusterCapabilities,
     requires_virtual_sysroot: bool,
     requires_bundled_rust_lld: bool,
 ) -> bool {
@@ -304,7 +304,7 @@ pub(crate) fn select_remote_link_mode(
     is_proc_macro: bool,
     target_triple: &str,
     client_glibc: Option<GlibcVersion>,
-    caps: ClusterCapabilities,
+    caps: &ClusterCapabilities,
     has_base_sysroot: bool,
     requires_virtual_sysroot: bool,
     requires_bundled_rust_lld: bool,
@@ -360,7 +360,7 @@ pub(crate) fn should_prepare_base_sysroot_opt(
     is_proc_macro: bool,
     target_triple: &str,
     client_glibc: Option<GlibcVersion>,
-    caps: Option<ClusterCapabilities>,
+    caps: Option<&ClusterCapabilities>,
     requires_virtual_sysroot: bool,
     requires_bundled_rust_lld: bool,
 ) -> bool {
@@ -395,7 +395,7 @@ pub(crate) fn select_remote_link_mode_opt(
     is_proc_macro: bool,
     target_triple: &str,
     client_glibc: Option<GlibcVersion>,
-    caps: Option<ClusterCapabilities>,
+    caps: Option<&ClusterCapabilities>,
     has_base_sysroot: bool,
     requires_virtual_sysroot: bool,
     requires_bundled_rust_lld: bool,
@@ -684,11 +684,36 @@ pub(crate) async fn build_augmented_sysroot_direct(
     Ok(res)
 }
 
+pub(crate) fn select_request_thinlto_mode(
+    transparent_thinlto_enabled: bool,
+    transparent_thinlto_eligible_args: bool,
+    selected_link_mode: Option<LinkMode>,
+    target_triple: &str,
+    llvm_version: &str,
+    caps: Option<&ClusterCapabilities>,
+) -> i32 {
+    if !transparent_thinlto_enabled
+        || !transparent_thinlto_eligible_args
+        || selected_link_mode != Some(LinkMode::ClientVirtualSysroot)
+        || !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&target_triple)
+    {
+        return crate::proto::ThinLtoMode::Default as i32;
+    }
+    let llvm_major = crate::dtlto_validate::parse_llvm_major(llvm_version);
+    if llvm_major >= 22
+        && caps.is_some_and(|c| c.supports_transparent_dtlto_for(llvm_major, target_triple))
+    {
+        crate::proto::ThinLtoMode::TransparentDtlto as i32
+    } else {
+        crate::proto::ThinLtoMode::Default as i32
+    }
+}
+
 /// Parameter bundle for daemon-assisted remote-link sysroot preparation and reactive upgrade
 /// (keeps helper arity <= 5 under `clippy::too_many_arguments`).
 pub(crate) struct DaemonSysrootRequest<'a> {
     pub(crate) daemon: &'a DaemonClient,
-    pub(crate) caps: Option<ClusterCapabilities>,
+    pub(crate) caps: Option<&'a ClusterCapabilities>,
     pub(crate) client_glibc: Option<GlibcVersion>,
     pub(crate) is_proc_macro_crate: bool,
     pub(crate) target_triple: &'a str,
@@ -957,7 +982,7 @@ mod tests {
             false,
             linux_target,
             client_glibc,
-            bundled_caps,
+            &bundled_caps,
             false,
             true,
         ));
@@ -965,7 +990,7 @@ mod tests {
             false,
             linux_target,
             client_glibc,
-            sysroot_lld_only_caps,
+            &sysroot_lld_only_caps,
             false,
             true,
         ));
@@ -973,17 +998,17 @@ mod tests {
             false,
             linux_target,
             client_glibc,
-            native_only_caps,
+            &native_only_caps,
             false,
             true,
         ));
 
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, bundled_caps, true, false, true),
+            select_remote_link_mode(false, linux_target, client_glibc, &bundled_caps, true, false, true),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, bundled_caps, false, false, true),
+            select_remote_link_mode(false, linux_target, client_glibc, &bundled_caps, false, false, true),
             None
         );
         assert_eq!(
@@ -991,7 +1016,7 @@ mod tests {
                 false,
                 linux_target,
                 client_glibc,
-                sysroot_lld_only_caps,
+                &sysroot_lld_only_caps,
                 true,
                 false,
                 true,
@@ -1003,7 +1028,7 @@ mod tests {
                 false,
                 linux_target,
                 client_glibc,
-                native_only_caps,
+                &native_only_caps,
                 true,
                 false,
                 true,

@@ -1107,6 +1107,10 @@ pub enum DaemonResponse {
         #[serde(default)]
         has_dtlto_clang_backend_worker: bool,
         #[serde(default)]
+        dtlto_leader_targets: Vec<(u32, String)>,
+        #[serde(default)]
+        dtlto_peer_targets: Vec<(u32, String)>,
+        #[serde(default)]
         probe_unavailable: bool,
     },
     ClusterStatusInvalidated,
@@ -1748,7 +1752,7 @@ const CLUSTER_HOSTS_STALE_GRACE: Duration = Duration::from_secs(60);
 const CLUSTER_HOSTS_PROBE_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 const CLUSTER_HOSTS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClusterCapabilities {
     pub has_tree_bundle_worker: bool,
     pub supports_crates_io_fetch: bool,
@@ -1771,6 +1775,8 @@ pub struct ClusterCapabilities {
     pub has_bundled_rust_lld_worker: bool,
     pub has_dtlto_leader_worker: bool,
     pub has_dtlto_clang_backend_worker: bool,
+    pub dtlto_leader_targets: Vec<(u32, String)>,
+    pub dtlto_peer_targets: Vec<(u32, String)>,
 }
 
 impl ClusterCapabilities {
@@ -1863,6 +1869,42 @@ impl ClusterCapabilities {
                 .iter()
                 .any(|b| b.llvm_major >= 22 && !b.supported_targets.is_empty())
         });
+        let mut leader_targets = std::collections::BTreeSet::new();
+        let mut peer_targets = std::collections::BTreeSet::new();
+        for w in &status.workers {
+            let sandbox_ok = w.sandbox_mode.is_empty()
+                || w.sandbox_mode == crate::config::SANDBOX_MODE_LINUX_NS;
+            if w.supports_tree_bundles {
+                for tc in &w.toolchains {
+                    if tc.supports_dtlto_leader && tc.supports_bundled_rust_lld {
+                        let llvm_major =
+                            crate::dtlto_validate::parse_llvm_major(&tc.llvm_version);
+                        if llvm_major >= 22 {
+                            for target in &tc.target_triples {
+                                if crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS
+                                    .contains(&target.as_str())
+                                {
+                                    leader_targets.insert((llvm_major, target.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if sandbox_ok {
+                for b in &w.dtlto_clang_backends {
+                    if b.llvm_major >= 22 {
+                        for target in &b.supported_targets {
+                            if crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS
+                                .contains(&target.as_str())
+                            {
+                                peer_targets.insert((b.llvm_major, target.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Self {
             has_tree_bundle_worker,
             supports_crates_io_fetch: status.supports_crates_io_fetch,
@@ -1885,7 +1927,21 @@ impl ClusterCapabilities {
             has_bundled_rust_lld_worker,
             has_dtlto_leader_worker,
             has_dtlto_clang_backend_worker,
+            dtlto_leader_targets: leader_targets.into_iter().collect(),
+            dtlto_peer_targets: peer_targets.into_iter().collect(),
         }
+    }
+
+    pub fn supports_transparent_dtlto_for(&self, llvm_major: u32, target_triple: &str) -> bool {
+        llvm_major >= 22
+            && self
+                .dtlto_leader_targets
+                .iter()
+                .any(|(m, t)| *m == llvm_major && t == target_triple)
+            && self
+                .dtlto_peer_targets
+                .iter()
+                .any(|(m, t)| *m == llvm_major && t == target_triple)
     }
 }
 
@@ -2021,6 +2077,7 @@ impl ClusterHostSnapshot {
         let require_cranelift = crate::action_key::request_requires_cranelift(req);
         let require_clippy = crate::action_key::request_requires_clippy(req);
         let require_rustdoc = crate::action_key::request_requires_rustdoc(req);
+        let require_dtlto_leader = crate::action_key::request_requires_dtlto_leader(req);
         let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
 
         self.workers
@@ -2057,6 +2114,12 @@ impl ClusterHostSnapshot {
                     return false;
                 }
                 if needs_glibc && !glibc_at_least(w.glibc_version.as_ref(), effective_min_glibc) {
+                    return false;
+                }
+                if require_dtlto_leader
+                    && !w.sandbox_mode.is_empty()
+                    && w.sandbox_mode != crate::config::SANDBOX_MODE_LINUX_NS
+                {
                     return false;
                 }
                 match parsed_link_mode {
@@ -2100,7 +2163,12 @@ impl ClusterHostSnapshot {
                         && (parsed_link_mode != crate::proto::LinkMode::WorkerNativeLibc
                             || tc.host_triple == req.target_triple)
                         && (parsed_link_mode != crate::proto::LinkMode::ClientVirtualSysroot
-                            || if require_darwin_lld {
+                            || if require_dtlto_leader {
+                                crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS
+                                    .contains(&req.target_triple.as_str())
+                                    && tc.supports_dtlto_leader
+                                    && tc.supports_bundled_rust_lld
+                            } else if require_darwin_lld {
                                 tc.supports_darwin_lld_linking && !require_bundled_rust_lld
                             } else if require_msvc_lld {
                                 tc.supports_msvc_lld_linking && !require_bundled_rust_lld
@@ -7557,7 +7625,7 @@ async fn handle_connection_with_guard(
                 .resolve_cluster_host_snapshot(&coordinator_url)
                 .await
             {
-                Some(snap) => (snap.capabilities, false),
+                Some(snap) => (snap.capabilities.clone(), false),
                 None => (ClusterCapabilities::default(), true),
             };
             write_json_frame(
@@ -7584,6 +7652,8 @@ async fn handle_connection_with_guard(
                     has_bundled_rust_lld_worker: caps.has_bundled_rust_lld_worker,
                     has_dtlto_leader_worker: caps.has_dtlto_leader_worker,
                     has_dtlto_clang_backend_worker: caps.has_dtlto_clang_backend_worker,
+                    dtlto_leader_targets: caps.dtlto_leader_targets,
+                    dtlto_peer_targets: caps.dtlto_peer_targets,
                     probe_unavailable,
                 },
             )
@@ -18301,6 +18371,8 @@ impl DaemonClient {
                 has_bundled_rust_lld_worker,
                 has_dtlto_leader_worker,
                 has_dtlto_clang_backend_worker,
+                dtlto_leader_targets,
+                dtlto_peer_targets,
                 probe_unavailable,
             } => Ok(if probe_unavailable {
                 None
@@ -18327,6 +18399,8 @@ impl DaemonClient {
                     has_bundled_rust_lld_worker,
                     has_dtlto_leader_worker,
                     has_dtlto_clang_backend_worker,
+                    dtlto_leader_targets,
+                    dtlto_peer_targets,
                 })
             }),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
@@ -23631,6 +23705,8 @@ esac
                 has_bundled_rust_lld_worker: false,
                 has_dtlto_leader_worker: false,
                 has_dtlto_clang_backend_worker: false,
+                dtlto_leader_targets: Vec::new(),
+                dtlto_peer_targets: Vec::new(),
             }
         );
         assert!(client.has_tree_bundle_worker(&coord_url).await.unwrap());
@@ -23668,6 +23744,8 @@ esac
                 has_bundled_rust_lld_worker: false,
                 has_dtlto_leader_worker: false,
                 has_dtlto_clang_backend_worker: false,
+                dtlto_leader_targets: Vec::new(),
+                dtlto_peer_targets: Vec::new(),
             }
         );
         assert!(!client.has_tree_bundle_worker(&coord_url).await.unwrap());
@@ -26735,6 +26813,8 @@ esac
                 has_bundled_rust_lld_worker: false,
                 has_dtlto_leader_worker: false,
                 has_dtlto_clang_backend_worker: false,
+                dtlto_leader_targets: Vec::new(),
+                dtlto_peer_targets: Vec::new(),
             }
         );
 
@@ -26870,6 +26950,8 @@ esac
                 has_bundled_rust_lld_worker: false,
                 has_dtlto_leader_worker: false,
                 has_dtlto_clang_backend_worker: false,
+                dtlto_leader_targets: Vec::new(),
+                dtlto_peer_targets: Vec::new(),
             }
         );
 
@@ -27018,6 +27100,8 @@ esac
                 has_bundled_rust_lld_worker: false,
                 has_dtlto_leader_worker: false,
                 has_dtlto_clang_backend_worker: false,
+                dtlto_leader_targets: Vec::new(),
+                dtlto_peer_targets: Vec::new(),
             }
         );
 
@@ -27052,6 +27136,8 @@ esac
                 has_bundled_rust_lld_worker: false,
                 has_dtlto_leader_worker: false,
                 has_dtlto_clang_backend_worker: false,
+                dtlto_leader_targets: Vec::new(),
+                dtlto_peer_targets: Vec::new(),
             }
         );
 
@@ -27505,6 +27591,8 @@ esac
             has_bundled_rust_lld_worker: active_caps.has_bundled_rust_lld_worker,
             has_dtlto_leader_worker: active_caps.has_dtlto_leader_worker,
             has_dtlto_clang_backend_worker: active_caps.has_dtlto_clang_backend_worker,
+            dtlto_leader_targets: active_caps.dtlto_leader_targets.clone(),
+            dtlto_peer_targets: active_caps.dtlto_peer_targets.clone(),
             probe_unavailable: false,
         };
         let encoded = serde_json::to_vec(&resp).unwrap();
@@ -27513,11 +27601,21 @@ esac
                 has_bundled_rust_lld_worker,
                 has_dtlto_leader_worker,
                 has_dtlto_clang_backend_worker,
+                dtlto_leader_targets,
+                dtlto_peer_targets,
                 ..
             } => {
                 assert!(has_bundled_rust_lld_worker);
                 assert!(has_dtlto_leader_worker);
                 assert!(has_dtlto_clang_backend_worker);
+                assert_eq!(
+                    dtlto_leader_targets,
+                    vec![(23, "x86_64-unknown-linux-gnu".to_string())]
+                );
+                assert_eq!(
+                    dtlto_peer_targets,
+                    vec![(22, "x86_64-unknown-linux-gnu".to_string())]
+                );
             }
             other => panic!("unexpected response: {other:?}"),
         }
@@ -27561,6 +27659,372 @@ esac
         assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(6.0));
         req.normalized_args = vec!["-C".to_string(), "linker-plugin-lto".to_string()];
         assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(2.5));
+    }
+
+    #[test]
+    fn cluster_capabilities_matches_exact_llvm_major_and_target_triple() {
+        use crate::proto::{DtltoClangBackend, ToolchainInfo, WorkerSummary};
+
+        let make_tc = |llvm_version: &str,
+                       target_triples: Vec<&str>,
+                       supports_bundled_rust_lld: bool,
+                       supports_dtlto_leader: bool| ToolchainInfo {
+            rustc_release: "1.99.1".to_string(),
+            commit_hash: "deadbeef".to_string(),
+            commit_date: "2026-11-01".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: llvm_version.to_string(),
+            target_triples: target_triples.into_iter().map(str::to_string).collect(),
+            cgu_sharding_supported: true,
+            supports_sysroot_lld_linking: true,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
+            clippy_supported: false,
+            rustdoc_supported: false,
+            supports_bundled_rust_lld,
+            supports_dtlto_leader,
+        };
+
+        let make_worker = |id: &str,
+                           sandbox_mode: &str,
+                           supports_tree_bundles: bool,
+                           toolchains: Vec<ToolchainInfo>,
+                           dtlto_clang_backends: Vec<DtltoClangBackend>| WorkerSummary {
+            worker_id: id.to_string(),
+            cpu_cores: 8,
+            max_concurrent_jobs: 8,
+            active_jobs: 0,
+            toolchains,
+            glibc_version: Some(GlibcVersion {
+                major: 2,
+                minor: 35,
+            }),
+            speed_score: 1.0,
+            auto_install_toolchains: false,
+            last_heartbeat_ms_ago: 0,
+            rtt_ms: 1.0,
+            supports_tree_bundles,
+            supports_native_linking: true,
+            supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
+            supports_workspace_layout: false,
+            supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
+            supports_ws_extra_files: false,
+            clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
+            sandbox_mode: sandbox_mode.to_string(),
+            dtlto_clang_backends,
+        };
+
+        let base_status = ClusterStatus {
+            workers: Vec::new(),
+            cluster_cores: 8,
+            total_active_jobs: 0,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+            supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
+            supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
+            latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
+        };
+
+        // Leader has LLVM 22 + x86_64-unknown-linux-gnu; peers have:
+        // - w-peer-wrong-llvm: linux-ns, LLVM 23 x86_64 (wrong LLVM major for 22)
+        // - w-peer-wrong-arch: linux-ns, LLVM 22 aarch64 (wrong target)
+        // - w-peer-none-sandbox: sandbox_mode="none", LLVM 22 x86_64 (must be rejected!)
+        let mismatched_status = ClusterStatus {
+            workers: vec![
+                make_worker(
+                    "w-leader-22",
+                    "linux-ns",
+                    true,
+                    vec![make_tc(
+                        "22.1.0",
+                        vec!["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"],
+                        true,
+                        true,
+                    )],
+                    Vec::new(),
+                ),
+                make_worker(
+                    "w-peer-wrong-llvm",
+                    "linux-ns",
+                    false,
+                    Vec::new(),
+                    vec![DtltoClangBackend {
+                        llvm_major: 23,
+                        supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                    }],
+                ),
+                make_worker(
+                    "w-peer-wrong-arch",
+                    "linux-ns",
+                    false,
+                    Vec::new(),
+                    vec![DtltoClangBackend {
+                        llvm_major: 22,
+                        supported_targets: vec!["aarch64-unknown-linux-gnu".to_string()],
+                    }],
+                ),
+                make_worker(
+                    "w-peer-none-sandbox",
+                    "none",
+                    false,
+                    Vec::new(),
+                    vec![DtltoClangBackend {
+                        llvm_major: 22,
+                        supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                    }],
+                ),
+            ],
+            ..base_status.clone()
+        };
+        let mismatched_caps = ClusterCapabilities::from_status(&mismatched_status);
+        assert_eq!(
+            mismatched_caps.dtlto_leader_targets,
+            vec![(22, "x86_64-unknown-linux-gnu".to_string())]
+        );
+        assert_eq!(
+            mismatched_caps.dtlto_peer_targets,
+            vec![
+                (22, "aarch64-unknown-linux-gnu".to_string()),
+                (23, "x86_64-unknown-linux-gnu".to_string()),
+            ]
+        );
+        assert!(!mismatched_caps.supports_transparent_dtlto_for(22, "x86_64-unknown-linux-gnu"));
+        assert!(!mismatched_caps.supports_transparent_dtlto_for(23, "x86_64-unknown-linux-gnu"));
+        assert!(!mismatched_caps.supports_transparent_dtlto_for(22, "aarch64-unknown-linux-gnu"));
+
+        // Matching (22, x86_64-unknown-linux-gnu) peer (including anonymized empty sandbox_mode) succeeds.
+        let matched_status = ClusterStatus {
+            workers: vec![
+                make_worker(
+                    "w-leader-22",
+                    "linux-ns",
+                    true,
+                    vec![make_tc("22.1.0", vec!["x86_64-unknown-linux-gnu"], true, true)],
+                    Vec::new(),
+                ),
+                make_worker(
+                    "w-peer-22-anon",
+                    "",
+                    false,
+                    Vec::new(),
+                    vec![DtltoClangBackend {
+                        llvm_major: 22,
+                        supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                    }],
+                ),
+            ],
+            ..base_status
+        };
+        let matched_caps = ClusterCapabilities::from_status(&matched_status);
+        assert!(matched_caps.supports_transparent_dtlto_for(22, "x86_64-unknown-linux-gnu"));
+        assert!(!matched_caps.supports_transparent_dtlto_for(21, "x86_64-unknown-linux-gnu"));
+
+        // Round-trip through DaemonResponse::TreeBundleWorker.
+        let wire = DaemonResponse::TreeBundleWorker {
+            supported: matched_caps.has_tree_bundle_worker,
+            supports_crates_io_fetch: matched_caps.supports_crates_io_fetch,
+            has_native_linking_worker: matched_caps.has_native_linking_worker,
+            has_sysroot_lld_worker: matched_caps.has_sysroot_lld_worker,
+            has_darwin_lld_worker: matched_caps.has_darwin_lld_worker,
+            has_msvc_lld_worker: matched_caps.has_msvc_lld_worker,
+            has_darwin_dsymutil_worker: matched_caps.has_darwin_dsymutil_worker,
+            min_native_linking_glibc: matched_caps.min_native_linking_glibc,
+            has_manifest_dir_mount_worker: matched_caps.has_manifest_dir_mount_worker,
+            has_out_dir_mount_worker: matched_caps.has_out_dir_mount_worker,
+            has_workspace_layout_worker: matched_caps.has_workspace_layout_worker,
+            has_ws_manifest_worker: matched_caps.has_ws_manifest_worker,
+            has_ws_extra_files_worker: matched_caps.has_ws_extra_files_worker,
+            has_real_ws_manifest_worker: matched_caps.has_real_ws_manifest_worker,
+            has_self_contained_linking_worker: matched_caps.has_self_contained_linking_worker,
+            has_clippy_worker: matched_caps.has_clippy_worker,
+            has_rustdoc_worker: matched_caps.has_rustdoc_worker,
+            has_auto_install_worker: matched_caps.has_auto_install_worker,
+            has_bundled_rust_lld_worker: matched_caps.has_bundled_rust_lld_worker,
+            has_dtlto_leader_worker: matched_caps.has_dtlto_leader_worker,
+            has_dtlto_clang_backend_worker: matched_caps.has_dtlto_clang_backend_worker,
+            dtlto_leader_targets: matched_caps.dtlto_leader_targets.clone(),
+            dtlto_peer_targets: matched_caps.dtlto_peer_targets.clone(),
+            probe_unavailable: false,
+        };
+        let encoded = serde_json::to_vec(&wire).unwrap();
+        match serde_json::from_slice::<DaemonResponse>(&encoded).unwrap() {
+            DaemonResponse::TreeBundleWorker {
+                dtlto_leader_targets,
+                dtlto_peer_targets,
+                ..
+            } => {
+                assert_eq!(
+                    dtlto_leader_targets,
+                    vec![(22, "x86_64-unknown-linux-gnu".to_string())]
+                );
+                assert_eq!(
+                    dtlto_peer_targets,
+                    vec![(22, "x86_64-unknown-linux-gnu".to_string())]
+                );
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // Legacy JSON without new DTLTO target fields still deserializes cleanly via #[serde(default)].
+        let legacy_json = br#"{"TreeBundleWorker":{"supported":true}}"#;
+        match serde_json::from_slice::<DaemonResponse>(legacy_json).unwrap() {
+            DaemonResponse::TreeBundleWorker {
+                supported,
+                dtlto_leader_targets,
+                dtlto_peer_targets,
+                ..
+            } => {
+                assert!(supported);
+                assert!(dtlto_leader_targets.is_empty());
+                assert!(dtlto_peer_targets.is_empty());
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn best_eligible_worker_speed_requires_dtlto_leader_for_transparent_dtlto() {
+        use crate::proto::{DriverKind, LinkMode, RustdocMergeMode, ThinLtoMode, ToolchainInfo, WorkerSummary};
+
+        let make_tc = |supports_bundled_rust_lld: bool, supports_dtlto_leader: bool| ToolchainInfo {
+            rustc_release: "1.99.1".to_string(),
+            commit_hash: "deadbeef".to_string(),
+            commit_date: "2026-11-01".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "22.1.0".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: true,
+            supports_sysroot_lld_linking: true,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
+            clippy_supported: false,
+            rustdoc_supported: false,
+            supports_bundled_rust_lld,
+            supports_dtlto_leader,
+        };
+
+        let make_worker = |id: &str, speed: f64, sandbox_mode: &str, tc: ToolchainInfo| WorkerSummary {
+            worker_id: id.to_string(),
+            cpu_cores: 8,
+            max_concurrent_jobs: 8,
+            active_jobs: 0,
+            toolchains: vec![tc],
+            glibc_version: Some(GlibcVersion {
+                major: 2,
+                minor: 35,
+            }),
+            speed_score: speed,
+            auto_install_toolchains: false,
+            last_heartbeat_ms_ago: 0,
+            rtt_ms: 1.0,
+            supports_tree_bundles: true,
+            supports_native_linking: true,
+            supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
+            supports_workspace_layout: false,
+            supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
+            supports_ws_extra_files: false,
+            clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
+            sandbox_mode: sandbox_mode.to_string(),
+            dtlto_clang_backends: Vec::new(),
+        };
+
+        let status = ClusterStatus {
+            workers: vec![
+                // Faster worker has bundled rust-lld but NOT supports_dtlto_leader -> excluded.
+                make_worker("w-fast-no-leader", 9.0, "linux-ns", make_tc(true, false)),
+                // Medium worker has supports_dtlto_leader=true in "none" sandbox -> excluded.
+                make_worker("w-none-sandbox", 7.0, "none", make_tc(true, true)),
+                // Slower worker has linux-ns + supports_dtlto_leader + supports_bundled_rust_lld -> selected.
+                make_worker("w-dtlto-leader", 3.5, "linux-ns", make_tc(true, true)),
+            ],
+            cluster_cores: 24,
+            total_active_jobs: 0,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+            supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
+            supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
+            latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
+        };
+        let snap = ClusterHostSnapshot::from_status(&status);
+
+        let mut req = ExecuteRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            rustc_release: "1.99.1".to_string(),
+            rustc_commit_hash: "deadbeef".to_string(),
+            rustc_commit_date: "2026-11-01".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "22.1.0".to_string(),
+            normalized_args: vec!["-C".to_string(), "lto=thin".to_string()],
+            normalized_env: Vec::new(),
+            input_manifest: Vec::new(),
+            no_cache: false,
+            client_glibc: None,
+            local_idle_slots: 0,
+            rustup_toolchain_hint: None,
+            local_speed_score: 0.0,
+            inline_inputs: Vec::new(),
+            estimated_duration_ms: 0,
+            allow_cgu_sharding: false,
+            crates_io_hints: Vec::new(),
+            omit_output_blobs: false,
+            session_id: String::new(),
+            prefer_remote_queue: false,
+            link_mode: LinkMode::ClientVirtualSysroot as i32,
+            min_worker_glibc: None,
+            max_worker_glibc: None,
+            source_bytes: 0,
+            is_workspace_crate: true,
+            parallel_frontend_threads: 0,
+            driver_kind: DriverKind::Rustc as i32,
+            rustdoc_merge_mode: RustdocMergeMode::RustdocMergeDefault as i32,
+            real_ws_manifest_root: String::new(),
+            thinlto_mode: ThinLtoMode::TransparentDtlto as i32,
+        };
+
+        assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(3.5));
+
+        // With ThinLtoMode::Default, the faster non-leader worker is eligible again.
+        req.thinlto_mode = ThinLtoMode::Default as i32;
+        assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(9.0));
     }
 
     #[test]
