@@ -645,10 +645,12 @@ mod linux_ops {
                             p,
                         )
                 });
-            let dtlto_clang_backends = crate::worker::clang::discover_dtlto_clang_backends()
-                .into_iter()
-                .map(|d| d.info)
-                .collect();
+            let dtlto_clang_backends: Vec<crate::proto::DtltoClangBackend> =
+                crate::worker::clang::discover_dtlto_clang_backends()
+                    .into_iter()
+                    .map(|d| d.info)
+                    .collect();
+            let supports_dtlto_peer = !dtlto_clang_backends.is_empty();
 
             Ok(GuestCapabilities {
                 host_triple,
@@ -666,8 +668,8 @@ mod linux_ops {
                 supports_msvc_lld,
                 supports_ws_extra_files: true,
                 dtlto_clang_backends,
-                supports_dtlto_leader: false,
-                supports_dtlto_peer: false,
+                supports_dtlto_leader: true,
+                supports_dtlto_peer,
             })
         }
 
@@ -1379,7 +1381,7 @@ mod tests {
                 supports_msvc_lld: false,
                 supports_ws_extra_files: false,
                 dtlto_clang_backends: Vec::new(),
-                supports_dtlto_leader: false,
+                supports_dtlto_leader: true,
                 supports_dtlto_peer: false,
             })
         }
@@ -1621,6 +1623,8 @@ mod tests {
                 assert_eq!(caps.host_triple, "x86_64-unknown-linux-gnu");
                 assert!(caps.supports_gnu_lld);
                 assert!(!caps.supports_darwin_lld);
+                assert!(caps.supports_dtlto_leader);
+                assert!(!caps.supports_dtlto_peer);
             }
             other => panic!("expected ProbeCapabilitiesAck, got {other:?}"),
         }
@@ -1677,5 +1681,14 @@ mod tests {
             msg.contains("kvm-microvm"),
             "expected explicit kvm-microvm rejection error, got: {msg}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_capabilities_reports_dtlto_leader_and_peer_flags() {
+        let ops = RealGuestInitOps { no_sys_setup: true };
+        let caps = ops.probe_capabilities().unwrap();
+        assert!(caps.supports_dtlto_leader);
+        assert_eq!(caps.supports_dtlto_peer, !caps.dtlto_clang_backends.is_empty());
     }
 }

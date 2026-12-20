@@ -1,9 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use prost::Message as _;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex as TokioMutex, OnceCell, mpsc, oneshot};
 
@@ -14,18 +15,24 @@ use crate::coordinator::validate::{
 use crate::guest_proto::{
     BitcodeCguJobDone, BitcodeCguObjectChunk, ClangJobDone, ClangObjectChunk,
     DEFAULT_GUEST_BLOB_CHUNK_BYTES, DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES, DataRequest, DataResponse,
-    DtltoBackendJobDone, GUEST_SCRATCH_MOUNT_DIR, GUEST_TOOLCHAIN_MOUNT_BASE, GUEST_TOOLCHAIN_SLOT_COUNT,
-    GuestListenAddr, GuestListener, GuestRustDriver, MAX_BITCODE_IN_MEMORY_BYTES,
-    MAX_GUEST_ERROR_REASON_BYTES, MAX_PENDING_CHUNK_STREAMS, MAX_QUERY_BLOBS_PER_REQUEST,
-    QueryPresentBlobsResponse, RunBitcodeCguInputChunk, RunBitcodeCguJobRequest,
-    RunClangJobRequest, RunRustcJobRequest, RustcBitcodeCguEmitChunk, RustcBitcodeCguEmitHeader,
-    RustcBitcodeCguResultChunk, RustcBitcodeCguResultHeader, RustcJobDone, RustcOutcomeKind,
+    DtltoBackendJobDone, DtltoBackendObjectChunk, GUEST_SCRATCH_MOUNT_DIR,
+    GUEST_TOOLCHAIN_MOUNT_BASE, GUEST_TOOLCHAIN_SLOT_COUNT, GuestListenAddr, GuestListener,
+    GuestRustDriver, MAX_BITCODE_IN_MEMORY_BYTES, MAX_GUEST_ERROR_REASON_BYTES,
+    MAX_PENDING_CHUNK_STREAMS, MAX_QUERY_BLOBS_PER_REQUEST, QueryPresentBlobsResponse,
+    RunBitcodeCguInputChunk, RunBitcodeCguJobRequest, RunClangJobRequest,
+    RunDtltoBackendJobRequest, RunRustcJobRequest, RustcBitcodeCguEmitChunk,
+    RustcBitcodeCguEmitHeader, RustcBitcodeCguResultChunk, RustcBitcodeCguResultHeader,
+    RustcDtltoBatchCancel, RustcDtltoBatchInputsReady, RustcDtltoBatchSubmitChunk,
+    RustcDtltoBatchSubmitHeader, RustcDtltoBlobChunk, RustcDtltoBlobHeader,
+    RustcDtltoResultChunk, RustcDtltoResultHeader, RustcJobDone, RustcOutcomeKind,
     RustcOutputChunk, RustcOutputHeader, RustcPipelinedMetadataChunk,
-    RustcPipelinedMetadataHeader, RustcSlotBoostRequest, RustcSlotRelease, RustcStdioChunk,
-    StageBlobAck, StreamError, data_request, data_response, read_frame, write_frame,
+    RustcPipelinedMetadataHeader, RustcSlotBoostRequest, RustcSlotPark, RustcSlotRelease,
+    RustcSlotResumeRequest, RustcStdioChunk, StageBlobAck, StreamError, data_request,
+    data_response, read_frame, write_frame,
 };
 use crate::proto::{
     BitcodeCguEmit, BitcodeCguResult, GlibcVersion, LinkMode, MAX_INLINE_OUTPUT_FILE_BYTES,
+    ThinLtoMode,
 };
 use crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES;
 use crate::worker::bitcode::{
@@ -33,11 +40,17 @@ use crate::worker::bitcode::{
     compile_bc_to_obj_in_sandbox, decompress_bitcode_inline, find_llvm_lib_path_for_toolchain,
     is_llvm_bitcode_bytes, validate_bitcode_cgu_id,
 };
-use crate::worker::bwrap::{WorkerSandboxMode, run_bwrap_clang_compile_with_cgroup};
+use crate::worker::bwrap::{
+    BwrapDtltoError, WorkerSandboxMode, run_bwrap_clang_compile_with_cgroup,
+    run_bwrap_dtlto_compile_with_cgroup,
+};
 use crate::worker::cgroup::{CgroupCpuController, CgroupResourcePolicy};
-use crate::worker::clang::{discover_clang, run_direct_clang_compile};
+use crate::worker::clang::{
+    DiscoveredDtltoClang, discover_clang, discover_dtlto_clang_backends, run_direct_clang_compile,
+};
 use crate::worker::executor::{
-    BitcodeShardExecutionConfig, ExecutionContext, ExecutionOutcome, Executor, LocalProcessExecutor,
+    BitcodeShardExecutionConfig, ConfinedHostFile, DtltoBatchExecutionOutcome, DtltoHostBridge,
+    DtltoLinkLeaderConfig, ExecutionContext, ExecutionOutcome, Executor, LocalProcessExecutor,
     MAX_PIPELINED_RMETA_BYTES, OutputUploadEntry, OutputUploadPayload, OutputUploader,
     PipelinedMetadataEmit, SlotControlMsg, SysrootLldConfig,
 };
@@ -108,9 +121,28 @@ enum PendingBitcodeInput {
 
 enum RustcInboundEvent {
     SlotBoostGrant(u32),
+    SlotParkAck(bool),
+    SlotResumeGrant(u32),
     BitcodeResultHeader(RustcBitcodeCguResultHeader),
     BitcodeResultChunk(RustcBitcodeCguResultChunk),
     BitcodeResultsClosed,
+    DtltoRequestBlobs(crate::proto::ThinLtoRequestBlobs),
+    DtltoResultHeader(RustcDtltoResultHeader),
+    DtltoResultChunk(RustcDtltoResultChunk),
+}
+
+enum DtltoInboundEvent {
+    RequestBlobs(crate::proto::ThinLtoRequestBlobs),
+    ResultHeader(RustcDtltoResultHeader),
+    ResultChunk(RustcDtltoResultChunk),
+}
+
+#[derive(Default)]
+struct SlotPendingReplies {
+    closed: bool,
+    boost: Option<oneshot::Sender<u32>>,
+    park: Option<oneshot::Sender<bool>>,
+    resume: Option<oneshot::Sender<u32>>,
 }
 
 struct MapRemoveGuard<V> {
@@ -135,6 +167,7 @@ struct WorkerSharedState {
     clang_bin_cell: Arc<OnceCell<Option<PathBuf>>>,
     dsymutil_bin_cell: Arc<OnceCell<Option<PathBuf>>>,
     llvm_ar_bin_cell: Arc<OnceCell<Option<PathBuf>>>,
+    dtlto_clangs_cell: Arc<OnceCell<Vec<DiscoveredDtltoClang>>>,
 }
 
 impl WorkerSharedState {
@@ -155,6 +188,12 @@ impl WorkerSharedState {
 }
 
 async fn recv_cancel(cancel_rx: oneshot::Receiver<()>) {
+    if cancel_rx.await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn recv_cancel_ref(cancel_rx: &mut oneshot::Receiver<()>) {
     if cancel_rx.await.is_err() {
         std::future::pending::<()>().await;
     }
@@ -255,6 +294,30 @@ async fn send_bitcode_error(
             obj_digest: String::new(),
             obj_raw_size: 0,
             duration_ms,
+        }),
+    )
+    .await;
+}
+
+async fn send_dtlto_backend_error(
+    resp_tx: &mpsc::Sender<DataResponse>,
+    stream_id: u64,
+    reason: &str,
+    oom_killed: bool,
+    oom_limit_bytes: u64,
+    duration_ms: u64,
+) {
+    let _ = send_resp(
+        resp_tx,
+        stream_id,
+        data_response::Payload::DtltoBackendJobDone(DtltoBackendJobDone {
+            ok: false,
+            obj_digest: String::new(),
+            obj_raw_size: 0,
+            error: truncate_error(reason),
+            duration_ms,
+            oom_killed,
+            oom_limit_bytes,
         }),
     )
     .await;
@@ -601,6 +664,649 @@ fn resolve_toolchain_sysroot(
     Ok(cfg.toolchain_mount_base.join(format!("tc{slot}")))
 }
 
+async fn resolve_dtlto_clangs(state: &WorkerSharedState) -> &[DiscoveredDtltoClang] {
+    state
+        .dtlto_clangs_cell
+        .get_or_init(|| async {
+            tokio::task::spawn_blocking(discover_dtlto_clang_backends)
+                .await
+                .unwrap_or_default()
+        })
+        .await
+}
+
+async fn resolve_dtlto_clang_bin(
+    state: &WorkerSharedState,
+    llvm_major: u32,
+    target_triple: &str,
+) -> Option<PathBuf> {
+    resolve_dtlto_clangs(state)
+        .await
+        .iter()
+        .find(|d| {
+            d.info.llvm_major == llvm_major
+                && d.info.supported_targets.iter().any(|t| t == target_triple)
+        })
+        .map(|d| d.clang_bin.clone())
+}
+
+struct VsockDtltoHostBridge {
+    stream_id: u64,
+    resp_tx: mpsc::Sender<DataResponse>,
+    chunk_tx_lock: Arc<TokioMutex<()>>,
+    in_rx: TokioMutex<mpsc::UnboundedReceiver<DtltoInboundEvent>>,
+    work_dir: PathBuf,
+    batch_dirs: Mutex<HashMap<String, Arc<tempfile::TempDir>>>,
+    active_batch_id: Mutex<Option<String>>,
+}
+
+impl VsockDtltoHostBridge {
+    fn new(
+        stream_id: u64,
+        resp_tx: mpsc::Sender<DataResponse>,
+        chunk_tx_lock: Arc<TokioMutex<()>>,
+        in_rx: mpsc::UnboundedReceiver<DtltoInboundEvent>,
+        work_dir: PathBuf,
+    ) -> Self {
+        Self {
+            stream_id,
+            resp_tx,
+            chunk_tx_lock,
+            in_rx: TokioMutex::new(in_rx),
+            work_dir,
+            batch_dirs: Mutex::new(HashMap::new()),
+            active_batch_id: Mutex::new(None),
+        }
+    }
+
+    async fn stream_missing_blob(
+        &self,
+        batch_id: &str,
+        digest: &str,
+        host_file: &ConfinedHostFile,
+    ) -> Result<(), String> {
+        let host_file_c = host_file.clone();
+        let digest_c = digest.to_string();
+        let mut file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+            use std::io::Read as _;
+            let mut f = crate::worker::safe_fs::open_confined_regular_file(
+                &host_file_c.root_dir,
+                &host_file_c.rel_path,
+            )
+            .map_err(|e| format!("failed opening confined DTLTO blob {digest_c}: {e}"))?;
+            let meta_len = f
+                .metadata()
+                .map_err(|e| format!("failed stat on confined DTLTO blob {digest_c}: {e}"))?
+                .len();
+            if meta_len != host_file_c.size_bytes {
+                return Err(format!(
+                    "DTLTO blob {digest_c} size changed: expected {}, got {meta_len}",
+                    host_file_c.size_bytes
+                ));
+            }
+            if host_file_c.size_bytes == 0 {
+                let mut extra = [0u8; 1];
+                let n = f
+                    .read(&mut extra)
+                    .map_err(|e| format!("failed verifying empty DTLTO blob {digest_c} EOF: {e}"))?;
+                if n != 0 {
+                    return Err(format!("DTLTO blob {digest_c} grew past 0 bytes"));
+                }
+            }
+            Ok(f)
+        })
+        .await
+        .map_err(|e| format!("DTLTO blob open task panicked: {e}"))??;
+
+        let _tx_guard = self.chunk_tx_lock.lock().await;
+        if !send_resp(
+            &self.resp_tx,
+            self.stream_id,
+            data_response::Payload::RustcDtltoBlobHeader(RustcDtltoBlobHeader {
+                batch_id: batch_id.to_string(),
+                digest: digest.to_string(),
+                total_size_bytes: host_file.size_bytes,
+            }),
+        )
+        .await
+        {
+            return Err("vsock response channel closed sending RustcDtltoBlobHeader".to_string());
+        }
+
+        if host_file.size_bytes == 0 {
+            return Ok(());
+        }
+
+        let mut sent = 0u64;
+        let mut buf = vec![0u8; DEFAULT_GUEST_BLOB_CHUNK_BYTES];
+        while sent < host_file.size_bytes {
+            let expected_size = host_file.size_bytes;
+            let digest_c = digest.to_string();
+            let (f_back, buf_back, n) = tokio::task::spawn_blocking(
+                move || -> Result<(std::fs::File, Vec<u8>, usize), String> {
+                    use std::io::Read as _;
+                    let want = (expected_size - sent).min(buf.len() as u64) as usize;
+                    let mut filled = 0usize;
+                    while filled < want {
+                        match file.read(&mut buf[filled..want]) {
+                            Ok(0) => {
+                                return Err(format!(
+                                    "DTLTO blob {digest_c} truncated before expected {expected_size} bytes (got {})",
+                                    sent + filled as u64
+                                ));
+                            }
+                            Ok(n) => filled += n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                return Err(format!(
+                                    "failed reading confined DTLTO blob {digest_c}: {e}"
+                                ));
+                            }
+                        }
+                    }
+                    if sent + (filled as u64) == expected_size {
+                        let mut extra = [0u8; 1];
+                        loop {
+                            match file.read(&mut extra) {
+                                Ok(0) => break,
+                                Ok(_) => {
+                                    return Err(format!(
+                                        "DTLTO blob {digest_c} grew past {expected_size}"
+                                    ));
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(e) => {
+                                    return Err(format!(
+                                        "failed verifying DTLTO blob {digest_c} EOF: {e}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Ok((file, buf, filled))
+                },
+            )
+            .await
+            .map_err(|e| format!("DTLTO blob read task panicked: {e}"))??;
+
+            file = f_back;
+            buf = buf_back;
+            sent += n as u64;
+            let is_last = sent == host_file.size_bytes;
+            if !send_resp(
+                &self.resp_tx,
+                self.stream_id,
+                data_response::Payload::RustcDtltoBlobChunk(RustcDtltoBlobChunk {
+                    data: buf[..n].to_vec(),
+                    is_last,
+                }),
+            )
+            .await
+            {
+                return Err("vsock response channel closed sending RustcDtltoBlobChunk".to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VsockDtltoHostBridge {
+    fn drop(&mut self) {
+        let dirs: Vec<Arc<tempfile::TempDir>> = self
+            .batch_dirs
+            .lock()
+            .map(|mut g| g.drain().map(|(_, d)| d).collect())
+            .unwrap_or_default();
+        if dirs.is_empty() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || drop(dirs));
+        } else {
+            drop(dirs);
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl DtltoHostBridge for VsockDtltoHostBridge {
+    async fn submit_and_upload_missing(
+        &self,
+        submit: crate::proto::ThinLtoBatchSubmit,
+        digest_to_host_file: HashMap<String, ConfinedHostFile>,
+    ) -> Result<(), String> {
+        let batch_id = submit.batch_id.clone();
+        let parent_job_id = submit.parent_job_id.clone();
+        let encoded = submit.encode_to_vec();
+        if encoded.len() > crate::proto::MAX_GRPC_MESSAGE_BYTES {
+            return Err(format!(
+                "ThinLtoBatchSubmit encoded size {} exceeds MAX_GRPC_MESSAGE_BYTES ({})",
+                encoded.len(),
+                crate::proto::MAX_GRPC_MESSAGE_BYTES
+            ));
+        }
+
+        {
+            let _tx_guard = self.chunk_tx_lock.lock().await;
+            if !send_resp(
+                &self.resp_tx,
+                self.stream_id,
+                data_response::Payload::RustcDtltoBatchSubmitHeader(
+                    RustcDtltoBatchSubmitHeader {
+                        total_size_bytes: encoded.len() as u64,
+                    },
+                ),
+            )
+            .await
+            {
+                return Err(
+                    "vsock response channel closed sending RustcDtltoBatchSubmitHeader".to_string(),
+                );
+            }
+            send_chunked_payload(&self.resp_tx, self.stream_id, &encoded, |data, is_last| {
+                data_response::Payload::RustcDtltoBatchSubmitChunk(RustcDtltoBatchSubmitChunk {
+                    data,
+                    is_last,
+                })
+            })
+            .await
+            .map_err(|e| format!("failed sending RustcDtltoBatchSubmitChunk: {e}"))?;
+        }
+
+        let req_blobs = {
+            let mut rx = self.in_rx.lock().await;
+            match rx.recv().await {
+                Some(DtltoInboundEvent::RequestBlobs(req)) => req,
+                Some(DtltoInboundEvent::ResultHeader(_))
+                | Some(DtltoInboundEvent::ResultChunk(_)) => {
+                    return Err(
+                        "unexpected RustcDtltoResult* before RustcDtltoRequestBlobs".to_string(),
+                    );
+                }
+                None => {
+                    return Err(
+                        "vsock inbound channel closed waiting for RustcDtltoRequestBlobs"
+                            .to_string(),
+                    );
+                }
+            }
+        };
+
+        if req_blobs.batch_id != batch_id || req_blobs.parent_job_id != parent_job_id {
+            return Err(format!(
+                "RustcDtltoRequestBlobs mismatch: got ({}, {}), expected ({batch_id}, {parent_job_id})",
+                req_blobs.batch_id, req_blobs.parent_job_id
+            ));
+        }
+        if !req_blobs.rejected_reason.is_empty() {
+            return Err(req_blobs.rejected_reason);
+        }
+
+        for digest in req_blobs.missing_digests {
+            let Some(host_file) = digest_to_host_file.get(&digest) else {
+                self.cancel_batch(
+                    &batch_id,
+                    &parent_job_id,
+                    "missing ConfinedHostFile for requested DTLTO digest",
+                )
+                .await;
+                return Err(format!(
+                    "missing ConfinedHostFile for requested DTLTO digest {digest}"
+                ));
+            };
+            if let Err(err) = self.stream_missing_blob(&batch_id, &digest, host_file).await {
+                self.cancel_batch(&batch_id, &parent_job_id, "DTLTO miss blob upload failed")
+                    .await;
+                return Err(err);
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn run_batch_and_collect_results(
+        &self,
+        batch_id: &str,
+        parent_job_id: &str,
+        job_count: usize,
+    ) -> Result<DtltoBatchExecutionOutcome, String> {
+        let work_dir_c = self.work_dir.clone();
+        let batch_dir = tokio::task::spawn_blocking(move || {
+            tempfile::Builder::new()
+                .prefix("dtlto-leader-obj-")
+                .tempdir_in(&work_dir_c)
+                .map_err(|e| {
+                    format!(
+                        "failed creating DTLTO leader object dir in {}: {e}",
+                        work_dir_c.display()
+                    )
+                })
+        })
+        .await
+        .map_err(|e| format!("DTLTO leader object dir creation panicked: {e}"))??;
+        let batch_dir = Arc::new(batch_dir);
+        {
+            self.batch_dirs
+                .lock()
+                .unwrap()
+                .insert(batch_id.to_string(), Arc::clone(&batch_dir));
+            *self.active_batch_id.lock().unwrap() = Some(batch_id.to_string());
+        }
+
+        if !send_resp(
+            &self.resp_tx,
+            self.stream_id,
+            data_response::Payload::RustcDtltoBatchInputsReady(RustcDtltoBatchInputsReady {
+                batch_id: batch_id.to_string(),
+            }),
+        )
+        .await
+        {
+            let msg = "vsock response channel closed sending RustcDtltoBatchInputsReady".to_string();
+            self.cancel_batch(batch_id, parent_job_id, &msg).await;
+            return Err(msg);
+        }
+
+        let mut rx = self.in_rx.lock().await;
+        let mut results = Vec::with_capacity(job_count);
+        while results.len() < job_count {
+            let hdr = match rx.recv().await {
+                Some(DtltoInboundEvent::ResultHeader(hdr)) => hdr,
+                Some(DtltoInboundEvent::RequestBlobs(late)) => {
+                    let reason = if late.rejected_reason.is_empty() {
+                        "DTLTO batch rejected at inputs-ready".to_string()
+                    } else {
+                        late.rejected_reason
+                    };
+                    self.cancel_batch(batch_id, parent_job_id, &reason).await;
+                    return Err(reason);
+                }
+                Some(DtltoInboundEvent::ResultChunk(_)) => {
+                    let msg = "unexpected RustcDtltoResultChunk without RustcDtltoResultHeader"
+                        .to_string();
+                    self.cancel_batch(batch_id, parent_job_id, &msg).await;
+                    return Err(msg);
+                }
+                None => {
+                    let msg = "vsock inbound channel closed during DTLTO batch".to_string();
+                    self.cancel_batch(batch_id, parent_job_id, &msg).await;
+                    return Err(msg);
+                }
+            };
+
+            if hdr.batch_id != batch_id {
+                let msg = format!(
+                    "RustcDtltoResultHeader batch_id mismatch: got {:?}, expected {batch_id:?}",
+                    hdr.batch_id
+                );
+                self.cancel_batch(batch_id, parent_job_id, &msg).await;
+                return Err(msg);
+            }
+
+            if hdr.compile_locally {
+                if hdr.obj_raw_size != 0 {
+                    let msg = format!(
+                        "RustcDtltoResultHeader with compile_locally=true must have obj_raw_size=0 (got {})",
+                        hdr.obj_raw_size
+                    );
+                    self.cancel_batch(batch_id, parent_job_id, &msg).await;
+                    return Err(msg);
+                }
+                results.push(crate::proto::ThinLtoJobResult {
+                    batch_id: hdr.batch_id,
+                    parent_job_id: parent_job_id.to_string(),
+                    job_index: hdr.job_index,
+                    compile_locally: true,
+                    obj_digest: String::new(),
+                    obj_raw_size: 0,
+                    obj_zstd_inline: Vec::new(),
+                    error: hdr.error,
+                    from_cache: hdr.from_cache,
+                });
+                continue;
+            }
+
+            if hdr.obj_raw_size == 0 || hdr.obj_raw_size > MAX_BITCODE_OBJECT_BYTES as u64 {
+                let msg = format!(
+                    "DTLTO job {} invalid obj_raw_size {}",
+                    hdr.job_index, hdr.obj_raw_size
+                );
+                self.cancel_batch(batch_id, parent_job_id, &msg).await;
+                return Err(msg);
+            }
+            if !crate::dtlto_validate::is_valid_blake3_hex(&hdr.obj_digest) {
+                let msg = format!(
+                    "DTLTO job {} invalid obj_digest {:?}",
+                    hdr.job_index, hdr.obj_digest
+                );
+                self.cancel_batch(batch_id, parent_job_id, &msg).await;
+                return Err(msg);
+            }
+
+            let mut state_opt: Option<(tempfile::NamedTempFile, blake3::Hasher, u64)> = None;
+            loop {
+                match rx.recv().await {
+                    Some(DtltoInboundEvent::ResultChunk(chunk)) => {
+                        if chunk.data.is_empty()
+                            || chunk.data.len() > DEFAULT_GUEST_BLOB_CHUNK_BYTES
+                        {
+                            if let Some((tmp, _, _)) = state_opt.take() {
+                                let _ = tokio::task::spawn_blocking(move || drop(tmp)).await;
+                            }
+                            let msg = format!(
+                                "invalid RustcDtltoResultChunk size {} (expected 1..={DEFAULT_GUEST_BLOB_CHUNK_BYTES})",
+                                chunk.data.len()
+                            );
+                            self.cancel_batch(batch_id, parent_job_id, &msg).await;
+                            return Err(msg);
+                        }
+                        let is_last = chunk.is_last;
+                        let data = chunk.data;
+                        let expected_size = hdr.obj_raw_size;
+                        let expected_digest = hdr.obj_digest.clone();
+                        let batch_dir_c = Arc::clone(&batch_dir);
+                        let prev_state = state_opt.take();
+                        let step_res = tokio::task::spawn_blocking(
+                            move || -> Result<Option<(tempfile::NamedTempFile, blake3::Hasher, u64)>, String> {
+                                use std::io::Write as _;
+                                let (mut tmp, mut hasher, mut received) = match prev_state {
+                                    Some(s) => s,
+                                    None => {
+                                        let tmp = tempfile::NamedTempFile::new_in(batch_dir_c.path())
+                                            .map_err(|e| {
+                                                format!("failed creating DTLTO object spill temp file: {e}")
+                                            })?;
+                                        (tmp, blake3::Hasher::new(), 0u64)
+                                    }
+                                };
+                                let next = received
+                                    .checked_add(data.len() as u64)
+                                    .ok_or_else(|| "DTLTO result size overflow".to_string())?;
+                                if next > expected_size || (is_last && next != expected_size) {
+                                    return Err(format!(
+                                        "DTLTO result size mismatch for {expected_digest}: got {next} bytes (is_last={is_last}), expected {expected_size}"
+                                    ));
+                                }
+                                tmp.write_all(&data).map_err(|e| {
+                                    format!("failed writing DTLTO object spill chunk: {e}")
+                                })?;
+                                hasher.update(&data);
+                                received = next;
+                                if !is_last {
+                                    return Ok(Some((tmp, hasher, received)));
+                                }
+                                tmp.flush().map_err(|e| {
+                                    format!("failed flushing DTLTO object spill file: {e}")
+                                })?;
+                                let actual_digest = hasher.finalize().to_hex().to_string();
+                                if actual_digest != expected_digest {
+                                    return Err(format!(
+                                        "DTLTO result BLAKE3 mismatch: expected {expected_digest}, got {actual_digest}"
+                                    ));
+                                }
+                                let target_path =
+                                    batch_dir_c.path().join(format!("{expected_digest}.o"));
+                                match tmp.persist_noclobber(&target_path) {
+                                    Ok(_) => {}
+                                    Err(err)
+                                        if err.error.kind() == std::io::ErrorKind::AlreadyExists =>
+                                    {
+                                        drop(err.file);
+                                    }
+                                    Err(err) => {
+                                        return Err(format!(
+                                            "failed persisting spilled DTLTO object {}: {}",
+                                            target_path.display(),
+                                            err.error
+                                        ));
+                                    }
+                                }
+                                Ok(None)
+                            },
+                        )
+                        .await;
+
+                        match step_res {
+                            Ok(Ok(Some(next_state))) => {
+                                state_opt = Some(next_state);
+                            }
+                            Ok(Ok(None)) => break,
+                            Ok(Err(err)) => {
+                                self.cancel_batch(batch_id, parent_job_id, &err).await;
+                                return Err(err);
+                            }
+                            Err(err) => {
+                                let msg = format!("DTLTO object spill task panicked: {err}");
+                                self.cancel_batch(batch_id, parent_job_id, &msg).await;
+                                return Err(msg);
+                            }
+                        }
+                    }
+                    Some(DtltoInboundEvent::RequestBlobs(late)) => {
+                        if let Some((tmp, _, _)) = state_opt.take() {
+                            let _ = tokio::task::spawn_blocking(move || drop(tmp)).await;
+                        }
+                        let reason = if late.rejected_reason.is_empty() {
+                            "DTLTO batch rejected mid-stream".to_string()
+                        } else {
+                            late.rejected_reason
+                        };
+                        self.cancel_batch(batch_id, parent_job_id, &reason).await;
+                        return Err(reason);
+                    }
+                    Some(DtltoInboundEvent::ResultHeader(_)) => {
+                        if let Some((tmp, _, _)) = state_opt.take() {
+                            let _ = tokio::task::spawn_blocking(move || drop(tmp)).await;
+                        }
+                        let msg =
+                            "unexpected RustcDtltoResultHeader before previous ResultChunk is_last"
+                                .to_string();
+                        self.cancel_batch(batch_id, parent_job_id, &msg).await;
+                        return Err(msg);
+                    }
+                    None => {
+                        if let Some((tmp, _, _)) = state_opt.take() {
+                            let _ = tokio::task::spawn_blocking(move || drop(tmp)).await;
+                        }
+                        let msg = "vsock inbound channel closed mid-DTLTO object stream".to_string();
+                        self.cancel_batch(batch_id, parent_job_id, &msg).await;
+                        return Err(msg);
+                    }
+                }
+            }
+
+            results.push(crate::proto::ThinLtoJobResult {
+                batch_id: hdr.batch_id,
+                parent_job_id: parent_job_id.to_string(),
+                job_index: hdr.job_index,
+                compile_locally: false,
+                obj_digest: hdr.obj_digest,
+                obj_raw_size: hdr.obj_raw_size,
+                obj_zstd_inline: Vec::new(),
+                error: hdr.error,
+                from_cache: hdr.from_cache,
+            });
+        }
+
+        Ok(DtltoBatchExecutionOutcome { results })
+    }
+
+    async fn download_output_object(
+        &self,
+        digest: &str,
+        expected_raw_size: u64,
+    ) -> Result<Vec<u8>, String> {
+        if !crate::dtlto_validate::is_valid_blake3_hex(digest) {
+            return Err(format!("invalid DTLTO output digest {digest:?}"));
+        }
+        if expected_raw_size == 0 || expected_raw_size > MAX_BITCODE_OBJECT_BYTES as u64 {
+            return Err(format!(
+                "invalid DTLTO output expected_raw_size {expected_raw_size}"
+            ));
+        }
+        let batch_dir = {
+            let active_id = self.active_batch_id.lock().unwrap().clone();
+            let Some(id) = active_id else {
+                return Err(format!("no active DTLTO batch dir for output {digest}"));
+            };
+            self.batch_dirs
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| {
+                    format!("DTLTO batch dir {id} already cleaned up for output {digest}")
+                })?
+        };
+        let digest_owned = digest.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+            let rel = format!("{digest_owned}.o");
+            let mut file = crate::worker::safe_fs::open_confined_regular_file(
+                batch_dir.path(),
+                Path::new(&rel),
+            )
+            .map_err(|e| format!("failed opening spilled DTLTO output {digest_owned}: {e}"))?;
+            let bytes = crate::worker::safe_fs::read_opened_file_bounded(
+                &mut file,
+                MAX_BITCODE_OBJECT_BYTES,
+            )
+            .map_err(|e| format!("failed reading spilled DTLTO output {digest_owned}: {e}"))?;
+            if bytes.len() as u64 != expected_raw_size {
+                return Err(format!(
+                    "DTLTO output {digest_owned} size mismatch: expected {expected_raw_size}, got {}",
+                    bytes.len()
+                ));
+            }
+            Ok(bytes)
+        })
+        .await
+        .map_err(|e| format!("DTLTO output read task panicked: {e}"))?
+    }
+
+    async fn cancel_batch(&self, batch_id: &str, _parent_job_id: &str, reason: &str) {
+        let removed_dir = self.batch_dirs.lock().unwrap().remove(batch_id);
+        {
+            let mut active = self.active_batch_id.lock().unwrap();
+            if active.as_deref() == Some(batch_id) {
+                *active = None;
+            }
+        }
+        if let Some(dir) = removed_dir {
+            let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
+        }
+        let _ = send_resp(
+            &self.resp_tx,
+            self.stream_id,
+            data_response::Payload::RustcDtltoBatchCancel(RustcDtltoBatchCancel {
+                batch_id: batch_id.to_string(),
+                reason: reason.to_string(),
+            }),
+        )
+        .await;
+    }
+}
+
+#[cfg(test)]
 fn deliver_slot_boost_grant(
     pending_boost_reply: &Mutex<Option<oneshot::Sender<u32>>>,
     granted: u32,
@@ -618,10 +1324,27 @@ fn deliver_slot_boost_grant(
     }
 }
 
+fn deliver_slot_boost_grant_replies(
+    slot_replies: &Mutex<SlotPendingReplies>,
+    granted: u32,
+) -> Option<u32> {
+    let maybe_tx = slot_replies.lock().unwrap().boost.take();
+    match maybe_tx {
+        Some(reply_tx) => {
+            if reply_tx.send(granted).is_err() && granted > 0 {
+                Some(granted)
+            } else {
+                None
+            }
+        }
+        None => (granted > 0).then_some(granted),
+    }
+}
+
 fn spawn_slot_forwarder(
     stream_id: u64,
     mut slot_rx: mpsc::UnboundedReceiver<SlotControlMsg>,
-    pending_boost_reply: Arc<Mutex<Option<oneshot::Sender<u32>>>>,
+    slot_replies: Arc<Mutex<SlotPendingReplies>>,
     resp_tx: mpsc::Sender<DataResponse>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -651,7 +1374,15 @@ fn spawn_slot_forwarder(
                     desired_extra,
                     reply_tx,
                 } => {
-                    let prev = pending_boost_reply.lock().unwrap().replace(reply_tx);
+                    let prev = {
+                        let mut guard = slot_replies.lock().unwrap();
+                        if guard.closed {
+                            drop(guard);
+                            let _ = reply_tx.send(0);
+                            continue;
+                        }
+                        guard.boost.replace(reply_tx)
+                    };
                     if let Some(old_tx) = prev {
                         let _ = old_tx.send(0);
                     }
@@ -664,17 +1395,68 @@ fn spawn_slot_forwarder(
                     )
                     .await
                     {
-                        if let Some(tx) = pending_boost_reply.lock().unwrap().take() {
+                        if let Some(tx) = slot_replies.lock().unwrap().boost.take() {
                             let _ = tx.send(0);
                         }
                         break;
                     }
                 }
                 SlotControlMsg::ParkDtlto { reply_tx } => {
-                    let _ = reply_tx.send(false);
+                    let prev = {
+                        let mut guard = slot_replies.lock().unwrap();
+                        if guard.closed {
+                            drop(guard);
+                            let _ = reply_tx.send(false);
+                            continue;
+                        }
+                        guard.park.replace(reply_tx)
+                    };
+                    if let Some(old_tx) = prev {
+                        let _ = old_tx.send(false);
+                    }
+                    if !send_resp(
+                        &resp_tx,
+                        stream_id,
+                        data_response::Payload::RustcSlotPark(RustcSlotPark {}),
+                    )
+                    .await
+                    {
+                        if let Some(tx) = slot_replies.lock().unwrap().park.take() {
+                            let _ = tx.send(false);
+                        }
+                        break;
+                    }
                 }
-                SlotControlMsg::ResumeDtlto { reply_tx, .. } => {
-                    let _ = reply_tx.send(0);
+                SlotControlMsg::ResumeDtlto {
+                    desired_extra,
+                    reply_tx,
+                } => {
+                    let prev = {
+                        let mut guard = slot_replies.lock().unwrap();
+                        if guard.closed {
+                            drop(guard);
+                            let _ = reply_tx.send(0);
+                            continue;
+                        }
+                        guard.resume.replace(reply_tx)
+                    };
+                    if let Some(old_tx) = prev {
+                        let _ = old_tx.send(0);
+                    }
+                    if !send_resp(
+                        &resp_tx,
+                        stream_id,
+                        data_response::Payload::RustcSlotResumeRequest(RustcSlotResumeRequest {
+                            desired_extra_slots: desired_extra,
+                        }),
+                    )
+                    .await
+                    {
+                        if let Some(tx) = slot_replies.lock().unwrap().resume.take() {
+                            let _ = tx.send(0);
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -862,13 +1644,15 @@ fn push_compile_locally(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_bc_result_pump(
     stream_id: u64,
     job_id: String,
     mut in_rx: mpsc::UnboundedReceiver<RustcInboundEvent>,
     mut result_tx: Option<mpsc::UnboundedSender<BitcodeCguResult>>,
-    pending_boost_reply: Arc<Mutex<Option<oneshot::Sender<u32>>>>,
+    slot_replies: Arc<Mutex<SlotPendingReplies>>,
     bitcode_obj_downloads: RefcountedBlobStash,
+    mut dtlto_in_tx: Option<mpsc::UnboundedSender<DtltoInboundEvent>>,
     resp_tx: mpsc::Sender<DataResponse>,
 ) -> tokio::task::JoinHandle<()> {
     enum ActiveBitcodeResult {
@@ -886,7 +1670,8 @@ fn spawn_bc_result_pump(
         while let Some(ev) = in_rx.recv().await {
             match ev {
                 RustcInboundEvent::SlotBoostGrant(granted) => {
-                    if let Some(rollback) = deliver_slot_boost_grant(&pending_boost_reply, granted)
+                    if let Some(rollback) =
+                        deliver_slot_boost_grant_replies(&slot_replies, granted)
                     {
                         let resp_tx_c = resp_tx.clone();
                         tokio::spawn(async move {
@@ -899,6 +1684,31 @@ fn spawn_bc_result_pump(
                             )
                             .await;
                         });
+                    }
+                }
+                RustcInboundEvent::SlotParkAck(parked) => {
+                    if let Some(tx) = slot_replies.lock().unwrap().park.take() {
+                        let _ = tx.send(parked);
+                    }
+                }
+                RustcInboundEvent::SlotResumeGrant(granted) => {
+                    if let Some(tx) = slot_replies.lock().unwrap().resume.take() {
+                        let _ = tx.send(granted);
+                    }
+                }
+                RustcInboundEvent::DtltoRequestBlobs(req) => {
+                    if let Some(ref tx) = dtlto_in_tx {
+                        let _ = tx.send(DtltoInboundEvent::RequestBlobs(req));
+                    }
+                }
+                RustcInboundEvent::DtltoResultHeader(hdr) => {
+                    if let Some(ref tx) = dtlto_in_tx {
+                        let _ = tx.send(DtltoInboundEvent::ResultHeader(hdr));
+                    }
+                }
+                RustcInboundEvent::DtltoResultChunk(chunk) => {
+                    if let Some(ref tx) = dtlto_in_tx {
+                        let _ = tx.send(DtltoInboundEvent::ResultChunk(chunk));
                     }
                 }
                 RustcInboundEvent::BitcodeResultHeader(hdr) => {
@@ -1004,6 +1814,15 @@ fn spawn_bc_result_pump(
                 }
             }
         }
+        {
+            let mut guard = slot_replies.lock().unwrap();
+            guard.closed = true;
+            drop(guard.boost.take());
+            drop(guard.park.take());
+            drop(guard.resume.take());
+        }
+        drop(dtlto_in_tx.take());
+        drop(result_tx.take());
     })
 }
 
@@ -1051,6 +1870,16 @@ async fn execute_rustc_job(
             &resp_tx,
             stream_id,
             &format!("invalid link_mode enum value {}", req.link_mode),
+            0,
+        )
+        .await;
+        return;
+    };
+    let Ok(thinlto_mode) = ThinLtoMode::try_from(req.thinlto_mode) else {
+        send_rustc_error(
+            &resp_tx,
+            stream_id,
+            &format!("invalid thinlto_mode enum value {}", req.thinlto_mode),
             0,
         )
         .await;
@@ -1273,14 +2102,13 @@ async fn execute_rustc_job(
     let bitcode_emit_stash: RefcountedBlobStash = Arc::new(Mutex::new(HashMap::new()));
     let bitcode_obj_downloads: RefcountedBlobStash = Arc::new(Mutex::new(HashMap::new()));
 
-    let pending_boost_reply: Arc<Mutex<Option<oneshot::Sender<u32>>>> =
-        Arc::new(Mutex::new(None));
+    let slot_replies = Arc::new(Mutex::new(SlotPendingReplies::default()));
     let (slot_control_tx, slot_forwarder) = if req.enable_slot_control {
         let (slot_tx, slot_rx) = mpsc::unbounded_channel::<SlotControlMsg>();
         let handle = spawn_slot_forwarder(
             stream_id,
             slot_rx,
-            Arc::clone(&pending_boost_reply),
+            Arc::clone(&slot_replies),
             resp_tx.clone(),
         );
         (Some(slot_tx), Some(handle))
@@ -1336,18 +2164,49 @@ async fn execute_rustc_job(
         (None, None, None)
     };
 
-    let bc_result_pump = if req.enable_slot_control || req.bitcode_shard_spec.is_some() {
-        Some(spawn_bc_result_pump(
-            stream_id,
-            req.job_id.clone(),
-            rustc_in_rx,
-            bc_result_tx,
-            Arc::clone(&pending_boost_reply),
-            Arc::clone(&bitcode_obj_downloads),
-            resp_tx.clone(),
-        ))
+    let (dtlto_in_tx, dtlto_in_rx) = if req.dtlto_enabled {
+        let (tx, rx) = mpsc::unbounded_channel::<DtltoInboundEvent>();
+        (Some(tx), Some(rx))
     } else {
-        drop(rustc_in_rx);
+        (None, None)
+    };
+
+    let bc_result_pump =
+        if req.enable_slot_control || req.bitcode_shard_spec.is_some() || req.dtlto_enabled {
+            Some(spawn_bc_result_pump(
+                stream_id,
+                req.job_id.clone(),
+                rustc_in_rx,
+                bc_result_tx,
+                Arc::clone(&slot_replies),
+                Arc::clone(&bitcode_obj_downloads),
+                dtlto_in_tx,
+                resp_tx.clone(),
+            ))
+        } else {
+            drop(rustc_in_rx);
+            None
+        };
+
+    let dtlto_config = if req.dtlto_enabled {
+        let local_clang_bin =
+            resolve_dtlto_clang_bin(&state, req.dtlto_llvm_major, &req.target_triple).await;
+        let bridge: Arc<dyn DtltoHostBridge> = Arc::new(VsockDtltoHostBridge::new(
+            stream_id,
+            resp_tx.clone(),
+            Arc::clone(&chunk_tx_lock),
+            dtlto_in_rx.expect("dtlto_in_rx must exist when req.dtlto_enabled"),
+            state.sandbox_mgr.work_dir.clone(),
+        ));
+        Some(DtltoLinkLeaderConfig {
+            llvm_major: req.dtlto_llvm_major,
+            target_triple: req.target_triple.clone(),
+            bridge,
+            local_clang_bin,
+            work_dir: state.sandbox_mgr.work_dir.clone(),
+            transparent_dtlto: thinlto_mode == ThinLtoMode::TransparentDtlto,
+        })
+    } else {
         None
     };
 
@@ -1370,7 +2229,7 @@ async fn execute_rustc_job(
         min_memory_bytes: req.min_memory_bytes,
         slot_control_tx,
         rustdoc_test: None,
-        dtlto_config: None,
+        dtlto_config,
         real_ws_manifest_root: (!req.real_ws_manifest_root.is_empty())
             .then_some(req.real_ws_manifest_root),
     };
@@ -1410,7 +2269,8 @@ async fn execute_rustc_job(
         ExecutionOutcome::Completed {
             result,
             inline_outputs,
-            ..
+            dtlto_fallback,
+            dtlto_telemetry,
         } => {
             for blob in inline_outputs {
                 let is_executable = result
@@ -1497,8 +2357,8 @@ async fn execute_rustc_job(
                     error_or_fallback_reason: String::new(),
                     missing_native_libs: Vec::new(),
                     duration_ms,
-                    dtlto_fallback: false,
-                    dtlto_telemetry: None,
+                    dtlto_fallback,
+                    dtlto_telemetry,
                 }),
             )
             .await;
@@ -2788,6 +3648,457 @@ async fn handle_run_bitcode_cgu_input_chunk(
     }
 }
 
+struct DtltoBackendJobTask {
+    state: WorkerSharedState,
+    stream_id: u64,
+    req: RunDtltoBackendJobRequest,
+    resp_tx: mpsc::Sender<DataResponse>,
+    cancel_rx: oneshot::Receiver<()>,
+    in_flight_cancels: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+}
+
+async fn execute_dtlto_backend_job(task: DtltoBackendJobTask) {
+    let DtltoBackendJobTask {
+        state,
+        stream_id,
+        req,
+        resp_tx,
+        mut cancel_rx,
+        in_flight_cancels,
+    } = task;
+    let _guard = MapRemoveGuard {
+        stream_id,
+        map: in_flight_cancels,
+    };
+    let start = Instant::now();
+
+    let proto_task = crate::proto::ThinLtoBackendTask {
+        task_id: req.task_id.clone(),
+        batch_id: req.batch_id.clone(),
+        parent_job_id: req.parent_job_id.clone(),
+        job_index: 0,
+        llvm_major: req.llvm_major,
+        target_triple: req.target_triple.clone(),
+        common_backend_args: req.common_backend_args.clone(),
+        primary_bc_name: req.primary_bc_name.clone(),
+        primary_bc_digest: req.primary_bc_digest.clone(),
+        index_bc_name: req.index_bc_name.clone(),
+        index_bc_digest: req.index_bc_digest.clone(),
+        imports: req.imports.clone(),
+        tenant_id: String::new(),
+        min_memory_bytes: req.min_memory_bytes,
+    };
+    let validated_common_args =
+        match crate::dtlto_validate::validate_dtlto_backend_task(&proto_task) {
+            Ok(args) => args,
+            Err(err) => {
+                send_dtlto_backend_error(
+                    &resp_tx,
+                    stream_id,
+                    &format!("invalid ThinLtoBackendTask: {err}"),
+                    false,
+                    0,
+                    start.elapsed().as_millis() as u64,
+                )
+                .await;
+                return;
+            }
+        };
+
+    let (bwrap_bin, max_job_fsize_bytes, cgroup_cpu, seccomp_mode) = match &state.cfg.sandbox_mode
+    {
+        WorkerSandboxMode::LinuxNs {
+            bwrap_bin,
+            max_job_fsize_bytes,
+            cgroup_cpu,
+            seccomp_mode,
+            ..
+        } => (bwrap_bin, *max_job_fsize_bytes, cgroup_cpu, *seccomp_mode),
+        WorkerSandboxMode::None => {
+            send_dtlto_backend_error(
+                &resp_tx,
+                stream_id,
+                "DTLTO backend execution requires linux-ns sandbox mode",
+                false,
+                0,
+                start.elapsed().as_millis() as u64,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let clang_bin_opt = tokio::select! {
+        biased;
+        _ = recv_cancel_ref(&mut cancel_rx) => {
+            send_dtlto_backend_error(
+                &resp_tx,
+                stream_id,
+                "cancelled",
+                false,
+                0,
+                start.elapsed().as_millis() as u64,
+            )
+            .await;
+            return;
+        }
+        res = resolve_dtlto_clang_bin(&state, req.llvm_major, &req.target_triple) => res,
+    };
+    let Some(clang_bin) = clang_bin_opt else {
+        send_dtlto_backend_error(
+            &resp_tx,
+            stream_id,
+            &format!(
+                "no DTLTO clang-{} backend supporting target {}",
+                req.llvm_major, req.target_triple
+            ),
+            false,
+            0,
+            start.elapsed().as_millis() as u64,
+        )
+        .await;
+        return;
+    };
+
+    let timeout = Duration::from_secs(
+        req.timeout_secs
+            .clamp(1, crate::dtlto_validate::DTLTO_TASK_TIMEOUT_SECS),
+    );
+    let pin_grace = timeout.saturating_add(Duration::from_secs(30));
+
+    let mut unique_digests = BTreeSet::new();
+    unique_digests.insert(req.primary_bc_digest.clone());
+    unique_digests.insert(req.index_bc_digest.clone());
+    for imp in &req.imports {
+        unique_digests.insert(imp.digest.clone());
+    }
+
+    let mut stage_entries = Vec::with_capacity(2 + req.imports.len());
+    stage_entries.push((req.primary_bc_name.clone(), req.primary_bc_digest.clone()));
+    stage_entries.push((req.index_bc_name.clone(), req.index_bc_digest.clone()));
+    for imp in &req.imports {
+        stage_entries.push((imp.name.clone(), imp.digest.clone()));
+    }
+
+    let sandbox_mgr_c = Arc::clone(&state.sandbox_mgr);
+    let stage_fut = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<crate::cas::PinGuard>, tempfile::TempDir), String> {
+            let mut pins = Vec::with_capacity(unique_digests.len());
+            for digest in unique_digests {
+                let key = CasBlobKey::new(&digest, false);
+                let pin = sandbox_mgr_c
+                    .cas
+                    .pin(&key, pin_grace)
+                    .map_err(|_| format!("missing staged blob: {digest}"))?;
+                pins.push(pin);
+            }
+
+            let stage_dir = tempfile::Builder::new()
+                .prefix("dtlto-stage-")
+                .tempdir_in(&sandbox_mgr_c.work_dir)
+                .map_err(|e| {
+                    format!(
+                        "failed creating DTLTO stage_dir in {}: {e}",
+                        sandbox_mgr_c.work_dir.display()
+                    )
+                })?;
+
+            let mut staged: HashMap<String, String> = HashMap::with_capacity(stage_entries.len());
+            for (name, digest) in stage_entries {
+                if let Some(prev) = staged.get(&name) {
+                    if prev != &digest {
+                        return Err(format!(
+                            "DTLTO stage filename collision on {name:?}: {prev} vs {digest}"
+                        ));
+                    }
+                    continue;
+                }
+                let key = CasBlobKey::new(&digest, false);
+                let src = sandbox_mgr_c.cas.blob_path(&key).map_err(|e| {
+                    format!("missing CAS blob path for DTLTO input {digest}: {e}")
+                })?;
+                let dst = stage_dir.path().join(&name);
+                match std::fs::hard_link(&src, &dst) {
+                    Ok(()) => {}
+                    #[cfg(unix)]
+                    Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
+                        std::fs::copy(&src, &dst).map_err(|e| {
+                            format!(
+                                "failed copying DTLTO input {} to {}: {e}",
+                                src.display(),
+                                dst.display()
+                            )
+                        })?;
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "failed hardlinking DTLTO input {} to {}: {err}",
+                            src.display(),
+                            dst.display()
+                        ));
+                    }
+                }
+                staged.insert(name, digest);
+            }
+            Ok((pins, stage_dir))
+        },
+    );
+    tokio::pin!(stage_fut);
+
+    let stage_res = tokio::select! {
+        biased;
+        _ = recv_cancel_ref(&mut cancel_rx) => {
+            if let Ok(Ok((pins, stage_dir))) = stage_fut.await {
+                let _ = tokio::task::spawn_blocking(move || drop(stage_dir)).await;
+                drop(pins);
+            }
+            send_dtlto_backend_error(
+                &resp_tx,
+                stream_id,
+                "cancelled",
+                false,
+                0,
+                start.elapsed().as_millis() as u64,
+            )
+            .await;
+            return;
+        }
+        res = &mut stage_fut => res,
+    };
+
+    let (pins, stage_dir) = match stage_res {
+        Ok(Ok(v)) => v,
+        Ok(Err(err)) => {
+            send_dtlto_backend_error(
+                &resp_tx,
+                stream_id,
+                &err,
+                false,
+                0,
+                start.elapsed().as_millis() as u64,
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            send_dtlto_backend_error(
+                &resp_tx,
+                stream_id,
+                &format!("DTLTO input staging task panicked: {err}"),
+                false,
+                0,
+                start.elapsed().as_millis() as u64,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let compile_res = {
+        let (exec_cancel_tx, exec_cancel_rx) = oneshot::channel();
+        let compile_fut = run_bwrap_dtlto_compile_with_cgroup(
+            bwrap_bin,
+            max_job_fsize_bytes,
+            &clang_bin,
+            stage_dir.path(),
+            &req.primary_bc_name,
+            &req.index_bc_name,
+            &req.target_triple,
+            &validated_common_args,
+            req.min_memory_bytes,
+            timeout,
+            cgroup_cpu,
+            seccomp_mode,
+            exec_cancel_rx,
+        );
+        tokio::pin!(compile_fut);
+        tokio::select! {
+            biased;
+            _ = recv_cancel_ref(&mut cancel_rx) => {
+                let _ = exec_cancel_tx.send(());
+                let _ = compile_fut.await;
+                Err(BwrapDtltoError::Cancelled)
+            }
+            res = &mut compile_fut => res,
+        }
+    };
+
+    let _ = tokio::task::spawn_blocking(move || drop(stage_dir)).await;
+    drop(pins);
+
+    let out = match compile_res {
+        Ok(out) => out,
+        Err(BwrapDtltoError::OomKilled {
+            limit_bytes,
+            stderr,
+        }) => {
+            send_dtlto_backend_error(
+                &resp_tx,
+                stream_id,
+                &stderr,
+                true,
+                limit_bytes,
+                start.elapsed().as_millis() as u64,
+            )
+            .await;
+            return;
+        }
+        Err(BwrapDtltoError::Cancelled) => {
+            send_dtlto_backend_error(
+                &resp_tx,
+                stream_id,
+                "cancelled",
+                false,
+                0,
+                start.elapsed().as_millis() as u64,
+            )
+            .await;
+            return;
+        }
+        Err(BwrapDtltoError::Failed(err)) => {
+            send_dtlto_backend_error(
+                &resp_tx,
+                stream_id,
+                &format!("{err:#}"),
+                false,
+                0,
+                start.elapsed().as_millis() as u64,
+            )
+            .await;
+            return;
+        }
+    };
+
+    if out.obj_bytes.is_empty() || out.obj_bytes.len() > MAX_BITCODE_OBJECT_BYTES {
+        send_dtlto_backend_error(
+            &resp_tx,
+            stream_id,
+            &format!(
+                "compiled DTLTO object size {} outside 1..={MAX_BITCODE_OBJECT_BYTES}",
+                out.obj_bytes.len()
+            ),
+            false,
+            0,
+            out.duration_ms,
+        )
+        .await;
+        return;
+    }
+
+    let obj_raw_size = out.obj_bytes.len() as u64;
+    let duration_ms = out.duration_ms;
+    let obj_bytes_in = out.obj_bytes;
+    let hash_fut = tokio::task::spawn_blocking(move || {
+        let digest = blake3::hash(&obj_bytes_in).to_hex().to_string();
+        (digest, obj_bytes_in)
+    });
+    tokio::pin!(hash_fut);
+
+    let (obj_digest, obj_bytes) = tokio::select! {
+        biased;
+        _ = recv_cancel_ref(&mut cancel_rx) => {
+            send_dtlto_backend_error(
+                &resp_tx,
+                stream_id,
+                "cancelled",
+                false,
+                0,
+                start.elapsed().as_millis() as u64,
+            )
+            .await;
+            return;
+        }
+        res = &mut hash_fut => match res {
+            Ok(v) => v,
+            Err(err) => {
+                send_dtlto_backend_error(
+                    &resp_tx,
+                    stream_id,
+                    &format!("DTLTO object digest task panicked: {err}"),
+                    false,
+                    0,
+                    duration_ms,
+                )
+                .await;
+                return;
+            }
+        }
+    };
+
+    if send_chunked_payload(&resp_tx, stream_id, &obj_bytes, |data, is_last| {
+        data_response::Payload::DtltoBackendObjectChunk(DtltoBackendObjectChunk { data, is_last })
+    })
+    .await
+    .is_err()
+    {
+        return;
+    }
+
+    let _ = send_resp(
+        &resp_tx,
+        stream_id,
+        data_response::Payload::DtltoBackendJobDone(DtltoBackendJobDone {
+            ok: true,
+            obj_digest,
+            obj_raw_size,
+            error: String::new(),
+            duration_ms,
+            oom_killed: false,
+            oom_limit_bytes: 0,
+        }),
+    )
+    .await;
+}
+
+async fn handle_run_dtlto_backend_job(
+    state: &WorkerSharedState,
+    stream_id: u64,
+    req: RunDtltoBackendJobRequest,
+    conn: &mut DataConnState,
+    resp_tx: &mpsc::Sender<DataResponse>,
+) {
+    if conn.is_duplicate_stream(stream_id) {
+        send_stream_error(
+            resp_tx,
+            stream_id,
+            &format!("duplicate active stream_id {stream_id} for RunDtltoBackendJob"),
+        )
+        .await;
+        return;
+    }
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    {
+        let mut guard = conn.in_flight_cancels.lock().unwrap();
+        guard.insert(stream_id, cancel_tx);
+    }
+    let state_c = state.clone();
+    let resp_tx_c = resp_tx.clone();
+    let cancels_c = Arc::clone(&conn.in_flight_cancels);
+    tokio::spawn(async move {
+        execute_dtlto_backend_job(DtltoBackendJobTask {
+            state: state_c,
+            stream_id,
+            req,
+            resp_tx: resp_tx_c,
+            cancel_rx,
+            in_flight_cancels: cancels_c,
+        })
+        .await;
+    });
+}
+
+fn forward_rustc_inbound(conn: &DataConnState, stream_id: u64, ev: RustcInboundEvent) {
+    if let Some(tx) = conn
+        .in_flight_rustc_inputs
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&stream_id).cloned())
+    {
+        let _ = tx.send(ev);
+    }
+}
+
 async fn handle_data_connection(
     stream: crate::guest_proto::GuestStream,
     state: WorkerSharedState,
@@ -2925,44 +4236,20 @@ async fn handle_data_connection(
                 }
             }
             data_request::Payload::RustcSlotBoostGrant(grant) => {
-                if let Some(tx) = conn
-                    .in_flight_rustc_inputs
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.get(&stream_id).cloned())
-                {
-                    let _ = tx.send(RustcInboundEvent::SlotBoostGrant(grant.granted_extra_slots));
-                }
+                forward_rustc_inbound(
+                    &conn,
+                    stream_id,
+                    RustcInboundEvent::SlotBoostGrant(grant.granted_extra_slots),
+                );
             }
             data_request::Payload::RustcBitcodeCguResultHeader(hdr) => {
-                if let Some(tx) = conn
-                    .in_flight_rustc_inputs
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.get(&stream_id).cloned())
-                {
-                    let _ = tx.send(RustcInboundEvent::BitcodeResultHeader(hdr));
-                }
+                forward_rustc_inbound(&conn, stream_id, RustcInboundEvent::BitcodeResultHeader(hdr));
             }
             data_request::Payload::RustcBitcodeCguResultChunk(chunk) => {
-                if let Some(tx) = conn
-                    .in_flight_rustc_inputs
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.get(&stream_id).cloned())
-                {
-                    let _ = tx.send(RustcInboundEvent::BitcodeResultChunk(chunk));
-                }
+                forward_rustc_inbound(&conn, stream_id, RustcInboundEvent::BitcodeResultChunk(chunk));
             }
             data_request::Payload::RustcBitcodeResultsClosed(_) => {
-                if let Some(tx) = conn
-                    .in_flight_rustc_inputs
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.get(&stream_id).cloned())
-                {
-                    let _ = tx.send(RustcInboundEvent::BitcodeResultsClosed);
-                }
+                forward_rustc_inbound(&conn, stream_id, RustcInboundEvent::BitcodeResultsClosed);
             }
             data_request::Payload::RunBitcodeCguJob(bc_req) => {
                 handle_run_bitcode_cgu_job(&state, stream_id, bc_req, &mut conn, &resp_tx).await;
@@ -2978,33 +4265,40 @@ async fn handle_data_connection(
                 )
                 .await;
             }
-            data_request::Payload::RustcSlotParkAck(_)
-            | data_request::Payload::RustcSlotResumeGrant(_)
-            | data_request::Payload::RustcDtltoRequestBlobs(_)
-            | data_request::Payload::RustcDtltoResultHeader(_)
-            | data_request::Payload::RustcDtltoResultChunk(_) => {
-                send_stream_error(
-                    &resp_tx,
-                    stream_id,
-                    "DTLTO Link Leader vsock frames are not yet implemented (Phase 3)",
-                )
-                .await;
+            data_request::Payload::RustcSlotParkAck(ack) => {
+                forward_rustc_inbound(&conn, stream_id, RustcInboundEvent::SlotParkAck(ack.parked));
             }
-            data_request::Payload::RunDtltoBackendJob(_) => {
-                let _ = send_resp(
-                    &resp_tx,
+            data_request::Payload::RustcSlotResumeGrant(grant) => {
+                forward_rustc_inbound(
+                    &conn,
                     stream_id,
-                    data_response::Payload::DtltoBackendJobDone(DtltoBackendJobDone {
-                        ok: false,
-                        obj_digest: String::new(),
-                        obj_raw_size: 0,
-                        error: "RunDtltoBackendJob is not yet implemented (Phase 3)".to_string(),
-                        duration_ms: 0,
-                        oom_killed: false,
-                        oom_limit_bytes: 0,
-                    }),
-                )
-                .await;
+                    RustcInboundEvent::SlotResumeGrant(grant.granted_slots),
+                );
+            }
+            data_request::Payload::RustcDtltoRequestBlobs(req_blobs) => {
+                forward_rustc_inbound(
+                    &conn,
+                    stream_id,
+                    RustcInboundEvent::DtltoRequestBlobs(req_blobs),
+                );
+            }
+            data_request::Payload::RustcDtltoResultHeader(hdr) => {
+                forward_rustc_inbound(
+                    &conn,
+                    stream_id,
+                    RustcInboundEvent::DtltoResultHeader(hdr),
+                );
+            }
+            data_request::Payload::RustcDtltoResultChunk(chunk) => {
+                forward_rustc_inbound(
+                    &conn,
+                    stream_id,
+                    RustcInboundEvent::DtltoResultChunk(chunk),
+                );
+            }
+            data_request::Payload::RunDtltoBackendJob(dtlto_req) => {
+                handle_run_dtlto_backend_job(&state, stream_id, dtlto_req, &mut conn, &resp_tx)
+                    .await;
             }
         }
     }
@@ -3079,6 +4373,7 @@ pub async fn run_guest_worker_server(
         clang_bin_cell: Arc::new(OnceCell::new()),
         dsymutil_bin_cell: Arc::new(OnceCell::new()),
         llvm_ar_bin_cell: Arc::new(OnceCell::new()),
+        dtlto_clangs_cell: Arc::new(OnceCell::new()),
     };
 
     loop {
@@ -4276,5 +5571,863 @@ mod tests {
         drop(rx_zero_dropped);
         *pending.lock().unwrap() = Some(tx_zero_dropped);
         assert_eq!(deliver_slot_boost_grant(&pending, 0), None);
+    }
+
+    #[tokio::test]
+    async fn guest_worker_handles_dtlto_backend_job_and_leader_vsock_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let uds = dir.path().join("worker-dtlto-none.sock");
+        let scratch_dir = dir.path().join("scratch-none");
+        let cfg = GuestWorkerConfig {
+            listen: GuestListenAddr::Unix { path: uds.clone() },
+            scratch_dir: scratch_dir.clone(),
+            scratch_cas_max_bytes: 32 * 1024 * 1024,
+            toolchain_mount_base: dir.path().join("tc"),
+            sandbox_mode: WorkerSandboxMode::None,
+            driver_bin: None,
+            clang_bin: None,
+            dsymutil_bin: None,
+            llvm_ar_bin: None,
+            allow_toolchain_dir_override: true,
+            ready_fd: None,
+        };
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_task = tokio::spawn(run_guest_worker_server(cfg.clone(), shutdown_rx));
+        for _ in 0..50 {
+            if uds.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut client = UnixStream::connect(&uds).await.unwrap();
+        let dummy_digest = "a".repeat(64);
+
+        // 1. Invalid RunDtltoBackendJobRequest returns DtltoBackendJobDone { ok: false }.
+        let r_invalid = send_data(
+            &mut client,
+            DataRequest {
+                stream_id: 1,
+                payload: Some(data_request::Payload::RunDtltoBackendJob(
+                    RunDtltoBackendJobRequest {
+                        task_id: String::new(),
+                        batch_id: "b1".to_string(),
+                        parent_job_id: "j1".to_string(),
+                        llvm_major: 22,
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        common_backend_args: vec![],
+                        primary_bc_name: "a.bc".to_string(),
+                        primary_bc_digest: dummy_digest.clone(),
+                        index_bc_name: "a.thinlto.bc".to_string(),
+                        index_bc_digest: dummy_digest.clone(),
+                        imports: vec![],
+                        min_memory_bytes: 0,
+                        timeout_secs: 30,
+                    },
+                )),
+            },
+        )
+        .await;
+        match r_invalid.payload {
+            Some(data_response::Payload::DtltoBackendJobDone(done)) => {
+                assert!(!done.ok);
+                assert!(done.error.contains("task_id"), "unexpected error: {}", done.error);
+            }
+            other => panic!("expected DtltoBackendJobDone, got {other:?}"),
+        }
+
+        // 2. WorkerSandboxMode::None returns DtltoBackendJobDone { ok: false } cleanly.
+        let r_none = send_data(
+            &mut client,
+            DataRequest {
+                stream_id: 2,
+                payload: Some(data_request::Payload::RunDtltoBackendJob(
+                    RunDtltoBackendJobRequest {
+                        task_id: "t2".to_string(),
+                        batch_id: "b1".to_string(),
+                        parent_job_id: "j1".to_string(),
+                        llvm_major: 22,
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        common_backend_args: vec!["--target=x86_64-unknown-linux-gnu".to_string()],
+                        primary_bc_name: "a.bc".to_string(),
+                        primary_bc_digest: dummy_digest.clone(),
+                        index_bc_name: "a.thinlto.bc".to_string(),
+                        index_bc_digest: dummy_digest.clone(),
+                        imports: vec![],
+                        min_memory_bytes: 0,
+                        timeout_secs: 30,
+                    },
+                )),
+            },
+        )
+        .await;
+        match r_none.payload {
+            Some(data_response::Payload::DtltoBackendJobDone(done)) => {
+                assert!(!done.ok);
+                assert!(done.error.contains("linux-ns"), "unexpected error: {}", done.error);
+            }
+            other => panic!("expected DtltoBackendJobDone, got {other:?}"),
+        }
+
+        // 3. Invalid thinlto_mode on RunRustcJob returns ExecutionError.
+        let r_bad_mode = send_data(
+            &mut client,
+            DataRequest {
+                stream_id: 3,
+                payload: Some(data_request::Payload::RunRustcJob(RunRustcJobRequest {
+                    job_id: "j-bad-mode".to_string(),
+                    toolchain_slot: 0,
+                    toolchain_dir_override: String::new(),
+                    driver: GuestRustDriver::Rustc as i32,
+                    normalized_args: vec![],
+                    normalized_env: vec![],
+                    input_manifest: vec![],
+                    timeout_ms: 5000,
+                    link_mode: LinkMode::ClientVirtualSysroot as i32,
+                    target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    rustc_release: "1.90.0".to_string(),
+                    parallel_frontend_threads: 1,
+                    cpu_slots: 1,
+                    enable_pipelining: false,
+                    enable_slot_control: false,
+                    bitcode_shard_spec: None,
+                    min_memory_bytes: 0,
+                    real_ws_manifest_root: String::new(),
+                    thinlto_mode: 99,
+                    dtlto_enabled: false,
+                    dtlto_llvm_major: 0,
+                })),
+            },
+        )
+        .await;
+        match r_bad_mode.payload {
+            Some(data_response::Payload::RustcJobDone(done)) => {
+                assert_eq!(done.outcome_kind, RustcOutcomeKind::ExecutionError as i32);
+                assert!(done.error_or_fallback_reason.contains("thinlto_mode"));
+            }
+            other => panic!("expected RustcJobDone ExecutionError, got {other:?}"),
+        }
+
+        // 4. Stale Link Leader inbound frames on an inactive stream do not crash the connection.
+        write_frame(
+            &mut client,
+            &DataRequest {
+                stream_id: 4,
+                payload: Some(data_request::Payload::RustcSlotParkAck(
+                    crate::guest_proto::RustcSlotParkAck { parked: true },
+                )),
+            },
+        )
+        .await
+        .unwrap();
+        let q_ok = send_data(
+            &mut client,
+            DataRequest {
+                stream_id: 5,
+                payload: Some(data_request::Payload::QueryPresentBlobs(
+                    QueryPresentBlobsRequest {
+                        blobs: vec![BlobKeySpec {
+                            digest: dummy_digest.clone(),
+                            is_executable: false,
+                            is_tree_bundle: false,
+                        }],
+                    },
+                )),
+            },
+        )
+        .await;
+        assert!(matches!(
+            q_ok.payload,
+            Some(data_response::Payload::QueryPresentBlobsResp(
+                QueryPresentBlobsResponse { present }
+            )) if present == vec![false]
+        ));
+
+        drop(client);
+        let _ = shutdown_tx.send(());
+        server_task.await.unwrap().unwrap();
+
+        // 5. VsockDtltoHostBridge + spawn_slot_forwarder + spawn_bc_result_pump round-trip & close.
+        {
+            let leader_work_dir = dir.path().join("leader-work");
+            std::fs::create_dir_all(&leader_work_dir).unwrap();
+            let leader_src_dir = dir.path().join("leader-src");
+            std::fs::create_dir_all(&leader_src_dir).unwrap();
+
+            let hit_bytes = b"hit-bc-payload".to_vec();
+            let hit_digest = blake3::hash(&hit_bytes).to_hex().to_string();
+            let miss_bytes = vec![0x5a; DEFAULT_GUEST_BLOB_CHUNK_BYTES + 123];
+            let miss_digest = blake3::hash(&miss_bytes).to_hex().to_string();
+            std::fs::write(leader_src_dir.join("hit.bc"), &hit_bytes).unwrap();
+            std::fs::write(leader_src_dir.join("miss.bc"), &miss_bytes).unwrap();
+
+            let mut digest_to_host_file = HashMap::new();
+            digest_to_host_file.insert(
+                hit_digest.clone(),
+                ConfinedHostFile {
+                    root_dir: leader_src_dir.clone(),
+                    rel_path: PathBuf::from("hit.bc"),
+                    size_bytes: hit_bytes.len() as u64,
+                },
+            );
+            digest_to_host_file.insert(
+                miss_digest.clone(),
+                ConfinedHostFile {
+                    root_dir: leader_src_dir.clone(),
+                    rel_path: PathBuf::from("miss.bc"),
+                    size_bytes: miss_bytes.len() as u64,
+                },
+            );
+
+            let (resp_tx, mut resp_rx) = mpsc::channel::<DataResponse>(64);
+            let (rustc_in_tx, rustc_in_rx) = mpsc::unbounded_channel::<RustcInboundEvent>();
+            let (slot_tx, slot_rx) = mpsc::unbounded_channel::<SlotControlMsg>();
+            let (dtlto_in_tx, dtlto_in_rx) = mpsc::unbounded_channel::<DtltoInboundEvent>();
+            let slot_replies = Arc::new(Mutex::new(SlotPendingReplies::default()));
+            let bitcode_obj_downloads: RefcountedBlobStash = Arc::new(Mutex::new(HashMap::new()));
+            let chunk_tx_lock = Arc::new(TokioMutex::new(()));
+
+            let slot_handle = spawn_slot_forwarder(
+                42,
+                slot_rx,
+                Arc::clone(&slot_replies),
+                resp_tx.clone(),
+            );
+            let pump_handle = spawn_bc_result_pump(
+                42,
+                "leader-job-1".to_string(),
+                rustc_in_rx,
+                None,
+                Arc::clone(&slot_replies),
+                bitcode_obj_downloads,
+                Some(dtlto_in_tx),
+                resp_tx.clone(),
+            );
+
+            // 5a. ParkDtlto & ResumeDtlto round-trip.
+            let (park_tx, park_rx) = oneshot::channel();
+            slot_tx.send(SlotControlMsg::ParkDtlto { reply_tx: park_tx }).unwrap();
+            let park_frame = resp_rx.recv().await.unwrap();
+            assert!(matches!(
+                park_frame.payload,
+                Some(data_response::Payload::RustcSlotPark(_))
+            ));
+            rustc_in_tx.send(RustcInboundEvent::SlotParkAck(true)).unwrap();
+            assert!(park_rx.await.unwrap());
+
+            let (res_tx, res_rx) = oneshot::channel();
+            slot_tx
+                .send(SlotControlMsg::ResumeDtlto {
+                    desired_extra: 3,
+                    reply_tx: res_tx,
+                })
+                .unwrap();
+            let res_frame = resp_rx.recv().await.unwrap();
+            assert!(matches!(
+                res_frame.payload,
+                Some(data_response::Payload::RustcSlotResumeRequest(ref r)) if r.desired_extra_slots == 3
+            ));
+            rustc_in_tx.send(RustcInboundEvent::SlotResumeGrant(2)).unwrap();
+            assert_eq!(res_rx.await.unwrap(), 2);
+
+            // 5b. VsockDtltoHostBridge submit_and_upload_missing (uploads ONLY miss_digest, never hit_digest!).
+            let bridge = VsockDtltoHostBridge::new(
+                42,
+                resp_tx.clone(),
+                chunk_tx_lock,
+                dtlto_in_rx,
+                leader_work_dir.clone(),
+            );
+            let submit = crate::proto::ThinLtoBatchSubmit {
+                batch_id: "batch-1".to_string(),
+                parent_job_id: "leader-job-1".to_string(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["--target=x86_64-unknown-linux-gnu".to_string()],
+                jobs: vec![
+                    crate::proto::ThinLtoJobSpec {
+                        job_index: 0,
+                        primary_bc_name: "hit.bc".to_string(),
+                        primary_bc_digest: hit_digest.clone(),
+                        index_bc_name: "hit.thinlto.bc".to_string(),
+                        index_bc_digest: hit_digest.clone(),
+                        imports: vec![],
+                    },
+                    crate::proto::ThinLtoJobSpec {
+                        job_index: 1,
+                        primary_bc_name: "miss.bc".to_string(),
+                        primary_bc_digest: miss_digest.clone(),
+                        index_bc_name: "miss.thinlto.bc".to_string(),
+                        index_bc_digest: miss_digest.clone(),
+                        imports: vec![],
+                    },
+                    crate::proto::ThinLtoJobSpec {
+                        job_index: 2,
+                        primary_bc_name: "miss2.bc".to_string(),
+                        primary_bc_digest: miss_digest.clone(),
+                        index_bc_name: "miss2.thinlto.bc".to_string(),
+                        index_bc_digest: miss_digest.clone(),
+                        imports: vec![],
+                    },
+                ],
+            };
+
+            let submit_fut = bridge.submit_and_upload_missing(submit.clone(), digest_to_host_file);
+            tokio::pin!(submit_fut);
+
+            let mut submit_buf = Vec::new();
+            let mut declared_submit_len = 0u64;
+            loop {
+                tokio::select! {
+                    _ = &mut submit_fut => panic!("submit_and_upload_missing returned early"),
+                    Some(frame) = resp_rx.recv() => {
+                        match frame.payload {
+                            Some(data_response::Payload::RustcDtltoBatchSubmitHeader(h)) => {
+                                declared_submit_len = h.total_size_bytes;
+                            }
+                            Some(data_response::Payload::RustcDtltoBatchSubmitChunk(c)) => {
+                                submit_buf.extend_from_slice(&c.data);
+                                if c.is_last {
+                                    break;
+                                }
+                            }
+                            other => panic!("unexpected frame during submit: {other:?}"),
+                        }
+                    }
+                }
+            }
+            assert_eq!(submit_buf.len() as u64, declared_submit_len);
+            let decoded_submit = crate::proto::ThinLtoBatchSubmit::decode(submit_buf.as_slice()).unwrap();
+            assert_eq!(decoded_submit, submit);
+
+            // Request ONLY miss_digest (hit_digest is a Cloud AC hit and must NOT be uploaded!).
+            rustc_in_tx
+                .send(RustcInboundEvent::DtltoRequestBlobs(
+                    crate::proto::ThinLtoRequestBlobs {
+                        batch_id: "batch-1".to_string(),
+                        parent_job_id: "leader-job-1".to_string(),
+                        missing_digests: vec![miss_digest.clone()],
+                        rejected_reason: String::new(),
+                    },
+                ))
+                .unwrap();
+
+            let mut uploaded_digests = Vec::new();
+            let mut uploaded_miss_bytes = Vec::new();
+            let mut saw_last = false;
+            let mut submit_done = false;
+            while !(submit_done && saw_last) {
+                tokio::select! {
+                    res = &mut submit_fut, if !submit_done => {
+                        res.expect("submit_and_upload_missing must succeed");
+                        submit_done = true;
+                    }
+                    Some(frame) = resp_rx.recv(), if !saw_last => {
+                        match frame.payload {
+                            Some(data_response::Payload::RustcDtltoBlobHeader(h)) => {
+                                assert_eq!(h.batch_id, "batch-1");
+                                uploaded_digests.push(h.digest.clone());
+                                assert_eq!(h.digest, miss_digest);
+                                assert_eq!(h.total_size_bytes, miss_bytes.len() as u64);
+                            }
+                            Some(data_response::Payload::RustcDtltoBlobChunk(c)) => {
+                                uploaded_miss_bytes.extend_from_slice(&c.data);
+                                if c.is_last {
+                                    saw_last = true;
+                                }
+                            }
+                            other => panic!("unexpected frame during blob upload: {other:?}"),
+                        }
+                    }
+                }
+            }
+            assert_eq!(uploaded_digests, vec![miss_digest.clone()]);
+            assert_eq!(uploaded_miss_bytes, miss_bytes);
+
+            // 5c. run_batch_and_collect_results: compile_locally=true + duplicate-digest spilled .o!
+            let collect_fut = bridge.run_batch_and_collect_results("batch-1", "leader-job-1", 3);
+            tokio::pin!(collect_fut);
+
+            let ready_frame = tokio::select! {
+                _ = &mut collect_fut => panic!("run_batch_and_collect_results returned early"),
+                Some(f) = resp_rx.recv() => f,
+            };
+            assert!(matches!(
+                ready_frame.payload,
+                Some(data_response::Payload::RustcDtltoBatchInputsReady(ref r)) if r.batch_id == "batch-1"
+            ));
+
+            let obj_bytes: Vec<u8> = (0..(DEFAULT_GUEST_BLOB_CHUNK_BYTES + 77))
+                .map(|i| (i % 251) as u8)
+                .collect();
+            let obj_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+            let obj_half = DEFAULT_GUEST_BLOB_CHUNK_BYTES;
+
+            // Job 0: compile_locally = true (0 chunks)
+            rustc_in_tx
+                .send(RustcInboundEvent::DtltoResultHeader(RustcDtltoResultHeader {
+                    batch_id: "batch-1".to_string(),
+                    job_index: 0,
+                    compile_locally: true,
+                    obj_digest: String::new(),
+                    obj_raw_size: 0,
+                    error: String::new(),
+                    from_cache: false,
+                }))
+                .unwrap();
+
+            // Job 1 & Job 2: identical obj_digest delivered in multi-chunks.
+            for job_index in [1u32, 2u32] {
+                rustc_in_tx
+                    .send(RustcInboundEvent::DtltoResultHeader(RustcDtltoResultHeader {
+                        batch_id: "batch-1".to_string(),
+                        job_index,
+                        compile_locally: false,
+                        obj_digest: obj_digest.clone(),
+                        obj_raw_size: obj_bytes.len() as u64,
+                        error: String::new(),
+                        from_cache: job_index == 1,
+                    }))
+                    .unwrap();
+                rustc_in_tx
+                    .send(RustcInboundEvent::DtltoResultChunk(RustcDtltoResultChunk {
+                        data: obj_bytes[..obj_half].to_vec(),
+                        is_last: false,
+                    }))
+                    .unwrap();
+                rustc_in_tx
+                    .send(RustcInboundEvent::DtltoResultChunk(RustcDtltoResultChunk {
+                        data: obj_bytes[obj_half..].to_vec(),
+                        is_last: true,
+                    }))
+                    .unwrap();
+            }
+
+            let batch_outcome = collect_fut
+                .await
+                .expect("run_batch_and_collect_results must succeed");
+            assert_eq!(batch_outcome.results.len(), 3);
+            assert!(batch_outcome.results[0].compile_locally);
+            assert!(!batch_outcome.results[1].compile_locally);
+            assert!(batch_outcome.results[1].obj_zstd_inline.is_empty());
+            assert!(!batch_outcome.results[2].compile_locally);
+            assert!(batch_outcome.results[2].obj_zstd_inline.is_empty());
+
+            // Concurrent download_output_object for duplicate digest works cleanly.
+            let (d1, d2) = tokio::join!(
+                bridge.download_output_object(&obj_digest, obj_bytes.len() as u64),
+                bridge.download_output_object(&obj_digest, obj_bytes.len() as u64),
+            );
+            assert_eq!(d1.unwrap(), obj_bytes);
+            assert_eq!(d2.unwrap(), obj_bytes);
+
+            // cancel_batch sends RustcDtltoBatchCancel and cleans up the per-batch TempDir.
+            bridge.cancel_batch("batch-1", "leader-job-1", "done").await;
+            let cancel_frame = resp_rx.recv().await.unwrap();
+            assert!(matches!(
+                cancel_frame.payload,
+                Some(data_response::Payload::RustcDtltoBatchCancel(ref c)) if c.batch_id == "batch-1"
+            ));
+            assert_eq!(std::fs::read_dir(&leader_work_dir).unwrap().count(), 0);
+
+            // Closing inbound channel wakes ParkDtlto (false) and ResumeDtlto (0) without hanging.
+            drop(rustc_in_tx);
+            pump_handle.await.unwrap();
+
+            let (park2_tx, park2_rx) = oneshot::channel();
+            slot_tx.send(SlotControlMsg::ParkDtlto { reply_tx: park2_tx }).unwrap();
+            assert!(!park2_rx.await.unwrap());
+            let (res2_tx, res2_rx) = oneshot::channel();
+            slot_tx
+                .send(SlotControlMsg::ResumeDtlto {
+                    desired_extra: 1,
+                    reply_tx: res2_tx,
+                })
+                .unwrap();
+            assert_eq!(res2_rx.await.unwrap(), 0);
+
+            drop(slot_tx);
+            slot_handle.await.unwrap();
+        }
+
+        // 6. Real LinuxNs guest Peer Worker tests (missing blob, cancel, and real compile when clang-22+ & bwrap exist).
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(bwrap_bin) = crate::worker::bwrap::probe_bwrap_sandbox(None) {
+                let cgroup_cpu = CgroupCpuController::probe_with_policy(
+                    crate::config::CGROUP_CPU_MODE_AUTO,
+                    None,
+                    CgroupResourcePolicy::default(),
+                )
+                .unwrap();
+                let linux_sandbox = WorkerSandboxMode::LinuxNs {
+                    bwrap_bin: bwrap_bin.clone(),
+                    max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+                    helper_exe: None,
+                    cgroup_cpu,
+                    seccomp_mode: SeccompMode::Off,
+                };
+                let linux_uds = dir.path().join("worker-dtlto-linux.sock");
+                let linux_scratch = dir.path().join("scratch-linux");
+                let linux_cfg = GuestWorkerConfig {
+                    listen: GuestListenAddr::Unix {
+                        path: linux_uds.clone(),
+                    },
+                    scratch_dir: linux_scratch.clone(),
+                    scratch_cas_max_bytes: 64 * 1024 * 1024,
+                    toolchain_mount_base: dir.path().join("tc"),
+                    sandbox_mode: linux_sandbox,
+                    driver_bin: None,
+                    clang_bin: None,
+                    dsymutil_bin: None,
+                    llvm_ar_bin: None,
+                    allow_toolchain_dir_override: true,
+                    ready_fd: None,
+                };
+
+                let (l_shutdown_tx, l_shutdown_rx) = oneshot::channel();
+                let l_server_task =
+                    tokio::spawn(run_guest_worker_server(linux_cfg.clone(), l_shutdown_rx));
+                for _ in 0..50 {
+                    if linux_uds.exists() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let mut l_client = UnixStream::connect(&linux_uds).await.unwrap();
+
+                let clangs = discover_dtlto_clang_backends();
+                #[cfg(target_arch = "x86_64")]
+                let host_triple = "x86_64-unknown-linux-gnu";
+                #[cfg(target_arch = "aarch64")]
+                let host_triple = "aarch64-unknown-linux-gnu";
+
+                if let Some(clang) = clangs
+                    .iter()
+                    .find(|c| c.info.supported_targets.iter().any(|t| t == host_triple))
+                {
+                    let major = clang.info.llvm_major;
+
+                    // 6a. Missing staged blob returns DtltoBackendJobDone { ok: false }.
+                    let missing_resp = send_data(
+                        &mut l_client,
+                        DataRequest {
+                            stream_id: 1,
+                            payload: Some(data_request::Payload::RunDtltoBackendJob(
+                                RunDtltoBackendJobRequest {
+                                    task_id: "t-missing".to_string(),
+                                    batch_id: "b-linux".to_string(),
+                                    parent_job_id: "j-linux".to_string(),
+                                    llvm_major: major,
+                                    target_triple: host_triple.to_string(),
+                                    common_backend_args: vec![format!("--target={host_triple}")],
+                                    primary_bc_name: "a.bc".to_string(),
+                                    primary_bc_digest: dummy_digest.clone(),
+                                    index_bc_name: "a.thinlto.bc".to_string(),
+                                    index_bc_digest: dummy_digest.clone(),
+                                    imports: vec![],
+                                    min_memory_bytes: 0,
+                                    timeout_secs: 30,
+                                },
+                            )),
+                        },
+                    )
+                    .await;
+                    match missing_resp.payload {
+                        Some(data_response::Payload::DtltoBackendJobDone(done)) => {
+                            assert!(!done.ok);
+                            assert!(
+                                done.error.contains("missing staged blob"),
+                                "unexpected error: {}",
+                                done.error
+                            );
+                        }
+                        other => panic!("expected DtltoBackendJobDone missing blob, got {other:?}"),
+                    }
+
+                    // 6b. Pre-cancelled execute_dtlto_backend_job ALWAYS sends DtltoBackendJobDone { ok: false, error: "cancelled" }.
+                    {
+                        let tmp_mgr = Arc::new(
+                            SandboxManager::new(
+                                linux_scratch.join("cas"),
+                                linux_scratch.join("work"),
+                                64 * 1024 * 1024,
+                                false,
+                            )
+                            .unwrap(),
+                        );
+                        let st = WorkerSharedState {
+                            cfg: Arc::new(linux_cfg.clone()),
+                            sandbox_mgr: tmp_mgr,
+                            effective_cas_max_bytes: 64 * 1024 * 1024,
+                            worker_glibc: None,
+                            clang_bin_cell: Arc::new(OnceCell::new()),
+                            dsymutil_bin_cell: Arc::new(OnceCell::new()),
+                            llvm_ar_bin_cell: Arc::new(OnceCell::new()),
+                            dtlto_clangs_cell: Arc::new(OnceCell::new()),
+                        };
+                        let (tx, mut rx) = mpsc::channel(4);
+                        let (cancel_tx, cancel_rx) = oneshot::channel();
+                        let cancels = Arc::new(Mutex::new(HashMap::new()));
+                        let _ = cancel_tx.send(());
+                        execute_dtlto_backend_job(DtltoBackendJobTask {
+                            state: st,
+                            stream_id: 99,
+                            req: RunDtltoBackendJobRequest {
+                                task_id: "t-cancel".to_string(),
+                                batch_id: "b-linux".to_string(),
+                                parent_job_id: "j-linux".to_string(),
+                                llvm_major: major,
+                                target_triple: host_triple.to_string(),
+                                common_backend_args: vec![format!("--target={host_triple}")],
+                                primary_bc_name: "a.bc".to_string(),
+                                primary_bc_digest: dummy_digest.clone(),
+                                index_bc_name: "a.thinlto.bc".to_string(),
+                                index_bc_digest: dummy_digest.clone(),
+                                imports: vec![],
+                                min_memory_bytes: 0,
+                                timeout_secs: 30,
+                            },
+                            resp_tx: tx,
+                            cancel_rx,
+                            in_flight_cancels: cancels,
+                        })
+                        .await;
+                        let cancel_done = rx.recv().await.expect("must send DtltoBackendJobDone on cancel");
+                        assert!(matches!(
+                            cancel_done.payload,
+                            Some(data_response::Payload::DtltoBackendJobDone(ref d))
+                                if !d.ok && d.error == "cancelled" && !d.oom_killed
+                        ));
+                    }
+
+                    // 6c. Real ThinLTO bitcode + index compilation over UDS if matching ld.lld-<major>/ld.lld exists.
+                    let lld_candidate = [format!("ld.lld-{major}"), "ld.lld".to_string()]
+                        .into_iter()
+                        .find_map(|name| {
+                            let which_out = std::process::Command::new("which").arg(&name).output().ok()?;
+                            if !which_out.status.success() {
+                                return None;
+                            }
+                            let p = PathBuf::from(String::from_utf8_lossy(&which_out.stdout).trim());
+                            let ver = std::process::Command::new(&p)
+                                .args(["-flavor", "gnu", "--version"])
+                                .output()
+                                .ok()?;
+                            String::from_utf8_lossy(&ver.stdout)
+                                .contains(&format!("LLD {major}."))
+                                .then_some(p)
+                        });
+                    if let Some(lld_bin) = lld_candidate {
+                        let bc_dir = dir.path().join("real-bc");
+                        std::fs::create_dir_all(&bc_dir).unwrap();
+                        let a_c = bc_dir.join("a.c");
+                        let b_c = bc_dir.join("b.c");
+                        let a_bc = bc_dir.join("a.bc");
+                        let b_bc = bc_dir.join("b.bc");
+                        std::fs::write(
+                            &a_c,
+                            b"extern int helper(int x);\nint entry(int x) { return helper(x) + 2; }\n",
+                        )
+                        .unwrap();
+                        std::fs::write(&b_c, b"int helper(int x) { return x * 3; }\n").unwrap();
+                        for (src, dst) in [(&a_c, &a_bc), (&b_c, &b_bc)] {
+                            let out = std::process::Command::new(&clang.clang_bin)
+                                .args([
+                                    "-flto=thin",
+                                    "-c",
+                                    "-O2",
+                                    "-fpic",
+                                    &format!("--target={host_triple}"),
+                                ])
+                                .arg(src)
+                                .arg("-o")
+                                .arg(dst)
+                                .output()
+                                .unwrap();
+                            assert!(out.status.success());
+                        }
+                        let thin_out = std::process::Command::new(&lld_bin)
+                            .args(["-flavor", "gnu", "-r", "--thinlto-index-only"])
+                            .arg(&a_bc)
+                            .arg(&b_bc)
+                            .output()
+                            .unwrap();
+                        assert!(thin_out.status.success());
+
+                        let a_bytes = std::fs::read(&a_bc).unwrap();
+                        let a_idx_bytes = std::fs::read(bc_dir.join("a.bc.thinlto.bc")).unwrap();
+                        let b_bytes = std::fs::read(&b_bc).unwrap();
+                        let a_digest = blake3::hash(&a_bytes).to_hex().to_string();
+                        let a_idx_digest = blake3::hash(&a_idx_bytes).to_hex().to_string();
+                        let b_digest = blake3::hash(&b_bytes).to_hex().to_string();
+
+                        let mut next_sid = 10u64;
+                        for (digest, bytes) in [
+                            (&a_digest, &a_bytes),
+                            (&a_idx_digest, &a_idx_bytes),
+                            (&b_digest, &b_bytes),
+                        ] {
+                            let sid = next_sid;
+                            next_sid += 1;
+                            write_frame(
+                                &mut l_client,
+                                &DataRequest {
+                                    stream_id: sid,
+                                    payload: Some(data_request::Payload::StageBlobHeader(
+                                        StageBlobHeader {
+                                            blob: Some(BlobKeySpec {
+                                                digest: digest.clone(),
+                                                is_executable: false,
+                                                is_tree_bundle: false,
+                                            }),
+                                            total_size_bytes: bytes.len() as u64,
+                                        },
+                                    )),
+                                },
+                            )
+                            .await
+                            .unwrap();
+                            let ack = send_data(
+                                &mut l_client,
+                                DataRequest {
+                                    stream_id: sid,
+                                    payload: Some(data_request::Payload::StageBlobChunk(
+                                        StageBlobChunk {
+                                            data: bytes.clone(),
+                                            is_last: true,
+                                        },
+                                    )),
+                                },
+                            )
+                            .await;
+                            assert!(matches!(
+                                ack.payload,
+                                Some(data_response::Payload::StageBlobAck(StageBlobAck { ok: true, .. }))
+                            ));
+                        }
+
+                        // Notice: ThinLink emitted import path is host path; find the import path in index or
+                        // stage both bare name and run only if index imports match, OR use b_bc if referenced.
+                        // Actually `ld.lld` emitted absolute host path for `b.bc` in `a.bc.thinlto.bc`, which
+                        // won't match `/__shardc__/dtlto/b.bc` unless ThinLink ran inside `/__shardc__/dtlto`!
+                        // Running `ld.lld --thinlto-prefix-replace=<bc_dir>;/__shardc__/dtlto` rewrites it cleanly!
+                        let prefix_replace =
+                            format!("--thinlto-prefix-replace={};{}", bc_dir.display(), crate::dtlto_validate::DTLTO_CANONICAL_DIR);
+                        let thin_out2 = std::process::Command::new(&lld_bin)
+                            .args(["-flavor", "gnu", "-r", "--thinlto-index-only", &prefix_replace])
+                            .arg(&a_bc)
+                            .arg(&b_bc)
+                            .output()
+                            .unwrap();
+                        if thin_out2.status.success() {
+                            let a_idx2_bytes = std::fs::read(bc_dir.join("a.bc.thinlto.bc")).unwrap();
+                            let a_idx2_digest = blake3::hash(&a_idx2_bytes).to_hex().to_string();
+                            let sid = next_sid;
+                            next_sid += 1;
+                            write_frame(
+                                &mut l_client,
+                                &DataRequest {
+                                    stream_id: sid,
+                                    payload: Some(data_request::Payload::StageBlobHeader(
+                                        StageBlobHeader {
+                                            blob: Some(BlobKeySpec {
+                                                digest: a_idx2_digest.clone(),
+                                                is_executable: false,
+                                                is_tree_bundle: false,
+                                            }),
+                                            total_size_bytes: a_idx2_bytes.len() as u64,
+                                        },
+                                    )),
+                                },
+                            )
+                            .await
+                            .unwrap();
+                            let ack = send_data(
+                                &mut l_client,
+                                DataRequest {
+                                    stream_id: sid,
+                                    payload: Some(data_request::Payload::StageBlobChunk(
+                                        StageBlobChunk {
+                                            data: a_idx2_bytes,
+                                            is_last: true,
+                                        },
+                                    )),
+                                },
+                            )
+                            .await;
+                            assert!(matches!(
+                                ack.payload,
+                                Some(data_response::Payload::StageBlobAck(StageBlobAck { ok: true, .. }))
+                            ));
+
+                            let compile_sid = next_sid;
+                            write_frame(
+                                &mut l_client,
+                                &DataRequest {
+                                    stream_id: compile_sid,
+                                    payload: Some(data_request::Payload::RunDtltoBackendJob(
+                                        RunDtltoBackendJobRequest {
+                                            task_id: "t-real".to_string(),
+                                            batch_id: "b-linux".to_string(),
+                                            parent_job_id: "j-linux".to_string(),
+                                            llvm_major: major,
+                                            target_triple: host_triple.to_string(),
+                                            common_backend_args: vec![
+                                                format!("--target={host_triple}"),
+                                                "-O2".to_string(),
+                                                "-fpic".to_string(),
+                                            ],
+                                            primary_bc_name: "a.bc".to_string(),
+                                            primary_bc_digest: a_digest,
+                                            index_bc_name: "a.bc.thinlto.bc".to_string(),
+                                            index_bc_digest: a_idx2_digest,
+                                            imports: vec![crate::proto::ThinLtoImportInput {
+                                                name: "b.bc".to_string(),
+                                                digest: b_digest,
+                                            }],
+                                            min_memory_bytes: 0,
+                                            timeout_secs: 30,
+                                        },
+                                    )),
+                                },
+                            )
+                            .await
+                            .unwrap();
+
+                            let mut compiled_obj = Vec::new();
+                            loop {
+                                let resp = read_frame::<_, DataResponse>(&mut l_client)
+                                    .await
+                                    .unwrap()
+                                    .unwrap();
+                                assert_eq!(resp.stream_id, compile_sid);
+                                match resp.payload {
+                                    Some(data_response::Payload::DtltoBackendObjectChunk(c)) => {
+                                        compiled_obj.extend_from_slice(&c.data);
+                                    }
+                                    Some(data_response::Payload::DtltoBackendJobDone(done)) => {
+                                        assert!(done.ok, "real DTLTO backend job failed: {}", done.error);
+                                        assert_eq!(compiled_obj.len() as u64, done.obj_raw_size);
+                                        assert_eq!(
+                                            blake3::hash(&compiled_obj).to_hex().to_string(),
+                                            done.obj_digest
+                                        );
+                                        break;
+                                    }
+                                    other => panic!("unexpected DTLTO backend response: {other:?}"),
+                                }
+                            }
+                        }
+                    }
+                }
+
+                drop(l_client);
+                let _ = l_shutdown_tx.send(());
+                l_server_task.await.unwrap().unwrap();
+            }
+        }
     }
 }
