@@ -409,6 +409,7 @@ async fn send_success_completion(
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await

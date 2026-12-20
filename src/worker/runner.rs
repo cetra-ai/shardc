@@ -8023,6 +8023,7 @@ async fn run_assigned_job(
     let requires_clippy = crate::action_key::request_requires_clippy(&req);
     let requires_rustdoc = crate::action_key::request_requires_rustdoc(&req);
     let requires_bundled_rust_lld = crate::action_key::request_requires_bundled_rust_lld(&req);
+    let is_transparent_dtlto = crate::action_key::request_is_transparent_dtlto(&req);
     let MatchedToolchain {
         rustc_bin,
         clippy_bin,
@@ -8513,15 +8514,10 @@ async fn run_assigned_job(
         (None, None, Some(permit))
     };
 
-    let parsed_llvm_major = req
-        .llvm_version
-        .split('.')
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
+    let parsed_llvm_major = crate::dtlto_validate::parse_llvm_major(&req.llvm_version);
     let dtlto_config = if matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. })
         && link_mode == LinkMode::ClientVirtualSysroot
-        && requires_bundled_rust_lld
+        && (requires_bundled_rust_lld || is_transparent_dtlto)
         && matched_supports_dtlto_leader
         && crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&req.target_triple.as_str())
         && rustdoc_test.is_none()
@@ -8550,10 +8546,12 @@ async fn run_assigned_job(
             bridge,
             local_clang_bin,
             work_dir: sandbox_mgr.work_dir.clone(),
+            transparent_dtlto: is_transparent_dtlto && !requires_bundled_rust_lld,
         })
     } else {
         None
     };
+    let dtlto_config_was_none = dtlto_config.is_none();
 
     let normalized_args =
         ensure_worker_target_arg(req.normalized_args, &tc_host_triple, &req.target_triple);
@@ -8760,6 +8758,8 @@ async fn run_assigned_job(
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                dtlto_fallback,
+                dtlto_telemetry,
             } => {
                 if !is_sharded {
                     update_speed_score_completed(&speed_score, base_score);
@@ -8771,7 +8771,9 @@ async fn run_assigned_job(
                             result: Some(result),
                             duration_ms,
                             inline_outputs,
-                            dtlto_telemetry: None,
+                            dtlto_telemetry,
+                            dtlto_fallback: dtlto_fallback
+                                || (is_transparent_dtlto && dtlto_config_was_none),
                         })),
                     })
                     .await;
@@ -8935,6 +8937,7 @@ fn find_matching_toolchain_inner(
     let require_darwin_lld = crate::worker::toolchain::is_darwin_target(&req.target_triple);
     let require_msvc_lld = crate::worker::toolchain::is_windows_msvc_target(&req.target_triple);
     let require_bundled_rust_lld = crate::action_key::request_requires_bundled_rust_lld(req);
+    let require_dtlto_leader = crate::action_key::request_requires_dtlto_leader(req);
     let matches = |tc: &&DiscoveredToolchain, require_host: bool| -> bool {
         tc.info.rustc_release == req.rustc_release
             && tc.info.commit_hash == req.rustc_commit_hash
@@ -8955,7 +8958,20 @@ fn find_matching_toolchain_inner(
                     && tc.rustdoc_bin.as_ref().is_some_and(|p| p.is_file())))
             && (!require_cgu_plugin || tc.cgu_plugin_path.as_ref().is_some_and(|p| p.is_file()))
             && (!require_lld
-                || if require_darwin_lld {
+                || if require_dtlto_leader {
+                    !is_microvm
+                        && !require_darwin_lld
+                        && !require_msvc_lld
+                        && crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS
+                            .contains(&req.target_triple.as_str())
+                        && tc.info.supports_dtlto_leader
+                        && tc.info.supports_bundled_rust_lld
+                        && tc.lld_bin.as_ref().is_some_and(|p| {
+                            tc.sysroot().is_some_and(|s| {
+                                crate::worker::toolchain::is_lld_bin_inside_sysroot(p, s)
+                            })
+                        })
+                } else if require_darwin_lld {
                     !require_bundled_rust_lld
                         && tc.info.supports_darwin_lld_linking
                         && (is_microvm
@@ -13297,6 +13313,8 @@ mod tests {
                         embeds_canonical_out_path: false,
                     },
                     inline_outputs: Vec::new(),
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
                 }
             }
         }
@@ -18331,6 +18349,136 @@ mod tests {
         );
     }
 
+    #[test]
+    fn find_matching_toolchain_require_dtlto_leader_gates_linux_ns_and_bundled_lld() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = "x86_64-unknown-linux-gnu";
+        let sysroot = dir.path().join("sysroot");
+        let rustc_bin = sysroot.join("bin").join("rustc");
+        let bundled_lld = sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(host)
+            .join("bin")
+            .join("rust-lld");
+        let system_lld = dir.path().join("usr_bin").join("ld.lld");
+        std::fs::create_dir_all(rustc_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(bundled_lld.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(system_lld.parent().unwrap()).unwrap();
+        std::fs::write(&rustc_bin, b"rustc").unwrap();
+        std::fs::write(&bundled_lld, b"rust-lld").unwrap();
+        std::fs::write(&system_lld, b"system-ld.lld").unwrap();
+
+        let make_tc = |dtlto_leader: bool, bundled: bool, lld_path: PathBuf| DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.99.0".to_string(),
+                commit_hash: "deadbeef12345678".to_string(),
+                commit_date: "2026-09-01".to_string(),
+                host_triple: host.to_string(),
+                llvm_version: "22.0.0".to_string(),
+                target_triples: vec![
+                    host.to_string(),
+                    "aarch64-apple-darwin".to_string(),
+                    "x86_64-pc-windows-msvc".to_string(),
+                ],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: true,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported: false,
+                supports_darwin_lld_linking: true,
+                supports_msvc_lld_linking: true,
+                clippy_supported: false,
+                rustdoc_supported: false,
+                supports_bundled_rust_lld: bundled,
+                supports_dtlto_leader: dtlto_leader,
+            },
+            rustc_bin: rustc_bin.clone(),
+            clippy_bin: None,
+            rustdoc_bin: None,
+            cgu_plugin_path: None,
+            lld_bin: Some(lld_path.clone()),
+            darwin_lld_bin: Some(lld_path.clone()),
+            msvc_lld_bin: Some(lld_path),
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        };
+
+        let transparent_req = ExecuteRequest {
+            rustc_release: "1.99.0".to_string(),
+            rustc_commit_hash: "deadbeef12345678".to_string(),
+            host_triple: host.to_string(),
+            target_triple: host.to_string(),
+            llvm_version: "22.0.0".to_string(),
+            link_mode: LinkMode::ClientVirtualSysroot as i32,
+            thinlto_mode: crate::proto::ThinLtoMode::TransparentDtlto as i32,
+            normalized_args: vec!["-C".to_string(), "lto=thin".to_string()],
+            ..Default::default()
+        };
+
+        // Rejects supports_dtlto_leader=false even when supports_bundled_rust_lld=true.
+        assert_eq!(
+            find_matching_toolchain(
+                &[make_tc(false, true, bundled_lld.clone())],
+                &transparent_req,
+                false
+            ),
+            None
+        );
+        // Rejects supports_bundled_rust_lld=false even when supports_dtlto_leader=true.
+        assert_eq!(
+            find_matching_toolchain(
+                &[make_tc(true, false, bundled_lld.clone())],
+                &transparent_req,
+                false
+            ),
+            None
+        );
+        // Rejects system lld outside sysroot.
+        assert_eq!(
+            find_matching_toolchain(&[make_tc(true, true, system_lld)], &transparent_req, false),
+            None
+        );
+        // Rejects microvm mode even when all flags are true.
+        assert_eq!(
+            find_matching_toolchain_with_mode(
+                &[make_tc(true, true, bundled_lld.clone())],
+                &transparent_req,
+                false,
+                true,
+            ),
+            None
+        );
+        // Accepts valid linux-ns leader toolchain with bundled rust-lld inside sysroot.
+        let matched = find_matching_toolchain(
+            &[make_tc(true, true, bundled_lld.clone())],
+            &transparent_req,
+            false,
+        )
+        .expect("valid DTLTO leader toolchain must match");
+        assert_eq!(matched.lld_bin, Some(bundled_lld.clone()));
+        assert!(matched.supports_dtlto_leader);
+
+        // Rejects Darwin and MSVC targets.
+        let mut darwin_req = transparent_req.clone();
+        darwin_req.target_triple = "aarch64-apple-darwin".to_string();
+        assert_eq!(
+            find_matching_toolchain(
+                &[make_tc(true, true, bundled_lld.clone())],
+                &darwin_req,
+                false
+            ),
+            None
+        );
+        let mut msvc_req = transparent_req;
+        msvc_req.target_triple = "x86_64-pc-windows-msvc".to_string();
+        assert_eq!(
+            find_matching_toolchain(&[make_tc(true, true, bundled_lld)], &msvc_req, false),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn run_dtlto_backend_task_validates_rejects_mismatch_and_handles_cancel_and_drain() {
         use crate::proto::cas_service_server::CasServiceServer;
@@ -18874,6 +19022,8 @@ mod tests {
                             embeds_canonical_out_path: false,
                         },
                         inline_outputs: Vec::new(),
+                        dtlto_fallback: false,
+                        dtlto_telemetry: None,
                     }
                 }
             }

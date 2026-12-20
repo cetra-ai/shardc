@@ -790,6 +790,7 @@ fn make_mock_exec_request(
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     }
 }
 
@@ -967,6 +968,7 @@ fn completed_job_msg(job_id: String, duration_ms: u64) -> WorkerToCoordinator {
             inline_outputs: Vec::new(),
             duration_ms,
             dtlto_telemetry: None,
+            dtlto_fallback: false,
         })),
     }
 }
@@ -1503,6 +1505,7 @@ async fn m9d_e2e_soft_private_cas_lru_eviction_never_fails_builds_and_preserves_
             inline_outputs: Vec::new(),
             duration_ms: 15,
             dtlto_telemetry: None,
+            dtlto_fallback: false,
         })),
     })
     .await

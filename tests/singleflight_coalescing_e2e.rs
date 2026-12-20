@@ -464,6 +464,7 @@ impl MockWorker {
                     duration_ms: 10,
                     inline_outputs,
                     dtlto_telemetry: None,
+                    dtlto_fallback: false,
                 })),
             })
             .await
@@ -636,6 +637,7 @@ fn make_rust_exec_request(
         driver_kind: DriverKind::Rustc as i32,
         rustdoc_merge_mode: RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     }
 }
 

@@ -625,6 +625,8 @@ impl LegacyWorkerHandle {
                                             ExecutionOutcome::Completed {
                                                 result,
                                                 inline_outputs,
+                                                dtlto_fallback,
+                                                dtlto_telemetry,
                                             } => WorkerToCoordinator {
                                                 msg: Some(worker_to_coordinator::Msg::JobCompleted(
                                                     JobCompleted {
@@ -632,7 +634,8 @@ impl LegacyWorkerHandle {
                                                         result: Some(result),
                                                         duration_ms,
                                                         inline_outputs,
-                                                        dtlto_telemetry: None,
+                                                        dtlto_telemetry,
+                                                        dtlto_fallback,
                                                     },
                                                 )),
                                             },

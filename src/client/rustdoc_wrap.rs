@@ -1021,6 +1021,7 @@ pub(crate) fn classify_rustdoc_test_args(
         has_user_src_remap,
         debuginfo_enabled,
         linker_plugin_lto: false,
+        transparent_thinlto_eligible_args: false,
         extra_filename: None,
         normalized_args,
     };
@@ -1679,7 +1680,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         .await
         .ok()
         .flatten();
-    if caps.is_some_and(|c| !c.has_rustdoc_worker) {
+    if caps.as_ref().is_some_and(|c| !c.has_rustdoc_worker) {
         return finish_rustdoc_local_fallback(
             trace,
             config,
@@ -1860,7 +1861,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         .collect();
     let sysroot_req = DaemonSysrootRequest {
         daemon: &dc,
-        caps,
+        caps: caps.as_ref(),
         client_glibc,
         is_proc_macro_crate: false,
         target_triple: effective_target,
@@ -1963,14 +1964,14 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         &remote.input_rs_abs,
         true,
     );
-    let daemon_can_mount_real_manifest = caps.is_some_and(|c| {
+    let daemon_can_mount_real_manifest = caps.as_ref().is_some_and(|c| {
         can_use_real_manifest_dir_mount(manifest_dir, &client_env) && c.has_manifest_dir_mount_worker
     });
-    let daemon_can_mount_real_manifest_any_crate = caps.is_some_and(|c| {
+    let daemon_can_mount_real_manifest_any_crate = caps.as_ref().is_some_and(|c| {
         can_use_real_manifest_dir_mount_any_crate(manifest_dir, &client_env)
             && c.has_manifest_dir_mount_worker
     });
-    let daemon_can_mount_real_out_dir = caps.is_some_and(|c| {
+    let daemon_can_mount_real_out_dir = caps.as_ref().is_some_and(|c| {
         can_use_real_out_dir_mount(out_dir_env, &client_env) && c.has_out_dir_mount_worker
     });
     if proactive_manifest_env_key.is_some() && !daemon_can_mount_real_manifest {
@@ -1996,10 +1997,10 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         && learned_out_dir_env
         && !(preserve_manifest_env_paths
             && real_manifest_and_out_dir_mounts_overlap(manifest_dir, out_dir_env));
-    let daemon_has_ws_layout_worker = caps.is_some_and(|c| c.has_workspace_layout_worker);
-    let daemon_has_ws_manifest_worker = caps.is_some_and(|c| c.has_ws_manifest_worker);
-    let daemon_has_ws_extra_files_worker = caps.is_some_and(|c| c.has_ws_extra_files_worker);
-    let daemon_has_real_ws_manifest_worker = caps.is_some_and(|c| c.has_real_ws_manifest_worker);
+    let daemon_has_ws_layout_worker = caps.as_ref().is_some_and(|c| c.has_workspace_layout_worker);
+    let daemon_has_ws_manifest_worker = caps.as_ref().is_some_and(|c| c.has_ws_manifest_worker);
+    let daemon_has_ws_extra_files_worker = caps.as_ref().is_some_and(|c| c.has_ws_extra_files_worker);
+    let daemon_has_real_ws_manifest_worker = caps.as_ref().is_some_and(|c| c.has_real_ws_manifest_worker);
 
     let temp_root = tempfile::Builder::new()
         .prefix("shardc-rustdoc-")
@@ -2032,7 +2033,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
 
     'bundle: for bundle_attempt in 0..2 {
         let use_bundles_this_attempt =
-            caps.is_none_or(|c| c.has_tree_bundle_worker) && bundle_attempt == 0;
+            caps.as_ref().is_none_or(|c| c.has_tree_bundle_worker) && bundle_attempt == 0;
         let mut collected = match try_collect_cargo_inputs_with_daemon_options(
             remote,
             &resolved_deps,
@@ -2086,7 +2087,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             &collected.input_manifest,
             &client_env,
             config.client.max_source_bytes,
-            use_bundles_this_attempt && caps.is_some_and(|c| c.supports_crates_io_fetch),
+            use_bundles_this_attempt && caps.as_ref().is_some_and(|c| c.supports_crates_io_fetch),
         );
 
         let mut ws_rel = if !preserve_manifest_env_paths
@@ -2294,6 +2295,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             driver_kind: DriverKind::RustdocTest as i32,
             rustdoc_merge_mode: classified.merge_mode as i32,
             real_ws_manifest_root,
+            thinlto_mode: 0,
         };
 
         let mut reactive_retry_count: u8 = 0;

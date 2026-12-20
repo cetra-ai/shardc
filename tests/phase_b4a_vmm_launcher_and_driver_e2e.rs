@@ -1023,6 +1023,7 @@ fn main() {
         ExecutionOutcome::Completed {
             result,
             inline_outputs,
+            ..
         } => (result, inline_outputs),
         other => panic!("expected Completed rustc outcome, got {other:?}"),
     };
@@ -1613,6 +1614,7 @@ fn main() {
         ExecutionOutcome::Completed {
             result,
             inline_outputs,
+            ..
         } => (result, inline_outputs),
         other => panic!("expected Completed from live KVM rustc, got {other:?}"),
     };

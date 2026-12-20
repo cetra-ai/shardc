@@ -446,6 +446,7 @@ fn build_rust_execute_request(
         driver_kind: 0,
         rustdoc_merge_mode: 0,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     }
 }
 

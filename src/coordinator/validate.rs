@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::proto::{
     CANONICAL_PREFIX, DriverKind, EnvVar, ExecuteRequest, ExecuteShardsRequest, InlineBlob,
     InputFile, InputKind, LinkMode, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
-    MAX_INLINE_INPUT_TOTAL_BYTES, RemapOverride, RustdocMergeMode,
+    MAX_INLINE_INPUT_TOTAL_BYTES, RemapOverride, RustdocMergeMode, ThinLtoMode,
 };
 
 const CANONICAL_EMIT_DIR: &str = "/__shardc__/emit";
@@ -300,6 +300,41 @@ pub fn validate_execute_request_args_and_env_with_inline_limits(
         if crate::action_key::request_is_proc_macro(req) {
             return Err(
                 "-C linker-plugin-lto linking is not allowed for proc-macro crates".to_string(),
+            );
+        }
+    }
+
+    let thinlto_mode = ThinLtoMode::try_from(req.thinlto_mode)
+        .map_err(|_| format!("unsupported thinlto_mode: {}", req.thinlto_mode))?;
+    if thinlto_mode == ThinLtoMode::TransparentDtlto {
+        if driver_kind != DriverKind::Rustc {
+            return Err(
+                "THIN_LTO_MODE_TRANSPARENT_DTLTO is only allowed for DRIVER_KIND_RUSTC"
+                    .to_string(),
+            );
+        }
+        if link_mode != LinkMode::ClientVirtualSysroot {
+            return Err(
+                "THIN_LTO_MODE_TRANSPARENT_DTLTO requires LINK_MODE_CLIENT_VIRTUAL_SYSROOT"
+                    .to_string(),
+            );
+        }
+        if !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&req.target_triple.as_str()) {
+            return Err(format!(
+                "THIN_LTO_MODE_TRANSPARENT_DTLTO is only supported for Linux DTLTO targets, got {:?}",
+                req.target_triple
+            ));
+        }
+        if !crate::action_key::args_are_compiled_bin_or_test(&req.normalized_args) {
+            return Err(
+                "THIN_LTO_MODE_TRANSPARENT_DTLTO requires a compiled bin or --test target"
+                    .to_string(),
+            );
+        }
+        if !crate::action_key::args_have_effective_thin_lto_only(&req.normalized_args) {
+            return Err(
+                "THIN_LTO_MODE_TRANSPARENT_DTLTO requires effective -C lto=thin without -C linker-plugin-lto, -C instrument-coverage, or Cranelift"
+                    .to_string(),
             );
         }
     }
@@ -5291,5 +5326,138 @@ mod tests {
                 "expected path-valued linker-plugin-lto rejection for {mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn transparent_dtlto_validation_matrix() {
+        let make_dtlto_req = |args: &[&str], link_mode: LinkMode| {
+            let mut req = req_with_args(args, link_mode);
+            req.thinlto_mode = ThinLtoMode::TransparentDtlto as i32;
+            req
+        };
+
+        // Valid bin and --test requests for supported Linux targets.
+        for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            let mut bin_req = make_dtlto_req(
+                &[
+                    "--crate-name",
+                    "app",
+                    "--crate-type",
+                    "bin",
+                    "--out-dir",
+                    "/__shardc__/emit",
+                    "-C",
+                    "lto=thin",
+                    "/__shardc__/src/main.rs",
+                ],
+                LinkMode::ClientVirtualSysroot,
+            );
+            bin_req.target_triple = target.to_string();
+            assert!(
+                validate_execute_request_args_and_env(&bin_req).is_ok(),
+                "expected valid bin request for {target}"
+            );
+
+            let mut test_req = make_dtlto_req(
+                &[
+                    "--crate-name",
+                    "app_test",
+                    "--test",
+                    "--out-dir",
+                    "/__shardc__/emit",
+                    "-Clto=thin",
+                    "/__shardc__/src/lib.rs",
+                ],
+                LinkMode::ClientVirtualSysroot,
+            );
+            test_req.target_triple = target.to_string();
+            assert!(
+                validate_execute_request_args_and_env(&test_req).is_ok(),
+                "expected valid --test request for {target}"
+            );
+        }
+
+        // Reject unsupported crate types & emits.
+        for bad_flags in [
+            vec!["--crate-type", "cdylib", "-C", "lto=thin"],
+            vec!["--crate-type", "proc-macro", "-C", "lto=thin"],
+            vec!["--crate-type", "rlib", "-C", "lto=thin"],
+            vec!["--crate-type", "lib", "-C", "lto=thin"],
+            vec!["--crate-type", "bin,rlib", "-C", "lto=thin"],
+            vec!["--crate-type", "bin", "--emit=obj", "-C", "lto=thin"],
+            vec!["--crate-type", "bin", "--emit=metadata", "-C", "lto=thin"],
+            vec!["--crate-type", "bin", "-C", "lto=fat"],
+            vec!["--crate-type", "bin", "-C", "lto=thin", "-C", "lto"],
+            vec![
+                "--crate-type",
+                "bin",
+                "-C",
+                "lto=thin",
+                "-C",
+                "instrument-coverage",
+            ],
+            vec![
+                "--crate-type",
+                "bin",
+                "-C",
+                "lto=thin",
+                "-Z",
+                "codegen-backend=cranelift",
+            ],
+        ] {
+            let mut full = vec!["--crate-name", "app", "--out-dir", "/__shardc__/emit"];
+            full.extend(bad_flags.iter().copied());
+            full.push("/__shardc__/src/main.rs");
+            let req = make_dtlto_req(&full, LinkMode::ClientVirtualSysroot);
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected rejection for args {bad_flags:?}"
+            );
+        }
+
+        // Reject WorkerNativeLibc.
+        let native_req = make_dtlto_req(
+            &[
+                "--crate-name",
+                "app",
+                "--crate-type",
+                "bin",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-C",
+                "lto=thin",
+                "/__shardc__/src/main.rs",
+            ],
+            LinkMode::WorkerNativeLibc,
+        );
+        assert!(validate_execute_request_args_and_env(&native_req).is_err());
+
+        // Reject unsupported target triple.
+        for bad_target in ["aarch64-apple-darwin", "x86_64-unknown-linux-musl"] {
+            let mut bad_target_req = make_dtlto_req(
+                &[
+                    "--crate-name",
+                    "app",
+                    "--crate-type",
+                    "bin",
+                    "--out-dir",
+                    "/__shardc__/emit",
+                    "-C",
+                    "lto=thin",
+                    "/__shardc__/src/main.rs",
+                ],
+                LinkMode::ClientVirtualSysroot,
+            );
+            bad_target_req.target_triple = bad_target.to_string();
+            assert!(
+                validate_execute_request_args_and_env(&bad_target_req).is_err(),
+                "expected rejection for target {bad_target}"
+            );
+        }
+
+        // Reject unknown ThinLtoMode enum value.
+        let mut unknown_mode_req = base_valid_request();
+        unknown_mode_req.thinlto_mode = 99;
+        assert!(validate_execute_request_args_and_env(&unknown_mode_req).is_err());
     }
 }

@@ -112,6 +112,20 @@ pub fn request_rustdoc_merge_mode(req: &ExecuteRequest) -> crate::proto::Rustdoc
         .unwrap_or(crate::proto::RustdocMergeMode::RustdocMergeDefault)
 }
 
+pub fn request_thinlto_mode(req: &ExecuteRequest) -> crate::proto::ThinLtoMode {
+    crate::proto::ThinLtoMode::try_from(req.thinlto_mode)
+        .unwrap_or(crate::proto::ThinLtoMode::Default)
+}
+
+pub fn request_is_transparent_dtlto(req: &ExecuteRequest) -> bool {
+    request_thinlto_mode(req) == crate::proto::ThinLtoMode::TransparentDtlto
+}
+
+pub fn request_requires_dtlto_leader(req: &ExecuteRequest) -> bool {
+    req.link_mode == crate::proto::LinkMode::ClientVirtualSysroot as i32
+        && request_is_transparent_dtlto(req)
+}
+
 fn parse_rustc_major_minor(rustc_release: &str) -> Option<(u32, u32)> {
     let core = rustc_release.split('-').next()?;
     let mut parts = core.split('.');
@@ -748,6 +762,11 @@ pub fn compute_action_key(req: &ExecuteRequest) -> String {
         write_str(&mut h, &req.real_ws_manifest_root);
     }
 
+    if req.thinlto_mode != crate::proto::ThinLtoMode::Default as i32 {
+        write_str(&mut h, "thinlto-mode");
+        write_i32(&mut h, req.thinlto_mode);
+    }
+
     h.finalize().to_hex().to_string()
 }
 
@@ -1028,6 +1047,216 @@ pub fn args_have_linker_plugin_lto(args: &[String]) -> bool {
 pub fn request_requires_bundled_rust_lld(req: &ExecuteRequest) -> bool {
     req.link_mode == crate::proto::LinkMode::ClientVirtualSysroot as i32
         && args_have_linker_plugin_lto(&req.normalized_args)
+}
+
+fn is_non_codegen_two_arg_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-L" | "-l"
+            | "-A"
+            | "--allow"
+            | "-W"
+            | "--warn"
+            | "-D"
+            | "--deny"
+            | "-F"
+            | "--forbid"
+            | "--force-warn"
+            | "--cfg"
+            | "--check-cfg"
+            | "--crate-name"
+            | "--crate-type"
+            | "--out-dir"
+            | "--emit"
+            | "--extern"
+            | "--remap-path-prefix"
+            | "--remap-path-scope"
+            | "--edition"
+            | "--error-format"
+            | "--json"
+            | "--color"
+            | "--diagnostic-width"
+            | "--cap-lints"
+            | "--target"
+            | "-o"
+            | "--sysroot"
+            | "--print"
+            | "--explain"
+            | "-Z"
+    )
+}
+
+/// Returns `true` when normalized rustc args (before `--`) have an effective
+/// `-C lto=thin` setting (last-flag-wins), without `-C linker-plugin-lto`,
+/// without `-C instrument-coverage`, and without `-Z codegen-backend=cranelift`.
+/// Non-`-C` two-argument flag values (e.g. `--cfg -Clto=thin`) are skipped so
+/// flag values never spoof codegen options.
+pub fn args_have_effective_thin_lto_only(args: &[String]) -> bool {
+    let mut effective_lto: Option<&str> = None;
+    let mut linker_plugin_lto = false;
+    let mut instrument_coverage = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        let (codegen_val, step) = if arg == "-C" || arg == "--codegen" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                (val.as_str(), 2usize)
+            } else {
+                i += 1;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--codegen=") {
+            (val, 1usize)
+        } else if let Some(val) = arg.strip_prefix("-C")
+            && !val.is_empty()
+        {
+            (val, 1usize)
+        } else if is_non_codegen_two_arg_flag(arg) {
+            if let Some(next) = args.get(i + 1)
+                && next != "--"
+            {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        } else {
+            i += 1;
+            continue;
+        };
+
+        let (raw_key, opt_val) = match codegen_val.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (codegen_val, None),
+        };
+        match raw_key.replace('_', "-").as_str() {
+            "lto" => {
+                effective_lto = Some(opt_val.unwrap_or("yes"));
+            }
+            "linker-plugin-lto" => {
+                linker_plugin_lto = opt_val.is_none_or(|v| !is_off_value(v));
+            }
+            "instrument-coverage" => {
+                instrument_coverage = opt_val.is_none_or(|v| !is_off_value(v));
+            }
+            _ => {}
+        }
+        i += step;
+    }
+
+    effective_lto == Some("thin")
+        && !linker_plugin_lto
+        && !instrument_coverage
+        && parse_effective_codegen_backend(args).effective != CodegenBackend::Cranelift
+}
+
+/// Returns `true` when normalized rustc args (before `--`) represent a compiled
+/// `bin` or `--test` target (mirroring `client/classify.rs` crate-type and emit rules).
+pub fn args_are_compiled_bin_or_test(args: &[String]) -> bool {
+    let mut is_test = false;
+    let mut crate_types: Vec<&str> = Vec::new();
+    let mut emit_kinds: Vec<&str> = Vec::new();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--test" {
+            is_test = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--crate-type" {
+            let Some(val) = args.get(i + 1) else {
+                return false;
+            };
+            if val == "--" || val.is_empty() {
+                return false;
+            }
+            for ct in val.split(',') {
+                if ct.is_empty() {
+                    return false;
+                }
+                crate_types.push(ct);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--crate-type=") {
+            if val.is_empty() {
+                return false;
+            }
+            for ct in val.split(',') {
+                if ct.is_empty() {
+                    return false;
+                }
+                crate_types.push(ct);
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--emit" {
+            let Some(val) = args.get(i + 1) else {
+                return false;
+            };
+            if val == "--" || val.is_empty() {
+                return false;
+            }
+            for item in val.split(',') {
+                let kind = item.split_once('=').map_or(item, |(k, _)| k);
+                if kind.is_empty() {
+                    return false;
+                }
+                emit_kinds.push(kind);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--emit=") {
+            if val.is_empty() {
+                return false;
+            }
+            for item in val.split(',') {
+                let kind = item.split_once('=').map_or(item, |(k, _)| k);
+                if kind.is_empty() {
+                    return false;
+                }
+                emit_kinds.push(kind);
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "-C" || arg == "--codegen" || is_non_codegen_two_arg_flag(arg) {
+            if let Some(next) = args.get(i + 1)
+                && next != "--"
+            {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    let emit_ok = emit_kinds.is_empty()
+        || (emit_kinds
+            .iter()
+            .all(|k| matches!(*k, "dep-info" | "metadata" | "link"))
+            && emit_kinds.iter().any(|k| *k == "link"));
+    let crate_type_ok = (is_test && crate_types.iter().all(|ct| *ct == "bin"))
+        || (!is_test
+            && (crate_types.is_empty()
+                || (crate_types.len() == 1 && crate_types[0] == "bin")));
+    emit_ok && crate_type_ok
 }
 
 /// Returns `true` when normalized rustc args enable LTO, `linker-plugin-lto`, or
@@ -1619,6 +1848,7 @@ mod tests {
             driver_kind: crate::proto::DriverKind::Rustc as i32,
             rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
             real_ws_manifest_root: String::new(),
+            thinlto_mode: 0,
         }
     }
 
@@ -4061,5 +4291,175 @@ mod tests {
         });
         let key_b = compute_action_key(&with_extra_b);
         assert_ne!(key_a, key_b);
+    }
+
+    #[test]
+    fn thinlto_mode_action_key_separation_and_effective_thin_lto_parsing() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // ActionKey separation: Default preserves byte-identical key; TransparentDtlto differs.
+        let mut req_default = sample_request();
+        req_default.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        req_default.normalized_args = s(&[
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "bin",
+            "--out-dir",
+            "/__shardc__/emit",
+            "-C",
+            "lto=thin",
+            "/__shardc__/src/main.rs",
+        ]);
+        let key_default = compute_action_key(&req_default);
+        assert_eq!(
+            request_thinlto_mode(&req_default),
+            crate::proto::ThinLtoMode::Default
+        );
+        assert!(!request_is_transparent_dtlto(&req_default));
+        assert!(!request_requires_dtlto_leader(&req_default));
+
+        let mut req_dtlto = req_default.clone();
+        req_dtlto.thinlto_mode = crate::proto::ThinLtoMode::TransparentDtlto as i32;
+        let key_dtlto = compute_action_key(&req_dtlto);
+        assert_ne!(key_default, key_dtlto);
+        assert_eq!(
+            request_thinlto_mode(&req_dtlto),
+            crate::proto::ThinLtoMode::TransparentDtlto
+        );
+        assert!(request_is_transparent_dtlto(&req_dtlto));
+        assert!(request_requires_dtlto_leader(&req_dtlto));
+
+        let mut req_none_link = req_dtlto.clone();
+        req_none_link.link_mode = crate::proto::LinkMode::None as i32;
+        assert!(!request_requires_dtlto_leader(&req_none_link));
+
+        // args_have_effective_thin_lto_only: last-flag-wins, spoofing, coverage, cranelift, linker-plugin-lto.
+        assert!(args_have_effective_thin_lto_only(&s(&["-C", "lto=thin"])));
+        assert!(args_have_effective_thin_lto_only(&s(&["-Clto=thin"])));
+        assert!(args_have_effective_thin_lto_only(&s(&[
+            "--codegen=lto=thin"
+        ])));
+        assert!(args_have_effective_thin_lto_only(&s(&[
+            "-C", "lto=fat", "-C", "lto=thin"
+        ])));
+        assert!(!args_have_effective_thin_lto_only(&s(&[
+            "-C", "lto=thin", "-C", "lto=off"
+        ])));
+        assert!(!args_have_effective_thin_lto_only(&s(&[
+            "-C", "lto=thin", "-C", "lto"
+        ])));
+        assert!(!args_have_effective_thin_lto_only(&s(&["-C", "lto"])));
+        assert!(!args_have_effective_thin_lto_only(&s(&[])));
+        assert!(!args_have_effective_thin_lto_only(&s(&[
+            "--cfg",
+            "-Clto=thin"
+        ])));
+        assert!(args_have_effective_thin_lto_only(&s(&[
+            "-C",
+            "lto=thin",
+            "--cfg",
+            "-Clto=off"
+        ])));
+        assert!(!args_have_effective_thin_lto_only(&s(&[
+            "-C",
+            "lto=thin",
+            "-C",
+            "instrument-coverage"
+        ])));
+        assert!(args_have_effective_thin_lto_only(&s(&[
+            "-C",
+            "lto=thin",
+            "-C",
+            "instrument-coverage",
+            "-C",
+            "instrument-coverage=off"
+        ])));
+        assert!(!args_have_effective_thin_lto_only(&s(&[
+            "-C",
+            "lto=thin",
+            "-Z",
+            "codegen-backend=cranelift"
+        ])));
+        assert!(!args_have_effective_thin_lto_only(&s(&[
+            "-C",
+            "lto=thin",
+            "-C",
+            "linker-plugin-lto"
+        ])));
+        assert!(args_have_effective_thin_lto_only(&s(&[
+            "-C",
+            "lto=thin",
+            "-C",
+            "linker-plugin-lto",
+            "-C",
+            "linker-plugin-lto=off"
+        ])));
+        assert!(!args_have_effective_thin_lto_only(&s(&[
+            "--",
+            "-C",
+            "lto=thin"
+        ])));
+
+        // args_are_compiled_bin_or_test: bin / --test / emit / crate-type / flag-spoof checks.
+        assert!(args_are_compiled_bin_or_test(&s(&[
+            "--crate-name",
+            "app",
+            "/__shardc__/src/main.rs"
+        ])));
+        assert!(args_are_compiled_bin_or_test(&s(&[
+            "--crate-type",
+            "bin",
+            "--emit=dep-info,link,metadata"
+        ])));
+        assert!(args_are_compiled_bin_or_test(&s(&[
+            "--test",
+            "--emit=link=/tmp/testbin"
+        ])));
+        assert!(args_are_compiled_bin_or_test(&s(&[
+            "--test",
+            "--crate-type=bin"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type",
+            "lib"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=rlib"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=cdylib"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=proc-macro"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=bin,rlib"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=bin",
+            "--emit=obj"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=bin",
+            "--emit=metadata"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=bin",
+            "--emit=llvm-bc"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=bin",
+            "--emit=link,obj"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=bin",
+            "--emit=dep-info"
+        ])));
+        assert!(!args_are_compiled_bin_or_test(&s(&[
+            "--crate-type=lib",
+            "--cfg",
+            "--test"
+        ])));
     }
 }

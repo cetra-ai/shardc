@@ -486,6 +486,7 @@ fn make_mock_bin_execute_request(commit_hash: &str) -> ExecuteRequest {
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     }
 }
 
@@ -542,6 +543,7 @@ fn make_real_rlib_execute_request(
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     }
 }
 
@@ -1276,6 +1278,7 @@ async fn m9a2_e2e_worker_cas_download_scoping_and_output_provenance_blocks_exfil
                 inline_outputs: Vec::new(),
                 duration_ms: 10,
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -1369,6 +1372,7 @@ async fn m9a2_e2e_worker_cas_download_scoping_and_output_provenance_blocks_exfil
                 inline_outputs: Vec::new(),
                 duration_ms: 10,
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -1563,6 +1567,7 @@ async fn m9a2_e2e_live_upload_namespace_binding_public_eviction_budget_and_scope
                 inline_outputs: Vec::new(),
                 duration_ms: 15,
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -1629,6 +1634,7 @@ async fn m9a2_e2e_live_upload_namespace_binding_public_eviction_budget_and_scope
                 inline_outputs: Vec::new(),
                 duration_ms: 15,
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await

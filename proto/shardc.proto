@@ -73,6 +73,11 @@ enum RustdocMergeMode {
   RUSTDOC_MERGE_FORCE_MERGED = 1;
 }
 
+enum ThinLtoMode {
+  THIN_LTO_MODE_DEFAULT = 0;
+  THIN_LTO_MODE_TRANSPARENT_DTLTO = 1;
+}
+
 message ActionResult {
   int32 exit_code = 1;
   bytes stdout = 2;
@@ -410,6 +415,7 @@ message ExecuteRequest {
   // Optional real host workspace root directory when combining real_manifest_dir_mount
   // with ws_manifest/Cargo.toml. Must be a strict validated ancestor of CARGO_MANIFEST_DIR.
   string real_ws_manifest_root = 31;
+  ThinLtoMode thinlto_mode = 32;
 }
 
 message MissingBlobsEvent {
@@ -622,6 +628,7 @@ message JobCompleted {
   uint64 duration_ms = 3;
   repeated InlineBlob inline_outputs = 4;
   optional DtltoJobTelemetry dtlto_telemetry = 5;
+  bool dtlto_fallback = 6;
 }
 
 message JobExecutionError {

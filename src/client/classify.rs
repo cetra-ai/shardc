@@ -74,6 +74,7 @@ pub struct ClassifiedRemote {
     /// True when `-g` or `-C debuginfo=<non-zero>` is active (last flag wins).
     pub debuginfo_enabled: bool,
     pub linker_plugin_lto: bool,
+    pub transparent_thinlto_eligible_args: bool,
     pub extra_filename: Option<String>,
     pub normalized_args: Vec<String>,
 }
@@ -2652,6 +2653,7 @@ pub fn classify_driver_args_for_host_with_sysroot(
             has_user_src_remap,
             debuginfo_enabled,
             linker_plugin_lto,
+            transparent_thinlto_eligible_args: false,
             extra_filename: stripped_extra_filename,
             normalized_args,
         });
@@ -2721,6 +2723,7 @@ pub fn classify_driver_args_for_host_with_sysroot(
             has_user_src_remap,
             debuginfo_enabled,
             linker_plugin_lto,
+            transparent_thinlto_eligible_args: false,
             extra_filename: stripped_extra_filename,
             normalized_args,
         });
@@ -2896,6 +2899,7 @@ pub fn classify_driver_args_for_host_with_sysroot(
                 has_user_src_remap,
                 debuginfo_enabled,
                 linker_plugin_lto: false,
+                transparent_thinlto_eligible_args: false,
                 extra_filename: None,
                 normalized_args: filtered_args,
             },
@@ -2951,6 +2955,14 @@ pub fn classify_driver_args_for_host_with_sysroot(
             }
         }
 
+        let transparent_thinlto_eligible_args = matches!(
+            remote_link_kind,
+            RemoteLinkKind::Bin | RemoteLinkKind::Test
+        ) && crate::action_key::args_have_effective_thin_lto_only(
+            &normalized_args,
+        ) && crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS
+            .contains(&effective_target);
+
         let remote = ClassifiedRemote {
             input_rs_abs,
             input_rs_arg_idx,
@@ -2978,6 +2990,7 @@ pub fn classify_driver_args_for_host_with_sysroot(
             has_user_src_remap,
             debuginfo_enabled,
             linker_plugin_lto,
+            transparent_thinlto_eligible_args,
             extra_filename: None,
             normalized_args,
         };
@@ -7614,6 +7627,216 @@ mod tests {
                 ),
                 "expected LocalOnly for malformed {malformed:?}"
             );
+        }
+    }
+
+    #[test]
+    fn transparent_thinlto_eligibility_matrix() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+
+        let classify_linux = |args: &[String], default_target: Option<&str>| {
+            classify_driver_args_for_host_with_sysroot(
+                args,
+                cwd,
+                Some(cwd),
+                None,
+                None,
+                &[],
+                default_target,
+                false,
+                None,
+            )
+        };
+
+        // 1. Eligible bin with explicit --target, default native host without --target,
+        //    --test, and last-flag-wins (-C lto=fat -C lto=thin).
+        for (args, default_target, expected_kind) in [
+            (
+                s(&[
+                    "--crate-type",
+                    "bin",
+                    "--target",
+                    "x86_64-unknown-linux-gnu",
+                    "-C",
+                    "lto=thin",
+                    "src/main.rs",
+                ]),
+                Some("x86_64-unknown-linux-gnu"),
+                RemoteLinkKind::Bin,
+            ),
+            (
+                s(&["--crate-type", "bin", "-C", "lto=thin", "src/main.rs"]),
+                Some("aarch64-unknown-linux-gnu"),
+                RemoteLinkKind::Bin,
+            ),
+            (
+                s(&["--test", "-Clto=thin", "tests/it.rs"]),
+                Some("x86_64-unknown-linux-gnu"),
+                RemoteLinkKind::Test,
+            ),
+            (
+                s(&[
+                    "--crate-type",
+                    "bin",
+                    "-C",
+                    "lto=fat",
+                    "--codegen=lto=thin",
+                    "src/main.rs",
+                ]),
+                Some("x86_64-unknown-linux-gnu"),
+                RemoteLinkKind::Bin,
+            ),
+        ] {
+            match classify_linux(&args, default_target) {
+                Classification::RemoteLinkable { remote, .. } => {
+                    assert_eq!(remote.remote_link_kind, expected_kind);
+                    assert!(
+                        remote.transparent_thinlto_eligible_args,
+                        "expected transparent_thinlto_eligible_args for {args:?}"
+                    );
+                    assert!(
+                        !remote.linker_plugin_lto,
+                        "transparent -C lto=thin must not set linker_plugin_lto: {args:?}"
+                    );
+                    assert!(
+                        remote.normalized_args.iter().any(|a| a.contains("lto=thin")),
+                        "must preserve literal lto=thin in normalized_args: {:?}",
+                        remote.normalized_args
+                    );
+                }
+                other => panic!("expected RemoteLinkable for {args:?}, got {other:?}"),
+            }
+        }
+
+        // 2. Disqualified RemoteLinkable / RemoteEligible targets & flags must be false
+        //    (and preserve -C lto=thin untouched).
+        for (args, expected_remote_linkable) in [
+            (
+                s(&[
+                    "--crate-type",
+                    "cdylib",
+                    "--target",
+                    "x86_64-unknown-linux-gnu",
+                    "-C",
+                    "lto=thin",
+                    "src/lib.rs",
+                ]),
+                true,
+            ),
+            (
+                s(&[
+                    "--crate-type",
+                    "bin",
+                    "--target",
+                    "x86_64-unknown-linux-gnu",
+                    "-C",
+                    "lto=fat",
+                    "src/main.rs",
+                ]),
+                true,
+            ),
+            (
+                s(&[
+                    "--crate-type",
+                    "bin",
+                    "--target",
+                    "x86_64-unknown-linux-gnu",
+                    "-C",
+                    "lto",
+                    "src/main.rs",
+                ]),
+                true,
+            ),
+            (
+                s(&[
+                    "--crate-type",
+                    "bin",
+                    "--target",
+                    "x86_64-unknown-linux-gnu",
+                    "-C",
+                    "linker-plugin-lto",
+                    "src/main.rs",
+                ]),
+                true,
+            ),
+            (
+                s(&[
+                    "--crate-type",
+                    "bin",
+                    "--target",
+                    "x86_64-unknown-linux-gnu",
+                    "-C",
+                    "lto=thin",
+                    "-C",
+                    "instrument-coverage",
+                    "src/main.rs",
+                ]),
+                true,
+            ),
+            (
+                s(&[
+                    "--crate-type",
+                    "bin",
+                    "--target",
+                    "x86_64-unknown-linux-gnu",
+                    "-C",
+                    "lto=thin",
+                    "-Z",
+                    "codegen-backend=cranelift",
+                    "src/main.rs",
+                ]),
+                true,
+            ),
+            (
+                s(&[
+                    "--crate-type",
+                    "bin",
+                    "--target",
+                    "aarch64-apple-darwin",
+                    "-C",
+                    "lto=thin",
+                    "src/main.rs",
+                ]),
+                true,
+            ),
+            (
+                s(&[
+                    "--crate-type",
+                    "proc-macro",
+                    "--target",
+                    "x86_64-unknown-linux-gnu",
+                    "-C",
+                    "lto=thin",
+                    "src/lib.rs",
+                ]),
+                true,
+            ),
+            (
+                s(&[
+                    "--crate-type",
+                    "rlib",
+                    "--target",
+                    "x86_64-unknown-linux-gnu",
+                    "-C",
+                    "lto=thin",
+                    "src/lib.rs",
+                ]),
+                false,
+            ),
+        ] {
+            match classify_linux(&args, Some("x86_64-unknown-linux-gnu")) {
+                Classification::RemoteLinkable { remote, .. } if expected_remote_linkable => {
+                    assert!(
+                        !remote.transparent_thinlto_eligible_args,
+                        "expected ineligible for {args:?}"
+                    );
+                }
+                Classification::RemoteEligible(remote) if !expected_remote_linkable => {
+                    assert!(!remote.transparent_thinlto_eligible_args);
+                }
+                other => panic!("unexpected classification for {args:?}: {other:?}"),
+            }
         }
     }
 }

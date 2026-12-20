@@ -669,6 +669,7 @@ fn build_rustdoc_execute_request(
         driver_kind: DriverKind::RustdocTest as i32,
         rustdoc_merge_mode: merge_mode as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     }
 }
 
@@ -1695,6 +1696,7 @@ async fn m14b2_e2e_rustdoc_coordinator_security_validation_and_multitenant_routi
                 inline_outputs: Vec::new(),
                 duration_ms: 10,
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await

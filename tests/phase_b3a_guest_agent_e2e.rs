@@ -937,6 +937,7 @@ async fn b3a_e2e_rustc_compile_and_link_inside_guest_bwrap_seccomp_with_host_ver
         ExecutionOutcome::Completed {
             result,
             inline_outputs,
+            ..
         } => (result, inline_outputs),
         other => panic!("expected Completed for guest rlib compile, got {other:?}"),
     };
@@ -1045,6 +1046,7 @@ fn main() {
         ExecutionOutcome::Completed {
             result,
             inline_outputs,
+            ..
         } => (result, inline_outputs),
         other => panic!("expected Completed for guest binary link, got {other:?}"),
     };
@@ -1273,6 +1275,7 @@ pub fn block_until_cancelled(_input: TokenStream) -> TokenStream {
         ExecutionOutcome::Completed {
             result,
             inline_outputs,
+            ..
         } => (result, inline_outputs),
         other => panic!("expected Completed for slow_macro proc-macro build, got {other:?}"),
     };

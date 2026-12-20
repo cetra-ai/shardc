@@ -1410,6 +1410,7 @@ async fn execute_rustc_job(
         ExecutionOutcome::Completed {
             result,
             inline_outputs,
+            ..
         } => {
             for blob in inline_outputs {
                 let is_executable = result

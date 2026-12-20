@@ -762,6 +762,7 @@ async fn b3b_e2e_live_rmeta_pipelining_streams_before_job_completion_and_dedups_
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => (result, inline_outputs),
             other => panic!("{case_name}: expected Completed, got {other:?}"),
         };
@@ -1061,6 +1062,7 @@ async fn b3b_e2e_bitcode_shard0_emits_cgus_runs_standalone_guest_bitcode_and_rep
         ExecutionOutcome::Completed {
             result,
             inline_outputs,
+            ..
         } => (result, inline_outputs),
         other => panic!("expected Completed for bitcode Shard 0 rlib, got {other:?}"),
     };
@@ -1173,6 +1175,7 @@ fn main() {
         ExecutionOutcome::Completed {
             result,
             inline_outputs,
+            ..
         } => (result, inline_outputs),
         other => panic!("expected Completed for downstream binary, got {other:?}"),
     };
@@ -1612,6 +1615,7 @@ async fn b3b_e2e_live_slot_reclamation_and_link_boost_bridge_updates_host_slot_b
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => (result, inline_outputs),
             other => panic!("expected Completed for ClientVirtualSysroot link, got {other:?}"),
         };

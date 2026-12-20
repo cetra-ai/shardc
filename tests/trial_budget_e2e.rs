@@ -570,6 +570,7 @@ fn make_mock_exec_request(commit_hash: &str, tag_cfg: &str) -> ExecuteRequest {
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     }
 }
 
@@ -640,6 +641,7 @@ fn completed_job_msg(job_id: String, duration_ms: u64) -> WorkerToCoordinator {
             inline_outputs: Vec::new(),
             duration_ms,
             dtlto_telemetry: None,
+            dtlto_fallback: false,
         })),
     }
 }

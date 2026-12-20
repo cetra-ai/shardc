@@ -465,6 +465,7 @@ fn make_mock_exec_request(
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     }
 }
 
@@ -565,6 +566,7 @@ fn completed_job_msg(job_id: String, duration_ms: u64) -> WorkerToCoordinator {
             inline_outputs: Vec::new(),
             duration_ms,
             dtlto_telemetry: None,
+            dtlto_fallback: false,
         })),
     }
 }
@@ -1088,6 +1090,7 @@ fn make_rlib_execute_request(
         driver_kind: shardc::proto::DriverKind::Rustc as i32,
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
     }
 }
 
@@ -2961,6 +2964,7 @@ async fn coordinator_oom_retries_on_higher_memory_worker_with_min_memory_bytes_a
                 inline_outputs: Vec::new(),
                 duration_ms: 50,
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
@@ -3157,6 +3161,7 @@ async fn client_falls_back_locally_when_all_workers_oom() {
                             inline_outputs: Vec::new(),
                             duration_ms: 25,
                             dtlto_telemetry: None,
+                            dtlto_fallback: false,
                         })),
                     })
                     .await;
@@ -3613,6 +3618,7 @@ async fn bitcode_shard0_attempt0_floor_and_sharded_oom_retry_e2e() {
                 inline_outputs: Vec::new(),
                 duration_ms: 25,
                 dtlto_telemetry: None,
+                dtlto_fallback: false,
             })),
         })
         .await
