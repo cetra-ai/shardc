@@ -2112,12 +2112,10 @@ async fn m1_multitenant_cluster_status_propagates_and_clamps_dtlto_capabilities(
         none_group.toolchains[0].supports_bundled_rust_lld,
         "none-sandbox worker should retain supports_bundled_rust_lld == true"
     );
-    assert_eq!(
-        none_group.dtlto_clang_backends,
-        vec![DtltoClangBackend {
-            llvm_major: 22,
-            supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
-        }]
+    assert!(
+        none_group.dtlto_clang_backends.is_empty(),
+        "none-sandbox worker's dtlto_clang_backends must be omitted from anonymized multi-tenant status: {:?}",
+        none_group.dtlto_clang_backends
     );
 
     let caps = ClusterCapabilities::from_status(&status);

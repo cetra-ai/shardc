@@ -2704,13 +2704,9 @@ fn run_lld_driver_inner(
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
                         let reason = trimmed.unwrap_or_else(|| {
-                            let synth = format!(
+                            format!(
                                 "DTLTO distributor requested whole-link fallback (exit {code})"
-                            );
-                            if dtlto_cfg.transparent_dtlto {
-                                write_fallback_sentinel(Some(sentinel), &synth);
-                            }
-                            synth
+                            )
                         });
                         if !dtlto_cfg.transparent_dtlto {
                             let _ = std::fs::remove_file(sentinel);

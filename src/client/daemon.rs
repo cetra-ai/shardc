@@ -1874,7 +1874,7 @@ impl ClusterCapabilities {
         for w in &status.workers {
             let sandbox_ok = w.sandbox_mode.is_empty()
                 || w.sandbox_mode == crate::config::SANDBOX_MODE_LINUX_NS;
-            if w.supports_tree_bundles {
+            if sandbox_ok && w.supports_tree_bundles {
                 for tc in &w.toolchains {
                     if tc.supports_dtlto_leader && tc.supports_bundled_rust_lld {
                         let llvm_major =
@@ -27791,6 +27791,18 @@ esac
                         llvm_major: 22,
                         supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
                     }],
+                ),
+                make_worker(
+                    "w-leader-none-sandbox",
+                    "none",
+                    true,
+                    vec![make_tc(
+                        "24.0.0",
+                        vec!["x86_64-unknown-linux-gnu"],
+                        true,
+                        true,
+                    )],
+                    Vec::new(),
                 ),
             ],
             ..base_status.clone()

@@ -7170,16 +7170,20 @@ impl CoordinatorState {
                         canonical_toolchains.sort();
                         let glibc_key = w.glibc_version.map(|g| (g.major, g.minor));
                         let clang_key = w.clang.as_ref().map(CanonicalClangKey::from_proto);
-                        let mut dtlto_clang_backends: Vec<(u32, Vec<String>)> = w
-                            .dtlto_clang_backends
-                            .iter()
-                            .map(|b| {
-                                let mut targets = b.supported_targets.clone();
-                                targets.sort();
-                                targets.dedup();
-                                (b.llvm_major, targets)
-                            })
-                            .collect();
+                        let mut dtlto_clang_backends: Vec<(u32, Vec<String>)> =
+                            if w.sandbox_mode == crate::config::SANDBOX_MODE_LINUX_NS {
+                                w.dtlto_clang_backends
+                                    .iter()
+                                    .map(|b| {
+                                        let mut targets = b.supported_targets.clone();
+                                        targets.sort();
+                                        targets.dedup();
+                                        (b.llvm_major, targets)
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
                         dtlto_clang_backends.sort();
                         let key = GroupKey {
                             canonical_toolchains,
@@ -25567,5 +25571,138 @@ mod tests {
             &spec_musl,
             &access
         ));
+    }
+
+    #[test]
+    fn anonymized_cluster_status_omits_non_linux_ns_dtlto_backends() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(false),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let worker_tok = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            worker_id_prefix: None,
+        };
+
+        let make_tc = || ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: "0123456789abcdef".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "22.1.0".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: true,
+            supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            clippy_supported: false,
+            rustdoc_supported: false,
+            supports_bundled_rust_lld: true,
+            supports_dtlto_leader: true,
+        };
+
+        let reg = |id: &str, sandbox_mode: &str, llvm_major: u32| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(8);
+            let (sd_tx, sd_rx) = oneshot::channel();
+            state
+                .register_worker_for_principal(
+                    &worker_tok,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![make_tc()],
+                        sandbox_mode: sandbox_mode.to_string(),
+                        tenant_pool: crate::config::DEFAULT_TENANT_POOL.to_string(),
+                        dtlto_clang_backends: vec![crate::proto::DtltoClangBackend {
+                            llvm_major,
+                            supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                        }],
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            (rx, sd_rx)
+        };
+
+        let _r_none = reg("w-none", "none", 22);
+        let _r_ns = reg("w-ns", "linux-ns", 23);
+
+        // Raw admin view keeps both workers' registered dtlto_clang_backends untouched.
+        let admin = AuthPrincipal::Admin {
+            token_id: "tok_admin".to_string(),
+        };
+        let admin_status = state.cluster_status_for_principal(&admin, None).unwrap();
+        assert_eq!(
+            admin_status
+                .workers
+                .iter()
+                .find(|w| w.worker_id == "w-none")
+                .unwrap()
+                .dtlto_clang_backends
+                .len(),
+            1
+        );
+        assert_eq!(
+            admin_status
+                .workers
+                .iter()
+                .find(|w| w.worker_id == "w-ns")
+                .unwrap()
+                .dtlto_clang_backends
+                .len(),
+            1
+        );
+
+        // Anonymized multi-tenant view omits non-linux-ns dtlto_clang_backends while preserving linux-ns.
+        let tenant = AuthPrincipal::Tenant {
+            token_id: "tok_t1".to_string(),
+            tenant_id: "acme".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            quotas: Default::default(),
+            suspended: false,
+        };
+        let tenant_status = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(tenant_status.workers.len(), 2);
+
+        let none_group = tenant_status
+            .workers
+            .iter()
+            .find(|w| !w.toolchains[0].supports_dtlto_leader)
+            .expect("expected clamped none-sandbox group");
+        assert!(
+            none_group.dtlto_clang_backends.is_empty(),
+            "none-sandbox worker must have empty dtlto_clang_backends in anonymized status: {:?}",
+            none_group.dtlto_clang_backends
+        );
+
+        let ns_group = tenant_status
+            .workers
+            .iter()
+            .find(|w| w.toolchains[0].supports_dtlto_leader)
+            .expect("expected linux-ns group");
+        assert_eq!(
+            ns_group.dtlto_clang_backends,
+            vec![crate::proto::DtltoClangBackend {
+                llvm_major: 23,
+                supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            }]
+        );
     }
 }
