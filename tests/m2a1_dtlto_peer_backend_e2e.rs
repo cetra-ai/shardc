@@ -461,7 +461,10 @@ fn select_matching_clang_and_lld(
     host_triple: &str,
 ) -> Option<(DiscoveredDtltoClang, PathBuf, Option<PathBuf>)> {
     let lld_matches_major = |lld_bin: &Path, major: u32| -> bool {
-        let Ok(out) = Command::new(lld_bin).arg("--version").output() else {
+        let Ok(out) = Command::new(lld_bin)
+            .args(["-flavor", "gnu", "--version"])
+            .output()
+        else {
             return false;
         };
         if !out.status.success() {

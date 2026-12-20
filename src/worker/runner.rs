@@ -6345,7 +6345,7 @@ async fn run_dtlto_backend_task(
         }
     };
 
-    drop(stage_dir);
+    let _ = tokio::task::spawn_blocking(move || drop(stage_dir)).await;
     drop(pins);
 
     let obj_bytes = match compile_res {

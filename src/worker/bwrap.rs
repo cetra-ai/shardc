@@ -4569,7 +4569,7 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
 
         let lld_matches_major = |lld_bin: &Path, major: u32| -> bool {
             let Ok(out) = std::process::Command::new(lld_bin)
-                .arg("--version")
+                .args(["-flavor", "gnu", "--version"])
                 .output()
             else {
                 return false;
