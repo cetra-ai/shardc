@@ -891,6 +891,7 @@ mod linux_impl {
     #[allow(non_snake_case)]
     struct LlvmRuntime {
         llvm_targets: Vec<String>,
+        llvm_major_version: Option<u32>,
         LLVMContextCreate: unsafe extern "C" fn() -> *mut c_void,
         LLVMContextDispose: unsafe extern "C" fn(ctx: *mut c_void),
         LLVMCreateMemoryBufferWithMemoryRangeCopy: unsafe extern "C" fn(
@@ -1012,9 +1013,23 @@ mod linux_impl {
             ("WebAssembly", &["wasm32", "wasm64"]),
         ];
 
+        let llvm_major_version = unsafe {
+            dlsym_opt::<
+                unsafe extern "C" fn(*mut libc::c_uint, *mut libc::c_uint, *mut libc::c_uint),
+            >(handle, c"LLVMGetVersion")
+            .map(|get_version| {
+                let mut major: libc::c_uint = 0;
+                let mut minor: libc::c_uint = 0;
+                let mut patch: libc::c_uint = 0;
+                get_version(&mut major, &mut minor, &mut patch);
+                major
+            })
+        };
+
         let mut rt = unsafe {
             LlvmRuntime {
                 llvm_targets: Vec::new(),
+                llvm_major_version,
                 LLVMContextCreate: dlsym_req(handle, c"LLVMContextCreate")?,
                 LLVMContextDispose: dlsym_req(handle, c"LLVMContextDispose")?,
                 LLVMCreateMemoryBufferWithMemoryRangeCopy: dlsym_req(
@@ -1237,6 +1252,40 @@ mod linux_impl {
         Ok(Err(msg))
     }
 
+    pub(super) fn resolve_llvm_opt_pass_and_codegen_level(
+        opt_level: &str,
+        llvm_major_version: Option<u32>,
+    ) -> anyhow::Result<(&'static str, u32)> {
+        // LLVM 23 removed `default<Os>` and `default<Oz>` from PassBuilder with a fatal error
+        // ("The optimization level 'Os' is no longer supported. Use O2 in conjunction with the
+        // optsize attribute instead."). `rustc` already annotates functions with `optsize`
+        // (`-C opt-level=s`) and `minsize optsize` (`-C opt-level=z`) in the emitted `.rcgu.bc`,
+        // so `default<O2>` preserves size optimization on LLVM >= 23.
+        let use_o2_for_size = llvm_major_version.is_some_and(|major| major >= 23);
+        match opt_level {
+            "1" => Ok(("default<O1>", 1u32)),
+            "2" => Ok(("default<O2>", 2u32)),
+            "3" => Ok(("default<O3>", 3u32)),
+            "s" => Ok((
+                if use_o2_for_size {
+                    "default<O2>"
+                } else {
+                    "default<Os>"
+                },
+                2u32,
+            )),
+            "z" => Ok((
+                if use_o2_for_size {
+                    "default<O2>"
+                } else {
+                    "default<Oz>"
+                },
+                2u32,
+            )),
+            other => anyhow::bail!("unsupported bitcode opt_level {other:?}"),
+        }
+    }
+
     pub fn compile_bc_to_obj(
         llvm_lib_path: &Path,
         bc_bytes: &[u8],
@@ -1253,19 +1302,14 @@ mod linux_impl {
             "invalid LLVM code_model {}",
             spec.code_model
         );
-        let (opt_pass, llvm_opt_level) = match spec.opt_level.as_str() {
-            "1" => ("default<O1>", 1u32),
-            "2" => ("default<O2>", 2u32),
-            "3" => ("default<O3>", 3u32),
-            "s" => ("default<Os>", 2u32),
-            "z" => ("default<Oz>", 2u32),
-            other => anyhow::bail!("unsupported bitcode opt_level {other:?}"),
-        };
+        resolve_llvm_opt_pass_and_codegen_level(&spec.opt_level, None)?;
         let c_cpu = CString::new(spec.target_cpu.as_str()).context("invalid target_cpu")?;
         let c_features =
             CString::new(spec.target_features.as_str()).context("invalid target_features")?;
 
         let rt = load_or_get_runtime(llvm_lib_path)?;
+        let (opt_pass, llvm_opt_level) =
+            resolve_llvm_opt_pass_and_codegen_level(&spec.opt_level, rt.llvm_major_version)?;
 
         // Declaration order enforces drop order: out_mem_buf -> pb_opts -> tm -> tm_opts -> module -> in_mem_buf -> ctx.
         let ctx_ptr = unsafe { (rt.LLVMContextCreate)() };
@@ -3510,5 +3554,122 @@ fn main() {
             found_coff_longnames,
             "expected `//` longname member in repacked COFF .rlib"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolve_llvm_opt_pass_maps_size_levels_for_llvm_23_and_older() {
+        for ver in [None, Some(19), Some(22)] {
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("1", ver).unwrap(),
+                ("default<O1>", 1)
+            );
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("2", ver).unwrap(),
+                ("default<O2>", 2)
+            );
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("3", ver).unwrap(),
+                ("default<O3>", 3)
+            );
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("s", ver).unwrap(),
+                ("default<Os>", 2)
+            );
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("z", ver).unwrap(),
+                ("default<Oz>", 2)
+            );
+        }
+        for ver in [Some(23), Some(24)] {
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("1", ver).unwrap(),
+                ("default<O1>", 1)
+            );
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("2", ver).unwrap(),
+                ("default<O2>", 2)
+            );
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("3", ver).unwrap(),
+                ("default<O3>", 3)
+            );
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("s", ver).unwrap(),
+                ("default<O2>", 2)
+            );
+            assert_eq!(
+                linux_impl::resolve_llvm_opt_pass_and_codegen_level("z", ver).unwrap(),
+                ("default<O2>", 2)
+            );
+        }
+        for bad in ["0", "4", "", "Os"] {
+            assert!(linux_impl::resolve_llvm_opt_pass_and_codegen_level(bad, Some(23)).is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compile_bc_to_obj_supports_opt_level_s_and_z() {
+        let tc = crate::worker::toolchain::discover_toolchains()
+            .into_iter()
+            .find(|t| t.llvm_lib_path.is_some())
+            .expect("expected Linux toolchain with libLLVM.so");
+        let llvm_lib_path = tc.llvm_lib_path.unwrap();
+        let dir = TempDir::new().unwrap();
+        let lib_rs = dir.path().join("size_opt.rs");
+        std::fs::write(
+            &lib_rs,
+            "#[inline(never)]\npub fn size_add(a: u32, b: u32) -> u32 { a.wrapping_add(b) }\n",
+        )
+        .unwrap();
+
+        for opt in ["s", "z"] {
+            let emit_dir = dir.path().join(format!("emit_{opt}"));
+            std::fs::create_dir_all(&emit_dir).unwrap();
+            let rustc_out = Command::new(&tc.rustc_bin)
+                .args([
+                    "--crate-name",
+                    "size_opt",
+                    "--crate-type",
+                    "rlib",
+                    "--emit=llvm-bc",
+                    "-C",
+                    &format!("opt-level={opt}"),
+                    "-C",
+                    "codegen-units=1",
+                    "-C",
+                    "no-prepopulate-passes",
+                    "-C",
+                    "lto=no",
+                ])
+                .arg("--out-dir")
+                .arg(&emit_dir)
+                .arg(&lib_rs)
+                .output()
+                .unwrap();
+            assert!(
+                rustc_out.status.success(),
+                "rustc -C opt-level={opt} failed: {}",
+                String::from_utf8_lossy(&rustc_out.stderr)
+            );
+            let bc_path = std::fs::read_dir(&emit_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("bc"))
+                .expect("expected emitted .bc file");
+            let bc_bytes = std::fs::read(&bc_path).unwrap();
+            let spec = BitcodeCodeGenSpec {
+                opt_level: opt.to_string(),
+                ..Default::default()
+            };
+            let obj_bytes = compile_bc_to_obj(&llvm_lib_path, &bc_bytes, &spec)
+                .unwrap_or_else(|e| panic!("compile_bc_to_obj(opt-level={opt}) failed: {e:#}"));
+            assert!(
+                is_valid_bitcode_object_bytes(&obj_bytes, None),
+                "expected valid ELF object for opt-level={opt}"
+            );
+        }
     }
 }
