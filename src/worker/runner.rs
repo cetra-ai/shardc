@@ -2166,10 +2166,11 @@ fn spawn_slot_control_task(
                             park_rx.close();
                             if matches!(park_rx.try_recv(), Ok(true)) {
                                 drop(extra_permits.take());
-                                let _ =
-                                    send_dtlto_leader_resume_request(&out_tx, &job_id, 0).await;
+                                drop(resident_permit.take());
+                                let _ = reply_tx.send(true);
+                            } else {
+                                let _ = reply_tx.send(false);
                             }
-                            let _ = reply_tx.send(false);
                             continue;
                         }
                         Some(Ok(Err(_))) | Some(Ok(Ok(false))) => {
@@ -5645,21 +5646,16 @@ async fn run_worker_inner(
                                     .remove(&ack.job_id)
                                     .is_some_and(|tx| tx.send(ack.parked).is_ok());
                                 if !delivered && ack.parked {
-                                    let msg = WorkerToCoordinator {
-                                        msg: Some(worker_to_coordinator::Msg::DtltoLeaderResume(
-                                            DtltoLeaderResumeRequest {
-                                                job_id: ack.job_id,
-                                                desired_extra_slots: 0,
-                                            },
-                                        )),
-                                    };
-                                    if let Err(mpsc::error::TrySendError::Full(msg)) =
-                                        out_tx.try_send(msg)
-                                    {
-                                        let out_tx_c = out_tx.clone();
-                                        tokio::spawn(async move {
-                                            let _ = out_tx_c.send(msg).await;
-                                        });
+                                    tracing::warn!(
+                                        job_id = %ack.job_id,
+                                        "late DtltoLeaderParkAck(parked=true) arrived with no active waiter; cancelling job to prevent slot desync"
+                                    );
+                                    let maybe_tx = active_cancels
+                                        .lock()
+                                        .expect("active_cancels mutex poisoned")
+                                        .remove(&ack.job_id);
+                                    if let Some(tx) = maybe_tx {
+                                        let _ = tx.send(());
                                     }
                                 }
                             }

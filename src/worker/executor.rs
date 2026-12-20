@@ -1404,13 +1404,13 @@ struct ParsedDistFile {
 struct DtltoAbortState {
     active_batch_id: std::sync::Mutex<Option<String>>,
     tier1_cancels: std::sync::Mutex<Vec<tokio::sync::oneshot::Sender<()>>>,
-    tier1_tasks: tokio::sync::Mutex<tokio::task::JoinSet<()>>,
+    tier1_tasks: tokio::sync::Mutex<tokio::task::JoinSet<Result<(), String>>>,
     stage_dirs: std::sync::Mutex<Vec<tempfile::TempDir>>,
 }
 
 enum DtltoConnOutcome {
     Done {
-        resumed_slots: Option<u32>,
+        resumed_slots: Option<(u32, bool)>,
         distribute_handled: bool,
     },
     Fatal(ExecutionOutcome),
@@ -1888,7 +1888,7 @@ async fn send_dtlto_ipc_response(
 async fn resume_dtlto_slots(
     slot_control_tx: Option<&tokio::sync::mpsc::UnboundedSender<SlotControlMsg>>,
     cgroup_guard: Option<&crate::worker::cgroup::JobCgroupGuard>,
-) -> Option<u32> {
+) -> Option<(u32, bool)> {
     let tx = slot_control_tx?;
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     let desired_extra = crate::worker::lld_driver::DEFAULT_LINK_BOOST_SLOTS.saturating_sub(1);
@@ -1905,10 +1905,12 @@ async fn resume_dtlto_slots(
     if granted == 0 {
         return None;
     }
-    if let Some(cg) = cgroup_guard {
-        let _ = cg.update_cpu_slots(granted).await;
-    }
-    Some(granted)
+    let cgroup_updated = if let Some(cg) = cgroup_guard {
+        matches!(cg.update_cpu_slots(granted).await, Ok(true))
+    } else {
+        false
+    };
+    Some((granted, cgroup_updated))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2078,11 +2080,20 @@ async fn handle_dtlto_ipc_connection(
     let batch_id = parsed.submit.batch_id.clone();
     let job_count = parsed.submit.jobs.len();
 
+    *abort_state
+        .active_batch_id
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(batch_id.clone());
+
     if let Err(err) = dtlto_cfg
         .bridge
         .submit_and_upload_missing(parsed.submit.clone(), parsed.digest_to_host_file.clone())
         .await
     {
+        *abort_state
+            .active_batch_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let _ = cleanup_dtlto_intermediates_async(
             &dtlto_dir,
             &emit_dir,
@@ -2103,11 +2114,6 @@ async fn handle_dtlto_ipc_connection(
             distribute_handled: true,
         };
     }
-
-    *abort_state
-        .active_batch_id
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(batch_id.clone());
 
     let parked = if let Some(ref tx) = slot_control_tx {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
@@ -2163,7 +2169,7 @@ async fn handle_dtlto_ipc_connection(
         Ok(o) => o,
         Err(err) => {
             dtlto_cfg.bridge.cancel_batch(&batch_id, &job_id, &err).await;
-            let Some(granted_slots) =
+            let Some((granted_slots, cgroup_updated)) =
                 resume_dtlto_slots(slot_control_tx.as_ref(), cgroup_guard).await
             else {
                 return DtltoConnOutcome::Fatal(ExecutionOutcome::ExecutionError(format!(
@@ -2186,13 +2192,14 @@ async fn handle_dtlto_ipc_connection(
             )
             .await;
             return DtltoConnOutcome::Done {
-                resumed_slots: Some(granted_slots),
+                resumed_slots: Some((granted_slots, cgroup_updated)),
                 distribute_handled: true,
             };
         }
     };
 
-    let Some(granted_slots) = resume_dtlto_slots(slot_control_tx.as_ref(), cgroup_guard).await
+    let Some((granted_slots, cgroup_updated)) =
+        resume_dtlto_slots(slot_control_tx.as_ref(), cgroup_guard).await
     else {
         return DtltoConnOutcome::Fatal(ExecutionOutcome::ExecutionError(format!(
             "DTLTO leader resume rejected/cancelled for job {job_id}"
@@ -2458,7 +2465,6 @@ async fn handle_dtlto_ipc_connection(
                 .push(stage_dir);
 
             let tier1_sem = Arc::new(tokio::sync::Semaphore::new((granted_slots as usize).max(1)));
-            let (res_tx, mut res_rx) = tokio::sync::mpsc::unbounded_channel::<Result<(), String>>();
             {
                 let mut tasks = abort_state.tier1_tasks.lock().await;
                 let mut cancels = abort_state
@@ -2469,7 +2475,6 @@ async fn handle_dtlto_ipc_connection(
                     let job = parsed.submit.jobs[idx].clone();
                     let out_rel = parsed.job_out_rels[idx].clone();
                     let sem_c = Arc::clone(&tier1_sem);
-                    let res_tx_c = res_tx.clone();
                     let bwrap_bin_c = bwrap_bin.clone();
                     let clang_bin_c = clang_bin.clone();
                     let stage_dir_c = stage_dir_path.clone();
@@ -2477,15 +2482,24 @@ async fn handle_dtlto_ipc_connection(
                     let common_args_c = parsed.validated_common_args.clone();
                     let cgroup_cpu_c = cgroup_cpu.clone();
                     let emit_dir_c = emit_dir.clone();
-                    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
                     cancels.push(cancel_tx);
                     tasks.spawn(async move {
-                        let _permit = match sem_c.acquire_owned().await {
-                            Ok(p) => p,
-                            Err(_) => {
-                                let _ = res_tx_c
-                                    .send(Err("Tier-1 DTLTO semaphore closed".to_string()));
-                                return;
+                        let _permit = tokio::select! {
+                            biased;
+                            res = &mut cancel_rx => {
+                                if res.is_ok() {
+                                    return Err(format!("Tier-1 DTLTO job {idx} cancelled"));
+                                }
+                                let (_dummy_tx, dummy_rx) = tokio::sync::oneshot::channel();
+                                cancel_rx = dummy_rx;
+                                sem_c
+                                    .acquire_owned()
+                                    .await
+                                    .map_err(|_| "Tier-1 DTLTO semaphore closed".to_string())?
+                            }
+                            res = Arc::clone(&sem_c).acquire_owned() => {
+                                res.map_err(|_| "Tier-1 DTLTO semaphore closed".to_string())?
                             }
                         };
                         let compile_res = crate::worker::bwrap::run_bwrap_dtlto_compile_with_cgroup(
@@ -2507,7 +2521,7 @@ async fn handle_dtlto_ipc_connection(
                         match compile_res {
                             Ok(out) => {
                                 let target_check = target_c;
-                                let write_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                                tokio::task::spawn_blocking(move || -> Result<(), String> {
                                     if !crate::worker::clang::is_valid_object_for_target(
                                         &out.obj_bytes,
                                         &target_check,
@@ -2530,51 +2544,48 @@ async fn handle_dtlto_ipc_connection(
                                     })?;
                                     Ok(())
                                 })
-                                .await;
-                                match write_res {
-                                    Ok(Ok(())) => {
-                                        let _ = res_tx_c.send(Ok(()));
-                                    }
-                                    Ok(Err(e)) => {
-                                        let _ = res_tx_c.send(Err(e));
-                                    }
-                                    Err(e) => {
-                                        let _ = res_tx_c.send(Err(format!(
-                                            "Tier-1 DTLTO job {idx} write task panicked: {e}"
-                                        )));
-                                    }
-                                }
+                                .await
+                                .map_err(|e| {
+                                    format!("Tier-1 DTLTO job {idx} write task panicked: {e}")
+                                })?
                             }
                             Err(crate::worker::bwrap::BwrapDtltoError::Cancelled) => {
-                                let _ = res_tx_c
-                                    .send(Err(format!("Tier-1 DTLTO job {idx} cancelled")));
+                                Err(format!("Tier-1 DTLTO job {idx} cancelled"))
                             }
                             Err(crate::worker::bwrap::BwrapDtltoError::OomKilled {
                                 stderr, ..
-                            }) => {
-                                let _ = res_tx_c.send(Err(format!(
-                                    "Tier-1 DTLTO job {idx} OOM killed: {stderr}"
-                                )));
-                            }
+                            }) => Err(format!("Tier-1 DTLTO job {idx} OOM killed: {stderr}")),
                             Err(crate::worker::bwrap::BwrapDtltoError::Failed(e)) => {
-                                let _ = res_tx_c.send(Err(format!(
-                                    "Tier-1 DTLTO job {idx} failed: {e:#}"
-                                )));
+                                Err(format!("Tier-1 DTLTO job {idx} failed: {e:#}"))
                             }
                         }
                     });
                 }
             }
-            drop(res_tx);
 
             let mut first_err: Option<String> = None;
             {
                 let mut tasks = abort_state.tier1_tasks.lock().await;
                 while let Some(joined) = tasks.join_next().await {
-                    if let Err(e) = joined {
-                        first_err.get_or_insert_with(|| {
-                            format!("Tier-1 DTLTO compile task panicked: {e}")
-                        });
+                    let task_err = match joined {
+                        Ok(Ok(())) => None,
+                        Ok(Err(e)) => Some(e),
+                        Err(e) => Some(format!("Tier-1 DTLTO compile task panicked: {e}")),
+                    };
+                    if let Some(err) = task_err
+                        && first_err.is_none()
+                    {
+                        first_err = Some(err);
+                        let cancels = {
+                            let mut guard = abort_state
+                                .tier1_cancels
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            std::mem::take(&mut *guard)
+                        };
+                        for tx in cancels {
+                            let _ = tx.send(());
+                        }
                     }
                 }
             }
@@ -2583,11 +2594,6 @@ async fn handle_dtlto_ipc_connection(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
-            while let Some(r) = res_rx.recv().await {
-                if let Err(e) = r {
-                    first_err.get_or_insert(e);
-                }
-            }
             let dirs: Vec<_> = {
                 let mut guard = abort_state
                     .stage_dirs
@@ -2639,7 +2645,7 @@ async fn handle_dtlto_ipc_connection(
     }
 
     DtltoConnOutcome::Done {
-        resumed_slots: Some(granted_slots),
+        resumed_slots: Some((granted_slots, cgroup_updated)),
         distribute_handled: true,
     }
 }
@@ -5546,9 +5552,11 @@ impl Executor for LocalProcessExecutor {
                                 if distribute_handled {
                                     dtlto_distribute_handled = true;
                                 }
-                                if let Some(slots) = resumed_slots {
+                                if let Some((slots, cgroup_updated)) = resumed_slots {
                                     current_held_slots = slots;
-                                    last_cgroup_slots = slots;
+                                    if cgroup_updated {
+                                        last_cgroup_slots = slots;
+                                    }
                                 }
                             }
                             DtltoConnOutcome::Fatal(exec_err) => {
@@ -5597,7 +5605,7 @@ impl Executor for LocalProcessExecutor {
                             )));
                         }
                     }
-                    _ = reclaim_interval.tick(), if reclaim_enabled && !lld_boost_handled => {
+                    _ = reclaim_interval.tick(), if reclaim_enabled && !lld_boost_handled && dtlto_conn_fut.is_none() => {
                         if let Some(ref fifo) = private_fifo {
                             let cap = fifo.current_capacity();
                             if cap > 1
@@ -14412,7 +14420,7 @@ with open(out_dir + "/output.o", "wb") as f:
         assert!(matches!(
             conn_out2,
             DtltoConnOutcome::Done {
-                resumed_slots: Some(2),
+                resumed_slots: Some((2, false)),
                 distribute_handled: true
             }
         ));

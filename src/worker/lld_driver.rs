@@ -496,6 +496,7 @@ fn is_disallowed_thinlto_raw_flag(arg: &str) -> bool {
             | "thinlto-remote-compiler-prepend-arg"
             | "thinlto-index-only"
             | "thinlto-emit-imports-files"
+            | "thinlto-emit-index-files"
             | "thinlto-prefix-replace"
             | "thinlto-object-suffix-replace"
             | "thinlto-single-module"
@@ -506,6 +507,7 @@ fn is_disallowed_thinlto_raw_flag(arg: &str) -> bool {
         || rest.starts_with("thinlto-remote-compiler-prepend-arg=")
         || rest.starts_with("thinlto-index-only=")
         || rest.starts_with("thinlto-emit-imports-files=")
+        || rest.starts_with("thinlto-emit-index-files=")
         || rest.starts_with("thinlto-prefix-replace=")
         || rest.starts_with("thinlto-object-suffix-replace=")
         || rest.starts_with("thinlto-single-module=")
@@ -1903,6 +1905,15 @@ pub fn translate_cc_args_to_lld_with_cwd(
 
         translated_args.push(arg.clone());
         i += 1;
+    }
+
+    for w in translated_args.windows(2) {
+        if is_two_token_lto_flag(&w[0]) && w[1].starts_with("thinlto-") {
+            return Err(LldDriverError::UnsupportedFlag(format!(
+                "{} {}",
+                w[0], w[1]
+            )));
+        }
     }
 
     let prefix_args = if lld_bin.file_name().and_then(|n| n.to_str()) == Some("rust-lld") {
@@ -5089,6 +5100,9 @@ mod tests {
             vec!["-Wl,--thinlto-remote-compiler=/bin/sh"],
             vec!["-Wl,--thinlto-index-only"],
             vec!["-Wl,--thinlto-emit-imports-files"],
+            vec!["-Wl,--thinlto-emit-index-files"],
+            vec!["-Wl,--thinlto-emit-index-files=foo"],
+            vec!["--thinlto-emit-index-files"],
             vec!["-Wl,--thinlto-prefix-replace=a;b"],
             vec!["-Wl,--thinlto-object-suffix-replace=.a;.b"],
             vec!["-Wl,--thinlto-single-module=foo"],
@@ -5097,6 +5111,8 @@ mod tests {
             vec!["-plugin-opt", "thinlto-index-only"],
             vec!["--plugin-opt", "thinlto-emit-imports-files"],
             vec!["-Wl,-plugin-opt,thinlto-index-only"],
+            vec!["-Wl,-plugin-opt", "-Wl,thinlto-index-only"],
+            vec!["-Xlinker", "-plugin-opt", "-Wl,thinlto-index-only"],
             vec!["-Xlinker", "-plugin-opt", "-Xlinker", "thinlto-index-only"],
         ] {
             let owned: Vec<String> = disallowed.iter().map(|s| (*s).to_string()).collect();
