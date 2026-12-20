@@ -494,6 +494,35 @@ fn extract_dag_context(args: &[String], cwd: &Path) -> (DagLocalContext, Option<
     )
 }
 
+/// Derives the Cargo profile target root from a `--out-dir` or `-L dependency=` directory.
+/// - Cargo 1.101+ new build-dir layout: `<profile_root>/build/<pkg>/<hex-hash>/out`
+///   (where `<hex-hash>` is 8..=64 lowercase ASCII hex digits) -> `<profile_root>`.
+/// - Classic Cargo layout: `<profile_root>/deps` (or `<profile_root>/examples`, etc.)
+///   -> `out_dir.parent()`.
+/// Returns `None` if the derived path would be a filesystem root (no parent, e.g. `/` or `C:\`).
+pub(crate) fn derive_target_root_from_out_dir(out_dir: &Path) -> Option<PathBuf> {
+    if out_dir.file_name() == Some(std::ffi::OsStr::new("out"))
+        && let Some(hash_dir) = out_dir.parent()
+        && let Some(hash_name) = hash_dir.file_name().and_then(|s| s.to_str())
+        && (8..=64).contains(&hash_name.len())
+        && hash_name
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && let Some(pkg_dir) = hash_dir.parent()
+        && pkg_dir.file_name().is_some()
+        && let Some(build_dir) = pkg_dir.parent()
+        && build_dir.file_name() == Some(std::ffi::OsStr::new("build"))
+        && let Some(profile_root) = build_dir.parent()
+        && profile_root.parent().is_some()
+    {
+        return Some(profile_root.to_path_buf());
+    }
+    out_dir
+        .parent()
+        .filter(|p| p.parent().is_some())
+        .map(Path::to_path_buf)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrateTimeKind {
     Lib,
@@ -1705,9 +1734,7 @@ pub fn classify_driver_args_for_host_with_sysroot(
         crate::toolchain::is_self_contained_wasm_target(effective_target);
     let derived_target_root = explicit_out_dir
         .as_deref()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .filter(|p| *p != Path::new("/"))
+        .and_then(derive_target_root_from_out_dir)
         .or_else(|| {
             cargo_target_dir_norm
                 .clone()
@@ -7844,6 +7871,92 @@ mod tests {
                 }
                 other => panic!("unexpected classification for {args:?}: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn derive_target_root_from_out_dir_handles_new_build_dir_layout_and_classic() {
+        assert_eq!(
+            derive_target_root_from_out_dir(Path::new(
+                "/repo/target/shardc/release/build/rquickjs-macro/532ce5775b25f75f/out"
+            )),
+            Some(PathBuf::from("/repo/target/shardc/release"))
+        );
+        assert_eq!(
+            derive_target_root_from_out_dir(Path::new(
+                "/repo/target/x86_64-unknown-linux-gnu/release/build/foo/0123456789abcdef/out"
+            )),
+            Some(PathBuf::from(
+                "/repo/target/x86_64-unknown-linux-gnu/release"
+            ))
+        );
+        assert_eq!(
+            derive_target_root_from_out_dir(Path::new("/repo/target/release/deps")),
+            Some(PathBuf::from("/repo/target/release"))
+        );
+        // Root-escape guard: never return Some("/")
+        assert_eq!(
+            derive_target_root_from_out_dir(Path::new("/build/pkg/532ce5775b25f75f/out")),
+            Some(PathBuf::from("/build/pkg/532ce5775b25f75f"))
+        );
+        // Non-hex hash guard
+        assert_eq!(
+            derive_target_root_from_out_dir(Path::new(
+                "/repo/target/release/build/pkg/not-a-hex-hash!!/out"
+            )),
+            Some(PathBuf::from(
+                "/repo/target/release/build/pkg/not-a-hex-hash!!"
+            ))
+        );
+        // Short hash guard (< 8 hex chars)
+        assert_eq!(
+            derive_target_root_from_out_dir(Path::new("/repo/target/release/build/pkg/dead/out")),
+            Some(PathBuf::from("/repo/target/release/build/pkg/dead"))
+        );
+    }
+
+    #[test]
+    fn classify_proc_macro_new_build_dir_layout_keeps_sibling_native_dir_in_target() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+        let profile_root = lexical_normalize(&cwd.join("target").join("shardc").join("release"));
+        let out_dir = profile_root
+            .join("build")
+            .join("rquickjs-macro")
+            .join("532ce5775b25f75f")
+            .join("out");
+        let native_dir = profile_root
+            .join("build")
+            .join("rquickjs-sys")
+            .join("01a66baf870cb78c")
+            .join("out");
+
+        let out_dir_str = out_dir.to_string_lossy().into_owned();
+        let native_flag = format!("native={}", native_dir.display());
+        let args = s(&[
+            "--crate-name",
+            "rquickjs_macro",
+            "--crate-type",
+            "proc-macro",
+            "--out-dir",
+            &out_dir_str,
+            "-L",
+            &native_flag,
+            "src/lib.rs",
+        ]);
+
+        match classify_rustc_args(&args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteLinkable { remote, .. } => {
+                assert_eq!(remote.derived_target_root, Some(profile_root));
+                assert!(!remote.requires_external_native_linking);
+                assert!(remote.external_native_search_dirs.is_empty());
+                assert!(
+                    remote.native_search_dirs.iter().any(|d| d.path == native_dir),
+                    "expected sibling native dir in native_search_dirs: {:?}",
+                    remote.native_search_dirs
+                );
+            }
+            other => panic!("expected RemoteLinkable, got {other:?}"),
         }
     }
 }
