@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::cas::{CasBlobKey, CasStore, PinGuard};
 use crate::client::sysroot::{
@@ -30,6 +30,7 @@ use crate::worker::vmm_launcher_proto::VmCgroupStatus;
 struct KvmSlotBridgeState {
     active: bool,
     held_slots: u32,
+    epoch: u64,
 }
 
 /// Bridges guest jobserver slot releases and `rust-lld` link-time boost requests to both the
@@ -38,6 +39,8 @@ pub struct KvmSlotBridge {
     lease: Arc<VmJobLease>,
     slot_control_tx: mpsc::UnboundedSender<SlotControlMsg>,
     state: Mutex<KvmSlotBridgeState>,
+    transition_lock: tokio::sync::Mutex<()>,
+    closed_tx: watch::Sender<bool>,
 }
 
 impl KvmSlotBridge {
@@ -46,28 +49,34 @@ impl KvmSlotBridge {
         slot_control_tx: mpsc::UnboundedSender<SlotControlMsg>,
     ) -> Arc<Self> {
         let held_slots = lease.current_cpu_slots();
+        let (closed_tx, _closed_rx) = watch::channel(false);
         Arc::new(Self {
             lease,
             slot_control_tx,
             state: Mutex::new(KvmSlotBridgeState {
                 active: true,
                 held_slots,
+                epoch: 0,
             }),
+            transition_lock: tokio::sync::Mutex::new(()),
+            closed_tx,
         })
     }
 
-    /// Marks the bridge inactive so any late detached slot callbacks become no-ops.
-    /// Must be called before `lease.finish().await`.
+    /// Marks the bridge inactive so any late detached slot callbacks become no-ops and unblocks
+    /// any pending slot control RPCs immediately. Must be called before `lease.finish().await`.
     pub fn close(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.active = false;
+        let _ = self.closed_tx.send(true);
     }
 }
 
 #[async_trait::async_trait]
 impl HostGuestSlotBridge for KvmSlotBridge {
     async fn on_slots_released(&self, _job_id: &str, released_slots: u32) {
-        let actual = {
+        let _transition = self.transition_lock.lock().await;
+        let (actual, expected_epoch) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.active || released_slots == 0 {
                 return;
@@ -77,13 +86,21 @@ impl HostGuestSlotBridge for KvmSlotBridge {
                 return;
             }
             st.held_slots -= actual;
-            actual
+            (actual, st.epoch)
         };
+        let same_epoch = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active && st.epoch == expected_epoch
+        };
+        if !same_epoch {
+            return;
+        }
         self.lease.release_cpu_slots(actual).await;
         let _ = self.slot_control_tx.send(SlotControlMsg::Release(actual));
     }
 
     async fn request_link_boost(&self, _job_id: &str, desired_extra_slots: u32) -> u32 {
+        let _transition = self.transition_lock.lock().await;
         {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.active || desired_extra_slots == 0 {
@@ -98,7 +115,7 @@ impl HostGuestSlotBridge for KvmSlotBridge {
             return 0;
         }
 
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let (reply_tx, mut reply_rx) = oneshot::channel();
         if self
             .slot_control_tx
             .send(SlotControlMsg::RequestBoost {
@@ -110,9 +127,22 @@ impl HostGuestSlotBridge for KvmSlotBridge {
             return 0;
         }
 
-        let granted = match reply_rx.await {
-            Ok(g) if g > 0 => g,
-            _ => return 0,
+        let mut closed_rx = self.closed_tx.subscribe();
+        let granted = tokio::select! {
+            biased;
+            _ = closed_rx.wait_for(|&c| c) => {
+                reply_rx.close();
+                if let Ok(g) = reply_rx.try_recv()
+                    && g > 0
+                {
+                    let _ = self.slot_control_tx.send(SlotControlMsg::Release(g));
+                }
+                return 0;
+            }
+            res = &mut reply_rx => match res {
+                Ok(g) if g > 0 => g,
+                _ => return 0,
+            }
         };
 
         {
@@ -147,13 +177,14 @@ impl HostGuestSlotBridge for KvmSlotBridge {
     }
 
     async fn on_park_dtlto(&self, _job_id: &str) -> bool {
+        let _transition = self.transition_lock.lock().await;
         {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.active {
                 return false;
             }
         }
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let (reply_tx, mut reply_rx) = oneshot::channel();
         if self
             .slot_control_tx
             .send(SlotControlMsg::ParkDtlto { reply_tx })
@@ -161,7 +192,17 @@ impl HostGuestSlotBridge for KvmSlotBridge {
         {
             return false;
         }
-        if !matches!(reply_rx.await, Ok(true)) {
+        let mut closed_rx = self.closed_tx.subscribe();
+        let parked_ok = tokio::select! {
+            biased;
+            _ = closed_rx.wait_for(|&c| c) => {
+                reply_rx.close();
+                let _ = reply_rx.try_recv();
+                return false;
+            }
+            res = &mut reply_rx => matches!(res, Ok(true)),
+        };
+        if !parked_ok {
             return false;
         }
         {
@@ -174,6 +215,7 @@ impl HostGuestSlotBridge for KvmSlotBridge {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.active {
             st.held_slots = 0;
+            st.epoch = st.epoch.wrapping_add(1);
             true
         } else {
             false
@@ -181,6 +223,7 @@ impl HostGuestSlotBridge for KvmSlotBridge {
     }
 
     async fn on_resume_dtlto(&self, _job_id: &str, desired_extra_slots: u32) -> u32 {
+        let _transition = self.transition_lock.lock().await;
         {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.active {
@@ -188,7 +231,7 @@ impl HostGuestSlotBridge for KvmSlotBridge {
             }
         }
         let desired_extra = desired_extra_slots.min(self.lease.vm_vcpus().saturating_sub(1));
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let (reply_tx, mut reply_rx) = oneshot::channel();
         if self
             .slot_control_tx
             .send(SlotControlMsg::ResumeDtlto {
@@ -199,9 +242,22 @@ impl HostGuestSlotBridge for KvmSlotBridge {
         {
             return 0;
         }
-        let granted = match reply_rx.await {
-            Ok(g) if g > 0 => g,
-            _ => return 0,
+        let mut closed_rx = self.closed_tx.subscribe();
+        let granted = tokio::select! {
+            biased;
+            _ = closed_rx.wait_for(|&c| c) => {
+                reply_rx.close();
+                if let Ok(g) = reply_rx.try_recv()
+                    && g > 0
+                {
+                    let _ = self.slot_control_tx.send(SlotControlMsg::Release(g));
+                }
+                return 0;
+            }
+            res = &mut reply_rx => match res {
+                Ok(g) if g > 0 => g,
+                _ => return 0,
+            }
         };
         {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -211,26 +267,47 @@ impl HostGuestSlotBridge for KvmSlotBridge {
             }
         }
         let vm_granted = self.lease.resume_cpu_slots(granted).await;
+        if vm_granted == 0 {
+            let active = self.state.lock().unwrap_or_else(|e| e.into_inner()).active;
+            if active {
+                // Re-park via SlotControlMsg::ParkDtlto so resident_permit and Coordinator
+                // state are released cleanly instead of leaking via Release(granted).
+                let (park_tx, mut park_rx) = oneshot::channel();
+                if self
+                    .slot_control_tx
+                    .send(SlotControlMsg::ParkDtlto { reply_tx: park_tx })
+                    .is_ok()
+                {
+                    let mut closed_rx = self.closed_tx.subscribe();
+                    tokio::select! {
+                        biased;
+                        _ = closed_rx.wait_for(|&c| c) => {
+                            park_rx.close();
+                            let _ = park_rx.try_recv();
+                        }
+                        _ = &mut park_rx => {}
+                    }
+                }
+            }
+            return 0;
+        }
         if vm_granted < granted {
             let _ = self
                 .slot_control_tx
                 .send(SlotControlMsg::Release(granted - vm_granted));
         }
-        if vm_granted == 0 {
-            return 0;
-        }
         let still_active = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.active {
                 st.held_slots = vm_granted;
+                st.epoch = st.epoch.wrapping_add(1);
                 true
             } else {
                 false
             }
         };
         if !still_active {
-            self.lease.release_cpu_slots(vm_granted).await;
-            let _ = self.slot_control_tx.send(SlotControlMsg::Release(vm_granted));
+            self.lease.park_cpu_slots().await;
             return 0;
         }
         vm_granted
@@ -1679,5 +1756,72 @@ mod tests {
         .unwrap_err();
         assert!(err_b.contains("cancelled"));
         assert_eq!(pool.stats_snapshot().total_restores, 0);
+    }
+
+    #[tokio::test]
+    async fn kvm_slot_bridge_close_unblocks_pending_calls_and_reparks_on_zero_vm_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (pool, backend) = make_test_pool(tmp.path(), 4);
+
+        // 1. close() unblocks an in-flight on_resume_dtlto immediately and drops reply_rx so
+        //    reply_tx.is_closed() becomes true without hanging.
+        let lease = pool.acquire_lease("tenant-a", None, 2).await.unwrap();
+        assert_eq!(lease.park_cpu_slots().await, 2);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let bridge = KvmSlotBridge::new(Arc::clone(&lease), tx);
+
+        let bridge_c = Arc::clone(&bridge);
+        let resume_task = tokio::spawn(async move { bridge_c.on_resume_dtlto("job-1", 2).await });
+
+        let reply_tx = match tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("must receive ResumeDtlto")
+        {
+            Some(SlotControlMsg::ResumeDtlto { reply_tx, .. }) => reply_tx,
+            other => panic!("expected ResumeDtlto, got {other:?}"),
+        };
+
+        bridge.close();
+        let resumed = tokio::time::timeout(Duration::from_secs(1), resume_task)
+            .await
+            .expect("close() must unblock on_resume_dtlto immediately")
+            .unwrap();
+        assert_eq!(resumed, 0);
+        assert!(
+            reply_tx.is_closed(),
+            "closing KvmSlotBridge must drop reply_rx so reply_tx.closed() fires"
+        );
+        lease.finish().await;
+
+        // 2. When vm_granted == 0 (e.g. sync_vm_cpu_max fails while resuming), on_resume_dtlto
+        //    re-parks via SlotControlMsg::ParkDtlto instead of sending Release(granted).
+        let lease2 = pool.acquire_lease("tenant-b", None, 2).await.unwrap();
+        let vm2 = backend.vm_by_id(lease2.vm_id());
+        assert_eq!(lease2.park_cpu_slots().await, 2);
+        vm2.set_fail_cpu_max(true);
+
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let bridge2 = KvmSlotBridge::new(Arc::clone(&lease2), tx2);
+        let handler2 = tokio::spawn(async move {
+            match rx2.recv().await {
+                Some(SlotControlMsg::ResumeDtlto { reply_tx, .. }) => {
+                    let _ = reply_tx.send(3);
+                }
+                other => panic!("expected ResumeDtlto, got {other:?}"),
+            }
+            match rx2.recv().await {
+                Some(SlotControlMsg::ParkDtlto { reply_tx }) => {
+                    let _ = reply_tx.send(true);
+                }
+                other => panic!("expected ParkDtlto re-park on vm_granted==0, got {other:?}"),
+            }
+        });
+
+        let resumed2 = bridge2.on_resume_dtlto("job-2", 2).await;
+        assert_eq!(resumed2, 0);
+        handler2.await.unwrap();
+        bridge2.close();
+        lease2.finish().await;
+        pool.shutdown_all().await;
     }
 }

@@ -270,8 +270,10 @@ for key in ("clang_version", "lld_version", "dsymutil_version", "llvm_ar_version
 
 clang_major = int(str(m.get("clang_version", "")).split(".", 1)[0])
 lld_major = int(str(m.get("lld_version", "")).split(".", 1)[0])
+clang_v_raw = m.get("clang_version")
+lld_v_raw = m.get("lld_version")
 assert clang_major == lld_major and clang_major < 22, (
-    f"unexpected default clang/lld drift: clang={m.get('clang_version')!r}, lld={m.get('lld_version')!r}"
+    f"unexpected default clang/lld drift: clang={clang_v_raw!r}, lld={lld_v_raw!r}"
 )
 
 clang_22_v = str(m.get("clang_22_version", ""))

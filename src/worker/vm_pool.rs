@@ -1276,12 +1276,14 @@ impl MicroVmPool {
             let mut destroy_ids: Vec<String> = Vec::new();
             let mut remaining_idle: Vec<(String, Instant)> = Vec::new();
 
+            let mut newly_tainted = false;
             for (vm_id, entry) in &state.vms {
                 let Some(st) = state.vm_states.get_mut(vm_id) else {
                     continue;
                 };
-                if entry.vm.is_tainted() {
+                if !st.tainted && entry.vm.is_tainted() {
                     st.tainted = true;
+                    newly_tainted = true;
                 }
                 if (self.config.max_jobs > 0 && st.total_jobs >= self.config.max_jobs)
                     || (!self.config.max_lifetime.is_zero()
@@ -1356,6 +1358,8 @@ impl MicroVmPool {
 
             if !to_destroy.is_empty() {
                 self.sync_warm_tenants_locked(state);
+            }
+            if !to_destroy.is_empty() || newly_tainted {
                 self.pool_wake_notify.notify_waiters();
             }
 
@@ -1816,14 +1820,18 @@ impl VmJobLease {
             return 0;
         };
         if vm_ok {
-            granted
+            *lease_slots
         } else {
-            *lease_slots = lease_slots.saturating_sub(granted);
-            self.cached_cpu_slots.store(0, Ordering::Release);
+            let rollback = (*lease_slots).min(granted);
+            *lease_slots -= rollback;
+            self.cached_cpu_slots
+                .store(*lease_slots, Ordering::Release);
             if let Some(st) = state.vm_states.get_mut(&self.entry.vm_id) {
-                st.active_cpu_slots = st.active_cpu_slots.saturating_sub(granted);
+                st.active_cpu_slots = st.active_cpu_slots.saturating_sub(rollback);
             }
-            self.pool.pool_wake_notify.notify_waiters();
+            if rollback > 0 {
+                self.pool.pool_wake_notify.notify_waiters();
+            }
             0
         }
     }
@@ -1892,11 +1900,15 @@ impl VmJobLease {
         if vm_ok {
             true
         } else {
-            *lease_slots = lease_slots.saturating_sub(delta);
+            let rollback = (*lease_slots).min(delta);
+            *lease_slots -= rollback;
             self.cached_cpu_slots
                 .store(*lease_slots, Ordering::Release);
             if let Some(st) = state.vm_states.get_mut(&self.entry.vm_id) {
-                st.active_cpu_slots = st.active_cpu_slots.saturating_sub(delta);
+                st.active_cpu_slots = st.active_cpu_slots.saturating_sub(rollback);
+            }
+            if rollback > 0 {
+                self.pool.pool_wake_notify.notify_waiters();
             }
             false
         }
@@ -3058,7 +3070,7 @@ mod tests {
         let mut cfg2 = test_pool_config();
         cfg2.vm_vcpus = 4;
         let backend2 = MockVmBackend::new(Duration::ZERO);
-        let pool2 = MicroVmPool::new(cfg2, backend2.clone(), store, Arc::new(WarmTenantsTracker::new()));
+        let pool2 = MicroVmPool::new(cfg2, backend2.clone(), store.clone(), Arc::new(WarmTenantsTracker::new()));
         let l1 = pool2.acquire_lease("tenant-b", None, 4).await.unwrap();
         let vm2_id = l1.vm_id().to_string();
         let vm2 = backend2.vm_by_id(&vm2_id);
@@ -3086,5 +3098,46 @@ mod tests {
         l2.finish().await;
         l1.finish().await;
         pool2.shutdown_all().await;
+
+        // 3. sweep_once wakes parked resume_cpu_slots when active VM becomes newly tainted,
+        //    and resume_cpu_slots/boost rollback clamps to lease_slots on concurrent park.
+        let mut cfg3 = test_pool_config();
+        cfg3.vm_vcpus = 4;
+        let backend3 = MockVmBackend::new(Duration::ZERO);
+        let pool3 = MicroVmPool::new(cfg3, backend3.clone(), store, Arc::new(WarmTenantsTracker::new()));
+        let la = pool3.acquire_lease("tenant-c", None, 4).await.unwrap();
+        let vm3_id = la.vm_id().to_string();
+        let vm3 = backend3.vm_by_id(&vm3_id);
+        assert_eq!(la.park_cpu_slots().await, 4);
+        let lb = pool3.acquire_lease("tenant-c", None, 4).await.unwrap();
+
+        let la_c = Arc::clone(&la);
+        let wake_task = tokio::spawn(async move { la_c.resume_cpu_slots(4).await });
+        for _ in 0..50 {
+            let pending = pool3
+                .state
+                .lock()
+                .unwrap()
+                .vm_states
+                .get(&vm3_id)
+                .map(|s| s.pending_resumes)
+                .unwrap_or(0);
+            if pending == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        // Externally taint VM while active_jobs > 0 (to_destroy is empty); sweep_once must wake!
+        vm3.tainted.store(true, Ordering::Release);
+        pool3.sweep_once().await;
+        let woke_res = tokio::time::timeout(Duration::from_secs(1), wake_task)
+            .await
+            .expect("sweep_once newly_tainted must notify parked resume_cpu_slots")
+            .unwrap();
+        assert_eq!(woke_res, 0);
+        lb.finish().await;
+        la.finish().await;
+        pool3.shutdown_all().await;
     }
 }

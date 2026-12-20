@@ -188,6 +188,7 @@ pub struct HostOutputBlobReceiver {
     bitcode_emitted_cgus: HashSet<String>,
     active_bitcode_emit: Option<ActiveBitcodeEmit>,
     transparent_dtlto: bool,
+    dtlto_enabled: bool,
     active_dtlto_manifest: bool,
     active_dtlto_blob: bool,
 }
@@ -222,6 +223,7 @@ impl HostOutputBlobReceiver {
             bitcode_emitted_cgus: HashSet::new(),
             active_bitcode_emit: None,
             transparent_dtlto: false,
+            dtlto_enabled: false,
             active_dtlto_manifest: false,
             active_dtlto_blob: false,
         }
@@ -233,6 +235,10 @@ impl HostOutputBlobReceiver {
 
     pub fn set_transparent_dtlto(&mut self, enabled: bool) {
         self.transparent_dtlto = enabled;
+    }
+
+    pub fn set_dtlto_enabled(&mut self, enabled: bool) {
+        self.dtlto_enabled = enabled;
     }
 
     pub fn set_active_dtlto_manifest(&mut self, active: bool) {
@@ -949,17 +955,21 @@ impl HostOutputBlobReceiver {
                     ));
                 }
                 let dtlto_fallback = self.transparent_dtlto && done.dtlto_fallback;
-                let dtlto_telemetry = done.dtlto_telemetry.map(|mut t| {
-                    t.fallback_reason = crate::telemetry::scrub_secrets_and_paths(
-                        &t.fallback_reason,
-                        &[],
-                        crate::telemetry::MAX_REASON_STR_BYTES,
-                    );
-                    t.jobs = 0;
-                    t.hits = 0;
-                    t.misses = 0;
-                    t
-                });
+                let dtlto_telemetry = if self.dtlto_enabled {
+                    done.dtlto_telemetry.map(|mut t| {
+                        t.fallback_reason = crate::telemetry::scrub_secrets_and_paths(
+                            &t.fallback_reason,
+                            &[],
+                            crate::telemetry::MAX_REASON_STR_BYTES,
+                        );
+                        t.jobs = 0;
+                        t.hits = 0;
+                        t.misses = 0;
+                        t
+                    })
+                } else {
+                    None
+                };
                 if done.exit_code != 0 {
                     if !done.outputs.is_empty() || !self.received_blobs.is_empty() {
                         return Err(GuestProtocolViolation::Policy(
@@ -3284,9 +3294,11 @@ mod tests {
             Err(GuestProtocolViolation::Policy(_))
         ));
 
-        // 7. HostOutputBlobReceiver clamps dtlto_fallback unless transparent_dtlto=true
-        //    and scrubs/zeros dtlto_telemetry.
+        // 7. HostOutputBlobReceiver clamps dtlto_fallback unless transparent_dtlto=true,
+        //    scrubs/zeros dtlto_telemetry when dtlto_enabled=true, and drops dtlto_telemetry
+        //    completely when dtlto_enabled=false.
         let mut r = HostOutputBlobReceiver::new(None);
+        r.set_dtlto_enabled(true);
         r.set_transparent_dtlto(false);
         let verified_clamped = r
             .finish_and_verify_rustc(
@@ -3329,6 +3341,7 @@ mod tests {
         }
 
         let mut r_trans = HostOutputBlobReceiver::new(None);
+        r_trans.set_dtlto_enabled(true);
         r_trans.set_transparent_dtlto(true);
         let verified_trans = r_trans
             .finish_and_verify_rustc(
@@ -3349,6 +3362,40 @@ mod tests {
             verified_trans.outcome,
             ExecutionOutcome::Completed {
                 dtlto_fallback: true,
+                ..
+            }
+        ));
+
+        let mut r_disabled = HostOutputBlobReceiver::new(None);
+        r_disabled.set_dtlto_enabled(false);
+        r_disabled.set_transparent_dtlto(false);
+        let verified_disabled = r_disabled
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs: Vec::new(),
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 3,
+                    dtlto_fallback: true,
+                    dtlto_telemetry: Some(crate::proto::DtltoJobTelemetry {
+                        jobs: 5,
+                        hits: 4,
+                        misses: 1,
+                        wall_ms: 10,
+                        local_fallback_jobs: 1,
+                        fallback_reason: "smuggled telemetry".to_string(),
+                    }),
+                },
+                &default_rustc_spec(),
+            )
+            .unwrap();
+        assert!(matches!(
+            verified_disabled.outcome,
+            ExecutionOutcome::Completed {
+                dtlto_fallback: false,
+                dtlto_telemetry: None,
                 ..
             }
         ));

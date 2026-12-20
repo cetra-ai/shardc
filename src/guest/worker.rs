@@ -193,8 +193,14 @@ async fn recv_cancel(cancel_rx: oneshot::Receiver<()>) {
     }
 }
 
-async fn recv_cancel_ref(cancel_rx: &mut oneshot::Receiver<()>) {
-    if cancel_rx.await.is_err() {
+async fn recv_cancel_opt(cancel_rx: &mut Option<oneshot::Receiver<()>>) {
+    let Some(rx) = cancel_rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let res = rx.await;
+    *cancel_rx = None;
+    if res.is_err() {
         std::future::pending::<()>().await;
     }
 }
@@ -993,15 +999,18 @@ impl DtltoHostBridge for VsockDtltoHostBridge {
             *self.active_batch_id.lock().unwrap() = Some(batch_id.to_string());
         }
 
-        if !send_resp(
-            &self.resp_tx,
-            self.stream_id,
-            data_response::Payload::RustcDtltoBatchInputsReady(RustcDtltoBatchInputsReady {
-                batch_id: batch_id.to_string(),
-            }),
-        )
-        .await
-        {
+        let sent_ready = {
+            let _tx_guard = self.chunk_tx_lock.lock().await;
+            send_resp(
+                &self.resp_tx,
+                self.stream_id,
+                data_response::Payload::RustcDtltoBatchInputsReady(RustcDtltoBatchInputsReady {
+                    batch_id: batch_id.to_string(),
+                }),
+            )
+            .await
+        };
+        if !sent_ready {
             let msg = "vsock response channel closed sending RustcDtltoBatchInputsReady".to_string();
             self.cancel_batch(batch_id, parent_job_id, &msg).await;
             return Err(msg);
@@ -3663,9 +3672,10 @@ async fn execute_dtlto_backend_job(task: DtltoBackendJobTask) {
         stream_id,
         req,
         resp_tx,
-        mut cancel_rx,
+        cancel_rx,
         in_flight_cancels,
     } = task;
+    let mut cancel_rx = Some(cancel_rx);
     let _guard = MapRemoveGuard {
         stream_id,
         map: in_flight_cancels,
@@ -3730,7 +3740,7 @@ async fn execute_dtlto_backend_job(task: DtltoBackendJobTask) {
 
     let clang_bin_opt = tokio::select! {
         biased;
-        _ = recv_cancel_ref(&mut cancel_rx) => {
+        _ = recv_cancel_opt(&mut cancel_rx) => {
             send_dtlto_backend_error(
                 &resp_tx,
                 stream_id,
@@ -3847,7 +3857,7 @@ async fn execute_dtlto_backend_job(task: DtltoBackendJobTask) {
 
     let stage_res = tokio::select! {
         biased;
-        _ = recv_cancel_ref(&mut cancel_rx) => {
+        _ = recv_cancel_opt(&mut cancel_rx) => {
             if let Ok(Ok((pins, stage_dir))) = stage_fut.await {
                 let _ = tokio::task::spawn_blocking(move || drop(stage_dir)).await;
                 drop(pins);
@@ -3914,7 +3924,7 @@ async fn execute_dtlto_backend_job(task: DtltoBackendJobTask) {
         tokio::pin!(compile_fut);
         tokio::select! {
             biased;
-            _ = recv_cancel_ref(&mut cancel_rx) => {
+            _ = recv_cancel_opt(&mut cancel_rx) => {
                 let _ = exec_cancel_tx.send(());
                 let _ = compile_fut.await;
                 Err(BwrapDtltoError::Cancelled)
@@ -3996,7 +4006,7 @@ async fn execute_dtlto_backend_job(task: DtltoBackendJobTask) {
 
     let (obj_digest, obj_bytes) = tokio::select! {
         biased;
-        _ = recv_cancel_ref(&mut cancel_rx) => {
+        _ = recv_cancel_opt(&mut cancel_rx) => {
             send_dtlto_backend_error(
                 &resp_tx,
                 stream_id,

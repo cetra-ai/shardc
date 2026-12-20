@@ -358,6 +358,16 @@ async fn recv_dtlto_phase2_done(
     }
 }
 
+struct BgTempDir(Option<tempfile::TempDir>);
+
+impl Drop for BgTempDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            DtltoBatchStateGuard::drop_staging_dir_bg(dir);
+        }
+    }
+}
+
 struct DtltoBatchStateGuard {
     pending_submit: Option<PendingDtltoSubmit>,
     active_batch: Option<ActiveDtltoBatch>,
@@ -1728,6 +1738,7 @@ impl GuestDataClient {
 
         let mut receiver = HostOutputBlobReceiver::new(self.inner.staging_dir.clone());
         receiver.set_bitcode_shard(is_bitcode_shard);
+        receiver.set_dtlto_enabled(dtlto_enabled);
         receiver.set_transparent_dtlto(is_transparent_dtlto);
 
         let mut pipelined_tasks: tokio::task::JoinSet<PipelinedTaskOutcome> =
@@ -1765,6 +1776,14 @@ impl GuestDataClient {
                 _ = &mut cancel_fut, if !cancel_sent => {
                     cancel_sent = true;
                     bitcode_result_guard.abort_now();
+                    if dtlto_state.pending_submit.is_some()
+                        || dtlto_state
+                            .active_batch
+                            .as_ref()
+                            .is_some_and(|b| b.inputs_ready_sent)
+                    {
+                        dtlto_state.cancel_in_flight_now("host cancelled rustc job");
+                    }
                     self.inner.send_cancel_nonblocking(
                         stream_id,
                         "host cancelled rustc job".to_string(),
@@ -1885,14 +1904,15 @@ impl GuestDataClient {
                                             .await;
                                     });
                                 }
+                                let mismatch_reason = cap_error_reason(&format!(
+                                    "ThinLtoRequestBlobs mismatch: got ({}, {}), expected ({expected_batch_id}, {job_id})",
+                                    r.batch_id, r.parent_job_id
+                                ));
                                 crate::proto::ThinLtoRequestBlobs {
                                     batch_id: expected_batch_id,
                                     parent_job_id: job_id.clone(),
                                     missing_digests: Vec::new(),
-                                    rejected_reason: format!(
-                                        "ThinLtoRequestBlobs mismatch: got ({}, {}), expected ({}, {job_id})",
-                                        r.batch_id, r.parent_job_id, r.batch_id
-                                    ),
+                                    rejected_reason: mismatch_reason,
                                 }
                             } else {
                                 if r.rejected_reason.is_empty() {
@@ -1913,6 +1933,7 @@ impl GuestDataClient {
                                     });
                                 } else {
                                     r.missing_digests.clear();
+                                    r.rejected_reason = cap_error_reason(&r.rejected_reason);
                                 }
                                 r
                             }
@@ -1921,7 +1942,7 @@ impl GuestDataClient {
                             batch_id: expected_batch_id,
                             parent_job_id: job_id.clone(),
                             missing_digests: Vec::new(),
-                            rejected_reason: reason,
+                            rejected_reason: cap_error_reason(&reason),
                         },
                         Err(_) => crate::proto::ThinLtoRequestBlobs {
                             batch_id: expected_batch_id,
@@ -1938,9 +1959,40 @@ impl GuestDataClient {
                     continue;
                 }
                 phase2_res = recv_dtlto_phase2_done(&mut dtlto_state.active_batch), if dtlto_state.active_batch.as_ref().is_some_and(|b| b.phase2_done_rx.is_some()) => {
-                    if let Some(ref b) = dtlto_state.active_batch {
-                        if matches!(phase2_res, Ok(ref bid) if bid == &b.batch_id) || phase2_res.is_err() {
-                            dtlto_state.active_batch = None;
+                    match phase2_res {
+                        Ok(ref bid) => {
+                            if dtlto_state
+                                .active_batch
+                                .as_ref()
+                                .is_some_and(|b| &b.batch_id == bid)
+                            {
+                                dtlto_state.active_batch = None;
+                            }
+                        }
+                        Err(_) => {
+                            let batch_id = dtlto_state
+                                .active_batch
+                                .as_ref()
+                                .map(|b| b.batch_id.clone());
+                            dtlto_state.cancel_in_flight_now("host DTLTO phase2 task panicked");
+                            if !cancel_sent
+                                && let Some(batch_id) = batch_id
+                            {
+                                send_data_request_nonblocking(
+                                    &self.inner.writer_tx,
+                                    stream_id,
+                                    data_request::Payload::RustcDtltoRequestBlobs(
+                                        crate::proto::ThinLtoRequestBlobs {
+                                            batch_id,
+                                            parent_job_id: job_id.clone(),
+                                            missing_digests: Vec::new(),
+                                            rejected_reason: cap_error_reason(
+                                                "host DTLTO phase2 task panicked",
+                                            ),
+                                        },
+                                    ),
+                                );
+                            }
                         }
                     }
                     continue;
@@ -2364,6 +2416,14 @@ impl GuestDataClient {
                                 submit.target_triple, verify_spec.target_triple
                             )));
                         }
+                        if submit.batch_id.len() > crate::dtlto_validate::MAX_DTLTO_ID_BYTES {
+                            self.inner.shared.taint();
+                            return Err(GuestProtocolViolation::Policy(format!(
+                                "guest ThinLtoBatchSubmit batch_id length {} exceeds max {}",
+                                submit.batch_id.len(),
+                                crate::dtlto_validate::MAX_DTLTO_ID_BYTES
+                            )));
+                        }
                         if let Err(reason) =
                             crate::dtlto_validate::validate_dtlto_batch_submit(&submit)
                         {
@@ -2375,7 +2435,7 @@ impl GuestDataClient {
                                         batch_id: submit.batch_id,
                                         parent_job_id: job_id.clone(),
                                         missing_digests: Vec::new(),
-                                        rejected_reason: reason,
+                                        rejected_reason: cap_error_reason(&reason),
                                     },
                                 ),
                             );
@@ -2691,11 +2751,15 @@ impl GuestDataClient {
                         )));
                     }
                     batch.inputs_ready_sent = true;
+                    if cancel_sent {
+                        dtlto_state.cancel_in_flight_now("host cancelled rustc job");
+                        continue;
+                    }
 
                     let batch_id = batch.batch_id.clone();
                     let job_count = batch.job_count;
                     let missing_files = std::mem::take(&mut batch.uploaded_files);
-                    let staging_dir = batch.staging_dir.take();
+                    let staging_dir = batch.staging_dir.take().map(|d| BgTempDir(Some(d)));
                     let bridge = Arc::clone(
                         hooks
                             .dtlto_bridge
@@ -2706,10 +2770,13 @@ impl GuestDataClient {
                     let jid = job_id.clone();
                     let (done_tx, done_rx) = oneshot::channel::<String>();
                     let handle = tokio::spawn(async move {
+                        let mut staging_dir = staging_dir;
                         let upload_res = bridge
                             .upload_missing_blobs(&batch_id, &jid, missing_files)
                             .await;
-                        if let Some(dir) = staging_dir {
+                        if let Some(mut bg_dir) = staging_dir.take()
+                            && let Some(dir) = bg_dir.0.take()
+                        {
                             let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
                         }
                         if let Err(err) = upload_res {
@@ -2721,7 +2788,7 @@ impl GuestDataClient {
                                             batch_id: batch_id.clone(),
                                             parent_job_id: jid,
                                             missing_digests: Vec::new(),
-                                            rejected_reason: err,
+                                            rejected_reason: cap_error_reason(&err),
                                         },
                                     )),
                                 })
@@ -2745,10 +2812,13 @@ impl GuestDataClient {
                                 }
                             }
                         });
+                        let mut forward_guard = AbortOnDrop(Some(forward_task));
                         let run_res = bridge
                             .run_batch_and_stream_results(&batch_id, &jid, job_count, res_tx)
                             .await;
-                        let _ = forward_task.await;
+                        if let Some(ft) = forward_guard.0.take() {
+                            let _ = ft.await;
+                        }
                         if let Err(err) = run_res {
                             let _ = writer_tx
                                 .send(DataRequest {
@@ -2758,7 +2828,7 @@ impl GuestDataClient {
                                             batch_id: batch_id.clone(),
                                             parent_job_id: jid,
                                             missing_digests: Vec::new(),
-                                            rejected_reason: err,
+                                            rejected_reason: cap_error_reason(&err),
                                         },
                                     )),
                                 })
@@ -2775,6 +2845,13 @@ impl GuestDataClient {
                         return Err(GuestProtocolViolation::Policy(
                             "unexpected RustcDtltoBatchCancel when DTLTO is disabled".to_string(),
                         ));
+                    }
+                    if c.reason.len() > MAX_GUEST_ERROR_REASON_BYTES {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "RustcDtltoBatchCancel reason length {} exceeds max {MAX_GUEST_ERROR_REASON_BYTES}",
+                            c.reason.len()
+                        )));
                     }
                     let is_pending = dtlto_state
                         .pending_submit
@@ -2801,14 +2878,8 @@ impl GuestDataClient {
                             c.reason.as_str()
                         };
                         dtlto_state.cancel_in_flight_now(reason);
-                    } else if let Some(ref bridge) = hooks.dtlto_bridge {
-                        let bridge = Arc::clone(bridge);
-                        let bid = c.batch_id;
-                        let jid = job_id.clone();
-                        let reason = c.reason;
-                        tokio::spawn(async move {
-                            bridge.cancel_batch(&bid, &jid, &reason).await;
-                        });
+                    } else {
+                        recent_dtlto_batch_ids.remove(&c.batch_id);
                     }
                 }
                 Some(data_response::Payload::RustcJobDone(d)) => {
@@ -3623,6 +3694,12 @@ impl GuestDataClient {
             ))
         })?;
         match verify_res {
+            Ok(Err(BwrapDtltoError::Cancelled)) => {
+                self.inner.shared.taint();
+                Err(GuestProtocolViolation::Policy(
+                    "guest reported cancelled DtltoBackendJobDone without host cancel".to_string(),
+                ))
+            }
             Ok(res) => Ok(res),
             Err(v) => {
                 self.inner.shared.taint();
@@ -4713,5 +4790,70 @@ mod tests {
             run_probe(too_many).await,
             Err(GuestProtocolViolation::Policy(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn dtlto_backend_job_unexpected_cancelled_without_host_cancel_taints_and_errors() {
+        use crate::guest_proto::{DtltoBackendJobDone, RunDtltoBackendJobRequest};
+
+        let (client_end, server_end) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut s = GuestStream::Unix(server_end);
+            let req: DataRequest = read_frame(&mut s).await.unwrap().unwrap();
+            let sid = req.stream_id;
+            write_frame(
+                &mut s,
+                &DataResponse {
+                    stream_id: sid,
+                    payload: Some(data_response::Payload::DtltoBackendJobDone(
+                        DtltoBackendJobDone {
+                            ok: false,
+                            obj_digest: String::new(),
+                            obj_raw_size: 0,
+                            error: "cancelled".to_string(),
+                            duration_ms: 1,
+                            oom_killed: false,
+                            oom_limit_bytes: 0,
+                        },
+                    )),
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        let data_client = GuestDataClient::from_stream(GuestStream::Unix(client_end), None);
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let res = data_client
+            .run_dtlto_backend_job(
+                RunDtltoBackendJobRequest {
+                    task_id: "task-1".to_string(),
+                    batch_id: "batch-1".to_string(),
+                    parent_job_id: "parent-1".to_string(),
+                    llvm_major: 22,
+                    target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    common_backend_args: vec!["--target=x86_64-unknown-linux-gnu".to_string()],
+                    primary_bc_name: "a.bc".to_string(),
+                    primary_bc_digest: "0".repeat(64),
+                    index_bc_name: "a.bc.thinlto.bc".to_string(),
+                    index_bc_digest: "0".repeat(64),
+                    imports: Vec::new(),
+                    min_memory_bytes: 0,
+                    timeout_secs: 30,
+                },
+                Duration::from_secs(2),
+                cancel_rx,
+            )
+            .await;
+
+        assert!(
+            matches!(res, Err(GuestProtocolViolation::Policy(_))),
+            "unexpected result: {res:?}"
+        );
+        assert!(
+            data_client.is_tainted(),
+            "spoofed cancelled without host cancel must taint data_client"
+        );
+        server_task.await.unwrap();
     }
 }

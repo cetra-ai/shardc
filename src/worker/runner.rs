@@ -2712,7 +2712,7 @@ impl HostGuestDtltoBridge for GrpcDtltoHostBridge {
         while received_count < job_count || !tasks.is_empty() {
             tokio::select! {
                 biased;
-                maybe_msg = rx.recv(), if received_count < job_count => match maybe_msg {
+                maybe_msg = rx.recv(), if received_count < job_count && tasks.len() < MAX_CONCURRENT_BITCODE_CGU_READS => match maybe_msg {
                     Some(DtltoBatchEvent::JobResult(res)) => {
                         if res.batch_id != batch_id || res.parent_job_id != parent_job_id {
                             tasks.abort_all();
@@ -7347,7 +7347,18 @@ async fn run_dtlto_backend_task(
         };
         match vm_res {
             Ok(out) => out.obj_bytes,
-            Err(BwrapDtltoError::Cancelled) => return,
+            Err(BwrapDtltoError::Cancelled) => {
+                send_thin_lto_backend_done_err(
+                    &out_tx,
+                    &task,
+                    "DTLTO backend unexpectedly reported cancelled".to_string(),
+                    false,
+                    0,
+                    start,
+                )
+                .await;
+                return;
+            }
             Err(BwrapDtltoError::OomKilled {
                 limit_bytes,
                 stderr,
@@ -7566,7 +7577,18 @@ async fn run_dtlto_backend_task(
 
         match compile_res {
             Ok(out) => out.obj_bytes,
-            Err(BwrapDtltoError::Cancelled) => return,
+            Err(BwrapDtltoError::Cancelled) => {
+                send_thin_lto_backend_done_err(
+                    &out_tx,
+                    &task,
+                    "DTLTO backend unexpectedly reported cancelled".to_string(),
+                    false,
+                    0,
+                    start,
+                )
+                .await;
+                return;
+            }
             Err(BwrapDtltoError::OomKilled {
                 limit_bytes,
                 stderr,
