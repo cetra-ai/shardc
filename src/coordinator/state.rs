@@ -663,6 +663,7 @@ struct WorkerSessionEntry {
     supports_conditional_overlapped_upload: bool,
     supports_darwin_dsymutil: bool,
     supports_darwin_llvm_ar: bool,
+    dtlto_clang_backends: Vec<crate::proto::DtltoClangBackend>,
     cas_advertise_url: Option<String>,
     direct_fetch_hmac_secret: Option<DirectFetchSecret>,
     last_heartbeat: Instant,
@@ -671,6 +672,47 @@ struct WorkerSessionEntry {
     idle_since_unix_secs: Option<u64>,
     tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+fn clamp_toolchains_for_sandbox(toolchains: &mut [ToolchainInfo], sandbox_mode: &str) {
+    let allow_dtlto_leader = sandbox_mode == "linux-ns";
+    for tc in toolchains {
+        tc.supports_bundled_rust_lld =
+            tc.supports_bundled_rust_lld && tc.supports_sysroot_lld_linking;
+        tc.supports_dtlto_leader =
+            tc.supports_dtlto_leader && tc.supports_bundled_rust_lld && allow_dtlto_leader;
+    }
+}
+
+fn sanitize_dtlto_clang_backends(
+    raw: &[crate::proto::DtltoClangBackend],
+) -> Vec<crate::proto::DtltoClangBackend> {
+    const MAX_BACKENDS: usize = 32;
+    const MAX_TARGETS_PER_BACKEND: usize = 128;
+
+    let mut by_major: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+    for backend in raw {
+        if !(22..=1000).contains(&backend.llvm_major) {
+            continue;
+        }
+        for target in &backend.supported_targets {
+            if target.len() <= 256 && crate::toolchain::validate_toolchain_spec(target) {
+                by_major
+                    .entry(backend.llvm_major)
+                    .or_default()
+                    .insert(target.clone());
+            }
+        }
+    }
+    by_major
+        .into_iter()
+        .filter(|(_, targets)| !targets.is_empty())
+        .take(MAX_BACKENDS)
+        .map(|(llvm_major, targets)| crate::proto::DtltoClangBackend {
+            llvm_major,
+            supported_targets: targets.into_iter().take(MAX_TARGETS_PER_BACKEND).collect(),
+        })
+        .collect()
 }
 
 fn mark_worker_busy_locked(worker: &mut WorkerSessionEntry) {
@@ -925,6 +967,7 @@ struct RustWaiterSpec {
     require_darwin_dsymutil: bool,
     require_clippy: bool,
     require_rustdoc: bool,
+    require_bundled_rust_lld: bool,
     min_job_memory_bytes: u64,
     prefer_high_memory: bool,
 }
@@ -1942,6 +1985,7 @@ impl CoordinatorState {
         let require_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
         let require_clippy = request_requires_clippy(req);
         let require_rustdoc = request_requires_rustdoc(req);
+        let require_bundled_rust_lld = crate::action_key::request_requires_bundled_rust_lld(req);
         let clamped_est_ms = req
             .estimated_duration_ms
             .min(self.config.max_estimated_duration_ms);
@@ -1969,6 +2013,7 @@ impl CoordinatorState {
             require_darwin_dsymutil,
             require_clippy,
             require_rustdoc,
+            require_bundled_rust_lld,
             min_job_memory_bytes,
             prefer_high_memory,
         }));
@@ -2202,6 +2247,9 @@ impl CoordinatorState {
                 .retain(|(wid, _, _, _, _), _| wid != &reg.worker_id);
             let connected_at_unix_secs = current_unix_secs();
             let worker_id_for_event = reg.worker_id.clone();
+            let mut toolchains = reg.toolchains;
+            clamp_toolchains_for_sandbox(&mut toolchains, &sandbox_mode);
+            let dtlto_clang_backends = sanitize_dtlto_clang_backends(&reg.dtlto_clang_backends);
             let new_entry = WorkerSessionEntry {
                 worker_id: reg.worker_id.clone(),
                 session_id,
@@ -2211,7 +2259,7 @@ impl CoordinatorState {
                 cpu_cores: reg.cpu_cores,
                 max_concurrent_jobs: reg.max_concurrent_jobs.max(1),
                 max_job_memory_bytes: reg.max_job_memory_bytes,
-                toolchains: reg.toolchains,
+                toolchains,
                 clang: reg.clang,
                 glibc_version: reg.glibc_version,
                 active_jobs: HashSet::new(),
@@ -2233,6 +2281,7 @@ impl CoordinatorState {
                 supports_conditional_overlapped_upload: reg.supports_conditional_overlapped_upload,
                 supports_darwin_dsymutil: reg.supports_darwin_dsymutil,
                 supports_darwin_llvm_ar: reg.supports_darwin_llvm_ar,
+                dtlto_clang_backends,
                 cas_advertise_url,
                 direct_fetch_hmac_secret,
                 last_heartbeat: Instant::now(),
@@ -2659,6 +2708,8 @@ impl CoordinatorState {
         let updated = if let Some(worker) = inner.workers.get_mut(worker_id)
             && worker.session_id == session_id
         {
+            let mut toolchains = toolchains;
+            clamp_toolchains_for_sandbox(&mut toolchains, &worker.sandbox_mode);
             worker.toolchains = toolchains;
             worker.last_heartbeat = Instant::now();
             true
@@ -4038,6 +4089,7 @@ impl CoordinatorState {
         let require_darwin_llvm_ar = (crate::worker::toolchain::is_darwin_target(&req.target_triple)
             || req.target_triple.ends_with("-windows-msvc"))
             && req.link_mode == crate::proto::LinkMode::None as i32;
+        let require_bundled_rust_lld = crate::action_key::request_requires_bundled_rust_lld(req);
         let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
 
         let clamped_est_ms = req
@@ -4090,6 +4142,7 @@ impl CoordinatorState {
                         require_darwin_llvm_ar,
                         false,
                         false,
+                        require_bundled_rust_lld,
                     ) && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
                     && worker_active_load(w) < w.max_concurrent_jobs as usize
@@ -4710,7 +4763,7 @@ impl CoordinatorState {
                     supports_darwin_dsymutil: w.supports_darwin_dsymutil,
                     supports_darwin_llvm_ar: w.supports_darwin_llvm_ar,
                     sandbox_mode: w.sandbox_mode.clone(),
-                    dtlto_clang_backends: Vec::new(),
+                    dtlto_clang_backends: w.dtlto_clang_backends.clone(),
                 });
             }
             workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -4796,6 +4849,8 @@ impl CoordinatorState {
                     cranelift_supported: bool,
                     clippy_supported: bool,
                     rustdoc_supported: bool,
+                    supports_bundled_rust_lld: bool,
+                    supports_dtlto_leader: bool,
                 }
 
                 impl CanonicalToolchainKey {
@@ -4821,6 +4876,8 @@ impl CoordinatorState {
                             cranelift_supported: tc.cranelift_supported,
                             clippy_supported: tc.clippy_supported,
                             rustdoc_supported: tc.rustdoc_supported,
+                            supports_bundled_rust_lld: tc.supports_bundled_rust_lld,
+                            supports_dtlto_leader: tc.supports_dtlto_leader,
                         }
                     }
 
@@ -4842,8 +4899,8 @@ impl CoordinatorState {
                             cranelift_supported: self.cranelift_supported,
                             clippy_supported: self.clippy_supported,
                             rustdoc_supported: self.rustdoc_supported,
-                            supports_bundled_rust_lld: false,
-                            supports_dtlto_leader: false,
+                            supports_bundled_rust_lld: self.supports_bundled_rust_lld,
+                            supports_dtlto_leader: self.supports_dtlto_leader,
                         }
                     }
                 }
@@ -4924,6 +4981,7 @@ impl CoordinatorState {
                     supports_darwin_dsymutil: bool,
                     supports_darwin_llvm_ar: bool,
                     clang_key: Option<CanonicalClangKey>,
+                    dtlto_clang_backends: Vec<(u32, Vec<String>)>,
                 }
 
                 let (grouped, any_worker_auto_install, worker_sandbox_modes): (
@@ -4949,6 +5007,17 @@ impl CoordinatorState {
                         canonical_toolchains.sort();
                         let glibc_key = w.glibc_version.map(|g| (g.major, g.minor));
                         let clang_key = w.clang.as_ref().map(CanonicalClangKey::from_proto);
+                        let mut dtlto_clang_backends: Vec<(u32, Vec<String>)> = w
+                            .dtlto_clang_backends
+                            .iter()
+                            .map(|b| {
+                                let mut targets = b.supported_targets.clone();
+                                targets.sort();
+                                targets.dedup();
+                                (b.llvm_major, targets)
+                            })
+                            .collect();
+                        dtlto_clang_backends.sort();
                         let key = GroupKey {
                             canonical_toolchains,
                             glibc_key,
@@ -4964,6 +5033,7 @@ impl CoordinatorState {
                             supports_darwin_dsymutil: w.supports_darwin_dsymutil,
                             supports_darwin_llvm_ar: w.supports_darwin_llvm_ar,
                             clang_key,
+                            dtlto_clang_backends,
                         };
                         let acc = map.entry(key).or_default();
                         acc.raw_slots = acc.raw_slots.saturating_add(w.max_concurrent_jobs);
@@ -5004,6 +5074,7 @@ impl CoordinatorState {
                             supports_darwin_dsymutil,
                             supports_darwin_llvm_ar,
                             clang_key,
+                            dtlto_clang_backends,
                         },
                         acc,
                     ),
@@ -5041,7 +5112,15 @@ impl CoordinatorState {
                         supports_darwin_dsymutil,
                         supports_darwin_llvm_ar,
                         sandbox_mode: String::new(),
-                        dtlto_clang_backends: Vec::new(),
+                        dtlto_clang_backends: dtlto_clang_backends
+                            .into_iter()
+                            .map(|(llvm_major, supported_targets)| {
+                                crate::proto::DtltoClangBackend {
+                                    llvm_major,
+                                    supported_targets,
+                                }
+                            })
+                            .collect(),
                     });
                 }
 
@@ -7600,6 +7679,7 @@ fn toolchain_matches_spec(
     require_bitcode_target_arch: Option<&str>,
     require_clippy: bool,
     require_rustdoc: bool,
+    require_bundled_rust_lld: bool,
 ) -> bool {
     tc.commit_hash != "unknown"
         && tc.rustc_release == rustc_release
@@ -7608,7 +7688,11 @@ fn toolchain_matches_spec(
         && (parsed_link_mode != crate::proto::LinkMode::WorkerNativeLibc
             || tc.host_triple == target_triple)
         && (parsed_link_mode != crate::proto::LinkMode::ClientVirtualSysroot
-            || if crate::worker::toolchain::is_darwin_target(target_triple) {
+            || if require_bundled_rust_lld {
+                !crate::worker::toolchain::is_darwin_target(target_triple)
+                    && !crate::worker::toolchain::is_windows_msvc_target(target_triple)
+                    && tc.supports_bundled_rust_lld
+            } else if crate::worker::toolchain::is_darwin_target(target_triple) {
                 tc.supports_darwin_lld_linking
             } else if crate::worker::toolchain::is_windows_msvc_target(target_triple) {
                 tc.supports_msvc_lld_linking
@@ -7636,6 +7720,7 @@ fn worker_supports_parallel_frontend(
     };
     let requires_host_abi = request_requires_host_abi(req);
     let require_cranelift = request_requires_cranelift(req);
+    let require_bundled_rust_lld = crate::action_key::request_requires_bundled_rust_lld(req);
     let matches = |tc: &&ToolchainInfo, require_host: bool| -> bool {
         toolchain_matches_spec(
             tc,
@@ -7651,6 +7736,7 @@ fn worker_supports_parallel_frontend(
             require_bitcode_target_arch,
             false,
             false,
+            require_bundled_rust_lld,
         )
     };
     // Prefer exact host_triple match when present; fall back to cross-host match when
@@ -7696,6 +7782,7 @@ fn worker_matches_spec(
     require_darwin_llvm_ar: bool,
     require_clippy: bool,
     require_rustdoc: bool,
+    require_bundled_rust_lld: bool,
 ) -> bool {
     if worker.max_concurrent_jobs == 0 {
         return false;
@@ -7780,6 +7867,7 @@ fn worker_matches_spec(
             require_bitcode_target_arch,
             require_clippy,
             require_rustdoc,
+            require_bundled_rust_lld,
         )
     })
 }
@@ -7882,6 +7970,7 @@ fn matches_requirements(
     let require_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
     let require_clippy = request_requires_clippy(req);
     let require_rustdoc = request_requires_rustdoc(req);
+    let require_bundled_rust_lld = crate::action_key::request_requires_bundled_rust_lld(req);
     worker_matches_spec(
         worker,
         &req.rustc_release,
@@ -7908,6 +7997,7 @@ fn matches_requirements(
         false,
         require_clippy,
         require_rustdoc,
+        require_bundled_rust_lld,
     )
 }
 
@@ -8019,12 +8109,19 @@ fn worker_eligible_for_auto_install(
             if !w.supports_tree_bundles {
                 return false;
             }
+            let require_bundled_rust_lld =
+                crate::action_key::request_requires_bundled_rust_lld(req);
             let is_darwin = crate::worker::toolchain::is_darwin_target(&req.target_triple);
             let is_windows_msvc =
                 crate::worker::toolchain::is_windows_msvc_target(&req.target_triple);
+            if require_bundled_rust_lld && (is_darwin || is_windows_msvc) {
+                return false;
+            }
             if !w.toolchains.is_empty()
                 && !w.toolchains.iter().any(|tc| {
-                    if is_darwin {
+                    if require_bundled_rust_lld {
+                        tc.supports_bundled_rust_lld
+                    } else if is_darwin {
                         tc.supports_darwin_lld_linking
                     } else if is_windows_msvc {
                         tc.supports_msvc_lld_linking
@@ -8124,12 +8221,18 @@ fn worker_eligible_for_auto_install_spec(
             if !w.supports_tree_bundles {
                 return false;
             }
+            let require_bundled_rust_lld = spec.require_bundled_rust_lld;
             let is_darwin = crate::worker::toolchain::is_darwin_target(&spec.target_triple);
             let is_windows_msvc =
                 crate::worker::toolchain::is_windows_msvc_target(&spec.target_triple);
+            if require_bundled_rust_lld && (is_darwin || is_windows_msvc) {
+                return false;
+            }
             if !w.toolchains.is_empty()
                 && !w.toolchains.iter().any(|tc| {
-                    if is_darwin {
+                    if require_bundled_rust_lld {
+                        tc.supports_bundled_rust_lld
+                    } else if is_darwin {
                         tc.supports_darwin_lld_linking
                     } else if is_windows_msvc {
                         tc.supports_msvc_lld_linking
@@ -8209,6 +8312,7 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
                     false,
                     spec.require_clippy,
                     spec.require_rustdoc,
+                    spec.require_bundled_rust_lld,
                 )
         }
         WaiterKind::C {
@@ -10428,6 +10532,7 @@ mod tests {
                 supports_conditional_overlapped_upload: false,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
+                dtlto_clang_backends: Vec::new(),
                 last_heartbeat: Instant::now(),
                 draining: false,
                 connected_at_unix_secs: 0,
@@ -13576,6 +13681,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         ));
         assert!(toolchain_matches_spec(
             &darwin_capable_tc,
@@ -13589,6 +13695,7 @@ mod tests {
             false,
             false,
             None,
+            false,
             false,
             false,
         ));
@@ -13608,6 +13715,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         ));
 
         // LinkMode::None does not require supports_darwin_lld_linking.
@@ -13623,6 +13731,7 @@ mod tests {
             false,
             false,
             None,
+            false,
             false,
             false,
         ));
@@ -19867,6 +19976,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         ));
         assert!(toolchain_matches_spec(
             &msvc_capable_tc,
@@ -19880,6 +19990,7 @@ mod tests {
             false,
             false,
             None,
+            false,
             false,
             false,
         ));
@@ -19897,6 +20008,7 @@ mod tests {
             false,
             false,
             None,
+            false,
             false,
             false,
         ));
@@ -20016,6 +20128,7 @@ mod tests {
             require_darwin_dsymutil: false,
             require_clippy: false,
             require_rustdoc: false,
+            require_bundled_rust_lld: false,
             min_job_memory_bytes: 0,
             prefer_high_memory: false,
         };
@@ -20126,5 +20239,556 @@ mod tests {
         assert!(!s1.cas_epoch().is_empty());
         assert!(!s2.cas_epoch().is_empty());
         assert_ne!(s1.cas_epoch(), s2.cas_epoch());
+    }
+
+    #[test]
+    fn clamp_toolchains_for_sandbox_clamps_dtlto_leader_and_bundled_lld() {
+        let (_dir, state) = test_state();
+
+        let make_tc = |sysroot_lld: bool, bundled_lld: bool, dtlto_leader: bool| ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: "0123456789abcdef".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "22.1.0".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: sysroot_lld,
+            supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            clippy_supported: false,
+            rustdoc_supported: false,
+            supports_bundled_rust_lld: bundled_lld,
+            supports_dtlto_leader: dtlto_leader,
+        };
+
+        let reg_worker = |id: &str, sandbox_mode: &str, tc: ToolchainInfo| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(8);
+            let (sd_tx, sd_rx) = oneshot::channel();
+            state
+                .register_worker_for_principal(
+                    &AuthPrincipal::Legacy,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![tc],
+                        sandbox_mode: sandbox_mode.to_string(),
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            (sid, rx, sd_rx)
+        };
+
+        // 1. In "none" and "kvm-microvm", supports_dtlto_leader is clamped to false,
+        //    while supports_bundled_rust_lld is preserved when supports_sysroot_lld_linking = true.
+        let (sid_none, _r1, _s1) =
+            reg_worker("w-none", "none", make_tc(true, true, true));
+        let (sid_kvm, _r2, _s2) =
+            reg_worker("w-kvm", "kvm-microvm", make_tc(true, true, true));
+        // 2. When supports_sysroot_lld_linking = false, supports_bundled_rust_lld AND
+        //    supports_dtlto_leader are clamped to false even in "linux-ns".
+        let (sid_no_lld, _r3, _s3) =
+            reg_worker("w-ns-no-lld", "linux-ns", make_tc(false, true, true));
+        // 3. In "linux-ns" with sysroot_lld = true and bundled = true, both remain true.
+        let (sid_ns_ok, _r4, _s4) =
+            reg_worker("w-ns-ok", "linux-ns", make_tc(true, true, true));
+
+        {
+            let inner = state.inner.lock().unwrap();
+            let tc_none = &inner.workers["w-none"].toolchains[0];
+            assert!(tc_none.supports_bundled_rust_lld);
+            assert!(!tc_none.supports_dtlto_leader);
+
+            let tc_kvm = &inner.workers["w-kvm"].toolchains[0];
+            assert!(tc_kvm.supports_bundled_rust_lld);
+            assert!(!tc_kvm.supports_dtlto_leader);
+
+            let tc_no_lld = &inner.workers["w-ns-no-lld"].toolchains[0];
+            assert!(!tc_no_lld.supports_bundled_rust_lld);
+            assert!(!tc_no_lld.supports_dtlto_leader);
+
+            let tc_ns_ok = &inner.workers["w-ns-ok"].toolchains[0];
+            assert!(tc_ns_ok.supports_bundled_rust_lld);
+            assert!(tc_ns_ok.supports_dtlto_leader);
+        }
+
+        // 4. update_toolchains also enforces clamping on all three workers.
+        state.update_toolchains("w-none", sid_none, vec![make_tc(true, true, true)]);
+        state.update_toolchains("w-kvm", sid_kvm, vec![make_tc(true, true, true)]);
+        state.update_toolchains("w-ns-no-lld", sid_no_lld, vec![make_tc(false, true, true)]);
+        state.update_toolchains("w-ns-ok", sid_ns_ok, vec![make_tc(true, true, true)]);
+
+        {
+            let inner = state.inner.lock().unwrap();
+            assert!(inner.workers["w-none"].toolchains[0].supports_bundled_rust_lld);
+            assert!(!inner.workers["w-none"].toolchains[0].supports_dtlto_leader);
+            assert!(inner.workers["w-kvm"].toolchains[0].supports_bundled_rust_lld);
+            assert!(!inner.workers["w-kvm"].toolchains[0].supports_dtlto_leader);
+            assert!(!inner.workers["w-ns-no-lld"].toolchains[0].supports_bundled_rust_lld);
+            assert!(!inner.workers["w-ns-no-lld"].toolchains[0].supports_dtlto_leader);
+            assert!(inner.workers["w-ns-ok"].toolchains[0].supports_bundled_rust_lld);
+            assert!(inner.workers["w-ns-ok"].toolchains[0].supports_dtlto_leader);
+        }
+    }
+
+    #[test]
+    fn cluster_status_for_principal_preserves_and_groups_dtlto_capabilities() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(false),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let worker_tok = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            worker_id_prefix: None,
+        };
+
+        let make_tc = |bundled: bool, leader: bool| ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: "0123456789abcdef".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "22.1.0".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: true,
+            supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            clippy_supported: false,
+            rustdoc_supported: false,
+            supports_bundled_rust_lld: bundled,
+            supports_dtlto_leader: leader,
+        };
+
+        let reg = |id: &str,
+                   tc: ToolchainInfo,
+                   backends: Vec<crate::proto::DtltoClangBackend>| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(8);
+            let (sd_tx, sd_rx) = oneshot::channel();
+            state
+                .register_worker_for_principal(
+                    &worker_tok,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![tc],
+                        sandbox_mode: "linux-ns".to_string(),
+                        tenant_pool: crate::config::DEFAULT_TENANT_POOL.to_string(),
+                        dtlto_clang_backends: backends,
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            (rx, sd_rx)
+        };
+
+        // w-a1 and w-a2 have identical canonical DTLTO capabilities (after sanitization/merging) -> should group!
+        let _r1 = reg(
+            "w-a1",
+            make_tc(true, true),
+            vec![
+                crate::proto::DtltoClangBackend {
+                    llvm_major: 23,
+                    supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                },
+                crate::proto::DtltoClangBackend {
+                    llvm_major: 22,
+                    supported_targets: vec![
+                        "x86_64-unknown-linux-gnu".to_string(),
+                        "../evil".to_string(),
+                    ],
+                },
+                crate::proto::DtltoClangBackend {
+                    llvm_major: 22,
+                    supported_targets: vec![
+                        "aarch64-unknown-linux-gnu".to_string(),
+                        "x86_64-unknown-linux-gnu".to_string(),
+                    ],
+                },
+                // Invalid majors and empty-valid-target backend must be dropped.
+                crate::proto::DtltoClangBackend {
+                    llvm_major: 21,
+                    supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                },
+                crate::proto::DtltoClangBackend {
+                    llvm_major: 1001,
+                    supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                },
+                crate::proto::DtltoClangBackend {
+                    llvm_major: 24,
+                    supported_targets: vec!["-bad-target".to_string()],
+                },
+            ],
+        );
+        let _r2 = reg(
+            "w-a2",
+            make_tc(true, true),
+            vec![
+                crate::proto::DtltoClangBackend {
+                    llvm_major: 22,
+                    supported_targets: vec![
+                        "aarch64-unknown-linux-gnu".to_string(),
+                        "x86_64-unknown-linux-gnu".to_string(),
+                    ],
+                },
+                crate::proto::DtltoClangBackend {
+                    llvm_major: 23,
+                    supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                },
+            ],
+        );
+        // w-no-leader differs only in supports_dtlto_leader = false -> distinct group.
+        let _r3 = reg(
+            "w-no-leader",
+            make_tc(true, false),
+            vec![
+                crate::proto::DtltoClangBackend {
+                    llvm_major: 22,
+                    supported_targets: vec![
+                        "aarch64-unknown-linux-gnu".to_string(),
+                        "x86_64-unknown-linux-gnu".to_string(),
+                    ],
+                },
+                crate::proto::DtltoClangBackend {
+                    llvm_major: 23,
+                    supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                },
+            ],
+        );
+        // w-diff-clang differs only in dtlto_clang_backends -> distinct group.
+        let _r4 = reg(
+            "w-diff-clang",
+            make_tc(true, true),
+            vec![crate::proto::DtltoClangBackend {
+                llvm_major: 22,
+                supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            }],
+        );
+
+        let expected_a_backends = vec![
+            crate::proto::DtltoClangBackend {
+                llvm_major: 22,
+                supported_targets: vec![
+                    "aarch64-unknown-linux-gnu".to_string(),
+                    "x86_64-unknown-linux-gnu".to_string(),
+                ],
+            },
+            crate::proto::DtltoClangBackend {
+                llvm_major: 23,
+                supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            },
+        ];
+
+        // Admin status sees sanitized backends on individual workers.
+        let admin = AuthPrincipal::Admin {
+            token_id: "tok_admin".to_string(),
+        };
+        let admin_status = state.cluster_status_for_principal(&admin, None).unwrap();
+        assert_eq!(admin_status.workers.len(), 4);
+        assert_eq!(
+            admin_status
+                .workers
+                .iter()
+                .find(|w| w.worker_id == "w-a1")
+                .unwrap()
+                .dtlto_clang_backends,
+            expected_a_backends
+        );
+
+        // Tenant anonymized status groups w-a1 + w-a2 together, and keeps w-no-leader and w-diff-clang separate.
+        let tenant = AuthPrincipal::Tenant {
+            token_id: "tok_t1".to_string(),
+            tenant_id: "acme".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            quotas: Default::default(),
+            suspended: false,
+        };
+        let status = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(status.workers.len(), 3);
+
+        let group_a = status
+            .workers
+            .iter()
+            .find(|w| w.max_concurrent_jobs == 8)
+            .expect("w-a1 and w-a2 must merge into an 8-slot group");
+        assert!(group_a.toolchains[0].supports_bundled_rust_lld);
+        assert!(group_a.toolchains[0].supports_dtlto_leader);
+        assert_eq!(group_a.dtlto_clang_backends, expected_a_backends);
+
+        let group_no_leader = status
+            .workers
+            .iter()
+            .find(|w| !w.toolchains[0].supports_dtlto_leader)
+            .expect("w-no-leader must remain a distinct group");
+        assert!(group_no_leader.toolchains[0].supports_bundled_rust_lld);
+        assert_eq!(group_no_leader.max_concurrent_jobs, 4);
+        assert_eq!(group_no_leader.dtlto_clang_backends, expected_a_backends);
+
+        let group_diff_clang = status
+            .workers
+            .iter()
+            .find(|w| {
+                w.toolchains[0].supports_dtlto_leader && w.dtlto_clang_backends != expected_a_backends
+            })
+            .expect("w-diff-clang must remain a distinct group");
+        assert_eq!(group_diff_clang.max_concurrent_jobs, 4);
+        assert_eq!(
+            group_diff_clang.dtlto_clang_backends,
+            vec![crate::proto::DtltoClangBackend {
+                llvm_major: 22,
+                supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn linker_plugin_lto_routing_and_waiter_and_auto_install_require_bundled_rust_lld() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(false),
+                tenant_auto_install_max_per_day: 5,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let worker_tok = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec![crate::config::DEFAULT_TENANT_POOL.to_string()],
+            worker_id_prefix: None,
+        };
+
+        let make_tc = |bundled: bool| ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: "0123456789abcdef".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "22.1.0".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: true,
+            supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            clippy_supported: false,
+            rustdoc_supported: false,
+            supports_bundled_rust_lld: bundled,
+            supports_dtlto_leader: false,
+        };
+
+        let reg = |id: &str, speed: f64, toolchains: Vec<ToolchainInfo>| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(8);
+            let (sd_tx, sd_rx) = oneshot::channel();
+            state
+                .register_worker_for_principal(
+                    &worker_tok,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 1,
+                        toolchains,
+                        speed_score: speed,
+                        auto_install_toolchains: true,
+                        supports_tree_bundles: true,
+                        sandbox_mode: "none".to_string(),
+                        tenant_pool: crate::config::DEFAULT_TENANT_POOL.to_string(),
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            (sid, rx, sd_rx)
+        };
+
+        // Faster worker has only host lld (supports_sysroot_lld_linking=true, supports_bundled_rust_lld=false).
+        let (sid_host_only, _r1, _s1) = reg("w-host-lld-only", 10.0, vec![make_tc(false)]);
+        // Slower worker has bundled rust-lld.
+        let (sid_bundled, _r2, _s2) = reg("w-bundled-lld", 5.0, vec![make_tc(true)]);
+
+        let lto_link_req = ExecuteRequest {
+            protocol_version: 1,
+            rustc_release: "1.99.0-nightly".to_string(),
+            rustc_commit_hash: "0123456789abcdef".to_string(),
+            rustc_commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "22.1.0".to_string(),
+            link_mode: crate::proto::LinkMode::ClientVirtualSysroot as i32,
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "app".to_string(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "--out-dir".to_string(),
+                "/__shardc__/emit".to_string(),
+                "-C".to_string(),
+                "linker-plugin-lto".to_string(),
+                "/__shardc__/src/main.rs".to_string(),
+            ],
+            ..Default::default()
+        };
+        let plain_link_req = ExecuteRequest {
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "plain".to_string(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "--out-dir".to_string(),
+                "/__shardc__/emit".to_string(),
+                "/__shardc__/src/main.rs".to_string(),
+            ],
+            ..lto_link_req.clone()
+        };
+
+        // 1. Routing skips faster w-host-lld-only and selects w-bundled-lld.
+        let lto_job = match state.try_assign_job(&lto_link_req, None) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned to w-bundled-lld, got {other:?}"),
+        };
+        assert_eq!(lto_job.worker_id, "w-bundled-lld");
+
+        // 2. Waiter for linker-plugin-lto does NOT wake when w-host-lld-only frees,
+        //    and DOES wake when w-bundled-lld frees.
+        let waiter = state.register_queue_waiter(&lto_link_req, None);
+        let mut notified = Box::pin(waiter.notified_owned());
+        notified.as_mut().enable();
+
+        let plain_job = match state.try_assign_job(&plain_link_req, None) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned to w-host-lld-only, got {other:?}"),
+        };
+        assert_eq!(plain_job.worker_id, "w-host-lld-only");
+
+        state.finish_job(
+            sid_host_only,
+            &plain_job.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut notified)
+                .await
+                .is_err(),
+            "freeing host-lld-only worker must not wake linker-plugin-lto waiter"
+        );
+
+        state.finish_job(
+            sid_bundled,
+            &lto_job.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        tokio::time::timeout(Duration::from_secs(1), &mut notified)
+            .await
+            .expect("freeing bundled-rust-lld worker must wake linker-plugin-lto waiter");
+        drop(waiter);
+
+        // 3. Auto-install eligibility for missing toolchain requires supports_bundled_rust_lld,
+        //    and 0-toolchain workers are rejected for Darwin/MSVC linker-plugin-lto requests.
+        let (_sid_empty, _r3, _s3) = reg("w-zero-tc", 1.0, Vec::new());
+        let access = DispatchAccess {
+            allowed_pools: None,
+            require_sandboxed: false,
+            require_microvm: false,
+            allow_auto_install: true,
+            auto_install_daily_limit: None,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+        let missing_linux_lto = ExecuteRequest {
+            rustc_commit_hash: "missingcommit1234".to_string(),
+            ..lto_link_req.clone()
+        };
+        let missing_darwin_lto = ExecuteRequest {
+            target_triple: "aarch64-apple-darwin".to_string(),
+            ..missing_linux_lto.clone()
+        };
+        let missing_msvc_lto = ExecuteRequest {
+            target_triple: "x86_64-pc-windows-msvc".to_string(),
+            ..missing_linux_lto.clone()
+        };
+
+        let make_spec = |req: &ExecuteRequest| RustWaiterSpec {
+            rustc_release: req.rustc_release.clone(),
+            rustc_commit_hash: req.rustc_commit_hash.clone(),
+            rustc_commit_date: req.rustc_commit_date.clone(),
+            rustup_toolchain_hint: None,
+            host_triple: req.host_triple.clone(),
+            llvm_version: req.llvm_version.clone(),
+            target_triple: req.target_triple.clone(),
+            min_worker_glibc: None,
+            max_worker_glibc: None,
+            link_mode: req.link_mode,
+            needs_glibc: false,
+            requires_host_abi: false,
+            requires_tree_bundles: true,
+            requires_manifest_dir_mount: false,
+            requires_out_dir_mount: false,
+            requires_workspace_layout: false,
+            requires_ws_manifest: false,
+            requires_real_ws_manifest: false,
+            requires_ws_extra_files: false,
+            require_cranelift: false,
+            require_darwin_dsymutil: false,
+            require_clippy: false,
+            require_rustdoc: false,
+            require_bundled_rust_lld: crate::action_key::request_requires_bundled_rust_lld(req),
+            min_job_memory_bytes: 0,
+            prefer_high_memory: false,
+        };
+
+        let inner = state.inner.lock().unwrap();
+        let w_host = &inner.workers["w-host-lld-only"];
+        let w_bundled = &inner.workers["w-bundled-lld"];
+        let w_zero = &inner.workers["w-zero-tc"];
+
+        assert!(!worker_eligible_for_auto_install(w_host, &missing_linux_lto, &access));
+        assert!(worker_eligible_for_auto_install(w_bundled, &missing_linux_lto, &access));
+        assert!(worker_eligible_for_auto_install(w_zero, &missing_linux_lto, &access));
+        assert!(!worker_eligible_for_auto_install(w_zero, &missing_darwin_lto, &access));
+        assert!(!worker_eligible_for_auto_install(w_zero, &missing_msvc_lto, &access));
+
+        let spec_linux = make_spec(&missing_linux_lto);
+        let spec_darwin = make_spec(&missing_darwin_lto);
+        let spec_msvc = make_spec(&missing_msvc_lto);
+        assert!(!worker_eligible_for_auto_install_spec(w_host, &spec_linux, &access));
+        assert!(worker_eligible_for_auto_install_spec(w_bundled, &spec_linux, &access));
+        assert!(worker_eligible_for_auto_install_spec(w_zero, &spec_linux, &access));
+        assert!(!worker_eligible_for_auto_install_spec(w_zero, &spec_darwin, &access));
+        assert!(!worker_eligible_for_auto_install_spec(w_zero, &spec_msvc, &access));
     }
 }
