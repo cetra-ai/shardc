@@ -302,9 +302,7 @@ pub(crate) fn classify_rustdoc_test_args(
 
     let derived_target_root = first_dep_dir
         .as_deref()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .filter(|p| *p != Path::new("/"))
+        .and_then(crate::client::classify::derive_target_root_from_out_dir)
         .or_else(|| {
             cargo_target_dir_norm
                 .clone()
@@ -3714,5 +3712,66 @@ mod tests {
             ),
             RustdocClassification::LocalOnly("windows_rustdoc_local")
         ));
+    }
+
+    #[test]
+    fn rustdoc_new_build_dir_layout_keeps_sibling_native_dir_in_target() {
+        let dir = TempDir::new().unwrap();
+        let mdir = dir.path();
+        let profile_root = lexical_normalize(&mdir.join("target").join("shardc").join("release"));
+        let dep_dir = profile_root
+            .join("build")
+            .join("foo")
+            .join("532ce5775b25f75f")
+            .join("out");
+        let native_dir = profile_root
+            .join("build")
+            .join("sys")
+            .join("01a66baf870cb78c")
+            .join("out");
+
+        let args = vec![
+            s("--edition"),
+            s("2024"),
+            s("--crate-type"),
+            s("lib"),
+            s("--crate-name"),
+            s("foo"),
+            s("--test"),
+            s("-L"),
+            format!("dependency={}", dep_dir.display()),
+            s("-L"),
+            format!("native={}", native_dir.display()),
+            s("src/lib.rs"),
+        ];
+
+        let classified = match classify_rustdoc_test_args(
+            &args,
+            mdir,
+            Some(mdir),
+            None,
+            None,
+            &[],
+            "x86_64-unknown-linux-gnu",
+            "1.99.1",
+            linux_glibc(),
+            false,
+        ) {
+            RustdocClassification::Remote(c) => c,
+            RustdocClassification::LocalOnly(r) => panic!("expected Remote, got LocalOnly({r})"),
+        };
+
+        assert_eq!(classified.remote.derived_target_root, Some(profile_root));
+        assert!(!classified.remote.requires_external_native_linking);
+        assert!(classified.remote.external_native_search_dirs.is_empty());
+        assert!(
+            classified
+                .remote
+                .native_search_dirs
+                .iter()
+                .any(|d| d.path == native_dir),
+            "expected sibling native dir in native_search_dirs: {:?}",
+            classified.remote.native_search_dirs
+        );
     }
 }
