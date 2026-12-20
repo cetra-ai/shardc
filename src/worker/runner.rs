@@ -42,15 +42,15 @@ use crate::proto::{
     MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES,
     MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PresignedUploadItem,
     RequestPresignedUploadUrlsRequest, ShardCompileError, ShardCompleted, ShardRole, ShardSpec,
-    ToolchainInfo, UpdateToolchains, UploadBlobLiveAck, UploadBlobLiveStage, WorkerDraining,
-    WorkerHeartbeat, WorkerRegister, WorkerToCoordinator, batch_download_blob_event,
-    coordinator_to_worker, worker_to_coordinator,
+    ThinLtoBackendDone, ThinLtoBackendTask, ToolchainInfo, UpdateToolchains, UploadBlobLiveAck,
+    UploadBlobLiveStage, WorkerDraining, WorkerHeartbeat, WorkerRegister, WorkerToCoordinator,
+    batch_download_blob_event, coordinator_to_worker, worker_to_coordinator,
 };
 use crate::s3_cas::MAX_PRESIGNED_RPC_ITEMS;
 use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
 use crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES;
-use crate::worker::bwrap::{WorkerSandboxMode, probe_bwrap_sandbox_with_seccomp};
-use crate::worker::clang::{DiscoveredClang, run_direct_clang_compile};
+use crate::worker::bwrap::{BwrapDtltoError, WorkerSandboxMode, probe_bwrap_sandbox_with_seccomp};
+use crate::worker::clang::{DiscoveredClang, DiscoveredDtltoClang, run_direct_clang_compile};
 use crate::worker::codegen_plugin::{
     AssembleIpcBarrier, BarrierDecision, IMPORTED_MANIFEST_FILENAME, ShardManifestModule,
     cached_plugin_path, ensure_plugin_built, ensure_plugin_built_async, failed_marker_path,
@@ -3211,11 +3211,8 @@ async fn run_worker_inner(
     let discovered_clang = Arc::new(discovery.clang);
     let dsymutil_bin = discovery.dsymutil_bin;
     let llvm_ar_bin = discovery.llvm_ar_bin;
-    let discovered_dtlto_clangs: Vec<crate::proto::DtltoClangBackend> = discovery
-        .dtlto_clang_backends
-        .into_iter()
-        .map(|d| d.info)
-        .collect();
+    let discovered_dtlto_clangs: Arc<Vec<DiscoveredDtltoClang>> =
+        Arc::new(discovery.dtlto_clang_backends);
     if let Some(ref kvm) = kvm_ctx {
         if let Some(ref clang) = kvm.guest_caps.clang {
             tracing::info!(
@@ -3559,7 +3556,12 @@ async fn run_worker_inner(
         };
 
         let advertised_dtlto_clang_backends = kvm_ctx.as_ref().map_or_else(
-            || discovered_dtlto_clangs.clone(),
+            || {
+                discovered_dtlto_clangs
+                    .iter()
+                    .map(|d| d.info.clone())
+                    .collect()
+            },
             |k| k.guest_caps.dtlto_clang_backends.clone(),
         );
         let (out_tx, out_rx) = mpsc::channel::<WorkerToCoordinator>(256);
@@ -4656,6 +4658,69 @@ async fn run_worker_inner(
                                     });
                                 }
                             }
+                            Some(coordinator_to_worker::Msg::ThinLtoBackendTask(task)) => {
+                                if draining {
+                                    send_thin_lto_backend_done_err(
+                                        &out_tx,
+                                        &task,
+                                        "worker draining".to_string(),
+                                        false,
+                                        0,
+                                        Instant::now(),
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                if let Err(reason) =
+                                    validate_assigned_tenant_id(&sandbox_mode, &task.tenant_id)
+                                {
+                                    send_thin_lto_backend_done_err(
+                                        &out_tx,
+                                        &task,
+                                        reason,
+                                        false,
+                                        0,
+                                        Instant::now(),
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                let (cancel_tx, cancel_rx) = oneshot::channel();
+                                active_cancels
+                                    .lock()
+                                    .expect("active_cancels mutex poisoned")
+                                    .insert(task.task_id.clone(), cancel_tx);
+                                let cancel_guard = CancelKeyGuard {
+                                    active_cancels: Arc::clone(&active_cancels),
+                                    key: task.task_id.clone(),
+                                };
+                                let dtlto_clangs_c = Arc::clone(&discovered_dtlto_clangs);
+                                let cas_pool_c = Arc::clone(&cas_pool);
+                                let sandbox_mgr_c = Arc::clone(&sandbox_mgr);
+                                let semaphore_c = Arc::clone(&semaphore);
+                                let active_jobs_c = Arc::clone(&active_jobs);
+                                let out_tx_c = out_tx.clone();
+                                let sandbox_mode_c = resolved_sandbox_mode.clone();
+                                let dtlto_timeout = job_timeout.min(Duration::from_secs(
+                                    crate::dtlto_validate::DTLTO_TASK_TIMEOUT_SECS,
+                                ));
+                                job_tasks.spawn(async move {
+                                    run_dtlto_backend_task(
+                                        task,
+                                        dtlto_clangs_c,
+                                        cas_pool_c,
+                                        sandbox_mgr_c,
+                                        semaphore_c,
+                                        active_jobs_c,
+                                        out_tx_c,
+                                        sandbox_mode_c,
+                                        dtlto_timeout,
+                                        cancel_rx,
+                                        cancel_guard,
+                                    )
+                                    .await;
+                                });
+                            }
                             Some(coordinator_to_worker::Msg::BitcodeCguResult(res)) => {
                                 let maybe_tx = bitcode_result_mailboxes
                                     .lock()
@@ -4778,7 +4843,6 @@ async fn run_worker_inner(
                             }
                             Some(coordinator_to_worker::Msg::Registered(_))
                             | Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(_))
-                            | Some(coordinator_to_worker::Msg::ThinLtoBackendTask(_))
                             | Some(coordinator_to_worker::Msg::ThinLtoJobResult(_))
                             | Some(coordinator_to_worker::Msg::DtltoLeaderParkAck(_))
                             | Some(coordinator_to_worker::Msg::DtltoLeaderResumeGrant(_))
@@ -4874,6 +4938,17 @@ async fn run_worker_inner(
                                             &out_tx,
                                             &task,
                                             "worker draining".to_string(),
+                                            Instant::now(),
+                                        )
+                                        .await;
+                                    }
+                                    Some(coordinator_to_worker::Msg::ThinLtoBackendTask(task)) => {
+                                        send_thin_lto_backend_done_err(
+                                            &out_tx,
+                                            &task,
+                                            "worker draining".to_string(),
+                                            false,
+                                            0,
                                             Instant::now(),
                                         )
                                         .await;
@@ -5990,6 +6065,405 @@ async fn run_bitcode_cgu_task(
                 obj_zstd_inline,
                 duration_ms: start.elapsed().as_millis() as u64,
             })),
+        })
+        .await;
+}
+
+async fn send_thin_lto_backend_done_err(
+    out_tx: &mpsc::Sender<WorkerToCoordinator>,
+    task: &ThinLtoBackendTask,
+    error: String,
+    oom_killed: bool,
+    oom_limit_bytes: u64,
+    start: Instant,
+) {
+    let _ = out_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::ThinLtoBackendDone(
+                ThinLtoBackendDone {
+                    task_id: task.task_id.clone(),
+                    batch_id: task.batch_id.clone(),
+                    parent_job_id: task.parent_job_id.clone(),
+                    job_index: task.job_index,
+                    ok: false,
+                    obj_digest: String::new(),
+                    obj_raw_size: 0,
+                    obj_zstd_inline: Vec::new(),
+                    error,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    oom_killed,
+                    oom_limit_bytes,
+                },
+            )),
+        })
+        .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_dtlto_backend_task(
+    task: ThinLtoBackendTask,
+    discovered_dtlto_clangs: Arc<Vec<DiscoveredDtltoClang>>,
+    cas_pool: Arc<WorkerCasPool>,
+    sandbox_mgr: Arc<SandboxManager>,
+    semaphore: Arc<Semaphore>,
+    active_jobs: Arc<AtomicU32>,
+    out_tx: mpsc::Sender<WorkerToCoordinator>,
+    sandbox_mode: WorkerSandboxMode,
+    job_timeout: Duration,
+    mut cancel_rx: oneshot::Receiver<()>,
+    _cancel_guard: CancelKeyGuard,
+) {
+    use anyhow::Context as _;
+
+    let start = Instant::now();
+
+    let _permit = tokio::select! {
+        biased;
+        _ = recv_cancel(&mut cancel_rx) => return,
+        res = semaphore.acquire() => match res {
+            Ok(p) => p,
+            Err(_) => {
+                send_thin_lto_backend_done_err(
+                    &out_tx,
+                    &task,
+                    "worker semaphore closed".to_string(),
+                    false,
+                    0,
+                    start,
+                )
+                .await;
+                return;
+            }
+        },
+    };
+    let _active_guard = ActiveJobGuard::new(active_jobs);
+
+    let validated_common_args = match crate::dtlto_validate::validate_dtlto_backend_task(&task) {
+        Ok(args) => args,
+        Err(err) => {
+            send_thin_lto_backend_done_err(
+                &out_tx,
+                &task,
+                format!("invalid ThinLtoBackendTask: {err}"),
+                false,
+                0,
+                start,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let (bwrap_bin, max_job_fsize_bytes, cgroup_cpu, seccomp_mode) = match &sandbox_mode {
+        WorkerSandboxMode::LinuxNs {
+            bwrap_bin,
+            max_job_fsize_bytes,
+            cgroup_cpu,
+            seccomp_mode,
+            ..
+        } => (bwrap_bin, *max_job_fsize_bytes, cgroup_cpu, *seccomp_mode),
+        WorkerSandboxMode::None => {
+            send_thin_lto_backend_done_err(
+                &out_tx,
+                &task,
+                "DTLTO backend execution requires linux-ns sandbox mode".to_string(),
+                false,
+                0,
+                start,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let Some(clang_bin) = discovered_dtlto_clangs
+        .iter()
+        .find(|d| {
+            d.info.llvm_major == task.llvm_major
+                && d.info.supported_targets.iter().any(|t| t == &task.target_triple)
+        })
+        .map(|d| d.clang_bin.clone())
+    else {
+        send_thin_lto_backend_done_err(
+            &out_tx,
+            &task,
+            format!(
+                "no DTLTO clang-{} backend supporting target {}",
+                task.llvm_major, task.target_triple
+            ),
+            false,
+            0,
+            start,
+        )
+        .await;
+        return;
+    };
+
+    let mut digests = Vec::with_capacity(2 + task.imports.len());
+    digests.push(task.primary_bc_digest.clone());
+    digests.push(task.index_bc_digest.clone());
+    for imp in &task.imports {
+        digests.push(imp.digest.clone());
+    }
+
+    let pins = tokio::select! {
+        biased;
+        _ = recv_cancel(&mut cancel_rx) => return,
+        res = pull_digests_into_cas_singleflight(&cas_pool, &sandbox_mgr, digests) => match res {
+            Ok(p) => p,
+            Err(err) => {
+                send_thin_lto_backend_done_err(
+                    &out_tx,
+                    &task,
+                    format!("failed fetching DTLTO inputs from CAS: {err:#}"),
+                    false,
+                    0,
+                    start,
+                )
+                .await;
+                return;
+            }
+        },
+    };
+
+    let mut stage_entries = Vec::with_capacity(2 + task.imports.len());
+    stage_entries.push((task.primary_bc_name.clone(), task.primary_bc_digest.clone()));
+    stage_entries.push((task.index_bc_name.clone(), task.index_bc_digest.clone()));
+    for imp in &task.imports {
+        stage_entries.push((imp.name.clone(), imp.digest.clone()));
+    }
+
+    let sandbox_mgr_c = Arc::clone(&sandbox_mgr);
+    let stage_res = tokio::select! {
+        biased;
+        _ = recv_cancel(&mut cancel_rx) => return,
+        res = tokio::task::spawn_blocking(move || -> anyhow::Result<tempfile::TempDir> {
+            let stage_dir = tempfile::Builder::new()
+                .prefix("dtlto-stage-")
+                .tempdir_in(&sandbox_mgr_c.work_dir)
+                .with_context(|| {
+                    format!(
+                        "failed creating DTLTO stage_dir in {}",
+                        sandbox_mgr_c.work_dir.display()
+                    )
+                })?;
+            let mut staged: HashMap<String, String> = HashMap::with_capacity(stage_entries.len());
+            for (name, digest) in stage_entries {
+                if let Some(prev) = staged.get(&name) {
+                    anyhow::ensure!(
+                        prev == &digest,
+                        "DTLTO stage filename collision on {name:?}: {prev} vs {digest}"
+                    );
+                    continue;
+                }
+                let key = CasBlobKey::new(&digest, false);
+                let src = sandbox_mgr_c.cas.blob_path(&key).with_context(|| {
+                    format!("missing CAS blob path for DTLTO input {digest}")
+                })?;
+                let dst = stage_dir.path().join(&name);
+                match std::fs::hard_link(&src, &dst) {
+                    Ok(()) => {}
+                    Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
+                        std::fs::copy(&src, &dst).with_context(|| {
+                            format!(
+                                "failed copying DTLTO input {} to {}",
+                                src.display(),
+                                dst.display()
+                            )
+                        })?;
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "failed hardlinking DTLTO input {} to {}",
+                                src.display(),
+                                dst.display()
+                            )
+                        });
+                    }
+                }
+                staged.insert(name, digest);
+            }
+            Ok(stage_dir)
+        }) => res,
+    };
+
+    let stage_dir = match stage_res {
+        Ok(Ok(dir)) => dir,
+        Ok(Err(err)) => {
+            send_thin_lto_backend_done_err(
+                &out_tx,
+                &task,
+                format!("failed staging DTLTO inputs: {err:#}"),
+                false,
+                0,
+                start,
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            send_thin_lto_backend_done_err(
+                &out_tx,
+                &task,
+                format!("DTLTO input staging task failed: {err}"),
+                false,
+                0,
+                start,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let compile_res = {
+        let (exec_cancel_tx, exec_cancel_rx) = oneshot::channel();
+        let compile_fut = crate::worker::bwrap::run_bwrap_dtlto_compile_with_cgroup(
+            bwrap_bin,
+            max_job_fsize_bytes,
+            &clang_bin,
+            stage_dir.path(),
+            &task.primary_bc_name,
+            &task.index_bc_name,
+            &task.target_triple,
+            &validated_common_args,
+            task.min_memory_bytes,
+            job_timeout,
+            cgroup_cpu,
+            seccomp_mode,
+            exec_cancel_rx,
+        );
+        tokio::pin!(compile_fut);
+        tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => {
+                let _ = exec_cancel_tx.send(());
+                let _ = compile_fut.await;
+                return;
+            }
+            res = &mut compile_fut => res,
+        }
+    };
+
+    drop(stage_dir);
+    drop(pins);
+
+    let obj_bytes = match compile_res {
+        Ok(out) => out.obj_bytes,
+        Err(BwrapDtltoError::Cancelled) => return,
+        Err(BwrapDtltoError::OomKilled {
+            limit_bytes,
+            stderr,
+        }) => {
+            send_thin_lto_backend_done_err(&out_tx, &task, stderr, true, limit_bytes, start).await;
+            return;
+        }
+        Err(BwrapDtltoError::Failed(err)) => {
+            send_thin_lto_backend_done_err(
+                &out_tx,
+                &task,
+                format!("{err:#}"),
+                false,
+                0,
+                start,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let obj_raw_size = obj_bytes.len() as u64;
+    let prep_res = tokio::select! {
+        biased;
+        _ = recv_cancel(&mut cancel_rx) => return,
+        res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let obj_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+            let maybe_inline = crate::worker::bitcode::compress_bitcode_inline(&obj_bytes)?;
+            let (obj_zstd_inline, upload_bytes) = match maybe_inline {
+                Some(zstd) => (zstd, None),
+                None => (Vec::new(), Some(obj_bytes)),
+            };
+            Ok((obj_digest, obj_zstd_inline, upload_bytes))
+        }) => res,
+    };
+    let (obj_digest, obj_zstd_inline, upload_bytes) = match prep_res {
+        Ok(Ok(v)) => v,
+        Ok(Err(err)) => {
+            send_thin_lto_backend_done_err(
+                &out_tx,
+                &task,
+                format!("failed compressing DTLTO .o: {err:#}"),
+                false,
+                0,
+                start,
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            send_thin_lto_backend_done_err(
+                &out_tx,
+                &task,
+                format!("DTLTO .o compress task failed: {err}"),
+                false,
+                0,
+                start,
+            )
+            .await;
+            return;
+        }
+    };
+
+    if let Some(raw_obj) = upload_bytes {
+        let uploader = GrpcOutputUploader {
+            cas_pool,
+            cas: Arc::clone(&sandbox_mgr.cas),
+            bg_uploads: None,
+            allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: None,
+        };
+        let upload_res = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => return,
+            res = uploader.upload_blob(&obj_digest, raw_obj) => res,
+        };
+        if let Err(err) = upload_res {
+            send_thin_lto_backend_done_err(
+                &out_tx,
+                &task,
+                format!("failed uploading DTLTO .o {obj_digest} to CAS: {err:#}"),
+                false,
+                0,
+                start,
+            )
+            .await;
+            return;
+        }
+    }
+
+    if matches!(cancel_rx.try_recv(), Ok(())) {
+        return;
+    }
+
+    let _ = out_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::ThinLtoBackendDone(
+                ThinLtoBackendDone {
+                    task_id: task.task_id,
+                    batch_id: task.batch_id,
+                    parent_job_id: task.parent_job_id,
+                    job_index: task.job_index,
+                    ok: true,
+                    obj_digest,
+                    obj_raw_size,
+                    obj_zstd_inline,
+                    error: String::new(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    oom_killed: false,
+                    oom_limit_bytes: 0,
+                },
+            )),
         })
         .await;
 }
@@ -8060,6 +8534,37 @@ async fn pull_missing_inputs_with_pool(
 ) -> anyhow::Result<(Vec<PinGuard>, Vec<TreePinGuard>)> {
     pull_missing_inputs_with_pool_opts(cas_pool, cas, tree_cache, manifest, inline_inputs, false)
         .await
+}
+
+async fn pull_digests_into_cas_singleflight(
+    cas_pool: &Arc<WorkerCasPool>,
+    sandbox_mgr: &Arc<SandboxManager>,
+    digests: impl IntoIterator<Item = String>,
+) -> anyhow::Result<Vec<PinGuard>> {
+    let manifest: Vec<InputFile> = digests
+        .into_iter()
+        .enumerate()
+        .map(|(idx, digest)| InputFile {
+            canonical_path: format!("dtlto/{idx}"),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest,
+            symlink_target: String::new(),
+        })
+        .collect();
+    if manifest.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (pins, _tree_pins) = pull_missing_inputs_with_pool_opts(
+        cas_pool,
+        &sandbox_mgr.cas,
+        &sandbox_mgr.tree_cache,
+        &manifest,
+        &[],
+        false,
+    )
+    .await?;
+    Ok(pins)
 }
 
 async fn pull_missing_inputs_with_pool_opts(
@@ -17018,5 +17523,372 @@ mod tests {
             find_matching_toolchain(&[make_tc(true, bundled_lld)], &msvc_req, false),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn run_dtlto_backend_task_validates_rejects_mismatch_and_handles_cancel_and_drain() {
+        use crate::proto::cas_service_server::CasServiceServer;
+        use crate::proto::worker_service_server::WorkerServiceServer;
+        use tokio::net::TcpListener;
+        use tonic::transport::Endpoint;
+        use tonic::transport::server::TcpIncoming;
+
+        assert!(
+            validate_assigned_tenant_id(crate::config::SANDBOX_MODE_KVM_MICROVM, "").is_err(),
+            "kvm-microvm must reject empty tenant_id"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox_mgr = Arc::new(
+            SandboxManager::new(
+                dir.path().join("cas"),
+                dir.path().join("work"),
+                32 * 1024 * 1024,
+                true,
+            )
+            .unwrap(),
+        );
+        let lazy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let cas_pool = Arc::new(WorkerCasPool::from_single(CasServiceClient::new(
+            crate::transport::wrap_unauthenticated_channel(lazy_ch),
+        )));
+        let clangs = Arc::new(vec![DiscoveredDtltoClang {
+            clang_bin: PathBuf::from("/usr/bin/clang-22"),
+            info: crate::proto::DtltoClangBackend {
+                llvm_major: 22,
+                supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            },
+        }]);
+        let linux_ns_mode = WorkerSandboxMode::LinuxNs {
+            bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
+            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+        };
+        let base_task = ThinLtoBackendTask {
+            task_id: "dtlto-task-1".to_string(),
+            batch_id: "batch-1".to_string(),
+            parent_job_id: "parent-1".to_string(),
+            job_index: 0,
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            common_backend_args: vec!["-O2".to_string()],
+            primary_bc_name: "a.bc".to_string(),
+            primary_bc_digest: "a".repeat(64),
+            index_bc_name: "a.bc.thinlto.bc".to_string(),
+            index_bc_digest: "b".repeat(64),
+            imports: Vec::new(),
+            tenant_id: String::new(),
+            min_memory_bytes: 0,
+        };
+
+        // 1. Disallowed backend flag (-Xclang) fails closed with ok = false.
+        {
+            let mut bad_flag_task = base_task.clone();
+            bad_flag_task.common_backend_args = vec!["-Xclang".to_string()];
+            let semaphore = Arc::new(Semaphore::new(1));
+            let active_jobs = Arc::new(AtomicU32::new(0));
+            let active_cancels = Arc::new(Mutex::new(HashMap::new()));
+            let (out_tx, mut out_rx) = mpsc::channel(8);
+            let (_cancel_tx, cancel_rx) = oneshot::channel();
+            let cancel_guard = CancelKeyGuard {
+                active_cancels: Arc::clone(&active_cancels),
+                key: bad_flag_task.task_id.clone(),
+            };
+            run_dtlto_backend_task(
+                bad_flag_task,
+                Arc::clone(&clangs),
+                Arc::clone(&cas_pool),
+                Arc::clone(&sandbox_mgr),
+                semaphore,
+                active_jobs,
+                out_tx,
+                linux_ns_mode.clone(),
+                Duration::from_secs(10),
+                cancel_rx,
+                cancel_guard,
+            )
+            .await;
+            let msg = out_rx.recv().await.expect("expected ThinLtoBackendDone");
+            match msg.msg {
+                Some(worker_to_coordinator::Msg::ThinLtoBackendDone(done)) => {
+                    assert!(!done.ok);
+                    assert!(done.error.contains("invalid ThinLtoBackendTask"));
+                }
+                other => panic!("expected ThinLtoBackendDone, got {other:?}"),
+            }
+        }
+
+        // 2. Missing clang-<major> fails closed with ok = false.
+        {
+            let mut missing_clang_task = base_task.clone();
+            missing_clang_task.llvm_major = 99;
+            let semaphore = Arc::new(Semaphore::new(1));
+            let active_jobs = Arc::new(AtomicU32::new(0));
+            let active_cancels = Arc::new(Mutex::new(HashMap::new()));
+            let (out_tx, mut out_rx) = mpsc::channel(8);
+            let (_cancel_tx, cancel_rx) = oneshot::channel();
+            let cancel_guard = CancelKeyGuard {
+                active_cancels: Arc::clone(&active_cancels),
+                key: missing_clang_task.task_id.clone(),
+            };
+            run_dtlto_backend_task(
+                missing_clang_task,
+                Arc::clone(&clangs),
+                Arc::clone(&cas_pool),
+                Arc::clone(&sandbox_mgr),
+                semaphore,
+                active_jobs,
+                out_tx,
+                linux_ns_mode.clone(),
+                Duration::from_secs(10),
+                cancel_rx,
+                cancel_guard,
+            )
+            .await;
+            let msg = out_rx.recv().await.expect("expected ThinLtoBackendDone");
+            match msg.msg {
+                Some(worker_to_coordinator::Msg::ThinLtoBackendDone(done)) => {
+                    assert!(!done.ok);
+                    assert!(done.error.contains("clang-99"));
+                }
+                other => panic!("expected ThinLtoBackendDone, got {other:?}"),
+            }
+        }
+
+        // 3. Cancellation via cancel_rx returns silently without emitting ThinLtoBackendDone.
+        {
+            let semaphore = Arc::new(Semaphore::new(1));
+            let held_permit = semaphore.clone().acquire_owned().await.unwrap();
+            let active_jobs = Arc::new(AtomicU32::new(0));
+            let active_cancels = Arc::new(Mutex::new(HashMap::new()));
+            let (out_tx, mut out_rx) = mpsc::channel(8);
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            let cancel_guard = CancelKeyGuard {
+                active_cancels: Arc::clone(&active_cancels),
+                key: base_task.task_id.clone(),
+            };
+            let handle = tokio::spawn(run_dtlto_backend_task(
+                base_task.clone(),
+                Arc::clone(&clangs),
+                Arc::clone(&cas_pool),
+                Arc::clone(&sandbox_mgr),
+                semaphore,
+                active_jobs,
+                out_tx,
+                linux_ns_mode,
+                Duration::from_secs(10),
+                cancel_rx,
+                cancel_guard,
+            ));
+            cancel_tx.send(()).unwrap();
+            handle.await.unwrap();
+            drop(held_permit);
+            assert!(
+                out_rx.try_recv().is_err(),
+                "cancelled ThinLtoBackendTask must not emit ThinLtoBackendDone"
+            );
+        }
+
+        // 4. Drain rejects a racing ThinLtoBackendTask with "worker draining" while an in-flight
+        //    job holds the session open.
+        {
+            let src_bytes = b"pub fn drain_dtlto_test() -> i32 { 7 }\n".to_vec();
+            let src_digest = blake3::hash(&src_bytes).to_hex().to_string();
+            let (cas_gate_tx, cas_gate_rx) = watch::channel(false);
+            let (download_started_tx, download_started_rx) = oneshot::channel();
+            let mock_cas = MockDrainCas {
+                src_digest: src_digest.clone(),
+                src_bytes,
+                gate_rx: cas_gate_rx,
+                download_started_tx: Arc::new(Mutex::new(Some(download_started_tx))),
+                download_cancelled: Arc::new(AtomicBool::new(false)),
+            };
+            let connect_count = Arc::new(AtomicUsize::new(0));
+            let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+            let svc = MockDrainWorkerService {
+                connect_count: Arc::clone(&connect_count),
+                session_tx,
+            };
+            let server_task = tokio::spawn(async move {
+                let _ = tonic::transport::Server::builder()
+                    .add_service(WorkerServiceServer::new(svc))
+                    .add_service(CasServiceServer::new(mock_cas))
+                    .serve_with_incoming(incoming)
+                    .await;
+            });
+
+            let worker_dir = tempfile::tempdir().unwrap();
+            let mut config = Config {
+                data_dir: Some(worker_dir.path().to_path_buf()),
+                ..Config::default()
+            };
+            config.worker.coordinator_url = format!("http://{addr}");
+            config.worker.sandbox_mode = "none".to_string();
+            config.worker.drain_timeout_secs = 15;
+            config.worker.max_concurrent_jobs = 2;
+
+            let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+            let (_drain_tx, drain_rx) = mpsc::unbounded_channel();
+            let worker_handle = tokio::spawn(async move {
+                run_worker_with_drain(&config, shutdown_rx, drain_rx).await
+            });
+
+            let (reg, out_tx, mut obs_rx) = tokio::time::timeout(
+                Duration::from_secs(5),
+                session_rx.recv(),
+            )
+            .await
+            .expect("timed out waiting for worker session")
+            .expect("session channel closed");
+
+            out_tx
+                .send(Ok(crate::proto::CoordinatorToWorker {
+                    msg: Some(coordinator_to_worker::Msg::Registered(
+                        crate::proto::WorkerRegistered {
+                            worker_id: reg.worker_id.clone(),
+                            heartbeat_interval_ms: 100,
+                            direct_fetch_hmac_secret: Vec::new(),
+                        },
+                    )),
+                }))
+                .await
+                .unwrap();
+
+            let tc = reg
+                .toolchains
+                .first()
+                .expect("expected at least one discovered toolchain on test host")
+                .clone();
+            let target_triple = tc
+                .target_triples
+                .first()
+                .cloned()
+                .unwrap_or_else(|| tc.host_triple.clone());
+            let inflight_req = ExecuteRequest {
+                rustc_release: tc.rustc_release.clone(),
+                rustc_commit_hash: tc.commit_hash.clone(),
+                host_triple: tc.host_triple.clone(),
+                target_triple,
+                llvm_version: tc.llvm_version.clone(),
+                normalized_args: vec![
+                    "--crate-name".to_string(),
+                    "drain_dtlto_ok".to_string(),
+                    "--crate-type".to_string(),
+                    "rlib".to_string(),
+                    "--edition".to_string(),
+                    "2021".to_string(),
+                    format!("{CANONICAL_PREFIX}/src/lib.rs"),
+                ],
+                input_manifest: vec![InputFile {
+                    canonical_path: "src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: src_digest,
+                    symlink_target: String::new(),
+                }],
+                link_mode: LinkMode::None as i32,
+                ..Default::default()
+            };
+            out_tx
+                .send(Ok(crate::proto::CoordinatorToWorker {
+                    msg: Some(coordinator_to_worker::Msg::AssignJob(
+                        crate::proto::AssignJob {
+                            job_id: "job-inflight-dtlto-drain".to_string(),
+                            request: Some(inflight_req),
+                            ..Default::default()
+                        },
+                    )),
+                }))
+                .await
+                .unwrap();
+
+            tokio::time::timeout(Duration::from_secs(5), download_started_rx)
+                .await
+                .expect("in-flight job did not start downloading input")
+                .unwrap();
+
+            out_tx
+                .send(Ok(crate::proto::CoordinatorToWorker {
+                    msg: Some(coordinator_to_worker::Msg::Drain(
+                        crate::proto::DrainWorkerSignal {},
+                    )),
+                }))
+                .await
+                .unwrap();
+
+            let mut saw_draining = false;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !saw_draining {
+                    let msg = obs_rx.recv().await.expect("obs_rx closed unexpectedly");
+                    if matches!(msg.msg, Some(worker_to_coordinator::Msg::Draining(_))) {
+                        saw_draining = true;
+                    }
+                }
+            })
+            .await
+            .expect("did not observe WorkerDraining");
+
+            let mut racing_dtlto = base_task;
+            racing_dtlto.task_id = "dtlto-race-drain".to_string();
+            out_tx
+                .send(Ok(crate::proto::CoordinatorToWorker {
+                    msg: Some(coordinator_to_worker::Msg::ThinLtoBackendTask(racing_dtlto)),
+                }))
+                .await
+                .unwrap();
+
+            let mut rejected_dtlto = false;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !rejected_dtlto {
+                    let msg = obs_rx.recv().await.expect("obs_rx closed before rejection");
+                    if let Some(worker_to_coordinator::Msg::ThinLtoBackendDone(done)) = msg.msg
+                        && done.task_id == "dtlto-race-drain"
+                    {
+                        assert!(!done.ok);
+                        assert_eq!(done.error, "worker draining");
+                        rejected_dtlto = true;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for DTLTO drain rejection");
+
+            cas_gate_tx.send(true).unwrap();
+
+            let mut inflight_finished = false;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(msg) = obs_rx.recv().await {
+                    match msg.msg {
+                        Some(worker_to_coordinator::Msg::JobCompleted(done))
+                            if done.job_id == "job-inflight-dtlto-drain" =>
+                        {
+                            inflight_finished = true;
+                        }
+                        Some(worker_to_coordinator::Msg::JobError(err))
+                            if err.job_id == "job-inflight-dtlto-drain" =>
+                        {
+                            panic!("in-flight job failed unexpectedly: {}", err.reason);
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for worker to close outbound stream");
+            assert!(inflight_finished);
+
+            drop(out_tx);
+            let worker_res = tokio::time::timeout(Duration::from_secs(5), worker_handle)
+                .await
+                .expect("worker did not exit cleanly after drain")
+                .unwrap();
+            assert!(worker_res.is_ok(), "worker returned error: {worker_res:?}");
+            server_task.abort();
+        }
     }
 }
