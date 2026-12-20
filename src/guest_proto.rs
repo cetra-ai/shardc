@@ -226,6 +226,10 @@ pub struct GuestCapabilities {
     pub supports_ws_extra_files: bool,
     #[prost(message, repeated, tag = "15")]
     pub dtlto_clang_backends: Vec<crate::proto::DtltoClangBackend>,
+    #[prost(bool, tag = "16")]
+    pub supports_dtlto_leader: bool,
+    #[prost(bool, tag = "17")]
+    pub supports_dtlto_peer: bool,
 }
 
 // --- Data Port ---
@@ -246,7 +250,7 @@ pub struct DataRequest {
     pub stream_id: u64,
     #[prost(
         oneof = "data_request::Payload",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20"
     )]
     pub payload: Option<data_request::Payload>,
 }
@@ -281,6 +285,18 @@ pub mod data_request {
         RunBitcodeCguJob(super::RunBitcodeCguJobRequest),
         #[prost(message, tag = "14")]
         RunBitcodeCguInputChunk(super::RunBitcodeCguInputChunk),
+        #[prost(message, tag = "15")]
+        RustcSlotParkAck(super::RustcSlotParkAck),
+        #[prost(message, tag = "16")]
+        RustcSlotResumeGrant(super::RustcSlotResumeGrant),
+        #[prost(message, tag = "17")]
+        RustcDtltoRequestBlobs(crate::proto::ThinLtoRequestBlobs),
+        #[prost(message, tag = "18")]
+        RustcDtltoResultHeader(super::RustcDtltoResultHeader),
+        #[prost(message, tag = "19")]
+        RustcDtltoResultChunk(super::RustcDtltoResultChunk),
+        #[prost(message, tag = "20")]
+        RunDtltoBackendJob(super::RunDtltoBackendJobRequest),
     }
 }
 
@@ -346,6 +362,12 @@ pub struct RunRustcJobRequest {
     pub min_memory_bytes: u64,
     #[prost(string, tag = "19")]
     pub real_ws_manifest_root: String,
+    #[prost(int32, tag = "20")]
+    pub thinlto_mode: i32,
+    #[prost(bool, tag = "21")]
+    pub dtlto_enabled: bool,
+    #[prost(uint32, tag = "22")]
+    pub dtlto_llvm_major: u32,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -384,7 +406,7 @@ pub struct DataResponse {
     pub stream_id: u64,
     #[prost(
         oneof = "data_response::Payload",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28"
     )]
     pub payload: Option<data_response::Payload>,
 }
@@ -427,6 +449,26 @@ pub mod data_response {
         BitcodeCguObjectChunk(super::BitcodeCguObjectChunk),
         #[prost(message, tag = "18")]
         BitcodeCguJobDone(super::BitcodeCguJobDone),
+        #[prost(message, tag = "19")]
+        RustcSlotPark(super::RustcSlotPark),
+        #[prost(message, tag = "20")]
+        RustcSlotResumeRequest(super::RustcSlotResumeRequest),
+        #[prost(message, tag = "21")]
+        RustcDtltoBatchSubmitHeader(super::RustcDtltoBatchSubmitHeader),
+        #[prost(message, tag = "22")]
+        RustcDtltoBatchSubmitChunk(super::RustcDtltoBatchSubmitChunk),
+        #[prost(message, tag = "23")]
+        RustcDtltoBlobHeader(super::RustcDtltoBlobHeader),
+        #[prost(message, tag = "24")]
+        RustcDtltoBlobChunk(super::RustcDtltoBlobChunk),
+        #[prost(message, tag = "25")]
+        RustcDtltoBatchInputsReady(super::RustcDtltoBatchInputsReady),
+        #[prost(message, tag = "26")]
+        RustcDtltoBatchCancel(super::RustcDtltoBatchCancel),
+        #[prost(message, tag = "27")]
+        DtltoBackendObjectChunk(super::DtltoBackendObjectChunk),
+        #[prost(message, tag = "28")]
+        DtltoBackendJobDone(super::DtltoBackendJobDone),
     }
 }
 
@@ -484,6 +526,10 @@ pub struct RustcJobDone {
     pub missing_native_libs: Vec<String>,
     #[prost(uint64, tag = "6")]
     pub duration_ms: u64,
+    #[prost(bool, tag = "7")]
+    pub dtlto_fallback: bool,
+    #[prost(message, optional, tag = "8")]
+    pub dtlto_telemetry: Option<crate::proto::DtltoJobTelemetry>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -672,6 +718,169 @@ pub struct BitcodeCguJobDone {
     pub obj_raw_size: u64,
     #[prost(uint64, tag = "5")]
     pub duration_ms: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcSlotPark {}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcSlotParkAck {
+    #[prost(bool, tag = "1")]
+    pub parked: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcSlotResumeRequest {
+    #[prost(uint32, tag = "1")]
+    pub desired_extra_slots: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcSlotResumeGrant {
+    #[prost(uint32, tag = "1")]
+    pub granted_slots: u32,
+}
+
+/// Guest -> Host chunked prost-encoded `crate::proto::ThinLtoBatchSubmit` (supports up to
+/// `MAX_GRPC_MESSAGE_BYTES = 64 MiB` without exceeding `MAX_VSOCK_FRAME_BYTES = 8 MiB`).
+/// Obeys universal chunking rule: `total_size_bytes == 0 => 0 chunks`; `> 0 => >= 1` chunks
+/// of `RustcDtltoBatchSubmitChunk` ending with `is_last == true`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcDtltoBatchSubmitHeader {
+    #[prost(uint64, tag = "1")]
+    pub total_size_bytes: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcDtltoBatchSubmitChunk {
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub is_last: bool,
+}
+
+/// Guest -> Host miss `.bc`/`.thinlto.bc` upload. Obeys universal chunking rule on `total_size_bytes`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcDtltoBlobHeader {
+    #[prost(string, tag = "1")]
+    pub batch_id: String,
+    #[prost(string, tag = "2")]
+    pub digest: String,
+    #[prost(uint64, tag = "3")]
+    pub total_size_bytes: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcDtltoBlobChunk {
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub is_last: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcDtltoBatchInputsReady {
+    #[prost(string, tag = "1")]
+    pub batch_id: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcDtltoBatchCancel {
+    #[prost(string, tag = "1")]
+    pub batch_id: String,
+    #[prost(string, tag = "2")]
+    pub reason: String,
+}
+
+/// Host -> Guest ThinLTO job result. When `!compile_locally && obj_raw_size > 0`, followed by
+/// `RustcDtltoResultChunk*` obeying the universal chunking rule (0 chunks when `compile_locally`
+/// or `obj_raw_size == 0`).
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcDtltoResultHeader {
+    #[prost(string, tag = "1")]
+    pub batch_id: String,
+    #[prost(uint32, tag = "2")]
+    pub job_index: u32,
+    #[prost(bool, tag = "3")]
+    pub compile_locally: bool,
+    #[prost(string, tag = "4")]
+    pub obj_digest: String,
+    #[prost(uint64, tag = "5")]
+    pub obj_raw_size: u64,
+    #[prost(string, tag = "6")]
+    pub error: String,
+    #[prost(bool, tag = "7")]
+    pub from_cache: bool,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RustcDtltoResultChunk {
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub is_last: bool,
+}
+
+/// Host -> Guest standalone `ThinLtoBackendTask` request. Inputs are pre-staged into guest
+/// `/mnt/scratch/cas` via `QueryPresentBlobs` + `StageBlobHeader`/`StageBlobChunk`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RunDtltoBackendJobRequest {
+    #[prost(string, tag = "1")]
+    pub task_id: String,
+    #[prost(string, tag = "2")]
+    pub batch_id: String,
+    #[prost(string, tag = "3")]
+    pub parent_job_id: String,
+    #[prost(uint32, tag = "4")]
+    pub llvm_major: u32,
+    #[prost(string, tag = "5")]
+    pub target_triple: String,
+    #[prost(string, repeated, tag = "6")]
+    pub common_backend_args: Vec<String>,
+    #[prost(string, tag = "7")]
+    pub primary_bc_name: String,
+    #[prost(string, tag = "8")]
+    pub primary_bc_digest: String,
+    #[prost(string, tag = "9")]
+    pub index_bc_name: String,
+    #[prost(string, tag = "10")]
+    pub index_bc_digest: String,
+    #[prost(message, repeated, tag = "11")]
+    pub imports: Vec<crate::proto::ThinLtoImportInput>,
+    #[prost(uint64, tag = "12")]
+    pub min_memory_bytes: u64,
+    #[prost(uint64, tag = "13")]
+    pub timeout_secs: u64,
+}
+
+/// Obeys universal chunking rule on `obj_raw_size` when `DtltoBackendJobDone.ok == true`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DtltoBackendObjectChunk {
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub is_last: bool,
+}
+
+/// Guest -> Host terminal response for `RunDtltoBackendJob`.
+/// ALL pre-exec, missing-blob, exec, OOM, timeout, and cancel failures MUST return
+/// `DtltoBackendJobDone { ok: false, .. }` (NEVER `StreamError`), matching `BitcodeCguJobDone`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DtltoBackendJobDone {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub obj_digest: String,
+    #[prost(uint64, tag = "3")]
+    pub obj_raw_size: u64,
+    #[prost(string, tag = "4")]
+    pub error: String,
+    #[prost(uint64, tag = "5")]
+    pub duration_ms: u64,
+    #[prost(bool, tag = "6")]
+    pub oom_killed: bool,
+    #[prost(uint64, tag = "7")]
+    pub oom_limit_bytes: u64,
 }
 
 // --- Framing & Handshake ---
@@ -1351,6 +1560,8 @@ mod tests {
                     supports_msvc_lld: true,
                     supports_ws_extra_files: true,
                     dtlto_clang_backends: Vec::new(),
+                    supports_dtlto_leader: false,
+                    supports_dtlto_peer: false,
                 },
             )),
         };
@@ -1666,6 +1877,9 @@ mod tests {
                     }),
                     min_memory_bytes: 0,
                     real_ws_manifest_root: "/workspace".to_string(),
+                    thinlto_mode: 0,
+                    dtlto_enabled: false,
+                    dtlto_llvm_major: 0,
                 })),
             },
             DataRequest {
@@ -1864,9 +2078,285 @@ mod tests {
                     supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
                 },
             ],
+            supports_dtlto_leader: true,
+            supports_dtlto_peer: true,
         };
         let encoded = caps.encode_to_vec();
         let decoded = GuestCapabilities::decode(encoded.as_slice()).unwrap();
         assert_eq!(decoded, caps);
+    }
+
+    #[tokio::test]
+    async fn dtlto_vsock_messages_and_capabilities_roundtrip() {
+        use prost::Message;
+
+        // 1. Legacy GuestCapabilities (without tags 16/17) decodes with supports_dtlto_leader/peer == false.
+        let legacy_caps = GuestCapabilities {
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            glibc_major: 2,
+            glibc_minor: 35,
+            has_glibc: true,
+            supports_native_linking: true,
+            clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
+            supports_gnu_lld: true,
+            supports_darwin_lld: false,
+            supports_real_ws_manifest: true,
+            supports_self_contained_linking: true,
+            supports_msvc_lld: false,
+            supports_ws_extra_files: true,
+            dtlto_clang_backends: Vec::new(),
+            supports_dtlto_leader: false,
+            supports_dtlto_peer: false,
+        };
+        let encoded_legacy = legacy_caps.encode_to_vec();
+        let decoded_legacy = GuestCapabilities::decode(encoded_legacy.as_slice()).unwrap();
+        assert!(!decoded_legacy.supports_dtlto_leader);
+        assert!(!decoded_legacy.supports_dtlto_peer);
+
+        // 2. Updated GuestCapabilities with DTLTO flags enabled round-trips.
+        let mut modern_caps = legacy_caps;
+        modern_caps.supports_dtlto_leader = true;
+        modern_caps.supports_dtlto_peer = true;
+        let decoded_modern = GuestCapabilities::decode(modern_caps.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded_modern, modern_caps);
+
+        // 3. All new DataRequest and DataResponse variants + RunRustcJobRequest / RustcJobDone fields.
+        let telemetry = crate::proto::DtltoJobTelemetry {
+            jobs: 4,
+            hits: 1,
+            misses: 2,
+            wall_ms: 40,
+            local_fallback_jobs: 1,
+            fallback_reason: String::new(),
+        };
+
+        let requests = vec![
+            DataRequest {
+                stream_id: 1,
+                payload: Some(data_request::Payload::RunRustcJob(RunRustcJobRequest {
+                    job_id: "job-dtlto".to_string(),
+                    toolchain_slot: 0,
+                    toolchain_dir_override: String::new(),
+                    driver: GuestRustDriver::Rustc as i32,
+                    normalized_args: vec!["-C".to_string(), "lto=thin".to_string()],
+                    normalized_env: Vec::new(),
+                    input_manifest: Vec::new(),
+                    timeout_ms: 15_000,
+                    link_mode: crate::proto::LinkMode::None as i32,
+                    target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    rustc_release: "1.90.0".to_string(),
+                    parallel_frontend_threads: 4,
+                    cpu_slots: 4,
+                    enable_pipelining: true,
+                    enable_slot_control: true,
+                    bitcode_shard_spec: None,
+                    min_memory_bytes: 512 * 1024 * 1024,
+                    real_ws_manifest_root: String::new(),
+                    thinlto_mode: 2,
+                    dtlto_enabled: true,
+                    dtlto_llvm_major: 22,
+                })),
+            },
+            DataRequest {
+                stream_id: 2,
+                payload: Some(data_request::Payload::RustcSlotParkAck(RustcSlotParkAck {
+                    parked: true,
+                })),
+            },
+            DataRequest {
+                stream_id: 3,
+                payload: Some(data_request::Payload::RustcSlotResumeGrant(
+                    RustcSlotResumeGrant { granted_slots: 4 },
+                )),
+            },
+            DataRequest {
+                stream_id: 4,
+                payload: Some(data_request::Payload::RustcDtltoRequestBlobs(
+                    crate::proto::ThinLtoRequestBlobs {
+                        batch_id: "batch-1".to_string(),
+                        parent_job_id: "job-dtlto".to_string(),
+                        missing_digests: vec!["a".repeat(64)],
+                        rejected_reason: String::new(),
+                    },
+                )),
+            },
+            DataRequest {
+                stream_id: 5,
+                payload: Some(data_request::Payload::RustcDtltoResultHeader(
+                    RustcDtltoResultHeader {
+                        batch_id: "batch-1".to_string(),
+                        job_index: 0,
+                        compile_locally: false,
+                        obj_digest: "b".repeat(64),
+                        obj_raw_size: 4,
+                        error: String::new(),
+                        from_cache: true,
+                    },
+                )),
+            },
+            DataRequest {
+                stream_id: 6,
+                payload: Some(data_request::Payload::RustcDtltoResultChunk(
+                    RustcDtltoResultChunk {
+                        data: vec![0x7f, b'E', b'L', b'F'],
+                        is_last: true,
+                    },
+                )),
+            },
+            DataRequest {
+                stream_id: 7,
+                payload: Some(data_request::Payload::RunDtltoBackendJob(
+                    RunDtltoBackendJobRequest {
+                        task_id: "dtlto-task-1".to_string(),
+                        batch_id: "batch-1".to_string(),
+                        parent_job_id: "job-dtlto".to_string(),
+                        llvm_major: 22,
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        common_backend_args: vec!["-O2".to_string()],
+                        primary_bc_name: "a.bc".to_string(),
+                        primary_bc_digest: "c".repeat(64),
+                        index_bc_name: "a.thinlto.bc".to_string(),
+                        index_bc_digest: "d".repeat(64),
+                        imports: vec![crate::proto::ThinLtoImportInput {
+                            name: "b.bc".to_string(),
+                            digest: "e".repeat(64),
+                        }],
+                        min_memory_bytes: 256 * 1024 * 1024,
+                        timeout_secs: 60,
+                    },
+                )),
+            },
+        ];
+
+        let responses = vec![
+            DataResponse {
+                stream_id: 1,
+                payload: Some(data_response::Payload::RustcJobDone(RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs: Vec::new(),
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 100,
+                    dtlto_fallback: true,
+                    dtlto_telemetry: Some(telemetry),
+                })),
+            },
+            DataResponse {
+                stream_id: 2,
+                payload: Some(data_response::Payload::RustcSlotPark(RustcSlotPark {})),
+            },
+            DataResponse {
+                stream_id: 3,
+                payload: Some(data_response::Payload::RustcSlotResumeRequest(
+                    RustcSlotResumeRequest {
+                        desired_extra_slots: 4,
+                    },
+                )),
+            },
+            DataResponse {
+                stream_id: 4,
+                payload: Some(data_response::Payload::RustcDtltoBatchSubmitHeader(
+                    RustcDtltoBatchSubmitHeader {
+                        total_size_bytes: 12,
+                    },
+                )),
+            },
+            DataResponse {
+                stream_id: 5,
+                payload: Some(data_response::Payload::RustcDtltoBatchSubmitChunk(
+                    RustcDtltoBatchSubmitChunk {
+                        data: vec![1, 2, 3, 4],
+                        is_last: true,
+                    },
+                )),
+            },
+            DataResponse {
+                stream_id: 6,
+                payload: Some(data_response::Payload::RustcDtltoBlobHeader(
+                    RustcDtltoBlobHeader {
+                        batch_id: "batch-1".to_string(),
+                        digest: "a".repeat(64),
+                        total_size_bytes: 4,
+                    },
+                )),
+            },
+            DataResponse {
+                stream_id: 7,
+                payload: Some(data_response::Payload::RustcDtltoBlobChunk(
+                    RustcDtltoBlobChunk {
+                        data: vec![0x42, 0x43, 0xc0, 0xde],
+                        is_last: true,
+                    },
+                )),
+            },
+            DataResponse {
+                stream_id: 8,
+                payload: Some(data_response::Payload::RustcDtltoBatchInputsReady(
+                    RustcDtltoBatchInputsReady {
+                        batch_id: "batch-1".to_string(),
+                    },
+                )),
+            },
+            DataResponse {
+                stream_id: 9,
+                payload: Some(data_response::Payload::RustcDtltoBatchCancel(
+                    RustcDtltoBatchCancel {
+                        batch_id: "batch-1".to_string(),
+                        reason: "cancelled".to_string(),
+                    },
+                )),
+            },
+            DataResponse {
+                stream_id: 10,
+                payload: Some(data_response::Payload::DtltoBackendObjectChunk(
+                    DtltoBackendObjectChunk {
+                        data: vec![0x7f, b'E', b'L', b'F'],
+                        is_last: true,
+                    },
+                )),
+            },
+            DataResponse {
+                stream_id: 11,
+                payload: Some(data_response::Payload::DtltoBackendJobDone(
+                    DtltoBackendJobDone {
+                        ok: false,
+                        obj_digest: String::new(),
+                        obj_raw_size: 0,
+                        error: "oom killed".to_string(),
+                        duration_ms: 55,
+                        oom_killed: true,
+                        oom_limit_bytes: 256 * 1024 * 1024,
+                    },
+                )),
+            },
+        ];
+
+        let (mut writer, mut reader) = tokio::io::duplex(256 * 1024);
+        for req in &requests {
+            write_frame(&mut writer, req).await.unwrap();
+        }
+        for resp in &responses {
+            write_frame(&mut writer, resp).await.unwrap();
+        }
+        drop(writer);
+
+        for expected in &requests {
+            let decoded: DataRequest = read_frame(&mut reader).await.unwrap().unwrap();
+            assert_eq!(&decoded, expected);
+        }
+        for expected in &responses {
+            let decoded: DataResponse = read_frame(&mut reader).await.unwrap().unwrap();
+            assert_eq!(&decoded, expected);
+        }
+        assert!(
+            read_frame::<_, DataResponse>(&mut reader)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -2458,6 +2458,8 @@ mod tests {
                         error_or_fallback_reason: String::new(),
                         missing_native_libs: Vec::new(),
                         duration_ms: 4,
+                        dtlto_fallback: false,
+                        dtlto_telemetry: None,
                     })),
                 },
             )
@@ -2489,6 +2491,9 @@ mod tests {
             bitcode_shard_spec: None,
             min_memory_bytes: 0,
             real_ws_manifest_root: String::new(),
+            thinlto_mode: 0,
+            dtlto_enabled: false,
+            dtlto_llvm_major: 0,
         };
         let verify_spec = HostRustcVerifySpec {
             link_mode: LinkMode::None,
@@ -2603,6 +2608,8 @@ mod tests {
                         error_or_fallback_reason: "cancelled".to_string(),
                         missing_native_libs: Vec::new(),
                         duration_ms: 1,
+                        dtlto_fallback: false,
+                        dtlto_telemetry: None,
                     })),
                 },
             )
@@ -2636,6 +2643,9 @@ mod tests {
             bitcode_shard_spec: None,
             min_memory_bytes: 0,
             real_ws_manifest_root: String::new(),
+            thinlto_mode: 0,
+            dtlto_enabled: false,
+            dtlto_llvm_major: 0,
         };
         let outcome = data_client
             .run_rustc_job(
@@ -2754,6 +2764,9 @@ mod tests {
             bitcode_shard_spec: None,
             min_memory_bytes: 0,
             real_ws_manifest_root: String::new(),
+            thinlto_mode: 0,
+            dtlto_enabled: false,
+            dtlto_llvm_major: 0,
         }
     }
 
@@ -2906,6 +2919,8 @@ mod tests {
                         error_or_fallback_reason: String::new(),
                         missing_native_libs: Vec::new(),
                         duration_ms: 2,
+                        dtlto_fallback: false,
+                        dtlto_telemetry: None,
                     })),
                 },
             )
@@ -2980,6 +2995,8 @@ mod tests {
                         error_or_fallback_reason: String::new(),
                         missing_native_libs: Vec::new(),
                         duration_ms: 2,
+                        dtlto_fallback: false,
+                        dtlto_telemetry: None,
                     })),
                 },
             )
@@ -3052,6 +3069,8 @@ mod tests {
                         error_or_fallback_reason: String::new(),
                         missing_native_libs: Vec::new(),
                         duration_ms: 1,
+                        dtlto_fallback: false,
+                        dtlto_telemetry: None,
                     })),
                 },
             )
@@ -3234,6 +3253,8 @@ mod tests {
                         error_or_fallback_reason: String::new(),
                         missing_native_libs: Vec::new(),
                         duration_ms: 1,
+                        dtlto_fallback: false,
+                        dtlto_telemetry: None,
                     })),
                 },
             )
@@ -3348,6 +3369,8 @@ mod tests {
                             supports_msvc_lld: false,
                             supports_ws_extra_files: true,
                             dtlto_clang_backends: backends,
+                            supports_dtlto_leader: false,
+                            supports_dtlto_peer: false,
                         },
                     )),
                 };

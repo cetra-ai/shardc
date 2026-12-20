@@ -666,6 +666,8 @@ mod linux_ops {
                 supports_msvc_lld,
                 supports_ws_extra_files: true,
                 dtlto_clang_backends,
+                supports_dtlto_leader: false,
+                supports_dtlto_peer: false,
             })
         }
 
@@ -1377,6 +1379,8 @@ mod tests {
                 supports_msvc_lld: false,
                 supports_ws_extra_files: false,
                 dtlto_clang_backends: Vec::new(),
+                supports_dtlto_leader: false,
+                supports_dtlto_peer: false,
             })
         }
 

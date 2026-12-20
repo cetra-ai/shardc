@@ -511,6 +511,9 @@ fn build_rustc_job_req(
         bitcode_shard_spec: None,
         min_memory_bytes: 0,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        dtlto_enabled: false,
+        dtlto_llvm_major: 0,
     }
 }
 
@@ -1490,6 +1493,9 @@ fn dummy_rustc_job_req(job_id: &str) -> RunRustcJobRequest {
         bitcode_shard_spec: None,
         min_memory_bytes: 0,
         real_ws_manifest_root: String::new(),
+        thinlto_mode: 0,
+        dtlto_enabled: false,
+        dtlto_llvm_major: 0,
     }
 }
 
@@ -1728,6 +1734,8 @@ async fn b3a_e2e_adversarial_malicious_guest_triggers_host_protocol_violation_an
                         error_or_fallback_reason: String::new(),
                         missing_native_libs: Vec::new(),
                         duration_ms: 2,
+                        dtlto_fallback: false,
+                        dtlto_telemetry: None,
                     })),
                 },
             )

@@ -472,6 +472,9 @@ pub async fn execute_rustc_job_in_vm(
         bitcode_shard_spec: params.bitcode_shard_spec,
         min_memory_bytes: params.min_memory_bytes,
         real_ws_manifest_root: params.real_ws_manifest_root,
+        thinlto_mode: 0,
+        dtlto_enabled: false,
+        dtlto_llvm_major: 0,
     };
 
     let bridge = params
@@ -824,6 +827,8 @@ mod tests {
                     supports_msvc_lld: false,
                     supports_ws_extra_files: false,
                     dtlto_clang_backends: Vec::new(),
+                    supports_dtlto_leader: false,
+                    supports_dtlto_peer: false,
                 },
                 vcpu_count: 4,
                 mem_size_mib: 2048,

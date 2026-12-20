@@ -1805,6 +1805,8 @@ mod tests {
             error_or_fallback_reason: String::new(),
             missing_native_libs: Vec::new(),
             duration_ms: 1,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         assert!(matches!(
             r.finish_and_verify_rustc(done, &default_rustc_spec()),
@@ -1830,6 +1832,8 @@ mod tests {
             error_or_fallback_reason: String::new(),
             missing_native_libs: Vec::new(),
             duration_ms: 1,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         assert!(matches!(
             r.finish_and_verify_rustc(done, &default_rustc_spec()),
@@ -1856,6 +1860,8 @@ mod tests {
             error_or_fallback_reason: String::new(),
             missing_native_libs: Vec::new(),
             duration_ms: 1,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         assert!(matches!(
             r.finish_and_verify_rustc(done, &default_rustc_spec()),
@@ -1871,6 +1877,8 @@ mod tests {
             error_or_fallback_reason: "missing lib".to_string(),
             missing_native_libs: vec!["../bad".to_string()],
             duration_ms: 1,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         assert!(matches!(
             r.finish_and_verify_rustc(done, &default_rustc_spec()),
@@ -1912,6 +1920,8 @@ mod tests {
             error_or_fallback_reason: String::new(),
             missing_native_libs: Vec::new(),
             duration_ms: 12,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         let verified = r
             .finish_and_verify_rustc(done, &default_rustc_spec())
@@ -1956,6 +1966,8 @@ mod tests {
             error_or_fallback_reason: String::new(),
             missing_native_libs: Vec::new(),
             duration_ms: 5,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         let spec = HostRustcVerifySpec {
             link_mode: LinkMode::WorkerNativeLibc,
@@ -1993,6 +2005,8 @@ mod tests {
             error_or_fallback_reason: String::new(),
             missing_native_libs: Vec::new(),
             duration_ms: 5,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         let darwin_spec = HostRustcVerifySpec {
             link_mode: LinkMode::ClientVirtualSysroot,
@@ -2155,6 +2169,8 @@ mod tests {
             error_or_fallback_reason: String::new(),
             missing_native_libs: Vec::new(),
             duration_ms: 1,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         let spec = HostRustcVerifySpec {
             link_mode: LinkMode::None,
@@ -2327,6 +2343,8 @@ mod tests {
             error_or_fallback_reason: String::new(),
             missing_native_libs: Vec::new(),
             duration_ms: 10,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         let verified = r
             .finish_and_verify_rustc(done.clone(), &default_rustc_spec())
@@ -2362,6 +2380,8 @@ mod tests {
                     error_or_fallback_reason: String::new(),
                     missing_native_libs: Vec::new(),
                     duration_ms: 1,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
                 },
                 &default_rustc_spec(),
             )
@@ -2394,6 +2414,8 @@ mod tests {
                     error_or_fallback_reason: String::new(),
                     missing_native_libs: Vec::new(),
                     duration_ms: 2,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
                 },
                 &default_rustc_spec(),
             )
@@ -2562,6 +2584,8 @@ mod tests {
                     error_or_fallback_reason: String::new(),
                     missing_native_libs: Vec::new(),
                     duration_ms: 1,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
                 },
                 &default_rustc_spec(),
             )
@@ -2590,6 +2614,8 @@ mod tests {
                     error_or_fallback_reason: String::new(),
                     missing_native_libs: Vec::new(),
                     duration_ms: 1,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
                 },
                 &default_rustc_spec(),
             )
@@ -2681,6 +2707,8 @@ mod tests {
             error_or_fallback_reason: String::new(),
             missing_native_libs: Vec::new(),
             duration_ms: 5,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         };
         let verified = r
             .finish_and_verify_rustc(done, &default_rustc_spec())
@@ -2841,6 +2869,8 @@ mod tests {
                     error_or_fallback_reason: String::new(),
                     missing_native_libs: Vec::new(),
                     duration_ms: 5,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
                 },
                 &msvc_spec,
             )
@@ -2905,6 +2935,8 @@ mod tests {
                     error_or_fallback_reason: String::new(),
                     missing_native_libs: Vec::new(),
                     duration_ms: 5,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
                 },
                 &msvc_spec,
             )
@@ -2960,6 +2992,8 @@ mod tests {
                     error_or_fallback_reason: String::new(),
                     missing_native_libs: Vec::new(),
                     duration_ms: 5,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
                 },
                 &msvc_spec,
             )
@@ -2992,6 +3026,8 @@ mod tests {
                     error_or_fallback_reason: String::new(),
                     missing_native_libs: Vec::new(),
                     duration_ms: 2,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
                 },
                 &msvc_spec,
             )

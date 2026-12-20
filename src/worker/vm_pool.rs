@@ -329,6 +329,7 @@ struct VmMutableState {
     slot_lru_seq: u64,
     slots: [ToolchainSlotState; MAX_TOOLCHAIN_SLOTS],
     caches_dropped_since_last_job: bool,
+    pending_resumes: u32,
     tainted: bool,
     retiring: bool,
     removed: bool,
@@ -395,6 +396,46 @@ impl Drop for InFlightRestoreGuard {
         let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
         state.in_flight_restores = state.in_flight_restores.saturating_sub(1);
         state.in_flight_tenant_restores.remove(&self.tenant_id);
+        self.pool.pool_wake_notify.notify_waiters();
+    }
+}
+
+struct PendingResumeGuard {
+    pool: Arc<MicroVmPool>,
+    vm_id: String,
+    armed: bool,
+}
+
+impl PendingResumeGuard {
+    fn arm_locked(&mut self, state: &mut PoolState) {
+        if !self.armed
+            && let Some(st) = state.vm_states.get_mut(&self.vm_id)
+        {
+            st.pending_resumes += 1;
+            self.armed = true;
+        }
+    }
+
+    fn disarm_locked(&mut self, state: &mut PoolState) {
+        if self.armed {
+            self.armed = false;
+            if let Some(st) = state.vm_states.get_mut(&self.vm_id) {
+                st.pending_resumes = st.pending_resumes.saturating_sub(1);
+            }
+        }
+    }
+}
+
+impl Drop for PendingResumeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = state.vm_states.get_mut(&self.vm_id) {
+            st.pending_resumes = st.pending_resumes.saturating_sub(1);
+        }
         self.pool.pool_wake_notify.notify_waiters();
     }
 }
@@ -881,6 +922,7 @@ impl MicroVmPool {
                             slot_lru_seq,
                             slots,
                             caches_dropped_since_last_job: false,
+                            pending_resumes: 0,
                             tainted: false,
                             retiring: false,
                             removed: false,
@@ -1069,6 +1111,7 @@ impl MicroVmPool {
                 if st.removed
                     || st.tainted
                     || st.retiring
+                    || st.pending_resumes > 0
                     || entry.vm.is_tainted()
                     || st.active_cpu_slots.saturating_add(req_slots) > entry.vm_vcpus
                 {
@@ -1589,9 +1632,7 @@ impl VmJobLease {
     }
 
     pub fn current_cpu_slots(&self) -> u32 {
-        self.cached_cpu_slots
-            .load(Ordering::Acquire)
-            .clamp(1, self.entry.vm_vcpus)
+        self.cached_cpu_slots.load(Ordering::Acquire)
     }
 
     pub fn data_client(&self) -> GuestDataClient {
@@ -1604,13 +1645,21 @@ impl VmJobLease {
 
     pub fn available_boost_headroom(&self) -> u32 {
         let state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.leases.contains_key(&self.lease_id) {
+        let Some(&lease_slots) = state.leases.get(&self.lease_id) else {
+            return 0;
+        };
+        if lease_slots == 0 {
             return 0;
         }
         let Some(st) = state.vm_states.get(&self.entry.vm_id) else {
             return 0;
         };
-        if st.removed || st.tainted || self.entry.vm.is_tainted() || state.draining {
+        if st.removed
+            || st.tainted
+            || st.pending_resumes > 0
+            || self.entry.vm.is_tainted()
+            || state.draining
+        {
             return 0;
         }
         self.entry.vm_vcpus.saturating_sub(st.active_cpu_slots)
@@ -1633,9 +1682,11 @@ impl VmJobLease {
             self.cached_cpu_slots
                 .store(*lease_slots, Ordering::Release);
             let Some(st) = state.vm_states.get_mut(&self.entry.vm_id) else {
+                self.pool.pool_wake_notify.notify_waiters();
                 return;
             };
             st.active_cpu_slots = st.active_cpu_slots.saturating_sub(actual);
+            self.pool.pool_wake_notify.notify_waiters();
             !st.removed && !st.tainted
         };
         if should_sync {
@@ -1643,14 +1694,151 @@ impl VmJobLease {
         }
     }
 
+    pub async fn park_cpu_slots(&self) -> u32 {
+        let (parked, should_sync) = {
+            let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(lease_slots) = state.leases.get_mut(&self.lease_id) else {
+                self.cached_cpu_slots.store(0, Ordering::Release);
+                return 0;
+            };
+            let n = *lease_slots;
+            if n == 0 {
+                self.cached_cpu_slots.store(0, Ordering::Release);
+                return 0;
+            }
+            *lease_slots = 0;
+            self.cached_cpu_slots.store(0, Ordering::Release);
+            let should_sync = if let Some(st) = state.vm_states.get_mut(&self.entry.vm_id) {
+                st.active_cpu_slots = st.active_cpu_slots.saturating_sub(n);
+                !st.removed && !st.tainted
+            } else {
+                false
+            };
+            self.pool.pool_wake_notify.notify_waiters();
+            (n, should_sync)
+        };
+        if should_sync {
+            let _ = self.pool.sync_vm_cpu_max(&self.entry).await;
+        }
+        parked
+    }
+
+    pub async fn resume_cpu_slots(&self, target_slots: u32) -> u32 {
+        if target_slots == 0 {
+            return 0;
+        }
+
+        let mut guard = PendingResumeGuard {
+            pool: Arc::clone(&self.pool),
+            vm_id: self.entry.vm_id.clone(),
+            armed: false,
+        };
+
+        let granted = loop {
+            let notified = self.pool.pool_wake_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            enum ResumeStep {
+                Return(u32),
+                Wait,
+                Granted(u32),
+            }
+
+            let step = {
+                let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                let vm_tainted = self.entry.vm.is_tainted();
+                let invalid = !state.leases.contains_key(&self.lease_id)
+                    || state
+                        .vm_states
+                        .get(&self.entry.vm_id)
+                        .is_none_or(|st| st.removed || st.tainted || vm_tainted);
+                if invalid {
+                    guard.disarm_locked(&mut state);
+                    self.pool.pool_wake_notify.notify_waiters();
+                    ResumeStep::Return(0)
+                } else {
+                    let current_lease_slots = *state
+                        .leases
+                        .get(&self.lease_id)
+                        .expect("lease verified present above");
+                    if current_lease_slots > 0 {
+                        guard.disarm_locked(&mut state);
+                        self.pool.pool_wake_notify.notify_waiters();
+                        ResumeStep::Return(current_lease_slots)
+                    } else {
+                        let active_cpu_slots = state
+                            .vm_states
+                            .get(&self.entry.vm_id)
+                            .expect("vm_state verified present above")
+                            .active_cpu_slots;
+                        let avail = self.entry.vm_vcpus.saturating_sub(active_cpu_slots);
+                        if avail == 0 {
+                            guard.arm_locked(&mut state);
+                            ResumeStep::Wait
+                        } else {
+                            let granted = target_slots.min(avail).max(1);
+                            if let Some(lease_slots) = state.leases.get_mut(&self.lease_id) {
+                                *lease_slots = granted;
+                            }
+                            if let Some(st) = state.vm_states.get_mut(&self.entry.vm_id) {
+                                st.active_cpu_slots += granted;
+                            }
+                            self.cached_cpu_slots.store(granted, Ordering::Release);
+                            guard.disarm_locked(&mut state);
+                            self.pool.pool_wake_notify.notify_waiters();
+                            ResumeStep::Granted(granted)
+                        }
+                    }
+                }
+            };
+
+            match step {
+                ResumeStep::Return(n) => return n,
+                ResumeStep::Wait => notified.await,
+                ResumeStep::Granted(granted) => break granted,
+            }
+        };
+
+        let sync_res = self.pool.sync_vm_cpu_max(&self.entry).await;
+
+        let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        let vm_ok = sync_res.is_ok()
+            && !self.entry.vm.is_tainted()
+            && state
+                .vm_states
+                .get(&self.entry.vm_id)
+                .is_some_and(|st| !st.removed && !st.tainted);
+        // Check `state.leases.get_mut` FIRST so a concurrent `finish()` never double-decrements.
+        let Some(lease_slots) = state.leases.get_mut(&self.lease_id) else {
+            self.cached_cpu_slots.store(0, Ordering::Release);
+            self.pool.pool_wake_notify.notify_waiters();
+            return 0;
+        };
+        if vm_ok {
+            granted
+        } else {
+            *lease_slots = lease_slots.saturating_sub(granted);
+            self.cached_cpu_slots.store(0, Ordering::Release);
+            if let Some(st) = state.vm_states.get_mut(&self.entry.vm_id) {
+                st.active_cpu_slots = st.active_cpu_slots.saturating_sub(granted);
+            }
+            self.pool.pool_wake_notify.notify_waiters();
+            0
+        }
+    }
+
     pub async fn try_add_cpu_slots_and_raise_cpu_max(&self, delta: u32) -> bool {
         if delta == 0 {
             let state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
-            return state.leases.contains_key(&self.lease_id)
+            return state
+                .leases
+                .get(&self.lease_id)
+                .is_some_and(|&slots| slots > 0)
                 && state
                     .vm_states
                     .get(&self.entry.vm_id)
-                    .is_some_and(|st| !st.removed && !st.tainted)
+                    .is_some_and(|st| !st.removed && !st.tainted && st.pending_resumes == 0)
                 && !self.entry.vm.is_tainted()
                 && !state.draining;
         }
@@ -1660,14 +1848,18 @@ impl VmJobLease {
             if state.draining {
                 return false;
             }
-            if !state.leases.contains_key(&self.lease_id) {
+            if state
+                .leases
+                .get(&self.lease_id)
+                .is_none_or(|&slots| slots == 0)
+            {
                 return false;
             }
             let vm_tainted = self.entry.vm.is_tainted();
             let Some(st) = state.vm_states.get_mut(&self.entry.vm_id) else {
                 return false;
             };
-            if st.removed || st.tainted || vm_tainted {
+            if st.removed || st.tainted || st.pending_resumes > 0 || vm_tainted {
                 return false;
             }
             if st.active_cpu_slots.saturating_add(delta) > self.entry.vm_vcpus {
@@ -1721,6 +1913,7 @@ impl VmJobLease {
         let state = &mut *guard;
         let draining = state.draining;
         let lease_slots = state.leases.remove(&self.lease_id)?;
+        self.cached_cpu_slots.store(0, Ordering::Release);
         let Some(st) = state.vm_states.get_mut(&self.entry.vm_id) else {
             self.pool.pool_wake_notify.notify_waiters();
             return None;
@@ -2118,6 +2311,8 @@ mod tests {
                     supports_msvc_lld: false,
                     supports_ws_extra_files: false,
                     dtlto_clang_backends: Vec::new(),
+                    supports_dtlto_leader: false,
+                    supports_dtlto_peer: false,
                 },
                 vcpu_count: 8,
                 mem_size_mib: 4096,
@@ -2751,5 +2946,145 @@ mod tests {
         assert_ne!(next.vm_id(), orphaned_vm.vm_id());
         next.finish().await;
         pool.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn vm_job_lease_park_and_resume_allows_zero_slots_and_same_tenant_reuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, _tcs) = make_store_with_toolchains(tmp.path(), 1);
+
+        // 1. Park drops active_cpu_slots to 0 while active_jobs == 1 blocks eviction;
+        //    same-tenant peer acquires all vm_vcpus; pending_resumes gives priority over queued acquire_lease.
+        let mut cfg = test_pool_config();
+        cfg.vm_vcpus = 4;
+        cfg.max_warm_vms = 1;
+        cfg.max_total_vms = 1;
+        cfg.idle_ttl = Duration::from_millis(10);
+        let backend = MockVmBackend::new(Duration::ZERO);
+        let pool = MicroVmPool::new(cfg, backend.clone(), store.clone(), Arc::new(WarmTenantsTracker::new()));
+
+        let leader = pool.acquire_lease("tenant-a", None, 4).await.unwrap();
+        let vm_id = leader.vm_id().to_string();
+        let vm = backend.vm_by_id(&vm_id);
+        assert_eq!(leader.current_cpu_slots(), 4);
+
+        let parked = leader.park_cpu_slots().await;
+        assert_eq!(parked, 4);
+        assert_eq!(leader.current_cpu_slots(), 0);
+        // Idempotent second park returns 0.
+        assert_eq!(leader.park_cpu_slots().await, 0);
+        // While parked: boost headroom is 0 and boost fails.
+        assert_eq!(leader.available_boost_headroom(), 0);
+        assert!(!leader.try_add_cpu_slots_and_raise_cpu_max(1).await);
+        // sync_vm_cpu_max clamped cpu_max >= 1.
+        assert_eq!(vm.cpu_max_history().last().copied(), Some(1));
+
+        // Even past idle_ttl, active_jobs == 1 blocks sweep_once eviction.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        pool.sweep_once().await;
+        assert!(!vm.destroyed.load(Ordering::Acquire));
+        assert_eq!(pool.stats_snapshot().active_vms, 1);
+
+        // Same-tenant peer acquires all vm_vcpus (4) on that exact same warm VM.
+        let peer = pool.acquire_lease("tenant-a", None, 4).await.unwrap();
+        assert_eq!(peer.vm_id(), vm_id);
+        assert_eq!(peer.current_cpu_slots(), 4);
+        // While peer holds all 4 slots, boost headroom is 0.
+        assert_eq!(peer.available_boost_headroom(), 0);
+
+        // Leader begins waiting in resume_cpu_slots (sets pending_resumes = 1).
+        let leader_c = Arc::clone(&leader);
+        let resume_task = tokio::spawn(async move { leader_c.resume_cpu_slots(4).await });
+        // Give resume_task a moment to register pending_resumes = 1 and block on avail == 0.
+        for _ in 0..50 {
+            let pending = {
+                let st = pool.state.lock().unwrap();
+                st.vm_states.get(&vm_id).map(|s| s.pending_resumes).unwrap_or(0)
+            };
+            if pending == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            pool.state.lock().unwrap().vm_states.get(&vm_id).unwrap().pending_resumes,
+            1
+        );
+
+        // Queued same-tenant acquire_lease must NOT steal slots while pending_resumes > 0.
+        let pool_c = Arc::clone(&pool);
+        let queued_peer = tokio::spawn(async move { pool_c.acquire_lease("tenant-a", None, 4).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!queued_peer.is_finished());
+
+        // Release peer's slots -> resume_task MUST wake and claim all 4 slots ahead of queued_peer!
+        peer.finish().await;
+        let resumed = resume_task.await.unwrap();
+        assert_eq!(resumed, 4);
+        assert_eq!(leader.current_cpu_slots(), 4);
+        assert_eq!(
+            pool.state.lock().unwrap().vm_states.get(&vm_id).unwrap().pending_resumes,
+            0
+        );
+        // Duplicate resume while already holding slots returns current slots without double-adding.
+        assert_eq!(leader.resume_cpu_slots(4).await, 4);
+
+        // queued_peer is still blocked while leader holds 4 slots.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!queued_peer.is_finished());
+
+        // Park again and verify resume succeeds even while draining == true!
+        assert_eq!(leader.park_cpu_slots().await, 4);
+        pool.begin_drain().await;
+        // begin_drain wakes queued_peer with an error since pool is draining.
+        assert!(queued_peer.await.unwrap().is_err());
+        // Parked leader can STILL resume during draining!
+        assert_eq!(leader.resume_cpu_slots(2).await, 2);
+        assert_eq!(leader.current_cpu_slots(), 2);
+
+        // Park again and Drop while parked at 0 -> must not underflow and must destroy draining VM.
+        assert_eq!(leader.park_cpu_slots().await, 2);
+        drop(leader);
+        for _ in 0..50 {
+            if vm.destroyed.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(vm.destroyed.load(Ordering::Acquire));
+        pool.shutdown_all().await;
+
+        // 2. Cancel safety of resume_cpu_slots and taint immediate return 0.
+        let mut cfg2 = test_pool_config();
+        cfg2.vm_vcpus = 4;
+        let backend2 = MockVmBackend::new(Duration::ZERO);
+        let pool2 = MicroVmPool::new(cfg2, backend2.clone(), store, Arc::new(WarmTenantsTracker::new()));
+        let l1 = pool2.acquire_lease("tenant-b", None, 4).await.unwrap();
+        let vm2_id = l1.vm_id().to_string();
+        let vm2 = backend2.vm_by_id(&vm2_id);
+        assert_eq!(l1.park_cpu_slots().await, 4);
+        let l2 = pool2.acquire_lease("tenant-b", None, 4).await.unwrap();
+
+        // Cancel resume_cpu_slots mid-wait -> PendingResumeGuard cleans up pending_resumes.
+        {
+            let fut = l1.resume_cpu_slots(4);
+            tokio::pin!(fut);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(15), &mut fut)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            pool2.state.lock().unwrap().vm_states.get(&vm2_id).unwrap().pending_resumes,
+            0
+        );
+
+        // Taint VM -> resume_cpu_slots returns 0 immediately without hanging.
+        vm2.tainted.store(true, Ordering::Release);
+        assert_eq!(l1.resume_cpu_slots(4).await, 0);
+        l2.finish().await;
+        l1.finish().await;
+        pool2.shutdown_all().await;
     }
 }

@@ -18216,6 +18216,8 @@ mod tests {
             supports_msvc_lld: false,
             supports_ws_extra_files: true,
             dtlto_clang_backends: Vec::new(),
+            supports_dtlto_leader: false,
+            supports_dtlto_peer: false,
         };
         apply_guest_capabilities_to_toolchain(&mut kvm_tc, &guest_caps);
         assert!(kvm_tc.info.supports_bundled_rust_lld);

@@ -14,7 +14,7 @@ use crate::coordinator::validate::{
 use crate::guest_proto::{
     BitcodeCguJobDone, BitcodeCguObjectChunk, ClangJobDone, ClangObjectChunk,
     DEFAULT_GUEST_BLOB_CHUNK_BYTES, DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES, DataRequest, DataResponse,
-    GUEST_SCRATCH_MOUNT_DIR, GUEST_TOOLCHAIN_MOUNT_BASE, GUEST_TOOLCHAIN_SLOT_COUNT,
+    DtltoBackendJobDone, GUEST_SCRATCH_MOUNT_DIR, GUEST_TOOLCHAIN_MOUNT_BASE, GUEST_TOOLCHAIN_SLOT_COUNT,
     GuestListenAddr, GuestListener, GuestRustDriver, MAX_BITCODE_IN_MEMORY_BYTES,
     MAX_GUEST_ERROR_REASON_BYTES, MAX_PENDING_CHUNK_STREAMS, MAX_QUERY_BLOBS_PER_REQUEST,
     QueryPresentBlobsResponse, RunBitcodeCguInputChunk, RunBitcodeCguJobRequest,
@@ -233,6 +233,8 @@ async fn send_rustc_error(
             error_or_fallback_reason: truncate_error(reason),
             missing_native_libs: Vec::new(),
             duration_ms,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
         }),
     )
     .await;
@@ -1494,6 +1496,8 @@ async fn execute_rustc_job(
                     error_or_fallback_reason: String::new(),
                     missing_native_libs: Vec::new(),
                     duration_ms,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
                 }),
             )
             .await;
@@ -1512,6 +1516,8 @@ async fn execute_rustc_job(
                     error_or_fallback_reason: truncate_error(&reason),
                     missing_native_libs,
                     duration_ms,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
                 }),
             )
             .await;
@@ -2968,6 +2974,34 @@ async fn handle_data_connection(
                     &mut conn.pending_bitcode_inputs,
                     &conn.in_flight_cancels,
                     &resp_tx,
+                )
+                .await;
+            }
+            data_request::Payload::RustcSlotParkAck(_)
+            | data_request::Payload::RustcSlotResumeGrant(_)
+            | data_request::Payload::RustcDtltoRequestBlobs(_)
+            | data_request::Payload::RustcDtltoResultHeader(_)
+            | data_request::Payload::RustcDtltoResultChunk(_) => {
+                send_stream_error(
+                    &resp_tx,
+                    stream_id,
+                    "DTLTO Link Leader vsock frames are not yet implemented (Phase 3)",
+                )
+                .await;
+            }
+            data_request::Payload::RunDtltoBackendJob(_) => {
+                let _ = send_resp(
+                    &resp_tx,
+                    stream_id,
+                    data_response::Payload::DtltoBackendJobDone(DtltoBackendJobDone {
+                        ok: false,
+                        obj_digest: String::new(),
+                        obj_raw_size: 0,
+                        error: "RunDtltoBackendJob is not yet implemented (Phase 3)".to_string(),
+                        duration_ms: 0,
+                        oom_killed: false,
+                        oom_limit_bytes: 0,
+                    }),
                 )
                 .await;
             }
