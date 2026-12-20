@@ -11269,6 +11269,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         }
     }
 
@@ -13911,6 +13913,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let (linux_tx, mut linux_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -13995,6 +13999,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let (mac_tx, mut mac_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -14055,6 +14061,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         linux_tx
             .send(WorkerToCoordinator {
@@ -17636,6 +17644,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -17654,6 +17664,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
 
         let (x86_tx, mut x86_rx) = connect_mock_worker_opts(
@@ -18283,6 +18295,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -18301,6 +18315,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let glibc = Some(GlibcVersion {
             major: 2,
@@ -20745,6 +20761,7 @@ mod tests {
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
                 max_job_memory_bytes: 0,
+                dtlto_clang_backends: Vec::new(),
             })),
         })
         .await
@@ -21489,6 +21506,7 @@ mod tests {
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
+                    dtlto_clang_backends: Vec::new(),
                 })),
             })
             .await
@@ -21775,6 +21793,7 @@ mod tests {
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
+                    dtlto_clang_backends: Vec::new(),
                 })),
             })
             .await
@@ -23848,6 +23867,7 @@ mod tests {
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
+                    dtlto_clang_backends: Vec::new(),
                 })),
             })
             .await
@@ -24722,6 +24742,7 @@ mod tests {
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
+                    dtlto_clang_backends: Vec::new(),
                 },
             )),
         })
@@ -25007,6 +25028,7 @@ mod tests {
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
+                    dtlto_clang_backends: Vec::new(),
                 },
             )),
         })
@@ -25434,6 +25456,7 @@ mod tests {
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
+                    dtlto_clang_backends: Vec::new(),
                 },
             )),
         })

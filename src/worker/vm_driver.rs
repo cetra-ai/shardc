@@ -757,6 +757,8 @@ pub mod tests {
                 supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             },
             rustc_bin: bin_dir.join("rustc"),
             clippy_bin: None,
@@ -1153,6 +1155,7 @@ pub mod tests {
                                 supports_self_contained_linking: false,
                                 supports_msvc_lld: false,
                                 supports_ws_extra_files: false,
+                                dtlto_clang_backends: Vec::new(),
                             },
                         )),
                     }

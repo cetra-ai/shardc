@@ -1010,6 +1010,26 @@ pub fn args_have_lto_enabled(args: &[String]) -> bool {
     lto_enabled || linker_plugin_lto
 }
 
+/// Returns `true` when normalized rustc args enable `-C linker-plugin-lto`
+/// (bare, `yes`, `true`, `y`, `on`, or any non-off value), using last-flag-wins
+/// semantics and stopping at `--`.
+pub fn args_have_linker_plugin_lto(args: &[String]) -> bool {
+    let mut enabled = false;
+    scan_codegen_flags_until_dashdash(args, |flag| {
+        if let ScannedArg::Codegen("linker-plugin-lto", v) = flag {
+            enabled = v.is_none_or(|val| !is_off_value(val));
+        }
+    });
+    enabled
+}
+
+/// Returns `true` when the execute request is a `ClientVirtualSysroot` link
+/// with `-C linker-plugin-lto` enabled, requiring toolchain-bundled `rust-lld`.
+pub fn request_requires_bundled_rust_lld(req: &ExecuteRequest) -> bool {
+    req.link_mode == crate::proto::LinkMode::ClientVirtualSysroot as i32
+        && args_have_linker_plugin_lto(&req.normalized_args)
+}
+
 /// Returns `true` when normalized rustc args enable LTO, `linker-plugin-lto`, or
 /// an optimizing level (`-O` / `opt-level=2|3|s|z`) combined with `codegen-units=1`
 /// (using last-flag-wins semantics via `scan_codegen_flags_until_dashdash`).
@@ -3714,6 +3734,83 @@ mod tests {
         ])));
 
         assert!(!args_have_lto_enabled(&s(&["--", "-C", "lto=thin"])));
+    }
+
+    #[test]
+    fn args_have_linker_plugin_lto_handles_bare_bool_last_flag_wins_and_dashdash() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        assert!(!args_have_linker_plugin_lto(&s(&[])));
+        assert!(!args_have_linker_plugin_lto(&s(&["-C", "lto=thin"])));
+
+        for args in [
+            &["-C", "linker-plugin-lto"][..],
+            &["-Clinker-plugin-lto"][..],
+            &["-Clinker-plugin-lto=yes"][..],
+            &["--codegen=linker-plugin-lto=on"][..],
+            &["-C", "linker_plugin_lto=true"][..],
+            &["-C", "linker-plugin-lto=y"][..],
+        ] {
+            assert!(
+                args_have_linker_plugin_lto(&s(args)),
+                "expected true for {args:?}"
+            );
+        }
+
+        for args in [
+            &["-C", "linker-plugin-lto=off"][..],
+            &["-C", "linker-plugin-lto=no"][..],
+            &["-C", "linker-plugin-lto=false"][..],
+            &["-C", "linker-plugin-lto=n"][..],
+        ] {
+            assert!(
+                !args_have_linker_plugin_lto(&s(args)),
+                "expected false for {args:?}"
+            );
+        }
+
+        assert!(!args_have_linker_plugin_lto(&s(&[
+            "-C",
+            "linker-plugin-lto",
+            "-C",
+            "linker-plugin-lto=off"
+        ])));
+        assert!(args_have_linker_plugin_lto(&s(&[
+            "-C",
+            "linker-plugin-lto=off",
+            "-C",
+            "linker-plugin-lto=yes"
+        ])));
+        assert!(!args_have_linker_plugin_lto(&s(&[
+            "--",
+            "-C",
+            "linker-plugin-lto"
+        ])));
+    }
+
+    #[test]
+    fn request_requires_bundled_rust_lld_only_for_client_virtual_sysroot() {
+        let mut req = sample_request();
+        req.normalized_args = vec!["-C".to_string(), "linker-plugin-lto".to_string()];
+
+        req.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        assert!(request_requires_bundled_rust_lld(&req));
+
+        for link_mode in [
+            crate::proto::LinkMode::None,
+            crate::proto::LinkMode::WorkerNativeLibc,
+            crate::proto::LinkMode::SelfContained,
+        ] {
+            req.link_mode = link_mode as i32;
+            assert!(
+                !request_requires_bundled_rust_lld(&req),
+                "expected false for link_mode={link_mode:?}"
+            );
+        }
+
+        req.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        req.normalized_args = vec!["-C".to_string(), "lto=thin".to_string()];
+        assert!(!request_requires_bundled_rust_lld(&req));
     }
 
     #[test]

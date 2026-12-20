@@ -117,6 +117,8 @@ impl From<CachedToolchainInfo> for ToolchainInfo {
             supports_msvc_lld_linking: info.supports_msvc_lld_linking,
             clippy_supported: info.clippy_supported,
             rustdoc_supported: info.rustdoc_supported,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         }
     }
 }
@@ -1125,6 +1127,8 @@ mod tests {
                     supports_msvc_lld_linking: false,
                     clippy_supported: false,
                     rustdoc_supported: false,
+                    supports_bundled_rust_lld: false,
+                    supports_dtlto_leader: false,
                 },
                 rustc_bin: self.rustc_bin.clone(),
                 clippy_bin: None,

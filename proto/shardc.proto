@@ -25,6 +25,8 @@ message ToolchainInfo {
   bool clippy_supported = 14;
   bool rustdoc_supported = 15;
   bool supports_msvc_lld_linking = 16;
+  bool supports_bundled_rust_lld = 17;
+  bool supports_dtlto_leader = 18;
 }
 
 enum InputKind {
@@ -249,6 +251,11 @@ message ClangToolchainInfo {
   repeated ClangTargetCapability target_capabilities = 5;
 }
 
+message DtltoClangBackend {
+  uint32 llvm_major = 1;
+  repeated string supported_targets = 2;
+}
+
 message WorkerSummary {
   string worker_id = 1;
   uint32 cpu_cores = 2;
@@ -273,6 +280,7 @@ message WorkerSummary {
   bool supports_real_ws_manifest = 21;
   bool supports_self_contained_linking = 22;
   bool supports_ws_extra_files = 23;
+  repeated DtltoClangBackend dtlto_clang_backends = 24;
 }
 
 message ClusterStatus {
@@ -586,6 +594,7 @@ message WorkerRegister {
   bool supports_real_ws_manifest = 23;
   bool supports_self_contained_linking = 24;
   bool supports_ws_extra_files = 25;
+  repeated DtltoClangBackend dtlto_clang_backends = 26;
 }
 
 message WorkerHeartbeat {

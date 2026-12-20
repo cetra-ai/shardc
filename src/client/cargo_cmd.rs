@@ -2449,6 +2449,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let worker = |id: &str, max_jobs: u32, hosts: &[&str]| WorkerSummary {
             worker_id: id.to_string(),
@@ -2474,6 +2476,7 @@ mod tests {
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
+            dtlto_clang_backends: Vec::new(),
         };
 
         let status = ClusterStatus {
@@ -2670,6 +2673,8 @@ mod tests {
                 supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             }],
             glibc_version: None,
             speed_score: 1.0,
@@ -2689,6 +2694,7 @@ mod tests {
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
+            dtlto_clang_backends: Vec::new(),
         };
         let linux_only_worker = WorkerSummary {
             worker_id: "w-linux-only".to_string(),
@@ -2712,6 +2718,8 @@ mod tests {
                 supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             }],
             glibc_version: None,
             speed_score: 1.0,
@@ -2731,6 +2739,7 @@ mod tests {
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
+            dtlto_clang_backends: Vec::new(),
         };
         let status = ClusterStatus {
             workers: vec![linux_cross_worker, linux_only_worker],

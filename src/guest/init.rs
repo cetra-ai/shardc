@@ -661,6 +661,7 @@ mod linux_ops {
                 supports_self_contained_linking: true,
                 supports_msvc_lld,
                 supports_ws_extra_files: true,
+                dtlto_clang_backends: Vec::new(),
             })
         }
 
@@ -1371,6 +1372,7 @@ mod tests {
                 supports_self_contained_linking: false,
                 supports_msvc_lld: false,
                 supports_ws_extra_files: false,
+                dtlto_clang_backends: Vec::new(),
             })
         }
 

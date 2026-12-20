@@ -1250,6 +1250,8 @@ mod tests {
                     supports_msvc_lld_linking: false,
                     clippy_supported: true,
                     rustdoc_supported: true,
+                    supports_bundled_rust_lld: false,
+                    supports_dtlto_leader: false,
                 }],
                 glibc_version: None,
                 speed_score: 1.0,
@@ -1269,6 +1271,7 @@ mod tests {
                 supports_darwin_dsymutil: true,
                 supports_darwin_llvm_ar: true,
                 sandbox_mode: String::new(),
+                dtlto_clang_backends: Vec::new(),
             }],
             ..Default::default()
         };

@@ -224,6 +224,8 @@ pub struct GuestCapabilities {
     pub supports_msvc_lld: bool,
     #[prost(bool, tag = "14")]
     pub supports_ws_extra_files: bool,
+    #[prost(message, repeated, tag = "15")]
+    pub dtlto_clang_backends: Vec<crate::proto::DtltoClangBackend>,
 }
 
 // --- Data Port ---
@@ -1348,6 +1350,7 @@ mod tests {
                     supports_self_contained_linking: true,
                     supports_msvc_lld: true,
                     supports_ws_extra_files: true,
+                    dtlto_clang_backends: Vec::new(),
                 },
             )),
         };
@@ -1827,5 +1830,43 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn guest_capabilities_roundtrip_includes_dtlto_clang_backends() {
+        use prost::Message;
+
+        let caps = GuestCapabilities {
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            glibc_major: 2,
+            glibc_minor: 39,
+            has_glibc: true,
+            supports_native_linking: true,
+            clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
+            supports_gnu_lld: true,
+            supports_darwin_lld: false,
+            supports_real_ws_manifest: true,
+            supports_self_contained_linking: true,
+            supports_msvc_lld: false,
+            supports_ws_extra_files: true,
+            dtlto_clang_backends: vec![
+                crate::proto::DtltoClangBackend {
+                    llvm_major: 22,
+                    supported_targets: vec![
+                        "x86_64-unknown-linux-gnu".to_string(),
+                        "aarch64-unknown-linux-gnu".to_string(),
+                    ],
+                },
+                crate::proto::DtltoClangBackend {
+                    llvm_major: 23,
+                    supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                },
+            ],
+        };
+        let encoded = caps.encode_to_vec();
+        let decoded = GuestCapabilities::decode(encoded.as_slice()).unwrap();
+        assert_eq!(decoded, caps);
     }
 }

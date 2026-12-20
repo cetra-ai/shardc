@@ -823,6 +823,7 @@ mod tests {
                     supports_self_contained_linking: false,
                     supports_msvc_lld: false,
                     supports_ws_extra_files: false,
+                    dtlto_clang_backends: Vec::new(),
                 },
                 vcpu_count: 4,
                 mem_size_mib: 2048,

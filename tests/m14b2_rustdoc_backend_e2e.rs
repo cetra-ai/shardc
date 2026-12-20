@@ -755,6 +755,8 @@ fn sample_rustdoc_test_toolchain(commit_hash: &str, rustdoc_supported: bool) -> 
         supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     }
 }
 
@@ -802,6 +804,7 @@ async fn connect_mock_worker(
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             max_job_memory_bytes: 0,
+            dtlto_clang_backends: Vec::new(),
         })),
     })
     .await

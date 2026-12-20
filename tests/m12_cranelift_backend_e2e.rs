@@ -427,6 +427,8 @@ fn sample_nightly_toolchain(commit_hash: &str, cranelift_supported: bool) -> Too
         supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     }
 }
 

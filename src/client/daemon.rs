@@ -20225,6 +20225,8 @@ esac
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         worker_tx
             .send(WorkerToCoordinator {
@@ -20517,6 +20519,8 @@ esac
                     supports_msvc_lld_linking: false,
                     clippy_supported: false,
                     rustdoc_supported: false,
+                    supports_bundled_rust_lld: false,
+                    supports_dtlto_leader: false,
                 }],
                 glibc_version: None,
                 speed_score: 4.0,
@@ -20536,6 +20540,7 @@ esac
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
                 sandbox_mode: String::new(),
+                dtlto_clang_backends: Vec::new(),
             }],
             cluster_cores: 16,
             total_active_jobs: 0,
@@ -20587,6 +20592,7 @@ esac
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
+            dtlto_clang_backends: Vec::new(),
         });
         let snap2 = ClusterHostSnapshot::from_status(&with_unprobed);
         assert!(snap2.matches("aarch64-apple-darwin"));
@@ -20639,6 +20645,8 @@ esac
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let x86_tc = ToolchainInfo {
             rustc_release: req_pure.rustc_release.clone(),
@@ -20657,6 +20665,8 @@ esac
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
 
         let status = ClusterStatus {
@@ -20688,6 +20698,7 @@ esac
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
+                    dtlto_clang_backends: Vec::new(),
                 },
                 WorkerSummary {
                     worker_id: "x86".to_string(),
@@ -20716,6 +20727,7 @@ esac
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
+                    dtlto_clang_backends: Vec::new(),
                 },
             ],
             cluster_cores: 16,
@@ -20825,6 +20837,8 @@ esac
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let make_worker = |id: &str, speed: f64, cranelift_supported: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -20850,6 +20864,7 @@ esac
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
+            dtlto_clang_backends: Vec::new(),
         };
 
         let status_both = ClusterStatus {
@@ -23289,6 +23304,7 @@ esac
                         supports_darwin_dsymutil: false,
                         supports_darwin_llvm_ar: false,
                         sandbox_mode: String::new(),
+                        dtlto_clang_backends: Vec::new(),
                     }],
                     cluster_cores: 8,
                     total_active_jobs: 0,
@@ -25974,6 +25990,7 @@ esac
                         supports_darwin_dsymutil: false,
                         supports_darwin_llvm_ar: false,
                         sandbox_mode: String::new(),
+                        dtlto_clang_backends: Vec::new(),
                     }],
                     cluster_cores: 8,
                     total_active_jobs: 0,
@@ -26427,6 +26444,8 @@ esac
                 supports_msvc_lld_linking: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             }
         }
 
@@ -26487,6 +26506,7 @@ esac
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
                 sandbox_mode: String::new(),
+                dtlto_clang_backends: Vec::new(),
             }],
             cluster_cores: 8,
             total_active_jobs: 0,
@@ -26559,6 +26579,7 @@ esac
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
+                    dtlto_clang_backends: Vec::new(),
                 },
                 WorkerSummary {
                     worker_id: "w-native-new".to_string(),
@@ -26587,6 +26608,7 @@ esac
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
+                    dtlto_clang_backends: Vec::new(),
                 },
                 WorkerSummary {
                     worker_id: "w-native-mid-lld".to_string(),
@@ -26615,6 +26637,7 @@ esac
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
+                    dtlto_clang_backends: Vec::new(),
                 },
             ],
             cluster_cores: 20,
@@ -26860,6 +26883,8 @@ esac
             supports_msvc_lld_linking: false,
             clippy_supported,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
 
         let make_worker = |id: &str, speed: f64, auto_install: bool, clippy_supported: bool| WorkerSummary {
@@ -26886,6 +26911,7 @@ esac
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
+            dtlto_clang_backends: Vec::new(),
         };
 
         let no_clippy_status = ClusterStatus {
@@ -26994,6 +27020,8 @@ esac
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
 
         let make_worker = |id: &str, speed: f64, auto_install: bool, rustdoc_supported: bool| {
@@ -27024,6 +27052,7 @@ esac
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
                 sandbox_mode: String::new(),
+                dtlto_clang_backends: Vec::new(),
             }
         };
 
@@ -28775,6 +28804,8 @@ esac
                             supports_msvc_lld_linking: false,
                             clippy_supported: false,
                             rustdoc_supported: false,
+                            supports_bundled_rust_lld: false,
+                            supports_dtlto_leader: false,
                         }],
                         glibc_version: Some(GlibcVersion {
                             major: 2,
@@ -28797,6 +28828,7 @@ esac
                         supports_darwin_dsymutil: false,
                         supports_darwin_llvm_ar: false,
                         sandbox_mode: String::new(),
+                        dtlto_clang_backends: Vec::new(),
                     }],
                     cluster_cores: 16,
                     total_active_jobs: 0,
@@ -29070,6 +29102,8 @@ esac
                             supports_msvc_lld_linking: false,
                             clippy_supported: false,
                             rustdoc_supported: false,
+                            supports_bundled_rust_lld: false,
+                            supports_dtlto_leader: false,
                         }],
                         glibc_version: Some(GlibcVersion {
                             major: 2,
@@ -29092,6 +29126,7 @@ esac
                         supports_darwin_dsymutil: false,
                         supports_darwin_llvm_ar: false,
                         sandbox_mode: String::new(),
+                        dtlto_clang_backends: Vec::new(),
                     }],
                     cluster_cores: 16,
                     total_active_jobs: 0,
@@ -29375,6 +29410,8 @@ esac
                     supports_msvc_lld_linking: false,
                     clippy_supported: false,
                     rustdoc_supported: false,
+                    supports_bundled_rust_lld: false,
+                    supports_dtlto_leader: false,
                 };
                 let make_w = |id: &str, host: &str, minor: u32| WorkerSummary {
                     worker_id: id.to_string(),
@@ -29400,6 +29437,7 @@ esac
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
+                    dtlto_clang_backends: Vec::new(),
                 };
                 Ok(tonic::Response::new(ClusterStatus {
                     workers: vec![
@@ -36168,6 +36206,8 @@ esac
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let make_worker = |id: &str, speed: f64, supports_manifest_dir_mount: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -36193,6 +36233,7 @@ esac
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
+            dtlto_clang_backends: Vec::new(),
         };
 
         let no_mount_status = ClusterStatus {
@@ -36260,6 +36301,8 @@ esac
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let make_worker = |id: &str, speed: f64, supports_out_dir_mount: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -36285,6 +36328,7 @@ esac
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
+            dtlto_clang_backends: Vec::new(),
         };
 
         let no_mount_status = ClusterStatus {
@@ -36352,6 +36396,8 @@ esac
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let make_worker = |id: &str, speed: f64, supports_workspace_layout: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -36377,6 +36423,7 @@ esac
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
+            dtlto_clang_backends: Vec::new(),
         };
 
         let no_ws_status = ClusterStatus {
@@ -36444,6 +36491,8 @@ esac
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let make_worker =
             |id: &str, speed: f64, supports_workspace_layout: bool, supports_ws_manifest: bool| {
@@ -36471,6 +36520,7 @@ esac
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
+                    dtlto_clang_backends: Vec::new(),
                 }
             };
 
@@ -36549,6 +36599,8 @@ esac
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let make_worker =
             |id: &str, speed: f64, supports_workspace_layout: bool, supports_ws_extra_files: bool| {
@@ -36576,6 +36628,7 @@ esac
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
+                    dtlto_clang_backends: Vec::new(),
                 }
             };
 
@@ -36658,6 +36711,8 @@ esac
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let make_worker = |id: &str,
                            speed: f64,
@@ -36688,6 +36743,7 @@ esac
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
                 sandbox_mode: String::new(),
+                dtlto_clang_backends: Vec::new(),
             }
         };
 
@@ -36774,6 +36830,8 @@ esac
                 cranelift_supported: false,
                 clippy_supported: false,
                 rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
             }
         }
 
@@ -36803,6 +36861,7 @@ esac
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
+                    dtlto_clang_backends: Vec::new(),
                 }
             };
 
@@ -37051,6 +37110,8 @@ esac
             cranelift_supported: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
 
         let make_worker =
@@ -37079,6 +37140,7 @@ esac
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
+                    dtlto_clang_backends: Vec::new(),
                 }
             };
 
@@ -37354,6 +37416,8 @@ esac
                     supports_msvc_lld_linking: false,
                     clippy_supported: false,
                     rustdoc_supported: false,
+                    supports_bundled_rust_lld: false,
+                    supports_dtlto_leader: false,
                 };
                 let make_w = |id: &str, host: &str, minor: u32, darwin_lld: bool| WorkerSummary {
                     worker_id: id.to_string(),
@@ -37379,6 +37443,7 @@ esac
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
+                    dtlto_clang_backends: Vec::new(),
                 };
                 Ok(tonic::Response::new(ClusterStatus {
                     workers: vec![
@@ -43280,6 +43345,8 @@ esac
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let make_worker = |id: &str, speed: f64, supports_self_contained_linking: bool| {
             WorkerSummary {
@@ -43306,6 +43373,7 @@ esac
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
                 sandbox_mode: String::new(),
+                dtlto_clang_backends: Vec::new(),
             }
         };
 

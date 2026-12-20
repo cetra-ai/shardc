@@ -541,6 +541,8 @@ fn sample_toolchain() -> ToolchainInfo {
         supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     }
 }
 

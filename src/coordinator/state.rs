@@ -4710,6 +4710,7 @@ impl CoordinatorState {
                     supports_darwin_dsymutil: w.supports_darwin_dsymutil,
                     supports_darwin_llvm_ar: w.supports_darwin_llvm_ar,
                     sandbox_mode: w.sandbox_mode.clone(),
+                    dtlto_clang_backends: Vec::new(),
                 });
             }
             workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -4841,6 +4842,8 @@ impl CoordinatorState {
                             cranelift_supported: self.cranelift_supported,
                             clippy_supported: self.clippy_supported,
                             rustdoc_supported: self.rustdoc_supported,
+                            supports_bundled_rust_lld: false,
+                            supports_dtlto_leader: false,
                         }
                     }
                 }
@@ -5038,6 +5041,7 @@ impl CoordinatorState {
                         supports_darwin_dsymutil,
                         supports_darwin_llvm_ar,
                         sandbox_mode: String::new(),
+                        dtlto_clang_backends: Vec::new(),
                     });
                 }
 
@@ -8675,6 +8679,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         }
     }
 
@@ -9725,6 +9731,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -9743,6 +9751,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
 
         let mut req = sharding_request();
@@ -10364,6 +10374,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let exact_no_pf = ToolchainInfo {
             host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -10719,6 +10731,7 @@ mod tests {
                 supports_real_ws_manifest: false,
                 supports_self_contained_linking: false,
                 supports_ws_extra_files: false,
+                dtlto_clang_backends: Vec::new(),
             }
         };
 
@@ -11273,6 +11286,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
 
         let register = |principal: &AuthPrincipal,
@@ -11538,6 +11553,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
 
         let register = |id: &str, sandbox_mode: &str| {
@@ -12265,6 +12282,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let register_worker_tc =
             |worker_id: &str, speed: f64, auto_install: bool, tc: ToolchainInfo| {
@@ -12460,6 +12479,7 @@ mod tests {
                 supports_real_ws_manifest: false,
                 supports_self_contained_linking: false,
                 supports_ws_extra_files: false,
+                dtlto_clang_backends: Vec::new(),
             }
         };
 
@@ -13532,6 +13552,8 @@ mod tests {
             cranelift_supported: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let darwin_capable_tc = ToolchainInfo {
             supports_darwin_lld_linking: true,
@@ -13780,6 +13802,7 @@ mod tests {
                         supports_real_ws_manifest: false,
                         supports_self_contained_linking: false,
                         supports_ws_extra_files: false,
+                        dtlto_clang_backends: Vec::new(),
                     },
                     tx,
                     sd_tx,
@@ -14019,6 +14042,7 @@ mod tests {
                     supports_real_ws_manifest: false,
                     supports_self_contained_linking: false,
                     supports_ws_extra_files: false,
+                    dtlto_clang_backends: Vec::new(),
                 },
                 tx,
                 sd_tx,
@@ -14099,6 +14123,8 @@ mod tests {
             cranelift_supported: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
 
         let register = |id: &str, dsymutil: bool, llvm_ar: bool| {
@@ -14135,6 +14161,7 @@ mod tests {
                         supports_real_ws_manifest: false,
                         supports_self_contained_linking: false,
                         supports_ws_extra_files: false,
+                        dtlto_clang_backends: Vec::new(),
                     },
                     tx,
                     sd_tx,
@@ -14296,6 +14323,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let clang = ClangToolchainInfo {
             clang_version: "19.1.7".to_string(),
@@ -14494,6 +14523,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
 
         let reg = |id: &str| {
@@ -15371,6 +15402,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let reg_worker = |id: &str| {
             let (tx, rx) = mpsc::channel(16);
@@ -16659,6 +16692,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
 
         let register_w =
@@ -16907,6 +16942,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
 
         let register_w = |st: &CoordinatorState,
@@ -17178,6 +17215,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let worker_principal = AuthPrincipal::Worker {
             token_id: "tok_w".to_string(),
@@ -19420,6 +19459,8 @@ mod tests {
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
 
         let mut req = sharding_request();
@@ -19668,6 +19709,8 @@ mod tests {
             cranelift_supported: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let worker_token = AuthPrincipal::Worker {
             token_id: "tok_w".to_string(),
@@ -19741,6 +19784,7 @@ mod tests {
                         supports_real_ws_manifest: false,
                         supports_self_contained_linking: false,
                         supports_ws_extra_files: false,
+                        dtlto_clang_backends: Vec::new(),
                     },
                     tx,
                     sd_tx,
@@ -19800,6 +19844,8 @@ mod tests {
             cranelift_supported: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
         let msvc_capable_tc = ToolchainInfo {
             supports_msvc_lld_linking: true,

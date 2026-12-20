@@ -415,6 +415,8 @@ fn sample_toolchain(commit_hash: &str) -> ToolchainInfo {
         supports_msvc_lld_linking: false,
         clippy_supported: false,
         rustdoc_supported: false,
+        supports_bundled_rust_lld: false,
+        supports_dtlto_leader: false,
     }
 }
 
@@ -511,6 +513,7 @@ async fn connect_mock_worker(
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             max_job_memory_bytes: 0,
+            dtlto_clang_backends: Vec::new(),
         })),
     })
     .await
@@ -2877,6 +2880,7 @@ async fn coordinator_oom_retries_on_higher_memory_worker_with_min_memory_bytes_a
                     supports_darwin_dsymutil: false,
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes,
+                    dtlto_clang_backends: Vec::new(),
                 })),
             })
             .await
@@ -3110,6 +3114,7 @@ async fn client_falls_back_locally_when_all_workers_oom() {
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,
             max_job_memory_bytes: 3584 * 1024 * 1024,
+            dtlto_clang_backends: Vec::new(),
         })),
     })
     .await
@@ -3274,6 +3279,7 @@ async fn high_memory_lto_compile_soft_prefers_large_worker_and_sets_8gib_attempt
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
                 max_job_memory_bytes,
+                dtlto_clang_backends: Vec::new(),
             })),
         })
         .await
@@ -3502,6 +3508,7 @@ async fn bitcode_shard0_attempt0_floor_and_sharded_oom_retry_e2e() {
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
                 max_job_memory_bytes,
+                dtlto_clang_backends: Vec::new(),
             })),
         })
         .await

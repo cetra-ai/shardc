@@ -3551,6 +3551,8 @@ HOST_CC = "musl-gcc"
             supports_msvc_lld_linking: false,
             clippy_supported: false,
             rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
 
         let mk_worker = |id: &str,
@@ -3591,6 +3593,7 @@ HOST_CC = "musl-gcc"
             supports_darwin_dsymutil: dsymutil,
             supports_darwin_llvm_ar: true,
             sandbox_mode: String::new(),
+            dtlto_clang_backends: Vec::new(),
         };
 
         let full_status = ClusterStatus {
@@ -3684,6 +3687,8 @@ HOST_CC = "musl-gcc"
             supports_msvc_lld_linking: false,
             clippy_supported,
             rustdoc_supported,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
         };
 
         let mk_worker =
@@ -3711,6 +3716,7 @@ HOST_CC = "musl-gcc"
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
                 sandbox_mode: String::new(),
+                dtlto_clang_backends: Vec::new(),
             };
 
         let status_ready = ClusterStatus {

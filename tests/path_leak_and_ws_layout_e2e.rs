@@ -1508,6 +1508,7 @@ pub fn leaked_dir() -> &'static str {
                 supports_darwin_llvm_ar: false,
                 supports_out_dir_mount: true,
                 max_job_memory_bytes: 0,
+                dtlto_clang_backends: Vec::new(),
             })),
         })
         .await
@@ -2187,6 +2188,7 @@ fn main() {
                 supports_darwin_llvm_ar: false,
                 supports_out_dir_mount: true,
                 max_job_memory_bytes: 0,
+                dtlto_clang_backends: Vec::new(),
             })),
         })
         .await
