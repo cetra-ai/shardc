@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,15 +9,18 @@ use crate::client::sysroot::{
     SysrootFlavor, parse_sysroot_metadata_bytes, validate_sysroot_flavor_matches_target,
 };
 use crate::guest_proto::{
-    GuestRustDriver, RunBitcodeCguJobRequest, RunClangJobRequest, RunRustcJobRequest,
+    GuestRustDriver, RunBitcodeCguJobRequest, RunClangJobRequest, RunDtltoBackendJobRequest,
+    RunRustcJobRequest,
 };
 use crate::proto::{BitcodeShardSpec, EnvVar, GlibcVersion, InputFile, InputKind, LinkMode};
 use crate::tree_bundle::{MAX_TREE_BUNDLE_EXTRACT_BYTES, TreeEntryKind, decode_tree_bundle};
-use crate::worker::bwrap::ClangCompileOutcome;
+use crate::worker::bwrap::{BwrapDtltoError, BwrapDtltoOutput, ClangCompileOutcome};
 use crate::worker::executor::{
     ExecutionOutcome, OutputUploader, PipelinedMetadataEmit, SlotControlMsg,
 };
-use crate::worker::guest_client::{HostGuestSlotBridge, RunRustcGuestHooks, StageInputsError};
+use crate::worker::guest_client::{
+    HostGuestDtltoBridge, HostGuestSlotBridge, RunRustcGuestHooks, StageInputsError,
+};
 use crate::worker::guest_verify::{
     GuestProtocolViolation, HostRustcVerifySpec, VerifiedBitcodeObject,
 };
@@ -140,6 +144,96 @@ impl HostGuestSlotBridge for KvmSlotBridge {
         }
 
         granted
+    }
+
+    async fn on_park_dtlto(&self, _job_id: &str) -> bool {
+        {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.active {
+                return false;
+            }
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .slot_control_tx
+            .send(SlotControlMsg::ParkDtlto { reply_tx })
+            .is_err()
+        {
+            return false;
+        }
+        if !matches!(reply_rx.await, Ok(true)) {
+            return false;
+        }
+        {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.active {
+                return false;
+            }
+        }
+        self.lease.park_cpu_slots().await;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active {
+            st.held_slots = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn on_resume_dtlto(&self, _job_id: &str, desired_extra_slots: u32) -> u32 {
+        {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.active {
+                return 0;
+            }
+        }
+        let desired_extra = desired_extra_slots.min(self.lease.vm_vcpus().saturating_sub(1));
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .slot_control_tx
+            .send(SlotControlMsg::ResumeDtlto {
+                desired_extra,
+                reply_tx,
+            })
+            .is_err()
+        {
+            return 0;
+        }
+        let granted = match reply_rx.await {
+            Ok(g) if g > 0 => g,
+            _ => return 0,
+        };
+        {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.active {
+                let _ = self.slot_control_tx.send(SlotControlMsg::Release(granted));
+                return 0;
+            }
+        }
+        let vm_granted = self.lease.resume_cpu_slots(granted).await;
+        if vm_granted < granted {
+            let _ = self
+                .slot_control_tx
+                .send(SlotControlMsg::Release(granted - vm_granted));
+        }
+        if vm_granted == 0 {
+            return 0;
+        }
+        let still_active = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.active {
+                st.held_slots = vm_granted;
+                true
+            } else {
+                false
+            }
+        };
+        if !still_active {
+            self.lease.release_cpu_slots(vm_granted).await;
+            let _ = self.slot_control_tx.send(SlotControlMsg::Release(vm_granted));
+            return 0;
+        }
+        vm_granted
     }
 }
 
@@ -285,6 +379,10 @@ pub struct KvmRustcJobParams {
     pub slot_control_tx: Option<mpsc::UnboundedSender<SlotControlMsg>>,
     pub timeout: Duration,
     pub real_ws_manifest_root: String,
+    pub thinlto_mode: i32,
+    pub dtlto_enabled: bool,
+    pub dtlto_llvm_major: u32,
+    pub dtlto_bridge: Option<Arc<dyn HostGuestDtltoBridge>>,
 }
 
 pub struct KvmClangJobParams {
@@ -472,9 +570,9 @@ pub async fn execute_rustc_job_in_vm(
         bitcode_shard_spec: params.bitcode_shard_spec,
         min_memory_bytes: params.min_memory_bytes,
         real_ws_manifest_root: params.real_ws_manifest_root,
-        thinlto_mode: 0,
-        dtlto_enabled: false,
-        dtlto_llvm_major: 0,
+        thinlto_mode: params.thinlto_mode,
+        dtlto_enabled: params.dtlto_enabled,
+        dtlto_llvm_major: params.dtlto_llvm_major,
     };
 
     let bridge = params
@@ -491,6 +589,7 @@ pub async fn execute_rustc_job_in_vm(
         slot_bridge: bridge
             .as_ref()
             .map(|b| Arc::clone(b) as Arc<dyn HostGuestSlotBridge>),
+        dtlto_bridge: params.dtlto_bridge,
     };
 
     let res = lease
@@ -649,6 +748,135 @@ pub async fn execute_bitcode_cgu_in_vm(
                 &v,
                 cgroup,
             ))
+        }
+    }
+}
+
+pub struct KvmDtltoBackendJobParams {
+    pub task: crate::proto::ThinLtoBackendTask,
+    pub tenant_id: String,
+    pub host_cas: Arc<CasStore>,
+    pub input_pins: Vec<PinGuard>,
+    pub timeout: Duration,
+}
+
+pub async fn execute_dtlto_backend_in_vm(
+    pool: &Arc<MicroVmPool>,
+    mut params: KvmDtltoBackendJobParams,
+    cancel: oneshot::Receiver<()>,
+) -> Result<BwrapDtltoOutput, BwrapDtltoError> {
+    let mut cancel_opt = Some(cancel);
+    let lease = tokio::select! {
+        biased;
+        _ = wait_cancel(&mut cancel_opt) => {
+            drop(std::mem::take(&mut params.input_pins));
+            return Err(BwrapDtltoError::Cancelled);
+        }
+        res = pool.acquire_lease(&params.tenant_id, None, 1) => match res {
+            Ok(lease) => lease,
+            Err(e) => {
+                drop(std::mem::take(&mut params.input_pins));
+                return Err(BwrapDtltoError::Failed(
+                    e.context("failed acquiring microVM lease for DTLTO backend"),
+                ));
+            }
+        }
+    };
+
+    let mut unique_digests = BTreeSet::new();
+    unique_digests.insert(params.task.primary_bc_digest.clone());
+    unique_digests.insert(params.task.index_bc_digest.clone());
+    for imp in &params.task.imports {
+        unique_digests.insert(imp.digest.clone());
+    }
+    let manifest: Vec<InputFile> = unique_digests
+        .into_iter()
+        .map(|digest| InputFile {
+            canonical_path: String::new(),
+            digest,
+            is_executable: false,
+            kind: InputKind::Regular as i32,
+            symlink_target: String::new(),
+        })
+        .collect();
+
+    let data_client = lease.data_client();
+    let stage_res = tokio::select! {
+        biased;
+        _ = wait_cancel(&mut cancel_opt) => {
+            drop(std::mem::take(&mut params.input_pins));
+            lease.finish().await;
+            return Err(BwrapDtltoError::Cancelled);
+        }
+        res = data_client.stage_missing_inputs(&manifest, &params.host_cas, params.timeout) => res,
+    };
+    drop(std::mem::take(&mut params.input_pins));
+
+    match stage_res {
+        Ok(_stats) => {}
+        Err(StageInputsError::HostCas(e)) => {
+            lease.finish().await;
+            return Err(BwrapDtltoError::Failed(
+                e.context("host CAS staging error for DTLTO backend"),
+            ));
+        }
+        Err(StageInputsError::Guest(v)) => {
+            let cgroup = lease.mark_tainted_and_probe_oom().await;
+            lease.finish().await;
+            let oom_killed = cgroup.as_ref().is_some_and(|st| st.oom_killed);
+            let msg = format_guest_violation("DTLTO input staging", &v, cgroup);
+            if oom_killed {
+                return Err(BwrapDtltoError::OomKilled {
+                    limit_bytes: 0,
+                    stderr: msg,
+                });
+            }
+            return Err(BwrapDtltoError::Failed(anyhow::anyhow!("{msg}")));
+        }
+    }
+
+    let req = RunDtltoBackendJobRequest {
+        task_id: params.task.task_id,
+        batch_id: params.task.batch_id,
+        parent_job_id: params.task.parent_job_id,
+        llvm_major: params.task.llvm_major,
+        target_triple: params.task.target_triple,
+        common_backend_args: params.task.common_backend_args,
+        primary_bc_name: params.task.primary_bc_name,
+        primary_bc_digest: params.task.primary_bc_digest,
+        index_bc_name: params.task.index_bc_name,
+        index_bc_digest: params.task.index_bc_digest,
+        imports: params.task.imports,
+        min_memory_bytes: params.task.min_memory_bytes,
+        timeout_secs: params.timeout.as_secs().max(1),
+    };
+
+    let res = data_client
+        .run_dtlto_backend_job(
+            req,
+            params.timeout,
+            cancel_opt.unwrap_or_else(|| oneshot::channel().1),
+        )
+        .await;
+
+    match res {
+        Ok(outcome) => {
+            lease.finish().await;
+            outcome
+        }
+        Err(violation) => {
+            let cgroup = lease.mark_tainted_and_probe_oom().await;
+            lease.finish().await;
+            let oom_killed = cgroup.as_ref().is_some_and(|st| st.oom_killed);
+            let msg = format_guest_violation("DTLTO backend execution", &violation, cgroup);
+            if oom_killed {
+                Err(BwrapDtltoError::OomKilled {
+                    limit_bytes: 0,
+                    stderr: msg,
+                })
+            } else {
+                Err(BwrapDtltoError::Failed(anyhow::anyhow!("{msg}")))
+            }
         }
     }
 }
@@ -1336,6 +1564,10 @@ mod tests {
                 slot_control_tx: None,
                 timeout: Duration::from_secs(5),
                 real_ws_manifest_root: String::new(),
+                thinlto_mode: 0,
+                dtlto_enabled: false,
+                dtlto_llvm_major: 0,
+                dtlto_bridge: None,
             },
             cancel_rx,
         )
@@ -1375,6 +1607,10 @@ mod tests {
                 slot_control_tx: None,
                 timeout: Duration::from_secs(5),
                 real_ws_manifest_root: String::new(),
+                thinlto_mode: 0,
+                dtlto_enabled: false,
+                dtlto_llvm_major: 0,
+                dtlto_bridge: None,
             },
             rx_r,
         )

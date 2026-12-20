@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use prost::Message as _;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
@@ -12,35 +14,40 @@ use crate::cas::{CasBlobKey, CasStore};
 use crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES;
 use crate::guest_proto::{
     BlobKeySpec, CancelStreamRequest, ControlRequest, ControlResponse, DataRequest, DataResponse,
-    DEFAULT_GUEST_BLOB_CHUNK_BYTES, DropCachesAck, DropCachesRequest, FrameError,
-    GUEST_CANCEL_GRACE, GuestCapabilities, GuestStream, MAX_GUEST_ERROR_REASON_BYTES,
+    DEFAULT_GUEST_BLOB_CHUNK_BYTES, DropCachesAck, DropCachesRequest, DtltoBackendJobDone,
+    FrameError, GUEST_CANCEL_GRACE, GuestCapabilities, GuestStream, MAX_GUEST_ERROR_REASON_BYTES,
     MAX_QUERY_BLOBS_PER_REQUEST, MAX_SLOT_BOOST_REQUESTS_PER_JOB, MountToolchainAck,
     MountToolchainRequest, ProbeCapabilitiesRequest, QueryPresentBlobsRequest, ResetCheckAck,
     ResetCheckRequest, RunBitcodeCguInputChunk, RunBitcodeCguJobRequest, RunClangInputChunk,
-    RunClangJobRequest, RunRustcJobRequest, RustcBitcodeCguResultHeader,
-    RustcBitcodeResultsClosed, RustcOutcomeKind, RustcSlotBoostGrant, StageBlobChunk,
-    StageBlobHeader, UnmountToolchainAck, UnmountToolchainRequest, control_request,
-    control_response, data_request, data_response, firecracker_vsock_connect_handshake, read_frame,
-    write_frame,
+    RunClangJobRequest, RunDtltoBackendJobRequest, RunRustcJobRequest, RustcBitcodeCguResultHeader,
+    RustcBitcodeResultsClosed, RustcDtltoResultChunk, RustcDtltoResultHeader, RustcOutcomeKind,
+    RustcSlotBoostGrant, RustcSlotParkAck, RustcSlotResumeGrant, StageBlobChunk, StageBlobHeader,
+    UnmountToolchainAck, UnmountToolchainRequest, control_request, control_response, data_request,
+    data_response, firecracker_vsock_connect_handshake, read_frame, write_frame,
 };
-use crate::proto::{InputFile, InputKind, LinkMode, MAX_INLINE_OUTPUT_FILE_BYTES};
+use crate::proto::{
+    EMPTY_BLAKE3_HEX, InputFile, InputKind, LinkMode, MAX_INLINE_OUTPUT_FILE_BYTES,
+};
 use crate::worker::bitcode::{MAX_BITCODE_INPUT_BYTES, MAX_BITCODE_OBJECT_BYTES};
-use crate::worker::bwrap::ClangCompileOutcome;
+use crate::worker::bwrap::{BwrapDtltoError, BwrapDtltoOutput, ClangCompileOutcome};
 use crate::worker::clang::MAX_C_OBJECT_STDIO_BYTES;
 use crate::worker::executor::{
-    ExecutionOutcome, MAX_CONCURRENT_BITCODE_CGU_READS, OutputUploadEntry, OutputUploadPayload,
-    OutputUploader, PipelinedMetadataEmit,
+    ConfinedHostFile, ExecutionOutcome, MAX_CONCURRENT_BITCODE_CGU_READS, OutputUploadEntry,
+    OutputUploadPayload, OutputUploader, PipelinedMetadataEmit,
 };
 use crate::worker::guest_verify::{
     GuestProtocolViolation, HostOutputBlobReceiver, HostRustcVerifySpec, VerifiedBitcodeEmit,
     VerifiedBitcodeObject, VerifiedBitcodePayload, VerifiedPipelinedMetadata,
-    verify_guest_bitcode_outcome, verify_guest_clang_outcome,
+    verify_guest_bitcode_outcome, verify_guest_clang_outcome, verify_guest_dtlto_backend_outcome,
 };
 
 const WRITER_QUEUE_CAPACITY: usize = 128;
 const STREAM_QUEUE_CAPACITY: usize = 64;
 const MAX_GUEST_DTLTO_CLANG_BACKENDS: usize = 32;
 const MAX_GUEST_DTLTO_CLANG_TARGETS: usize = 128;
+const MAX_DTLTO_BATCHES_PER_JOB: usize = 8;
+const MAX_DTLTO_BATCH_UPLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+const MAX_DTLTO_PARK_RESUME_CYCLES: u32 = 16;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StageStats {
@@ -94,6 +101,56 @@ async fn recv_cancel(cancel: oneshot::Receiver<()>) {
 pub trait HostGuestSlotBridge: Send + Sync {
     async fn on_slots_released(&self, job_id: &str, released_slots: u32);
     async fn request_link_boost(&self, job_id: &str, desired_extra_slots: u32) -> u32;
+    async fn on_park_dtlto(&self, _job_id: &str) -> bool {
+        false
+    }
+    async fn on_resume_dtlto(&self, _job_id: &str, _desired_extra_slots: u32) -> u32 {
+        0
+    }
+}
+
+pub struct HostResolvedDtltoResult {
+    pub batch_id: String,
+    pub job_index: u32,
+    pub compile_locally: bool,
+    pub obj_digest: String,
+    pub obj_bytes: Vec<u8>,
+    pub error: String,
+    pub from_cache: bool,
+}
+
+#[async_trait::async_trait]
+pub trait HostGuestDtltoBridge: Send + Sync {
+    /// Phase 1: register mailbox, send `ThinLtoBatchSubmit` to Coordinator, wait for
+    /// `ThinLtoRequestBlobs` (retaining any Phase-1 Cloud AC hit `ThinLtoJobResult`s inside the
+    /// active batch mailbox for `run_batch_and_stream_results`!). On rejected batch, cleans up mailbox.
+    async fn submit_batch(
+        &self,
+        submit: crate::proto::ThinLtoBatchSubmit,
+    ) -> Result<crate::proto::ThinLtoRequestBlobs, String>;
+
+    /// Phase 2a: stream verified host-spilled missing blobs via `DtltoService/UploadTransientBlobs`.
+    /// On error, cancels the batch and removes mailbox.
+    async fn upload_missing_blobs(
+        &self,
+        batch_id: &str,
+        parent_job_id: &str,
+        missing_files: HashMap<String, ConfinedHostFile>,
+    ) -> Result<(), String>;
+
+    /// Phase 2b: send `ThinLtoBatchInputsReady`, drain all `job_count` `ThinLtoJobResult`s
+    /// (including preserved Phase-1 Cloud AC hits!), decompress inline `.o` or fetch CAS `.o`,
+    /// and emit each resolved result on `result_tx` (or `Err(reason)` on late rejection/error).
+    async fn run_batch_and_stream_results(
+        &self,
+        batch_id: &str,
+        parent_job_id: &str,
+        job_count: usize,
+        result_tx: mpsc::Sender<HostResolvedDtltoResult>,
+    ) -> Result<(), String>;
+
+    /// Best-effort cancel of an active batch and mailbox cleanup on cancel/error/taint/drop.
+    async fn cancel_batch(&self, batch_id: &str, parent_job_id: &str, reason: &str);
 }
 
 #[derive(Default)]
@@ -102,6 +159,7 @@ pub struct RunRustcGuestHooks {
     pub bitcode_emit_tx: Option<mpsc::UnboundedSender<crate::proto::BitcodeCguEmit>>,
     pub bitcode_result_rx: Option<mpsc::UnboundedReceiver<crate::proto::BitcodeCguResult>>,
     pub slot_bridge: Option<Arc<dyn HostGuestSlotBridge>>,
+    pub dtlto_bridge: Option<Arc<dyn HostGuestDtltoBridge>>,
 }
 
 struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
@@ -164,18 +222,14 @@ async fn recv_boost_grant(
     }
 }
 
-fn send_slot_boost_grant_nonblocking(
+fn send_data_request_nonblocking(
     writer_tx: &mpsc::Sender<DataRequest>,
     stream_id: u64,
-    granted_extra_slots: u32,
+    payload: data_request::Payload,
 ) {
     let req = DataRequest {
         stream_id,
-        payload: Some(data_request::Payload::RustcSlotBoostGrant(
-            RustcSlotBoostGrant {
-                granted_extra_slots,
-            },
-        )),
+        payload: Some(payload),
     };
     match writer_tx.try_send(req) {
         Ok(()) => {}
@@ -187,6 +241,231 @@ fn send_slot_boost_grant_nonblocking(
         }
         Err(mpsc::error::TrySendError::Closed(_)) => {}
     }
+}
+
+fn send_slot_boost_grant_nonblocking(
+    writer_tx: &mpsc::Sender<DataRequest>,
+    stream_id: u64,
+    granted_extra_slots: u32,
+) {
+    send_data_request_nonblocking(
+        writer_tx,
+        stream_id,
+        data_request::Payload::RustcSlotBoostGrant(RustcSlotBoostGrant {
+            granted_extra_slots,
+        }),
+    );
+}
+
+struct ResumeGrantRollbackGuard {
+    rx: Option<oneshot::Receiver<u32>>,
+    bridge: Arc<dyn HostGuestSlotBridge>,
+    job_id: String,
+}
+
+impl ResumeGrantRollbackGuard {
+    fn rx_mut(&mut self) -> Option<&mut oneshot::Receiver<u32>> {
+        self.rx.as_mut()
+    }
+
+    fn disarm(&mut self) {
+        let _ = self.rx.take();
+    }
+}
+
+impl Drop for ResumeGrantRollbackGuard {
+    fn drop(&mut self) {
+        if let Some(mut rx) = self.rx.take() {
+            rx.close();
+            if let Ok(g) = rx.try_recv()
+                && g > 0
+            {
+                let bridge = Arc::clone(&self.bridge);
+                let job_id = std::mem::take(&mut self.job_id);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        bridge.on_slots_released(&job_id, g).await;
+                    });
+                }
+            }
+        }
+    }
+}
+
+async fn recv_resume_grant(
+    guard: &mut Option<ResumeGrantRollbackGuard>,
+) -> Result<u32, oneshot::error::RecvError> {
+    match guard.as_mut().and_then(|g| g.rx_mut()) {
+        Some(rx) => rx.await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn recv_park_ack(
+    rx_opt: &mut Option<oneshot::Receiver<bool>>,
+) -> Result<bool, oneshot::error::RecvError> {
+    match rx_opt.as_mut() {
+        Some(rx) => rx.await,
+        None => std::future::pending().await,
+    }
+}
+
+type DtltoSubmitResult = Result<crate::proto::ThinLtoRequestBlobs, String>;
+
+struct PendingDtltoSubmit {
+    batch_id: String,
+    job_count: usize,
+    rx: oneshot::Receiver<DtltoSubmitResult>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+async fn recv_dtlto_submit(
+    pending: &mut Option<PendingDtltoSubmit>,
+) -> Result<DtltoSubmitResult, oneshot::error::RecvError> {
+    match pending.as_mut() {
+        Some(p) => (&mut p.rx).await,
+        None => std::future::pending().await,
+    }
+}
+
+struct ActiveDtltoBlob {
+    digest: String,
+    rel_path: PathBuf,
+    declared_size: u64,
+    written_bytes: u64,
+    hasher: blake3::Hasher,
+    file: std::fs::File,
+}
+
+struct ActiveDtltoBatch {
+    batch_id: String,
+    job_count: usize,
+    missing_digests: HashSet<String>,
+    uploaded_files: HashMap<String, ConfinedHostFile>,
+    cumulative_upload_bytes: u64,
+    staging_dir: Option<tempfile::TempDir>,
+    inputs_ready_sent: bool,
+    phase2_handle: Option<tokio::task::JoinHandle<()>>,
+    phase2_done_rx: Option<oneshot::Receiver<String>>,
+}
+
+async fn recv_dtlto_phase2_done(
+    active: &mut Option<ActiveDtltoBatch>,
+) -> Result<String, oneshot::error::RecvError> {
+    match active.as_mut().and_then(|b| b.phase2_done_rx.as_mut()) {
+        Some(rx) => rx.await,
+        None => std::future::pending().await,
+    }
+}
+
+struct DtltoBatchStateGuard {
+    pending_submit: Option<PendingDtltoSubmit>,
+    active_batch: Option<ActiveDtltoBatch>,
+    bridge: Option<Arc<dyn HostGuestDtltoBridge>>,
+    job_id: String,
+}
+
+impl DtltoBatchStateGuard {
+    fn drop_staging_dir_bg(dir: tempfile::TempDir) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || drop(dir));
+        } else {
+            drop(dir);
+        }
+    }
+
+    fn cancel_in_flight_now(&mut self, reason: &str) {
+        if let Some(p) = self.pending_submit.take() {
+            p.handle.abort();
+            if let Some(ref bridge) = self.bridge {
+                let bridge = Arc::clone(bridge);
+                let batch_id = p.batch_id;
+                let job_id = self.job_id.clone();
+                let reason = reason.to_string();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        bridge.cancel_batch(&batch_id, &job_id, &reason).await;
+                    });
+                }
+            }
+        }
+        if let Some(mut b) = self.active_batch.take() {
+            if let Some(h) = b.phase2_handle.take() {
+                h.abort();
+            }
+            if let Some(dir) = b.staging_dir.take() {
+                Self::drop_staging_dir_bg(dir);
+            }
+            if let Some(ref bridge) = self.bridge {
+                let bridge = Arc::clone(bridge);
+                let batch_id = b.batch_id;
+                let job_id = self.job_id.clone();
+                let reason = reason.to_string();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        bridge.cancel_batch(&batch_id, &job_id, &reason).await;
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DtltoBatchStateGuard {
+    fn drop(&mut self) {
+        self.cancel_in_flight_now("host rustc job ended with unfinished DTLTO batch");
+    }
+}
+
+async fn stream_resolved_dtlto_result_to_guest(
+    writer_tx: &mpsc::Sender<DataRequest>,
+    stream_id: u64,
+    res: HostResolvedDtltoResult,
+) -> bool {
+    let obj_raw_size = if res.compile_locally {
+        0
+    } else {
+        res.obj_bytes.len() as u64
+    };
+    let hdr = DataRequest {
+        stream_id,
+        payload: Some(data_request::Payload::RustcDtltoResultHeader(
+            RustcDtltoResultHeader {
+                batch_id: res.batch_id,
+                job_index: res.job_index,
+                compile_locally: res.compile_locally,
+                obj_digest: res.obj_digest,
+                obj_raw_size,
+                error: res.error,
+                from_cache: res.from_cache,
+            },
+        )),
+    };
+    if writer_tx.send(hdr).await.is_err() {
+        return false;
+    }
+    if res.compile_locally || res.obj_bytes.is_empty() {
+        return true;
+    }
+    let mut offset = 0usize;
+    while offset < res.obj_bytes.len() {
+        let end = (offset + DEFAULT_GUEST_BLOB_CHUNK_BYTES).min(res.obj_bytes.len());
+        let is_last = end == res.obj_bytes.len();
+        let chunk = DataRequest {
+            stream_id,
+            payload: Some(data_request::Payload::RustcDtltoResultChunk(
+                RustcDtltoResultChunk {
+                    data: res.obj_bytes[offset..end].to_vec(),
+                    is_last,
+                },
+            )),
+        };
+        if writer_tx.send(chunk).await.is_err() {
+            return false;
+        }
+        offset = end;
+    }
+    true
 }
 
 async fn send_bitcode_result_to_guest(
@@ -1301,9 +1580,13 @@ impl GuestDataClient {
         cancel_rx: oneshot::Receiver<()>,
         timeout: Duration,
     ) -> Result<ExecutionOutcome, GuestProtocolViolation> {
-        if req.enable_pipelining || req.enable_slot_control || req.bitcode_shard_spec.is_some() {
+        if req.enable_pipelining
+            || req.enable_slot_control
+            || req.bitcode_shard_spec.is_some()
+            || req.dtlto_enabled
+        {
             return Err(GuestProtocolViolation::Policy(
-                "use run_rustc_job_with_hooks when pipelining, slot control, or bitcode sharding is enabled"
+                "use run_rustc_job_with_hooks when pipelining, slot control, bitcode sharding, or DTLTO is enabled"
                     .to_string(),
             ));
         }
@@ -1361,6 +1644,16 @@ impl GuestDataClient {
         let enable_pipelining = req.enable_pipelining;
         let enable_slot_control = req.enable_slot_control;
         let is_bitcode_shard = req.bitcode_shard_spec.is_some();
+        let dtlto_enabled = req.dtlto_enabled;
+        let dtlto_llvm_major = req.dtlto_llvm_major;
+        let is_transparent_dtlto =
+            req.thinlto_mode == crate::proto::ThinLtoMode::TransparentDtlto as i32;
+        if dtlto_enabled && hooks.dtlto_bridge.is_none() {
+            return Err(GuestProtocolViolation::Policy(
+                "run_rustc_job_with_hooks with dtlto_enabled=true requires dtlto_bridge hook"
+                    .to_string(),
+            ));
+        }
         let mut held_slots = req.cpu_slots.max(1);
 
         let (stream_id, mut rx, _guard) = self.register_stream()?;
@@ -1435,6 +1728,7 @@ impl GuestDataClient {
 
         let mut receiver = HostOutputBlobReceiver::new(self.inner.staging_dir.clone());
         receiver.set_bitcode_shard(is_bitcode_shard);
+        receiver.set_transparent_dtlto(is_transparent_dtlto);
 
         let mut pipelined_tasks: tokio::task::JoinSet<PipelinedTaskOutcome> =
             tokio::task::JoinSet::new();
@@ -1444,6 +1738,20 @@ impl GuestDataClient {
         let cgu_read_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BITCODE_CGU_READS));
         let mut boost_guard: Option<BoostGrantRollbackGuard> = None;
         let mut boost_count: usize = 0;
+        let mut is_parked = false;
+        let mut park_resume_cycles: u32 = 0;
+        let mut park_rx: Option<oneshot::Receiver<bool>> = None;
+        let mut resume_guard: Option<ResumeGrantRollbackGuard> = None;
+        let mut dtlto_submit_count: usize = 0;
+        let mut dtlto_manifest_state: Option<(usize, Vec<u8>)> = None;
+        let mut dtlto_active_blob: Option<ActiveDtltoBlob> = None;
+        let mut recent_dtlto_batch_ids: HashSet<String> = HashSet::new();
+        let mut dtlto_state = DtltoBatchStateGuard {
+            pending_submit: None,
+            active_batch: None,
+            bridge: hooks.dtlto_bridge.clone(),
+            job_id: job_id.clone(),
+        };
 
         let mut cancel_sent = false;
         let cancel_fut = recv_cancel(cancel_rx);
@@ -1487,6 +1795,152 @@ impl GuestDataClient {
                                 held_slots = held_slots.saturating_add(g);
                             }
                             send_slot_boost_grant_nonblocking(&self.inner.writer_tx, stream_id, g);
+                        }
+                    }
+                    continue;
+                }
+                park_res = recv_park_ack(&mut park_rx), if park_rx.is_some() => {
+                    park_rx = None;
+                    let parked = !cancel_sent && matches!(park_res, Ok(true));
+                    if parked {
+                        is_parked = true;
+                        held_slots = 0;
+                        park_resume_cycles = park_resume_cycles.saturating_add(1);
+                    }
+                    send_data_request_nonblocking(
+                        &self.inner.writer_tx,
+                        stream_id,
+                        data_request::Payload::RustcSlotParkAck(RustcSlotParkAck { parked }),
+                    );
+                    continue;
+                }
+                resume_res = recv_resume_grant(&mut resume_guard), if resume_guard.is_some() => {
+                    let mut guard = resume_guard.take().expect("checked Some above");
+                    let bridge = Arc::clone(&guard.bridge);
+                    guard.disarm();
+                    drop(guard);
+                    match resume_res {
+                        Ok(g) if g > 0 => {
+                            if cancel_sent {
+                                let jid = job_id.clone();
+                                tokio::spawn(async move {
+                                    bridge.on_slots_released(&jid, g).await;
+                                });
+                            } else {
+                                held_slots = g;
+                                is_parked = false;
+                                send_data_request_nonblocking(
+                                    &self.inner.writer_tx,
+                                    stream_id,
+                                    data_request::Payload::RustcSlotResumeGrant(
+                                        RustcSlotResumeGrant { granted_slots: g },
+                                    ),
+                                );
+                            }
+                        }
+                        _ => {
+                            if !cancel_sent {
+                                send_data_request_nonblocking(
+                                    &self.inner.writer_tx,
+                                    stream_id,
+                                    data_request::Payload::RustcSlotResumeGrant(
+                                        RustcSlotResumeGrant { granted_slots: 0 },
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+                submit_res = recv_dtlto_submit(&mut dtlto_state.pending_submit), if dtlto_state.pending_submit.is_some() => {
+                    let pending = dtlto_state.pending_submit.take().expect("checked Some above");
+                    let expected_batch_id = pending.batch_id;
+                    let job_count = pending.job_count;
+                    if cancel_sent {
+                        if let Ok(Ok(ref req_blobs)) = submit_res
+                            && req_blobs.rejected_reason.is_empty()
+                            && let Some(ref bridge) = hooks.dtlto_bridge
+                        {
+                            let bridge = Arc::clone(bridge);
+                            let bid = expected_batch_id;
+                            let jid = job_id.clone();
+                            tokio::spawn(async move {
+                                bridge.cancel_batch(&bid, &jid, "host cancelled rustc job").await;
+                            });
+                        }
+                        continue;
+                    }
+                    let req_blobs = match submit_res {
+                        Ok(Ok(mut r)) => {
+                            if r.batch_id != expected_batch_id || r.parent_job_id != job_id {
+                                if r.rejected_reason.is_empty()
+                                    && let Some(ref bridge) = hooks.dtlto_bridge
+                                {
+                                    let bridge = Arc::clone(bridge);
+                                    let bid = expected_batch_id.clone();
+                                    let jid = job_id.clone();
+                                    tokio::spawn(async move {
+                                        bridge
+                                            .cancel_batch(&bid, &jid, "ThinLtoRequestBlobs mismatch")
+                                            .await;
+                                    });
+                                }
+                                crate::proto::ThinLtoRequestBlobs {
+                                    batch_id: expected_batch_id,
+                                    parent_job_id: job_id.clone(),
+                                    missing_digests: Vec::new(),
+                                    rejected_reason: format!(
+                                        "ThinLtoRequestBlobs mismatch: got ({}, {}), expected ({}, {job_id})",
+                                        r.batch_id, r.parent_job_id, r.batch_id
+                                    ),
+                                }
+                            } else {
+                                if r.rejected_reason.is_empty() {
+                                    let mut missing_digests = HashSet::with_capacity(r.missing_digests.len());
+                                    for d in &r.missing_digests {
+                                        missing_digests.insert(d.clone());
+                                    }
+                                    dtlto_state.active_batch = Some(ActiveDtltoBatch {
+                                        batch_id: expected_batch_id,
+                                        job_count,
+                                        missing_digests,
+                                        uploaded_files: HashMap::new(),
+                                        cumulative_upload_bytes: 0,
+                                        staging_dir: None,
+                                        inputs_ready_sent: false,
+                                        phase2_handle: None,
+                                        phase2_done_rx: None,
+                                    });
+                                } else {
+                                    r.missing_digests.clear();
+                                }
+                                r
+                            }
+                        }
+                        Ok(Err(reason)) => crate::proto::ThinLtoRequestBlobs {
+                            batch_id: expected_batch_id,
+                            parent_job_id: job_id.clone(),
+                            missing_digests: Vec::new(),
+                            rejected_reason: reason,
+                        },
+                        Err(_) => crate::proto::ThinLtoRequestBlobs {
+                            batch_id: expected_batch_id,
+                            parent_job_id: job_id.clone(),
+                            missing_digests: Vec::new(),
+                            rejected_reason: "host DTLTO batch submit task panicked".to_string(),
+                        },
+                    };
+                    send_data_request_nonblocking(
+                        &self.inner.writer_tx,
+                        stream_id,
+                        data_request::Payload::RustcDtltoRequestBlobs(req_blobs),
+                    );
+                    continue;
+                }
+                phase2_res = recv_dtlto_phase2_done(&mut dtlto_state.active_batch), if dtlto_state.active_batch.as_ref().is_some_and(|b| b.phase2_done_rx.is_some()) => {
+                    if let Some(ref b) = dtlto_state.active_batch {
+                        if matches!(phase2_res, Ok(ref bid) if bid == &b.batch_id) || phase2_res.is_err() {
+                            dtlto_state.active_batch = None;
                         }
                     }
                     continue;
@@ -1630,10 +2084,11 @@ impl GuestDataClient {
                     }
                 }
                 Some(data_response::Payload::RustcSlotRelease(r)) => {
-                    if !enable_slot_control {
+                    if !enable_slot_control || is_parked || park_rx.is_some() || resume_guard.is_some() {
                         self.inner.shared.taint();
                         return Err(GuestProtocolViolation::Policy(
-                            "unexpected RustcSlotRelease when slot control is disabled".to_string(),
+                            "unexpected RustcSlotRelease when slot control is disabled or parked"
+                                .to_string(),
                         ));
                     }
                     if r.released_slots == 0 || r.released_slots >= held_slots {
@@ -1653,10 +2108,10 @@ impl GuestDataClient {
                     }
                 }
                 Some(data_response::Payload::RustcSlotBoostRequest(b)) => {
-                    if !enable_slot_control {
+                    if !enable_slot_control || is_parked || park_rx.is_some() || resume_guard.is_some() {
                         self.inner.shared.taint();
                         return Err(GuestProtocolViolation::Policy(
-                            "unexpected RustcSlotBoostRequest when slot control is disabled"
+                            "unexpected RustcSlotBoostRequest when slot control is disabled or parked"
                                 .to_string(),
                         ));
                     }
@@ -1695,6 +2150,667 @@ impl GuestDataClient {
                         send_slot_boost_grant_nonblocking(&self.inner.writer_tx, stream_id, 0);
                     }
                 }
+                Some(data_response::Payload::RustcSlotPark(_)) => {
+                    if !enable_slot_control || !dtlto_enabled {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "unexpected RustcSlotPark when slot control or DTLTO is disabled"
+                                .to_string(),
+                        ));
+                    }
+                    if is_parked
+                        || park_rx.is_some()
+                        || resume_guard.is_some()
+                        || boost_guard.is_some()
+                        || park_resume_cycles >= MAX_DTLTO_PARK_RESUME_CYCLES
+                    {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "invalid RustcSlotPark (parked={is_parked}, cycles={park_resume_cycles})"
+                        )));
+                    }
+                    if cancel_sent {
+                        send_data_request_nonblocking(
+                            &self.inner.writer_tx,
+                            stream_id,
+                            data_request::Payload::RustcSlotParkAck(RustcSlotParkAck {
+                                parked: false,
+                            }),
+                        );
+                    } else if let Some(ref bridge_arc) = hooks.slot_bridge {
+                        let bridge = Arc::clone(bridge_arc);
+                        let (tx, rx_p) = oneshot::channel::<bool>();
+                        park_rx = Some(rx_p);
+                        let jid = job_id.clone();
+                        tokio::spawn(async move {
+                            let parked = bridge.on_park_dtlto(&jid).await;
+                            let _ = tx.send(parked);
+                        });
+                    } else {
+                        send_data_request_nonblocking(
+                            &self.inner.writer_tx,
+                            stream_id,
+                            data_request::Payload::RustcSlotParkAck(RustcSlotParkAck {
+                                parked: false,
+                            }),
+                        );
+                    }
+                }
+                Some(data_response::Payload::RustcSlotResumeRequest(r)) => {
+                    if !enable_slot_control || !dtlto_enabled {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "unexpected RustcSlotResumeRequest when slot control or DTLTO is disabled"
+                                .to_string(),
+                        ));
+                    }
+                    if !is_parked
+                        || park_rx.is_some()
+                        || resume_guard.is_some()
+                        || r.desired_extra_slots > crate::config::MAX_ALLOWED_CPU_SLOTS_PER_JOB
+                    {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "invalid RustcSlotResumeRequest (parked={is_parked}, desired={})",
+                            r.desired_extra_slots
+                        )));
+                    }
+                    if cancel_sent {
+                        send_data_request_nonblocking(
+                            &self.inner.writer_tx,
+                            stream_id,
+                            data_request::Payload::RustcSlotResumeGrant(RustcSlotResumeGrant {
+                                granted_slots: 0,
+                            }),
+                        );
+                    } else if let Some(ref bridge_arc) = hooks.slot_bridge {
+                        let bridge = Arc::clone(bridge_arc);
+                        let (grant_tx, grant_rx) = oneshot::channel::<u32>();
+                        resume_guard = Some(ResumeGrantRollbackGuard {
+                            rx: Some(grant_rx),
+                            bridge: Arc::clone(&bridge),
+                            job_id: job_id.clone(),
+                        });
+                        let jid = job_id.clone();
+                        let desired = r.desired_extra_slots;
+                        tokio::spawn(async move {
+                            let g = bridge.on_resume_dtlto(&jid, desired).await;
+                            if grant_tx.send(g).is_err() && g > 0 {
+                                bridge.on_slots_released(&jid, g).await;
+                            }
+                        });
+                    } else {
+                        send_data_request_nonblocking(
+                            &self.inner.writer_tx,
+                            stream_id,
+                            data_request::Payload::RustcSlotResumeGrant(RustcSlotResumeGrant {
+                                granted_slots: 0,
+                            }),
+                        );
+                    }
+                }
+                Some(data_response::Payload::RustcDtltoBatchSubmitHeader(h)) => {
+                    if !dtlto_enabled {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "unexpected RustcDtltoBatchSubmitHeader when DTLTO is disabled"
+                                .to_string(),
+                        ));
+                    }
+                    if receiver.has_active_transfer() {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "received RustcDtltoBatchSubmitHeader while another transfer is active"
+                                .to_string(),
+                        ));
+                    }
+                    if dtlto_state.pending_submit.is_some()
+                        || dtlto_state.active_batch.is_some()
+                        || dtlto_manifest_state.is_some()
+                    {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "received RustcDtltoBatchSubmitHeader while a DTLTO batch is already active"
+                                .to_string(),
+                        ));
+                    }
+                    if dtlto_submit_count >= MAX_DTLTO_BATCHES_PER_JOB {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "DTLTO batch submit count exceeded max {MAX_DTLTO_BATCHES_PER_JOB}"
+                        )));
+                    }
+                    if h.total_size_bytes == 0
+                        || h.total_size_bytes > crate::proto::MAX_GRPC_MESSAGE_BYTES as u64
+                    {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "RustcDtltoBatchSubmitHeader total_size_bytes {} outside 1..={}",
+                            h.total_size_bytes,
+                            crate::proto::MAX_GRPC_MESSAGE_BYTES
+                        )));
+                    }
+                    dtlto_submit_count += 1;
+                    let total = h.total_size_bytes as usize;
+                    receiver.set_active_dtlto_manifest(true);
+                    dtlto_manifest_state =
+                        Some((total, Vec::with_capacity(total.min(1024 * 1024))));
+                }
+                Some(data_response::Payload::RustcDtltoBatchSubmitChunk(c)) => {
+                    if !dtlto_enabled {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "unexpected RustcDtltoBatchSubmitChunk when DTLTO is disabled"
+                                .to_string(),
+                        ));
+                    }
+                    let Some((declared_size, mut buf)) = dtlto_manifest_state.take() else {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "received RustcDtltoBatchSubmitChunk without active header"
+                                .to_string(),
+                        ));
+                    };
+                    if c.data.is_empty() || c.data.len() > DEFAULT_GUEST_BLOB_CHUNK_BYTES {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "invalid RustcDtltoBatchSubmitChunk length {}",
+                            c.data.len()
+                        )));
+                    }
+                    let Some(next_len) = buf.len().checked_add(c.data.len()) else {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "DTLTO manifest byte count overflow".to_string(),
+                        ));
+                    };
+                    if next_len > declared_size || (c.is_last && next_len != declared_size) {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "DTLTO manifest byte count mismatch: got {next_len}, declared {declared_size}, is_last={}",
+                            c.is_last
+                        )));
+                    }
+                    buf.extend_from_slice(&c.data);
+                    if !c.is_last {
+                        dtlto_manifest_state = Some((declared_size, buf));
+                    } else {
+                        receiver.set_active_dtlto_manifest(false);
+                        let submit = crate::proto::ThinLtoBatchSubmit::decode(buf.as_slice())
+                            .map_err(|e| {
+                                self.inner.shared.taint();
+                                GuestProtocolViolation::Policy(format!(
+                                    "failed decoding guest ThinLtoBatchSubmit: {e}"
+                                ))
+                            })?;
+                        if submit.parent_job_id != job_id {
+                            self.inner.shared.taint();
+                            return Err(GuestProtocolViolation::Policy(format!(
+                                "guest ThinLtoBatchSubmit parent_job_id {:?} does not match expected {job_id:?}",
+                                submit.parent_job_id
+                            )));
+                        }
+                        if submit.llvm_major != dtlto_llvm_major {
+                            self.inner.shared.taint();
+                            return Err(GuestProtocolViolation::Policy(format!(
+                                "guest ThinLtoBatchSubmit llvm_major {} does not match expected {dtlto_llvm_major}",
+                                submit.llvm_major
+                            )));
+                        }
+                        if submit.target_triple != verify_spec.target_triple {
+                            self.inner.shared.taint();
+                            return Err(GuestProtocolViolation::Policy(format!(
+                                "guest ThinLtoBatchSubmit target_triple {:?} does not match expected {:?}",
+                                submit.target_triple, verify_spec.target_triple
+                            )));
+                        }
+                        if let Err(reason) =
+                            crate::dtlto_validate::validate_dtlto_batch_submit(&submit)
+                        {
+                            send_data_request_nonblocking(
+                                &self.inner.writer_tx,
+                                stream_id,
+                                data_request::Payload::RustcDtltoRequestBlobs(
+                                    crate::proto::ThinLtoRequestBlobs {
+                                        batch_id: submit.batch_id,
+                                        parent_job_id: job_id.clone(),
+                                        missing_digests: Vec::new(),
+                                        rejected_reason: reason,
+                                    },
+                                ),
+                            );
+                        } else if cancel_sent {
+                            send_data_request_nonblocking(
+                                &self.inner.writer_tx,
+                                stream_id,
+                                data_request::Payload::RustcDtltoRequestBlobs(
+                                    crate::proto::ThinLtoRequestBlobs {
+                                        batch_id: submit.batch_id,
+                                        parent_job_id: job_id.clone(),
+                                        missing_digests: Vec::new(),
+                                        rejected_reason: "host cancelled rustc job".to_string(),
+                                    },
+                                ),
+                            );
+                        } else {
+                            let batch_id = submit.batch_id.clone();
+                            let job_count = submit.jobs.len();
+                            recent_dtlto_batch_ids.insert(batch_id.clone());
+                            let bridge = Arc::clone(
+                                hooks
+                                    .dtlto_bridge
+                                    .as_ref()
+                                    .expect("checked Some above"),
+                            );
+                            let (tx, rx_s) = oneshot::channel::<DtltoSubmitResult>();
+                            let handle = tokio::spawn(async move {
+                                let res = bridge.submit_batch(submit).await;
+                                let _ = tx.send(res);
+                            });
+                            dtlto_state.pending_submit = Some(PendingDtltoSubmit {
+                                batch_id,
+                                job_count,
+                                rx: rx_s,
+                                handle,
+                            });
+                        }
+                    }
+                }
+                Some(data_response::Payload::RustcDtltoBlobHeader(h)) => {
+                    if !dtlto_enabled {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "unexpected RustcDtltoBlobHeader when DTLTO is disabled".to_string(),
+                        ));
+                    }
+                    if receiver.has_active_transfer() {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "received RustcDtltoBlobHeader while another transfer is active"
+                                .to_string(),
+                        ));
+                    }
+                    let Some(ref mut batch) = dtlto_state.active_batch else {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "received RustcDtltoBlobHeader without active DTLTO batch".to_string(),
+                        ));
+                    };
+                    if batch.inputs_ready_sent || batch.batch_id != h.batch_id {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "RustcDtltoBlobHeader batch_id {:?} invalid for active batch {:?}",
+                            h.batch_id, batch.batch_id
+                        )));
+                    }
+                    if let Err(e) = CasStore::validate_digest(&h.digest) {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "invalid RustcDtltoBlobHeader digest: {e}"
+                        )));
+                    }
+                    if !batch.missing_digests.contains(&h.digest)
+                        || batch.uploaded_files.contains_key(&h.digest)
+                    {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "guest uploaded unrequested or duplicate DTLTO miss blob {}",
+                            h.digest
+                        )));
+                    }
+                    if h.total_size_bytes > crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "DTLTO miss blob {} size {} exceeds max {}",
+                            h.digest,
+                            h.total_size_bytes,
+                            crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES
+                        )));
+                    }
+                    let next_cum = batch
+                        .cumulative_upload_bytes
+                        .checked_add(h.total_size_bytes)
+                        .ok_or_else(|| {
+                            self.inner.shared.taint();
+                            GuestProtocolViolation::Policy(
+                                "cumulative DTLTO upload byte count overflow".to_string(),
+                            )
+                        })?;
+                    if next_cum > MAX_DTLTO_BATCH_UPLOAD_BYTES {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "cumulative DTLTO upload size {next_cum} exceeds max {MAX_DTLTO_BATCH_UPLOAD_BYTES}"
+                        )));
+                    }
+
+                    if batch.staging_dir.is_none() {
+                        let td = match &self.inner.staging_dir {
+                            Some(dir) => tempfile::Builder::new()
+                                .prefix("dtlto-miss-")
+                                .tempdir_in(dir),
+                            None => tempfile::Builder::new()
+                                .prefix("dtlto-miss-")
+                                .tempdir(),
+                        }
+                        .map_err(|e| {
+                            self.inner.shared.taint();
+                            GuestProtocolViolation::Policy(format!(
+                                "failed creating host DTLTO miss staging dir: {e}"
+                            ))
+                        })?;
+                        batch.staging_dir = Some(td);
+                    }
+                    let dir_path = batch
+                        .staging_dir
+                        .as_ref()
+                        .expect("initialized above")
+                        .path();
+                    let rel_path = PathBuf::from(format!("{}.bc", h.digest));
+                    let file_path = dir_path.join(&rel_path);
+
+                    if h.total_size_bytes == 0 {
+                        if h.digest != EMPTY_BLAKE3_HEX {
+                            self.inner.shared.taint();
+                            return Err(GuestProtocolViolation::IntegrityMismatch {
+                                digest: h.digest,
+                                detail: format!(
+                                    "0-byte DTLTO miss blob must have empty BLAKE3 digest {EMPTY_BLAKE3_HEX}"
+                                ),
+                            });
+                        }
+                        std::fs::OpenOptions::new()
+                            .create_new(true)
+                            .write(true)
+                            .open(&file_path)
+                            .map_err(|e| {
+                                self.inner.shared.taint();
+                                GuestProtocolViolation::Policy(format!(
+                                    "failed creating empty DTLTO miss file {}: {e}",
+                                    file_path.display()
+                                ))
+                            })?;
+                        batch.cumulative_upload_bytes = next_cum;
+                        batch.uploaded_files.insert(
+                            h.digest,
+                            ConfinedHostFile {
+                                root_dir: dir_path.to_path_buf(),
+                                rel_path,
+                                size_bytes: 0,
+                            },
+                        );
+                    } else {
+                        let file = std::fs::OpenOptions::new()
+                            .create_new(true)
+                            .write(true)
+                            .open(&file_path)
+                            .map_err(|e| {
+                                self.inner.shared.taint();
+                                GuestProtocolViolation::Policy(format!(
+                                    "failed creating DTLTO miss file {}: {e}",
+                                    file_path.display()
+                                ))
+                            })?;
+                        receiver.set_active_dtlto_blob(true);
+                        dtlto_active_blob = Some(ActiveDtltoBlob {
+                            digest: h.digest,
+                            rel_path,
+                            declared_size: h.total_size_bytes,
+                            written_bytes: 0,
+                            hasher: blake3::Hasher::new(),
+                            file,
+                        });
+                    }
+                }
+                Some(data_response::Payload::RustcDtltoBlobChunk(c)) => {
+                    if !dtlto_enabled {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "unexpected RustcDtltoBlobChunk when DTLTO is disabled".to_string(),
+                        ));
+                    }
+                    let Some(mut active) = dtlto_active_blob.take() else {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "received RustcDtltoBlobChunk without active RustcDtltoBlobHeader"
+                                .to_string(),
+                        ));
+                    };
+                    if c.data.is_empty() || c.data.len() > DEFAULT_GUEST_BLOB_CHUNK_BYTES {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "invalid RustcDtltoBlobChunk length {}",
+                            c.data.len()
+                        )));
+                    }
+                    let Some(next_written) = active.written_bytes.checked_add(c.data.len() as u64)
+                    else {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "DTLTO miss blob byte count overflow".to_string(),
+                        ));
+                    };
+                    if next_written > active.declared_size
+                        || (c.is_last && next_written != active.declared_size)
+                    {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::IntegrityMismatch {
+                            digest: active.digest,
+                            detail: format!(
+                                "DTLTO miss blob byte count mismatch: got {next_written}, declared {}, is_last={}",
+                                active.declared_size, c.is_last
+                            ),
+                        });
+                    }
+                    active.file.write_all(&c.data).map_err(|e| {
+                        self.inner.shared.taint();
+                        GuestProtocolViolation::Policy(format!(
+                            "failed writing DTLTO miss blob chunk: {e}"
+                        ))
+                    })?;
+                    active.hasher.update(&c.data);
+                    active.written_bytes = next_written;
+
+                    if !c.is_last {
+                        dtlto_active_blob = Some(active);
+                    } else {
+                        receiver.set_active_dtlto_blob(false);
+                        active.file.flush().map_err(|e| {
+                            self.inner.shared.taint();
+                            GuestProtocolViolation::Policy(format!(
+                                "failed flushing DTLTO miss blob file: {e}"
+                            ))
+                        })?;
+                        let actual_digest = active.hasher.finalize().to_hex().to_string();
+                        if actual_digest != active.digest {
+                            self.inner.shared.taint();
+                            return Err(GuestProtocolViolation::IntegrityMismatch {
+                                digest: active.digest,
+                                detail: format!(
+                                    "host-computed BLAKE3 {actual_digest} does not match DTLTO miss header"
+                                ),
+                            });
+                        }
+                        let Some(ref mut batch) = dtlto_state.active_batch else {
+                            self.inner.shared.taint();
+                            return Err(GuestProtocolViolation::Policy(
+                                "active DTLTO batch disappeared mid-blob upload".to_string(),
+                            ));
+                        };
+                        let root_dir = batch
+                            .staging_dir
+                            .as_ref()
+                            .expect("staging_dir must exist")
+                            .path()
+                            .to_path_buf();
+                        batch.cumulative_upload_bytes += active.declared_size;
+                        batch.uploaded_files.insert(
+                            active.digest,
+                            ConfinedHostFile {
+                                root_dir,
+                                rel_path: active.rel_path,
+                                size_bytes: active.declared_size,
+                            },
+                        );
+                    }
+                }
+                Some(data_response::Payload::RustcDtltoBatchInputsReady(r)) => {
+                    if !dtlto_enabled {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "unexpected RustcDtltoBatchInputsReady when DTLTO is disabled"
+                                .to_string(),
+                        ));
+                    }
+                    if receiver.has_active_transfer() {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "received RustcDtltoBatchInputsReady while a transfer is still active"
+                                .to_string(),
+                        ));
+                    }
+                    let Some(ref mut batch) = dtlto_state.active_batch else {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "received RustcDtltoBatchInputsReady without active DTLTO batch"
+                                .to_string(),
+                        ));
+                    };
+                    if batch.inputs_ready_sent || batch.batch_id != r.batch_id {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "RustcDtltoBatchInputsReady batch_id {:?} invalid for active batch {:?}",
+                            r.batch_id, batch.batch_id
+                        )));
+                    }
+                    if batch.uploaded_files.len() != batch.missing_digests.len() {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "RustcDtltoBatchInputsReady arrived with {}/{} missing_digests uploaded",
+                            batch.uploaded_files.len(),
+                            batch.missing_digests.len()
+                        )));
+                    }
+                    batch.inputs_ready_sent = true;
+
+                    let batch_id = batch.batch_id.clone();
+                    let job_count = batch.job_count;
+                    let missing_files = std::mem::take(&mut batch.uploaded_files);
+                    let staging_dir = batch.staging_dir.take();
+                    let bridge = Arc::clone(
+                        hooks
+                            .dtlto_bridge
+                            .as_ref()
+                            .expect("checked Some above"),
+                    );
+                    let writer_tx = self.inner.writer_tx.clone();
+                    let jid = job_id.clone();
+                    let (done_tx, done_rx) = oneshot::channel::<String>();
+                    let handle = tokio::spawn(async move {
+                        let upload_res = bridge
+                            .upload_missing_blobs(&batch_id, &jid, missing_files)
+                            .await;
+                        if let Some(dir) = staging_dir {
+                            let _ = tokio::task::spawn_blocking(move || drop(dir)).await;
+                        }
+                        if let Err(err) = upload_res {
+                            let _ = writer_tx
+                                .send(DataRequest {
+                                    stream_id,
+                                    payload: Some(data_request::Payload::RustcDtltoRequestBlobs(
+                                        crate::proto::ThinLtoRequestBlobs {
+                                            batch_id: batch_id.clone(),
+                                            parent_job_id: jid,
+                                            missing_digests: Vec::new(),
+                                            rejected_reason: err,
+                                        },
+                                    )),
+                                })
+                                .await;
+                            let _ = done_tx.send(batch_id);
+                            return;
+                        }
+
+                        let (res_tx, mut res_rx) = mpsc::channel::<HostResolvedDtltoResult>(16);
+                        let writer_tx_c = writer_tx.clone();
+                        let forward_task = tokio::spawn(async move {
+                            while let Some(res) = res_rx.recv().await {
+                                if !stream_resolved_dtlto_result_to_guest(
+                                    &writer_tx_c,
+                                    stream_id,
+                                    res,
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                            }
+                        });
+                        let run_res = bridge
+                            .run_batch_and_stream_results(&batch_id, &jid, job_count, res_tx)
+                            .await;
+                        let _ = forward_task.await;
+                        if let Err(err) = run_res {
+                            let _ = writer_tx
+                                .send(DataRequest {
+                                    stream_id,
+                                    payload: Some(data_request::Payload::RustcDtltoRequestBlobs(
+                                        crate::proto::ThinLtoRequestBlobs {
+                                            batch_id: batch_id.clone(),
+                                            parent_job_id: jid,
+                                            missing_digests: Vec::new(),
+                                            rejected_reason: err,
+                                        },
+                                    )),
+                                })
+                                .await;
+                        }
+                        let _ = done_tx.send(batch_id);
+                    });
+                    batch.phase2_handle = Some(handle);
+                    batch.phase2_done_rx = Some(done_rx);
+                }
+                Some(data_response::Payload::RustcDtltoBatchCancel(c)) => {
+                    if !dtlto_enabled {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "unexpected RustcDtltoBatchCancel when DTLTO is disabled".to_string(),
+                        ));
+                    }
+                    let is_pending = dtlto_state
+                        .pending_submit
+                        .as_ref()
+                        .is_some_and(|p| p.batch_id == c.batch_id);
+                    let is_active = dtlto_state
+                        .active_batch
+                        .as_ref()
+                        .is_some_and(|b| b.batch_id == c.batch_id);
+                    if !is_pending && !is_active && !recent_dtlto_batch_ids.contains(&c.batch_id) {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "unexpected RustcDtltoBatchCancel for unknown batch {:?}",
+                            c.batch_id
+                        )));
+                    }
+                    if is_pending || is_active {
+                        if dtlto_active_blob.take().is_some() {
+                            receiver.set_active_dtlto_blob(false);
+                        }
+                        let reason = if c.reason.is_empty() {
+                            "guest cancelled DTLTO batch"
+                        } else {
+                            c.reason.as_str()
+                        };
+                        dtlto_state.cancel_in_flight_now(reason);
+                    } else if let Some(ref bridge) = hooks.dtlto_bridge {
+                        let bridge = Arc::clone(bridge);
+                        let bid = c.batch_id;
+                        let jid = job_id.clone();
+                        let reason = c.reason;
+                        tokio::spawn(async move {
+                            bridge.cancel_batch(&bid, &jid, &reason).await;
+                        });
+                    }
+                }
                 Some(data_response::Payload::RustcJobDone(d)) => {
                     break d;
                 }
@@ -1716,6 +2832,10 @@ impl GuestDataClient {
         bitcode_result_guard.abort_now();
         bg_tasks.abort_all();
         drop(boost_guard);
+        drop(resume_guard);
+        drop(park_rx);
+        dtlto_state.cancel_in_flight_now("RustcJobDone arrived with active DTLTO batch");
+        drop(dtlto_state);
 
         if cancel_sent {
             pipelined_tasks.abort_all();
@@ -2338,6 +3458,169 @@ impl GuestDataClient {
         .map_err(|e| {
             self.inner.shared.taint();
             GuestProtocolViolation::Policy(format!("host bitcode verifier task panicked: {e}"))
+        })?;
+        match verify_res {
+            Ok(res) => Ok(res),
+            Err(v) => {
+                self.inner.shared.taint();
+                Err(v)
+            }
+        }
+    }
+
+    pub async fn run_dtlto_backend_job(
+        &self,
+        req: RunDtltoBackendJobRequest,
+        timeout: Duration,
+        mut cancel_rx: oneshot::Receiver<()>,
+    ) -> Result<Result<BwrapDtltoOutput, BwrapDtltoError>, GuestProtocolViolation> {
+        self.ensure_untainted()?;
+        if matches!(cancel_rx.try_recv(), Ok(())) {
+            return Ok(Err(BwrapDtltoError::Cancelled));
+        }
+
+        let target_triple = req.target_triple.clone();
+        let (stream_id, mut rx, _guard) = self.register_stream()?;
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        let start_req = DataRequest {
+            stream_id,
+            payload: Some(data_request::Payload::RunDtltoBackendJob(req)),
+        };
+        self.send_request_at(start_req, deadline, timeout).await?;
+
+        let mut cancel_sent = false;
+        let cancel_fut = recv_cancel(cancel_rx);
+        tokio::pin!(cancel_fut);
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep);
+
+        let mut object_bytes_buf: Vec<u8> = Vec::new();
+        let mut saw_any_chunk = false;
+        let mut saw_last_chunk = false;
+        let mut object_total_received: u64 = 0;
+
+        let done: DtltoBackendJobDone = loop {
+            let maybe_msg = tokio::select! {
+                biased;
+                _ = &mut cancel_fut, if !cancel_sent => {
+                    cancel_sent = true;
+                    self.inner.send_cancel_nonblocking(
+                        stream_id,
+                        "host cancelled DTLTO backend job".to_string(),
+                    );
+                    sleep.as_mut().reset(tokio::time::Instant::now() + GUEST_CANCEL_GRACE);
+                    continue;
+                }
+                _ = &mut sleep => {
+                    self.inner.shared.taint();
+                    let err_timeout = if cancel_sent { GUEST_CANCEL_GRACE } else { timeout };
+                    return Err(GuestProtocolViolation::Timeout(err_timeout));
+                }
+                msg = rx.recv() => msg,
+            };
+
+            let resp = match maybe_msg {
+                Some(Ok(r)) => r,
+                Some(Err(v)) => {
+                    self.inner.shared.taint();
+                    return Err(v);
+                }
+                None => {
+                    self.inner.shared.taint();
+                    return Err(GuestProtocolViolation::Framing(FrameError::UnexpectedEof));
+                }
+            };
+
+            match resp.payload {
+                Some(data_response::Payload::DtltoBackendObjectChunk(chunk)) => {
+                    if chunk.data.is_empty() {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "guest sent empty DtltoBackendObjectChunk".to_string(),
+                        ));
+                    }
+                    if chunk.data.len() > DEFAULT_GUEST_BLOB_CHUNK_BYTES {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "DtltoBackendObjectChunk length {} exceeds max chunk size {DEFAULT_GUEST_BLOB_CHUNK_BYTES}",
+                            chunk.data.len()
+                        )));
+                    }
+                    if saw_last_chunk {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "received DtltoBackendObjectChunk after is_last == true".to_string(),
+                        ));
+                    }
+                    let next_total = object_total_received
+                        .checked_add(chunk.data.len() as u64)
+                        .ok_or_else(|| {
+                            self.inner.shared.taint();
+                            GuestProtocolViolation::Policy(
+                                "dtlto backend object byte count overflow".to_string(),
+                            )
+                        })?;
+                    if next_total > MAX_BITCODE_OBJECT_BYTES as u64 {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(format!(
+                            "dtlto backend object size {next_total} exceeds max {MAX_BITCODE_OBJECT_BYTES} bytes"
+                        )));
+                    }
+                    saw_any_chunk = true;
+                    object_total_received = next_total;
+                    if !cancel_sent {
+                        object_bytes_buf.extend_from_slice(&chunk.data);
+                    }
+                    if chunk.is_last {
+                        saw_last_chunk = true;
+                    }
+                }
+                Some(data_response::Payload::DtltoBackendJobDone(done)) => {
+                    if saw_any_chunk && !saw_last_chunk {
+                        self.inner.shared.taint();
+                        return Err(GuestProtocolViolation::Policy(
+                            "DtltoBackendJobDone arrived before DtltoBackendObjectChunk with is_last == true"
+                                .to_string(),
+                        ));
+                    }
+                    break done;
+                }
+                Some(data_response::Payload::StreamError(err)) => {
+                    self.inner.shared.taint();
+                    return Err(GuestProtocolViolation::Policy(cap_error_reason(
+                        &err.message,
+                    )));
+                }
+                _ => {
+                    self.inner.shared.taint();
+                    return Err(GuestProtocolViolation::Policy(
+                        "unexpected DataResponse payload for RunDtltoBackendJob".to_string(),
+                    ));
+                }
+            }
+        };
+
+        if cancel_sent {
+            if done.error.len() > MAX_GUEST_ERROR_REASON_BYTES {
+                self.inner.shared.taint();
+                return Err(GuestProtocolViolation::Policy(format!(
+                    "cancelled DtltoBackendJobDone error length {} exceeds max {MAX_GUEST_ERROR_REASON_BYTES}",
+                    done.error.len()
+                )));
+            }
+            return Ok(Err(BwrapDtltoError::Cancelled));
+        }
+
+        let verify_res = tokio::task::spawn_blocking(move || {
+            verify_guest_dtlto_backend_outcome(&done, object_bytes_buf, &target_triple)
+        })
+        .await
+        .map_err(|e| {
+            self.inner.shared.taint();
+            GuestProtocolViolation::Policy(format!(
+                "host dtlto backend verifier task panicked: {e}"
+            ))
         })?;
         match verify_res {
             Ok(res) => Ok(res),

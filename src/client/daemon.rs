@@ -1873,7 +1873,8 @@ impl ClusterCapabilities {
         let mut peer_targets = std::collections::BTreeSet::new();
         for w in &status.workers {
             let sandbox_ok = w.sandbox_mode.is_empty()
-                || w.sandbox_mode == crate::config::SANDBOX_MODE_LINUX_NS;
+                || w.sandbox_mode == crate::config::SANDBOX_MODE_LINUX_NS
+                || w.sandbox_mode == crate::config::SANDBOX_MODE_KVM_MICROVM;
             if w.supports_tree_bundles {
                 for tc in &w.toolchains {
                     if tc.supports_dtlto_leader && tc.supports_bundled_rust_lld {
@@ -2119,6 +2120,7 @@ impl ClusterHostSnapshot {
                 if require_dtlto_leader
                     && !w.sandbox_mode.is_empty()
                     && w.sandbox_mode != crate::config::SANDBOX_MODE_LINUX_NS
+                    && w.sandbox_mode != crate::config::SANDBOX_MODE_KVM_MICROVM
                 {
                     return false;
                 }

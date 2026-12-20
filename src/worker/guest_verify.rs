@@ -187,6 +187,9 @@ pub struct HostOutputBlobReceiver {
     bitcode_emits_total_bytes: u64,
     bitcode_emitted_cgus: HashSet<String>,
     active_bitcode_emit: Option<ActiveBitcodeEmit>,
+    transparent_dtlto: bool,
+    active_dtlto_manifest: bool,
+    active_dtlto_blob: bool,
 }
 
 pub struct VerifiedRustcOutputs {
@@ -218,11 +221,26 @@ impl HostOutputBlobReceiver {
             bitcode_emits_total_bytes: 0,
             bitcode_emitted_cgus: HashSet::new(),
             active_bitcode_emit: None,
+            transparent_dtlto: false,
+            active_dtlto_manifest: false,
+            active_dtlto_blob: false,
         }
     }
 
     pub fn set_bitcode_shard(&mut self, enabled: bool) {
         self.is_bitcode_shard = enabled;
+    }
+
+    pub fn set_transparent_dtlto(&mut self, enabled: bool) {
+        self.transparent_dtlto = enabled;
+    }
+
+    pub fn set_active_dtlto_manifest(&mut self, active: bool) {
+        self.active_dtlto_manifest = active;
+    }
+
+    pub fn set_active_dtlto_blob(&mut self, active: bool) {
+        self.active_dtlto_blob = active;
     }
 
     pub fn has_received_blob(&self, digest: &str) -> bool {
@@ -233,10 +251,12 @@ impl HostOutputBlobReceiver {
         self.pipelined_uploaded_confirmed.insert(digest, size_bytes);
     }
 
-    fn has_active_transfer(&self) -> bool {
+    pub fn has_active_transfer(&self) -> bool {
         self.active_blob.is_some()
             || self.active_pipelined.is_some()
             || self.active_bitcode_emit.is_some()
+            || self.active_dtlto_manifest
+            || self.active_dtlto_blob
     }
 
     pub fn push_stdio_chunk(
@@ -861,6 +881,15 @@ impl HostOutputBlobReceiver {
                 MAX_GUEST_ERROR_REASON_BYTES
             )));
         }
+        if let Some(ref telem) = done.dtlto_telemetry
+            && telem.fallback_reason.len() > MAX_GUEST_ERROR_REASON_BYTES
+        {
+            return Err(GuestProtocolViolation::Policy(format!(
+                "guest dtlto_telemetry fallback_reason length {} exceeds max {}",
+                telem.fallback_reason.len(),
+                MAX_GUEST_ERROR_REASON_BYTES
+            )));
+        }
 
         let outcome_kind = RustcOutcomeKind::try_from(done.outcome_kind).map_err(|_| {
             GuestProtocolViolation::Policy(format!(
@@ -915,9 +944,22 @@ impl HostOutputBlobReceiver {
             RustcOutcomeKind::Completed => {
                 if self.has_active_transfer() {
                     return Err(GuestProtocolViolation::Policy(
-                        "incomplete output/pipelined/bitcode stream at RustcJobDone".to_string(),
+                        "incomplete output/pipelined/bitcode/dtlto stream at RustcJobDone"
+                            .to_string(),
                     ));
                 }
+                let dtlto_fallback = self.transparent_dtlto && done.dtlto_fallback;
+                let dtlto_telemetry = done.dtlto_telemetry.map(|mut t| {
+                    t.fallback_reason = crate::telemetry::scrub_secrets_and_paths(
+                        &t.fallback_reason,
+                        &[],
+                        crate::telemetry::MAX_REASON_STR_BYTES,
+                    );
+                    t.jobs = 0;
+                    t.hits = 0;
+                    t.misses = 0;
+                    t
+                });
                 if done.exit_code != 0 {
                     if !done.outputs.is_empty() || !self.received_blobs.is_empty() {
                         return Err(GuestProtocolViolation::Policy(
@@ -939,8 +981,8 @@ impl HostOutputBlobReceiver {
                                 embeds_canonical_out_path: false,
                             },
                             inline_outputs: Vec::new(),
-                            dtlto_fallback: false,
-                            dtlto_telemetry: None,
+                            dtlto_fallback,
+                            dtlto_telemetry,
                         },
                         blobs_to_upload: Vec::new(),
                         _staging_guard: None,
@@ -1141,8 +1183,8 @@ impl HostOutputBlobReceiver {
                             embeds_canonical_out_path: path_leaks.embeds_out,
                         },
                         inline_outputs,
-                        dtlto_fallback: false,
-                        dtlto_telemetry: None,
+                        dtlto_fallback,
+                        dtlto_telemetry,
                     },
                     blobs_to_upload,
                     _staging_guard: if needs_staging_guard {
@@ -1639,6 +1681,85 @@ pub fn verify_guest_bitcode_outcome(
         obj_digest: done.obj_digest,
         obj_raw_size: done.obj_raw_size,
         obj_bytes: bytes,
+        duration_ms: done.duration_ms,
+    }))
+}
+
+/// Host-side verifier for an untrusted guest's `RunDtltoBackendJob` response.
+pub fn verify_guest_dtlto_backend_outcome(
+    done: &crate::guest_proto::DtltoBackendJobDone,
+    obj_bytes: Vec<u8>,
+    target_triple: &str,
+) -> Result<
+    Result<crate::worker::bwrap::BwrapDtltoOutput, crate::worker::bwrap::BwrapDtltoError>,
+    GuestProtocolViolation,
+> {
+    if done.error.len() > MAX_GUEST_ERROR_REASON_BYTES {
+        return Err(GuestProtocolViolation::Policy(format!(
+            "dtlto backend error length {} exceeds max {MAX_GUEST_ERROR_REASON_BYTES}",
+            done.error.len()
+        )));
+    }
+    if !done.ok && (done.obj_raw_size > 0 || !done.obj_digest.is_empty() || !obj_bytes.is_empty())
+    {
+        return Err(GuestProtocolViolation::Policy(
+            "failed DtltoBackendJobDone (ok=false) must not carry an object payload".to_string(),
+        ));
+    }
+    if done.ok && done.oom_killed {
+        return Err(GuestProtocolViolation::Policy(
+            "DtltoBackendJobDone cannot have both ok=true and oom_killed=true".to_string(),
+        ));
+    }
+
+    if !done.ok {
+        if done.oom_killed {
+            return Ok(Err(crate::worker::bwrap::BwrapDtltoError::OomKilled {
+                limit_bytes: done.oom_limit_bytes,
+                stderr: done.error.clone(),
+            }));
+        }
+        if done.error == "cancelled" {
+            return Ok(Err(crate::worker::bwrap::BwrapDtltoError::Cancelled));
+        }
+        return Ok(Err(crate::worker::bwrap::BwrapDtltoError::Failed(
+            anyhow::anyhow!("{}", done.error),
+        )));
+    }
+
+    let actual_len = obj_bytes.len() as u64;
+    if actual_len == 0 || actual_len > MAX_BITCODE_OBJECT_BYTES as u64 {
+        return Err(GuestProtocolViolation::Policy(format!(
+            "dtlto backend object size {actual_len} outside 1..={MAX_BITCODE_OBJECT_BYTES}"
+        )));
+    }
+    if actual_len != done.obj_raw_size {
+        return Err(GuestProtocolViolation::IntegrityMismatch {
+            digest: done.obj_digest.clone(),
+            detail: format!(
+                "object byte length {actual_len} does not match declared {}",
+                done.obj_raw_size
+            ),
+        });
+    }
+    CasStore::validate_digest(&done.obj_digest).map_err(|e| {
+        GuestProtocolViolation::Policy(format!("invalid dtlto backend object digest: {e}"))
+    })?;
+    let actual_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+    if actual_digest != done.obj_digest {
+        return Err(GuestProtocolViolation::IntegrityMismatch {
+            digest: done.obj_digest.clone(),
+            detail: format!("host-computed BLAKE3 {actual_digest} does not match header"),
+        });
+    }
+    if !is_valid_object_for_target(&obj_bytes, target_triple) {
+        return Err(GuestProtocolViolation::Policy(format!(
+            "guest dtlto backend output is not a valid object file for target {target_triple:?}"
+        )));
+    }
+
+    Ok(Ok(crate::worker::bwrap::BwrapDtltoOutput {
+        obj_bytes,
         duration_ms: done.duration_ms,
     }))
 }
@@ -3040,6 +3161,196 @@ mod tests {
         assert!(matches!(
             verified_missing_pe.outcome,
             ExecutionOutcome::LinkFallback { .. }
+        ));
+    }
+
+    #[test]
+    fn verify_guest_dtlto_backend_outcome_handles_ok_oom_cancel_and_rejects_bad_elf() {
+        use crate::guest_proto::DtltoBackendJobDone;
+        use crate::worker::bwrap::BwrapDtltoError;
+
+        let target = "x86_64-unknown-linux-gnu";
+        let valid_elf = make_minimal_elf64_le_rel(62, b"clean\0");
+        let valid_digest = blake3::hash(&valid_elf).to_hex().to_string();
+        let valid_len = valid_elf.len() as u64;
+
+        // 1. Valid ELF succeeds
+        let ok_done = DtltoBackendJobDone {
+            ok: true,
+            obj_digest: valid_digest.clone(),
+            obj_raw_size: valid_len,
+            error: String::new(),
+            duration_ms: 42,
+            oom_killed: false,
+            oom_limit_bytes: 0,
+        };
+        let ok_out = verify_guest_dtlto_backend_outcome(&ok_done, valid_elf.clone(), target)
+            .expect("valid ELF must not violate protocol")
+            .expect("valid ELF must return Ok");
+        assert_eq!(ok_out.obj_bytes, valid_elf);
+        assert_eq!(ok_out.duration_ms, 42);
+
+        // 2. oom_killed: true returns Ok(Err(OomKilled)) without protocol violation
+        let oom_done = DtltoBackendJobDone {
+            ok: false,
+            obj_digest: String::new(),
+            obj_raw_size: 0,
+            error: "cgroup OOM kill".to_string(),
+            duration_ms: 15,
+            oom_killed: true,
+            oom_limit_bytes: 4 * 1024 * 1024 * 1024,
+        };
+        let oom_res = verify_guest_dtlto_backend_outcome(&oom_done, Vec::new(), target)
+            .expect("OOM must not trigger GuestProtocolViolation");
+        assert!(matches!(
+            oom_res,
+            Err(BwrapDtltoError::OomKilled {
+                limit_bytes,
+                ref stderr,
+            }) if limit_bytes == 4 * 1024 * 1024 * 1024 && stderr == "cgroup OOM kill"
+        ));
+
+        // 3. cancelled returns Ok(Err(Cancelled))
+        let cancel_done = DtltoBackendJobDone {
+            ok: false,
+            obj_digest: String::new(),
+            obj_raw_size: 0,
+            error: "cancelled".to_string(),
+            duration_ms: 5,
+            oom_killed: false,
+            oom_limit_bytes: 0,
+        };
+        let cancel_res = verify_guest_dtlto_backend_outcome(&cancel_done, Vec::new(), target)
+            .expect("cancel must not trigger GuestProtocolViolation");
+        assert!(matches!(cancel_res, Err(BwrapDtltoError::Cancelled)));
+
+        // 4. Digest mismatch returns Err(GuestProtocolViolation::IntegrityMismatch)
+        let bad_digest_done = DtltoBackendJobDone {
+            ok: true,
+            obj_digest: "f".repeat(64),
+            obj_raw_size: valid_len,
+            error: String::new(),
+            duration_ms: 10,
+            oom_killed: false,
+            oom_limit_bytes: 0,
+        };
+        assert!(matches!(
+            verify_guest_dtlto_backend_outcome(&bad_digest_done, valid_elf.clone(), target),
+            Err(GuestProtocolViolation::IntegrityMismatch { .. })
+        ));
+
+        // 5. Non-ELF bytes with valid digest returns Err(GuestProtocolViolation::Policy)
+        let non_elf = b"not an elf object".to_vec();
+        let non_elf_digest = blake3::hash(&non_elf).to_hex().to_string();
+        let non_elf_done = DtltoBackendJobDone {
+            ok: true,
+            obj_digest: non_elf_digest,
+            obj_raw_size: non_elf.len() as u64,
+            error: String::new(),
+            duration_ms: 10,
+            oom_killed: false,
+            oom_limit_bytes: 0,
+        };
+        assert!(matches!(
+            verify_guest_dtlto_backend_outcome(&non_elf_done, non_elf, target),
+            Err(GuestProtocolViolation::Policy(_))
+        ));
+
+        // 6. !done.ok with non-empty obj_bytes or ok && oom_killed returns Policy violation
+        let bad_fail_done = DtltoBackendJobDone {
+            ok: false,
+            obj_digest: String::new(),
+            obj_raw_size: 0,
+            error: "boom".to_string(),
+            duration_ms: 1,
+            oom_killed: false,
+            oom_limit_bytes: 0,
+        };
+        assert!(matches!(
+            verify_guest_dtlto_backend_outcome(&bad_fail_done, vec![1, 2, 3], target),
+            Err(GuestProtocolViolation::Policy(_))
+        ));
+        let bad_ok_oom_done = DtltoBackendJobDone {
+            ok: true,
+            obj_digest: valid_digest,
+            obj_raw_size: valid_len,
+            error: String::new(),
+            duration_ms: 1,
+            oom_killed: true,
+            oom_limit_bytes: 1024,
+        };
+        assert!(matches!(
+            verify_guest_dtlto_backend_outcome(&bad_ok_oom_done, valid_elf, target),
+            Err(GuestProtocolViolation::Policy(_))
+        ));
+
+        // 7. HostOutputBlobReceiver clamps dtlto_fallback unless transparent_dtlto=true
+        //    and scrubs/zeros dtlto_telemetry.
+        let mut r = HostOutputBlobReceiver::new(None);
+        r.set_transparent_dtlto(false);
+        let verified_clamped = r
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs: Vec::new(),
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 3,
+                    dtlto_fallback: true,
+                    dtlto_telemetry: Some(crate::proto::DtltoJobTelemetry {
+                        jobs: 99,
+                        hits: 88,
+                        misses: 11,
+                        wall_ms: 50,
+                        local_fallback_jobs: 2,
+                        fallback_reason: "Bearer secret_token_123 failed".to_string(),
+                    }),
+                },
+                &default_rustc_spec(),
+            )
+            .unwrap();
+        match verified_clamped.outcome {
+            ExecutionOutcome::Completed {
+                dtlto_fallback,
+                dtlto_telemetry,
+                ..
+            } => {
+                assert!(!dtlto_fallback);
+                let telem = dtlto_telemetry.expect("telemetry preserved");
+                assert_eq!(telem.jobs, 0);
+                assert_eq!(telem.hits, 0);
+                assert_eq!(telem.misses, 0);
+                assert_eq!(telem.wall_ms, 50);
+                assert_eq!(telem.local_fallback_jobs, 2);
+                assert!(!telem.fallback_reason.contains("secret_token_123"));
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        let mut r_trans = HostOutputBlobReceiver::new(None);
+        r_trans.set_transparent_dtlto(true);
+        let verified_trans = r_trans
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs: Vec::new(),
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 3,
+                    dtlto_fallback: true,
+                    dtlto_telemetry: None,
+                },
+                &default_rustc_spec(),
+            )
+            .unwrap();
+        assert!(matches!(
+            verified_trans.outcome,
+            ExecutionOutcome::Completed {
+                dtlto_fallback: true,
+                ..
+            }
         ));
     }
 }

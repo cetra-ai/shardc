@@ -683,8 +683,13 @@ struct WorkerSessionEntry {
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
+fn is_dtlto_sandbox_mode(sandbox_mode: &str) -> bool {
+    sandbox_mode == crate::config::SANDBOX_MODE_LINUX_NS
+        || sandbox_mode == crate::config::SANDBOX_MODE_KVM_MICROVM
+}
+
 fn clamp_toolchains_for_sandbox(toolchains: &mut [ToolchainInfo], sandbox_mode: &str) {
-    let allow_dtlto_leader = sandbox_mode == "linux-ns";
+    let allow_dtlto_leader = is_dtlto_sandbox_mode(sandbox_mode);
     for tc in toolchains {
         tc.supports_bundled_rust_lld =
             tc.supports_bundled_rust_lld && tc.supports_sysroot_lld_linking;
@@ -7170,17 +7175,23 @@ impl CoordinatorState {
                         canonical_toolchains.sort();
                         let glibc_key = w.glibc_version.map(|g| (g.major, g.minor));
                         let clang_key = w.clang.as_ref().map(CanonicalClangKey::from_proto);
-                        let mut dtlto_clang_backends: Vec<(u32, Vec<String>)> = w
-                            .dtlto_clang_backends
-                            .iter()
-                            .map(|b| {
-                                let mut targets = b.supported_targets.clone();
-                                targets.sort();
-                                targets.dedup();
-                                (b.llvm_major, targets)
-                            })
-                            .collect();
-                        dtlto_clang_backends.sort();
+                        let dtlto_clang_backends: Vec<(u32, Vec<String>)> =
+                            if is_dtlto_sandbox_mode(&w.sandbox_mode) {
+                                let mut backends: Vec<(u32, Vec<String>)> = w
+                                    .dtlto_clang_backends
+                                    .iter()
+                                    .map(|b| {
+                                        let mut targets = b.supported_targets.clone();
+                                        targets.sort();
+                                        targets.dedup();
+                                        (b.llvm_major, targets)
+                                    })
+                                    .collect();
+                                backends.sort();
+                                backends
+                            } else {
+                                Vec::new()
+                            };
                         let key = GroupKey {
                             canonical_toolchains,
                             glibc_key,
@@ -10043,7 +10054,7 @@ fn worker_supports_parallel_frontend(
     let require_cranelift = request_requires_cranelift(req);
     let require_bundled_rust_lld = crate::action_key::request_requires_bundled_rust_lld(req);
     let require_dtlto_leader = crate::action_key::request_requires_dtlto_leader(req);
-    if require_dtlto_leader && worker.sandbox_mode != crate::config::SANDBOX_MODE_LINUX_NS {
+    if require_dtlto_leader && !is_dtlto_sandbox_mode(&worker.sandbox_mode) {
         return false;
     }
     let matches = |tc: &&ToolchainInfo, require_host: bool| -> bool {
@@ -10114,7 +10125,7 @@ fn worker_matches_spec(
     if worker.max_concurrent_jobs == 0 {
         return false;
     }
-    if require_dtlto_leader && worker.sandbox_mode != crate::config::SANDBOX_MODE_LINUX_NS {
+    if require_dtlto_leader && !is_dtlto_sandbox_mode(&worker.sandbox_mode) {
         return false;
     }
     if requires_tree_bundles && !worker.supports_tree_bundles {
@@ -10448,10 +10459,7 @@ fn worker_compatible_for_dtlto(
     batch: &DtltoBatchState,
     required_min_memory_bytes: u64,
 ) -> bool {
-    if w.draining
-        || w.max_concurrent_jobs == 0
-        || w.sandbox_mode != crate::config::SANDBOX_MODE_LINUX_NS
-    {
+    if w.draining || w.max_concurrent_jobs == 0 || !is_dtlto_sandbox_mode(&w.sandbox_mode) {
         return false;
     }
     if batch.require_microvm && !is_microvm_mode(&w.sandbox_mode) {
@@ -10656,7 +10664,7 @@ fn worker_eligible_for_auto_install(
             }
             let require_dtlto_leader = crate::action_key::request_requires_dtlto_leader(req);
             if require_dtlto_leader
-                && (w.sandbox_mode != crate::config::SANDBOX_MODE_LINUX_NS
+                && (!is_dtlto_sandbox_mode(&w.sandbox_mode)
                     || !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS
                         .contains(&req.target_triple.as_str()))
             {
@@ -10778,7 +10786,7 @@ fn worker_eligible_for_auto_install_spec(
             }
             let require_dtlto_leader = spec.require_dtlto_leader;
             if require_dtlto_leader
-                && (w.sandbox_mode != crate::config::SANDBOX_MODE_LINUX_NS
+                && (!is_dtlto_sandbox_mode(&w.sandbox_mode)
                     || !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS
                         .contains(&spec.target_triple.as_str()))
             {
@@ -23017,12 +23025,15 @@ mod tests {
             (sid, rx, sd_rx)
         };
 
-        // 1. In "none" and "kvm-microvm", supports_dtlto_leader is clamped to false,
-        //    while supports_bundled_rust_lld is preserved when supports_sysroot_lld_linking = true.
+        // 1. In "none", supports_dtlto_leader is clamped to false, while "kvm-microvm"
+        //    preserves advertised supports_dtlto_leader (true if guest supports it, false if legacy),
+        //    and supports_bundled_rust_lld is preserved when supports_sysroot_lld_linking = true.
         let (sid_none, _r1, _s1) =
             reg_worker("w-none", "none", make_tc(true, true, true));
         let (sid_kvm, _r2, _s2) =
             reg_worker("w-kvm", "kvm-microvm", make_tc(true, true, true));
+        let (sid_kvm_legacy, _r2b, _s2b) =
+            reg_worker("w-kvm-legacy", "kvm-microvm", make_tc(true, true, false));
         // 2. When supports_sysroot_lld_linking = false, supports_bundled_rust_lld AND
         //    supports_dtlto_leader are clamped to false even in "linux-ns".
         let (sid_no_lld, _r3, _s3) =
@@ -23039,7 +23050,11 @@ mod tests {
 
             let tc_kvm = &inner.workers["w-kvm"].toolchains[0];
             assert!(tc_kvm.supports_bundled_rust_lld);
-            assert!(!tc_kvm.supports_dtlto_leader);
+            assert!(tc_kvm.supports_dtlto_leader);
+
+            let tc_kvm_legacy = &inner.workers["w-kvm-legacy"].toolchains[0];
+            assert!(tc_kvm_legacy.supports_bundled_rust_lld);
+            assert!(!tc_kvm_legacy.supports_dtlto_leader);
 
             let tc_no_lld = &inner.workers["w-ns-no-lld"].toolchains[0];
             assert!(!tc_no_lld.supports_bundled_rust_lld);
@@ -23050,9 +23065,10 @@ mod tests {
             assert!(tc_ns_ok.supports_dtlto_leader);
         }
 
-        // 4. update_toolchains also enforces clamping on all three workers.
+        // 4. update_toolchains also enforces clamping on all workers.
         state.update_toolchains("w-none", sid_none, vec![make_tc(true, true, true)]);
         state.update_toolchains("w-kvm", sid_kvm, vec![make_tc(true, true, true)]);
+        state.update_toolchains("w-kvm-legacy", sid_kvm_legacy, vec![make_tc(true, true, false)]);
         state.update_toolchains("w-ns-no-lld", sid_no_lld, vec![make_tc(false, true, true)]);
         state.update_toolchains("w-ns-ok", sid_ns_ok, vec![make_tc(true, true, true)]);
 
@@ -23061,7 +23077,9 @@ mod tests {
             assert!(inner.workers["w-none"].toolchains[0].supports_bundled_rust_lld);
             assert!(!inner.workers["w-none"].toolchains[0].supports_dtlto_leader);
             assert!(inner.workers["w-kvm"].toolchains[0].supports_bundled_rust_lld);
-            assert!(!inner.workers["w-kvm"].toolchains[0].supports_dtlto_leader);
+            assert!(inner.workers["w-kvm"].toolchains[0].supports_dtlto_leader);
+            assert!(inner.workers["w-kvm-legacy"].toolchains[0].supports_bundled_rust_lld);
+            assert!(!inner.workers["w-kvm-legacy"].toolchains[0].supports_dtlto_leader);
             assert!(!inner.workers["w-ns-no-lld"].toolchains[0].supports_bundled_rust_lld);
             assert!(!inner.workers["w-ns-no-lld"].toolchains[0].supports_dtlto_leader);
             assert!(inner.workers["w-ns-ok"].toolchains[0].supports_bundled_rust_lld);

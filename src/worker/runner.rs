@@ -63,9 +63,10 @@ use crate::worker::codegen_plugin::{
 use crate::worker::executor::{
     BitcodeShardExecutionConfig, ConfinedHostFile, DtltoBatchExecutionOutcome, DtltoHostBridge,
     DtltoLinkLeaderConfig, ExecutionContext, ExecutionOutcome, Executor, LocalProcessExecutor,
-    OutputUploadEntry, OutputUploadPayload, OutputUploader, PipelinedMetadataEmit,
-    ShardExecutionConfig, ShardExecutionRole, SlotControlMsg,
+    MAX_CONCURRENT_BITCODE_CGU_READS, OutputUploadEntry, OutputUploadPayload, OutputUploader,
+    PipelinedMetadataEmit, ShardExecutionConfig, ShardExecutionRole, SlotControlMsg,
 };
+use crate::worker::guest_client::{HostGuestDtltoBridge, HostResolvedDtltoResult};
 use crate::worker::imds::{DEFAULT_IMDS_BASE_URL, DEFAULT_IMDS_POLL_INTERVAL};
 use crate::worker::erofs_store::{
     ErofsGcAction, ErofsPackOutcome, ErofsReconcileReport, ErofsToolchainStore,
@@ -80,7 +81,9 @@ use crate::worker::toolchain::{
 };
 use crate::worker::tree_cache::{TreePinGuard, WorkerTreeCache};
 use crate::worker::vm_driver::{MicroVmDriverConfig, SingleVmFirecrackerDriver};
-use crate::worker::vm_exec::{KvmBitcodeJobParams, KvmClangJobParams, KvmRustcJobParams};
+use crate::worker::vm_exec::{
+    KvmBitcodeJobParams, KvmClangJobParams, KvmDtltoBackendJobParams, KvmRustcJobParams,
+};
 use crate::worker::vm_pool::{FirecrackerVmBackend, MicroVmPool, MicroVmPoolConfig, VmBackend};
 
 struct ActiveJobGuard {
@@ -2266,13 +2269,320 @@ struct GrpcDtltoHostBridge {
     active_rxs: Mutex<HashMap<String, mpsc::UnboundedReceiver<DtltoBatchEvent>>>,
 }
 
+impl GrpcDtltoHostBridge {
+    async fn cancel_batch_inner(&self, batch_id: &str, parent_job_id: &str, reason: &str) {
+        self.batch_mailboxes
+            .lock()
+            .expect("dtlto_batch_mailboxes mutex poisoned")
+            .remove(batch_id);
+        self.active_rxs
+            .lock()
+            .expect("dtlto active_rxs mutex poisoned")
+            .remove(batch_id);
+        let _ = self
+            .out_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchCancel(
+                    ThinLtoBatchCancel {
+                        batch_id: batch_id.to_string(),
+                        parent_job_id: parent_job_id.to_string(),
+                        reason: reason.to_string(),
+                    },
+                )),
+            })
+            .await;
+    }
+}
+
+async fn upload_dtlto_transient_files(
+    dtlto_client: &DtltoServiceClient<CoordinatorChannel>,
+    batch_id: &str,
+    upload_items: Vec<(String, ConfinedHostFile)>,
+) -> Result<(), String> {
+    if upload_items.is_empty() {
+        return Ok(());
+    }
+    let expected_blobs = upload_items.len();
+    let (chunk_tx, chunk_rx) = mpsc::channel::<DtltoTransientChunk>(8);
+    let batch_id_c = batch_id.to_string();
+    let prod_handle = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        use std::io::Read as _;
+
+        for (digest, host_file) in upload_items {
+            let mut file = crate::worker::safe_fs::open_confined_regular_file(
+                &host_file.root_dir,
+                &host_file.rel_path,
+            )
+            .map_err(|e| format!("failed opening confined DTLTO blob {digest}: {e}"))?;
+            let meta_len = file
+                .metadata()
+                .map_err(|e| format!("failed stat on confined DTLTO blob {digest}: {e}"))?
+                .len();
+            if meta_len != host_file.size_bytes {
+                return Err(format!(
+                    "DTLTO blob {digest} size changed: expected {}, got {meta_len}",
+                    host_file.size_bytes
+                ));
+            }
+            let level = adaptive_zstd_level(host_file.size_bytes);
+            if host_file.size_bytes == 0 {
+                let mut extra = [0u8; 1];
+                let n = file.read(&mut extra).map_err(|e| {
+                    format!("failed verifying empty DTLTO blob {digest} EOF: {e}")
+                })?;
+                if n != 0 {
+                    return Err(format!("DTLTO blob {digest} grew past 0 bytes"));
+                }
+                let chunk = DtltoTransientChunk {
+                    batch_id: batch_id_c.clone(),
+                    digest,
+                    total_size: 0,
+                    offset: 0,
+                    zstd_data: Vec::new(),
+                    raw_len: 0,
+                };
+                if chunk_tx.blocking_send(chunk).is_err() {
+                    return Err("DTLTO transient upload stream closed early".to_string());
+                }
+                continue;
+            }
+
+            let mut offset: u64 = 0;
+            let mut chunk_idx: usize = 0;
+            let mut buf = vec![0u8; CHUNK_SIZE_BYTES];
+            while offset < host_file.size_bytes {
+                let want = (host_file.size_bytes - offset).min(CHUNK_SIZE_BYTES as u64) as usize;
+                let mut filled = 0usize;
+                while filled < want {
+                    match file.read(&mut buf[filled..want]) {
+                        Ok(0) => {
+                            return Err(format!(
+                                "DTLTO blob {digest} truncated before expected {} bytes (got {})",
+                                host_file.size_bytes,
+                                offset + filled as u64
+                            ));
+                        }
+                        Ok(n) => filled += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            return Err(format!(
+                                "failed reading confined DTLTO blob {digest}: {e}"
+                            ));
+                        }
+                    }
+                }
+                let zstd_data = compress_chunk_level(&buf[..filled], level)
+                    .map_err(|e| format!("failed compressing DTLTO blob {digest} chunk: {e}"))?;
+                let chunk = DtltoTransientChunk {
+                    batch_id: if chunk_idx == 0 {
+                        batch_id_c.clone()
+                    } else {
+                        String::new()
+                    },
+                    digest: if chunk_idx == 0 {
+                        digest.clone()
+                    } else {
+                        String::new()
+                    },
+                    total_size: if chunk_idx == 0 {
+                        host_file.size_bytes
+                    } else {
+                        0
+                    },
+                    offset,
+                    zstd_data,
+                    raw_len: filled as u64,
+                };
+                if chunk_tx.blocking_send(chunk).is_err() {
+                    return Err("DTLTO transient upload stream closed early".to_string());
+                }
+                offset += filled as u64;
+                chunk_idx += 1;
+            }
+            let mut extra = [0u8; 1];
+            loop {
+                match file.read(&mut extra) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        return Err(format!(
+                            "DTLTO blob {digest} grew past {}",
+                            host_file.size_bytes
+                        ));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(format!("failed verifying DTLTO blob {digest} EOF: {e}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+
+    let mut client = dtlto_client.clone();
+    let (rpc_res, prod_res) = tokio::join!(
+        client.upload_transient_blobs(ReceiverStream::new(chunk_rx)),
+        prod_handle
+    );
+    match (prod_res, rpc_res) {
+        (Ok(Ok(())), Ok(resp)) => {
+            let uploaded = resp.into_inner().blobs_uploaded as usize;
+            if uploaded == expected_blobs {
+                Ok(())
+            } else {
+                Err(format!(
+                    "DTLTO transient upload count mismatch: uploaded {uploaded}, expected {expected_blobs}"
+                ))
+            }
+        }
+        (Ok(Err(prod_err)), _) => Err(prod_err),
+        (Err(join_err), _) => Err(format!(
+            "DTLTO transient upload producer panicked: {join_err}"
+        )),
+        (Ok(Ok(())), Err(status)) => {
+            Err(format!("DTLTO UploadTransientBlobs RPC failed: {status}"))
+        }
+    }
+}
+
+async fn fetch_dtlto_output_object_from_cas(
+    cas_pool: &Arc<WorkerCasPool>,
+    sandbox_mgr: &Arc<SandboxManager>,
+    digest: &str,
+    expected_raw_size: u64,
+) -> Result<Vec<u8>, String> {
+    if !crate::dtlto_validate::is_valid_blake3_hex(digest) {
+        return Err(format!("invalid DTLTO output digest {digest:?}"));
+    }
+    if expected_raw_size == 0
+        || expected_raw_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+    {
+        return Err(format!(
+            "invalid DTLTO output expected_raw_size {expected_raw_size}"
+        ));
+    }
+    let pins = pull_digests_into_cas_singleflight(cas_pool, sandbox_mgr, [digest.to_string()])
+        .await
+        .map_err(|e| format!("failed downloading DTLTO output {digest}: {e:#}"))?;
+    let sandbox_mgr_c = Arc::clone(sandbox_mgr);
+    let digest_owned = digest.to_string();
+    tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let _keep_pins = pins;
+        let key = CasBlobKey::new(&digest_owned, false);
+        let path = sandbox_mgr_c.cas.blob_path(&key).map_err(|e| {
+            format!("missing CAS blob path for DTLTO output {digest_owned}: {e}")
+        })?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("invalid CAS blob path for {digest_owned}"))?;
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| format!("invalid CAS blob filename for {digest_owned}"))?;
+        let mut file =
+            crate::worker::safe_fs::open_confined_regular_file(parent, Path::new(file_name))
+                .map_err(|e| {
+                    format!("failed opening confined CAS blob for {digest_owned}: {e}")
+                })?;
+        let bytes = crate::worker::safe_fs::read_opened_file_bounded(
+            &mut file,
+            crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES,
+        )
+        .map_err(|e| format!("failed reading CAS blob for {digest_owned}: {e}"))?;
+        if bytes.len() as u64 != expected_raw_size {
+            return Err(format!(
+                "DTLTO output {digest_owned} size mismatch: expected {expected_raw_size}, got {}",
+                bytes.len()
+            ));
+        }
+        Ok(bytes)
+    })
+    .await
+    .map_err(|e| format!("DTLTO output read task panicked: {e}"))?
+}
+
+async fn resolve_dtlto_job_result(
+    cas_pool: &Arc<WorkerCasPool>,
+    sandbox_mgr: &Arc<SandboxManager>,
+    res: ThinLtoJobResult,
+) -> Result<HostResolvedDtltoResult, String> {
+    if res.compile_locally {
+        return Ok(HostResolvedDtltoResult {
+            batch_id: res.batch_id,
+            job_index: res.job_index,
+            compile_locally: true,
+            obj_digest: String::new(),
+            obj_bytes: Vec::new(),
+            error: res.error,
+            from_cache: res.from_cache,
+        });
+    }
+    if res.obj_raw_size == 0
+        || res.obj_raw_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+    {
+        return Err(format!(
+            "DTLTO job {} invalid obj_raw_size {}",
+            res.job_index, res.obj_raw_size
+        ));
+    }
+    if !crate::dtlto_validate::is_valid_blake3_hex(&res.obj_digest) {
+        return Err(format!(
+            "DTLTO job {} invalid obj_digest {:?}",
+            res.job_index, res.obj_digest
+        ));
+    }
+
+    let obj_bytes = if !res.obj_zstd_inline.is_empty() {
+        let zstd = res.obj_zstd_inline;
+        let raw_len = res.obj_raw_size as usize;
+        tokio::task::spawn_blocking(move || {
+            crate::worker::bitcode::decompress_bitcode_inline(&zstd, raw_len)
+                .map_err(|e| format!("DTLTO inline .o decompress failed: {e:#}"))
+        })
+        .await
+        .map_err(|e| format!("DTLTO inline .o decompress task panicked: {e}"))??
+    } else {
+        fetch_dtlto_output_object_from_cas(cas_pool, sandbox_mgr, &res.obj_digest, res.obj_raw_size)
+            .await?
+    };
+
+    let expected_digest = res.obj_digest.clone();
+    let expected_size = res.obj_raw_size;
+    let job_index = res.job_index;
+    let obj_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        if obj_bytes.len() as u64 != expected_size {
+            return Err(format!(
+                "DTLTO job {job_index} output size mismatch: expected {expected_size}, got {}",
+                obj_bytes.len()
+            ));
+        }
+        let actual_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+        if actual_digest != expected_digest {
+            return Err(format!(
+                "DTLTO job {job_index} output digest mismatch: expected {expected_digest}, got {actual_digest}"
+            ));
+        }
+        Ok(obj_bytes)
+    })
+    .await
+    .map_err(|e| format!("DTLTO output verify task panicked: {e}"))??;
+
+    Ok(HostResolvedDtltoResult {
+        batch_id: res.batch_id,
+        job_index: res.job_index,
+        compile_locally: false,
+        obj_digest: res.obj_digest,
+        obj_bytes,
+        error: res.error,
+        from_cache: res.from_cache,
+    })
+}
+
 #[async_trait::async_trait]
-impl DtltoHostBridge for GrpcDtltoHostBridge {
-    async fn submit_and_upload_missing(
+impl HostGuestDtltoBridge for GrpcDtltoHostBridge {
+    async fn submit_batch(
         &self,
         submit: ThinLtoBatchSubmit,
-        digest_to_host_file: HashMap<String, ConfinedHostFile>,
-    ) -> Result<(), String> {
+    ) -> Result<ThinLtoRequestBlobs, String> {
         let batch_id = submit.batch_id.clone();
         let parent_job_id = submit.parent_job_id.clone();
         let (tx, mut rx) = mpsc::unbounded_channel::<DtltoBatchEvent>();
@@ -2301,7 +2611,9 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
             match rx.recv().await {
                 Some(DtltoBatchEvent::RequestBlobs(req)) => break req,
                 Some(DtltoBatchEvent::JobResult(_)) => {
-                    return Err("unexpected ThinLtoJobResult before ThinLtoRequestBlobs".to_string());
+                    return Err(
+                        "unexpected ThinLtoJobResult before ThinLtoRequestBlobs".to_string(),
+                    );
                 }
                 None => {
                     return Err(
@@ -2317,184 +2629,202 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
                 req_blobs.batch_id, req_blobs.parent_job_id
             ));
         }
+
+        if req_blobs.rejected_reason.is_empty() {
+            self.active_rxs
+                .lock()
+                .expect("dtlto active_rxs mutex poisoned")
+                .insert(batch_id, rx);
+            mb_guard.disarm();
+        }
+        Ok(req_blobs)
+    }
+
+    async fn upload_missing_blobs(
+        &self,
+        batch_id: &str,
+        parent_job_id: &str,
+        missing_files: HashMap<String, ConfinedHostFile>,
+    ) -> Result<(), String> {
+        if missing_files.is_empty() {
+            return Ok(());
+        }
+        let upload_items: Vec<(String, ConfinedHostFile)> = missing_files.into_iter().collect();
+        if let Err(err) =
+            upload_dtlto_transient_files(&self.dtlto_client, batch_id, upload_items).await
+        {
+            self.cancel_batch_inner(batch_id, parent_job_id, "transient upload failed")
+                .await;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    async fn run_batch_and_stream_results(
+        &self,
+        batch_id: &str,
+        parent_job_id: &str,
+        job_count: usize,
+        result_tx: mpsc::Sender<HostResolvedDtltoResult>,
+    ) -> Result<(), String> {
+        let _mb_guard = DtltoBatchMailboxGuard {
+            mailboxes: Arc::clone(&self.batch_mailboxes),
+            batch_id: batch_id.to_string(),
+            disarmed: false,
+        };
+        let rx_opt = self
+            .active_rxs
+            .lock()
+            .expect("dtlto active_rxs mutex poisoned")
+            .remove(batch_id);
+        let Some(mut rx) = rx_opt else {
+            self.cancel_batch_inner(batch_id, parent_job_id, "missing DTLTO batch receiver")
+                .await;
+            return Err("missing DTLTO batch receiver".to_string());
+        };
+
+        if self
+            .out_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(
+                    ThinLtoBatchInputsReady {
+                        batch_id: batch_id.to_string(),
+                        parent_job_id: parent_job_id.to_string(),
+                    },
+                )),
+            })
+            .await
+            .is_err()
+        {
+            self.cancel_batch_inner(
+                batch_id,
+                parent_job_id,
+                "coordinator session closed sending ThinLtoBatchInputsReady",
+            )
+            .await;
+            return Err("coordinator session closed sending ThinLtoBatchInputsReady".to_string());
+        }
+
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_BITCODE_CGU_READS));
+        let mut tasks: JoinSet<Result<HostResolvedDtltoResult, String>> = JoinSet::new();
+        let mut received_count = 0usize;
+
+        while received_count < job_count || !tasks.is_empty() {
+            tokio::select! {
+                biased;
+                maybe_msg = rx.recv(), if received_count < job_count => match maybe_msg {
+                    Some(DtltoBatchEvent::JobResult(res)) => {
+                        if res.batch_id != batch_id || res.parent_job_id != parent_job_id {
+                            tasks.abort_all();
+                            self.cancel_batch_inner(batch_id, parent_job_id, "ThinLtoJobResult mismatch")
+                                .await;
+                            return Err(format!(
+                                "ThinLtoJobResult mismatch: got ({}, {}), expected ({batch_id}, {parent_job_id})",
+                                res.batch_id, res.parent_job_id
+                            ));
+                        }
+                        received_count += 1;
+                        let cas_pool = Arc::clone(&self.cas_pool);
+                        let sandbox_mgr = Arc::clone(&self.sandbox_mgr);
+                        let sem_c = Arc::clone(&sem);
+                        tasks.spawn(async move {
+                            let _permit = sem_c
+                                .acquire_owned()
+                                .await
+                                .map_err(|_| "DTLTO result resolve semaphore closed".to_string())?;
+                            resolve_dtlto_job_result(&cas_pool, &sandbox_mgr, res).await
+                        });
+                    }
+                    Some(DtltoBatchEvent::RequestBlobs(late)) => {
+                        tasks.abort_all();
+                        let reason = if late.rejected_reason.is_empty() {
+                            "DTLTO batch rejected at inputs-ready".to_string()
+                        } else {
+                            late.rejected_reason
+                        };
+                        self.cancel_batch_inner(batch_id, parent_job_id, &reason).await;
+                        return Err(reason);
+                    }
+                    None => {
+                        tasks.abort_all();
+                        self.cancel_batch_inner(
+                            batch_id,
+                            parent_job_id,
+                            "coordinator session closed during DTLTO batch",
+                        )
+                        .await;
+                        return Err("coordinator session closed during DTLTO batch".to_string());
+                    }
+                },
+                maybe_done = tasks.join_next(), if !tasks.is_empty() => match maybe_done {
+                    Some(Ok(Ok(resolved))) => {
+                        if result_tx.send(resolved).await.is_err() {
+                            tasks.abort_all();
+                            self.cancel_batch_inner(
+                                batch_id,
+                                parent_job_id,
+                                "guest DTLTO result receiver closed",
+                            )
+                            .await;
+                            return Err("guest DTLTO result receiver closed".to_string());
+                        }
+                    }
+                    Some(Ok(Err(err))) => {
+                        tasks.abort_all();
+                        self.cancel_batch_inner(batch_id, parent_job_id, &err).await;
+                        return Err(err);
+                    }
+                    Some(Err(join_err)) => {
+                        tasks.abort_all();
+                        let msg = format!("DTLTO result resolve task panicked: {join_err}");
+                        self.cancel_batch_inner(batch_id, parent_job_id, &msg).await;
+                        return Err(msg);
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn cancel_batch(&self, batch_id: &str, parent_job_id: &str, reason: &str) {
+        self.cancel_batch_inner(batch_id, parent_job_id, reason).await;
+    }
+}
+
+#[async_trait::async_trait]
+impl DtltoHostBridge for GrpcDtltoHostBridge {
+    async fn submit_and_upload_missing(
+        &self,
+        submit: ThinLtoBatchSubmit,
+        digest_to_host_file: HashMap<String, ConfinedHostFile>,
+    ) -> Result<(), String> {
+        let batch_id = submit.batch_id.clone();
+        let parent_job_id = submit.parent_job_id.clone();
+        let req_blobs = self.submit_batch(submit).await?;
         if !req_blobs.rejected_reason.is_empty() {
             return Err(req_blobs.rejected_reason);
         }
 
-        if !req_blobs.missing_digests.is_empty() {
-            let expected_blobs = req_blobs.missing_digests.len();
-            let mut upload_items = Vec::with_capacity(expected_blobs);
-            for digest in req_blobs.missing_digests {
-                let Some(host_file) = digest_to_host_file.get(&digest).cloned() else {
-                    self.cancel_batch(
-                        &batch_id,
-                        &parent_job_id,
-                        "missing ConfinedHostFile for requested DTLTO digest",
-                    )
-                    .await;
-                    return Err(format!(
-                        "missing ConfinedHostFile for requested DTLTO digest {digest}"
-                    ));
-                };
-                upload_items.push((digest, host_file));
-            }
-
-            let (chunk_tx, chunk_rx) = mpsc::channel::<DtltoTransientChunk>(8);
-            let batch_id_c = batch_id.clone();
-            let prod_handle = tokio::task::spawn_blocking(move || -> Result<(), String> {
-                use std::io::Read as _;
-
-                for (digest, host_file) in upload_items {
-                    let mut file = crate::worker::safe_fs::open_confined_regular_file(
-                        &host_file.root_dir,
-                        &host_file.rel_path,
-                    )
-                    .map_err(|e| format!("failed opening confined DTLTO blob {digest}: {e}"))?;
-                    let meta_len = file
-                        .metadata()
-                        .map_err(|e| format!("failed stat on confined DTLTO blob {digest}: {e}"))?
-                        .len();
-                    if meta_len != host_file.size_bytes {
-                        return Err(format!(
-                            "DTLTO blob {digest} size changed: expected {}, got {meta_len}",
-                            host_file.size_bytes
-                        ));
-                    }
-                    let level = adaptive_zstd_level(host_file.size_bytes);
-                    if host_file.size_bytes == 0 {
-                        let mut extra = [0u8; 1];
-                        let n = file.read(&mut extra).map_err(|e| {
-                            format!("failed verifying empty DTLTO blob {digest} EOF: {e}")
-                        })?;
-                        if n != 0 {
-                            return Err(format!("DTLTO blob {digest} grew past 0 bytes"));
-                        }
-                        let chunk = DtltoTransientChunk {
-                            batch_id: batch_id_c.clone(),
-                            digest,
-                            total_size: 0,
-                            offset: 0,
-                            zstd_data: Vec::new(),
-                            raw_len: 0,
-                        };
-                        if chunk_tx.blocking_send(chunk).is_err() {
-                            return Err("DTLTO transient upload stream closed early".to_string());
-                        }
-                        continue;
-                    }
-
-                    let mut offset: u64 = 0;
-                    let mut chunk_idx: usize = 0;
-                    let mut buf = vec![0u8; CHUNK_SIZE_BYTES];
-                    while offset < host_file.size_bytes {
-                        let want =
-                            (host_file.size_bytes - offset).min(CHUNK_SIZE_BYTES as u64) as usize;
-                        let mut filled = 0usize;
-                        while filled < want {
-                            match file.read(&mut buf[filled..want]) {
-                                Ok(0) => {
-                                    return Err(format!(
-                                        "DTLTO blob {digest} truncated before expected {} bytes (got {})",
-                                        host_file.size_bytes,
-                                        offset + filled as u64
-                                    ));
-                                }
-                                Ok(n) => filled += n,
-                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                                Err(e) => {
-                                    return Err(format!(
-                                        "failed reading confined DTLTO blob {digest}: {e}"
-                                    ));
-                                }
-                            }
-                        }
-                        let zstd_data =
-                            compress_chunk_level(&buf[..filled], level).map_err(|e| {
-                                format!("failed compressing DTLTO blob {digest} chunk: {e}")
-                            })?;
-                        let chunk = DtltoTransientChunk {
-                            batch_id: if chunk_idx == 0 {
-                                batch_id_c.clone()
-                            } else {
-                                String::new()
-                            },
-                            digest: if chunk_idx == 0 {
-                                digest.clone()
-                            } else {
-                                String::new()
-                            },
-                            total_size: if chunk_idx == 0 {
-                                host_file.size_bytes
-                            } else {
-                                0
-                            },
-                            offset,
-                            zstd_data,
-                            raw_len: filled as u64,
-                        };
-                        if chunk_tx.blocking_send(chunk).is_err() {
-                            return Err("DTLTO transient upload stream closed early".to_string());
-                        }
-                        offset += filled as u64;
-                        chunk_idx += 1;
-                    }
-                    let mut extra = [0u8; 1];
-                    loop {
-                        match file.read(&mut extra) {
-                            Ok(0) => break,
-                            Ok(_) => {
-                                return Err(format!(
-                                    "DTLTO blob {digest} grew past {}",
-                                    host_file.size_bytes
-                                ));
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(e) => {
-                                return Err(format!(
-                                    "failed verifying DTLTO blob {digest} EOF: {e}"
-                                ));
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            });
-
-            let mut client = self.dtlto_client.clone();
-            let (rpc_res, prod_res) = tokio::join!(
-                client.upload_transient_blobs(ReceiverStream::new(chunk_rx)),
-                prod_handle
-            );
-            let upload_check: Result<(), String> = match (prod_res, rpc_res) {
-                (Ok(Ok(())), Ok(resp)) => {
-                    let uploaded = resp.into_inner().blobs_uploaded as usize;
-                    if uploaded == expected_blobs {
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "DTLTO transient upload count mismatch: uploaded {uploaded}, expected {expected_blobs}"
-                        ))
-                    }
-                }
-                (Ok(Err(prod_err)), _) => Err(prod_err),
-                (Err(join_err), _) => Err(format!("DTLTO transient upload producer panicked: {join_err}")),
-                (Ok(Ok(())), Err(status)) => Err(format!(
-                    "DTLTO UploadTransientBlobs RPC failed: {status}"
-                )),
+        let mut missing_files = HashMap::with_capacity(req_blobs.missing_digests.len());
+        for digest in req_blobs.missing_digests {
+            let Some(host_file) = digest_to_host_file.get(&digest).cloned() else {
+                self.cancel_batch_inner(
+                    &batch_id,
+                    &parent_job_id,
+                    "missing ConfinedHostFile for requested DTLTO digest",
+                )
+                .await;
+                return Err(format!(
+                    "missing ConfinedHostFile for requested DTLTO digest {digest}"
+                ));
             };
-            if let Err(err) = upload_check {
-                self.cancel_batch(&batch_id, &parent_job_id, "transient upload failed")
-                    .await;
-                return Err(err);
-            }
+            missing_files.insert(digest, host_file);
         }
 
-        self.active_rxs
-            .lock()
-            .expect("dtlto active_rxs mutex poisoned")
-            .insert(batch_id, rx);
-        mb_guard.disarm();
-        Ok(())
+        self.upload_missing_blobs(&batch_id, &parent_job_id, missing_files)
+            .await
     }
 
     async fn run_batch_and_collect_results(
@@ -2514,7 +2844,7 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
             .expect("dtlto active_rxs mutex poisoned")
             .remove(batch_id);
         let Some(mut rx) = rx_opt else {
-            self.cancel_batch(batch_id, parent_job_id, "missing DTLTO batch receiver")
+            self.cancel_batch_inner(batch_id, parent_job_id, "missing DTLTO batch receiver")
                 .await;
             return Err("missing DTLTO batch receiver".to_string());
         };
@@ -2532,7 +2862,7 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
             .await
             .is_err()
         {
-            self.cancel_batch(
+            self.cancel_batch_inner(
                 batch_id,
                 parent_job_id,
                 "coordinator session closed sending ThinLtoBatchInputsReady",
@@ -2546,7 +2876,7 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
             match rx.recv().await {
                 Some(DtltoBatchEvent::JobResult(res)) => {
                     if res.batch_id != batch_id || res.parent_job_id != parent_job_id {
-                        self.cancel_batch(batch_id, parent_job_id, "ThinLtoJobResult mismatch")
+                        self.cancel_batch_inner(batch_id, parent_job_id, "ThinLtoJobResult mismatch")
                             .await;
                         return Err(format!(
                             "ThinLtoJobResult mismatch: got ({}, {}), expected ({batch_id}, {parent_job_id})",
@@ -2561,11 +2891,11 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
                     } else {
                         late.rejected_reason
                     };
-                    self.cancel_batch(batch_id, parent_job_id, &reason).await;
+                    self.cancel_batch_inner(batch_id, parent_job_id, &reason).await;
                     return Err(reason);
                 }
                 None => {
-                    self.cancel_batch(
+                    self.cancel_batch_inner(
                         batch_id,
                         parent_job_id,
                         "coordinator session closed during DTLTO batch",
@@ -2584,77 +2914,12 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
         digest: &str,
         expected_raw_size: u64,
     ) -> Result<Vec<u8>, String> {
-        if !crate::dtlto_validate::is_valid_blake3_hex(digest) {
-            return Err(format!("invalid DTLTO output digest {digest:?}"));
-        }
-        if expected_raw_size == 0
-            || expected_raw_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
-        {
-            return Err(format!(
-                "invalid DTLTO output expected_raw_size {expected_raw_size}"
-            ));
-        }
-        let pins =
-            pull_digests_into_cas_singleflight(&self.cas_pool, &self.sandbox_mgr, [digest.to_string()])
-                .await
-                .map_err(|e| format!("failed downloading DTLTO output {digest}: {e:#}"))?;
-        let sandbox_mgr_c = Arc::clone(&self.sandbox_mgr);
-        let digest_owned = digest.to_string();
-        tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-            let _keep_pins = pins;
-            let key = CasBlobKey::new(&digest_owned, false);
-            let path = sandbox_mgr_c.cas.blob_path(&key).map_err(|e| {
-                format!("missing CAS blob path for DTLTO output {digest_owned}: {e}")
-            })?;
-            let parent = path
-                .parent()
-                .ok_or_else(|| format!("invalid CAS blob path for {digest_owned}"))?;
-            let file_name = path
-                .file_name()
-                .ok_or_else(|| format!("invalid CAS blob filename for {digest_owned}"))?;
-            let mut file =
-                crate::worker::safe_fs::open_confined_regular_file(parent, Path::new(file_name))
-                    .map_err(|e| {
-                        format!("failed opening confined CAS blob for {digest_owned}: {e}")
-                    })?;
-            let bytes = crate::worker::safe_fs::read_opened_file_bounded(
-                &mut file,
-                crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES,
-            )
-            .map_err(|e| format!("failed reading CAS blob for {digest_owned}: {e}"))?;
-            if bytes.len() as u64 != expected_raw_size {
-                return Err(format!(
-                    "DTLTO output {digest_owned} size mismatch: expected {expected_raw_size}, got {}",
-                    bytes.len()
-                ));
-            }
-            Ok(bytes)
-        })
-        .await
-        .map_err(|e| format!("DTLTO output read task panicked: {e}"))?
+        fetch_dtlto_output_object_from_cas(&self.cas_pool, &self.sandbox_mgr, digest, expected_raw_size)
+            .await
     }
 
     async fn cancel_batch(&self, batch_id: &str, parent_job_id: &str, reason: &str) {
-        self.batch_mailboxes
-            .lock()
-            .expect("dtlto_batch_mailboxes mutex poisoned")
-            .remove(batch_id);
-        self.active_rxs
-            .lock()
-            .expect("dtlto active_rxs mutex poisoned")
-            .remove(batch_id);
-        let _ = self
-            .out_tx
-            .send(WorkerToCoordinator {
-                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchCancel(
-                    ThinLtoBatchCancel {
-                        batch_id: batch_id.to_string(),
-                        parent_job_id: parent_job_id.to_string(),
-                        reason: reason.to_string(),
-                    },
-                )),
-            })
-            .await;
+        self.cancel_batch_inner(batch_id, parent_job_id, reason).await;
     }
 }
 
@@ -3421,7 +3686,8 @@ fn apply_guest_capabilities_to_toolchain(
     tc.info.supports_darwin_lld_linking = has_bundled_darwin_lld || caps.supports_darwin_lld;
     tc.info.supports_msvc_lld_linking = has_bundled_msvc_lld || caps.supports_msvc_lld;
     tc.info.supports_bundled_rust_lld = has_bundled_gnu_lld && tc.info.supports_bundled_rust_lld;
-    tc.info.supports_dtlto_leader = false;
+    tc.info.supports_dtlto_leader =
+        has_bundled_gnu_lld && tc.info.supports_dtlto_leader && caps.supports_dtlto_leader;
     tc.info.rustdoc_supported = false;
     tc.rustdoc_bin = None;
 }
@@ -3780,8 +4046,8 @@ async fn run_worker_inner(
         None => None,
     };
     let allow_sysroot_lld = is_microvm || driver_bin.is_some();
-    let allow_dtlto_leader =
-        allow_sysroot_lld && matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. });
+    let allow_dtlto_leader_sandbox = allow_sysroot_lld
+        && (matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. }) || is_microvm);
     let doctest_capture_bin = match driver_target_exe.as_deref() {
         Some(exe) => match crate::worker::doctest_capture::ensure_doctest_capture_symlink(
             &config.worker_bin_dir(),
@@ -3861,7 +4127,7 @@ async fn run_worker_inner(
             tc.msvc_lld_bin = None;
         }
     }
-    if !allow_dtlto_leader {
+    if !allow_dtlto_leader_sandbox {
         for tc in &mut discovered {
             tc.info.supports_dtlto_leader = false;
         }
@@ -3959,6 +4225,10 @@ async fn run_worker_inner(
     } else {
         (None, None)
     };
+    let allow_dtlto_leader = allow_dtlto_leader_sandbox
+        && kvm_ctx
+            .as_ref()
+            .is_none_or(|k| k.guest_caps.supports_dtlto_leader);
     let dynamic_tracker = Arc::new(Mutex::new(DynamicToolchainTracker::new(
         config.worker.max_auto_installed_toolchains,
         &discovered,
@@ -4325,7 +4595,13 @@ async fn run_worker_inner(
                     .map(|d| d.info.clone())
                     .collect()
             },
-            |k| k.guest_caps.dtlto_clang_backends.clone(),
+            |k| {
+                if k.guest_caps.supports_dtlto_peer {
+                    k.guest_caps.dtlto_clang_backends.clone()
+                } else {
+                    Vec::new()
+                }
+            },
         );
         let (out_tx, out_rx) = mpsc::channel::<WorkerToCoordinator>(256);
         let reg_msg = WorkerToCoordinator {
@@ -5479,6 +5755,7 @@ async fn run_worker_inner(
                                 let active_jobs_c = Arc::clone(&active_jobs);
                                 let out_tx_c = out_tx.clone();
                                 let sandbox_mode_c = resolved_sandbox_mode.clone();
+                                let kvm_ctx_c = kvm_ctx.clone();
                                 let dtlto_timeout = job_timeout.min(Duration::from_secs(
                                     crate::dtlto_validate::DTLTO_TASK_TIMEOUT_SECS,
                                 ));
@@ -5492,6 +5769,7 @@ async fn run_worker_inner(
                                         active_jobs_c,
                                         out_tx_c,
                                         sandbox_mode_c,
+                                        kvm_ctx_c,
                                         dtlto_timeout,
                                         cancel_rx,
                                         cancel_guard,
@@ -6944,6 +7222,7 @@ async fn run_dtlto_backend_task(
     active_jobs: Arc<AtomicU32>,
     out_tx: mpsc::Sender<WorkerToCoordinator>,
     sandbox_mode: WorkerSandboxMode,
+    kvm_ctx: Option<Arc<KvmRuntimeContext>>,
     job_timeout: Duration,
     mut cancel_rx: oneshot::Receiver<()>,
     _cancel_guard: CancelKeyGuard,
@@ -6989,19 +7268,20 @@ async fn run_dtlto_backend_task(
         }
     };
 
-    let (bwrap_bin, max_job_fsize_bytes, cgroup_cpu, seccomp_mode) = match &sandbox_mode {
-        WorkerSandboxMode::LinuxNs {
-            bwrap_bin,
-            max_job_fsize_bytes,
-            cgroup_cpu,
-            seccomp_mode,
-            ..
-        } => (bwrap_bin, *max_job_fsize_bytes, cgroup_cpu, *seccomp_mode),
-        WorkerSandboxMode::None => {
+    let obj_bytes = if let Some(ref kvm) = kvm_ctx {
+        if !kvm.guest_caps.supports_dtlto_peer
+            || !kvm.guest_caps.dtlto_clang_backends.iter().any(|b| {
+                b.llvm_major == task.llvm_major
+                    && b.supported_targets.iter().any(|t| t == &task.target_triple)
+            })
+        {
             send_thin_lto_backend_done_err(
                 &out_tx,
                 &task,
-                "DTLTO backend execution requires linux-ns sandbox mode".to_string(),
+                format!(
+                    "guest microVM does not support DTLTO clang-{} backend for target {}",
+                    task.llvm_major, task.target_triple
+                ),
                 false,
                 0,
                 start,
@@ -7009,48 +7289,78 @@ async fn run_dtlto_backend_task(
             .await;
             return;
         }
-    };
+        if let Err(reason) =
+            validate_assigned_tenant_id(crate::config::SANDBOX_MODE_KVM_MICROVM, &task.tenant_id)
+        {
+            send_thin_lto_backend_done_err(&out_tx, &task, reason, false, 0, start).await;
+            return;
+        }
 
-    let Some(clang_bin) = discovered_dtlto_clangs
-        .iter()
-        .find(|d| {
-            d.info.llvm_major == task.llvm_major
-                && d.info.supported_targets.iter().any(|t| t == &task.target_triple)
-        })
-        .map(|d| d.clang_bin.clone())
-    else {
-        send_thin_lto_backend_done_err(
-            &out_tx,
-            &task,
-            format!(
-                "no DTLTO clang-{} backend supporting target {}",
-                task.llvm_major, task.target_triple
-            ),
-            false,
-            0,
-            start,
-        )
-        .await;
-        return;
-    };
+        let mut digests = Vec::with_capacity(2 + task.imports.len());
+        digests.push(task.primary_bc_digest.clone());
+        digests.push(task.index_bc_digest.clone());
+        for imp in &task.imports {
+            digests.push(imp.digest.clone());
+        }
 
-    let mut digests = Vec::with_capacity(2 + task.imports.len());
-    digests.push(task.primary_bc_digest.clone());
-    digests.push(task.index_bc_digest.clone());
-    for imp in &task.imports {
-        digests.push(imp.digest.clone());
-    }
+        let pins = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => return,
+            res = pull_digests_into_cas_singleflight(&cas_pool, &sandbox_mgr, digests) => match res {
+                Ok(p) => p,
+                Err(err) => {
+                    send_thin_lto_backend_done_err(
+                        &out_tx,
+                        &task,
+                        format!("failed fetching DTLTO inputs from CAS: {err:#}"),
+                        false,
+                        0,
+                        start,
+                    )
+                    .await;
+                    return;
+                }
+            },
+        };
 
-    let pins = tokio::select! {
-        biased;
-        _ = recv_cancel(&mut cancel_rx) => return,
-        res = pull_digests_into_cas_singleflight(&cas_pool, &sandbox_mgr, digests) => match res {
-            Ok(p) => p,
-            Err(err) => {
+        let (exec_cancel_tx, exec_cancel_rx) = oneshot::channel();
+        let vm_fut = crate::worker::vm_exec::execute_dtlto_backend_in_vm(
+            &kvm.pool,
+            KvmDtltoBackendJobParams {
+                task: task.clone(),
+                tenant_id: task.tenant_id.clone(),
+                host_cas: Arc::clone(&sandbox_mgr.cas),
+                input_pins: pins,
+                timeout: job_timeout,
+            },
+            exec_cancel_rx,
+        );
+        tokio::pin!(vm_fut);
+        let vm_res = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => {
+                let _ = exec_cancel_tx.send(());
+                let _ = vm_fut.await;
+                return;
+            }
+            res = &mut vm_fut => res,
+        };
+        match vm_res {
+            Ok(out) => out.obj_bytes,
+            Err(BwrapDtltoError::Cancelled) => return,
+            Err(BwrapDtltoError::OomKilled {
+                limit_bytes,
+                stderr,
+            }) => {
+                send_thin_lto_backend_done_err(&out_tx, &task, stderr, true, limit_bytes, start)
+                    .await;
+                return;
+            }
+            Err(BwrapDtltoError::Failed(err)) => {
                 send_thin_lto_backend_done_err(
                     &out_tx,
                     &task,
-                    format!("failed fetching DTLTO inputs from CAS: {err:#}"),
+                    format!("{err:#}"),
                     false,
                     0,
                     start,
@@ -7058,152 +7368,225 @@ async fn run_dtlto_backend_task(
                 .await;
                 return;
             }
-        },
-    };
-
-    let mut stage_entries = Vec::with_capacity(2 + task.imports.len());
-    stage_entries.push((task.primary_bc_name.clone(), task.primary_bc_digest.clone()));
-    stage_entries.push((task.index_bc_name.clone(), task.index_bc_digest.clone()));
-    for imp in &task.imports {
-        stage_entries.push((imp.name.clone(), imp.digest.clone()));
-    }
-
-    let sandbox_mgr_c = Arc::clone(&sandbox_mgr);
-    let stage_res = tokio::select! {
-        biased;
-        _ = recv_cancel(&mut cancel_rx) => return,
-        res = tokio::task::spawn_blocking(move || -> anyhow::Result<tempfile::TempDir> {
-            let stage_dir = tempfile::Builder::new()
-                .prefix("dtlto-stage-")
-                .tempdir_in(&sandbox_mgr_c.work_dir)
-                .with_context(|| {
-                    format!(
-                        "failed creating DTLTO stage_dir in {}",
-                        sandbox_mgr_c.work_dir.display()
-                    )
-                })?;
-            let mut staged: HashMap<String, String> = HashMap::with_capacity(stage_entries.len());
-            for (name, digest) in stage_entries {
-                if let Some(prev) = staged.get(&name) {
-                    anyhow::ensure!(
-                        prev == &digest,
-                        "DTLTO stage filename collision on {name:?}: {prev} vs {digest}"
-                    );
-                    continue;
-                }
-                let key = CasBlobKey::new(&digest, false);
-                let src = sandbox_mgr_c.cas.blob_path(&key).with_context(|| {
-                    format!("missing CAS blob path for DTLTO input {digest}")
-                })?;
-                let dst = stage_dir.path().join(&name);
-                match std::fs::hard_link(&src, &dst) {
-                    Ok(()) => {}
-                    Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
-                        std::fs::copy(&src, &dst).with_context(|| {
-                            format!(
-                                "failed copying DTLTO input {} to {}",
-                                src.display(),
-                                dst.display()
-                            )
-                        })?;
-                    }
-                    Err(err) => {
-                        return Err(err).with_context(|| {
-                            format!(
-                                "failed hardlinking DTLTO input {} to {}",
-                                src.display(),
-                                dst.display()
-                            )
-                        });
-                    }
-                }
-                staged.insert(name, digest);
-            }
-            Ok(stage_dir)
-        }) => res,
-    };
-
-    let stage_dir = match stage_res {
-        Ok(Ok(dir)) => dir,
-        Ok(Err(err)) => {
-            send_thin_lto_backend_done_err(
-                &out_tx,
-                &task,
-                format!("failed staging DTLTO inputs: {err:#}"),
-                false,
-                0,
-                start,
-            )
-            .await;
-            return;
         }
-        Err(err) => {
-            send_thin_lto_backend_done_err(
-                &out_tx,
-                &task,
-                format!("DTLTO input staging task failed: {err}"),
-                false,
-                0,
-                start,
-            )
-            .await;
-            return;
-        }
-    };
-
-    let compile_res = {
-        let (exec_cancel_tx, exec_cancel_rx) = oneshot::channel();
-        let compile_fut = crate::worker::bwrap::run_bwrap_dtlto_compile_with_cgroup(
-            bwrap_bin,
-            max_job_fsize_bytes,
-            &clang_bin,
-            stage_dir.path(),
-            &task.primary_bc_name,
-            &task.index_bc_name,
-            &task.target_triple,
-            &validated_common_args,
-            task.min_memory_bytes,
-            job_timeout,
-            cgroup_cpu,
-            seccomp_mode,
-            exec_cancel_rx,
-        );
-        tokio::pin!(compile_fut);
-        tokio::select! {
-            biased;
-            _ = recv_cancel(&mut cancel_rx) => {
-                let _ = exec_cancel_tx.send(());
-                let _ = compile_fut.await;
+    } else {
+        let (bwrap_bin, max_job_fsize_bytes, cgroup_cpu, seccomp_mode) = match &sandbox_mode {
+            WorkerSandboxMode::LinuxNs {
+                bwrap_bin,
+                max_job_fsize_bytes,
+                cgroup_cpu,
+                seccomp_mode,
+                ..
+            } => (bwrap_bin, *max_job_fsize_bytes, cgroup_cpu, *seccomp_mode),
+            WorkerSandboxMode::None => {
+                send_thin_lto_backend_done_err(
+                    &out_tx,
+                    &task,
+                    "DTLTO backend execution requires linux-ns sandbox mode".to_string(),
+                    false,
+                    0,
+                    start,
+                )
+                .await;
                 return;
             }
-            res = &mut compile_fut => res,
-        }
-    };
+        };
 
-    let _ = tokio::task::spawn_blocking(move || drop(stage_dir)).await;
-    drop(pins);
-
-    let obj_bytes = match compile_res {
-        Ok(out) => out.obj_bytes,
-        Err(BwrapDtltoError::Cancelled) => return,
-        Err(BwrapDtltoError::OomKilled {
-            limit_bytes,
-            stderr,
-        }) => {
-            send_thin_lto_backend_done_err(&out_tx, &task, stderr, true, limit_bytes, start).await;
-            return;
-        }
-        Err(BwrapDtltoError::Failed(err)) => {
+        let Some(clang_bin) = discovered_dtlto_clangs
+            .iter()
+            .find(|d| {
+                d.info.llvm_major == task.llvm_major
+                    && d.info.supported_targets.iter().any(|t| t == &task.target_triple)
+            })
+            .map(|d| d.clang_bin.clone())
+        else {
             send_thin_lto_backend_done_err(
                 &out_tx,
                 &task,
-                format!("{err:#}"),
+                format!(
+                    "no DTLTO clang-{} backend supporting target {}",
+                    task.llvm_major, task.target_triple
+                ),
                 false,
                 0,
                 start,
             )
             .await;
             return;
+        };
+
+        let mut digests = Vec::with_capacity(2 + task.imports.len());
+        digests.push(task.primary_bc_digest.clone());
+        digests.push(task.index_bc_digest.clone());
+        for imp in &task.imports {
+            digests.push(imp.digest.clone());
+        }
+
+        let pins = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => return,
+            res = pull_digests_into_cas_singleflight(&cas_pool, &sandbox_mgr, digests) => match res {
+                Ok(p) => p,
+                Err(err) => {
+                    send_thin_lto_backend_done_err(
+                        &out_tx,
+                        &task,
+                        format!("failed fetching DTLTO inputs from CAS: {err:#}"),
+                        false,
+                        0,
+                        start,
+                    )
+                    .await;
+                    return;
+                }
+            },
+        };
+
+        let mut stage_entries = Vec::with_capacity(2 + task.imports.len());
+        stage_entries.push((task.primary_bc_name.clone(), task.primary_bc_digest.clone()));
+        stage_entries.push((task.index_bc_name.clone(), task.index_bc_digest.clone()));
+        for imp in &task.imports {
+            stage_entries.push((imp.name.clone(), imp.digest.clone()));
+        }
+
+        let sandbox_mgr_c = Arc::clone(&sandbox_mgr);
+        let stage_res = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => return,
+            res = tokio::task::spawn_blocking(move || -> anyhow::Result<tempfile::TempDir> {
+                let stage_dir = tempfile::Builder::new()
+                    .prefix("dtlto-stage-")
+                    .tempdir_in(&sandbox_mgr_c.work_dir)
+                    .with_context(|| {
+                        format!(
+                            "failed creating DTLTO stage_dir in {}",
+                            sandbox_mgr_c.work_dir.display()
+                        )
+                    })?;
+                let mut staged: HashMap<String, String> = HashMap::with_capacity(stage_entries.len());
+                for (name, digest) in stage_entries {
+                    if let Some(prev) = staged.get(&name) {
+                        anyhow::ensure!(
+                            prev == &digest,
+                            "DTLTO stage filename collision on {name:?}: {prev} vs {digest}"
+                        );
+                        continue;
+                    }
+                    let key = CasBlobKey::new(&digest, false);
+                    let src = sandbox_mgr_c.cas.blob_path(&key).with_context(|| {
+                        format!("missing CAS blob path for DTLTO input {digest}")
+                    })?;
+                    let dst = stage_dir.path().join(&name);
+                    match std::fs::hard_link(&src, &dst) {
+                        Ok(()) => {}
+                        Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
+                            std::fs::copy(&src, &dst).with_context(|| {
+                                format!(
+                                    "failed copying DTLTO input {} to {}",
+                                    src.display(),
+                                    dst.display()
+                                )
+                            })?;
+                        }
+                        Err(err) => {
+                            return Err(err).with_context(|| {
+                                format!(
+                                    "failed hardlinking DTLTO input {} to {}",
+                                    src.display(),
+                                    dst.display()
+                                )
+                            });
+                        }
+                    }
+                    staged.insert(name, digest);
+                }
+                Ok(stage_dir)
+            }) => res,
+        };
+
+        let stage_dir = match stage_res {
+            Ok(Ok(dir)) => dir,
+            Ok(Err(err)) => {
+                send_thin_lto_backend_done_err(
+                    &out_tx,
+                    &task,
+                    format!("failed staging DTLTO inputs: {err:#}"),
+                    false,
+                    0,
+                    start,
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                send_thin_lto_backend_done_err(
+                    &out_tx,
+                    &task,
+                    format!("DTLTO input staging task failed: {err}"),
+                    false,
+                    0,
+                    start,
+                )
+                .await;
+                return;
+            }
+        };
+
+        let compile_res = {
+            let (exec_cancel_tx, exec_cancel_rx) = oneshot::channel();
+            let compile_fut = crate::worker::bwrap::run_bwrap_dtlto_compile_with_cgroup(
+                bwrap_bin,
+                max_job_fsize_bytes,
+                &clang_bin,
+                stage_dir.path(),
+                &task.primary_bc_name,
+                &task.index_bc_name,
+                &task.target_triple,
+                &validated_common_args,
+                task.min_memory_bytes,
+                job_timeout,
+                cgroup_cpu,
+                seccomp_mode,
+                exec_cancel_rx,
+            );
+            tokio::pin!(compile_fut);
+            tokio::select! {
+                biased;
+                _ = recv_cancel(&mut cancel_rx) => {
+                    let _ = exec_cancel_tx.send(());
+                    let _ = compile_fut.await;
+                    return;
+                }
+                res = &mut compile_fut => res,
+            }
+        };
+
+        let _ = tokio::task::spawn_blocking(move || drop(stage_dir)).await;
+        drop(pins);
+
+        match compile_res {
+            Ok(out) => out.obj_bytes,
+            Err(BwrapDtltoError::Cancelled) => return,
+            Err(BwrapDtltoError::OomKilled {
+                limit_bytes,
+                stderr,
+            }) => {
+                send_thin_lto_backend_done_err(&out_tx, &task, stderr, true, limit_bytes, start)
+                    .await;
+                return;
+            }
+            Err(BwrapDtltoError::Failed(err)) => {
+                send_thin_lto_backend_done_err(
+                    &out_tx,
+                    &task,
+                    format!("{err:#}"),
+                    false,
+                    0,
+                    start,
+                )
+                .await;
+                return;
+            }
         }
     };
 
@@ -8515,15 +8898,36 @@ async fn run_assigned_job(
     };
 
     let parsed_llvm_major = crate::dtlto_validate::parse_llvm_major(&req.llvm_version);
-    let dtlto_config = if matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. })
-        && link_mode == LinkMode::ClientVirtualSysroot
+    let dtlto_eligible = link_mode == LinkMode::ClientVirtualSysroot
         && (requires_bundled_rust_lld || is_transparent_dtlto)
         && matched_supports_dtlto_leader
         && crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&req.target_triple.as_str())
         && rustdoc_test.is_none()
         && !is_sharded
-        && parsed_llvm_major >= 22
-        && let Some(dtlto_client) = dtlto_client
+        && parsed_llvm_major >= 22;
+    let make_grpc_dtlto_bridge = |client: DtltoServiceClient<CoordinatorChannel>| {
+        Arc::new(GrpcDtltoHostBridge {
+            out_tx: out_tx.clone(),
+            dtlto_client: client,
+            cas_pool: Arc::clone(&cas_pool),
+            sandbox_mgr: Arc::clone(&sandbox_mgr),
+            batch_mailboxes: dtlto_batch_mailboxes.clone(),
+            active_rxs: Mutex::new(HashMap::new()),
+        })
+    };
+    let (kvm_dtlto_enabled, kvm_dtlto_bridge, dtlto_config) = if let Some(ref kvm) = kvm_ctx {
+        if dtlto_eligible
+            && kvm.guest_caps.supports_dtlto_leader
+            && let Some(client) = dtlto_client
+        {
+            let bridge: Arc<dyn HostGuestDtltoBridge> = make_grpc_dtlto_bridge(client);
+            (true, Some(bridge), None)
+        } else {
+            (false, None, None)
+        }
+    } else if matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. })
+        && dtlto_eligible
+        && let Some(client) = dtlto_client
     {
         let local_clang_bin = discovered_dtlto_clangs
             .iter()
@@ -8532,26 +8936,27 @@ async fn run_assigned_job(
                     && d.info.supported_targets.iter().any(|t| t == &req.target_triple)
             })
             .map(|d| d.clang_bin.clone());
-        let bridge: Arc<dyn DtltoHostBridge> = Arc::new(GrpcDtltoHostBridge {
-            out_tx: out_tx.clone(),
-            dtlto_client,
-            cas_pool: Arc::clone(&cas_pool),
-            sandbox_mgr: Arc::clone(&sandbox_mgr),
-            batch_mailboxes: dtlto_batch_mailboxes,
-            active_rxs: Mutex::new(HashMap::new()),
-        });
-        Some(DtltoLinkLeaderConfig {
-            llvm_major: parsed_llvm_major,
-            target_triple: req.target_triple.clone(),
-            bridge,
-            local_clang_bin,
-            work_dir: sandbox_mgr.work_dir.clone(),
-            transparent_dtlto: is_transparent_dtlto && !requires_bundled_rust_lld,
-        })
+        let bridge: Arc<dyn DtltoHostBridge> = make_grpc_dtlto_bridge(client);
+        (
+            false,
+            None,
+            Some(DtltoLinkLeaderConfig {
+                llvm_major: parsed_llvm_major,
+                target_triple: req.target_triple.clone(),
+                bridge,
+                local_clang_bin,
+                work_dir: sandbox_mgr.work_dir.clone(),
+                transparent_dtlto: is_transparent_dtlto && !requires_bundled_rust_lld,
+            }),
+        )
     } else {
-        None
+        (false, None, None)
     };
-    let dtlto_config_was_none = dtlto_config.is_none();
+    let dtlto_disabled = if kvm_ctx.is_some() {
+        !kvm_dtlto_enabled
+    } else {
+        dtlto_config.is_none()
+    };
 
     let normalized_args =
         ensure_worker_target_arg(req.normalized_args, &tc_host_triple, &req.target_triple);
@@ -8594,6 +8999,10 @@ async fn run_assigned_job(
             slot_control_tx,
             timeout: job_timeout,
             real_ws_manifest_root: req.real_ws_manifest_root,
+            thinlto_mode: req.thinlto_mode,
+            dtlto_enabled: kvm_dtlto_enabled,
+            dtlto_llvm_major: parsed_llvm_major,
+            dtlto_bridge: kvm_dtlto_bridge,
         };
         crate::worker::vm_exec::execute_rustc_job_in_vm(&kvm.pool, params, exec_cancel_rx).await
     } else {
@@ -8773,7 +9182,7 @@ async fn run_assigned_job(
                             inline_outputs,
                             dtlto_telemetry,
                             dtlto_fallback: dtlto_fallback
-                                || (is_transparent_dtlto && dtlto_config_was_none),
+                                || (is_transparent_dtlto && dtlto_disabled),
                         })),
                     })
                     .await;
@@ -8959,18 +9368,18 @@ fn find_matching_toolchain_inner(
             && (!require_cgu_plugin || tc.cgu_plugin_path.as_ref().is_some_and(|p| p.is_file()))
             && (!require_lld
                 || if require_dtlto_leader {
-                    !is_microvm
-                        && !require_darwin_lld
+                    !require_darwin_lld
                         && !require_msvc_lld
                         && crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS
                             .contains(&req.target_triple.as_str())
                         && tc.info.supports_dtlto_leader
                         && tc.info.supports_bundled_rust_lld
-                        && tc.lld_bin.as_ref().is_some_and(|p| {
-                            tc.sysroot().is_some_and(|s| {
-                                crate::worker::toolchain::is_lld_bin_inside_sysroot(p, s)
-                            })
-                        })
+                        && (is_microvm
+                            || tc.lld_bin.as_ref().is_some_and(|p| {
+                                tc.sysroot().is_some_and(|s| {
+                                    crate::worker::toolchain::is_lld_bin_inside_sysroot(p, s)
+                                })
+                            }))
                 } else if require_darwin_lld {
                     !require_bundled_rust_lld
                         && tc.info.supports_darwin_lld_linking
@@ -18215,10 +18624,10 @@ mod tests {
         assert!(!no_lld[0].supports_bundled_rust_lld);
         assert!(!no_lld[0].supports_dtlto_leader);
 
-        // 4. kvm-microvm (apply_guest_capabilities_to_toolchain + allow_dtlto_leader=false)
-        //    clamps supports_dtlto_leader=false while preserving supports_bundled_rust_lld.
-        let mut kvm_tc = base_tc;
-        let guest_caps = GuestCapabilities {
+        // 4. kvm-microvm legacy guest_caps (supports_dtlto_leader=false) clamps supports_dtlto_leader=false
+        //    while updated guest_caps (supports_dtlto_leader=true) preserves supports_dtlto_leader=true.
+        let mut kvm_tc_legacy = base_tc.clone();
+        let legacy_guest_caps = GuestCapabilities {
             host_triple: host.to_string(),
             glibc_major: 2,
             glibc_minor: 39,
@@ -18237,12 +18646,109 @@ mod tests {
             supports_dtlto_leader: false,
             supports_dtlto_peer: false,
         };
-        apply_guest_capabilities_to_toolchain(&mut kvm_tc, &guest_caps);
-        assert!(kvm_tc.info.supports_bundled_rust_lld);
-        assert!(!kvm_tc.info.supports_dtlto_leader);
-        let kvm_agg = aggregate_toolchain_infos(&[kvm_tc], true, false, false);
-        assert!(kvm_agg[0].supports_bundled_rust_lld);
-        assert!(!kvm_agg[0].supports_dtlto_leader);
+        apply_guest_capabilities_to_toolchain(&mut kvm_tc_legacy, &legacy_guest_caps);
+        assert!(kvm_tc_legacy.info.supports_bundled_rust_lld);
+        assert!(!kvm_tc_legacy.info.supports_dtlto_leader);
+        let kvm_agg_legacy = aggregate_toolchain_infos(&[kvm_tc_legacy], true, false, false);
+        assert!(kvm_agg_legacy[0].supports_bundled_rust_lld);
+        assert!(!kvm_agg_legacy[0].supports_dtlto_leader);
+
+        let mut kvm_tc_dtlto = base_tc;
+        let dtlto_guest_caps = GuestCapabilities {
+            supports_dtlto_leader: true,
+            supports_dtlto_peer: true,
+            ..legacy_guest_caps
+        };
+        apply_guest_capabilities_to_toolchain(&mut kvm_tc_dtlto, &dtlto_guest_caps);
+        assert!(kvm_tc_dtlto.info.supports_bundled_rust_lld);
+        assert!(kvm_tc_dtlto.info.supports_dtlto_leader);
+        let kvm_agg_dtlto = aggregate_toolchain_infos(&[kvm_tc_dtlto], true, true, false);
+        assert!(kvm_agg_dtlto[0].supports_bundled_rust_lld);
+        assert!(kvm_agg_dtlto[0].supports_dtlto_leader);
+    }
+
+    #[test]
+    fn apply_guest_capabilities_gates_dtlto_leader_on_guest_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let sysroot = dir.path().join("sysroot");
+        let host = "x86_64-unknown-linux-gnu";
+        let rustc_bin = sysroot.join("bin").join("rustc");
+        let bundled_lld = sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(host)
+            .join("bin")
+            .join("rust-lld");
+        std::fs::create_dir_all(rustc_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(bundled_lld.parent().unwrap()).unwrap();
+        std::fs::write(&rustc_bin, b"rustc").unwrap();
+        std::fs::write(&bundled_lld, b"rust-lld").unwrap();
+
+        let base_tc = DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.99.0".to_string(),
+                commit_hash: "deadbeef12345678".to_string(),
+                commit_date: "2026-09-01".to_string(),
+                host_triple: host.to_string(),
+                llvm_version: "22.0.0".to_string(),
+                target_triples: vec![host.to_string()],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: true,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported: false,
+                supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
+                clippy_supported: false,
+                rustdoc_supported: false,
+                supports_bundled_rust_lld: true,
+                supports_dtlto_leader: true,
+            },
+            rustc_bin,
+            clippy_bin: None,
+            rustdoc_bin: None,
+            cgu_plugin_path: None,
+            lld_bin: Some(bundled_lld),
+            darwin_lld_bin: None,
+            msvc_lld_bin: None,
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        };
+
+        let mut legacy = base_tc.clone();
+        let legacy_caps = GuestCapabilities {
+            host_triple: host.to_string(),
+            glibc_major: 2,
+            glibc_minor: 39,
+            has_glibc: true,
+            supports_native_linking: false,
+            clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
+            supports_gnu_lld: true,
+            supports_darwin_lld: false,
+            supports_real_ws_manifest: true,
+            supports_self_contained_linking: true,
+            supports_msvc_lld: false,
+            supports_ws_extra_files: true,
+            dtlto_clang_backends: Vec::new(),
+            supports_dtlto_leader: false,
+            supports_dtlto_peer: false,
+        };
+        apply_guest_capabilities_to_toolchain(&mut legacy, &legacy_caps);
+        assert!(legacy.info.supports_bundled_rust_lld);
+        assert!(!legacy.info.supports_dtlto_leader);
+
+        let mut capable = base_tc;
+        let capable_caps = GuestCapabilities {
+            supports_dtlto_leader: true,
+            supports_dtlto_peer: true,
+            ..legacy_caps
+        };
+        apply_guest_capabilities_to_toolchain(&mut capable, &capable_caps);
+        assert!(capable.info.supports_bundled_rust_lld);
+        assert!(capable.info.supports_dtlto_leader);
     }
 
     #[test]
@@ -18440,15 +18946,24 @@ mod tests {
             find_matching_toolchain(&[make_tc(true, true, system_lld)], &transparent_req, false),
             None
         );
-        // Rejects microvm mode even when all flags are true.
+        // microvm mode accepts supports_dtlto_leader=true and rejects supports_dtlto_leader=false.
         assert_eq!(
             find_matching_toolchain_with_mode(
-                &[make_tc(true, true, bundled_lld.clone())],
+                &[make_tc(false, true, bundled_lld.clone())],
                 &transparent_req,
                 false,
                 true,
             ),
             None
+        );
+        assert!(
+            find_matching_toolchain_with_mode(
+                &[make_tc(true, true, bundled_lld.clone())],
+                &transparent_req,
+                false,
+                true,
+            )
+            .is_some()
         );
         // Accepts valid linux-ns leader toolchain with bundled rust-lld inside sysroot.
         let matched = find_matching_toolchain(
@@ -18559,6 +19074,7 @@ mod tests {
                 active_jobs,
                 out_tx,
                 linux_ns_mode.clone(),
+                None,
                 Duration::from_secs(10),
                 cancel_rx,
                 cancel_guard,
@@ -18596,6 +19112,7 @@ mod tests {
                 active_jobs,
                 out_tx,
                 linux_ns_mode.clone(),
+                None,
                 Duration::from_secs(10),
                 cancel_rx,
                 cancel_guard,
@@ -18632,6 +19149,7 @@ mod tests {
                 active_jobs,
                 out_tx,
                 linux_ns_mode,
+                None,
                 Duration::from_secs(10),
                 cancel_rx,
                 cancel_guard,
