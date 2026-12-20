@@ -11,7 +11,7 @@ pub use crate::action_key::BitcodeCodeGenSpec;
 pub use crate::cli::INTERNAL_BITCODE_COMPILE_SUBCOMMAND;
 pub const MAX_BITCODE_INPUT_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_BITCODE_SPEC_BYTES: usize = 64 * 1024;
-pub const MAX_BITCODE_OBJECT_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_BITCODE_OBJECT_BYTES: usize = 1024 * 1024 * 1024; // 1 GiB
 pub const MAX_WATCHED_BITCODE_CGUS: usize = 512;
 const MAX_AR_STDERR_BYTES: usize = 16 * 1024;
 

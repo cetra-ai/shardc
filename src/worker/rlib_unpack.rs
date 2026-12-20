@@ -10,7 +10,7 @@ use crate::worker::bitcode::is_llvm_bitcode_reader;
 pub const MAX_RLIB_AR_MEMBERS: usize = 65_536;
 pub const MAX_GNU_LONG_NAMES_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_BSD_LONG_NAME_BYTES: usize = 4_096;
-pub const DEFAULT_MAX_DTLTO_STAGED_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+pub const DEFAULT_MAX_DTLTO_STAGED_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";

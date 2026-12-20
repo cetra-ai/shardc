@@ -47,15 +47,15 @@ pub const DEFAULT_MAX_JOB_FSIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const DEFAULT_JOB_MEMORY_BASE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const DEFAULT_JOB_MEMORY_PER_SLOT_BYTES: u64 = 1536 * 1024 * 1024; // 1.5 GiB
 pub const DEFAULT_MAX_JOB_MEMORY_BYTES: u64 = 32 * 1024 * 1024 * 1024; // 32 GiB
-/// Attempt-0 per-job memory floor (16 GiB) for LTO / linker-plugin-lto /
+/// Attempt-0 per-job memory floor (32 GiB) for LTO / linker-plugin-lto /
 /// optimizing single-CGU compilations (clamped by assigned worker's max_job_memory_bytes).
-pub const HIGH_MEMORY_JOB_FLOOR_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+pub const HIGH_MEMORY_JOB_FLOOR_BYTES: u64 = DEFAULT_MAX_JOB_MEMORY_BYTES; // 32 GiB
 pub const DEFAULT_BITCODE_JOB_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const DEFAULT_DTLTO_JOB_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
-pub const DEFAULT_COORDINATOR_DTLTO_TRANSIENT_CAS_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+pub const DEFAULT_COORDINATOR_DTLTO_TRANSIENT_CAS_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
 pub const DEFAULT_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER: usize = 4;
 pub const DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_ENTRIES_PER_TENANT: u64 = 20_000;
-pub const DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+pub const DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
 pub const MIN_JOB_MEMORY_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
 pub const DEFAULT_JOBS_MEMORY_MAX_FRACTION: f64 = 0.85;
 pub const MIN_JOBS_MEMORY_MAX_FRACTION: f64 = 0.10;
@@ -6433,7 +6433,7 @@ allow_client_build_script_cache_writes = false
         );
         assert_eq!(
             default_cfg.coordinator.dtlto_transient_cas_max_bytes,
-            8 * 1024 * 1024 * 1024
+            16 * 1024 * 1024 * 1024
         );
         assert_eq!(
             default_cfg.coordinator.dtlto_max_parked_leaders_per_worker,
@@ -6445,7 +6445,7 @@ allow_client_build_script_cache_writes = false
         );
         assert_eq!(
             default_cfg.coordinator.dtlto_cache_max_bytes_per_tenant,
-            4 * 1024 * 1024 * 1024
+            8 * 1024 * 1024 * 1024
         );
         assert_eq!(
             default_cfg.coordinator_dtlto_transient_cas_dir(),

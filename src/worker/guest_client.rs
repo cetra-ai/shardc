@@ -46,7 +46,7 @@ const STREAM_QUEUE_CAPACITY: usize = 64;
 const MAX_GUEST_DTLTO_CLANG_BACKENDS: usize = 32;
 const MAX_GUEST_DTLTO_CLANG_TARGETS: usize = 128;
 const MAX_DTLTO_BATCHES_PER_JOB: usize = 8;
-const MAX_DTLTO_BATCH_UPLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+const MAX_DTLTO_BATCH_UPLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
 const MAX_DTLTO_PARK_RESUME_CYCLES: u32 = 16;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
