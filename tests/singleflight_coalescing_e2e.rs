@@ -463,6 +463,7 @@ impl MockWorker {
                     }),
                     duration_ms: 10,
                     inline_outputs,
+                    dtlto_telemetry: None,
                 })),
             })
             .await

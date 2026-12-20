@@ -631,6 +631,7 @@ impl LegacyWorkerHandle {
                                                         result: Some(result),
                                                         duration_ms,
                                                         inline_outputs,
+                                                        dtlto_telemetry: None,
                                                     },
                                                 )),
                                             },

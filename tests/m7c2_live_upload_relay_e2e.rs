@@ -1259,6 +1259,7 @@ async fn m7c2_e2e_mid_stream_live_upload_abort_returns_data_loss_and_preserves_c
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -1313,6 +1314,7 @@ async fn m7c2_e2e_mid_stream_live_upload_abort_returns_data_loss_and_preserves_c
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -1544,6 +1546,7 @@ async fn m7c2_e2e_cached_and_thin_target_actions_do_not_overlap_before_commit() 
                 }),
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -1611,6 +1614,7 @@ async fn m7c2_e2e_cached_and_thin_target_actions_do_not_overlap_before_commit() 
                 }),
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -1714,6 +1718,7 @@ async fn m7c2_e2e_cached_and_thin_target_actions_do_not_overlap_before_commit() 
                 }),
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -1778,6 +1783,7 @@ async fn m7c2_e2e_cached_and_thin_target_actions_do_not_overlap_before_commit() 
                 }),
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await

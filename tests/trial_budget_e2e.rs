@@ -639,6 +639,7 @@ fn completed_job_msg(job_id: String, duration_ms: u64) -> WorkerToCoordinator {
             }),
             inline_outputs: Vec::new(),
             duration_ms,
+            dtlto_telemetry: None,
         })),
     }
 }
@@ -1212,6 +1213,7 @@ async fn e2e_trial_compile_cap_gates_compile_cache_cas_and_allows_status_usage_t
             client_version: String::new(),
             build_script_summary: None,
             build_script_events: Vec::new(),
+            dtlto_summary: None,
         })
         .await
         .unwrap()

@@ -1275,6 +1275,7 @@ async fn m9a2_e2e_worker_cas_download_scoping_and_output_provenance_blocks_exfil
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 10,
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -1367,6 +1368,7 @@ async fn m9a2_e2e_worker_cas_download_scoping_and_output_provenance_blocks_exfil
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 10,
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -1560,6 +1562,7 @@ async fn m9a2_e2e_live_upload_namespace_binding_public_eviction_budget_and_scope
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 15,
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -1625,6 +1628,7 @@ async fn m9a2_e2e_live_upload_namespace_binding_public_eviction_budget_and_scope
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 15,
+                dtlto_telemetry: None,
             })),
         })
         .await

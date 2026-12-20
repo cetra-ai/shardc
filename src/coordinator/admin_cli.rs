@@ -176,6 +176,7 @@ struct PurgeTenantCacheJson {
     tenant_id: String,
     rust_action_entries_deleted: u64,
     c_action_entries_deleted: u64,
+    dtlto_object_entries_deleted: u64,
     cas_visibility_entries_removed: u64,
     cas_bytes_reclaimed: u64,
     local_cas_blobs_deleted: u64,
@@ -904,6 +905,7 @@ pub async fn run_tenant_command(config: &Config, action: TenantCommand) -> anyho
                 tenant_id: resp.tenant_id,
                 rust_action_entries_deleted: resp.rust_action_entries_deleted,
                 c_action_entries_deleted: resp.c_action_entries_deleted,
+                dtlto_object_entries_deleted: resp.dtlto_object_entries_deleted,
                 cas_visibility_entries_removed: resp.cas_visibility_entries_removed,
                 cas_bytes_reclaimed: resp.cas_bytes_reclaimed,
                 local_cas_blobs_deleted: resp.local_cas_blobs_deleted,
@@ -914,10 +916,11 @@ pub async fn run_tenant_command(config: &Config, action: TenantCommand) -> anyho
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
                 println!(
-                    "Purged cache for tenant {}: rust_ac={}, c_ac={}, cas_visibility={}, cas_bytes_reclaimed={}, local_cas_blobs={}, s3_blobs_queued={}, skipped_pinned={}",
+                    "Purged cache for tenant {}: rust_ac={}, c_ac={}, dtlto_ac={}, cas_visibility={}, cas_bytes_reclaimed={}, local_cas_blobs={}, s3_blobs_queued={}, skipped_pinned={}",
                     payload.tenant_id,
                     payload.rust_action_entries_deleted,
                     payload.c_action_entries_deleted,
+                    payload.dtlto_object_entries_deleted,
                     payload.cas_visibility_entries_removed,
                     payload.cas_bytes_reclaimed,
                     payload.local_cas_blobs_deleted,

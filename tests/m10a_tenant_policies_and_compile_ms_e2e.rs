@@ -772,6 +772,7 @@ fn completed_job_msg(job_id: String, duration_ms: u64) -> WorkerToCoordinator {
             }),
             inline_outputs: Vec::new(),
             duration_ms,
+            dtlto_telemetry: None,
         })),
     }
 }

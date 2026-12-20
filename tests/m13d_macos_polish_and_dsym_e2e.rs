@@ -1771,6 +1771,7 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         },
         CrateSpanProto {
             crate_name: "dto_model".to_string(),
@@ -1792,6 +1793,7 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         },
         CrateSpanProto {
             crate_name: "mac_cli".to_string(),
@@ -1813,6 +1815,7 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         },
         CrateSpanProto {
             crate_name: "zstd_sys_shim".to_string(),
@@ -1834,6 +1837,7 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         },
         CrateSpanProto {
             crate_name: "fallback_bin".to_string(),
@@ -1855,6 +1859,7 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         },
     ];
 
@@ -1879,6 +1884,7 @@ async fn m13d_mac_offload_telemetry_report_and_get_build_e2e() {
             client_version: String::new(),
             build_script_summary: None,
             build_script_events: Vec::new(),
+            dtlto_summary: None,
         })
         .await
         .unwrap()
@@ -2169,6 +2175,7 @@ async fn m13d_prewarmer_darwin_target_demand_queue_e2e() {
                 }),
                 duration_ms: 120,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -2219,6 +2226,7 @@ async fn m13d_prewarmer_darwin_target_demand_queue_e2e() {
                 }),
                 duration_ms: 150,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await

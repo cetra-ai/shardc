@@ -765,6 +765,7 @@ fn sample_report(repo: &str, status: BuildStatusProto) -> ReportBuildRequest {
                 compile_ms: 0,
                 download_ms: 0,
                 download_bytes: 0,
+                dtlto_telemetry: None,
             },
             CrateSpanProto {
                 crate_name: "app".to_string(),
@@ -786,6 +787,7 @@ fn sample_report(repo: &str, status: BuildStatusProto) -> ReportBuildRequest {
                 compile_ms: 0,
                 download_ms: 0,
                 download_bytes: 0,
+                dtlto_telemetry: None,
             },
         ],
         offload_category_counts: std::collections::HashMap::new(),
@@ -793,6 +795,7 @@ fn sample_report(repo: &str, status: BuildStatusProto) -> ReportBuildRequest {
         client_version: String::new(),
         build_script_summary: None,
         build_script_events: Vec::new(),
+        dtlto_summary: None,
     }
 }
 

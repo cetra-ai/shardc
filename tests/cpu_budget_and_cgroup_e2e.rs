@@ -564,6 +564,7 @@ fn completed_job_msg(job_id: String, duration_ms: u64) -> WorkerToCoordinator {
             }),
             inline_outputs: Vec::new(),
             duration_ms,
+            dtlto_telemetry: None,
         })),
     }
 }
@@ -2959,6 +2960,7 @@ async fn coordinator_oom_retries_on_higher_memory_worker_with_min_memory_bytes_a
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 50,
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -3154,6 +3156,7 @@ async fn client_falls_back_locally_when_all_workers_oom() {
                             }),
                             inline_outputs: Vec::new(),
                             duration_ms: 25,
+                            dtlto_telemetry: None,
                         })),
                     })
                     .await;
@@ -3609,6 +3612,7 @@ async fn bitcode_shard0_attempt0_floor_and_sharded_oom_retry_e2e() {
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 25,
+                dtlto_telemetry: None,
             })),
         })
         .await

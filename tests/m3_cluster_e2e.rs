@@ -622,6 +622,7 @@ async fn send_success_completion(
                 }),
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -973,6 +974,7 @@ async fn e2e_worker_disconnect_and_execution_error_retry_failover() {
                 }),
                 duration_ms: 4,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -1565,6 +1567,7 @@ async fn e2e_speculative_hedge_killed_cleanly_when_remote_wins() {
                 }),
                 duration_ms: 10,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await

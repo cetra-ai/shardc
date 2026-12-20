@@ -662,6 +662,7 @@ async fn send_success_completion_with_duration(
                 }),
                 duration_ms,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -969,6 +970,7 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
                     }),
                     duration_ms: 120,
                     inline_outputs: vec![encode_inline_blob(short_rlib_digest, short_rlib_bytes)],
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -1007,6 +1009,7 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
                     }),
                     duration_ms: 2000,
                     inline_outputs: vec![encode_inline_blob(heavy_rlib_digest, heavy_rlib_bytes)],
+                    dtlto_telemetry: None,
                 })),
             })
             .await

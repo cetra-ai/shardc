@@ -2537,6 +2537,7 @@ mod tests {
                             executed_speed_score: 1.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                 });

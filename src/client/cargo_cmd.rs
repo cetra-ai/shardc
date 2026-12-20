@@ -2312,23 +2312,33 @@ pub async fn run_cargo(
             build_started = Some(started);
         }
     }
+    let mut dtlto_summary: Option<crate::client::trace::DtltoTelemetry> = None;
     if let (Some(dc), Some(build_id), Some(started)) =
         (daemon.as_ref(), active_build_id, build_started)
     {
         let wall_ms = u64::try_from(started.elapsed().as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
-        let _ = tokio::time::timeout(
+        dtlto_summary = tokio::time::timeout(
             Duration::from_millis(2500),
             dc.finish_build(build_id, exit_code, wall_ms),
         )
-        .await;
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
     }
 
     let force_summary = std::env::var("SHARDC_SUMMARY")
         .ok()
         .and_then(|v| crate::config::parse_env_bool("SHARDC_SUMMARY", v.trim()).ok())
         .unwrap_or(false);
+    if (std::io::stderr().is_terminal() || force_summary)
+        && let Some(ref summary) = dtlto_summary
+        && let Some(line) = format_dtlto_summary_line(summary)
+    {
+        eprintln!("{line}");
+    }
     if thin_target_enabled
         && (std::io::stderr().is_terminal() || force_summary)
         && let (Some(target_root), Some(run_id)) = (
@@ -2359,6 +2369,39 @@ pub async fn run_cargo(
     }
 
     Ok(exit_code)
+}
+
+/// Formats the optional `shardc cargo` Distributed ThinLTO summary line for stderr.
+pub(crate) fn format_dtlto_summary_line(
+    summary: &crate::client::trace::DtltoTelemetry,
+) -> Option<String> {
+    if summary.jobs > 0 {
+        let pct = ((summary.hits as u128 * 100) / summary.jobs as u128) as u64;
+        let remote = summary.misses.saturating_sub(summary.local_fallback_jobs);
+        let local_suffix = if summary.local_fallback_jobs > 0 {
+            format!(", {} local fallback", summary.local_fallback_jobs)
+        } else {
+            String::new()
+        };
+        let wall_suffix = if summary.wall_ms > 0 {
+            format!(", {}ms", summary.wall_ms)
+        } else {
+            String::new()
+        };
+        let reason_suffix = if !summary.fallback_reason.is_empty() {
+            format!(" [fallback: {}]", summary.fallback_reason)
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "shardc: ThinLTO distributed {} modules ({} cache hits [{}%], {} remote{}{}){}",
+            summary.jobs, summary.hits, pct, remote, local_suffix, wall_suffix, reason_suffix
+        ))
+    } else if !summary.fallback_reason.is_empty() {
+        Some(format!("shardc: ThinLTO fallback ({})", summary.fallback_reason))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

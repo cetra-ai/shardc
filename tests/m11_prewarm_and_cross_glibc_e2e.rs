@@ -526,6 +526,7 @@ async fn complete_next_job(
                 }),
                 duration_ms,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -724,6 +725,7 @@ async fn m11_e2e_cross_glibc_proc_macro_public_hit_and_monotonic_guard() {
                 }),
                 duration_ms: 25,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -869,6 +871,7 @@ async fn m11_e2e_cross_glibc_proc_macro_public_hit_and_monotonic_guard() {
                 }),
                 duration_ms: 20,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -901,6 +904,7 @@ async fn m11_e2e_cross_glibc_proc_macro_public_hit_and_monotonic_guard() {
                 }),
                 duration_ms: 20,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -971,6 +975,7 @@ async fn m11_e2e_cross_glibc_proc_macro_public_hit_and_monotonic_guard() {
                 }),
                 duration_ms: 20,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -1223,6 +1228,7 @@ async fn m11_e2e_builds_512_span_priority_retention() {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         });
     }
     // Span #618: CompileError
@@ -1246,6 +1252,7 @@ async fn m11_e2e_builds_512_span_priority_retention() {
         compile_ms: 0,
         download_ms: 0,
         download_bytes: 0,
+        dtlto_telemetry: None,
     });
     // Span #619: slow CrateKindBin (350_000ms)
     spans.push(CrateSpanProto {
@@ -1268,6 +1275,7 @@ async fn m11_e2e_builds_512_span_priority_retention() {
         compile_ms: 0,
         download_ms: 0,
         download_bytes: 0,
+        dtlto_telemetry: None,
     });
 
     let build_id = bt
@@ -1291,6 +1299,7 @@ async fn m11_e2e_builds_512_span_priority_retention() {
             client_version: String::new(),
             build_script_summary: None,
             build_script_events: Vec::new(),
+            dtlto_summary: None,
         })
         .await
         .unwrap()

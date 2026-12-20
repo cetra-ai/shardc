@@ -557,6 +557,7 @@ async fn complete_mock_job(
                 }),
                 duration_ms: 10,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await

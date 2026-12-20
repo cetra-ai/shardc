@@ -1694,6 +1694,7 @@ async fn m14b2_e2e_rustdoc_coordinator_security_validation_and_multitenant_routi
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 10,
+                dtlto_telemetry: None,
             })),
         })
         .await

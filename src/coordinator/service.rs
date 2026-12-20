@@ -1020,6 +1020,7 @@ async fn send_execute_event_with_blobs(
         executed_speed_score: 0.0,
         direct_blob_hints: Vec::new(),
         matched_action_key: None,
+        dtlto_telemetry: None,
     }))
     .await
     .is_ok()
@@ -1035,6 +1036,7 @@ async fn send_completed_event(
     executed_speed_score: f64,
     direct_blob_hints: Vec<DirectBlobHint>,
     matched_action_key: Option<String>,
+    dtlto_telemetry: Option<crate::proto::DtltoJobTelemetry>,
 ) -> bool {
     tx.send(Ok(ExecuteEvent {
         event: Some(execute_event::Event::Completed(result)),
@@ -1046,6 +1048,7 @@ async fn send_completed_event(
         executed_speed_score,
         direct_blob_hints,
         matched_action_key,
+        dtlto_telemetry,
     }))
     .await
     .is_ok()
@@ -1067,6 +1070,7 @@ async fn send_accepted_event(
         executed_speed_score: 0.0,
         direct_blob_hints: Vec::new(),
         matched_action_key: None,
+        dtlto_telemetry: None,
     }))
     .await
     .is_ok()
@@ -5976,6 +5980,7 @@ async fn handle_w0_terminal_event(
             mut result,
             inline_outputs,
             duration_ms,
+            dtlto_telemetry: _,
         }) => {
             cancel_remaining_shards(state, None, pending_remote_shards, "assembler completed")
                 .await;
@@ -5993,6 +5998,7 @@ async fn handle_w0_terminal_event(
                     true,
                     0.0,
                     Vec::new(),
+                    None,
                     None,
                 )
                 .await;
@@ -6158,6 +6164,7 @@ async fn handle_w0_terminal_event(
                 0.0,
                 direct_blob_hints,
                 matched_action_key,
+                None,
             )
             .await;
             ShardedAttemptOutcome::Done
@@ -6657,6 +6664,7 @@ async fn run_bitcode_sharded_attempt(
                         mut result,
                         inline_outputs,
                         duration_ms,
+                        dtlto_telemetry: _,
                     }) => {
                         let ice_under_parallel_frontend =
                             result.exit_code == 101 && shard0_parallel_frontend_threads >= 2;
@@ -6736,6 +6744,7 @@ async fn run_bitcode_sharded_attempt(
                                 true,
                                 0.0,
                                 Vec::new(),
+                                None,
                                 None,
                             )
                             .await;
@@ -6967,6 +6976,7 @@ async fn run_bitcode_sharded_attempt(
                             0.0,
                             direct_blob_hints,
                             matched_action_key,
+                            None,
                         )
                         .await;
                         return ShardedAttemptOutcome::Done;
@@ -7469,6 +7479,7 @@ async fn run_sharded_attempt(
                                     0.0,
                                     Vec::new(),
                                     None,
+                                    None,
                                 )
                                 .await;
                                 return ShardedAttemptOutcome::Done;
@@ -7702,6 +7713,7 @@ async fn drive_rust_singleflight_follower(
                             comp.executed_speed_score,
                             Vec::new(),
                             comp.matched_action_key,
+                            None,
                         )
                         .await;
                     } else {
@@ -7714,6 +7726,7 @@ async fn drive_rust_singleflight_follower(
                             comp.was_sharded,
                             comp.executed_speed_score,
                             Vec::new(),
+                            None,
                             None,
                         )
                         .await;
@@ -7968,6 +7981,7 @@ async fn run_execute_task(
                     0.0,
                     Vec::new(),
                     Some(matched_key),
+                    None,
                 )
                 .await;
                 return;
@@ -8502,6 +8516,7 @@ async fn run_execute_dispatch_body(
                                 0.0,
                                 Vec::new(),
                                 None,
+                                None,
                             )
                             .await;
                             return;
@@ -8559,6 +8574,7 @@ async fn run_execute_dispatch_body(
                                         0.0,
                                         Vec::new(),
                                         None,
+                                        None,
                                     )
                                     .await;
                                     return;
@@ -8597,6 +8613,7 @@ async fn run_execute_dispatch_body(
                                     false,
                                     0.0,
                                     Vec::new(),
+                                    None,
                                     None,
                                 )
                                 .await;
@@ -8658,6 +8675,7 @@ async fn run_execute_dispatch_body(
                             false,
                             0.0,
                             Vec::new(),
+                            None,
                             None,
                         )
                         .await;
@@ -9070,6 +9088,7 @@ async fn run_execute_dispatch_body(
                     mut result,
                     inline_outputs,
                     duration_ms,
+                    dtlto_telemetry,
                 }) => {
                     if result.exit_code == 0 {
                         let is_linked_bin = request_is_linked_binary(&req);
@@ -9323,6 +9342,7 @@ async fn run_execute_dispatch_body(
                                     exec_speed,
                                     direct_blob_hints,
                                     matched_action_key,
+                                    dtlto_telemetry,
                                 )
                                 .await;
                                 return;
@@ -9418,6 +9438,7 @@ async fn run_execute_dispatch_body(
                             exec_speed,
                             Vec::new(),
                             None,
+                            dtlto_telemetry,
                         )
                         .await;
                         return;
@@ -9780,6 +9801,7 @@ impl WorkerService for WorkerServiceImpl {
                                             result: res,
                                             inline_outputs: done.inline_outputs,
                                             duration_ms: done.duration_ms,
+                                            dtlto_telemetry: done.dtlto_telemetry,
                                         },
                                         None => JobEvent::Failed(
                                             "worker sent JobCompleted without result".to_string(),
@@ -10639,6 +10661,7 @@ impl AdminService for AdminServiceImpl {
                 local_cas_blobs_deleted: outcome.local_cas_blobs_deleted,
                 s3_blobs_queued,
                 skipped_pinned_blobs: outcome.skipped_pinned_blobs,
+                dtlto_object_entries_deleted: outcome.dtlto_object_entries_deleted,
             })
         })
         .await
@@ -12340,6 +12363,7 @@ mod tests {
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -12541,6 +12565,7 @@ mod tests {
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -12850,6 +12875,7 @@ mod tests {
                     }),
                     duration_ms: 4,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -13387,6 +13413,7 @@ mod tests {
                 }),
                 duration_ms: 3,
                 inline_outputs: vec![encode_inline_blob(out_digest.clone(), out_bytes.clone())],
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -13551,6 +13578,7 @@ mod tests {
                     rlib_digest.clone(),
                     rlib_bytes.clone(),
                 )],
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -13728,6 +13756,7 @@ mod tests {
                     encode_inline_blob(rlib_digest.clone(), rlib_bytes.clone()),
                     encode_inline_blob(dep_digest.clone(), dep_bytes.clone()),
                 ],
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -13953,6 +13982,7 @@ mod tests {
                     }),
                     duration_ms,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -16718,6 +16748,7 @@ mod tests {
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -16808,6 +16839,7 @@ mod tests {
                 }),
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -17178,6 +17210,7 @@ mod tests {
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -17251,6 +17284,7 @@ mod tests {
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -18518,6 +18552,7 @@ mod tests {
                     }),
                     inline_outputs: vec![encode_inline_blob(rlib_digest, rlib_bytes)],
                     duration_ms: 42,
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -18743,6 +18778,7 @@ mod tests {
                 }),
                 duration_ms: 55,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -19183,6 +19219,7 @@ mod tests {
                     }),
                     inline_outputs: vec![encode_inline_blob(bin_digest, bin_bytes)],
                     duration_ms: 25,
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -19418,6 +19455,7 @@ mod tests {
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -19479,6 +19517,7 @@ mod tests {
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -19565,6 +19604,7 @@ mod tests {
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -19644,6 +19684,7 @@ mod tests {
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -19929,6 +19970,7 @@ mod tests {
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 10,
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -19960,6 +20002,7 @@ mod tests {
                 }),
                 inline_outputs: vec![encode_inline_blob(rlib_digest, rlib_bytes)],
                 duration_ms: 20,
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -20050,6 +20093,7 @@ mod tests {
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 15,
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -20160,6 +20204,7 @@ mod tests {
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 20,
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -20206,6 +20251,7 @@ mod tests {
                     }),
                     inline_outputs: vec![encode_inline_blob(bin_digest, bin_bytes)],
                     duration_ms: 30,
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -22208,6 +22254,7 @@ mod tests {
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -22284,6 +22331,7 @@ mod tests {
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -22461,6 +22509,7 @@ mod tests {
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -22518,6 +22567,7 @@ mod tests {
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -23200,6 +23250,7 @@ mod tests {
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 250,
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -23253,6 +23304,7 @@ mod tests {
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 100,
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -23729,12 +23781,14 @@ mod tests {
                 compile_ms: 0,
                 download_ms: 0,
                 download_bytes: 0,
+                dtlto_telemetry: None,
             }],
             offload_category_counts: std::collections::HashMap::new(),
             fallback_reason_counts: std::collections::HashMap::new(),
             client_version: String::new(),
             build_script_summary: None,
             build_script_events: Vec::new(),
+            dtlto_summary: None,
         };
 
         // 1. Role checks: Worker & Prewarmer denied on all 3 RPCs; Admin denied on ReportBuild.
@@ -24253,6 +24307,7 @@ mod tests {
                         duration_ms: 18,
                     },
                 ],
+                dtlto_summary: None,
             })
             .await
             .unwrap()
@@ -24563,6 +24618,7 @@ mod tests {
                     }),
                     duration_ms: 10,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -24602,6 +24658,7 @@ mod tests {
                     }),
                     duration_ms: 10,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -27788,6 +27845,7 @@ mod tests {
                 result: Some(sample_res.clone()),
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -27822,6 +27880,7 @@ mod tests {
                 result: Some(sample_res.clone()),
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -27859,6 +27918,7 @@ mod tests {
                 }),
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -27950,6 +28010,7 @@ mod tests {
                 }),
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -28067,6 +28128,7 @@ mod tests {
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -28165,6 +28227,7 @@ mod tests {
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -28376,6 +28439,7 @@ mod tests {
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 20,
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -28410,6 +28474,7 @@ mod tests {
                     }),
                     inline_outputs: vec![encode_inline_blob(bin_digest, bin_bytes)],
                     duration_ms: 30,
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -28536,6 +28601,7 @@ mod tests {
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 20,
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -28806,6 +28872,7 @@ mod tests {
                     }),
                     duration_ms: 1,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -28835,6 +28902,7 @@ mod tests {
                     }),
                     duration_ms: 1,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -29793,6 +29861,7 @@ mod tests {
                     }),
                     duration_ms: 10,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -30495,6 +30564,7 @@ mod tests {
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -30586,6 +30656,7 @@ mod tests {
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await

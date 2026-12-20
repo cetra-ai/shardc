@@ -1212,6 +1212,7 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
                         executed_speed_score: 1.0,
                         direct_blob_hints: Vec::new(),
                         matched_action_key: None,
+                        dtlto_telemetry: None,
                     }))
                     .await;
             });

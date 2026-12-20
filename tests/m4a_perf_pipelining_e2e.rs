@@ -634,6 +634,7 @@ async fn send_success_completion_with_duration(
                 }),
                 duration_ms,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -984,6 +985,7 @@ async fn e2e_m4a_pipelined_metadata_arrives_before_completed_and_cancels_hedge()
                     }),
                     duration_ms: 25,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -1460,6 +1462,7 @@ async fn e2e_m4a_low_speed_worker_is_not_flagged_slow_spillover_and_keeps_pipeli
                     }),
                     duration_ms: 250,
                     inline_outputs: vec![encode_inline_blob(rlib_digest, rlib_bytes)],
+                    dtlto_telemetry: None,
                 })),
             })
             .await

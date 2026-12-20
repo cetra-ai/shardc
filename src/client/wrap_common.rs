@@ -830,6 +830,36 @@ pub(crate) fn build_crate_span_wire(
         )
     };
 
+    let dtlto_telemetry = trace.dtlto_telemetry().and_then(|t| {
+        let fallback_reason = if t.fallback_reason.is_empty() {
+            String::new()
+        } else {
+            crate::telemetry::scrub_secrets_and_paths(
+                &t.fallback_reason,
+                &prefixes,
+                crate::telemetry::MAX_REASON_STR_BYTES,
+            )
+        };
+        if t.jobs == 0
+            && t.hits == 0
+            && t.misses == 0
+            && t.wall_ms == 0
+            && t.local_fallback_jobs == 0
+            && fallback_reason.is_empty()
+        {
+            None
+        } else {
+            Some(crate::client::trace::DtltoTelemetry {
+                jobs: t.jobs,
+                hits: t.hits,
+                misses: t.misses,
+                wall_ms: t.wall_ms,
+                local_fallback_jobs: t.local_fallback_jobs,
+                fallback_reason,
+            })
+        }
+    });
+
     CrateSpanWire {
         crate_name: meta.crate_name.unwrap_or_else(|| "unknown".to_string()),
         kind,
@@ -853,6 +883,7 @@ pub(crate) fn build_crate_span_wire(
         compile_ms,
         download_ms,
         download_bytes,
+        dtlto_telemetry,
     }
 }
 

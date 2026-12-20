@@ -966,6 +966,7 @@ fn completed_job_msg(job_id: String, duration_ms: u64) -> WorkerToCoordinator {
             }),
             inline_outputs: Vec::new(),
             duration_ms,
+            dtlto_telemetry: None,
         })),
     }
 }
@@ -1501,6 +1502,7 @@ async fn m9d_e2e_soft_private_cas_lru_eviction_never_fails_builds_and_preserves_
             }),
             inline_outputs: Vec::new(),
             duration_ms: 15,
+            dtlto_telemetry: None,
         })),
     })
     .await

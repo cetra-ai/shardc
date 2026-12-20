@@ -433,6 +433,15 @@ message DirectBlobHint {
   uint64 expires_at_unix_secs = 4;
 }
 
+message DtltoJobTelemetry {
+  uint64 jobs = 1;
+  uint64 hits = 2;
+  uint64 misses = 3;
+  uint64 wall_ms = 4;
+  uint64 local_fallback_jobs = 5;
+  string fallback_reason = 6;
+}
+
 message ExecuteEvent {
   oneof event {
     string accepted_job_id = 1;
@@ -452,6 +461,7 @@ message ExecuteEvent {
   double executed_speed_score = 13; // executing worker speed_score on non-cached Completed (0.0 if unknown/cache hit)
   repeated DirectBlobHint direct_blob_hints = 14;
   optional string matched_action_key = 16;
+  optional DtltoJobTelemetry dtlto_telemetry = 17;
 }
 
 message InstallingToolchainEvent {
@@ -611,6 +621,7 @@ message JobCompleted {
   ActionResult result = 2;
   uint64 duration_ms = 3;
   repeated InlineBlob inline_outputs = 4;
+  optional DtltoJobTelemetry dtlto_telemetry = 5;
 }
 
 message JobExecutionError {
@@ -1292,6 +1303,7 @@ message PurgeTenantCacheResponse {
   uint64 local_cas_blobs_deleted = 6;
   uint64 s3_blobs_queued = 7;
   uint64 skipped_pinned_blobs = 8;
+  uint64 dtlto_object_entries_deleted = 9;
 }
 
 service AdminService {
@@ -1443,6 +1455,7 @@ message CrateSpanProto {
   uint64 compile_ms = 17;
   uint64 download_ms = 18;
   uint64 download_bytes = 19;
+  optional DtltoJobTelemetry dtlto_telemetry = 20;
 }
 
 message ReportBuildRequest {
@@ -1465,6 +1478,7 @@ message ReportBuildRequest {
   string client_version = 17;
   optional BuildScriptSummaryProto build_script_summary = 18;
   repeated BuildScriptEventProto build_script_events = 19;
+  optional DtltoJobTelemetry dtlto_summary = 20;
 }
 
 message ReportBuildResponse {
@@ -1491,6 +1505,7 @@ message BuildSummaryProto {
   map<string, uint32> fallback_reason_counts = 17;
   string client_version = 18;
   optional BuildScriptSummaryProto build_script_summary = 19;
+  optional DtltoJobTelemetry dtlto_summary = 20;
 }
 
 message BuildAggregatesProto {

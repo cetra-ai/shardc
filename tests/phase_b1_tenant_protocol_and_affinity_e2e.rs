@@ -475,6 +475,7 @@ impl MockWorker {
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await

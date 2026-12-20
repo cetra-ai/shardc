@@ -1719,6 +1719,7 @@ async fn m7c3_e2e_ssrf_invalid_advertise_url_rejected_across_layers() {
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
                 })),
             })
             .await

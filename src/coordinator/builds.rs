@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::proto::{
     BuildAggregatesProto, BuildScriptEventProto, BuildScriptOutcomeProto, BuildScriptSummaryProto,
     BuildScriptTier, BuildSourceProto, BuildStatusProto, BuildSummaryProto, CrateKindProto,
-    CrateOutcomeProto, CrateSpanProto, ReportBuildRequest,
+    CrateOutcomeProto, CrateSpanProto, DtltoJobTelemetry, ReportBuildRequest,
 };
 use crate::telemetry::{
     BUILD_RETENTION_SECS, MAX_BUILD_SCRIPT_EVENTS, MAX_BUILD_SPANS, MAX_BUILDS_PER_TENANT,
@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS builds (
     client_version TEXT NOT NULL DEFAULT '',
     build_script_summary_json TEXT NOT NULL DEFAULT '',
     build_script_events_json TEXT NOT NULL DEFAULT '[]',
+    dtlto_summary_json TEXT NOT NULL DEFAULT '',
     created_at_unix_secs INTEGER NOT NULL,
     PRIMARY KEY (tenant_id, build_id)
 );
@@ -97,7 +98,8 @@ SELECT
     offload_category_counts_json,
     fallback_reason_counts_json,
     client_version,
-    build_script_summary_json
+    build_script_summary_json,
+    dtlto_summary_json
  FROM builds
  WHERE (?1 IS NULL OR started_at_unix_ms >= ?1)
    AND (?2 IS NULL OR source = ?2)
@@ -138,7 +140,8 @@ SELECT
     offload_category_counts_json,
     fallback_reason_counts_json,
     client_version,
-    build_script_summary_json
+    build_script_summary_json,
+    dtlto_summary_json
  FROM builds
  WHERE status = ?1
    AND (?2 IS NULL OR started_at_unix_ms >= ?2)
@@ -293,6 +296,22 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StoredDtltoTelemetry {
+    #[serde(default)]
+    pub jobs: u64,
+    #[serde(default)]
+    pub hits: u64,
+    #[serde(default)]
+    pub misses: u64,
+    #[serde(default)]
+    pub wall_ms: u64,
+    #[serde(default)]
+    pub local_fallback_jobs: u64,
+    #[serde(default)]
+    pub fallback_reason: String,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct StoredCrateSpan {
     crate_name: String,
@@ -324,6 +343,8 @@ struct StoredCrateSpan {
     download_ms: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     download_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dtlto_telemetry: Option<StoredDtltoTelemetry>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -509,6 +530,10 @@ fn migrate_builds_schema(conn: &Connection) -> anyhow::Result<()> {
             "build_script_events_json",
             "ALTER TABLE builds ADD COLUMN build_script_events_json TEXT NOT NULL DEFAULT '[]'",
         ),
+        (
+            "dtlto_summary_json",
+            "ALTER TABLE builds ADD COLUMN dtlto_summary_json TEXT NOT NULL DEFAULT ''",
+        ),
     ] {
         if !existing_cols.contains(col) {
             conn.execute(ddl, [])?;
@@ -683,6 +708,88 @@ fn stored_summary_to_proto(s: StoredBuildScriptSummary) -> BuildScriptSummaryPro
     }
 }
 
+fn sanitize_dtlto_telemetry(raw: &DtltoJobTelemetry) -> Option<StoredDtltoTelemetry> {
+    let wall_ms = raw.wall_ms.min(MAX_BUILD_WALL_MS);
+    let fallback_reason = if raw.fallback_reason.is_empty() {
+        String::new()
+    } else {
+        scrub_secrets_and_paths(&raw.fallback_reason, &[], MAX_REASON_STR_BYTES)
+    };
+    if raw.jobs == 0
+        && raw.hits == 0
+        && raw.misses == 0
+        && wall_ms == 0
+        && raw.local_fallback_jobs == 0
+        && fallback_reason.is_empty()
+    {
+        return None;
+    }
+    Some(StoredDtltoTelemetry {
+        jobs: raw.jobs,
+        hits: raw.hits,
+        misses: raw.misses,
+        wall_ms,
+        local_fallback_jobs: raw.local_fallback_jobs,
+        fallback_reason,
+    })
+}
+
+fn synthesize_dtlto_summary(spans: &[CrateSpanProto]) -> Option<StoredDtltoTelemetry> {
+    let mut jobs = 0u64;
+    let mut hits = 0u64;
+    let mut misses = 0u64;
+    let mut wall_ms = 0u64;
+    let mut local_fallback_jobs = 0u64;
+    let mut fallback_reason = String::new();
+
+    for span in spans {
+        let Some(ref raw) = span.dtlto_telemetry else {
+            continue;
+        };
+        let Some(sanitized) = sanitize_dtlto_telemetry(raw) else {
+            continue;
+        };
+        jobs = jobs.saturating_add(sanitized.jobs);
+        hits = hits.saturating_add(sanitized.hits);
+        misses = misses.saturating_add(sanitized.misses);
+        wall_ms = wall_ms.saturating_add(sanitized.wall_ms).min(MAX_BUILD_WALL_MS);
+        local_fallback_jobs = local_fallback_jobs.saturating_add(sanitized.local_fallback_jobs);
+        if fallback_reason.is_empty() && !sanitized.fallback_reason.is_empty() {
+            fallback_reason = sanitized.fallback_reason;
+        }
+    }
+
+    if jobs == 0
+        && hits == 0
+        && misses == 0
+        && wall_ms == 0
+        && local_fallback_jobs == 0
+        && fallback_reason.is_empty()
+    {
+        return None;
+    }
+
+    Some(StoredDtltoTelemetry {
+        jobs,
+        hits,
+        misses,
+        wall_ms,
+        local_fallback_jobs,
+        fallback_reason,
+    })
+}
+
+fn stored_dtlto_to_proto(d: StoredDtltoTelemetry) -> DtltoJobTelemetry {
+    DtltoJobTelemetry {
+        jobs: d.jobs,
+        hits: d.hits,
+        misses: d.misses,
+        wall_ms: d.wall_ms,
+        local_fallback_jobs: d.local_fallback_jobs,
+        fallback_reason: d.fallback_reason,
+    }
+}
+
 fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BuildSummaryProto> {
     let build_id: String = row.get(0)?;
     let tenant_id: String = row.get(1)?;
@@ -703,6 +810,7 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BuildSummaryPro
     let fallback_reason_counts_json: String = row.get(16)?;
     let client_version: String = row.get(17)?;
     let build_script_summary_json: String = row.get(18)?;
+    let dtlto_summary_json: String = row.get(19)?;
     let offload_category_counts: HashMap<String, u32> =
         serde_json::from_str(&offload_category_counts_json).unwrap_or_default();
     let fallback_reason_counts: HashMap<String, u32> =
@@ -713,6 +821,13 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BuildSummaryPro
         serde_json::from_str::<StoredBuildScriptSummary>(&build_script_summary_json)
             .ok()
             .map(stored_summary_to_proto)
+    };
+    let dtlto_summary = if dtlto_summary_json.trim().is_empty() {
+        None
+    } else {
+        serde_json::from_str::<StoredDtltoTelemetry>(&dtlto_summary_json)
+            .ok()
+            .map(stored_dtlto_to_proto)
     };
 
     Ok(BuildSummaryProto {
@@ -735,6 +850,7 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BuildSummaryPro
         fallback_reason_counts,
         client_version,
         build_script_summary,
+        dtlto_summary,
     })
 }
 
@@ -1001,6 +1117,10 @@ impl BuildStore {
                 compile_ms: span.compile_ms.min(MAX_BUILD_WALL_MS),
                 download_ms: span.download_ms.min(MAX_BUILD_WALL_MS),
                 download_bytes: span.download_bytes.min(MAX_THIN_TARGET_BYTES_SKIPPED),
+                dtlto_telemetry: span
+                    .dtlto_telemetry
+                    .as_ref()
+                    .and_then(sanitize_dtlto_telemetry),
             });
         }
         let bounded_bs_in = &req.build_script_events[..req.build_script_events.len().min(4096)];
@@ -1056,6 +1176,16 @@ impl BuildStore {
         };
         let build_script_events_json = serde_json::to_string(&stored_bs_events)
             .context("failed to serialize build_script_events")?;
+        let stored_dtlto_summary = req
+            .dtlto_summary
+            .as_ref()
+            .and_then(sanitize_dtlto_telemetry)
+            .or_else(|| synthesize_dtlto_summary(bounded_in));
+        let dtlto_summary_json = match stored_dtlto_summary {
+            Some(ref summary) => serde_json::to_string(summary)
+                .context("failed to serialize dtlto_summary")?,
+            None => String::new(),
+        };
 
         let crate_names_index = crate_names.into_iter().collect::<Vec<_>>().join(" ");
         let spans_json =
@@ -1090,8 +1220,9 @@ impl BuildStore {
                 fallback_reason_counts_json,
                 client_version,
                 build_script_summary_json,
-                build_script_events_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                build_script_events_json,
+                dtlto_summary_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             params![
                 tenant_id,
                 build_id,
@@ -1116,6 +1247,7 @@ impl BuildStore {
                 client_version,
                 build_script_summary_json,
                 build_script_events_json,
+                dtlto_summary_json,
             ],
         )?;
 
@@ -1233,7 +1365,8 @@ impl BuildStore {
                 offload_category_counts_json,
                 fallback_reason_counts_json,
                 client_version,
-                build_script_summary_json
+                build_script_summary_json,
+                dtlto_summary_json
              FROM builds
              WHERE tenant_id = ?1
                AND (?2 IS NULL OR started_at_unix_ms >= ?2)
@@ -1423,6 +1556,7 @@ impl BuildStore {
                     fallback_reason_counts_json,
                     client_version,
                     build_script_summary_json,
+                    dtlto_summary_json,
                     spans_json,
                     build_script_events_json
                  FROM builds
@@ -1431,8 +1565,8 @@ impl BuildStore {
                 |row| {
                     Ok((
                         summary_from_row(row)?,
-                        row.get::<_, String>(19)?,
                         row.get::<_, String>(20)?,
+                        row.get::<_, String>(21)?,
                     ))
                 },
             )
@@ -1466,6 +1600,7 @@ impl BuildStore {
                 compile_ms: s.compile_ms,
                 download_ms: s.download_ms,
                 download_bytes: s.download_bytes,
+                dtlto_telemetry: s.dtlto_telemetry.map(stored_dtlto_to_proto),
             })
             .collect();
 
@@ -1549,12 +1684,14 @@ mod tests {
                 compile_ms: 0,
                 download_ms: 0,
                 download_bytes: 0,
+                dtlto_telemetry: None,
             }],
             offload_category_counts: std::collections::HashMap::new(),
             fallback_reason_counts: std::collections::HashMap::new(),
             client_version: String::new(),
             build_script_summary: None,
             build_script_events: Vec::new(),
+            dtlto_summary: None,
         }
     }
 
@@ -1631,6 +1768,7 @@ mod tests {
                 compile_ms: 0,
                 download_ms: 0,
                 download_bytes: 0,
+                dtlto_telemetry: None,
             },
             CrateSpanProto {
                 crate_name: "Special_Crate%Name".to_string(),
@@ -1652,6 +1790,7 @@ mod tests {
                 compile_ms: 0,
                 download_ms: 0,
                 download_bytes: 0,
+                dtlto_telemetry: None,
             },
         ];
         let id2 = store.record_build("acme", req2).unwrap();
@@ -1809,6 +1948,7 @@ mod tests {
                 compile_ms: 0,
                 download_ms: 0,
                 download_bytes: 0,
+                dtlto_telemetry: None,
             });
         }
         // 5 slow library crates beyond index 512.
@@ -1833,6 +1973,7 @@ mod tests {
                 compile_ms: 0,
                 download_ms: 0,
                 download_bytes: 0,
+                dtlto_telemetry: None,
             });
         }
         // 2 late compile errors, plus final bin and test targets with tiny durations.
@@ -1856,6 +1997,7 @@ mod tests {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         });
         req.spans.push(CrateSpanProto {
             crate_name: "late_err_bin".to_string(),
@@ -1877,6 +2019,7 @@ mod tests {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         });
         req.spans.push(CrateSpanProto {
             crate_name: "final_app_bin".to_string(),
@@ -1898,6 +2041,7 @@ mod tests {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         });
         req.spans.push(CrateSpanProto {
             crate_name: "final_int_test".to_string(),
@@ -1919,6 +2063,7 @@ mod tests {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         });
 
         let build_id = store.record_build("acme", req).unwrap();
@@ -1983,6 +2128,7 @@ mod tests {
                 compile_ms: 0,
                 download_ms: 0,
                 download_bytes: 0,
+                dtlto_telemetry: None,
             });
         }
         synth_req.spans.push(CrateSpanProto {
@@ -2005,6 +2151,7 @@ mod tests {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         });
 
         let synth_id = store.record_build("acme", synth_req).unwrap();
@@ -2063,6 +2210,7 @@ mod tests {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         }];
         let c_id = store.record_build("acme", c_req).unwrap();
         let c_spans = store.get_build("acme", &c_id).unwrap().unwrap().spans;
@@ -2505,6 +2653,7 @@ mod tests {
                 compile_ms: 0,
                 download_ms: 0,
                 download_bytes: 0,
+                dtlto_telemetry: None,
             });
         }
         // CrateKindClippy span.
@@ -2528,6 +2677,7 @@ mod tests {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         });
         // CrateKindRustdocTest span with tiny duration (1ms) after >512 CrateKindLib spans;
         // must still be retained ahead of CrateKindLib spans.
@@ -2551,6 +2701,7 @@ mod tests {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         });
 
         let build_id = store.record_build("acme", req).unwrap();
@@ -2622,6 +2773,7 @@ mod tests {
                 compile_ms: 0,
                 download_ms: 0,
                 download_bytes: 0,
+                dtlto_telemetry: None,
             });
         }
         // Index 515: slow lib starting at t=100, which will be retained and sorted
@@ -2646,6 +2798,7 @@ mod tests {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         });
         // Index 516: final bin starting at t=200, depending on dropped (0), kept+reordered (515),
         // duplicate (515), self-edge (516), and out-of-bounds (9999).
@@ -2669,6 +2822,7 @@ mod tests {
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         });
 
         let build_id = store.record_build("acme", req).unwrap();
@@ -3057,6 +3211,7 @@ mod tests {
                 compile_ms: 10_900,
                 download_ms: 2_150,
                 download_bytes: 68_157_440,
+                dtlto_telemetry: None,
             },
             CrateSpanProto {
                 crate_name: "clamped_and_zero".to_string(),
@@ -3078,6 +3233,7 @@ mod tests {
                 compile_ms: 0,
                 download_ms: MAX_BUILD_WALL_MS + 999,
                 download_bytes: u64::MAX,
+                dtlto_telemetry: None,
             },
         ];
 
@@ -3481,5 +3637,171 @@ mod tests {
         );
         assert_eq!(new_detail.build_script_events.len(), 1);
         assert_eq!(new_detail.build_script_events[0].crate_name, "openssl-sys");
+    }
+
+    #[test]
+    fn record_and_query_build_persists_and_scrubs_dtlto_telemetry() {
+        // 1. Legacy schema migration adds `dtlto_summary_json` and preserves existing builds.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_dtlto.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE builds (
+                    tenant_id TEXT NOT NULL,
+                    build_id TEXT NOT NULL,
+                    repo TEXT NOT NULL,
+                    branch TEXT NOT NULL,
+                    commit_sha TEXT NOT NULL,
+                    command TEXT NOT NULL,
+                    source INTEGER NOT NULL,
+                    status INTEGER NOT NULL,
+                    started_at_unix_ms INTEGER NOT NULL,
+                    wall_ms INTEGER NOT NULL,
+                    estimated_local_ms INTEGER NOT NULL,
+                    cache_hits INTEGER NOT NULL,
+                    total_crates INTEGER NOT NULL,
+                    thin_target_bytes_skipped INTEGER NOT NULL,
+                    peak_cores INTEGER NOT NULL,
+                    crate_names_index TEXT NOT NULL,
+                    spans_json TEXT NOT NULL,
+                    offload_category_counts_json TEXT NOT NULL DEFAULT '{}',
+                    fallback_reason_counts_json TEXT NOT NULL DEFAULT '{}',
+                    client_version TEXT NOT NULL DEFAULT '',
+                    build_script_summary_json TEXT NOT NULL DEFAULT '',
+                    build_script_events_json TEXT NOT NULL DEFAULT '[]',
+                    created_at_unix_secs INTEGER NOT NULL,
+                    PRIMARY KEY (tenant_id, build_id)
+                );
+                INSERT INTO builds (
+                    tenant_id, build_id, repo, branch, commit_sha, command,
+                    source, status, started_at_unix_ms, wall_ms, estimated_local_ms,
+                    cache_hits, total_crates, thin_target_bytes_skipped, peak_cores,
+                    crate_names_index, spans_json, created_at_unix_secs
+                ) VALUES (
+                    'acme', 'bld_legacy', 'org/app', 'main', 'abc123', 'cargo build',
+                    1, 1, 1700000000000, 100, 300,
+                    1, 1, 0, 4,
+                    'alpha', '[]', 1700000000
+                );",
+            )
+            .unwrap();
+        }
+
+        let store = BuildStore::open(&db_path).unwrap();
+        let legacy = store.get_build("acme", "bld_legacy").unwrap().unwrap();
+        assert!(legacy.summary.dtlto_summary.is_none());
+
+        // 2. Explicit dtlto_summary + per-span dtlto_telemetry round-trip across all 4 SELECTs
+        //    with secret/path scrubbing and wall_ms clamping.
+        let mut req_explicit = sample_req("org/dtlto-explicit", 1_700_000_010_000);
+        req_explicit.spans[0].dtlto_telemetry = Some(DtltoJobTelemetry {
+            jobs: 10,
+            hits: 7,
+            misses: 3,
+            wall_ms: MAX_BUILD_WALL_MS + 999,
+            local_fallback_jobs: 1,
+            fallback_reason: "Bearer ghp_secret123 https://alice:s3cr3t@coord.example/x".to_string(),
+        });
+        req_explicit.dtlto_summary = Some(DtltoJobTelemetry {
+            jobs: 10,
+            hits: 7,
+            misses: 3,
+            wall_ms: MAX_BUILD_WALL_MS + 500,
+            local_fallback_jobs: 1,
+            fallback_reason: "Bearer tok_xyz999 failed".to_string(),
+        });
+        let explicit_id = store.record_build("acme", req_explicit).unwrap();
+
+        let detail = store.get_build("acme", &explicit_id).unwrap().unwrap();
+        let summary = detail.summary.dtlto_summary.as_ref().unwrap();
+        assert_eq!(summary.jobs, 10);
+        assert_eq!(summary.hits, 7);
+        assert_eq!(summary.misses, 3);
+        assert_eq!(summary.wall_ms, MAX_BUILD_WALL_MS);
+        assert_eq!(summary.local_fallback_jobs, 1);
+        assert!(!summary.fallback_reason.contains("tok_xyz999"));
+        assert!(summary.fallback_reason.contains("[REDACTED]"));
+
+        let span_tel = detail.spans[0].dtlto_telemetry.as_ref().unwrap();
+        assert_eq!(span_tel.jobs, 10);
+        assert_eq!(span_tel.wall_ms, MAX_BUILD_WALL_MS);
+        assert!(!span_tel.fallback_reason.contains("ghp_secret123"));
+        assert!(!span_tel.fallback_reason.contains("s3cr3t"));
+        assert!(span_tel.fallback_reason.contains("[REDACTED]"));
+
+        // Verify list_builds, list_builds_all_tenants (no status), and list_builds_all_tenants (with status).
+        let tenant_page = store
+            .list_builds("acme", 10, None, None, None, Some("dtlto-explicit"), None)
+            .unwrap();
+        assert_eq!(tenant_page.builds.len(), 1);
+        assert_eq!(
+            tenant_page.builds[0].dtlto_summary.as_ref().unwrap().hits,
+            7
+        );
+
+        let all_page = store
+            .list_builds_all_tenants(10, None, None, None, Some("dtlto-explicit"), None)
+            .unwrap();
+        assert_eq!(all_page.builds.len(), 1);
+        assert_eq!(all_page.builds[0].dtlto_summary.as_ref().unwrap().hits, 7);
+
+        let status_page = store
+            .list_builds_all_tenants(
+                10,
+                None,
+                Some(BuildStatusProto::BuildStatusPassed as i32),
+                None,
+                Some("dtlto-explicit"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(status_page.builds.len(), 1);
+        assert_eq!(
+            status_page.builds[0].dtlto_summary.as_ref().unwrap().hits,
+            7
+        );
+
+        // 3. Synthesize dtlto_summary from bounded_in spans when req.dtlto_summary is None.
+        let mut req_synth = sample_req("org/dtlto-synth", 1_700_000_020_000);
+        req_synth.dtlto_summary = None;
+        let mut span2 = req_synth.spans[0].clone();
+        span2.crate_name = "beta_bin".to_string();
+        req_synth.spans[0].dtlto_telemetry = Some(DtltoJobTelemetry {
+            jobs: 4,
+            hits: 3,
+            misses: 1,
+            wall_ms: 150,
+            local_fallback_jobs: 0,
+            fallback_reason: String::new(),
+        });
+        span2.dtlto_telemetry = Some(DtltoJobTelemetry {
+            jobs: 6,
+            hits: 2,
+            misses: 4,
+            wall_ms: 250,
+            local_fallback_jobs: 2,
+            fallback_reason: "peer timeout ghp_abc987".to_string(),
+        });
+        req_synth.spans.push(span2);
+        let synth_id = store.record_build("acme", req_synth).unwrap();
+        let synth_detail = store.get_build("acme", &synth_id).unwrap().unwrap();
+        let synth_summary = synth_detail.summary.dtlto_summary.unwrap();
+        assert_eq!(synth_summary.jobs, 10);
+        assert_eq!(synth_summary.hits, 5);
+        assert_eq!(synth_summary.misses, 5);
+        assert_eq!(synth_summary.wall_ms, 400);
+        assert_eq!(synth_summary.local_fallback_jobs, 2);
+        assert!(!synth_summary.fallback_reason.contains("ghp_abc987"));
+        assert!(synth_summary.fallback_reason.contains("[REDACTED]"));
+
+        // 4. All-zero + empty telemetry drops to None.
+        let mut req_zero = sample_req("org/dtlto-zero", 1_700_000_030_000);
+        req_zero.dtlto_summary = Some(DtltoJobTelemetry::default());
+        req_zero.spans[0].dtlto_telemetry = Some(DtltoJobTelemetry::default());
+        let zero_id = store.record_build("acme", req_zero).unwrap();
+        let zero_detail = store.get_build("acme", &zero_id).unwrap().unwrap();
+        assert!(zero_detail.summary.dtlto_summary.is_none());
+        assert!(zero_detail.spans[0].dtlto_telemetry.is_none());
     }
 }

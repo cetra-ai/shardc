@@ -605,6 +605,7 @@ async fn send_success_completion_with_duration(
                 }),
                 duration_ms,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -738,6 +739,7 @@ async fn run_unit_timing_roundtrip_case(case: UnitTimingRoundtripCase<'_>) {
                     }),
                     duration_ms: w1_duration_ms,
                     inline_outputs: vec![encode_inline_blob(rlib1_digest, rlib1_bytes)],
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -866,6 +868,7 @@ async fn run_unit_timing_roundtrip_case(case: UnitTimingRoundtripCase<'_>) {
                     }),
                     duration_ms: expected_estimated_duration_ms,
                     inline_outputs: vec![encode_inline_blob(rlib2_digest, rlib2_bytes)],
+                    dtlto_telemetry: None,
                 })),
             })
             .await

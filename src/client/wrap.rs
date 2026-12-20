@@ -11722,6 +11722,7 @@ mod tests {
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                 });
@@ -19180,6 +19181,7 @@ mod tests {
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                 });
@@ -19724,6 +19726,7 @@ exit 0
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                 });

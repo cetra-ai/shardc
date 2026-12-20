@@ -1143,6 +1143,7 @@ async fn m2a2_end_to_end_two_phase_dtlto_compiles_real_thinlto_objects_across_pe
                 }),
                 duration_ms: 25,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -1471,6 +1472,7 @@ async fn m2a2_zero_slot_parking_avoids_deadlock_with_cap_one_and_oom_retries_on_
                 }),
                 duration_ms: 15,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await
@@ -1494,6 +1496,7 @@ async fn m2a2_zero_slot_parking_avoids_deadlock_with_cap_one_and_oom_retries_on_
                 }),
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
             })),
         })
         .await

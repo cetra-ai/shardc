@@ -617,6 +617,7 @@ impl MockNightlyWorker {
                     }),
                     inline_outputs: vec![encode_inline_blob(digest, bytes.to_vec())],
                     duration_ms: 15,
+                    dtlto_telemetry: None,
                 })),
             })
             .await
@@ -641,6 +642,7 @@ impl MockNightlyWorker {
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
+                    dtlto_telemetry: None,
                 })),
             })
             .await

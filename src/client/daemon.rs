@@ -36,7 +36,7 @@ use crate::client::local_ac::{
     LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR, LOCAL_ONLY_BUILD_SCRIPT_TENANT, LocalActionCache,
     MAX_LOCAL_BS_MANIFEST_VARIANTS, MAX_LOCAL_BS_RESULT_BYTES,
 };
-use crate::client::trace::RemoteTraceStats;
+use crate::client::trace::{DtltoTelemetry, RemoteTraceStats};
 use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
 use crate::direct_fetch::{current_unix_secs, validate_direct_cas_url};
 #[cfg(unix)]
@@ -889,6 +889,8 @@ pub struct CrateSpanWire {
     pub download_ms: u64,
     #[serde(default)]
     pub download_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtlto_telemetry: Option<DtltoTelemetry>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1191,6 +1193,10 @@ pub enum DaemonResponse {
     },
     BuildMissingStubs {
         missing_stubs_count: u32,
+    },
+    BuildFinished {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dtlto_summary: Option<DtltoTelemetry>,
     },
     Ack,
     Info(DaemonInfo),
@@ -3165,6 +3171,12 @@ fn build_report_request_from_spans(
     let mut crate_estimates = Vec::with_capacity(spans.len());
     let mut offload_category_counts: HashMap<String, u32> = HashMap::new();
     let mut fallback_reason_counts: HashMap<String, u32> = HashMap::new();
+    let mut dtlto_jobs = 0u64;
+    let mut dtlto_hits = 0u64;
+    let mut dtlto_misses = 0u64;
+    let mut dtlto_wall_ms = 0u64;
+    let mut dtlto_local_fallback_jobs = 0u64;
+    let mut dtlto_fallback_reason: Option<String> = None;
 
     for span in &spans {
         if span.outcome == CrateOutcomeProto::CrateOutcomeRemoteHit as i32 {
@@ -3200,6 +3212,24 @@ fn build_report_request_from_spans(
             if !reason.is_empty() {
                 let entry = fallback_reason_counts.entry(reason).or_insert(0);
                 *entry = entry.saturating_add(1);
+            }
+        }
+        if let Some(ref dtlto) = span.dtlto_telemetry {
+            dtlto_jobs = dtlto_jobs.saturating_add(dtlto.jobs);
+            dtlto_hits = dtlto_hits.saturating_add(dtlto.hits);
+            dtlto_misses = dtlto_misses.saturating_add(dtlto.misses);
+            dtlto_wall_ms = dtlto_wall_ms.saturating_add(dtlto.wall_ms);
+            dtlto_local_fallback_jobs =
+                dtlto_local_fallback_jobs.saturating_add(dtlto.local_fallback_jobs);
+            if dtlto_fallback_reason.is_none() && !dtlto.fallback_reason.is_empty() {
+                let scrubbed = crate::telemetry::scrub_secrets_and_paths(
+                    &dtlto.fallback_reason,
+                    &[],
+                    crate::telemetry::MAX_REASON_STR_BYTES,
+                );
+                if !scrubbed.is_empty() {
+                    dtlto_fallback_reason = Some(scrubbed);
+                }
             }
         }
     }
@@ -3305,6 +3335,35 @@ fn build_report_request_from_spans(
             compile_ms: span.compile_ms,
             download_ms: span.download_ms,
             download_bytes: span.download_bytes,
+            dtlto_telemetry: span.dtlto_telemetry.as_ref().and_then(|t| {
+                let fallback_reason = if t.fallback_reason.is_empty() {
+                    String::new()
+                } else {
+                    crate::telemetry::scrub_secrets_and_paths(
+                        &t.fallback_reason,
+                        &[],
+                        crate::telemetry::MAX_REASON_STR_BYTES,
+                    )
+                };
+                if t.jobs == 0
+                    && t.hits == 0
+                    && t.misses == 0
+                    && t.wall_ms == 0
+                    && t.local_fallback_jobs == 0
+                    && fallback_reason.is_empty()
+                {
+                    None
+                } else {
+                    Some(crate::proto::DtltoJobTelemetry {
+                        jobs: t.jobs,
+                        hits: t.hits,
+                        misses: t.misses,
+                        wall_ms: t.wall_ms,
+                        local_fallback_jobs: t.local_fallback_jobs,
+                        fallback_reason,
+                    })
+                }
+            }),
         });
     }
 
@@ -3368,6 +3427,26 @@ fn build_report_request_from_spans(
         })
         .collect();
 
+    let dtlto_reason = dtlto_fallback_reason.unwrap_or_default();
+    let dtlto_summary = if dtlto_jobs == 0
+        && dtlto_hits == 0
+        && dtlto_misses == 0
+        && dtlto_wall_ms == 0
+        && dtlto_local_fallback_jobs == 0
+        && dtlto_reason.is_empty()
+    {
+        None
+    } else {
+        Some(crate::proto::DtltoJobTelemetry {
+            jobs: dtlto_jobs,
+            hits: dtlto_hits,
+            misses: dtlto_misses,
+            wall_ms: dtlto_wall_ms,
+            local_fallback_jobs: dtlto_local_fallback_jobs,
+            fallback_reason: dtlto_reason,
+        })
+    };
+
     ReportBuildRequest {
         repo: crate::telemetry::scrub_secrets_and_paths(
             &header.repo,
@@ -3404,6 +3483,7 @@ fn build_report_request_from_spans(
         client_version: env!("CARGO_PKG_VERSION").to_string(),
         build_script_summary,
         build_script_events: proto_bs_events,
+        dtlto_summary,
     }
 }
 
@@ -7904,10 +7984,25 @@ async fn handle_connection_with_guard(
                 let mut guard = state.build_telemetry.lock().await;
                 guard.finish_build(&build_id, exit_code, wall_ms, state.local_speed_score)
             };
+            let mut dtlto_summary: Option<DtltoTelemetry> = None;
             if let Some((coordinator_url, req)) = finalized {
+                dtlto_summary = req.dtlto_summary.as_ref().map(|s| DtltoTelemetry {
+                    jobs: s.jobs,
+                    hits: s.hits,
+                    misses: s.misses,
+                    wall_ms: s.wall_ms,
+                    local_fallback_jobs: s.local_fallback_jobs,
+                    fallback_reason: s.fallback_reason.clone(),
+                });
                 upload_build_report(&state, &coordinator_url, req).await;
             }
-            write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
+            let resp = match dtlto_summary {
+                Some(s) => DaemonResponse::BuildFinished {
+                    dtlto_summary: Some(s),
+                },
+                None => DaemonResponse::Ack,
+            };
+            write_json_frame(&mut write_half, &resp).await?;
         }
 
         DaemonRequest::GetLocalBuildScriptManifest {
@@ -12683,6 +12778,33 @@ async fn execute_remote_pipeline_with_options(
                         }
                     }
                     stats.was_sharded = ev.was_sharded;
+                    if let Some(t) = ev.dtlto_telemetry {
+                        let fallback_reason = if t.fallback_reason.is_empty() {
+                            String::new()
+                        } else {
+                            crate::telemetry::scrub_secrets_and_paths(
+                                &t.fallback_reason,
+                                &[],
+                                crate::telemetry::MAX_REASON_STR_BYTES,
+                            )
+                        };
+                        if t.jobs > 0
+                            || t.hits > 0
+                            || t.misses > 0
+                            || t.wall_ms > 0
+                            || t.local_fallback_jobs > 0
+                            || !fallback_reason.is_empty()
+                        {
+                            stats.dtlto_telemetry = Some(DtltoTelemetry {
+                                jobs: t.jobs,
+                                hits: t.hits,
+                                misses: t.misses,
+                                wall_ms: t.wall_ms,
+                                local_fallback_jobs: t.local_fallback_jobs,
+                                fallback_reason,
+                            });
+                        }
+                    }
                     stats.remote_exec_ms = if ev.remote_duration_ms > 0 {
                         ev.remote_duration_ms
                     } else if !is_ac_hit {
@@ -18330,7 +18452,7 @@ impl DaemonClient {
         build_id: String,
         exit_code: i32,
         wall_ms: u64,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<DtltoTelemetry>> {
         let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -18349,7 +18471,8 @@ impl DaemonClient {
         )
         .await?;
         match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
-            DaemonResponse::Ack => Ok(()),
+            DaemonResponse::Ack => Ok(None),
+            DaemonResponse::BuildFinished { dtlto_summary } => Ok(dtlto_summary),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -20333,6 +20456,7 @@ esac
                                 }),
                                 duration_ms: 1,
                                 inline_outputs: Vec::new(),
+                                dtlto_telemetry: None,
                             })),
                         })
                         .await
@@ -21066,6 +21190,7 @@ esac
                         executed_speed_score: 0.0,
                         direct_blob_hints: Vec::new(),
                         matched_action_key: None,
+                        dtlto_telemetry: None,
                     }))
                     .await;
                 if let Some(gate) = complete_gate
@@ -21094,6 +21219,7 @@ esac
                         executed_speed_score,
                         direct_blob_hints: Vec::new(),
                         matched_action_key: None,
+                        dtlto_telemetry: None,
                     }))
                     .await;
             });
@@ -23197,6 +23323,7 @@ esac
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                 });
@@ -23796,6 +23923,7 @@ esac
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                 });
@@ -24231,6 +24359,7 @@ esac
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                     let _ = tx
@@ -24257,6 +24386,7 @@ esac
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                 });
@@ -25189,6 +25319,7 @@ esac
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                 });
@@ -25614,6 +25745,7 @@ esac
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                 });
@@ -25865,6 +25997,7 @@ esac
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                 });
@@ -26181,6 +26314,7 @@ esac
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                 });
@@ -28734,6 +28868,7 @@ esac
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                 });
@@ -30343,6 +30478,7 @@ esac
                                     executed_speed_score: 0.0,
                                     direct_blob_hints: Vec::new(),
                                     matched_action_key: None,
+                                    dtlto_telemetry: None,
                                 }))
                                 .await;
                             let _ = tx
@@ -30356,6 +30492,7 @@ esac
                                     executed_speed_score: 1.0,
                                     direct_blob_hints: Vec::new(),
                                     matched_action_key: None,
+                                    dtlto_telemetry: None,
                                 }))
                                 .await;
                         }
@@ -30371,6 +30508,7 @@ esac
                                     executed_speed_score: 0.0,
                                     direct_blob_hints: Vec::new(),
                                     matched_action_key: None,
+                                    dtlto_telemetry: None,
                                 }))
                                 .await;
                         }
@@ -31585,6 +31723,7 @@ esac
                             executed_speed_score: 1.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                 });
@@ -32379,6 +32518,7 @@ esac
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                     let _ = tx
@@ -32392,6 +32532,7 @@ esac
                             executed_speed_score: 1.0,
                             direct_blob_hints: hints,
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                 });
@@ -32873,6 +33014,7 @@ esac
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                 });
@@ -33409,6 +33551,7 @@ esac
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                     let _ = tx
@@ -33422,6 +33565,7 @@ esac
                             executed_speed_score: 1.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                 });
@@ -35477,6 +35621,7 @@ esac
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         };
 
         // [0..100] RemoteHit must NOT count toward remote peak_cores (CAS lookup, not worker CPU).
@@ -35859,6 +36004,7 @@ esac
                 compile_ms: 0,
                 download_ms: 0,
                 download_bytes: 0,
+                dtlto_telemetry: None,
             });
         }
         // Add 6 local fallbacks (must be tallied in fallback_reason_counts, ignoring non-LocalFallback reasons)
@@ -35891,6 +36037,7 @@ esac
                 compile_ms: 0,
                 download_ms: 0,
                 download_bytes: 0,
+                dtlto_telemetry: None,
             });
         }
         spans.push(CrateSpanWire {
@@ -35916,6 +36063,7 @@ esac
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         });
         spans.push(CrateSpanWire {
             crate_name: "app_dsym".to_string(),
@@ -35940,6 +36088,7 @@ esac
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         });
         spans.push(CrateSpanWire {
             crate_name: "c_obj".to_string(),
@@ -35964,6 +36113,7 @@ esac
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         });
         spans.push(CrateSpanWire {
             crate_name: "broken".to_string(),
@@ -35988,6 +36138,7 @@ esac
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         });
 
         let req = build_report_request_from_spans(
@@ -36073,6 +36224,7 @@ esac
             compile_ms: 0,
             download_ms: 0,
             download_bytes: 0,
+            dtlto_telemetry: None,
         };
 
         let spans = vec![
@@ -36137,6 +36289,7 @@ esac
             compile_ms: 1_650,
             download_ms: 610,
             download_bytes: 52_428_800,
+            dtlto_telemetry: None,
         }];
 
         let req = build_report_request_from_spans(
@@ -40059,6 +40212,7 @@ esac
                             executed_speed_score: 1.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                 });
@@ -40636,6 +40790,7 @@ esac
                                     executed_speed_score: 0.0,
                                     direct_blob_hints: Vec::new(),
                                     matched_action_key: None,
+                                    dtlto_telemetry: None,
                                 }))
                                 .await;
                         }
@@ -40653,6 +40808,7 @@ esac
                                     executed_speed_score: 0.0,
                                     direct_blob_hints: Vec::new(),
                                     matched_action_key: None,
+                                    dtlto_telemetry: None,
                                 }))
                                 .await;
                             let _ = tx
@@ -40666,6 +40822,7 @@ esac
                                     executed_speed_score: 1.0,
                                     direct_blob_hints: Vec::new(),
                                     matched_action_key: None,
+                                    dtlto_telemetry: None,
                                 }))
                                 .await;
                         }
@@ -40683,6 +40840,7 @@ esac
                                     executed_speed_score: 0.0,
                                     direct_blob_hints: Vec::new(),
                                     matched_action_key: None,
+                                    dtlto_telemetry: None,
                                 }))
                                 .await;
                         }
@@ -41305,6 +41463,7 @@ esac
                             executed_speed_score: 0.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                     if let Some((entered, release)) = step.gate {
@@ -41322,6 +41481,7 @@ esac
                             executed_speed_score: 2.0,
                             direct_blob_hints: Vec::new(),
                             matched_action_key: step.matched_action_key,
+                            dtlto_telemetry: None,
                         }))
                         .await;
                 });
@@ -45718,6 +45878,165 @@ esac
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn finish_build_accepts_ack_and_build_finished_and_aggregates_dtlto_before_cap() {
+        use crate::proto::CrateKindProto;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, client, uds_task) = spawn_sweep_test_daemon(dir.path()).await;
+
+        // 1. No DTLTO telemetry -> FinishBuild returns Ack -> DaemonClient returns Ok(None).
+        client
+            .start_build(
+                "bld-no-dtlto".to_string(),
+                "http://127.0.0.1:50051".to_string(),
+                dir.path().to_path_buf(),
+                "repo".to_string(),
+                "main".to_string(),
+                "abc".to_string(),
+                "cargo build".to_string(),
+                1,
+                1_000,
+                4,
+                "dir:/ws".to_string(),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        let res_ack = client
+            .finish_build("bld-no-dtlto".to_string(), 0, 50)
+            .await
+            .unwrap();
+        assert_eq!(res_ack, None);
+
+        // 2. Build with DTLTO spans (including >512 spans so pre-cap aggregation & scrubbing are exercised)
+        //    returns BuildFinished { dtlto_summary: Some(...) } even without auth token (LAN build).
+        client
+            .start_build(
+                "bld-with-dtlto".to_string(),
+                "http://127.0.0.1:50051".to_string(),
+                dir.path().to_path_buf(),
+                "repo".to_string(),
+                "main".to_string(),
+                "abc".to_string(),
+                "cargo build --release".to_string(),
+                1,
+                2_000,
+                4,
+                "dir:/ws".to_string(),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let make_span = |name: &str, outcome: CrateOutcomeProto, dtlto: Option<DtltoTelemetry>| CrateSpanWire {
+            crate_name: name.to_string(),
+            kind: CrateKindProto::CrateKindLib as i32,
+            outcome: outcome as i32,
+            start_unix_ms: 2_010,
+            duration_ms: 10,
+            orig_compile_ms: 20,
+            orig_worker_speed_score: 1.0,
+            thin_target_bytes_avoided: 0,
+            fallback_reason: String::new(),
+            stderr_snippet: String::new(),
+            local_cores: 4,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            link_mode: String::new(),
+            shadow_proc_macro_count: 0,
+            offload_category: "pure_rust".to_string(),
+            output_artifact_key: String::new(),
+            extern_artifact_keys: Vec::new(),
+            upload_ms: 0,
+            queue_ms: 0,
+            compile_ms: 0,
+            download_ms: 0,
+            download_bytes: 0,
+            dtlto_telemetry: dtlto,
+        };
+
+        // Record 515 lib spans: the first one has DTLTO telemetry (with low duration so it is dropped
+        // by retain_bounded_spans), plus a bin span with DTLTO telemetry and a secret in fallback_reason.
+        client
+            .record_crate_span(
+                Some("bld-with-dtlto".to_string()),
+                "http://127.0.0.1:50051".to_string(),
+                dir.path().to_path_buf(),
+                1,
+                make_span(
+                    "dropped_lib_with_dtlto",
+                    CrateOutcomeProto::CrateOutcomeRemoteHit,
+                    Some(DtltoTelemetry {
+                        jobs: 3,
+                        hits: 2,
+                        misses: 1,
+                        wall_ms: 100,
+                        local_fallback_jobs: 0,
+                        fallback_reason: String::new(),
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        for i in 0..515 {
+            client
+                .record_crate_span(
+                    Some("bld-with-dtlto".to_string()),
+                    "http://127.0.0.1:50051".to_string(),
+                    dir.path().to_path_buf(),
+                    1,
+                    make_span(
+                        &format!("filler_{i}"),
+                        CrateOutcomeProto::CrateOutcomeRemoteMiss,
+                        None,
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+        client
+            .record_crate_span(
+                Some("bld-with-dtlto".to_string()),
+                "http://127.0.0.1:50051".to_string(),
+                dir.path().to_path_buf(),
+                1,
+                CrateSpanWire {
+                    kind: CrateKindProto::CrateKindBin as i32,
+                    ..make_span(
+                        "app_bin",
+                        CrateOutcomeProto::CrateOutcomeRemoteMiss,
+                        Some(DtltoTelemetry {
+                            jobs: 7,
+                            hits: 4,
+                            misses: 3,
+                            wall_ms: 250,
+                            local_fallback_jobs: 1,
+                            fallback_reason: "Bearer ghp_secret_tok /home/u/ws".to_string(),
+                        }),
+                    )
+                },
+            )
+            .await
+            .unwrap();
+
+        let summary = client
+            .finish_build("bld-with-dtlto".to_string(), 0, 500)
+            .await
+            .unwrap()
+            .expect("BuildFinished should return dtlto_summary");
+        assert_eq!(summary.jobs, 10);
+        assert_eq!(summary.hits, 6);
+        assert_eq!(summary.misses, 4);
+        assert_eq!(summary.wall_ms, 350);
+        assert_eq!(summary.local_fallback_jobs, 1);
+        assert!(!summary.fallback_reason.contains("ghp_secret_tok"));
+        assert!(summary.fallback_reason.contains("[REDACTED]"));
+        let _ = state;
+
+        uds_task.abort();
     }
 }
 

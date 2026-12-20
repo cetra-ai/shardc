@@ -39,10 +39,11 @@ use crate::direct_fetch::{
 };
 use crate::proto::{
     ActionResult, BitcodeCguDone, BitcodeCguEmit, BlobChunk, CancelJob, ClangTargetCapability,
-    ClangToolchainInfo, ClusterStatus, CoordinatorToWorker, DirectBlobHint, DtltoLeaderResumeGrant,
-    ExecuteRequest, GlibcVersion, InlineBlob, InstallToolchain, JobPipelinedMetadata, OutputFile,
-    ShardCompileError, ShardCompleted, ThinLtoBackendDone, ThinLtoBackendTask, ThinLtoBatchSubmit,
-    ThinLtoJobResult, ThinLtoJobSpec, ThinLtoRequestBlobs, ToolchainInfo, WorkerHeartbeat,
+    ClangToolchainInfo, ClusterStatus, CoordinatorToWorker, DirectBlobHint, DtltoJobTelemetry,
+    DtltoLeaderResumeGrant, ExecuteRequest, GlibcVersion, InlineBlob, InstallToolchain,
+    JobPipelinedMetadata, OutputFile, ShardCompileError, ShardCompleted, ThinLtoBackendDone,
+    ThinLtoBackendTask, ThinLtoBatchSubmit, ThinLtoJobResult, ThinLtoJobSpec, ThinLtoRequestBlobs,
+    ToolchainInfo, WorkerHeartbeat,
     WorkerRegister, WorkerSummary, coordinator_to_worker,
 };
 use crate::s3_cas::{S3CasConfig, S3CasStore};
@@ -526,6 +527,7 @@ pub enum JobEvent {
         result: ActionResult,
         inline_outputs: Vec<InlineBlob>,
         duration_ms: u64,
+        dtlto_telemetry: Option<DtltoJobTelemetry>,
     },
     CCompleted {
         result: crate::proto::CObjectResult,
@@ -1078,11 +1080,8 @@ struct InFlightJob {
     dtlto_output_pins: Vec<PinGuard>,
     dtlto_s3_pinned_digests: Vec<String>,
     dtlto_leader_output_digests: Vec<String>,
-    #[allow(dead_code)] // Read in Phase 3 finish_job telemetry merge.
     dtlto_jobs: u64,
-    #[allow(dead_code)]
     dtlto_hits: u64,
-    #[allow(dead_code)]
     dtlto_misses: u64,
 }
 
@@ -1373,6 +1372,7 @@ pub struct PurgeTenantCacheOutcome {
     pub tenant_id: String,
     pub rust_action_entries_deleted: u64,
     pub c_action_entries_deleted: u64,
+    pub dtlto_object_entries_deleted: u64,
     pub cas_visibility_entries_removed: u64,
     pub cas_bytes_reclaimed: u64,
     pub local_cas_blobs_deleted: u64,
@@ -5121,13 +5121,14 @@ impl CoordinatorState {
         job_id: &str,
         event: JobEvent,
     ) -> Option<FinishedJobMeta> {
-        let (event_tx, meta, cleanup, should_pump_dtlto) = {
+        let (event_tx, meta, cleanup, should_pump_dtlto, dtlto_counts) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let existing = inner.in_flight_jobs.get(job_id)?;
             if existing.session_id != session_id {
                 return None;
             }
             let mut job = inner.in_flight_jobs.remove(job_id).expect("checked above");
+            let dtlto_counts = (job.dtlto_jobs, job.dtlto_hits, job.dtlto_misses);
             let mut credits = Vec::new();
             if let Some(credit) = dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots) {
                 credits.push(credit);
@@ -5164,10 +5165,29 @@ impl CoordinatorState {
                 label: job.label,
                 kind: job.kind,
             };
-            (job.event_tx, meta, cleanup, should_pump_dtlto)
+            (job.event_tx, meta, cleanup, should_pump_dtlto, dtlto_counts)
         };
 
         self.execute_dtlto_cleanup(cleanup);
+        let event = match event {
+            JobEvent::Completed {
+                result,
+                inline_outputs,
+                duration_ms,
+                dtlto_telemetry,
+            } => JobEvent::Completed {
+                result,
+                inline_outputs,
+                duration_ms,
+                dtlto_telemetry: merge_dtlto_job_telemetry(
+                    dtlto_counts.0,
+                    dtlto_counts.1,
+                    dtlto_counts.2,
+                    dtlto_telemetry,
+                ),
+            },
+            other => other,
+        };
         let _ = event_tx.send(event);
         if should_pump_dtlto {
             self.pump_dtlto_scheduler();
@@ -9070,14 +9090,17 @@ impl CoordinatorState {
             .write()
             .expect("pin_evict_gate poisoned");
 
-        let (rust_action_entries_deleted, c_action_entries_deleted) = self
+        let ac_outcome = self
             .action_cache
-            .purge_namespace(tenant_id)
+            .purge_namespace_detailed(tenant_id)
             .map_err(|err| {
                 Status::internal(format!(
                     "failed to purge action cache for tenant {tenant_id}: {err}"
                 ))
             })?;
+        let rust_action_entries_deleted = ac_outcome.rust_entries_deleted;
+        let c_action_entries_deleted = ac_outcome.c_entries_deleted;
+        let dtlto_object_entries_deleted = ac_outcome.dtlto_entries_deleted;
         self.in_flight_compiles.evict_namespace(tenant_id);
 
         let mut cas_visibility_entries_removed = 0u64;
@@ -9157,7 +9180,7 @@ impl CoordinatorState {
             Some(tenant_id.to_string()),
             None,
             format!(
-                "purged tenant cache: rust_ac={rust_action_entries_deleted}, c_ac={c_action_entries_deleted}, cas_vis={cas_visibility_entries_removed}, cas_bytes={cas_bytes_reclaimed}, local_cas_blobs={local_cas_blobs_deleted}, s3_queued={}, skipped_pinned={skipped_pinned_blobs}",
+                "purged tenant cache: rust_ac={rust_action_entries_deleted}, c_ac={c_action_entries_deleted}, dtlto_ac={dtlto_object_entries_deleted}, cas_vis={cas_visibility_entries_removed}, cas_bytes={cas_bytes_reclaimed}, local_cas_blobs={local_cas_blobs_deleted}, s3_queued={}, skipped_pinned={skipped_pinned_blobs}",
                 s3_digests_to_delete.len()
             ),
         );
@@ -9166,6 +9189,7 @@ impl CoordinatorState {
             tenant_id: tenant_id.to_string(),
             rust_action_entries_deleted,
             c_action_entries_deleted,
+            dtlto_object_entries_deleted,
             cas_visibility_entries_removed,
             cas_bytes_reclaimed,
             local_cas_blobs_deleted,
@@ -11058,6 +11082,48 @@ fn inc_tenant_active(inner: &mut RegistryInner, ns: &str, delta: usize) {
     }
 }
 
+fn merge_dtlto_job_telemetry(
+    jobs: u64,
+    hits: u64,
+    misses: u64,
+    worker_telemetry: Option<DtltoJobTelemetry>,
+) -> Option<DtltoJobTelemetry> {
+    let (wall_ms, local_fallback_jobs, fallback_reason) = match worker_telemetry {
+        Some(t) => (
+            t.wall_ms,
+            t.local_fallback_jobs,
+            if t.fallback_reason.is_empty() {
+                String::new()
+            } else {
+                crate::telemetry::scrub_secrets_and_paths(
+                    &t.fallback_reason,
+                    &[],
+                    crate::telemetry::MAX_REASON_STR_BYTES,
+                )
+            },
+        ),
+        None => (0, 0, String::new()),
+    };
+    if jobs == 0
+        && hits == 0
+        && misses == 0
+        && wall_ms == 0
+        && local_fallback_jobs == 0
+        && fallback_reason.is_empty()
+    {
+        None
+    } else {
+        Some(DtltoJobTelemetry {
+            jobs,
+            hits,
+            misses,
+            wall_ms,
+            local_fallback_jobs,
+            fallback_reason,
+        })
+    }
+}
+
 fn dec_tenant_active(inner: &mut RegistryInner, ns: &str, delta: usize) -> Option<(String, u64)> {
     if ns.is_empty() || delta == 0 {
         return None;
@@ -11492,6 +11558,7 @@ mod tests {
                 },
                 inline_outputs: Vec::new(),
                 duration_ms: 1200,
+                dtlto_telemetry: None,
             },
         );
         state.finish_job(

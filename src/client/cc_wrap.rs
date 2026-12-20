@@ -1716,6 +1716,7 @@ async fn maybe_record_c_telemetry_span(
         compile_ms: 0,
         download_ms: 0,
         download_bytes: 0,
+        dtlto_telemetry: None,
     };
 
     let source = crate::telemetry::detect_build_source_from_env(|k| env.get(k).map(String::as_str));

@@ -4,6 +4,23 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+/// Per-invocation Distributed ThinLTO (DTLTO) telemetry counters and fallback reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DtltoTelemetry {
+    #[serde(default)]
+    pub jobs: u64,
+    #[serde(default)]
+    pub hits: u64,
+    #[serde(default)]
+    pub misses: u64,
+    #[serde(default)]
+    pub wall_ms: u64,
+    #[serde(default)]
+    pub local_fallback_jobs: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fallback_reason: String,
+}
+
 /// Per-invocation remote pipeline timings and byte counters returned by the client daemon.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -23,6 +40,8 @@ pub struct RemoteTraceStats {
     pub orig_compile_ms: u64,
     pub orig_worker_speed_score: f64,
     pub local_ac_hit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtlto_telemetry: Option<DtltoTelemetry>,
 }
 
 impl RemoteTraceStats {
@@ -48,6 +67,9 @@ impl RemoteTraceStats {
         }
         if other.orig_worker_speed_score > 0.0 {
             self.orig_worker_speed_score = other.orig_worker_speed_score;
+        }
+        if let Some(ref dtlto) = other.dtlto_telemetry {
+            self.dtlto_telemetry = Some(dtlto.clone());
         }
     }
 }
@@ -101,6 +123,8 @@ pub struct TraceRecord {
     pub link_mode: Option<String>,
     #[serde(default)]
     pub local_ac_hit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtlto_telemetry: Option<DtltoTelemetry>,
 }
 
 fn take_flag_value<'a>(args: &'a [String], i: usize, flag: &str) -> Option<(&'a str, usize)> {
@@ -409,6 +433,7 @@ impl TraceSession {
                 from_action_cache: false,
                 link_mode: None,
                 local_ac_hit: false,
+                dtlto_telemetry: None,
             },
         }
     }
@@ -551,6 +576,10 @@ impl TraceSession {
         self.record.bytes_downloaded
     }
 
+    pub fn dtlto_telemetry(&self) -> Option<&DtltoTelemetry> {
+        self.record.dtlto_telemetry.as_ref()
+    }
+
     pub fn add_local_exec_ms(&mut self, ms: u64) {
         self.record.local_exec_ms = self.record.local_exec_ms.saturating_add(ms);
     }
@@ -595,6 +624,9 @@ impl TraceSession {
         }
         if stats.orig_worker_speed_score > 0.0 {
             self.orig_worker_speed_score = stats.orig_worker_speed_score;
+        }
+        if let Some(ref dtlto) = stats.dtlto_telemetry {
+            self.record.dtlto_telemetry = Some(dtlto.clone());
         }
     }
 
@@ -804,6 +836,7 @@ mod tests {
                         from_action_cache: false,
                         link_mode: None,
                         local_ac_hit: false,
+                        dtlto_telemetry: None,
                     };
                     write_trace_record(&path, &rec).unwrap();
                 }
@@ -847,6 +880,7 @@ mod tests {
             orig_compile_ms: 1200,
             orig_worker_speed_score: 2.5,
             local_ac_hit: true,
+            dtlto_telemetry: None,
         };
         let next = RemoteTraceStats {
             ac_lookup_ms: 2,
@@ -864,6 +898,7 @@ mod tests {
             orig_compile_ms: 900,
             orig_worker_speed_score: 1.75,
             local_ac_hit: false,
+            dtlto_telemetry: None,
         };
         acc.merge_from(&next);
         assert_eq!(
@@ -884,6 +919,7 @@ mod tests {
                 orig_compile_ms: 900,
                 orig_worker_speed_score: 1.75,
                 local_ac_hit: false,
+                dtlto_telemetry: None,
             }
         );
 
@@ -1057,5 +1093,125 @@ mod tests {
         let session = TraceSession::start(None, &compact_args);
         assert_eq!(session.output_artifact_key(), Some("app_compact-xyz"));
         assert_eq!(session.extern_artifact_keys(), &["bar-7".to_string()]);
+    }
+
+    #[test]
+    fn trace_and_summary_format_dtlto_telemetry() {
+        use crate::client::cargo_cmd::format_dtlto_summary_line;
+
+        // 1. TraceSession + RemoteTraceStats retry replacement + JSONL round-trip.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dtlto_trace.jsonl");
+        let mut session = TraceSession::start(Some(path.clone()), &vec_args(&["--crate-name", "app"]));
+        session.merge_remote_stats(&RemoteTraceStats {
+            dtlto_telemetry: Some(DtltoTelemetry {
+                jobs: 4,
+                hits: 1,
+                misses: 3,
+                wall_ms: 200,
+                local_fallback_jobs: 1,
+                fallback_reason: "first attempt".to_string(),
+            }),
+            ..Default::default()
+        });
+        // Subsequent retry with Some(t) replaces earlier telemetry.
+        session.merge_remote_stats(&RemoteTraceStats {
+            dtlto_telemetry: Some(DtltoTelemetry {
+                jobs: 8,
+                hits: 6,
+                misses: 2,
+                wall_ms: 450,
+                local_fallback_jobs: 0,
+                fallback_reason: String::new(),
+            }),
+            ..Default::default()
+        });
+        // Subsequent empty stats (None) preserves existing telemetry.
+        session.merge_remote_stats(&RemoteTraceStats::default());
+        let tel = session.dtlto_telemetry().expect("dtlto_telemetry present").clone();
+        assert_eq!(tel.jobs, 8);
+        assert_eq!(tel.hits, 6);
+        assert_eq!(tel.misses, 2);
+        assert_eq!(tel.wall_ms, 450);
+
+        session.set_outcome("remote_miss", None);
+        session.finish_and_write(0);
+        let raw = fs::read_to_string(&path).unwrap();
+        let rec: TraceRecord = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(rec.dtlto_telemetry, Some(tel));
+
+        // 2. format_dtlto_summary_line across all cases.
+        let full_hit = format_dtlto_summary_line(&DtltoTelemetry {
+            jobs: 12,
+            hits: 12,
+            misses: 0,
+            wall_ms: 85,
+            local_fallback_jobs: 0,
+            fallback_reason: String::new(),
+        })
+        .unwrap();
+        assert_eq!(
+            full_hit,
+            "shardc: ThinLTO distributed 12 modules (12 cache hits [100%], 0 remote, 85ms)"
+        );
+
+        let partial_hit = format_dtlto_summary_line(&DtltoTelemetry {
+            jobs: 10,
+            hits: 6,
+            misses: 4,
+            wall_ms: 320,
+            local_fallback_jobs: 0,
+            fallback_reason: String::new(),
+        })
+        .unwrap();
+        assert_eq!(
+            partial_hit,
+            "shardc: ThinLTO distributed 10 modules (6 cache hits [60%], 4 remote, 320ms)"
+        );
+
+        // Local fallback subtracts from misses so hits + remote + local_fallback_jobs == jobs.
+        let local_fb = format_dtlto_summary_line(&DtltoTelemetry {
+            jobs: 10,
+            hits: 5,
+            misses: 5,
+            wall_ms: 500,
+            local_fallback_jobs: 2,
+            fallback_reason: "peer timeout".to_string(),
+        })
+        .unwrap();
+        assert_eq!(
+            local_fb,
+            "shardc: ThinLTO distributed 10 modules (5 cache hits [50%], 3 remote, 2 local fallback, 500ms) [fallback: peer timeout]"
+        );
+
+        // Zero wall_ms omits wall suffix.
+        let zero_wall = format_dtlto_summary_line(&DtltoTelemetry {
+            jobs: 4,
+            hits: 4,
+            misses: 0,
+            wall_ms: 0,
+            local_fallback_jobs: 0,
+            fallback_reason: String::new(),
+        })
+        .unwrap();
+        assert_eq!(
+            zero_wall,
+            "shardc: ThinLTO distributed 4 modules (4 cache hits [100%], 0 remote)"
+        );
+
+        // Zero jobs with non-empty fallback_reason.
+        let zero_job_fb = format_dtlto_summary_line(&DtltoTelemetry {
+            jobs: 0,
+            hits: 0,
+            misses: 0,
+            wall_ms: 0,
+            local_fallback_jobs: 0,
+            fallback_reason: "no clang backend".to_string(),
+        })
+        .unwrap();
+        assert_eq!(zero_job_fb, "shardc: ThinLTO fallback (no clang backend)");
+
+        // Zero jobs and empty reason -> None.
+        assert_eq!(format_dtlto_summary_line(&DtltoTelemetry::default()), None);
     }
 }
