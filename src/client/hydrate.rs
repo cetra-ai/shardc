@@ -4223,7 +4223,7 @@ async fn collect_rlib_rmeta_recursively(root: PathBuf) -> Vec<PathBuf> {
     .unwrap_or_default()
 }
 
-async fn discover_stubs_recursively(root: PathBuf) -> Vec<HydrateTarget> {
+pub(crate) async fn discover_stubs_recursively(root: PathBuf) -> Vec<HydrateTarget> {
     tokio::task::spawn_blocking(move || {
         let root = resolve_walk_root(root);
         let mut targets = Vec::new();
@@ -4277,6 +4277,108 @@ async fn discover_stubs_recursively(root: PathBuf) -> Vec<HydrateTarget> {
     })
     .await
     .unwrap_or_default()
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct StaleStubSweepReport {
+    pub scanned_stubs: usize,
+    pub missing_digests: usize,
+    pub deleted_paths: Vec<PathBuf>,
+    /// `true` when the sweep completed cleanly (empty target dir, no stubs found, or Coordinator
+    /// `FindMissingCasBlobs` succeeded); `false` when skipped due to Coordinator/RPC error.
+    pub rpc_succeeded: bool,
+}
+
+/// Scans `target_root` for thin stubs (both `MRSTUB01` and exec stubs), queries the Coordinator
+/// in one batched `FindMissingCasBlobs` call via `daemon`, and deletes any evicted stubs and
+/// their paired `.rlib`/`.rmeta`/`.rcgu.o` siblings via `cleanup_stale_stubs`.
+///
+/// Fails open on any RPC error: returns `StaleStubSweepReport { scanned_stubs: targets.len(),
+/// missing_digests: 0, deleted_paths: Vec::new(), rpc_succeeded: false }` without deleting files.
+pub(crate) async fn sweep_stale_target_stubs(
+    daemon: &DaemonClient,
+    config: &Config,
+    target_root: &Path,
+) -> StaleStubSweepReport {
+    if config.client.coordinator_url.trim().is_empty() {
+        return StaleStubSweepReport {
+            rpc_succeeded: false,
+            ..Default::default()
+        };
+    }
+    if !target_root.exists() {
+        return StaleStubSweepReport {
+            rpc_succeeded: true,
+            ..Default::default()
+        };
+    }
+    let targets = discover_stubs_recursively(target_root.to_path_buf()).await;
+    if targets.is_empty() {
+        return StaleStubSweepReport {
+            rpc_succeeded: true,
+            ..Default::default()
+        };
+    }
+
+    let mut seen_digests = HashSet::with_capacity(targets.len());
+    let mut digests = Vec::with_capacity(targets.len());
+    for target in &targets {
+        if seen_digests.insert(target.stub.digest.as_str()) {
+            digests.push(target.stub.digest.clone());
+        }
+    }
+
+    let missing_digests = match daemon
+        .find_missing_cas_blobs(&config.client.coordinator_url, digests)
+        .await
+    {
+        Ok(missing) => missing,
+        Err(err) => {
+            tracing::debug!(
+                error = %err,
+                "pre-flight stale stub sweep skipped (coordinator unavailable)"
+            );
+            return StaleStubSweepReport {
+                scanned_stubs: targets.len(),
+                missing_digests: 0,
+                deleted_paths: Vec::new(),
+                rpc_succeeded: false,
+            };
+        }
+    };
+
+    if missing_digests.is_empty() {
+        return StaleStubSweepReport {
+            scanned_stubs: targets.len(),
+            missing_digests: 0,
+            deleted_paths: Vec::new(),
+            rpc_succeeded: true,
+        };
+    }
+
+    let missing_digest_count = missing_digests.len();
+    let missing_pairs: Vec<(String, PathBuf)> = {
+        let missing_set: HashSet<&str> = missing_digests.iter().map(String::as_str).collect();
+        targets
+            .iter()
+            .filter(|t| missing_set.contains(t.stub.digest.as_str()))
+            .map(|t| (t.stub.digest.clone(), t.path.clone()))
+            .collect()
+    };
+
+    let dag_dir = config.client_dag_dir();
+    let cleanup = tokio::task::spawn_blocking(move || {
+        cleanup_stale_stubs(&missing_pairs, &DagStore::new(dag_dir))
+    })
+    .await
+    .unwrap_or_default();
+
+    StaleStubSweepReport {
+        scanned_stubs: targets.len(),
+        missing_digests: missing_digest_count,
+        deleted_paths: cleanup.deleted_paths,
+        rpc_succeeded: true,
+    }
 }
 
 /// Implements `shardc hydrate [--why [--json]] [path]`:
@@ -7489,6 +7591,205 @@ pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
         let _ = shutdown_tx.send(());
         let _ = daemon_task.await;
         server_task.abort();
+    }
+
+    async fn spawn_test_daemon_for_sweep(
+        dir: &Path,
+        coord_url: String,
+    ) -> (
+        Config,
+        DaemonClient,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use crate::client::daemon::run_daemon_with_shutdown;
+
+        let sock_path = dir.join("daemon.sock");
+        let mut config = Config {
+            data_dir: Some(dir.join("client_data")),
+            ..Config::default()
+        };
+        config.client.coordinator_url = coord_url;
+        config.client.daemon_socket = Some(sock_path.clone());
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let daemon_cfg = config.clone();
+        let daemon_sock = sock_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            let _ = run_daemon_with_shutdown(
+                &daemon_cfg,
+                daemon_sock,
+                Duration::from_secs(30),
+                shutdown_rx,
+            )
+            .await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if tokio::net::UnixStream::connect(&sock_path).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let daemon = DaemonClient::for_socket(&sock_path);
+        (config, daemon, shutdown_tx, daemon_task)
+    }
+
+    #[tokio::test]
+    async fn sweep_stale_target_stubs_removes_missing_stubs_and_paired_siblings_keeps_present() {
+        use crate::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut coord_cfg = Config {
+            data_dir: Some(dir.path().join("coord_data")),
+            ..Config::default()
+        };
+        coord_cfg.coordinator.multi_tenant = false;
+        coord_cfg.coordinator.crates_io_fetch = false;
+        let state = CoordinatorState::open(&coord_cfg).unwrap();
+
+        let present_rlib_bytes = b"present-rlib-bytes".to_vec();
+        let present_rmeta_bytes = b"present-rmeta-bytes".to_vec();
+        let paired_rmeta_bytes = b"paired-rmeta-still-in-cas-bytes".to_vec();
+        state
+            .cas
+            .put_bytes(None, false, &present_rlib_bytes, Duration::from_secs(60))
+            .unwrap();
+        state
+            .cas
+            .put_bytes(None, false, &present_rmeta_bytes, Duration::from_secs(60))
+            .unwrap();
+        state
+            .cas
+            .put_bytes(None, false, &paired_rmeta_bytes, Duration::from_secs(60))
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            let _ = serve_coordinator_on_listener(listener, state).await;
+        });
+
+        let (config, daemon, shutdown_tx, daemon_task) =
+            spawn_test_daemon_for_sweep(dir.path(), coord_url).await;
+
+        let target_root = dir.path().join("target/shardc");
+        let deps_dir = target_root.join("debug/deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+
+        let present_rlib = deps_dir.join("libpresent-111.rlib");
+        let present_rmeta = deps_dir.join("libpresent-111.rmeta");
+        write_stub_with_mtime(&present_rlib, &present_rlib_bytes, false, None);
+        write_stub_with_mtime(&present_rmeta, &present_rmeta_bytes, false, None);
+
+        let missing_rlib = deps_dir.join("libmissing-222.rlib");
+        let missing_rmeta = deps_dir.join("libmissing-222.rmeta");
+        let missing_rlib_stub =
+            write_stub_with_mtime(&missing_rlib, b"evicted-rlib-bytes", false, None);
+        let missing_rmeta_stub =
+            write_stub_with_mtime(&missing_rmeta, &paired_rmeta_bytes, false, None);
+
+        let dag_store = DagStore::new(config.client_dag_dir());
+        dag_store
+            .record_bidirectional_pair(
+                "libmissing-222.rlib",
+                &missing_rlib_stub.digest,
+                "libmissing-222.rmeta",
+                &missing_rmeta_stub.digest,
+            )
+            .unwrap();
+
+        let missing_rcgu = deps_dir.join("only_cgu-333.cgu0.rcgu.o");
+        write_stub_with_mtime(&missing_rcgu, b"evicted-rcgu-o-bytes", false, None);
+
+        let report = sweep_stale_target_stubs(&daemon, &config, &target_root).await;
+
+        let mut expected_deleted = vec![
+            lexical_normalize(&missing_rlib),
+            lexical_normalize(&missing_rmeta),
+            lexical_normalize(&missing_rcgu),
+        ];
+        expected_deleted.sort();
+
+        assert!(report.rpc_succeeded);
+        assert_eq!(report.scanned_stubs, 5);
+        assert_eq!(report.missing_digests, 2);
+        assert_eq!(report.deleted_paths, expected_deleted);
+
+        assert!(!missing_rlib.exists());
+        assert!(!missing_rmeta.exists());
+        assert!(!missing_rcgu.exists());
+        assert!(present_rlib.exists());
+        assert!(present_rmeta.exists());
+
+        let _ = shutdown_tx.send(());
+        let _ = daemon_task.await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn sweep_stale_target_stubs_fails_open_when_coordinator_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unreachable_url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+
+        let (config, daemon, shutdown_tx, daemon_task) =
+            spawn_test_daemon_for_sweep(dir.path(), unreachable_url).await;
+
+        let target_root = dir.path().join("target/shardc");
+        let deps_dir = target_root.join("debug/deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+        let stub_path = deps_dir.join("libstale-111.rlib");
+        write_stub_with_mtime(&stub_path, b"unreachable-coordinator-stub", false, None);
+
+        let report = sweep_stale_target_stubs(&daemon, &config, &target_root).await;
+
+        assert!(!report.rpc_succeeded);
+        assert_eq!(report.scanned_stubs, 1);
+        assert_eq!(report.missing_digests, 0);
+        assert!(report.deleted_paths.is_empty());
+        assert!(stub_path.exists());
+
+        let _ = shutdown_tx.send(());
+        let _ = daemon_task.await;
+    }
+
+    #[tokio::test]
+    async fn sweep_stale_target_stubs_handles_missing_target_dir_and_empty_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            data_dir: Some(dir.path().join("client_data")),
+            ..Config::default()
+        };
+        config.client.coordinator_url = "http://127.0.0.1:1".to_string();
+        let daemon = DaemonClient::for_socket(&dir.path().join("unused.sock"));
+
+        let missing_dir = dir.path().join("missing-target");
+        let missing_report = sweep_stale_target_stubs(&daemon, &config, &missing_dir).await;
+        assert_eq!(
+            missing_report,
+            StaleStubSweepReport {
+                scanned_stubs: 0,
+                missing_digests: 0,
+                deleted_paths: Vec::new(),
+                rpc_succeeded: true,
+            }
+        );
+
+        let empty_dir = dir.path().join("empty-target");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let empty_report = sweep_stale_target_stubs(&daemon, &config, &empty_dir).await;
+        assert_eq!(
+            empty_report,
+            StaleStubSweepReport {
+                scanned_stubs: 0,
+                missing_digests: 0,
+                deleted_paths: Vec::new(),
+                rpc_succeeded: true,
+            }
+        );
     }
 }
 

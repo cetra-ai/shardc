@@ -1236,6 +1236,8 @@ pub struct CoordinatorState {
     action_cache_misses: AtomicU64,
     next_session_id: AtomicU64,
     started_at_unix_secs: u64,
+    cas_epoch: String,
+    cas_eviction_seq: Arc<AtomicU64>,
 }
 
 fn build_crates_io_fetcher(config: &CoordinatorConfig) -> Option<Arc<CratesIoFetcher>> {
@@ -1471,28 +1473,36 @@ impl CoordinatorState {
             (config.max_private_ac_entries_per_tenant > 0)
                 .then_some(config.max_private_ac_entries_per_tenant),
         );
+        let cas_epoch = Uuid::new_v4().to_string();
+        let cas_eviction_seq = Arc::new(AtomicU64::new(0));
         if let Some(vis) = &cas_visibility {
             let vis_p = Arc::clone(vis);
             cas.set_protected_policy(
                 Arc::new(move |d| vis_p.is_public(d)),
                 config.cas_public_reserved_bytes.min(config.cas_max_bytes),
             );
-            let vis_e = Arc::clone(vis);
+        }
+        {
+            let vis_e = cas_visibility.clone();
             let hot_e = Arc::clone(&hot_cache);
             let s3_e = s3_cas.clone();
+            let eviction_seq_e = Arc::clone(&cas_eviction_seq);
             cas.set_eviction_hook(Arc::new(move |digests| {
                 let non_s3: Vec<String> = digests
                     .iter()
                     .filter(|d| s3_e.as_ref().is_none_or(|s3| !s3.contains(d)))
                     .cloned()
                     .collect();
-                if !non_s3.is_empty()
-                    && let Err(err) = vis_e.remove_evicted_digests(&non_s3)
-                {
-                    tracing::warn!(
-                        error = %err,
-                        "failed to prune evicted digests from cas_visibility"
-                    );
+                if !non_s3.is_empty() {
+                    eviction_seq_e.fetch_add(1, Ordering::Relaxed);
+                    if let Some(ref vis_e) = vis_e
+                        && let Err(err) = vis_e.remove_evicted_digests(&non_s3)
+                    {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to prune evicted digests from cas_visibility"
+                        );
+                    }
                 }
                 for d in digests {
                     hot_e.remove(d);
@@ -1539,6 +1549,8 @@ impl CoordinatorState {
             action_cache_misses: AtomicU64::new(0),
             next_session_id: AtomicU64::new(1),
             started_at_unix_secs: current_unix_secs(),
+            cas_epoch,
+            cas_eviction_seq,
         })
     }
 
@@ -1629,6 +1641,14 @@ impl CoordinatorState {
 
     pub fn started_at_unix_secs(&self) -> u64 {
         self.started_at_unix_secs
+    }
+
+    pub fn cas_epoch(&self) -> &str {
+        &self.cas_epoch
+    }
+
+    pub fn cas_eviction_seq(&self) -> u64 {
+        self.cas_eviction_seq.load(Ordering::Relaxed)
     }
 
     pub fn is_tenant_suspended(&self, tenant_id: &str) -> bool {
@@ -4721,6 +4741,8 @@ impl CoordinatorState {
                 as u64,
             max_inline_input_total_bytes: crate::proto::MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES
                 as u64,
+            cas_eviction_seq: self.cas_eviction_seq(),
+            cas_epoch: self.cas_epoch.clone(),
         })
     }
 
@@ -5191,6 +5213,8 @@ impl CoordinatorState {
                         crate::proto::MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES as u64,
                     max_inline_input_total_bytes:
                         crate::proto::MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES as u64,
+                    cas_eviction_seq: self.cas_eviction_seq(),
+                    cas_epoch: self.cas_epoch.clone(),
                 })
             }
         }
@@ -19717,5 +19741,105 @@ mod tests {
         assert!(worker_eligible_for_auto_install(w_msvc, &req, &access));
         assert!(!worker_eligible_for_auto_install_spec(w_gnu, &spec, &access));
         assert!(worker_eligible_for_auto_install_spec(w_msvc, &spec, &access));
+    }
+
+    #[test]
+    fn cluster_status_exposes_cas_epoch_and_increments_cas_eviction_seq_on_eviction() {
+        use crate::coordinator::auth::TenantQuotas;
+
+        let tenant = AuthPrincipal::Tenant {
+            tenant_id: "acme".to_string(),
+            token_id: "tok_acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas {
+                fair_share_weight: 1,
+                max_concurrent_jobs: 8,
+                max_private_cas_bytes: 1024,
+                max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
+            },
+            suspended: false,
+        };
+
+        // Case 1: without cas_visibility (single-tenant / legacy CoordinatorState::open)
+        let dir1 = TempDir::new().unwrap();
+        let cfg1 = Config {
+            data_dir: Some(dir1.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                cas_max_bytes: 100,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state1 = CoordinatorState::open(&cfg1).unwrap();
+        let s_initial = state1.cluster_status(None).unwrap();
+        assert!(!s_initial.cas_epoch.is_empty());
+        assert_eq!(s_initial.cas_eviction_seq, 0);
+        let p_initial = state1.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(p_initial.cas_epoch, s_initial.cas_epoch);
+        assert_eq!(p_initial.cas_eviction_seq, 0);
+
+        state1
+            .cas
+            .put_bytes(None, false, &[1u8; 60], Duration::ZERO)
+            .unwrap();
+        assert_eq!(state1.cas_eviction_seq(), 0);
+        state1
+            .cas
+            .put_bytes(None, false, &[2u8; 60], Duration::ZERO)
+            .unwrap();
+        let s_after = state1.cluster_status(None).unwrap();
+        assert_eq!(s_after.cas_epoch, s_initial.cas_epoch);
+        assert!(s_after.cas_eviction_seq >= 1);
+        let p_after = state1.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(p_after.cas_epoch, s_initial.cas_epoch);
+        assert_eq!(p_after.cas_eviction_seq, s_after.cas_eviction_seq);
+
+        // Case 2: with cas_visibility (multi-tenant CoordinatorState::open)
+        let dir2 = TempDir::new().unwrap();
+        let cfg2 = Config {
+            data_dir: Some(dir2.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                cas_max_bytes: 100,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state2 = CoordinatorState::open(&cfg2).unwrap();
+        assert!(!state2.cas_epoch().is_empty());
+        assert_eq!(state2.cas_eviction_seq(), 0);
+        let d1 = state2
+            .cas
+            .put_bytes(None, false, &[3u8; 60], Duration::ZERO)
+            .unwrap();
+        state2
+            .cas_visibility
+            .as_ref()
+            .unwrap()
+            .record_blob("acme", &d1, 60)
+            .unwrap();
+        state2
+            .cas
+            .put_bytes(None, false, &[4u8; 60], Duration::ZERO)
+            .unwrap();
+        assert!(state2.cluster_status(None).unwrap().cas_eviction_seq >= 1);
+        assert!(
+            state2
+                .cluster_status_for_principal(&tenant, None)
+                .unwrap()
+                .cas_eviction_seq
+                >= 1
+        );
+    }
+
+    #[test]
+    fn distinct_coordinator_states_have_distinct_cas_epochs() {
+        let (_dir1, s1) = test_state();
+        let (_dir2, s2) = test_state();
+        assert!(!s1.cas_epoch().is_empty());
+        assert!(!s2.cas_epoch().is_empty());
+        assert_ne!(s1.cas_epoch(), s2.cas_epoch());
     }
 }

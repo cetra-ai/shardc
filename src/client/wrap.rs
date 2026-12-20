@@ -10010,6 +10010,8 @@ mod tests {
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
         let empty_text = format_cluster_status("http://127.0.0.1:9876", &empty_status);
         assert!(empty_text.contains("Coordinator: http://127.0.0.1:9876\n"));
@@ -10106,6 +10108,8 @@ mod tests {
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
         let text = format_cluster_status("http://10.0.0.1:9876", &populated_status);
         assert!(text.contains("Coordinator: http://10.0.0.1:9876\n"));
@@ -10159,6 +10163,8 @@ mod tests {
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
         let rtt_text = format_cluster_status("http://10.0.0.1:9876", &rtt_status);
         assert!(rtt_text.contains("w-wan: 0/16 jobs, 16 cores, speed=3.62, rtt=191.0ms, glibc=n/a"));
@@ -10208,6 +10214,8 @@ mod tests {
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
         let whoami = WhoAmIResponse {
             role: crate::proto::TokenRole::Tenant as i32,
@@ -10330,6 +10338,8 @@ mod tests {
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
         let plain = crate::client::onboard::CliStyle::for_tty(false);
 
@@ -10433,6 +10443,8 @@ mod tests {
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
         let anon_line = rendered
@@ -10934,6 +10946,8 @@ mod tests {
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
         assert!(rendered.contains("1.90.0 (x86_64-unknown-linux-gnu [+aarch64-apple-darwin])"));
@@ -11130,6 +11144,8 @@ mod tests {
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
 
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
@@ -11423,6 +11439,8 @@ mod tests {
                     latest_client_version: None,
                     max_inline_input_file_bytes: 0,
                     max_inline_input_total_bytes: 0,
+                    cas_eviction_seq: 0,
+                    cas_epoch: String::new(),
                 }))
             }
 
@@ -18817,6 +18835,8 @@ mod tests {
                     latest_client_version: None,
                     max_inline_input_file_bytes: 0,
                     max_inline_input_total_bytes: 0,
+                    cas_eviction_seq: 0,
+                    cas_epoch: String::new(),
                 }))
             }
 
@@ -19355,6 +19375,8 @@ exit 0
                     latest_client_version: None,
                     max_inline_input_file_bytes: 0,
                     max_inline_input_total_bytes: 0,
+                    cas_eviction_seq: 0,
+                    cas_epoch: String::new(),
                 }))
             }
 

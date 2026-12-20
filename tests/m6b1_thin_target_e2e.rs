@@ -67,6 +67,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_THIN_TARGET",
     "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
     "SHARDC_HYDRATE_CRATES",
+    "SHARDC_DISABLE_STUB_SWEEP",
+    "SHARDC_DISABLE_STUB_RETRY",
     "SHARDC_REMOTE_RUSTDOC_TESTS",
     "SHARDC_REMOTE_RUSTDOC_MERGE_BOOTSTRAP",
     "RUSTDOC",
@@ -1827,12 +1829,16 @@ async fn e2e_thin_target_missing_cas_stub_exits_nonzero_with_diagnostic() {
 
     // Case A: Remote-eligible downstream crate lib_b must fail with missing-stub diagnostic
     // and must NEVER upload lib_a's stub bytes into coord2 CAS.
+    // Disable client-side pre-flight sweep and 1-shot retry so this test verifies the
+    // wrapper-level fail-closed guarantees directly.
     let out_b = env
         .shardc_command(
             ws.path(),
             &["--config", cfg_arg, "cargo", "build", "--release", "-p", "lib_b"],
         )
         .env("SHARDC_COORDINATOR", &coord2.coord_url)
+        .env("SHARDC_DISABLE_STUB_SWEEP", "1")
+        .env("SHARDC_DISABLE_STUB_RETRY", "1")
         .output()
         .await
         .unwrap();
@@ -1893,6 +1899,8 @@ async fn e2e_thin_target_missing_cas_stub_exits_nonzero_with_diagnostic() {
             &["--config", cfg_arg, "cargo", "build", "--release", "-p", "app_bin"],
         )
         .env("SHARDC_COORDINATOR", &coord2.coord_url)
+        .env("SHARDC_DISABLE_STUB_SWEEP", "1")
+        .env("SHARDC_DISABLE_STUB_RETRY", "1")
         .output()
         .await
         .unwrap();

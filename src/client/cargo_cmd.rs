@@ -19,8 +19,22 @@ use crate::proto::ClusterStatus;
 
 const CLUSTER_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
 const CARGO_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
+const PREFLIGHT_STUB_SWEEP_TIMEOUT: Duration = Duration::from_secs(5);
+const BUILD_MISSING_STUBS_QUERY_TIMEOUT: Duration = Duration::from_millis(200);
 pub const CARGO_SHIM_ACTIVE_ENV: &str = "SHARDC_CARGO_SHIM_ACTIVE";
 pub(crate) const CLIENT_DESIRED_NOFILE_LIMIT: u64 = 65_536;
+pub(crate) const DISABLE_STUB_SWEEP_ENV: &str = "SHARDC_DISABLE_STUB_SWEEP";
+pub(crate) const DISABLE_STUB_RETRY_ENV: &str = "SHARDC_DISABLE_STUB_RETRY";
+
+fn parse_env_flag(name: &str, val: Option<&str>) -> bool {
+    val.and_then(|v| crate::config::parse_env_bool(name, v.trim()).ok())
+        .unwrap_or(false)
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    let val = std::env::var(name).ok();
+    parse_env_flag(name, val.as_deref())
+}
 
 /// Best-effort raises the current process's soft `RLIMIT_NOFILE` up to `desired`
 /// (clamped to the hard limit `rlim_max`), preserving `rlim_max`.
@@ -1924,12 +1938,51 @@ pub async fn run_cargo(
         None
     };
 
-    let mut active_build_id: Option<String> = None;
-    let mut build_started: Option<Instant> = None;
-    if !is_non_project
-        && !config.client.disable
-        && let Some(ref dc) = daemon
-    {
+    struct BuildStartTemplate {
+        coordinator_url: String,
+        workspace_dir: PathBuf,
+        repo: String,
+        branch: String,
+        commit_sha: String,
+        command: String,
+        source: i32,
+        local_cores: u32,
+        workspace_key: String,
+        local_ac_enabled: bool,
+        upload_telemetry: bool,
+    }
+
+    impl BuildStartTemplate {
+        async fn start_build(&self, dc: &DaemonClient) -> (String, Instant) {
+            let started_at_unix_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let build_id = uuid::Uuid::new_v4().to_string();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(200),
+                dc.start_build(
+                    build_id.clone(),
+                    self.coordinator_url.clone(),
+                    self.workspace_dir.clone(),
+                    self.repo.clone(),
+                    self.branch.clone(),
+                    self.commit_sha.clone(),
+                    self.command.clone(),
+                    self.source,
+                    started_at_unix_ms,
+                    self.local_cores,
+                    self.workspace_key.clone(),
+                    self.local_ac_enabled,
+                    self.upload_telemetry,
+                ),
+            )
+            .await;
+            (build_id, Instant::now())
+        }
+    }
+
+    let build_start_template = if !is_non_project && !config.client.disable && daemon.is_some() {
         let workspace_dir = lexical_normalize(cwd);
         let workspace_key = resolve_workspace_key(cwd, cargo_args).await;
         let local_ac_enabled = config.client.local_ac_enabled && !effective_no_cache;
@@ -1946,42 +1999,40 @@ pub async fn run_cargo(
         };
         let command = crate::telemetry::sanitize_cargo_command(cargo_args);
         let source = crate::telemetry::detect_build_source_from_env(|k| std::env::var(k).ok());
-        let started_at_unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
         let local_cores = u32::try_from(
             std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1),
         )
         .unwrap_or(u32::MAX);
-        let build_id = uuid::Uuid::new_v4().to_string();
-        let _ = tokio::time::timeout(
-            Duration::from_millis(200),
-            dc.start_build(
-                build_id.clone(),
-                config.client.coordinator_url.clone(),
-                workspace_dir,
-                repo,
-                branch,
-                commit_sha,
-                command,
-                source,
-                started_at_unix_ms,
-                local_cores,
-                workspace_key,
-                local_ac_enabled,
-                upload_telemetry,
-            ),
-        )
-        .await;
+        Some(BuildStartTemplate {
+            coordinator_url: config.client.coordinator_url.clone(),
+            workspace_dir,
+            repo,
+            branch,
+            commit_sha,
+            command,
+            source,
+            local_cores,
+            workspace_key,
+            local_ac_enabled,
+            upload_telemetry,
+        })
+    } else {
+        None
+    };
+
+    let mut active_build_id: Option<String> = None;
+    let mut build_started: Option<Instant> = None;
+    if let (Some(dc), Some(tpl)) = (daemon.as_ref(), build_start_template.as_ref()) {
+        let (build_id, started) = tpl.start_build(dc).await;
         cmd.env("SHARDC_BUILD_ID", &build_id);
         active_build_id = Some(build_id);
-        build_started = Some(Instant::now());
+        build_started = Some(started);
     }
 
     let mut latest_client_version: Option<String> = None;
+    let mut cluster_cas_marker: Option<(String, u64)> = None;
     let mut host_triple = if let Some(ref dc) = daemon {
         let mut probe_env = client_env.clone();
         if let Some(plus_tc) = extract_cargo_plus_toolchain(cargo_args) {
@@ -1999,6 +2050,12 @@ pub async fn run_cargo(
             .ok()
             .and_then(|opt| opt.as_ref())
             .and_then(|status| status.latest_client_version.clone());
+        cluster_cas_marker = status_res
+            .as_ref()
+            .ok()
+            .and_then(|opt| opt.as_ref())
+            .filter(|status| !status.cas_epoch.is_empty())
+            .map(|status| (status.cas_epoch.clone(), status.cas_eviction_seq));
         let probed_tc = match probe_res {
             Ok((Some(tc), _)) => Some(tc),
             _ => None,
@@ -2114,11 +2171,147 @@ pub async fn run_cargo(
         }
     }
 
+    if thin_target_enabled
+        && !is_non_project
+        && !config.client.disable
+        && !env_flag_enabled(DISABLE_STUB_SWEEP_ENV)
+        && let (Some(dc), Some(target_root)) =
+            (daemon.as_ref(), effective_thin_target_dir.as_ref())
+    {
+        let sweep_needed = if let Some((ref cas_epoch, cas_eviction_seq)) = cluster_cas_marker {
+            tokio::time::timeout(
+                BUILD_MISSING_STUBS_QUERY_TIMEOUT,
+                dc.is_target_stub_sweep_needed(
+                    &config.client.coordinator_url,
+                    target_root,
+                    cas_epoch,
+                    cas_eviction_seq,
+                ),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(true)
+        } else {
+            true
+        };
+
+        if sweep_needed {
+            match tokio::time::timeout(
+                PREFLIGHT_STUB_SWEEP_TIMEOUT,
+                crate::client::hydrate::sweep_stale_target_stubs(dc, config, target_root),
+            )
+            .await
+            {
+                Ok(report) => {
+                    if report.rpc_succeeded
+                        && let Some((ref cas_epoch, cas_eviction_seq)) = cluster_cas_marker
+                    {
+                        let _ = tokio::time::timeout(
+                            BUILD_MISSING_STUBS_QUERY_TIMEOUT,
+                            dc.mark_target_stubs_swept(
+                                &config.client.coordinator_url,
+                                target_root,
+                                cas_epoch,
+                                cas_eviction_seq,
+                            ),
+                        )
+                        .await;
+                    }
+                    if !report.deleted_paths.is_empty() {
+                        tracing::info!(
+                            scanned = report.scanned_stubs,
+                            missing_digests = report.missing_digests,
+                            deleted = report.deleted_paths.len(),
+                            "removed evicted CAS stubs before cargo build"
+                        );
+                        if std::io::stderr().is_terminal() {
+                            eprintln!(
+                                "shardc: removed {} evicted CAS stub(s) before build",
+                                report.deleted_paths.len()
+                            );
+                        }
+                    }
+                }
+                Err(_elapsed) => {
+                    tracing::debug!(
+                        "pre-flight stale stub sweep timed out; proceeding without deleting stubs"
+                    );
+                }
+            }
+        }
+    }
+
     let status = cmd
         .status()
         .await
         .context("failed to execute cargo")?;
-    let exit_code = exit_code_from_status(status);
+    let mut exit_code = exit_code_from_status(status);
+    if exit_code != 0
+        && thin_target_enabled
+        && !is_non_project
+        && !config.client.disable
+        && !env_flag_enabled(DISABLE_STUB_RETRY_ENV)
+        && let (Some(dc), Some(build_id), Some(started)) =
+            (daemon.as_ref(), active_build_id.take(), build_started.take())
+    {
+        let missing_count = tokio::time::timeout(
+            BUILD_MISSING_STUBS_QUERY_TIMEOUT,
+            dc.take_build_missing_stubs(&build_id),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(0);
+        if missing_count > 0 {
+            let wall_ms = u64::try_from(started.elapsed().as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(2500),
+                dc.finish_build(build_id, exit_code, wall_ms),
+            )
+            .await;
+
+            if let Some(target_root) = effective_thin_target_dir.as_ref() {
+                let _ = tokio::time::timeout(
+                    PREFLIGHT_STUB_SWEEP_TIMEOUT,
+                    crate::client::hydrate::sweep_stale_target_stubs(dc, config, target_root),
+                )
+                .await;
+                let _ = tokio::time::timeout(
+                    BUILD_MISSING_STUBS_QUERY_TIMEOUT,
+                    dc.mark_target_stubs_swept(&config.client.coordinator_url, target_root, "", 0),
+                )
+                .await;
+            }
+
+            eprintln!(
+                "shardc: evicted CAS stub(s) detected; cleaned stale stubs and retrying build once..."
+            );
+
+            if let Some(tpl) = build_start_template.as_ref() {
+                let (retry_build_id, retry_started) = tpl.start_build(dc).await;
+                cmd.env("SHARDC_BUILD_ID", &retry_build_id);
+                active_build_id = Some(retry_build_id);
+                build_started = Some(retry_started);
+            }
+            if hydration_run_id.is_some() {
+                let retry_run_id = uuid::Uuid::new_v4().to_string();
+                cmd.env(HYDRATION_RUN_ID_ENV, &retry_run_id);
+                hydration_run_id = Some(retry_run_id);
+            }
+
+            let retry_status = cmd
+                .status()
+                .await
+                .context("failed to execute cargo on stale-stub retry")?;
+            exit_code = exit_code_from_status(retry_status);
+        } else {
+            active_build_id = Some(build_id);
+            build_started = Some(started);
+        }
+    }
     if let (Some(dc), Some(build_id), Some(started)) =
         (daemon.as_ref(), active_build_id, build_started)
     {
@@ -2307,6 +2500,8 @@ mod tests {
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
 
         assert_eq!(
@@ -2551,6 +2746,8 @@ mod tests {
             latest_client_version: None,
             max_inline_input_file_bytes: 0,
             max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
         };
 
         assert_eq!(
@@ -4319,5 +4516,16 @@ mod tests {
         let res_installed_again =
             resolve_canonical_shardc_exe_windows_from(&orphan_cargo, &fallback_bin).unwrap();
         assert_eq!(res_installed_again, expected_dest);
+    }
+
+    #[test]
+    fn parse_env_flag_parses_bool_variants() {
+        assert!(parse_env_flag(DISABLE_STUB_SWEEP_ENV, Some("1")));
+        assert!(parse_env_flag(DISABLE_STUB_SWEEP_ENV, Some("true")));
+        assert!(parse_env_flag(DISABLE_STUB_RETRY_ENV, Some(" TRUE ")));
+        assert!(!parse_env_flag(DISABLE_STUB_SWEEP_ENV, Some("0")));
+        assert!(!parse_env_flag(DISABLE_STUB_SWEEP_ENV, Some("false")));
+        assert!(!parse_env_flag(DISABLE_STUB_SWEEP_ENV, Some("invalid")));
+        assert!(!parse_env_flag(DISABLE_STUB_SWEEP_ENV, None));
     }
 }
