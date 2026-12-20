@@ -8,6 +8,8 @@ use std::process::Output;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use shardc::action_key::WS_EXTRA_PREFIX;
+use shardc::client::classify::lexical_normalize;
 use shardc::client::daemon::{DaemonClient, DaemonRequest};
 use shardc::client::hydrate::HYDRATION_LOG_FILENAME;
 use shardc::client::trace::TraceRecord;
@@ -1804,4 +1806,494 @@ fn checks_resolved_via_cargo_locate() {
 async fn e2e_ws_manifest_sets_cargo_locate_project_shim_for_proc_macro_crate() {
     run_cargo_locate_proc_macro_e2e(true).await;
     run_cargo_locate_proc_macro_e2e(false).await;
+}
+
+fn find_crate_depfiles(root_dir: &Path, crate_name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".d")
+                && (name == format!("{crate_name}.d")
+                    || name.starts_with(&format!("{crate_name}-")))
+            {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn split_dep_rule_target_deps(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b':' {
+            let target = &line[..i];
+            let deps = &line[i + 1..];
+            if !target.trim().is_empty() {
+                return Some((target, deps));
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_makefile_tokens(raw: &str) -> Vec<String> {
+    let bytes = raw.as_bytes();
+    let mut tokens = Vec::new();
+    let mut cur = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            match next {
+                b' ' | b'\\' | b':' | b'#' => cur.push(next),
+                _ => {
+                    cur.push(b'\\');
+                    cur.push(next);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(String::from_utf8(std::mem::take(&mut cur)).unwrap());
+            }
+            i += 1;
+            continue;
+        }
+        cur.push(b);
+        i += 1;
+    }
+    if !cur.is_empty() {
+        tokens.push(String::from_utf8(cur).unwrap());
+    }
+    tokens
+}
+
+fn parse_depfile_dependencies(contents: &str) -> Vec<String> {
+    let unfolded = contents.replace("\\\r\n", " ").replace("\\\n", " ");
+    let mut deps = Vec::new();
+    for raw_line in unfolded.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((_, deps_raw)) = split_dep_rule_target_deps(line) {
+            deps.extend(split_makefile_tokens(deps_raw));
+        }
+    }
+    deps
+}
+
+fn assert_ws_extra_depfiles_clean_and_resolve(target_dir: &Path, ws_root: &Path) {
+    let depfiles = find_crate_depfiles(target_dir, "greptime");
+    assert!(
+        !depfiles.is_empty(),
+        "expected greptime*.d depfile(s) under {}",
+        target_dir.display()
+    );
+
+    let expected_readme = lexical_normalize(&ws_root.join("README.md"));
+    let expected_data = lexical_normalize(&ws_root.join("shared/data.bin"));
+
+    for depfile in &depfiles {
+        let raw = fs::read_to_string(depfile)
+            .unwrap_or_else(|e| panic!("failed reading depfile {}: {e}", depfile.display()));
+        assert!(
+            !raw.contains("/__shardc__"),
+            "depfile {} leaked /__shardc__:\n{raw}",
+            depfile.display()
+        );
+
+        let normalized_deps: Vec<PathBuf> = parse_depfile_dependencies(&raw)
+            .into_iter()
+            .map(|dep| lexical_normalize(&ws_root.join(dep)))
+            .collect();
+        assert!(
+            normalized_deps.contains(&expected_readme),
+            "depfile {} missing normalized README.md ({}); deps={normalized_deps:?}\nraw:\n{raw}",
+            depfile.display(),
+            expected_readme.display(),
+        );
+        assert!(
+            normalized_deps.contains(&expected_data),
+            "depfile {} missing normalized shared/data.bin ({}); deps={normalized_deps:?}\nraw:\n{raw}",
+            depfile.display(),
+            expected_data.display(),
+        );
+    }
+}
+
+async fn run_greptime_build(
+    env: &ClientTestEnv,
+    ws_root: &Path,
+    cfg_path: &Path,
+    target_dir: &Path,
+    trace_file: &Path,
+    label: &str,
+) -> Vec<TraceRecord> {
+    let mut cmd = env.shardc_command(
+        ws_root,
+        &[
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "cargo",
+            "build",
+            "--bin",
+            "greptime",
+            "-p",
+            "cmd",
+        ],
+    );
+    cmd.env("CARGO_TARGET_DIR", target_dir)
+        .env("SHARDC_TRACE_FILE", trace_file);
+    let out = cmd.output().await.unwrap();
+    assert_output_ok(&out, label);
+    parse_trace_jsonl(trace_file)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ws_extra_include_str_and_include_bytes_remote_compile_cache_and_invalidation() {
+    let ws = TempDir::new().unwrap();
+    let scratch = TempDir::new().unwrap();
+
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        r#"[workspace]
+members = ["src/cmd"]
+resolver = "2"
+"#,
+    );
+    write_file(
+        &ws.path().join("README.md"),
+        "# Greptime Synthetic Workspace\nInitial README content.\n",
+    );
+    let data_bin_path = ws.path().join("shared/data.bin");
+    fs::create_dir_all(data_bin_path.parent().unwrap()).unwrap();
+    fs::write(&data_bin_path, b"\x00\x01ws-extra-binary-payload\xff").unwrap();
+
+    write_file(
+        &ws.path().join("src/cmd/Cargo.toml"),
+        r#"[package]
+name = "cmd"
+version = "0.1.0"
+edition = "2021"
+"#,
+    );
+    write_file(
+        &ws.path().join("src/cmd/src/bin/greptime.rs"),
+        r#"#![doc = include_str!("../../../../README.md")]
+
+pub const DATA: &[u8] = include_bytes!("../../../../shared/data.bin");
+
+fn main() {
+    println!("len={}", DATA.len());
+}
+"#,
+    );
+
+    // 1. linux-ns worker: Run 1 (remote_miss), Run 2 (remote_hit), Run 3 (invalidate README.md -> remote_miss).
+    let mut coord_ns = TestCoordinator::start().await;
+    let worker_ns = RealWorkerHandle::spawn_linux_ns(&coord_ns.coord_url, "w-p5-ws-extra-ns");
+    let ns_summary = coord_ns
+        .wait_for_linux_ns_worker_ready("w-p5-ws-extra-ns")
+        .await;
+    assert!(
+        ns_summary.supports_ws_extra_files,
+        "expected linux-ns worker to advertise supports_ws_extra_files=true, got {ns_summary:?}"
+    );
+
+    let env_ns = ClientTestEnv::new();
+    let cfg_ns = write_client_config(scratch.path(), "shardc_ns.toml", &coord_ns.coord_url, true);
+
+    let target_ns_1 = scratch.path().join("target_ns_1");
+    let trace_ns_1 = scratch.path().join("traces/ns_1.jsonl");
+    let recs_ns_1 = run_greptime_build(
+        &env_ns,
+        ws.path(),
+        &cfg_ns,
+        &target_ns_1,
+        &trace_ns_1,
+        "linux-ns Run 1 (cold)",
+    )
+    .await;
+    let rec_ns_1 = find_trace_record(&recs_ns_1, "greptime", &["bin"]);
+    assert_eq!(
+        rec_ns_1.outcome, "remote_miss",
+        "expected remote_miss on Run 1, got {rec_ns_1:?}"
+    );
+    assert_ne!(
+        rec_ns_1.fallback_reason.as_deref(),
+        Some("compile_error_local_fallback"),
+        "unexpected compile_error_local_fallback on Run 1: {rec_ns_1:?}"
+    );
+    assert!(
+        rec_ns_1.fallback_reason.is_none(),
+        "expected no fallback_reason on Run 1, got {rec_ns_1:?}"
+    );
+    assert_ws_extra_depfiles_clean_and_resolve(&target_ns_1, ws.path());
+
+    // Run 2: clean output dir, identical inputs -> AC remote_hit.
+    let target_ns_2 = scratch.path().join("target_ns_2");
+    let trace_ns_2 = scratch.path().join("traces/ns_2.jsonl");
+    let recs_ns_2 = run_greptime_build(
+        &env_ns,
+        ws.path(),
+        &cfg_ns,
+        &target_ns_2,
+        &trace_ns_2,
+        "linux-ns Run 2 (clean AC hit)",
+    )
+    .await;
+    let rec_ns_2 = find_trace_record(&recs_ns_2, "greptime", &["bin"]);
+    assert_eq!(
+        rec_ns_2.outcome, "remote_hit",
+        "expected remote_hit on Run 2, got {rec_ns_2:?}"
+    );
+    assert_ws_extra_depfiles_clean_and_resolve(&target_ns_2, ws.path());
+
+    // Run 3: modify README.md -> action_key changes -> remote_miss.
+    write_file(
+        &ws.path().join("README.md"),
+        "# Greptime Synthetic Workspace\nUpdated README content.\n",
+    );
+    let target_ns_3 = scratch.path().join("target_ns_3");
+    let trace_ns_3 = scratch.path().join("traces/ns_3.jsonl");
+    let recs_ns_3 = run_greptime_build(
+        &env_ns,
+        ws.path(),
+        &cfg_ns,
+        &target_ns_3,
+        &trace_ns_3,
+        "linux-ns Run 3 (README.md invalidated)",
+    )
+    .await;
+    let rec_ns_3 = find_trace_record(&recs_ns_3, "greptime", &["bin"]);
+    assert_eq!(
+        rec_ns_3.outcome, "remote_miss",
+        "expected remote_miss after README.md edit on Run 3, got {rec_ns_3:?}"
+    );
+    assert!(
+        rec_ns_3.fallback_reason.is_none(),
+        "expected no fallback_reason on Run 3, got {rec_ns_3:?}"
+    );
+    assert_ws_extra_depfiles_clean_and_resolve(&target_ns_3, ws.path());
+
+    env_ns.shutdown_daemon().await;
+    worker_ns.shutdown().await;
+    drop(coord_ns);
+
+    // 2. non-ns worker (sandbox_mode = "none", supports_ws_extra_files = true): compiles remotely.
+    let mut coord_non_ns = TestCoordinator::start().await;
+    let worker_non_ns =
+        RealWorkerHandle::spawn_non_ns(&coord_non_ns.coord_url, "w-p5-ws-extra-non-ns");
+    let non_ns_summary = coord_non_ns
+        .wait_for_non_ns_worker_ready("w-p5-ws-extra-non-ns")
+        .await;
+    assert!(
+        non_ns_summary.supports_ws_extra_files,
+        "expected non-ns worker to advertise supports_ws_extra_files=true, got {non_ns_summary:?}"
+    );
+
+    let env_non_ns = ClientTestEnv::new();
+    let cfg_non_ns =
+        write_client_config(scratch.path(), "shardc_non_ns.toml", &coord_non_ns.coord_url, true);
+    let target_non_ns = scratch.path().join("target_non_ns");
+    let trace_non_ns = scratch.path().join("traces/non_ns.jsonl");
+    let recs_non_ns = run_greptime_build(
+        &env_non_ns,
+        ws.path(),
+        &cfg_non_ns,
+        &target_non_ns,
+        &trace_non_ns,
+        "non-ns worker remote compile",
+    )
+    .await;
+    let rec_non_ns = find_trace_record(&recs_non_ns, "greptime", &["bin"]);
+    assert_eq!(
+        rec_non_ns.outcome, "remote_miss",
+        "expected remote_miss on non-ns worker, got {rec_non_ns:?}"
+    );
+    assert!(
+        rec_non_ns.fallback_reason.is_none(),
+        "expected no fallback_reason on non-ns worker, got {rec_non_ns:?}"
+    );
+    assert_ws_extra_depfiles_clean_and_resolve(&target_non_ns, ws.path());
+
+    env_non_ns.shutdown_daemon().await;
+    worker_non_ns.shutdown().await;
+    drop(coord_non_ns);
+
+    // 3. Simulated legacy worker (supports_workspace_layout: true, supports_ws_extra_files: false):
+    //    client omits ws_extra/ (no coordinator protocol rejection), falls back locally cleanly, and succeeds.
+    let mut legacy_coord = TestCoordinator::start().await;
+    let legacy_channel = Endpoint::from_shared(legacy_coord.coord_url.clone())
+        .unwrap()
+        .connect_timeout(Duration::from_secs(5))
+        .connect()
+        .await
+        .unwrap();
+    let mut wrk_client = WorkerServiceClient::new(legacy_channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    let (wrk_tx, wrk_rx) = mpsc::channel::<WorkerToCoordinator>(16);
+    wrk_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: "legacy-no-ws-extra".to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 4,
+                toolchains: ns_summary.toolchains.clone(),
+                glibc_version: ns_summary.glibc_version,
+                auto_install_toolchains: false,
+                speed_score: 10.0,
+                rtt_ms: 1.0,
+                supports_tree_bundles: true,
+                supports_native_linking: true,
+                cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
+                tenant_pool: "default".to_string(),
+                sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                supports_manifest_dir_mount: true,
+                supports_workspace_layout: true,
+                supports_ws_manifest: true,
+                supports_real_ws_manifest: false,
+                supports_self_contained_linking: false,
+                supports_ws_extra_files: false,
+                clang: None,
+                supports_darwin_dsymutil: false,
+                supports_darwin_llvm_ar: false,
+                supports_out_dir_mount: true,
+                max_job_memory_bytes: 0,
+            })),
+        })
+        .await
+        .unwrap();
+    let mut wrk_stream = wrk_client
+        .worker_session(ReceiverStream::new(wrk_rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = tokio::time::timeout(Duration::from_secs(5), wrk_stream.message())
+        .await
+        .expect("timed out waiting for WorkerRegistered")
+        .expect("worker_session gRPC error")
+        .expect("worker_session ended before WorkerRegistered");
+    assert!(
+        matches!(first.msg, Some(coordinator_to_worker::Msg::Registered(_))),
+        "expected WorkerRegistered, got {first:?}"
+    );
+    let legacy_status = legacy_coord.status().await;
+    assert!(
+        legacy_status
+            .workers
+            .iter()
+            .any(|w| w.worker_id == "legacy-no-ws-extra"
+                && w.supports_workspace_layout
+                && !w.supports_ws_extra_files),
+        "expected legacy worker in cluster status, got {legacy_status:?}"
+    );
+
+    let legacy_env = ClientTestEnv::new();
+    let legacy_cfg_path = write_client_config(
+        scratch.path(),
+        "shardc_legacy_ws_extra.toml",
+        &legacy_coord.coord_url,
+        true,
+    );
+    let legacy_target_dir = scratch.path().join("target_legacy_ws_extra");
+    let legacy_trace = scratch.path().join("traces/legacy_ws_extra.jsonl");
+    let mut legacy_cmd = legacy_env.shardc_command(
+        ws.path(),
+        &[
+            "--config",
+            legacy_cfg_path.to_str().unwrap(),
+            "cargo",
+            "build",
+            "--bin",
+            "greptime",
+            "-p",
+            "cmd",
+        ],
+    );
+    legacy_cmd
+        .env("CARGO_TARGET_DIR", &legacy_target_dir)
+        .env("SHARDC_TRACE_FILE", &legacy_trace);
+    let cmd_task = tokio::spawn(async move { legacy_cmd.output().await.unwrap() });
+
+    let assign = loop {
+        let msg = tokio::time::timeout(Duration::from_secs(30), wrk_stream.message())
+            .await
+            .expect("timed out waiting for AssignJob on legacy worker")
+            .expect("worker stream gRPC error")
+            .expect("worker stream ended before AssignJob");
+        match msg.msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => break aj,
+            Some(coordinator_to_worker::Msg::HeartbeatAck(_)) => continue,
+            other => panic!("expected AssignJob on legacy worker, got {other:?}"),
+        }
+    };
+
+    let req = assign
+        .request
+        .as_ref()
+        .expect("AssignJob missing ExecuteRequest");
+    assert!(
+        req.normalized_env.iter().any(|ev| {
+            ev.key == "CARGO_MANIFEST_DIR" && ev.value == "/__shardc__/ws/src/cmd"
+        }),
+        "expected workspace layout CARGO_MANIFEST_DIR on legacy worker, got {:?}",
+        req.normalized_env
+    );
+    assert!(
+        !req.input_manifest.iter().any(|f| {
+            f.canonical_path == "ws_extra" || f.canonical_path.starts_with(WS_EXTRA_PREFIX)
+        }),
+        "expected legacy worker AssignJob to omit ws_extra/, got {:?}",
+        req.input_manifest
+    );
+
+    wrk_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobError(JobExecutionError {
+                job_id: assign.job_id,
+                reason: "simulated".to_string(),
+            })),
+        })
+        .await
+        .unwrap();
+
+    let legacy_out = cmd_task.await.unwrap();
+    assert_output_ok(&legacy_out, "legacy worker fallback build");
+    let legacy_recs = parse_trace_jsonl(&legacy_trace);
+    let legacy_rec = find_trace_record(&legacy_recs, "greptime", &["bin"]);
+    assert_eq!(
+        legacy_rec.outcome, "local_fallback",
+        "expected local_fallback on simulated legacy worker, got {legacy_rec:?}"
+    );
+
+    legacy_env.shutdown_daemon().await;
+    drop(wrk_tx);
 }
