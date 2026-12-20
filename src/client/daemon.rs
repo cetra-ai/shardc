@@ -1099,6 +1099,12 @@ pub enum DaemonResponse {
         #[serde(default)]
         has_auto_install_worker: bool,
         #[serde(default)]
+        has_bundled_rust_lld_worker: bool,
+        #[serde(default)]
+        has_dtlto_leader_worker: bool,
+        #[serde(default)]
+        has_dtlto_clang_backend_worker: bool,
+        #[serde(default)]
         probe_unavailable: bool,
     },
     ClusterStatusInvalidated,
@@ -1756,6 +1762,9 @@ pub struct ClusterCapabilities {
     pub has_clippy_worker: bool,
     pub has_rustdoc_worker: bool,
     pub has_auto_install_worker: bool,
+    pub has_bundled_rust_lld_worker: bool,
+    pub has_dtlto_leader_worker: bool,
+    pub has_dtlto_clang_backend_worker: bool,
 }
 
 impl ClusterCapabilities {
@@ -1831,6 +1840,23 @@ impl ClusterCapabilities {
             .any(|w| w.toolchains.iter().any(|tc| tc.rustdoc_supported));
         let has_auto_install_worker = status.supports_auto_install
             || status.workers.iter().any(|w| w.auto_install_toolchains);
+        let has_bundled_rust_lld_worker = status.workers.iter().any(|w| {
+            w.supports_tree_bundles
+                && w.toolchains
+                    .iter()
+                    .any(|tc| tc.supports_bundled_rust_lld)
+        });
+        let has_dtlto_leader_worker = status.workers.iter().any(|w| {
+            w.supports_tree_bundles
+                && w.toolchains
+                    .iter()
+                    .any(|tc| tc.supports_dtlto_leader)
+        });
+        let has_dtlto_clang_backend_worker = status.workers.iter().any(|w| {
+            w.dtlto_clang_backends
+                .iter()
+                .any(|b| b.llvm_major >= 22 && !b.supported_targets.is_empty())
+        });
         Self {
             has_tree_bundle_worker,
             supports_crates_io_fetch: status.supports_crates_io_fetch,
@@ -1850,6 +1876,9 @@ impl ClusterCapabilities {
             has_clippy_worker,
             has_rustdoc_worker,
             has_auto_install_worker,
+            has_bundled_rust_lld_worker,
+            has_dtlto_leader_worker,
+            has_dtlto_clang_backend_worker,
         }
     }
 }
@@ -2055,6 +2084,8 @@ impl ClusterHostSnapshot {
                     crate::toolchain::is_darwin_target(&req.target_triple);
                 let require_msvc_lld =
                     crate::toolchain::is_windows_msvc_target(&req.target_triple);
+                let require_bundled_rust_lld =
+                    crate::action_key::request_requires_bundled_rust_lld(req);
                 w.toolchains.iter().any(|tc| {
                     tc.commit_hash != "unknown"
                         && tc.rustc_release == req.rustc_release
@@ -2064,9 +2095,11 @@ impl ClusterHostSnapshot {
                             || tc.host_triple == req.target_triple)
                         && (parsed_link_mode != crate::proto::LinkMode::ClientVirtualSysroot
                             || if require_darwin_lld {
-                                tc.supports_darwin_lld_linking
+                                tc.supports_darwin_lld_linking && !require_bundled_rust_lld
                             } else if require_msvc_lld {
-                                tc.supports_msvc_lld_linking
+                                tc.supports_msvc_lld_linking && !require_bundled_rust_lld
+                            } else if require_bundled_rust_lld {
+                                tc.supports_bundled_rust_lld
                             } else {
                                 tc.supports_sysroot_lld_linking
                             })
@@ -7468,6 +7501,9 @@ async fn handle_connection_with_guard(
                     has_clippy_worker: caps.has_clippy_worker,
                     has_rustdoc_worker: caps.has_rustdoc_worker,
                     has_auto_install_worker: caps.has_auto_install_worker,
+                    has_bundled_rust_lld_worker: caps.has_bundled_rust_lld_worker,
+                    has_dtlto_leader_worker: caps.has_dtlto_leader_worker,
+                    has_dtlto_clang_backend_worker: caps.has_dtlto_clang_backend_worker,
                     probe_unavailable,
                 },
             )
@@ -18140,6 +18176,9 @@ impl DaemonClient {
                 has_clippy_worker,
                 has_rustdoc_worker,
                 has_auto_install_worker,
+                has_bundled_rust_lld_worker,
+                has_dtlto_leader_worker,
+                has_dtlto_clang_backend_worker,
                 probe_unavailable,
             } => Ok(if probe_unavailable {
                 None
@@ -18163,6 +18202,9 @@ impl DaemonClient {
                     has_clippy_worker,
                     has_rustdoc_worker,
                     has_auto_install_worker,
+                    has_bundled_rust_lld_worker,
+                    has_dtlto_leader_worker,
+                    has_dtlto_clang_backend_worker,
                 })
             }),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
@@ -23456,6 +23498,9 @@ esac
                 has_clippy_worker: false,
                 has_rustdoc_worker: false,
                 has_auto_install_worker: false,
+                has_bundled_rust_lld_worker: false,
+                has_dtlto_leader_worker: false,
+                has_dtlto_clang_backend_worker: false,
             }
         );
         assert!(client.has_tree_bundle_worker(&coord_url).await.unwrap());
@@ -23490,6 +23535,9 @@ esac
                 has_clippy_worker: false,
                 has_rustdoc_worker: false,
                 has_auto_install_worker: false,
+                has_bundled_rust_lld_worker: false,
+                has_dtlto_leader_worker: false,
+                has_dtlto_clang_backend_worker: false,
             }
         );
         assert!(!client.has_tree_bundle_worker(&coord_url).await.unwrap());
@@ -26547,6 +26595,9 @@ esac
                 has_clippy_worker: false,
                 has_rustdoc_worker: false,
                 has_auto_install_worker: false,
+                has_bundled_rust_lld_worker: false,
+                has_dtlto_leader_worker: false,
+                has_dtlto_clang_backend_worker: false,
             }
         );
 
@@ -26679,6 +26730,9 @@ esac
                 has_clippy_worker: false,
                 has_rustdoc_worker: false,
                 has_auto_install_worker: false,
+                has_bundled_rust_lld_worker: false,
+                has_dtlto_leader_worker: false,
+                has_dtlto_clang_backend_worker: false,
             }
         );
 
@@ -26824,6 +26878,9 @@ esac
                 has_clippy_worker: false,
                 has_rustdoc_worker: false,
                 has_auto_install_worker: false,
+                has_bundled_rust_lld_worker: false,
+                has_dtlto_leader_worker: false,
+                has_dtlto_clang_backend_worker: false,
             }
         );
 
@@ -26855,6 +26912,9 @@ esac
                 has_clippy_worker: false,
                 has_rustdoc_worker: false,
                 has_auto_install_worker: false,
+                has_bundled_rust_lld_worker: false,
+                has_dtlto_leader_worker: false,
+                has_dtlto_clang_backend_worker: false,
             }
         );
 
@@ -27137,6 +27197,230 @@ esac
 
         let snap_none = ClusterHostSnapshot::from_status(&anon_auto_status);
         assert_eq!(snap_none.best_eligible_worker_speed(&req, None, false), None);
+    }
+
+    #[test]
+    fn cluster_capabilities_and_tree_bundle_worker_roundtrip_dtlto_fields() {
+        use crate::proto::{
+            DriverKind, DtltoClangBackend, LinkMode, RustdocMergeMode, ToolchainInfo,
+            WorkerSummary,
+        };
+
+        let make_tc = |supports_sysroot_lld: bool,
+                       supports_bundled_rust_lld: bool,
+                       supports_dtlto_leader: bool| ToolchainInfo {
+            rustc_release: "1.99.1".to_string(),
+            commit_hash: "deadbeef".to_string(),
+            commit_date: "2026-11-01".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "23.1.5".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: true,
+            supports_sysroot_lld_linking: supports_sysroot_lld,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
+            clippy_supported: false,
+            rustdoc_supported: false,
+            supports_bundled_rust_lld,
+            supports_dtlto_leader,
+        };
+
+        let make_worker = |id: &str,
+                           speed: f64,
+                           supports_tree_bundles: bool,
+                           tc: ToolchainInfo,
+                           dtlto_clang_backends: Vec<DtltoClangBackend>| WorkerSummary {
+            worker_id: id.to_string(),
+            cpu_cores: 8,
+            max_concurrent_jobs: 8,
+            active_jobs: 0,
+            toolchains: vec![tc],
+            glibc_version: Some(GlibcVersion {
+                major: 2,
+                minor: 35,
+            }),
+            speed_score: speed,
+            auto_install_toolchains: false,
+            last_heartbeat_ms_ago: 0,
+            rtt_ms: 1.0,
+            supports_tree_bundles,
+            supports_native_linking: true,
+            supports_manifest_dir_mount: false,
+            supports_out_dir_mount: false,
+            supports_workspace_layout: false,
+            supports_ws_manifest: false,
+            supports_real_ws_manifest: false,
+            supports_self_contained_linking: false,
+            supports_ws_extra_files: false,
+            clang: None,
+            supports_darwin_dsymutil: false,
+            supports_darwin_llvm_ar: false,
+            sandbox_mode: String::new(),
+            dtlto_clang_backends,
+        };
+
+        let base_status = ClusterStatus {
+            workers: Vec::new(),
+            cluster_cores: 8,
+            total_active_jobs: 0,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+            supports_crates_io_fetch: false,
+            advertised_burst_cores: 0,
+            supports_auto_install: false,
+            isolation_mode: String::new(),
+            cas_max_bytes: None,
+            latest_client_version: None,
+            max_inline_input_file_bytes: 0,
+            max_inline_input_total_bytes: 0,
+            cas_eviction_seq: 0,
+            cas_epoch: String::new(),
+        };
+
+        // Gated by supports_tree_bundles, llvm_major >= 22, and non-empty supported_targets.
+        let gated_status = ClusterStatus {
+            workers: vec![
+                make_worker(
+                    "w-no-bundle",
+                    5.0,
+                    false,
+                    make_tc(true, true, true),
+                    vec![DtltoClangBackend {
+                        llvm_major: 21,
+                        supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                    }],
+                ),
+                make_worker(
+                    "w-empty-targets",
+                    4.0,
+                    true,
+                    make_tc(true, false, false),
+                    vec![DtltoClangBackend {
+                        llvm_major: 22,
+                        supported_targets: Vec::new(),
+                    }],
+                ),
+            ],
+            ..base_status.clone()
+        };
+        let gated_caps = ClusterCapabilities::from_status(&gated_status);
+        assert!(!gated_caps.has_bundled_rust_lld_worker);
+        assert!(!gated_caps.has_dtlto_leader_worker);
+        assert!(!gated_caps.has_dtlto_clang_backend_worker);
+
+        // Active status with bundled rust-lld + DTLTO leader + clang-22 backend.
+        let active_status = ClusterStatus {
+            workers: vec![
+                make_worker(
+                    "w-fast-sysroot-only",
+                    6.0,
+                    true,
+                    make_tc(true, false, false),
+                    Vec::new(),
+                ),
+                make_worker(
+                    "w-bundled",
+                    2.5,
+                    true,
+                    make_tc(true, true, true),
+                    vec![DtltoClangBackend {
+                        llvm_major: 22,
+                        supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                    }],
+                ),
+            ],
+            ..base_status
+        };
+        let active_caps = ClusterCapabilities::from_status(&active_status);
+        assert!(active_caps.has_bundled_rust_lld_worker);
+        assert!(active_caps.has_dtlto_leader_worker);
+        assert!(active_caps.has_dtlto_clang_backend_worker);
+
+        // DaemonResponse::TreeBundleWorker serde round-trip preserves DTLTO fields.
+        let resp = DaemonResponse::TreeBundleWorker {
+            supported: active_caps.has_tree_bundle_worker,
+            supports_crates_io_fetch: active_caps.supports_crates_io_fetch,
+            has_native_linking_worker: active_caps.has_native_linking_worker,
+            has_sysroot_lld_worker: active_caps.has_sysroot_lld_worker,
+            has_darwin_lld_worker: active_caps.has_darwin_lld_worker,
+            has_msvc_lld_worker: active_caps.has_msvc_lld_worker,
+            has_darwin_dsymutil_worker: active_caps.has_darwin_dsymutil_worker,
+            min_native_linking_glibc: active_caps.min_native_linking_glibc,
+            has_manifest_dir_mount_worker: active_caps.has_manifest_dir_mount_worker,
+            has_out_dir_mount_worker: active_caps.has_out_dir_mount_worker,
+            has_workspace_layout_worker: active_caps.has_workspace_layout_worker,
+            has_ws_manifest_worker: active_caps.has_ws_manifest_worker,
+            has_ws_extra_files_worker: active_caps.has_ws_extra_files_worker,
+            has_real_ws_manifest_worker: active_caps.has_real_ws_manifest_worker,
+            has_self_contained_linking_worker: active_caps.has_self_contained_linking_worker,
+            has_clippy_worker: active_caps.has_clippy_worker,
+            has_rustdoc_worker: active_caps.has_rustdoc_worker,
+            has_auto_install_worker: active_caps.has_auto_install_worker,
+            has_bundled_rust_lld_worker: active_caps.has_bundled_rust_lld_worker,
+            has_dtlto_leader_worker: active_caps.has_dtlto_leader_worker,
+            has_dtlto_clang_backend_worker: active_caps.has_dtlto_clang_backend_worker,
+            probe_unavailable: false,
+        };
+        let encoded = serde_json::to_vec(&resp).unwrap();
+        match serde_json::from_slice::<DaemonResponse>(&encoded).unwrap() {
+            DaemonResponse::TreeBundleWorker {
+                has_bundled_rust_lld_worker,
+                has_dtlto_leader_worker,
+                has_dtlto_clang_backend_worker,
+                ..
+            } => {
+                assert!(has_bundled_rust_lld_worker);
+                assert!(has_dtlto_leader_worker);
+                assert!(has_dtlto_clang_backend_worker);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // best_eligible_worker_speed filters by supports_bundled_rust_lld for -C linker-plugin-lto.
+        let snap = ClusterHostSnapshot::from_status(&active_status);
+        let mut req = ExecuteRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            rustc_release: "1.99.1".to_string(),
+            rustc_commit_hash: "deadbeef".to_string(),
+            rustc_commit_date: "2026-11-01".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "23.1.5".to_string(),
+            normalized_args: Vec::new(),
+            normalized_env: Vec::new(),
+            input_manifest: Vec::new(),
+            no_cache: false,
+            client_glibc: None,
+            local_idle_slots: 0,
+            rustup_toolchain_hint: None,
+            local_speed_score: 0.0,
+            inline_inputs: Vec::new(),
+            estimated_duration_ms: 0,
+            allow_cgu_sharding: false,
+            crates_io_hints: Vec::new(),
+            omit_output_blobs: false,
+            session_id: String::new(),
+            prefer_remote_queue: false,
+            link_mode: LinkMode::ClientVirtualSysroot as i32,
+            min_worker_glibc: None,
+            max_worker_glibc: None,
+            source_bytes: 0,
+            is_workspace_crate: true,
+            parallel_frontend_threads: 0,
+            driver_kind: DriverKind::Rustc as i32,
+            rustdoc_merge_mode: RustdocMergeMode::RustdocMergeDefault as i32,
+            real_ws_manifest_root: String::new(),
+        };
+        assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(6.0));
+        req.normalized_args = vec!["-C".to_string(), "linker-plugin-lto".to_string()];
+        assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(2.5));
     }
 
     #[test]

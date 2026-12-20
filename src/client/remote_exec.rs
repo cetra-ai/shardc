@@ -2187,12 +2187,15 @@ pub(crate) async fn try_remote_execute(
     );
 
     if is_remote_link {
+        let requires_bundled_rust_lld =
+            crate::action_key::args_have_linker_plugin_lto(&req.normalized_args);
         base_data = if should_prepare_base_sysroot(
             is_proc_macro_crate,
             &req.target_triple,
             req.client_glibc,
             caps,
             needs_external_sysroot,
+            requires_bundled_rust_lld,
         ) {
             let target = req.target_triple.clone();
             tokio::task::spawn_blocking(move || build_client_base_sysroot_with_data(&target))
@@ -2270,6 +2273,7 @@ pub(crate) async fn try_remote_execute(
             caps,
             initial_sysroot_bundle.is_some(),
             needs_external_sysroot,
+            requires_bundled_rust_lld,
         ) else {
             tracing::debug!(
                 is_proc_macro = is_proc_macro_crate,

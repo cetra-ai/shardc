@@ -4578,6 +4578,7 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
             requires_external_native_linking: false,
             has_user_src_remap: false,
             debuginfo_enabled: false,
+            linker_plugin_lto: false,
             extra_filename: None,
             normalized_args: vec!["src/lib.rs".to_string()],
         };
