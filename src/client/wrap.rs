@@ -5937,6 +5937,16 @@ fn pre_hash_direct_externs_with_overlay(
     Some(entries)
 }
 
+fn resolve_local_so_linked_glibc(
+    so_path: &Path,
+    fallback_glibc: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    match crate::elf::parse_max_glibc_version_file(so_path) {
+        Ok(Some(ver)) => Some(ver),
+        Ok(None) | Err(_) => fallback_glibc,
+    }
+}
+
 fn maybe_record_local_json_artifact(
     line: &[u8],
     cwd: &Path,
@@ -6007,7 +6017,8 @@ fn maybe_record_local_json_artifact(
         );
     }
     if kind == ArtifactKind::So {
-        let glibc = local_glibc.or_else(|| detect_glibc_version().map(|g| (g.major, g.minor)));
+        let fallback_glibc = local_glibc.or_else(|| detect_glibc_version().map(|g| (g.major, g.minor)));
+        let glibc = resolve_local_so_linked_glibc(&artifact_path, fallback_glibc);
         if let Some(g) = glibc
             && let Err(err) = dag_store.record_linked_glibc(&digest, g)
         {
@@ -7220,7 +7231,8 @@ async fn run_local_with_dag(
                                 );
                             }
                             if kind == ArtifactKind::So
-                                && let Some((maj, min)) = host_glibc
+                                && let Some((maj, min)) =
+                                    resolve_local_so_linked_glibc(&dest, host_glibc)
                                 && let Err(err) =
                                     dag_store.record_linked_glibc(&info.digest, (maj, min))
                             {
@@ -13555,6 +13567,64 @@ mod tests {
         assert_eq!(
             dag_store.load_native_libs(&rlib_digest).unwrap(),
             Some(cli_libs_for_dag[1..].to_vec())
+        );
+    }
+
+    #[test]
+    fn maybe_record_local_json_artifact_tightens_so_linked_glibc_from_elf_verneed() {
+        let tmp = TempDir::new().unwrap();
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+
+        // 1. ELF64 .so with GLIBC_2.35 tightens local_glibc (2, 43) -> (2, 35).
+        let so_235_path = tmp.path().join("libpm_235.so");
+        let so_235_bytes = crate::elf::build_test_elf64_with_verneed(
+            &["libc.so.6"],
+            &[("libc.so.6", &["GLIBC_2.35"])],
+        );
+        fs::write(&so_235_path, &so_235_bytes).unwrap();
+        let so_235_digest = DagStore::hash_file(&so_235_path).unwrap();
+        let json_235 = format!(
+            r#"{{"$message_type":"artifact","artifact":"{}","emit":"link"}}"#,
+            so_235_path.display()
+        );
+        maybe_record_local_json_artifact(
+            json_235.as_bytes(),
+            tmp.path(),
+            &dag_store,
+            &[],
+            Some((2, 43)),
+            &[],
+            true,
+        );
+        assert_eq!(
+            dag_store.load_linked_glibc(&so_235_digest).unwrap(),
+            Some((2, 35))
+        );
+
+        // 2. ELF64 .so with GLIBC_PRIVATE fails closed to local_glibc (2, 43).
+        let so_priv_path = tmp.path().join("libpm_priv.so");
+        let so_priv_bytes = crate::elf::build_test_elf64_with_verneed(
+            &["libc.so.6"],
+            &[("libc.so.6", &["GLIBC_2.35", "GLIBC_PRIVATE"])],
+        );
+        fs::write(&so_priv_path, &so_priv_bytes).unwrap();
+        let so_priv_digest = DagStore::hash_file(&so_priv_path).unwrap();
+        let json_priv = format!(
+            r#"{{"$message_type":"artifact","artifact":"{}","emit":"link"}}"#,
+            so_priv_path.display()
+        );
+        maybe_record_local_json_artifact(
+            json_priv.as_bytes(),
+            tmp.path(),
+            &dag_store,
+            &[],
+            Some((2, 43)),
+            &[],
+            true,
+        );
+        assert_eq!(
+            dag_store.load_linked_glibc(&so_priv_digest).unwrap(),
+            Some((2, 43))
         );
     }
 

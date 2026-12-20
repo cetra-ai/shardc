@@ -407,6 +407,15 @@ impl ResolvedDepAccum {
             let linked_glibc = if is_so {
                 info.linked_glibc
                     .or_else(|| dag_store.load_linked_glibc(&info.digest).ok().flatten())
+                    .or_else(|| {
+                        if info.is_stub {
+                            None
+                        } else {
+                            crate::elf::parse_max_glibc_version_file(&local_path)
+                                .ok()
+                                .flatten()
+                        }
+                    })
             } else {
                 info.linked_glibc
             };
@@ -4412,5 +4421,79 @@ mod tests {
             false
         });
         assert_eq!(lazy_hits, direct_hits);
+    }
+
+    #[test]
+    fn dag_resolve_local_unrecorded_so_uses_elf_verneed_and_fails_closed() {
+        use crate::proto::GlibcVersion;
+
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+        let deps = tmp.path().join("deps");
+        let search_dirs = vec![SearchDir {
+            path: deps.clone(),
+            idx: 0,
+        }];
+        let fallback = Some(GlibcVersion {
+            major: 2,
+            minor: 43,
+        });
+
+        let resolve_for_so = |so_name: &str, bytes: &[u8], consumer_name: &str| {
+            let so_path = deps.join(so_name);
+            let so_digest = write_and_hash(&so_path, bytes);
+            dag.record(&so_digest, &[]).unwrap();
+
+            let consumer_path = deps.join(format!("lib{consumer_name}-111.rlib"));
+            let consumer_digest = write_and_hash(&consumer_path, b"consumer rlib");
+            dag.record(
+                &consumer_digest,
+                &[DepEntry {
+                    filename: so_name.to_string(),
+                    digest: so_digest,
+                    artifact_kind: ArtifactKind::So,
+                }],
+            )
+            .unwrap();
+
+            dag.resolve_transitive_closure_with_mode(
+                &[DirectExtern {
+                    arg_idx: 0,
+                    attached_eq: false,
+                    prefix_with_eq: format!("{consumer_name}="),
+                    crate_name: consumer_name.to_string(),
+                    path: consumer_path,
+                }],
+                &search_dirs,
+                false,
+            )
+            .unwrap()
+        };
+
+        // 1. Unrecorded local .so ELF with GLIBC_2.34 resolves to 2.34.
+        let elf_234 = crate::elf::build_test_elf64_with_verneed(
+            &["libc.so.6"],
+            &[("libc.so.6", &["GLIBC_2.34"])],
+        );
+        let res_234 = resolve_for_so("libpm_234-111.so", &elf_234, "user_234");
+        assert_eq!(
+            res_234.min_worker_glibc(fallback),
+            Some(GlibcVersion {
+                major: 2,
+                minor: 34,
+            })
+        );
+
+        // 2. Unrecorded local .so with GLIBC_PRIVATE fails closed to fallback 2.43.
+        let elf_priv = crate::elf::build_test_elf64_with_verneed(
+            &["libc.so.6"],
+            &[("libc.so.6", &["GLIBC_2.34", "GLIBC_PRIVATE"])],
+        );
+        let res_priv = resolve_for_so("libpm_priv-222.so", &elf_priv, "user_priv");
+        assert_eq!(res_priv.min_worker_glibc(fallback), fallback);
+
+        // 3. Unrecorded local .so with non-ELF bytes fails closed to fallback 2.43.
+        let res_non_elf = resolve_for_so("libpm_nonelf-333.so", b"not an elf", "user_nonelf");
+        assert_eq!(res_non_elf.min_worker_glibc(fallback), fallback);
     }
 }

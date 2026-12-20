@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::Arc;
@@ -1042,6 +1042,15 @@ fn find_crate_artifacts(profile_dir: &Path, crate_name: &str, ext: &str) -> Vec<
 }
 
 fn find_test_binaries(profile_dir: &Path, crate_name: &str) -> Vec<PathBuf> {
+    let bin_path = profile_dir.join(crate_name);
+    let bin_id = fs::symlink_metadata(&bin_path).ok().and_then(|meta| {
+        if meta.is_file() {
+            let hash = blake3::hash(&fs::read(&bin_path).unwrap());
+            Some(((meta.dev(), meta.ino()), hash))
+        } else {
+            None
+        }
+    });
     let prefix = format!("{crate_name}-");
     let mut found = Vec::new();
     for entry in WalkDir::new(profile_dir)
@@ -1054,11 +1063,14 @@ fn find_test_binaries(profile_dir: &Path, crate_name: &str) -> Vec<PathBuf> {
             && name.starts_with(&prefix)
             && !name.contains('.')
         {
-            let mode = fs::symlink_metadata(entry.path())
-                .unwrap()
-                .permissions()
-                .mode();
-            if (mode & 0o111) != 0 {
+            let meta = fs::symlink_metadata(entry.path()).unwrap();
+            if (meta.permissions().mode() & 0o111) != 0 {
+                if let Some(((bin_dev, bin_ino), bin_hash)) = bin_id
+                    && ((meta.dev(), meta.ino()) == (bin_dev, bin_ino)
+                        || blake3::hash(&fs::read(entry.path()).unwrap()) == bin_hash)
+                {
+                    continue;
+                }
                 found.push(entry.into_path());
             }
         }
@@ -1326,10 +1338,14 @@ async fn e2e_m6d1_newer_glibc_worker_links_runnable_bin_test_and_proc_macro_via_
     assert!(!macro_sos.is_empty(), "expected my_macro .so stub");
     for p in &macro_sos {
         let meta = assert_is_stub(p);
-        assert_eq!(
-            meta.linked_glibc,
-            Some((host_glibc.major, host_glibc.minor)),
-            "my_macro stub must record real client linked_glibc, not spoofed 2.99"
+        let Some((maj, min)) = meta.linked_glibc else {
+            panic!("my_macro stub must record linked_glibc");
+        };
+        assert!(
+            maj == host_glibc.major && min <= host_glibc.minor && (maj, min) != (2, 99),
+            "my_macro stub must record real client linked_glibc <= {}.{}, not spoofed 2.99 (got {maj}.{min})",
+            host_glibc.major,
+            host_glibc.minor
         );
     }
 
@@ -1539,10 +1555,16 @@ async fn e2e_m6d1_virtual_sysroot_proc_macro_action_cache_sharing_and_linked_gli
         macro_completion.link_mode,
         LinkMode::ClientVirtualSysroot as i32
     );
-    assert_eq!(
-        macro_completion.linked_glibc,
-        Some(host_glibc),
-        "ActionResult.linked_glibc must equal real client glibc, NOT spoofed 2.99"
+    let expected_macro_glibc = macro_completion
+        .linked_glibc
+        .expect("ActionResult.linked_glibc must be recorded");
+    assert!(
+        expected_macro_glibc.major == host_glibc.major
+            && expected_macro_glibc.minor <= host_glibc.minor
+            && expected_macro_glibc != GlibcVersion { major: 2, minor: 99 },
+        "ActionResult.linked_glibc must be <= real client glibc ({}.{}), NOT spoofed 2.99 (got {expected_macro_glibc:?})",
+        host_glibc.major,
+        host_glibc.minor
     );
 
     let assigned1 = worker_proxy.assigned_jobs().await;
@@ -1607,7 +1629,7 @@ async fn e2e_m6d1_virtual_sysroot_proc_macro_action_cache_sharing_and_linked_gli
         let meta = assert_is_stub(p);
         assert_eq!(
             meta.linked_glibc,
-            Some((host_glibc.major, host_glibc.minor)),
+            Some((expected_macro_glibc.major, expected_macro_glibc.minor)),
             "warm AC-hit my_macro stub must record real client linked_glibc, not spoofed 2.99"
         );
     }

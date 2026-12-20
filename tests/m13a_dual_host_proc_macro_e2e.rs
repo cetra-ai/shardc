@@ -972,7 +972,25 @@ pub fn outer_mac(_input: TokenStream) -> TokenStream {
     assert_eq!(outer_so.filename, "libouter_macro-4444.so");
     assert_eq!(outer_so.artifact_kind, ArtifactKind::So);
     assert_eq!(outer_so.source_macos_digest, outer_macos);
-    assert_eq!(*outer_glibc, (host_info.glibc.major, host_info.glibc.minor));
+    let outer_blob_path_initial = coord
+        .state
+        .cas
+        .blob_path(&CasBlobKey::new(&outer_so.digest, false))
+        .unwrap();
+    let expected_outer_glibc = shardc::elf::parse_max_glibc_version_file(&outer_blob_path_initial)
+        .ok()
+        .flatten()
+        .unwrap_or((host_info.glibc.major, host_info.glibc.minor));
+    assert!(
+        expected_outer_glibc.0 == host_info.glibc.major
+            && expected_outer_glibc.1 <= host_info.glibc.minor,
+        "expected_outer_glibc ({}.{}) must not exceed host_info.glibc ({}.{})",
+        expected_outer_glibc.0,
+        expected_outer_glibc.1,
+        host_info.glibc.major,
+        host_info.glibc.minor
+    );
+    assert_eq!(*outer_glibc, expected_outer_glibc);
 
     // Verify omit_output_blobs=true (outputs exist in Coordinator CAS, not materialized locally).
     assert!(
@@ -1004,11 +1022,14 @@ pub fn outer_mac(_input: TokenStream) -> TokenStream {
     assert!(substituted.files[0].is_executable);
     assert_eq!(
         substituted.files[0].linked_glibc,
-        Some((host_info.glibc.major, host_info.glibc.minor))
+        Some(expected_outer_glibc)
     );
     assert_eq!(
         substituted.min_worker_glibc(None),
-        Some(host_info.glibc)
+        Some(GlibcVersion {
+            major: expected_outer_glibc.0,
+            minor: expected_outer_glibc.1,
+        })
     );
     assert_eq!(
         substituted.direct_extern_canonical.values().next().unwrap(),
@@ -1029,10 +1050,7 @@ pub fn outer_mac(_input: TokenStream) -> TokenStream {
 
     let outer_map =
         load_mapping_or_panic(&daemon.dag_store, &outer_macos, &selection.worker_host_triple);
-    assert_eq!(
-        outer_map.linked_glibc,
-        Some((host_info.glibc.major, host_info.glibc.minor))
-    );
+    assert_eq!(outer_map.linked_glibc, Some(expected_outer_glibc));
     assert_eq!(outer_map.transitive_rlibs.len(), 2);
     assert!(
         outer_map

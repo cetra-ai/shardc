@@ -3822,6 +3822,58 @@ fn check_emit_total_bytes(acc: &mut u64, next_bytes: u64, limit: u64) -> Result<
     Ok(())
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ElfGlibcTracker {
+    saw_elf: bool,
+    failed_closed: bool,
+    max_ver: Option<(u32, u32)>,
+}
+
+impl ElfGlibcTracker {
+    pub(crate) fn record_result(
+        &mut self,
+        res: &Result<Option<(u32, u32)>, crate::elf::ElfError>,
+    ) {
+        self.saw_elf = true;
+        match res {
+            Ok(Some(ver)) => {
+                self.max_ver = Some(self.max_ver.map_or(*ver, |cur| cur.max(*ver)));
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.failed_closed = true;
+            }
+        }
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        if !other.saw_elf {
+            return;
+        }
+        self.saw_elf = true;
+        self.failed_closed |= other.failed_closed;
+        if let Some(ver) = other.max_ver {
+            self.max_ver = Some(self.max_ver.map_or(ver, |cur| cur.max(ver)));
+        }
+    }
+
+    pub(crate) fn resolve(self, fallback: Option<GlibcVersion>) -> Option<GlibcVersion> {
+        let fallback = fallback?;
+        if !self.saw_elf {
+            return Some(fallback);
+        }
+        if self.failed_closed {
+            let fb = (fallback.major, fallback.minor);
+            let (major, minor) = self.max_ver.map_or(fb, |v| fb.max(v));
+            return Some(GlibcVersion { major, minor });
+        }
+        match self.max_ver {
+            Some((major, minor)) => Some(GlibcVersion { major, minor }),
+            None => Some(fallback),
+        }
+    }
+}
+
 enum CollectedEmitFile {
     Small {
         is_executable: bool,
@@ -3835,6 +3887,7 @@ enum CollectedEmitFile {
         leaks: crate::path_leak::CanonicalPathLeaks,
         is_valid_macho_exe: bool,
         is_valid_pe_image: bool,
+        elf_glibc: ElfGlibcTracker,
     },
 }
 
@@ -3970,7 +4023,7 @@ pub(crate) fn inspect_opened_elf(
     rel_path: &str,
     full_path: &Path,
     enforce_os_dt_needed: bool,
-) -> Result<(), ExecutionOutcome> {
+) -> Result<ElfGlibcTracker, ExecutionOutcome> {
     match crate::elf::is_elf_from_file(file) {
         Err(crate::elf::ElfError::Io(e)) => Err(ExecutionOutcome::ExecutionError(format!(
             "failed reading output {}: {e}",
@@ -3980,7 +4033,7 @@ pub(crate) fn inspect_opened_elf(
             reason: format!("failed to parse ELF DT_NEEDED in {rel_path}: {err}"),
             missing_native_libs: Vec::new(),
         }),
-        Ok(false) => Ok(()),
+        Ok(false) => Ok(ElfGlibcTracker::default()),
         Ok(true) => {
             let res = if enforce_os_dt_needed {
                 crate::elf::check_native_elf_dt_needed_from_file(file).map(|disallowed| {
@@ -4000,7 +4053,18 @@ pub(crate) fn inspect_opened_elf(
                 crate::elf::parse_dt_needed_from_file(file).map(|_| Ok(()))
             };
             match res {
-                Ok(Ok(())) => Ok(()),
+                Ok(Ok(())) => {
+                    let mut tracker = ElfGlibcTracker::default();
+                    let ver_res = crate::elf::parse_max_glibc_version_from_file(file);
+                    if let Err(crate::elf::ElfError::Io(e)) = ver_res {
+                        return Err(ExecutionOutcome::ExecutionError(format!(
+                            "failed reading output {}: {e}",
+                            full_path.display()
+                        )));
+                    }
+                    tracker.record_result(&ver_res);
+                    Ok(tracker)
+                }
                 Ok(Err(outcome)) => Err(outcome),
                 Err(crate::elf::ElfError::Io(e)) => Err(ExecutionOutcome::ExecutionError(format!(
                     "failed reading output {}: {e}",
@@ -6696,6 +6760,7 @@ impl Executor for LocalProcessExecutor {
         let mut valid_macho_exe_count: usize = 0;
         let mut saw_valid_pe_image = false;
         let mut saw_dsym_dwarf = false;
+        let mut elf_glibc_tracker = ElfGlibcTracker::default();
         let mut to_upload: Vec<OutputUploadEntry> = Vec::with_capacity(emitted.len());
         let mut outputs = Vec::with_capacity(emitted.len());
         let mut emit_total_bytes: u64 = 0;
@@ -6778,7 +6843,7 @@ impl Executor for LocalProcessExecutor {
                             leaks,
                         })
                     } else {
-                        let (is_valid_macho_exe, is_valid_pe_image) = if is_macho_exe_candidate {
+                        let (is_valid_macho_exe, is_valid_pe_image, elf_glibc) = if is_macho_exe_candidate {
                             let mut header = [0u8; MACHO_HEADER_64_BYTES];
                             let mut read = 0usize;
                             while read < header.len() {
@@ -6810,7 +6875,7 @@ impl Executor for LocalProcessExecutor {
                                     missing_native_libs: Vec::new(),
                                 });
                             }
-                            (true, false)
+                            (true, false, ElfGlibcTracker::default())
                         } else if is_pe_image_candidate {
                             if let Err(reason) = validate_pe32plus_amd64_image_file(&file, size_bytes)
                             {
@@ -6821,18 +6886,20 @@ impl Executor for LocalProcessExecutor {
                                     missing_native_libs: Vec::new(),
                                 });
                             }
-                            (false, true)
+                            (false, true, ElfGlibcTracker::default())
                         } else {
-                            if !is_darwin_sysroot
+                            let elf_glibc = if !is_darwin_sysroot
                                 && !is_msvc_sysroot
                                 && matches!(
                                     link_mode,
                                     LinkMode::WorkerNativeLibc | LinkMode::ClientVirtualSysroot
                                 )
                             {
-                                inspect_opened_elf(&file, &rel_c, &full_c, enforce_os_dt_needed)?;
-                            }
-                            (false, false)
+                                inspect_opened_elf(&file, &rel_c, &full_c, enforce_os_dt_needed)?
+                            } else {
+                                ElfGlibcTracker::default()
+                            };
+                            (false, false, elf_glibc)
                         };
                         let (digest, actual_size) = safe_fs::hash_opened_file_streaming(&mut file)
                             .map_err(|e| {
@@ -6857,6 +6924,7 @@ impl Executor for LocalProcessExecutor {
                             leaks,
                             is_valid_macho_exe,
                             is_valid_pe_image,
+                            elf_glibc,
                         })
                     }
                 },
@@ -6962,6 +7030,8 @@ impl Executor for LocalProcessExecutor {
                                 missing_native_libs: Vec::new(),
                             };
                         }
+                        elf_glibc_tracker
+                            .record_result(&crate::elf::parse_max_glibc_version(&data));
                     }
 
                     let digest = blake3::hash(&data).to_hex().to_string();
@@ -6997,7 +7067,9 @@ impl Executor for LocalProcessExecutor {
                     leaks,
                     is_valid_macho_exe,
                     is_valid_pe_image,
+                    elf_glibc,
                 } => {
+                    elf_glibc_tracker.merge(elf_glibc);
                     if is_valid_macho_exe {
                         saw_valid_macho_exe = true;
                         valid_macho_exe_count += 1;
@@ -7092,8 +7164,10 @@ impl Executor for LocalProcessExecutor {
                 stderr,
                 outputs,
                 linked_glibc: match ctx.link_mode {
-                    LinkMode::WorkerNativeLibc => ctx.worker_glibc,
-                    LinkMode::ClientVirtualSysroot => sysroot_client_glibc,
+                    LinkMode::WorkerNativeLibc => elf_glibc_tracker.resolve(ctx.worker_glibc),
+                    LinkMode::ClientVirtualSysroot => {
+                        elf_glibc_tracker.resolve(sysroot_client_glibc)
+                    }
                     LinkMode::None | LinkMode::SelfContained => None,
                 },
                 orig_compile_ms: 0,
@@ -8700,7 +8774,7 @@ mod tests {
         .unwrap();
 
         // 1. Real tiny Rust binary compiled with LinkMode::WorkerNativeLibc:
-        //    - returns Completed with linked_glibc == Some((2, 35))
+        //    - returns Completed with DT_VERNEED-tightened linked_glibc (falling back to worker_glibc)
         //    - executable OutputFile has is_executable == true
         //    - .rmeta pipelining is suppressed (pm_rx stays empty / disconnected)
         let main_src = b"fn main() { println!(\"hello native\"); }\n";
@@ -8764,11 +8838,11 @@ mod tests {
                     rustdoc_test: None,
                 },
                 cancel_rx1,
-                real_uploader,
+                real_uploader.clone(),
             )
             .await;
 
-        let (res, _) = match real_out {
+        let (res, inline_outputs) = match real_out {
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
@@ -8777,14 +8851,32 @@ mod tests {
             other => panic!("expected Completed for real bin, got {other:?}"),
         };
         assert_eq!(res.exit_code, 0);
-        assert_eq!(res.linked_glibc, Some(worker_glibc));
-        assert!(
-            res.outputs
-                .iter()
-                .any(|o| o.rel_path == "demo_bin" && o.is_executable),
-            "expected executable demo_bin output, got {:?}",
-            res.outputs
-        );
+        let bin_out = res
+            .outputs
+            .iter()
+            .find(|o| o.rel_path == "demo_bin" && o.is_executable)
+            .expect("expected executable demo_bin output");
+        let bin_bytes = inline_outputs
+            .iter()
+            .find(|b| b.digest == bin_out.digest)
+            .map(|b| decode_inline_blob(b.clone(), MAX_INLINE_OUTPUT_FILE_BYTES).unwrap().1)
+            .unwrap_or_else(|| {
+                real_uploader
+                    .batches
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .flatten()
+                    .find(|(d, _)| d == &bin_out.digest)
+                    .map(|(_, data)| data.clone())
+                    .expect("demo_bin blob in inline_outputs or real_uploader")
+            });
+        let expected_linked_glibc = crate::elf::parse_max_glibc_version(&bin_bytes)
+            .ok()
+            .flatten()
+            .map(|(major, minor)| GlibcVersion { major, minor })
+            .unwrap_or(worker_glibc);
+        assert_eq!(res.linked_glibc, Some(expected_linked_glibc));
         assert!(
             matches!(
                 pm_rx.try_recv(),
@@ -9102,7 +9194,6 @@ exec "$SHARDC_LLD_BIN" "$@"
             "stderr: {}",
             String::from_utf8_lossy(&res.stderr)
         );
-        assert_eq!(res.linked_glibc, Some(expected_client_glibc));
         let bin_out = res
             .outputs
             .iter()
@@ -9123,6 +9214,16 @@ exec "$SHARDC_LLD_BIN" "$@"
                     .map(|(_, data)| data.clone())
                     .expect("demo_vsys blob in inline_outputs or uploader")
             });
+        let expected_linked_glibc = crate::elf::parse_max_glibc_version(&bin_bytes)
+            .ok()
+            .flatten()
+            .map(|(major, minor)| GlibcVersion { major, minor })
+            .unwrap_or(expected_client_glibc);
+        assert_eq!(res.linked_glibc, Some(expected_linked_glibc));
+        assert!(
+            (expected_linked_glibc.major, expected_linked_glibc.minor)
+                <= (expected_client_glibc.major, expected_client_glibc.minor)
+        );
         let run_bin_path = dir.path().join("demo_vsys_runnable");
         std::fs::write(&run_bin_path, bin_bytes).unwrap();
         std::fs::set_permissions(&run_bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -14820,5 +14921,52 @@ with open(out_dir + "/output.o", "wb") as f:
             rewrite_args_for_transparent_dtlto(&without_dashdash),
             vec!["--crate-type", "bin", "-C", "linker-plugin-lto"]
         );
+    }
+
+    #[test]
+    fn elf_glibc_tracker_tightens_merges_and_fails_closed() {
+        let gv = |major, minor| GlibcVersion { major, minor };
+
+        // 1. Tightens fallback (2, 43) -> (2, 35) when ELF requires 2.35.
+        let mut t1 = ElfGlibcTracker::default();
+        t1.record_result(&Ok(Some((2, 35))));
+        assert_eq!(t1.resolve(Some(gv(2, 43))), Some(gv(2, 35)));
+
+        // 2. Multi-ELF merge: (2, 34) + (2, 35) + relocatable Ok(None) -> (2, 35).
+        let mut t2 = ElfGlibcTracker::default();
+        t2.record_result(&Ok(Some((2, 34))));
+        let mut t2_other = ElfGlibcTracker::default();
+        t2_other.record_result(&Ok(Some((2, 35))));
+        let mut t2_rel = ElfGlibcTracker::default();
+        t2_rel.record_result(&Ok(None));
+        t2.merge(t2_other);
+        t2.merge(t2_rel);
+        assert_eq!(t2.resolve(Some(gv(2, 43))), Some(gv(2, 35)));
+
+        // 3. Fail-closed on UnsupportedGlibcVersion -> (2, 43).
+        let mut t3 = ElfGlibcTracker::default();
+        t3.record_result(&Ok(Some((2, 35))));
+        t3.record_result(&Err(crate::elf::ElfError::UnsupportedGlibcVersion(
+            "GLIBC_PRIVATE".to_string(),
+        )));
+        assert_eq!(t3.resolve(Some(gv(2, 43))), Some(gv(2, 43)));
+
+        // 4. Multi-ELF never under-report: (2, 40) + Err(UnsupportedGlibcVersion) with fallback (2, 39) -> (2, 40).
+        let mut t4 = ElfGlibcTracker::default();
+        t4.record_result(&Ok(Some((2, 40))));
+        t4.record_result(&Err(crate::elf::ElfError::UnsupportedGlibcVersion(
+            "GLIBC_ABI_UNKNOWN".to_string(),
+        )));
+        assert_eq!(t4.resolve(Some(gv(2, 39))), Some(gv(2, 40)));
+
+        // 5. Fail-closed when only Ok(None) -> fallback (2, 43).
+        let mut t5 = ElfGlibcTracker::default();
+        t5.record_result(&Ok(None));
+        assert_eq!(t5.resolve(Some(gv(2, 43))), Some(gv(2, 43)));
+
+        // 6. None fallback -> None.
+        assert_eq!(t1.resolve(None), None);
+        assert_eq!(t3.resolve(None), None);
+        assert_eq!(ElfGlibcTracker::default().resolve(None), None);
     }
 }

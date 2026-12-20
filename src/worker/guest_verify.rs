@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use crate::cas::{CasStore, encode_inline_blob};
 use crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES;
-use crate::elf::{check_native_elf_dt_needed, is_elf_bytes, parse_dt_needed};
+use crate::elf::{
+    check_native_elf_dt_needed, is_elf_bytes, parse_dt_needed, parse_max_glibc_version,
+};
 use crate::guest_proto::{
     BitcodeCguJobDone, ClangJobDone, DEFAULT_GUEST_BLOB_CHUNK_BYTES, MAX_BITCODE_EMITS_TOTAL_BYTES,
     MAX_BITCODE_IN_MEMORY_BYTES, MAX_GUEST_ERROR_REASON_BYTES, RustcBitcodeCguEmitHeader,
@@ -29,12 +31,13 @@ use crate::worker::bitcode::{
 use crate::worker::bwrap::ClangCompileOutcome;
 use crate::worker::clang::{MAX_C_OBJECT_STDIO_BYTES, is_valid_object_for_target};
 use crate::worker::executor::{
-    ExecutionOutcome, MAX_EMIT_DIR_DIRS, MAX_EMIT_DIR_FILES, MAX_EMIT_DIR_TOTAL_BYTES,
-    MAX_MISSING_NATIVE_LIBS, MAX_PIPELINED_METADATA_EVENTS, MAX_PIPELINED_RMETA_BYTES,
-    MAX_RUSTC_STDIO_BYTES, MAX_STDERR_LINE_BYTES, OutputUploadEntry, OutputUploadPayload,
-    inspect_opened_elf, is_msvc_pe_image_candidate, is_msvc_skip_leak_scan_ext,
-    is_valid_missing_native_lib_component, validate_macho_arm64_executable_header,
-    validate_pe32plus_amd64_image_bytes, validate_pe32plus_amd64_image_file,
+    ElfGlibcTracker, ExecutionOutcome, MAX_EMIT_DIR_DIRS, MAX_EMIT_DIR_FILES,
+    MAX_EMIT_DIR_TOTAL_BYTES, MAX_MISSING_NATIVE_LIBS, MAX_PIPELINED_METADATA_EVENTS,
+    MAX_PIPELINED_RMETA_BYTES, MAX_RUSTC_STDIO_BYTES, MAX_STDERR_LINE_BYTES, OutputUploadEntry,
+    OutputUploadPayload, inspect_opened_elf, is_msvc_pe_image_candidate,
+    is_msvc_skip_leak_scan_ext, is_valid_missing_native_lib_component,
+    validate_macho_arm64_executable_header, validate_pe32plus_amd64_image_bytes,
+    validate_pe32plus_amd64_image_file,
 };
 use crate::worker::toolchain::{is_darwin_target, is_windows_msvc_target};
 
@@ -1025,6 +1028,7 @@ impl HostOutputBlobReceiver {
                 let mut saw_valid_macho_exe = false;
                 let mut saw_valid_pe_image = false;
                 let mut saw_dsym_dwarf = false;
+                let mut elf_glibc_tracker = ElfGlibcTracker::default();
 
                 for output in &done.outputs {
                     let rel_path = &output.rel_path;
@@ -1086,6 +1090,7 @@ impl HostOutputBlobReceiver {
                         &mut path_leaks,
                         &mut saw_valid_macho_exe,
                         &mut saw_valid_pe_image,
+                        &mut elf_glibc_tracker,
                     )? {
                         return Ok(VerifiedRustcOutputs {
                             outcome: early_outcome,
@@ -1174,8 +1179,10 @@ impl HostOutputBlobReceiver {
                 }
 
                 let linked_glibc = match spec.link_mode {
-                    LinkMode::WorkerNativeLibc => spec.guest_glibc,
-                    LinkMode::ClientVirtualSysroot => spec.client_sysroot_glibc,
+                    LinkMode::WorkerNativeLibc => elf_glibc_tracker.resolve(spec.guest_glibc),
+                    LinkMode::ClientVirtualSysroot => {
+                        elf_glibc_tracker.resolve(spec.client_sysroot_glibc)
+                    }
                     LinkMode::None | LinkMode::SelfContained => None,
                 };
 
@@ -1353,6 +1360,7 @@ fn inspect_output_binary_and_leaks(
     path_leaks: &mut CanonicalPathLeaks,
     saw_valid_macho_exe: &mut bool,
     saw_valid_pe_image: &mut bool,
+    elf_glibc_tracker: &mut ElfGlibcTracker,
 ) -> Result<Option<ExecutionOutcome>, GuestProtocolViolation> {
     let check_elf = !is_darwin_sysroot
         && !is_msvc_sysroot
@@ -1408,6 +1416,7 @@ fn inspect_output_binary_and_leaks(
                         missing_native_libs: Vec::new(),
                     }));
                 }
+                elf_glibc_tracker.record_result(&parse_max_glibc_version(data));
             }
 
             if should_scan_leak {
@@ -1462,11 +1471,11 @@ fn inspect_output_binary_and_leaks(
                     }));
                 }
                 *saw_valid_pe_image = true;
-            } else if check_elf
-                && let Err(outcome) =
-                    inspect_opened_elf(&file, rel_path, path, spec.enforce_os_dt_needed)
-            {
-                return Ok(Some(outcome));
+            } else if check_elf {
+                match inspect_opened_elf(&file, rel_path, path, spec.enforce_os_dt_needed) {
+                    Ok(tracker) => elf_glibc_tracker.merge(tracker),
+                    Err(outcome) => return Ok(Some(outcome)),
+                }
             }
 
             if should_scan_leak {
@@ -3399,5 +3408,119 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn guest_verify_client_virtual_sysroot_tightens_linked_glibc_from_verneed_and_fails_closed() {
+        let staging_dir = tempfile::tempdir().unwrap();
+        let client_glibc = GlibcVersion {
+            major: 2,
+            minor: 43,
+        };
+        let spec = HostRustcVerifySpec {
+            link_mode: LinkMode::ClientVirtualSysroot,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            guest_glibc: Some(GlibcVersion {
+                major: 2,
+                minor: 39,
+            }),
+            client_sysroot_glibc: Some(client_glibc),
+            expects_darwin_dsym: false,
+            enforce_os_dt_needed: false,
+        };
+
+        let run_case = |so_bytes: Vec<u8>| -> ExecutionOutcome {
+            let mut r = HostOutputBlobReceiver::new(Some(staging_dir.path().to_path_buf()));
+            let digest = blake3::hash(&so_bytes).to_hex().to_string();
+            r.begin_blob(digest.clone(), true, so_bytes.len() as u64)
+                .unwrap();
+            for chunk in so_bytes.chunks(DEFAULT_GUEST_BLOB_CHUNK_BYTES) {
+                let is_last = std::ptr::eq(
+                    chunk.as_ptr().wrapping_add(chunk.len()),
+                    so_bytes.as_ptr().wrapping_add(so_bytes.len()),
+                );
+                r.push_chunk(chunk, is_last).unwrap();
+            }
+            let verified = r
+                .finish_and_verify_rustc(
+                    RustcJobDone {
+                        outcome_kind: RustcOutcomeKind::Completed as i32,
+                        exit_code: 0,
+                        outputs: vec![OutputFile {
+                            rel_path: "libmacro.so".to_string(),
+                            digest,
+                            size_bytes: so_bytes.len() as u64,
+                            is_executable: true,
+                        }],
+                        error_or_fallback_reason: String::new(),
+                        missing_native_libs: Vec::new(),
+                        duration_ms: 5,
+                        dtlto_fallback: false,
+                        dtlto_telemetry: None,
+                    },
+                    &spec,
+                )
+                .unwrap();
+            verified.outcome
+        };
+
+        // 1a. Inline Bytes payload with GLIBC_2.35 tightens 2.43 -> 2.35.
+        let small_235 =
+            crate::elf::build_test_elf64_with_verneed(&["libc.so.6"], &[("libc.so.6", &["GLIBC_2.35"])]);
+        assert!(small_235.len() <= MAX_INLINE_OUTPUT_FILE_BYTES);
+        match run_case(small_235) {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(
+                    result.linked_glibc,
+                    Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    })
+                );
+            }
+            other => panic!("expected Completed for small 2.35 ELF, got {other:?}"),
+        }
+
+        // 1b. Staged File payload (> MAX_INLINE_OUTPUT_FILE_BYTES) with GLIBC_2.35 tightens 2.43 -> 2.35.
+        let mut large_235 =
+            crate::elf::build_test_elf64_with_verneed(&["libc.so.6"], &[("libc.so.6", &["GLIBC_2.35"])]);
+        large_235.resize(MAX_INLINE_OUTPUT_FILE_BYTES + 4096, 0);
+        match run_case(large_235) {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(
+                    result.linked_glibc,
+                    Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    })
+                );
+            }
+            other => panic!("expected Completed for large 2.35 ELF, got {other:?}"),
+        }
+
+        // 2a. Inline Bytes payload with GLIBC_PRIVATE still returns Completed (NOT LinkFallback) with fallback 2.43.
+        let small_priv = crate::elf::build_test_elf64_with_verneed(
+            &["libc.so.6"],
+            &[("libc.so.6", &["GLIBC_2.35", "GLIBC_PRIVATE"])],
+        );
+        match run_case(small_priv) {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(result.linked_glibc, Some(client_glibc));
+            }
+            other => panic!("expected Completed (not LinkFallback) for small GLIBC_PRIVATE ELF, got {other:?}"),
+        }
+
+        // 2b. Staged File payload with GLIBC_PRIVATE still returns Completed (NOT LinkFallback) with fallback 2.43.
+        let mut large_priv = crate::elf::build_test_elf64_with_verneed(
+            &["libc.so.6"],
+            &[("libc.so.6", &["GLIBC_2.35", "GLIBC_PRIVATE"])],
+        );
+        large_priv.resize(MAX_INLINE_OUTPUT_FILE_BYTES + 4096, 0);
+        match run_case(large_priv) {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(result.linked_glibc, Some(client_glibc));
+            }
+            other => panic!("expected Completed (not LinkFallback) for large GLIBC_PRIVATE ELF, got {other:?}"),
+        }
     }
 }

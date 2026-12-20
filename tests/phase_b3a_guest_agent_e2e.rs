@@ -1056,11 +1056,6 @@ fn main() {
         "guest bin stderr: {}",
         String::from_utf8_lossy(&bin_result.stderr)
     );
-    assert_eq!(
-        bin_result.linked_glibc,
-        Some(expected_glibc),
-        "host verifier must authoritatively set linked_glibc"
-    );
     assert!(
         bin_result.embeds_canonical_src_path,
         "host verifier must detect /__shardc__/src/main.rs embedded via file!()"
@@ -1085,6 +1080,20 @@ fn main() {
         assert!(*is_exec);
         assert_eq!(bytes.len() as u64, exe_output.size_bytes);
         assert_eq!(blake3::hash(bytes).to_hex().as_str(), exe_output.digest);
+        let expected_verneed = shardc::elf::parse_max_glibc_version(bytes)
+            .ok()
+            .flatten()
+            .map(|(major, minor)| GlibcVersion { major, minor })
+            .unwrap_or(expected_glibc);
+        assert_eq!(
+            bin_result.linked_glibc,
+            Some(expected_verneed),
+            "host verifier must authoritatively set linked_glibc"
+        );
+        assert!(
+            (expected_verneed.major, expected_verneed.minor)
+                <= (expected_glibc.major, expected_glibc.minor)
+        );
     }
 
     let exe_bytes = extract_verified_output_bytes(exe_output, &bin_inline, &bin_uploader);

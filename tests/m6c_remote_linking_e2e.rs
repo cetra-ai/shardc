@@ -1255,15 +1255,29 @@ async fn e2e_m6c_remote_proc_macro_global_thin_target_non_thin_target_and_abi_sa
     assert!(!lib_user_rlibs.is_empty(), "expected lib_user .rlib stub");
 
     let mut stub_digests = Vec::new();
+    let mut expected_macro_glibc: Option<GlibcVersion> = None;
     for p in &macro_sos {
         let meta = assert_is_stub(p);
-        assert_eq!(
-            meta.linked_glibc,
-            Some((host_glibc.major, host_glibc.minor)),
-            "my_macro stub must record host linked_glibc"
+        let Some((maj, min)) = meta.linked_glibc else {
+            panic!("my_macro stub must record linked_glibc");
+        };
+        assert!(
+            maj == host_glibc.major && min <= host_glibc.minor,
+            "my_macro stub linked_glibc ({maj}.{min}) must not exceed host_glibc ({}.{})",
+            host_glibc.major,
+            host_glibc.minor
         );
+        let gv = GlibcVersion {
+            major: maj,
+            minor: min,
+        };
+        match expected_macro_glibc {
+            Some(prev) => assert_eq!(gv, prev, "all my_macro .so stubs must agree on linked_glibc"),
+            None => expected_macro_glibc = Some(gv),
+        }
         stub_digests.push(meta.digest);
     }
+    let expected_macro_glibc = expected_macro_glibc.expect("at least one my_macro .so stub");
     for p in &lib_user_rlibs {
         stub_digests.push(assert_is_stub(p).digest);
     }
@@ -1296,7 +1310,7 @@ async fn e2e_m6c_remote_proc_macro_global_thin_target_non_thin_target_and_abi_sa
         .find(|r| r.crate_name.as_deref() == Some("lib_user"))
         .expect("expected remote ExecuteRequest for lib_user");
     assert_eq!(lib_user_req.link_mode, LinkMode::None as i32);
-    assert_eq!(lib_user_req.min_worker_glibc, Some(host_glibc));
+    assert_eq!(lib_user_req.min_worker_glibc, Some(expected_macro_glibc));
 
     let st1 = coord.status().await;
     assert!(
@@ -1353,10 +1367,18 @@ async fn e2e_m6c_remote_proc_macro_global_thin_target_non_thin_target_and_abi_sa
             Some(Vec::new()),
             "proc-macro .so must record empty DAG edges []"
         );
+        let expected_so_glibc = shardc::elf::parse_max_glibc_version(&bytes)
+            .ok()
+            .flatten()
+            .unwrap_or((host_glibc.major, host_glibc.minor));
         assert_eq!(
             env2_dag.load_linked_glibc(&digest).unwrap(),
-            Some((host_glibc.major, host_glibc.minor)),
+            Some(expected_so_glibc),
             "proc-macro .so must record .glibc.json in DagStore"
+        );
+        assert_eq!(
+            expected_so_glibc,
+            (expected_macro_glibc.major, expected_macro_glibc.minor)
         );
     }
 
