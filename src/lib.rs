@@ -8,6 +8,7 @@ pub mod config;
 pub mod coordinator;
 pub mod direct_fetch;
 pub mod doctest;
+pub mod dtlto_validate;
 pub mod elf;
 pub mod elf_stub;
 #[cfg(unix)]

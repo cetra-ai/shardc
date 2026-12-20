@@ -9788,6 +9788,14 @@ impl WorkerService for WorkerServiceImpl {
                                         );
                                     }
                                 }
+                                Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(_))
+                                | Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(_))
+                                | Some(worker_to_coordinator::Msg::ThinLtoBatchCancel(_))
+                                | Some(worker_to_coordinator::Msg::ThinLtoBackendDone(_))
+                                | Some(worker_to_coordinator::Msg::DtltoLeaderPark(_))
+                                | Some(worker_to_coordinator::Msg::DtltoLeaderResume(_)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
+                                }
                                 None => {}
                             },
                             Ok(None) | Err(_) => break,

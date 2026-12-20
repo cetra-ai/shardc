@@ -51,6 +51,9 @@ pub const DEFAULT_MAX_JOB_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
 /// optimizing single-CGU compilations (clamped by assigned worker's max_job_memory_bytes).
 pub const HIGH_MEMORY_JOB_FLOOR_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub const DEFAULT_BITCODE_JOB_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+pub const DEFAULT_DTLTO_JOB_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+pub const DEFAULT_COORDINATOR_DTLTO_TRANSIENT_CAS_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+pub const DEFAULT_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER: usize = 4;
 pub const MIN_JOB_MEMORY_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
 pub const DEFAULT_JOBS_MEMORY_MAX_FRACTION: f64 = 0.85;
 pub const MIN_JOBS_MEMORY_MAX_FRACTION: f64 = 0.10;
@@ -325,6 +328,8 @@ pub struct CoordinatorConfig {
     pub tenant_auto_install_max_per_day: u32,
     pub latest_client_version: Option<String>,
     pub min_client_version: Option<String>,
+    pub dtlto_transient_cas_max_bytes: u64,
+    pub dtlto_max_parked_leaders_per_worker: usize,
 }
 
 impl Default for CoordinatorConfig {
@@ -391,6 +396,9 @@ impl Default for CoordinatorConfig {
             tenant_auto_install_max_per_day: DEFAULT_TENANT_AUTO_INSTALL_MAX_PER_DAY,
             latest_client_version: None,
             min_client_version: None,
+            dtlto_transient_cas_max_bytes: DEFAULT_COORDINATOR_DTLTO_TRANSIENT_CAS_MAX_BYTES,
+            dtlto_max_parked_leaders_per_worker:
+                DEFAULT_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER,
         }
     }
 }
@@ -464,6 +472,7 @@ pub struct WorkerConfig {
     pub job_memory_per_slot_bytes: u64,
     pub max_job_memory_bytes: u64,
     pub bitcode_job_memory_bytes: u64,
+    pub dtlto_job_memory_bytes: u64,
     pub jobs_memory_max_fraction: f64,
     pub job_pids_base: u32,
     pub job_pids_per_slot: u32,
@@ -529,6 +538,7 @@ impl Default for WorkerConfig {
             job_memory_per_slot_bytes: DEFAULT_JOB_MEMORY_PER_SLOT_BYTES,
             max_job_memory_bytes: DEFAULT_MAX_JOB_MEMORY_BYTES,
             bitcode_job_memory_bytes: DEFAULT_BITCODE_JOB_MEMORY_BYTES,
+            dtlto_job_memory_bytes: DEFAULT_DTLTO_JOB_MEMORY_BYTES,
             jobs_memory_max_fraction: DEFAULT_JOBS_MEMORY_MAX_FRACTION,
             job_pids_base: DEFAULT_JOB_PIDS_BASE,
             job_pids_per_slot: DEFAULT_JOB_PIDS_PER_SLOT,
@@ -1096,6 +1106,10 @@ impl Config {
             config.worker.bitcode_job_memory_bytes =
                 parse_env_int("SHARDC_WORKER_BITCODE_JOB_MEMORY_BYTES", &val)?;
         }
+        if let Some(val) = env("SHARDC_WORKER_DTLTO_JOB_MEMORY_BYTES") {
+            config.worker.dtlto_job_memory_bytes =
+                parse_env_int("SHARDC_WORKER_DTLTO_JOB_MEMORY_BYTES", &val)?;
+        }
         if let Some(val) = env("SHARDC_WORKER_JOBS_MEMORY_MAX_FRACTION") {
             config.worker.jobs_memory_max_fraction =
                 parse_env_f64("SHARDC_WORKER_JOBS_MEMORY_MAX_FRACTION", &val)?;
@@ -1127,6 +1141,18 @@ impl Config {
         if let Some(val) = env("SHARDC_COORDINATOR_TENANT_AUTO_INSTALL_MAX_PER_DAY") {
             config.coordinator.tenant_auto_install_max_per_day = parse_env_int(
                 "SHARDC_COORDINATOR_TENANT_AUTO_INSTALL_MAX_PER_DAY",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_DTLTO_TRANSIENT_CAS_MAX_BYTES") {
+            config.coordinator.dtlto_transient_cas_max_bytes = parse_env_int(
+                "SHARDC_COORDINATOR_DTLTO_TRANSIENT_CAS_MAX_BYTES",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER") {
+            config.coordinator.dtlto_max_parked_leaders_per_worker = parse_env_int(
+                "SHARDC_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER",
                 &val,
             )?;
         }
@@ -1585,6 +1611,13 @@ impl Config {
                 config.worker.bitcode_job_memory_bytes
             );
         }
+        if config.worker.dtlto_job_memory_bytes > 0 {
+            anyhow::ensure!(
+                config.worker.dtlto_job_memory_bytes >= MIN_JOB_MEMORY_BYTES,
+                "worker.dtlto_job_memory_bytes ({}) must be 0 (disabled) or >= {MIN_JOB_MEMORY_BYTES} bytes",
+                config.worker.dtlto_job_memory_bytes
+            );
+        }
         let jobs_mem_frac = config.worker.jobs_memory_max_fraction;
         anyhow::ensure!(
             jobs_mem_frac.is_finite()
@@ -1652,6 +1685,12 @@ impl Config {
 
     pub fn coordinator_cas_dir(&self) -> PathBuf {
         self.resolved_data_dir().join("coordinator").join("cas")
+    }
+
+    pub fn coordinator_dtlto_transient_cas_dir(&self) -> PathBuf {
+        self.resolved_data_dir()
+            .join("coordinator")
+            .join("dtlto-transient")
     }
 
     pub fn coordinator_action_cache_path(&self) -> PathBuf {
@@ -6358,5 +6397,65 @@ allow_client_build_script_cache_writes = false
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn dtlto_config_defaults_validation_and_env_overrides() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(
+            default_cfg.worker.dtlto_job_memory_bytes,
+            4 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            default_cfg.coordinator.dtlto_transient_cas_max_bytes,
+            8 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            default_cfg.coordinator.dtlto_max_parked_leaders_per_worker,
+            4
+        );
+        assert_eq!(
+            default_cfg.coordinator_dtlto_transient_cas_dir(),
+            default_cfg
+                .resolved_data_dir()
+                .join("coordinator")
+                .join("dtlto-transient")
+        );
+
+        let overridden = Config::load_with_env(None, &|k| match k {
+            "SHARDC_DATA_DIR" => Some("/tmp/shardc-dtlto-test".to_string()),
+            "SHARDC_WORKER_DTLTO_JOB_MEMORY_BYTES" => Some("8589934592".to_string()),
+            "SHARDC_COORDINATOR_DTLTO_TRANSIENT_CAS_MAX_BYTES" => {
+                Some("17179869184".to_string())
+            }
+            "SHARDC_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER" => Some("8".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(overridden.worker.dtlto_job_memory_bytes, 8_589_934_592);
+        assert_eq!(
+            overridden.coordinator.dtlto_transient_cas_max_bytes,
+            17_179_869_184
+        );
+        assert_eq!(overridden.coordinator.dtlto_max_parked_leaders_per_worker, 8);
+        assert_eq!(
+            overridden.coordinator_dtlto_transient_cas_dir(),
+            PathBuf::from("/tmp/shardc-dtlto-test/coordinator/dtlto-transient")
+        );
+
+        let zero_mem = Config::load_with_env(None, &|k| match k {
+            "SHARDC_WORKER_DTLTO_JOB_MEMORY_BYTES" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(zero_mem.worker.dtlto_job_memory_bytes, 0);
+
+        let too_low = Config::load_with_env(None, &|k| match k {
+            "SHARDC_WORKER_DTLTO_JOB_MEMORY_BYTES" => {
+                Some((MIN_JOB_MEMORY_BYTES - 1).to_string())
+            }
+            _ => None,
+        });
+        assert!(too_low.is_err());
     }
 }

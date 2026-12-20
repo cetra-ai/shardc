@@ -4776,7 +4776,13 @@ async fn run_worker_inner(
                                     .await;
                                 });
                             }
-                            Some(coordinator_to_worker::Msg::Registered(_)) | None => {}
+                            Some(coordinator_to_worker::Msg::Registered(_))
+                            | Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(_))
+                            | Some(coordinator_to_worker::Msg::ThinLtoBackendTask(_))
+                            | Some(coordinator_to_worker::Msg::ThinLtoJobResult(_))
+                            | Some(coordinator_to_worker::Msg::DtltoLeaderParkAck(_))
+                            | Some(coordinator_to_worker::Msg::DtltoLeaderResumeGrant(_))
+                            | None => {}
                         },
                         Ok(None) => {
                             tracing::info!("coordinator closed WorkerSession stream");

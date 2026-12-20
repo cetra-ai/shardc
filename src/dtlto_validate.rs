@@ -1,0 +1,532 @@
+use std::collections::{BTreeSet, HashMap};
+
+use crate::proto::{ThinLtoBackendTask, ThinLtoBatchSubmit, ThinLtoImportInput};
+
+pub const DTLTO_CANONICAL_DIR: &str = "/__shardc__/dtlto";
+pub const SUPPORTED_DTLTO_TARGETS: &[&str] =
+    &["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"];
+pub const MAX_DTLTO_JOBS_PER_LINK: usize = 8_192;
+pub const MAX_DTLTO_IMPORTS_PER_JOB: usize = 2_048;
+pub const MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH: usize = 16_384;
+pub const MAX_DTLTO_BACKEND_ARGS: usize = 64;
+pub const MAX_DTLTO_INPUT_NAME_BYTES: usize = 256;
+pub const MAX_DTLTO_ID_BYTES: usize = 128;
+pub const MAX_DTLTO_SINGLE_INPUT_BYTES: u64 = 512 * 1024 * 1024;
+pub const DTLTO_TASK_TIMEOUT_SECS: u64 = 300;
+pub const DTLTO_MAX_PEER_ATTEMPTS: u32 = 3; // attempt 1 (4 GiB) -> OOM retry 2 (8 GiB) -> OOM retry 3 (16 GiB)
+
+const MIN_DTLTO_LLVM_MAJOR: u32 = 22;
+const MAX_DTLTO_LLVM_MAJOR: u32 = 1000;
+const MAX_CPU_OR_ARCH_BYTES: usize = 64;
+const MAX_MATTR_BYTES: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedDtltoBatch {
+    pub common_backend_args: Vec<String>,
+    pub unique_digests: Vec<String>,
+}
+
+pub fn is_valid_blake3_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn validate_dtlto_id(label: &str, id: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if id.len() > MAX_DTLTO_ID_BYTES {
+        return Err(format!(
+            "{label} length ({}) exceeds max ({MAX_DTLTO_ID_BYTES})",
+            id.len()
+        ));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(format!("{label} contains disallowed characters"));
+    }
+    Ok(())
+}
+
+pub fn validate_dtlto_stage_filename(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("DTLTO stage filename must not be empty".to_string());
+    }
+    if name.len() > MAX_DTLTO_INPUT_NAME_BYTES {
+        return Err(format!(
+            "DTLTO stage filename length ({}) exceeds max ({MAX_DTLTO_INPUT_NAME_BYTES})",
+            name.len()
+        ));
+    }
+    if name == "." || name == ".." {
+        return Err(format!("DTLTO stage filename {name:?} is not allowed"));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "DTLTO stage filename {name:?} contains disallowed characters"
+        ));
+    }
+    Ok(())
+}
+
+fn is_valid_cpu_or_arch_value(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= MAX_CPU_OR_ARCH_BYTES
+        && !val.starts_with('-')
+        && !val.contains("..")
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_valid_mattr_value(val: &str) -> bool {
+    if val.is_empty() || val.len() > MAX_MATTR_BYTES {
+        return false;
+    }
+    val.split(',').all(|item| {
+        let Some(rest) = item.strip_prefix(['+', '-']) else {
+            return false;
+        };
+        !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    })
+}
+
+pub fn validate_dtlto_common_backend_args(
+    args: &[String],
+    expected_target: &str,
+) -> Result<Vec<String>, String> {
+    if !SUPPORTED_DTLTO_TARGETS.contains(&expected_target) {
+        return Err(format!("unsupported DTLTO target triple {expected_target:?}"));
+    }
+    if args.len() > MAX_DTLTO_BACKEND_ARGS {
+        return Err(format!(
+            "DTLTO common_backend_args count ({}) exceeds max ({MAX_DTLTO_BACKEND_ARGS})",
+            args.len()
+        ));
+    }
+    for tok in args {
+        if tok.starts_with('@')
+            || tok.bytes().any(|b| b.is_ascii_control())
+            || tok.chars().any(char::is_whitespace)
+        {
+            return Err(format!(
+                "DTLTO backend arg {tok:?} contains disallowed control/whitespace or @rsp prefix"
+            ));
+        }
+    }
+
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        match tok {
+            "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz" | "-fpic" | "-fPIC" | "-fpie"
+            | "-fPIE" | "-ffunction-sections" | "-fdata-sections" | "-faddrsig"
+            | "-floop-interchange" | "-fmerge-all-constants" | "-fdirect-access-external-data"
+            | "-Wno-unused-command-line-argument" | "-g" | "-g0" | "-g1" | "-g2"
+            | "-gline-tables-only" | "-gdwarf-4" | "-gdwarf-5" => {
+                i += 1;
+            }
+            "-mllvm" => {
+                let next = args.get(i + 1).map(String::as_str);
+                if next != Some("-no-pgo-warn-mismatch") {
+                    return Err(format!(
+                        "disallowed DTLTO -mllvm argument: {:?}",
+                        next.unwrap_or("<EOF>")
+                    ));
+                }
+                i += 2;
+            }
+            _ => {
+                if let Some(triple) = tok.strip_prefix("--target=") {
+                    if triple != expected_target {
+                        return Err(format!(
+                            "DTLTO --target={triple} does not match expected target {expected_target}"
+                        ));
+                    }
+                    i += 1;
+                } else if let Some(val) = tok
+                    .strip_prefix("-mcpu=")
+                    .or_else(|| tok.strip_prefix("-march="))
+                {
+                    if !is_valid_cpu_or_arch_value(val) {
+                        return Err(format!("invalid DTLTO CPU/arch flag {tok:?}"));
+                    }
+                    i += 1;
+                } else if let Some(val) = tok.strip_prefix("-mattr=") {
+                    if !is_valid_mattr_value(val) {
+                        return Err(format!("invalid DTLTO -mattr flag {tok:?}"));
+                    }
+                    i += 1;
+                } else if let Some(val) = tok.strip_prefix("-mcmodel=") {
+                    if !matches!(val, "tiny" | "small" | "kernel" | "medium" | "large") {
+                        return Err(format!("invalid DTLTO -mcmodel flag {tok:?}"));
+                    }
+                    i += 1;
+                } else {
+                    return Err(format!("disallowed DTLTO backend flag {tok:?}"));
+                }
+            }
+        }
+    }
+
+    Ok(args.to_vec())
+}
+
+fn validate_dtlto_job_inputs<'a>(
+    primary_bc_name: &'a str,
+    primary_bc_digest: &'a str,
+    index_bc_name: &'a str,
+    index_bc_digest: &'a str,
+    imports: &'a [ThinLtoImportInput],
+) -> Result<(), String> {
+    validate_dtlto_stage_filename(primary_bc_name)?;
+    validate_dtlto_stage_filename(index_bc_name)?;
+    if !is_valid_blake3_hex(primary_bc_digest) {
+        return Err(format!(
+            "invalid primary_bc_digest {primary_bc_digest:?}: expected 64 lowercase hex chars"
+        ));
+    }
+    if !is_valid_blake3_hex(index_bc_digest) {
+        return Err(format!(
+            "invalid index_bc_digest {index_bc_digest:?}: expected 64 lowercase hex chars"
+        ));
+    }
+    if primary_bc_name == index_bc_name {
+        return Err(format!(
+            "primary_bc_name and index_bc_name collide on {primary_bc_name:?}"
+        ));
+    }
+    if imports.len() > MAX_DTLTO_IMPORTS_PER_JOB {
+        return Err(format!(
+            "DTLTO job imports count ({}) exceeds max ({MAX_DTLTO_IMPORTS_PER_JOB})",
+            imports.len()
+        ));
+    }
+
+    let mut staged: HashMap<&'a str, &'a str> = HashMap::with_capacity(imports.len() + 2);
+    staged.insert(primary_bc_name, primary_bc_digest);
+    staged.insert(index_bc_name, index_bc_digest);
+
+    for imp in imports {
+        validate_dtlto_stage_filename(&imp.name)?;
+        if !is_valid_blake3_hex(&imp.digest) {
+            return Err(format!(
+                "invalid import digest {:?} for {}: expected 64 lowercase hex chars",
+                imp.digest, imp.name
+            ));
+        }
+        if let Some(&existing_digest) = staged.get(imp.name.as_str()) {
+            if existing_digest != imp.digest {
+                return Err(format!(
+                    "DTLTO stage filename collision on {:?}: digest {} vs {}",
+                    imp.name, existing_digest, imp.digest
+                ));
+            }
+        } else {
+            staged.insert(imp.name.as_str(), imp.digest.as_str());
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_llvm_major_and_target(llvm_major: u32, target_triple: &str) -> Result<(), String> {
+    if !(MIN_DTLTO_LLVM_MAJOR..=MAX_DTLTO_LLVM_MAJOR).contains(&llvm_major) {
+        return Err(format!(
+            "unsupported DTLTO llvm_major {llvm_major}: expected {MIN_DTLTO_LLVM_MAJOR}..={MAX_DTLTO_LLVM_MAJOR}"
+        ));
+    }
+    if !SUPPORTED_DTLTO_TARGETS.contains(&target_triple) {
+        return Err(format!("unsupported DTLTO target triple {target_triple:?}"));
+    }
+    Ok(())
+}
+
+pub fn validate_dtlto_batch_submit(
+    submit: &ThinLtoBatchSubmit,
+) -> Result<ValidatedDtltoBatch, String> {
+    validate_dtlto_id("batch_id", &submit.batch_id)?;
+    validate_dtlto_id("parent_job_id", &submit.parent_job_id)?;
+    validate_llvm_major_and_target(submit.llvm_major, &submit.target_triple)?;
+    if submit.jobs.is_empty() {
+        return Err("DTLTO batch must contain at least one job".to_string());
+    }
+    if submit.jobs.len() > MAX_DTLTO_JOBS_PER_LINK {
+        return Err(format!(
+            "DTLTO batch job count ({}) exceeds max ({MAX_DTLTO_JOBS_PER_LINK})",
+            submit.jobs.len()
+        ));
+    }
+
+    let common_backend_args =
+        validate_dtlto_common_backend_args(&submit.common_backend_args, &submit.target_triple)?;
+
+    let mut unique_digests = BTreeSet::new();
+    for (idx, job) in submit.jobs.iter().enumerate() {
+        if job.job_index != idx as u32 {
+            return Err(format!(
+                "DTLTO job_index {} out of sequence at position {idx}",
+                job.job_index
+            ));
+        }
+        validate_dtlto_job_inputs(
+            &job.primary_bc_name,
+            &job.primary_bc_digest,
+            &job.index_bc_name,
+            &job.index_bc_digest,
+            &job.imports,
+        )?;
+        unique_digests.insert(job.primary_bc_digest.clone());
+        unique_digests.insert(job.index_bc_digest.clone());
+        for imp in &job.imports {
+            unique_digests.insert(imp.digest.clone());
+        }
+        if unique_digests.len() > MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH {
+            return Err(format!(
+                "DTLTO unique inputs ({}) exceeds max ({MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH})",
+                unique_digests.len()
+            ));
+        }
+    }
+
+    Ok(ValidatedDtltoBatch {
+        common_backend_args,
+        unique_digests: unique_digests.into_iter().collect(),
+    })
+}
+
+pub fn validate_dtlto_backend_task(task: &ThinLtoBackendTask) -> Result<Vec<String>, String> {
+    validate_dtlto_id("task_id", &task.task_id)?;
+    validate_dtlto_id("batch_id", &task.batch_id)?;
+    validate_dtlto_id("parent_job_id", &task.parent_job_id)?;
+    validate_llvm_major_and_target(task.llvm_major, &task.target_triple)?;
+    let common_backend_args =
+        validate_dtlto_common_backend_args(&task.common_backend_args, &task.target_triple)?;
+    validate_dtlto_job_inputs(
+        &task.primary_bc_name,
+        &task.primary_bc_digest,
+        &task.index_bc_name,
+        &task.index_bc_digest,
+        &task.imports,
+    )?;
+    Ok(common_backend_args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::ThinLtoJobSpec;
+
+    fn digest(ch: char) -> String {
+        std::iter::repeat_n(ch, 64).collect()
+    }
+
+    fn sample_job(job_index: u32, d_suffix: char) -> ThinLtoJobSpec {
+        ThinLtoJobSpec {
+            job_index,
+            primary_bc_name: format!("mod{job_index}.bc"),
+            primary_bc_digest: digest('a'),
+            index_bc_name: format!("mod{job_index}.thinlto.bc"),
+            index_bc_digest: digest('b'),
+            imports: vec![ThinLtoImportInput {
+                name: format!("imp{d_suffix}.bc"),
+                digest: digest(d_suffix),
+            }],
+        }
+    }
+
+    #[test]
+    fn allowlist_accepts_llvm_22_and_23_common_args_and_rejects_unsafe() {
+        let valid: Vec<String> = [
+            "--target=x86_64-unknown-linux-gnu",
+            "-O0",
+            "-O1",
+            "-O2",
+            "-O3",
+            "-Os",
+            "-Oz",
+            "-fpic",
+            "-fPIC",
+            "-fpie",
+            "-fPIE",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-faddrsig",
+            "-floop-interchange",
+            "-fmerge-all-constants",
+            "-fdirect-access-external-data",
+            "-Wno-unused-command-line-argument",
+            "-g",
+            "-g0",
+            "-g1",
+            "-g2",
+            "-gline-tables-only",
+            "-gdwarf-4",
+            "-gdwarf-5",
+            "-mllvm",
+            "-no-pgo-warn-mismatch",
+            "-mcpu=znver4",
+            "-march=x86-64-v3",
+            "-mattr=+sse4.2,-avx512f",
+            "-mcmodel=small",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        let validated =
+            validate_dtlto_common_backend_args(&valid, "x86_64-unknown-linux-gnu").unwrap();
+        assert_eq!(validated, valid);
+
+        // Even empty args rejects unsupported target triple (defense in depth).
+        assert!(validate_dtlto_common_backend_args(&[], "riscv64gc-unknown-linux-gnu").is_err());
+
+        for bad_args in [
+            vec!["-gsplit-dwarf".to_string()],
+            vec!["-gsplit-dwarf=single".to_string()],
+            vec!["-grecord-command-line".to_string()],
+            vec!["@rsp".to_string()],
+            vec!["-Xclang".to_string()],
+            vec!["-fplugin=x.so".to_string()],
+            vec!["-B/usr/bin".to_string()],
+            vec!["-mllvm".to_string(), "-debug".to_string()],
+            vec!["-mllvm".to_string()],
+            vec!["-o".to_string(), "out.o".to_string()],
+            vec!["-fthinlto-index=x".to_string()],
+            vec!["-c".to_string()],
+            vec!["--target=aarch64-unknown-linux-gnu".to_string()],
+            vec!["-mcpu=-bad".to_string()],
+            vec!["-mcpu=foo..bar".to_string()],
+            vec!["-mattr=sse4.2".to_string()],
+            vec!["-mattr=+sse4.2,".to_string()],
+            vec!["-mcmodel=huge".to_string()],
+            vec!["-O2\n-c".to_string()],
+        ] {
+            assert!(
+                validate_dtlto_common_backend_args(&bad_args, "x86_64-unknown-linux-gnu").is_err(),
+                "expected rejection for {bad_args:?}"
+            );
+        }
+
+        let too_many: Vec<String> = vec!["-O2".to_string(); MAX_DTLTO_BACKEND_ARGS + 1];
+        assert!(
+            validate_dtlto_common_backend_args(&too_many, "x86_64-unknown-linux-gnu").is_err()
+        );
+    }
+
+    #[test]
+    fn validate_stage_filename_and_batch_submit_bounds() {
+        for bad_name in [
+            "",
+            ".",
+            "..",
+            "../a",
+            "a/b",
+            "a\\b",
+            "a\0b",
+            "a b",
+            &"x".repeat(MAX_DTLTO_INPUT_NAME_BYTES + 1),
+        ] {
+            assert!(
+                validate_dtlto_stage_filename(bad_name).is_err(),
+                "expected rejection for stage filename {bad_name:?}"
+            );
+        }
+        assert!(validate_dtlto_stage_filename("mod_0-1.thinlto.bc").is_ok());
+
+        let base_submit = || ThinLtoBatchSubmit {
+            batch_id: "batch-1:0".to_string(),
+            parent_job_id: "job_1.0".to_string(),
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            common_backend_args: vec!["-O2".to_string()],
+            jobs: vec![sample_job(0, 'c'), sample_job(1, 'c')],
+        };
+
+        // Valid batch with deduplicated unique_digests
+        let ok = validate_dtlto_batch_submit(&base_submit()).unwrap();
+        assert_eq!(ok.common_backend_args, vec!["-O2".to_string()]);
+        assert_eq!(ok.unique_digests, vec![digest('a'), digest('b'), digest('c')]);
+
+        // Idempotent duplicate import (same name + same digest) is allowed
+        let mut dup_same = base_submit();
+        dup_same.jobs[0].imports.push(ThinLtoImportInput {
+            name: "impc.bc".to_string(),
+            digest: digest('c'),
+        });
+        assert!(validate_dtlto_batch_submit(&dup_same).is_ok());
+
+        // Conflicting duplicate import (same name + different digest) is rejected
+        let mut dup_conflict = base_submit();
+        dup_conflict.jobs[0].imports.push(ThinLtoImportInput {
+            name: "impc.bc".to_string(),
+            digest: digest('d'),
+        });
+        assert!(validate_dtlto_batch_submit(&dup_conflict).is_err());
+
+        // primary_bc_name == index_bc_name collision rejected
+        let mut same_name = base_submit();
+        same_name.jobs[0].index_bc_name = same_name.jobs[0].primary_bc_name.clone();
+        assert!(validate_dtlto_batch_submit(&same_name).is_err());
+
+        // Non-contiguous job_index rejected
+        let mut bad_idx = base_submit();
+        bad_idx.jobs[1].job_index = 2;
+        assert!(validate_dtlto_batch_submit(&bad_idx).is_err());
+
+        // llvm_major < 22 rejected
+        let mut bad_llvm = base_submit();
+        bad_llvm.llvm_major = 21;
+        assert!(validate_dtlto_batch_submit(&bad_llvm).is_err());
+
+        // Unsupported target rejected
+        let mut bad_target = base_submit();
+        bad_target.target_triple = "x86_64-pc-windows-msvc".to_string();
+        assert!(validate_dtlto_batch_submit(&bad_target).is_err());
+
+        // Empty jobs rejected
+        let mut empty_jobs = base_submit();
+        empty_jobs.jobs.clear();
+        assert!(validate_dtlto_batch_submit(&empty_jobs).is_err());
+
+        // Invalid hex digest rejected (uppercase or wrong length)
+        let mut bad_hex = base_submit();
+        bad_hex.jobs[0].primary_bc_digest = "A".repeat(64);
+        assert!(validate_dtlto_batch_submit(&bad_hex).is_err());
+        bad_hex.jobs[0].primary_bc_digest = "a".repeat(63);
+        assert!(validate_dtlto_batch_submit(&bad_hex).is_err());
+
+        // Backend task validation check
+        let task = ThinLtoBackendTask {
+            task_id: "task-1".to_string(),
+            batch_id: "batch-1".to_string(),
+            parent_job_id: "job-1".to_string(),
+            job_index: 0,
+            llvm_major: 23,
+            target_triple: "aarch64-unknown-linux-gnu".to_string(),
+            common_backend_args: vec![
+                "--target=aarch64-unknown-linux-gnu".to_string(),
+                "-O2".to_string(),
+                "-floop-interchange".to_string(),
+            ],
+            primary_bc_name: "a.bc".to_string(),
+            primary_bc_digest: digest('1'),
+            index_bc_name: "a.thinlto.bc".to_string(),
+            index_bc_digest: digest('2'),
+            imports: vec![],
+            tenant_id: "legacy".to_string(),
+            min_memory_bytes: 0,
+        };
+        assert!(validate_dtlto_backend_task(&task).is_ok());
+    }
+}
