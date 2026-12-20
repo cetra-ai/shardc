@@ -3340,7 +3340,7 @@ async fn high_memory_lto_compile_soft_prefers_large_worker_and_sets_8gib_attempt
         let (_small_tx, mut small_in) =
             connect_mem_worker(&coord, &worker_secret, "small-fast", 10.0, 6 * GIB).await;
         let (big_tx, mut big_in) =
-            connect_mem_worker(&coord, &worker_secret, "big-slower", 5.0, 16 * GIB).await;
+            connect_mem_worker(&coord, &worker_secret, "big-slower", 5.0, 32 * GIB).await;
 
         let mut tenant_exec =
             TestCoordinator::exec_client(coord.connect_channel_with_secret(&tenant_secret).await);
@@ -3350,7 +3350,7 @@ async fn high_memory_lto_compile_soft_prefers_large_worker_and_sets_8gib_attempt
 
         let mut stream = tenant_exec.execute(req).await.unwrap().into_inner();
         let assign0 = recv_assign_job(&mut big_in, Duration::from_secs(5)).await;
-        assert_eq!(assign0.min_memory_bytes, 8 * GIB);
+        assert_eq!(assign0.min_memory_bytes, 16 * GIB);
         assert!(
             tokio::time::timeout(Duration::from_millis(50), small_in.message())
                 .await
@@ -3438,7 +3438,7 @@ async fn bitcode_shard0_attempt0_floor_and_sharded_oom_retry_e2e() {
     use shardc::worker::bitcode::compress_bitcode_inline;
 
     const GIB: u64 = 1024 * 1024 * 1024;
-    assert_eq!(HIGH_MEMORY_JOB_FLOOR_BYTES, 8 * GIB);
+    assert_eq!(HIGH_MEMORY_JOB_FLOOR_BYTES, 16 * GIB);
 
     let sec_dir = TempDir::new().unwrap();
     let (ca_pem, server_pem, server_key) = generate_ephemeral_test_pki(sec_dir.path());
@@ -3557,9 +3557,9 @@ async fn bitcode_shard0_attempt0_floor_and_sharded_oom_retry_e2e() {
     let (big_tx, mut big_in) = connect_bitcode_worker(
         &coord,
         &worker_secret,
-        "w-16g-slow",
+        "w-32g-slow",
         10.0,
-        16 * GIB,
+        32 * GIB,
         true,
         x86_tc,
     )
@@ -3584,7 +3584,7 @@ async fn bitcode_shard0_attempt0_floor_and_sharded_oom_retry_e2e() {
 
     let mut stream = tenant_exec.execute(req).await.unwrap().into_inner();
 
-    // Attempt 0: prefers 16 GiB worker with bitcode_shard_spec and 8 GiB Attempt-0 floor.
+    // Attempt 0: prefers 32 GiB worker with bitcode_shard_spec and 16 GiB Attempt-0 floor.
     let assign0 = recv_assign_job(&mut big_in, Duration::from_secs(5)).await;
     assert!(
         assign0.bitcode_shard_spec.is_some(),
@@ -3595,10 +3595,10 @@ async fn bitcode_shard0_attempt0_floor_and_sharded_oom_retry_e2e() {
         tokio::time::timeout(Duration::from_millis(50), small_in.message())
             .await
             .is_err(),
-        "4 GiB fast worker must not receive Attempt 0 when 16 GiB worker is available"
+        "4 GiB fast worker must not receive Attempt 0 when 32 GiB worker is available"
     );
 
-    // Attempt 0 OOM-kills at 8192 MiB.
+    // Attempt 0 OOM-kills at 16384 MiB.
     big_tx
         .send(WorkerToCoordinator {
             msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
@@ -3606,7 +3606,7 @@ async fn bitcode_shard0_attempt0_floor_and_sharded_oom_retry_e2e() {
                 result: Some(ActionResult {
                     exit_code: 137,
                     stdout: Vec::new(),
-                    stderr: b"shardc: compilation exceeded worker memory limit (8192 MiB)\n"
+                    stderr: b"shardc: compilation exceeded worker memory limit (16384 MiB)\n"
                         .to_vec(),
                     outputs: Vec::new(),
                     linked_glibc: None,
@@ -3624,13 +3624,13 @@ async fn bitcode_shard0_attempt0_floor_and_sharded_oom_retry_e2e() {
         .await
         .unwrap();
 
-    // Attempt 1: stays bitcode-sharded on 16 GiB worker with min_memory_bytes == 16 GiB.
+    // Attempt 1: stays bitcode-sharded on 32 GiB worker with min_memory_bytes == 32 GiB.
     let assign1 = recv_assign_job(&mut big_in, Duration::from_secs(5)).await;
     assert!(
         assign1.bitcode_shard_spec.is_some(),
         "Attempt 1 OOM retry must stay bitcode-sharded"
     );
-    assert_eq!(assign1.min_memory_bytes, 16 * GIB);
+    assert_eq!(assign1.min_memory_bytes, 32 * GIB);
 
     // Complete Attempt 1 sharded via peer CGU worker.
     let bc0 = b"BC\xc0\xde-cgu0-oom-retry".to_vec();

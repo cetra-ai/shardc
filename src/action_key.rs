@@ -1163,6 +1163,59 @@ pub fn args_have_effective_thin_lto_only(args: &[String]) -> bool {
         && parse_effective_codegen_backend(args).effective != CodegenBackend::Cranelift
 }
 
+/// Returns `true` iff `args` effectively disable embedded `.rmeta` inside `.rlib` via
+/// `-Z embed-metadata=no` (or `=false`/`=off`/`=n`, last-flag-wins, stopping at `--`).
+///
+/// When embedded metadata is disabled, remote `.rmeta` pipelining must be disabled so that a
+/// remote failure + local fallback never pairs a remote pipelined `.rmeta` (with canonical
+/// `/__shardc__/ws` remaps) against a locally-compiled `.rlib` lacking embedded metadata.
+pub fn args_disable_embed_metadata(args: &[String]) -> bool {
+    let mut disabled = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        let (z_val, step) = if arg == "-Z" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                (val.as_str(), 2usize)
+            } else {
+                i += 1;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("-Z")
+            && !val.is_empty()
+        {
+            (val, 1usize)
+        } else if matches!(arg, "-C" | "--codegen") || is_non_codegen_two_arg_flag(arg) {
+            if let Some(next) = args.get(i + 1)
+                && next != "--"
+            {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        } else {
+            i += 1;
+            continue;
+        };
+
+        let (raw_key, opt_val) = match z_val.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (z_val, None),
+        };
+        if raw_key.replace('_', "-") == "embed-metadata" {
+            disabled = opt_val.is_some_and(is_off_value);
+        }
+        i += step;
+    }
+    disabled
+}
+
 /// Returns `true` when normalized rustc args (before `--`) represent a compiled
 /// `bin` or `--test` target (mirroring `client/classify.rs` crate-type and emit rules).
 pub fn args_are_compiled_bin_or_test(args: &[String]) -> bool {
@@ -4491,6 +4544,38 @@ mod tests {
             "--crate-type=lib",
             "--cfg",
             "--test"
+        ])));
+    }
+
+    #[test]
+    fn args_disable_embed_metadata_handles_forms_and_last_flag_wins() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert!(!args_disable_embed_metadata(&s(&["--crate-type=lib", "src/lib.rs"])));
+        assert!(args_disable_embed_metadata(&s(&["-Z", "embed-metadata=no", "src/lib.rs"])));
+        assert!(args_disable_embed_metadata(&s(&["-Zembed_metadata=false", "src/lib.rs"])));
+        assert!(!args_disable_embed_metadata(&s(&[
+            "-Z",
+            "embed-metadata=no",
+            "-Z",
+            "embed-metadata=yes",
+            "src/lib.rs"
+        ])));
+        assert!(!args_disable_embed_metadata(&s(&[
+            "-Z",
+            "embed-metadata=no",
+            "-Zembed-metadata",
+            "src/lib.rs"
+        ])));
+        assert!(!args_disable_embed_metadata(&s(&[
+            "--cfg",
+            "-Zembed-metadata=no",
+            "src/lib.rs"
+        ])));
+        assert!(!args_disable_embed_metadata(&s(&[
+            "src/lib.rs",
+            "--",
+            "-Z",
+            "embed-metadata=no"
         ])));
     }
 }

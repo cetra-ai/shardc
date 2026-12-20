@@ -433,7 +433,10 @@ pub fn should_pipeline_rmeta(normalized_args: &[String]) -> bool {
         i += 1;
     }
 
-    has_json_artifacts && has_emit_metadata && has_emit_link
+    has_json_artifacts
+        && has_emit_metadata
+        && has_emit_link
+        && !crate::action_key::args_disable_embed_metadata(normalized_args)
 }
 
 #[async_trait::async_trait]
