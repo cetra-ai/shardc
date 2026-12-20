@@ -979,7 +979,9 @@ async fn m2a2_end_to_end_two_phase_dtlto_compiles_real_thinlto_objects_across_pe
         compiled_objs.push(obj_bytes);
     }
 
-    // Wait for immediate transient cleanup after batch completion; persistent CAS still untouched!
+    // Wait for immediate transient cleanup after batch completion; transient inputs must never
+    // enter persistent CAS (only the 2 compiled `.o` outputs are persisted for M3's Cloud ThinLTO
+    // Object Cache), and neither CAS eviction nor hot_cache are touched.
     tokio::time::timeout(Duration::from_secs(3), async {
         while coord.state.dtlto_transient.live_bytes() != 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -987,8 +989,16 @@ async fn m2a2_end_to_end_two_phase_dtlto_compiles_real_thinlto_objects_across_pe
     })
     .await
     .expect("transient blobs must be deleted immediately after batch completion");
-    assert_eq!(coord.state.cas.stats().blob_count, 0);
-    assert_eq!(coord.state.cas.stats().total_bytes, 0);
+    for input_digest in [&a_bc_digest, &b_bc_digest, &a_idx_digest, &b_idx_digest] {
+        assert!(
+            !coord
+                .state
+                .cas
+                .contains_and_touch(&shardc::cas::CasBlobKey::new(input_digest, false)),
+            "transient DTLTO input {input_digest} must never be persisted in CAS"
+        );
+    }
+    assert_eq!(coord.state.cas.stats().blob_count, 2);
     assert_eq!(coord.state.cas_eviction_seq(), 0);
     assert_eq!(coord.state.hot_cache.stats().entries, 0);
 
