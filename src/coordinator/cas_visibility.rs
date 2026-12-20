@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -18,82 +18,193 @@ const UPSERT_VISIBILITY_SQL: &str = "INSERT INTO cas_visibility (
         last_accessed_ns = excluded.last_accessed_ns,
         is_linked_binary = MIN(cas_visibility.is_linked_binary, excluded.is_linked_binary)";
 
+const UPSERT_DTLTO_VISIBILITY_SQL: &str = "INSERT INTO dtlto_cas_visibility (
+        namespace, digest, size_bytes, last_accessed_ns
+    ) VALUES (?1, ?2, ?3, ?4)
+    ON CONFLICT(namespace, digest) DO UPDATE SET
+        size_bytes = excluded.size_bytes,
+        last_accessed_ns = excluded.last_accessed_ns";
+
 #[derive(Default)]
 struct VisibilityCache {
     by_digest: HashMap<String, HashSet<String>>,
     ns_stats: HashMap<String, (u64, u64)>,
     ns_blob_sizes: HashMap<(String, String), u64>,
+    dtlto_by_digest: HashMap<String, HashSet<String>>,
+    dtlto_ns_stats: HashMap<String, (u64, u64)>,
+    dtlto_ns_blob_sizes: HashMap<(String, String), u64>,
 }
 
-impl VisibilityCache {
-    fn record(&mut self, namespace: &str, digest: &str, size_bytes: u64) {
-        let key = (namespace.to_string(), digest.to_string());
-        if let Some(prev_size) = self.ns_blob_sizes.get_mut(&key) {
-            if *prev_size != size_bytes {
-                if let Some(stats) = self.ns_stats.get_mut(namespace) {
-                    stats.1 = stats
-                        .1
-                        .saturating_sub(*prev_size)
-                        .saturating_add(size_bytes);
-                }
-                *prev_size = size_bytes;
+fn record_in_class(
+    by_digest: &mut HashMap<String, HashSet<String>>,
+    ns_stats: &mut HashMap<String, (u64, u64)>,
+    ns_blob_sizes: &mut HashMap<(String, String), u64>,
+    namespace: &str,
+    digest: &str,
+    size_bytes: u64,
+) {
+    let key = (namespace.to_string(), digest.to_string());
+    if let Some(prev_size) = ns_blob_sizes.get_mut(&key) {
+        if *prev_size != size_bytes {
+            if let Some(stats) = ns_stats.get_mut(namespace) {
+                stats.1 = stats
+                    .1
+                    .saturating_sub(*prev_size)
+                    .saturating_add(size_bytes);
             }
-            return;
+            *prev_size = size_bytes;
         }
-
-        self.ns_blob_sizes.insert(key, size_bytes);
-        self.by_digest
-            .entry(digest.to_string())
-            .or_default()
-            .insert(namespace.to_string());
-        let stats = self.ns_stats.entry(namespace.to_string()).or_insert((0, 0));
-        stats.0 = stats.0.saturating_add(1);
-        stats.1 = stats.1.saturating_add(size_bytes);
+        return;
     }
 
-    fn remove_digest(&mut self, digest: &str) -> usize {
-        let Some(namespaces) = self.by_digest.remove(digest) else {
-            return 0;
-        };
-        let removed = namespaces.len();
-        for ns in namespaces {
-            if let Some(size_bytes) = self.ns_blob_sizes.remove(&(ns.clone(), digest.to_string()))
-                && let Some(stats) = self.ns_stats.get_mut(&ns)
-            {
-                stats.0 = stats.0.saturating_sub(1);
-                stats.1 = stats.1.saturating_sub(size_bytes);
-                if stats.0 == 0 {
-                    self.ns_stats.remove(&ns);
-                }
-            }
-        }
-        removed
-    }
+    ns_blob_sizes.insert(key, size_bytes);
+    by_digest
+        .entry(digest.to_string())
+        .or_default()
+        .insert(namespace.to_string());
+    let stats = ns_stats.entry(namespace.to_string()).or_insert((0, 0));
+    stats.0 = stats.0.saturating_add(1);
+    stats.1 = stats.1.saturating_add(size_bytes);
+}
 
-    fn remove_namespace_digest(&mut self, namespace: &str, digest: &str) -> (Option<u64>, bool) {
-        let removed_size = self
-            .ns_blob_sizes
-            .remove(&(namespace.to_string(), digest.to_string()));
-        if let Some(size_bytes) = removed_size
-            && let Some(stats) = self.ns_stats.get_mut(namespace)
+fn remove_digest_in_class(
+    by_digest: &mut HashMap<String, HashSet<String>>,
+    ns_stats: &mut HashMap<String, (u64, u64)>,
+    ns_blob_sizes: &mut HashMap<(String, String), u64>,
+    digest: &str,
+) -> usize {
+    let Some(namespaces) = by_digest.remove(digest) else {
+        return 0;
+    };
+    let removed = namespaces.len();
+    for ns in namespaces {
+        if let Some(size_bytes) = ns_blob_sizes.remove(&(ns.clone(), digest.to_string()))
+            && let Some(stats) = ns_stats.get_mut(&ns)
         {
             stats.0 = stats.0.saturating_sub(1);
             stats.1 = stats.1.saturating_sub(size_bytes);
             if stats.0 == 0 {
-                self.ns_stats.remove(namespace);
+                ns_stats.remove(&ns);
             }
         }
-        let is_now_unreferenced = if let Some(namespaces) = self.by_digest.get_mut(digest) {
-            namespaces.remove(namespace);
-            if namespaces.is_empty() {
-                self.by_digest.remove(digest);
-                true
-            } else {
-                false
-            }
-        } else {
-            true
-        };
+    }
+    removed
+}
+
+fn remove_namespace_digest_in_class(
+    by_digest: &mut HashMap<String, HashSet<String>>,
+    ns_stats: &mut HashMap<String, (u64, u64)>,
+    ns_blob_sizes: &mut HashMap<(String, String), u64>,
+    namespace: &str,
+    digest: &str,
+) -> Option<u64> {
+    let removed_size = ns_blob_sizes.remove(&(namespace.to_string(), digest.to_string()));
+    if let Some(size_bytes) = removed_size
+        && let Some(stats) = ns_stats.get_mut(namespace)
+    {
+        stats.0 = stats.0.saturating_sub(1);
+        stats.1 = stats.1.saturating_sub(size_bytes);
+        if stats.0 == 0 {
+            ns_stats.remove(namespace);
+        }
+    }
+    if let Some(namespaces) = by_digest.get_mut(digest) {
+        namespaces.remove(namespace);
+        if namespaces.is_empty() {
+            by_digest.remove(digest);
+        }
+    }
+    removed_size
+}
+
+impl VisibilityCache {
+    fn is_referenced(&self, digest: &str) -> bool {
+        self.by_digest
+            .get(digest)
+            .is_some_and(|namespaces| !namespaces.is_empty())
+            || self
+                .dtlto_by_digest
+                .get(digest)
+                .is_some_and(|namespaces| !namespaces.is_empty())
+    }
+
+    fn record(&mut self, namespace: &str, digest: &str, size_bytes: u64) {
+        record_in_class(
+            &mut self.by_digest,
+            &mut self.ns_stats,
+            &mut self.ns_blob_sizes,
+            namespace,
+            digest,
+            size_bytes,
+        );
+    }
+
+    fn record_dtlto(&mut self, namespace: &str, digest: &str, size_bytes: u64) {
+        record_in_class(
+            &mut self.dtlto_by_digest,
+            &mut self.dtlto_ns_stats,
+            &mut self.dtlto_ns_blob_sizes,
+            namespace,
+            digest,
+            size_bytes,
+        );
+    }
+
+    fn remove_digest(&mut self, digest: &str) -> usize {
+        remove_digest_in_class(
+            &mut self.by_digest,
+            &mut self.ns_stats,
+            &mut self.ns_blob_sizes,
+            digest,
+        )
+    }
+
+    fn remove_dtlto_digest(&mut self, digest: &str) -> usize {
+        remove_digest_in_class(
+            &mut self.dtlto_by_digest,
+            &mut self.dtlto_ns_stats,
+            &mut self.dtlto_ns_blob_sizes,
+            digest,
+        )
+    }
+
+    fn remove_namespace_digest_maps_only(&mut self, namespace: &str, digest: &str) -> Option<u64> {
+        remove_namespace_digest_in_class(
+            &mut self.by_digest,
+            &mut self.ns_stats,
+            &mut self.ns_blob_sizes,
+            namespace,
+            digest,
+        )
+    }
+
+    fn remove_dtlto_namespace_digest_maps_only(
+        &mut self,
+        namespace: &str,
+        digest: &str,
+    ) -> Option<u64> {
+        remove_namespace_digest_in_class(
+            &mut self.dtlto_by_digest,
+            &mut self.dtlto_ns_stats,
+            &mut self.dtlto_ns_blob_sizes,
+            namespace,
+            digest,
+        )
+    }
+
+    fn remove_namespace_digest(&mut self, namespace: &str, digest: &str) -> (Option<u64>, bool) {
+        let removed_size = self.remove_namespace_digest_maps_only(namespace, digest);
+        let is_now_unreferenced = !self.is_referenced(digest);
+        (removed_size, is_now_unreferenced)
+    }
+
+    fn remove_dtlto_namespace_digest(
+        &mut self,
+        namespace: &str,
+        digest: &str,
+    ) -> (Option<u64>, bool) {
+        let removed_size = self.remove_dtlto_namespace_digest_maps_only(namespace, digest);
+        let is_now_unreferenced = !self.is_referenced(digest);
         (removed_size, is_now_unreferenced)
     }
 }
@@ -201,7 +312,17 @@ impl CasVisibilityStore {
                  PRIMARY KEY (namespace, digest)
              );
              CREATE INDEX IF NOT EXISTS idx_cas_visibility_digest ON cas_visibility(digest);
-             CREATE INDEX IF NOT EXISTS idx_cas_visibility_ns_lru ON cas_visibility(namespace, last_accessed_ns);",
+             CREATE INDEX IF NOT EXISTS idx_cas_visibility_ns_lru ON cas_visibility(namespace, last_accessed_ns);
+
+             CREATE TABLE IF NOT EXISTS dtlto_cas_visibility (
+                 namespace TEXT NOT NULL,
+                 digest TEXT NOT NULL,
+                 size_bytes INTEGER NOT NULL,
+                 last_accessed_ns INTEGER NOT NULL,
+                 PRIMARY KEY (namespace, digest)
+             );
+             CREATE INDEX IF NOT EXISTS idx_dtlto_cas_vis_digest ON dtlto_cas_visibility(digest);
+             CREATE INDEX IF NOT EXISTS idx_dtlto_cas_vis_ns_lru ON dtlto_cas_visibility(namespace, last_accessed_ns);",
         )
         .with_context(|| {
             format!(
@@ -259,9 +380,32 @@ impl CasVisibilityStore {
                 }
             }
         }
+        {
+            let mut stmt =
+                conn.prepare("SELECT namespace, digest, size_bytes FROM dtlto_cas_visibility")?;
+            let rows = stmt.query_map([], |row| {
+                let namespace: String = row.get(0)?;
+                let digest: String = row.get(1)?;
+                let size_raw: i64 = row.get(2)?;
+                Ok((namespace, digest, size_raw))
+            })?;
+            for row in rows {
+                let (namespace, digest, size_raw) = row?;
+                let size_bytes = u64::try_from(size_raw).with_context(|| {
+                    format!("negative size_bytes {size_raw} in dtlto_cas_visibility")
+                })?;
+                if !namespace.is_empty() && namespace != PUBLIC_NAMESPACE {
+                    cache.record_dtlto(&namespace, &digest, size_bytes);
+                }
+            }
+        }
 
         let last_ts_ns: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(last_accessed_ns), 0) FROM cas_visibility",
+            "SELECT MAX(ts) FROM (
+                 SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM cas_visibility
+                 UNION ALL
+                 SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM dtlto_cas_visibility
+             )",
             [],
             |row| row.get(0),
         )?;
@@ -272,15 +416,15 @@ impl CasVisibilityStore {
         }))
     }
 
-    /// Prunes all rows whose `digest` is not in `live_digests`; returns number of pruned
-    /// `(namespace, digest)` rows.
+    /// Prunes all rows whose `digest` is not in `live_digests` from both `cas_visibility`
+    /// and `dtlto_cas_visibility`; returns number of pruned `(namespace, digest)` rows.
     pub fn reconcile_with_cas(&self, live_digests: &HashSet<String>) -> anyhow::Result<usize> {
         let mut db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("cas_visibility db mutex poisoned"))?;
 
-        let stale_digests = {
+        let stale_cas_digests = {
             let mut stmt = db.conn.prepare("SELECT DISTINCT digest FROM cas_visibility")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             let mut stale = Vec::new();
@@ -292,16 +436,36 @@ impl CasVisibilityStore {
             }
             stale
         };
+        let stale_dtlto_digests = {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT DISTINCT digest FROM dtlto_cas_visibility")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut stale = Vec::new();
+            for row in rows {
+                let digest = row?;
+                if !live_digests.contains(&digest) {
+                    stale.push(digest);
+                }
+            }
+            stale
+        };
 
-        if stale_digests.is_empty() {
+        if stale_cas_digests.is_empty() && stale_dtlto_digests.is_empty() {
             return Ok(0);
         }
 
         let tx = db.conn.transaction()?;
         let mut pruned = 0usize;
-        {
+        if !stale_cas_digests.is_empty() {
             let mut del_stmt = tx.prepare("DELETE FROM cas_visibility WHERE digest = ?1")?;
-            for digest in &stale_digests {
+            for digest in &stale_cas_digests {
+                pruned += del_stmt.execute(params![digest])?;
+            }
+        }
+        if !stale_dtlto_digests.is_empty() {
+            let mut del_stmt = tx.prepare("DELETE FROM dtlto_cas_visibility WHERE digest = ?1")?;
+            for digest in &stale_dtlto_digests {
                 pruned += del_stmt.execute(params![digest])?;
             }
         }
@@ -311,8 +475,11 @@ impl CasVisibilityStore {
             .cache
             .write()
             .map_err(|_| anyhow::anyhow!("cas_visibility cache lock poisoned"))?;
-        for digest in &stale_digests {
+        for digest in &stale_cas_digests {
             cache.remove_digest(digest);
+        }
+        for digest in &stale_dtlto_digests {
+            cache.remove_dtlto_digest(digest);
         }
 
         Ok(pruned)
@@ -346,16 +513,14 @@ impl CasVisibilityStore {
             .is_some_and(|namespaces| namespaces.contains(PUBLIC_NAMESPACE))
     }
 
-    /// Returns `true` iff at least one namespace currently references `digest`
+    /// Returns `true` iff at least one namespace currently references `digest` in either
+    /// `cas_visibility` or `dtlto_cas_visibility`
     /// (acquires `cache.read()` only — safe inside `CasStore::delete_if_unpinned_if`!).
     pub fn is_referenced(&self, digest: &str) -> bool {
         let Ok(cache) = self.cache.read() else {
             return true;
         };
-        cache
-            .by_digest
-            .get(digest)
-            .is_some_and(|namespaces| !namespaces.is_empty())
+        cache.is_referenced(digest)
     }
 
     /// Records `(namespace, digest, size_bytes)` with `is_linked_binary = false`.
@@ -579,8 +744,8 @@ impl CasVisibilityStore {
         Ok(Some((size_bytes, is_now_unreferenced)))
     }
 
-    /// Deletes all visibility rows for any digest in `digests` in a single transaction,
-    /// updating `ns_stats`; returns number of deleted rows.
+    /// Deletes all visibility rows for any digest in `digests` across both `cas_visibility`
+    /// and `dtlto_cas_visibility` in a single transaction, updating stats; returns number of deleted rows.
     pub fn remove_evicted_digests(&self, digests: &[String]) -> anyhow::Result<usize> {
         if digests.is_empty() {
             return Ok(0);
@@ -591,30 +756,42 @@ impl CasVisibilityStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("cas_visibility db mutex poisoned"))?;
 
-        let present_digests: Vec<String> = {
+        let (present_cas, present_dtlto): (Vec<String>, Vec<String>) = {
             let cache = self
                 .cache
                 .read()
                 .map_err(|_| anyhow::anyhow!("cas_visibility cache lock poisoned"))?;
-            let mut seen = HashSet::new();
-            let mut out = Vec::new();
+            let mut seen_cas = HashSet::new();
+            let mut out_cas = Vec::new();
+            let mut seen_dtlto = HashSet::new();
+            let mut out_dtlto = Vec::new();
             for digest in digests {
-                if cache.by_digest.contains_key(digest) && seen.insert(digest.as_str()) {
-                    out.push(digest.clone());
+                if cache.by_digest.contains_key(digest) && seen_cas.insert(digest.as_str()) {
+                    out_cas.push(digest.clone());
+                }
+                if cache.dtlto_by_digest.contains_key(digest) && seen_dtlto.insert(digest.as_str())
+                {
+                    out_dtlto.push(digest.clone());
                 }
             }
-            out
+            (out_cas, out_dtlto)
         };
 
-        if present_digests.is_empty() {
+        if present_cas.is_empty() && present_dtlto.is_empty() {
             return Ok(0);
         }
 
         let tx = db.conn.transaction()?;
         let mut deleted = 0usize;
-        {
+        if !present_cas.is_empty() {
             let mut del_stmt = tx.prepare("DELETE FROM cas_visibility WHERE digest = ?1")?;
-            for digest in &present_digests {
+            for digest in &present_cas {
+                deleted += del_stmt.execute(params![digest])?;
+            }
+        }
+        if !present_dtlto.is_empty() {
+            let mut del_stmt = tx.prepare("DELETE FROM dtlto_cas_visibility WHERE digest = ?1")?;
+            for digest in &present_dtlto {
                 deleted += del_stmt.execute(params![digest])?;
             }
         }
@@ -624,8 +801,11 @@ impl CasVisibilityStore {
             .cache
             .write()
             .map_err(|_| anyhow::anyhow!("cas_visibility cache lock poisoned"))?;
-        for digest in &present_digests {
+        for digest in &present_cas {
             cache.remove_digest(digest);
+        }
+        for digest in &present_dtlto {
+            cache.remove_dtlto_digest(digest);
         }
 
         Ok(deleted)
@@ -651,8 +831,137 @@ impl CasVisibilityStore {
         cache.ns_stats.clone()
     }
 
-    /// Removes all unpinned visibility entries for a private tenant `namespace`, preserving
-    /// any digest for which `is_pinned(&digest)` returns `true`.
+    /// Records a Cloud ThinLTO `.o` blob in the dedicated `dtlto_cas_visibility` quota class.
+    /// Rejects empty or `"public"` namespaces and `size_bytes > i64::MAX as u64`.
+    pub fn record_dtlto_blob(
+        &self,
+        namespace: &str,
+        digest: &str,
+        size_bytes: u64,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !namespace.is_empty() && namespace != PUBLIC_NAMESPACE,
+            "dtlto_cas_visibility rejects empty or public namespace {namespace:?}"
+        );
+        let size_i64 = size_to_sql_i64(size_bytes)?;
+
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cas_visibility db mutex poisoned"))?;
+        let ts_ns = next_ts_ns(&mut db);
+        db.conn.execute(
+            UPSERT_DTLTO_VISIBILITY_SQL,
+            params![namespace, digest, size_i64, ts_ns],
+        )?;
+
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|_| anyhow::anyhow!("cas_visibility cache lock poisoned"))?;
+        cache.record_dtlto(namespace, digest, size_bytes);
+        Ok(())
+    }
+
+    /// O(1) in-memory check whether `(namespace, digest)` is tracked in `dtlto_cas_visibility`.
+    pub fn has_dtlto_blob(&self, namespace: &str, digest: &str) -> bool {
+        if namespace.is_empty() || namespace == PUBLIC_NAMESPACE {
+            return false;
+        }
+        let Ok(cache) = self.cache.read() else {
+            return false;
+        };
+        cache
+            .dtlto_by_digest
+            .get(digest)
+            .is_some_and(|namespaces| namespaces.contains(namespace))
+    }
+
+    /// Updates `last_accessed_ns` in `dtlto_cas_visibility` for a batch of cache-hit `.o` digests.
+    pub fn touch_dtlto_blobs(&self, namespace: &str, digests: &[String]) -> anyhow::Result<()> {
+        if namespace.is_empty() || namespace == PUBLIC_NAMESPACE || digests.is_empty() {
+            return Ok(());
+        }
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cas_visibility db mutex poisoned"))?;
+        let VisibilityDb { conn, last_ts_ns } = &mut *db;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE dtlto_cas_visibility
+                 SET last_accessed_ns = ?1
+                 WHERE namespace = ?2 AND digest = ?3",
+            )?;
+            let mut seen = HashSet::new();
+            for digest in digests {
+                if !seen.insert(digest.as_str()) {
+                    continue;
+                }
+                let ts_ns = next_ts_ns_val(last_ts_ns);
+                stmt.execute(params![ts_ns, namespace, digest])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes `(namespace, digest)` from `dtlto_cas_visibility` and in-memory DTLTO maps.
+    /// Returns `Ok(Some((removed_size_bytes, is_now_unreferenced_across_both_classes)))` if the
+    /// row existed, else `Ok(None)`.
+    pub fn remove_dtlto_namespace_digest(
+        &self,
+        namespace: &str,
+        digest: &str,
+    ) -> anyhow::Result<Option<(u64, bool)>> {
+        if namespace.is_empty() || namespace == PUBLIC_NAMESPACE {
+            return Ok(None);
+        }
+
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cas_visibility db mutex poisoned"))?;
+        let tx = db.conn.transaction()?;
+        let size_raw: Option<i64> = tx
+            .query_row(
+                "SELECT size_bytes FROM dtlto_cas_visibility WHERE namespace = ?1 AND digest = ?2",
+                params![namespace, digest],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(size_raw) = size_raw else {
+            return Ok(None);
+        };
+        let size_bytes = u64::try_from(size_raw)
+            .with_context(|| format!("negative size_bytes {size_raw} in dtlto_cas_visibility"))?;
+        tx.execute(
+            "DELETE FROM dtlto_cas_visibility WHERE namespace = ?1 AND digest = ?2",
+            params![namespace, digest],
+        )?;
+        tx.commit()?;
+
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|_| anyhow::anyhow!("cas_visibility cache lock poisoned"))?;
+        let (_, is_now_unreferenced) = cache.remove_dtlto_namespace_digest(namespace, digest);
+        Ok(Some((size_bytes, is_now_unreferenced)))
+    }
+
+    /// Returns a snapshot of `(blob_count, total_bytes)` for all tracked namespaces in the
+    /// dedicated `dtlto_cas_visibility` quota class (for Prometheus `shardc_tenant_dtlto_cas_bytes`).
+    pub fn all_dtlto_namespace_stats(&self) -> HashMap<String, (u64, u64)> {
+        let Ok(cache) = self.cache.read() else {
+            return HashMap::new();
+        };
+        cache.dtlto_ns_stats.clone()
+    }
+
+    /// Removes all unpinned visibility entries for a private tenant `namespace` across both
+    /// `cas_visibility` and `dtlto_cas_visibility`, preserving any digest for which
+    /// `is_pinned(&digest)` returns `true` (evaluated once per unique digest).
     ///
     /// Lock ordering invariant: never holds `cache` read lock across `is_pinned` or `db.lock()`;
     /// always acquires `db` before `cache.write()`.
@@ -668,17 +977,23 @@ impl CasVisibilityStore {
             "cannot purge protected cas_visibility namespace {namespace:?}"
         );
 
-        let digests: Vec<String> = {
+        let digests: BTreeSet<String> = {
             let cache = self
                 .cache
                 .read()
                 .map_err(|_| anyhow::anyhow!("cas_visibility cache lock poisoned"))?;
-            cache
-                .ns_blob_sizes
-                .keys()
-                .filter(|(ns, _)| ns == namespace)
-                .map(|(_, d)| d.clone())
-                .collect()
+            let mut unique = BTreeSet::new();
+            for (ns, d) in cache.ns_blob_sizes.keys() {
+                if ns == namespace {
+                    unique.insert(d.clone());
+                }
+            }
+            for (ns, d) in cache.dtlto_ns_blob_sizes.keys() {
+                if ns == namespace {
+                    unique.insert(d.clone());
+                }
+            }
+            unique
         };
 
         let mut to_delete = Vec::new();
@@ -708,8 +1023,12 @@ impl CasVisibilityStore {
                 let mut stmt = tx.prepare(
                     "DELETE FROM cas_visibility WHERE namespace = ?1 AND digest = ?2",
                 )?;
+                let mut dtlto_stmt = tx.prepare(
+                    "DELETE FROM dtlto_cas_visibility WHERE namespace = ?1 AND digest = ?2",
+                )?;
                 for digest in &to_delete {
                     stmt.execute(params![namespace, digest])?;
+                    dtlto_stmt.execute(params![namespace, digest])?;
                 }
             }
             tx.commit()?;
@@ -723,14 +1042,18 @@ impl CasVisibilityStore {
         let mut removed_bytes = 0u64;
         let mut unreferenced_digests = Vec::new();
         for digest in to_delete {
-            let (removed_size, is_now_unreferenced) =
-                cache.remove_namespace_digest(namespace, &digest);
-            if let Some(size_bytes) = removed_size {
+            let removed_cas = cache.remove_namespace_digest_maps_only(namespace, &digest);
+            let removed_dtlto = cache.remove_dtlto_namespace_digest_maps_only(namespace, &digest);
+            if let Some(size_bytes) = removed_cas {
                 removed_blobs += 1;
                 removed_bytes = removed_bytes.saturating_add(size_bytes);
-                if is_now_unreferenced {
-                    unreferenced_digests.push(digest);
-                }
+            }
+            if let Some(size_bytes) = removed_dtlto {
+                removed_blobs += 1;
+                removed_bytes = removed_bytes.saturating_add(size_bytes);
+            }
+            if (removed_cas.is_some() || removed_dtlto.is_some()) && !cache.is_referenced(&digest) {
+                unreferenced_digests.push(digest);
             }
         }
 
@@ -1237,5 +1560,168 @@ mod tests {
             reopened.namespace_stats("ten_1"),
             (6, 2000 + 3000 + 111 + 200 + 400 + 500)
         );
+    }
+
+    #[test]
+    fn dtlto_cas_visibility_restart_reload_quota_isolation_and_cross_class_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cas-vis-dtlto.db");
+        let store = CasVisibilityStore::open(&db_path).unwrap();
+
+        // Rejects empty / "public" namespaces and oversized u64.
+        assert!(store.record_dtlto_blob("", "d_obj", 100).is_err());
+        assert!(
+            store
+                .record_dtlto_blob(PUBLIC_NAMESPACE, "d_obj", 100)
+                .is_err()
+        );
+        assert!(
+            store
+                .record_dtlto_blob("acme", "d_obj", (i64::MAX as u64) + 1)
+                .is_err()
+        );
+        assert!(!store.has_dtlto_blob("", "d_obj"));
+        assert!(!store.has_dtlto_blob(PUBLIC_NAMESPACE, "d_obj"));
+
+        // Quota isolation: DTLTO blobs do NOT count against cas_visibility is_visible / namespace_stats.
+        store.record_blob("acme", "d_rlib", 1_000).unwrap();
+        store.record_dtlto_blob("acme", "d_obj_only", 5_000).unwrap();
+        store.record_dtlto_blob("acme", "d_shared_both", 750).unwrap();
+        store.record_blob("acme", "d_shared_both", 750).unwrap();
+        store.record_dtlto_blob("globex", "d_shared_tenant", 250).unwrap();
+        store.record_dtlto_blob("acme", "d_shared_tenant", 250).unwrap();
+
+        assert!(!store.is_visible("acme", "d_obj_only"));
+        assert!(!store.is_public("d_obj_only"));
+        assert_eq!(store.namespace_stats("acme"), (2, 1_750));
+        assert!(store.has_dtlto_blob("acme", "d_obj_only"));
+        assert!(!store.has_dtlto_blob("globex", "d_obj_only"));
+        assert!(store.is_referenced("d_obj_only"));
+        assert_eq!(
+            store.all_dtlto_namespace_stats().get("acme"),
+            Some(&(3, 6_000))
+        );
+        assert_eq!(
+            store.all_dtlto_namespace_stats().get("globex"),
+            Some(&(1, 250))
+        );
+
+        // Cross-class is_now_unreferenced: removing d_shared_both from cas_visibility still sees
+        // dtlto_cas_visibility reference -> is_now_unreferenced == false!
+        assert_eq!(
+            store
+                .remove_namespace_digest("acme", "d_shared_both")
+                .unwrap(),
+            Some((750, false))
+        );
+        assert!(store.is_referenced("d_shared_both"));
+
+        // Removing from dtlto_cas_visibility drops the last reference -> is_now_unreferenced == true.
+        assert_eq!(
+            store
+                .remove_dtlto_namespace_digest("acme", "d_shared_both")
+                .unwrap(),
+            Some((750, true))
+        );
+        assert!(!store.is_referenced("d_shared_both"));
+
+        // Cross-class touch + future timestamp reseed durability on reopen.
+        let future_ts = system_now_ns().saturating_add(3_000_000_000_000);
+        {
+            let db = store.db.lock().unwrap();
+            db.conn
+                .execute(
+                    "UPDATE dtlto_cas_visibility SET last_accessed_ns = ?1 WHERE namespace = 'acme' AND digest = 'd_obj_only'",
+                    params![future_ts],
+                )
+                .unwrap();
+        }
+        drop(store);
+
+        let reopened = CasVisibilityStore::open(&db_path).unwrap();
+        assert!(reopened.db.lock().unwrap().last_ts_ns >= future_ts);
+        reopened
+            .touch_dtlto_blobs("acme", &["d_obj_only".to_string(), "d_obj_only".to_string()])
+            .unwrap();
+        let touched_ts: i64 = reopened
+            .db
+            .lock()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT last_accessed_ns FROM dtlto_cas_visibility WHERE namespace = 'acme' AND digest = 'd_obj_only'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(touched_ts > future_ts);
+
+        assert!(!reopened.is_visible("acme", "d_obj_only"));
+        assert_eq!(reopened.namespace_stats("acme"), (1, 1_000));
+        assert!(reopened.has_dtlto_blob("acme", "d_obj_only"));
+        assert!(reopened.is_referenced("d_obj_only"));
+        assert_eq!(
+            reopened.all_dtlto_namespace_stats().get("acme"),
+            Some(&(2, 5_250))
+        );
+
+        // Deduplicated purge_namespace across BOTH cas_visibility and dtlto_cas_visibility:
+        // Put d_both into BOTH classes for acme, and d_pinned_both into BOTH classes (pinned).
+        reopened.record_blob("acme", "d_both", 400).unwrap();
+        reopened.record_dtlto_blob("acme", "d_both", 400).unwrap();
+        reopened.record_blob("acme", "d_pinned_both", 300).unwrap();
+        reopened
+            .record_dtlto_blob("acme", "d_pinned_both", 300)
+            .unwrap();
+
+        let pin_calls_for_pinned_both = std::sync::atomic::AtomicUsize::new(0);
+        let purge = reopened
+            .purge_namespace("acme", |digest| {
+                if digest == "d_pinned_both" {
+                    pin_calls_for_pinned_both.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            pin_calls_for_pinned_both.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "is_pinned must be evaluated once per unique digest across both classes"
+        );
+        assert_eq!(purge.skipped_pinned_blobs, 1);
+        assert_eq!(purge.removed_blobs, 5);
+        assert_eq!(purge.removed_bytes, 1_000 + 5_000 + 250 + 400 + 400);
+
+        // d_both must appear at most once in unreferenced_digests; d_shared_tenant stays referenced by globex.
+        let mut unref = purge.unreferenced_digests.clone();
+        unref.sort();
+        assert_eq!(
+            unref,
+            vec![
+                "d_both".to_string(),
+                "d_obj_only".to_string(),
+                "d_rlib".to_string()
+            ]
+        );
+        assert!(reopened.is_referenced("d_shared_tenant"));
+        assert!(reopened.has_dtlto_blob("globex", "d_shared_tenant"));
+        assert!(reopened.is_referenced("d_pinned_both"));
+        assert!(!reopened.is_referenced("d_both"));
+
+        // remove_evicted_digests & reconcile_with_cas also clean dtlto_cas_visibility.
+        assert_eq!(
+            reopened
+                .remove_evicted_digests(&["d_shared_tenant".to_string()])
+                .unwrap(),
+            1
+        );
+        assert!(!reopened.has_dtlto_blob("globex", "d_shared_tenant"));
+        assert!(!reopened.is_referenced("d_shared_tenant"));
+
+        let pruned = reopened.reconcile_with_cas(&HashSet::new()).unwrap();
+        assert_eq!(pruned, 2); // d_pinned_both in both cas_visibility and dtlto_cas_visibility
+        assert!(!reopened.is_referenced("d_pinned_both"));
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -147,6 +147,27 @@ pub struct LinkedBinaryPutOutcome {
     pub retained_group_digests: HashSet<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DtltoCachedObject {
+    pub obj_digest: String,
+    pub obj_raw_size: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DtltoPutOutcome {
+    /// Deduplicated digests evicted/overwritten from `dtlto_object_cache` that are NO LONGER
+    /// referenced by ANY remaining row in `dtlto_object_cache` for this `namespace`.
+    pub unreferenced_evicted_digests: Vec<String>,
+    pub evicted_entries: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ActionCachePurgeOutcome {
+    pub rust_entries_deleted: u64,
+    pub c_entries_deleted: u64,
+    pub dtlto_entries_deleted: u64,
+}
+
 #[derive(Debug)]
 pub struct ActionCache {
     inner: Mutex<ActionCacheInner>,
@@ -230,7 +251,20 @@ impl ActionCache {
              CREATE TABLE IF NOT EXISTS namespace_cache_epoch (
                  namespace TEXT PRIMARY KEY,
                  cache_epoch TEXT NOT NULL
-             );",
+             );
+
+             CREATE TABLE IF NOT EXISTS dtlto_object_cache (
+                 namespace TEXT NOT NULL,
+                 cache_key TEXT NOT NULL,
+                 obj_digest TEXT NOT NULL,
+                 obj_raw_size INTEGER NOT NULL,
+                 last_accessed_ns INTEGER NOT NULL,
+                 PRIMARY KEY (namespace, cache_key)
+             );
+             CREATE INDEX IF NOT EXISTS idx_dtlto_obj_ns_lru
+                 ON dtlto_object_cache(namespace, last_accessed_ns ASC);
+             CREATE INDEX IF NOT EXISTS idx_dtlto_obj_ns_digest
+                 ON dtlto_object_cache(namespace, obj_digest);",
         )?;
 
         for ns in [LEGACY_NAMESPACE, PUBLIC_NAMESPACE] {
@@ -269,6 +303,8 @@ impl ActionCache {
                  SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM build_script_manifests
                  UNION ALL
                  SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM build_script_action_cache
+                 UNION ALL
+                 SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM dtlto_object_cache
              )",
             [],
             |row| row.get(0),
@@ -943,11 +979,222 @@ impl ActionCache {
         Ok(format!("{ns_epoch}:{public_epoch}"))
     }
 
-    /// Deletes all Rust (`action_cache`), C/C++ (`c_action_cache`), and build-script
-    /// (`build_script_manifests`, `build_script_action_cache`) entries for a private
-    /// tenant namespace in a single SQLite transaction, rotating its `cache_epoch` atomically.
-    /// Rejects empty, `"public"`, and `"legacy"`.
-    pub fn purge_namespace(&self, namespace: &str) -> anyhow::Result<(u64, u64)> {
+    /// Batch lookup & LRU touch in one SQLite transaction using a prepared per-key statement
+    /// (safe for up to `MAX_DTLTO_JOBS_PER_LINK = 8_192`, never hitting `SQLITE_MAX_VARIABLE_NUMBER`).
+    pub fn get_dtlto_objects_batch(
+        &self,
+        namespace: &str,
+        cache_keys: &[String],
+    ) -> anyhow::Result<HashMap<String, DtltoCachedObject>> {
+        if namespace.is_empty() || namespace == PUBLIC_NAMESPACE || cache_keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut inner = self.inner.lock().expect("action cache mutex poisoned");
+        let ts = inner.next_ts_ns();
+        let tx = inner.conn.transaction()?;
+        let mut out = HashMap::new();
+        {
+            let mut select_stmt = tx.prepare(
+                "SELECT obj_digest, obj_raw_size
+                 FROM dtlto_object_cache
+                 WHERE namespace = ?1 AND cache_key = ?2",
+            )?;
+            let mut touch_stmt = tx.prepare(
+                "UPDATE dtlto_object_cache
+                 SET last_accessed_ns = ?1
+                 WHERE namespace = ?2 AND cache_key = ?3",
+            )?;
+            for key in cache_keys {
+                if out.contains_key(key) {
+                    continue;
+                }
+                let row: Option<(String, i64)> = select_stmt
+                    .query_row(params![namespace, key], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?;
+                if let Some((obj_digest, size_raw)) = row {
+                    let obj_raw_size = u64::try_from(size_raw).map_err(|_| {
+                        anyhow::anyhow!("negative obj_raw_size {size_raw} in dtlto_object_cache")
+                    })?;
+                    touch_stmt.execute(params![ts, namespace, key])?;
+                    out.insert(
+                        key.clone(),
+                        DtltoCachedObject {
+                            obj_digest,
+                            obj_raw_size,
+                        },
+                    );
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Self-healing deletion of stale rows (prepared per-key statement in one SQLite transaction).
+    pub fn delete_dtlto_objects_batch(
+        &self,
+        namespace: &str,
+        cache_keys: &[String],
+    ) -> anyhow::Result<u64> {
+        if namespace.is_empty() || namespace == PUBLIC_NAMESPACE || cache_keys.is_empty() {
+            return Ok(0);
+        }
+        let mut inner = self.inner.lock().expect("action cache mutex poisoned");
+        let tx = inner.conn.transaction()?;
+        let mut deleted = 0u64;
+        {
+            let mut del_stmt = tx.prepare(
+                "DELETE FROM dtlto_object_cache WHERE namespace = ?1 AND cache_key = ?2",
+            )?;
+            for key in cache_keys {
+                deleted += del_stmt.execute(params![namespace, key])? as u64;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// O(1) indexed reference check via `idx_dtlto_obj_ns_digest` (used under
+    /// `pin_evict_gate.write()` in `reclaim_evicted_dtlto_blobs` to close the read->write TOCTOU window).
+    pub fn is_dtlto_digest_referenced(
+        &self,
+        namespace: &str,
+        obj_digest: &str,
+    ) -> anyhow::Result<bool> {
+        if namespace.is_empty() || namespace == PUBLIC_NAMESPACE {
+            return Ok(false);
+        }
+        let inner = self.inner.lock().expect("action cache mutex poisoned");
+        let exists: i64 = inner.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dtlto_object_cache WHERE namespace = ?1 AND obj_digest = ?2)",
+            params![namespace, obj_digest],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    /// Inserts/updates `(namespace, cache_key) -> (obj_digest, obj_raw_size)` and enforces
+    /// dedicated `max_entries_per_tenant` and `max_bytes_per_tenant` LRU limits for `namespace`.
+    pub fn put_dtlto_object(
+        &self,
+        namespace: &str,
+        cache_key: &str,
+        obj_digest: &str,
+        obj_raw_size: u64,
+        max_entries_per_tenant: u64,
+        max_bytes_per_tenant: u64,
+    ) -> anyhow::Result<DtltoPutOutcome> {
+        anyhow::ensure!(
+            !namespace.is_empty() && namespace != PUBLIC_NAMESPACE,
+            "dtlto_object_cache rejects empty or public namespace {namespace:?}"
+        );
+        let obj_raw_size_i64 = i64::try_from(obj_raw_size).map_err(|_| {
+            anyhow::anyhow!("dtlto_object_cache obj_raw_size ({obj_raw_size}) exceeds i64::MAX")
+        })?;
+        if max_entries_per_tenant == 0
+            || max_bytes_per_tenant == 0
+            || obj_raw_size > max_bytes_per_tenant
+        {
+            return Ok(DtltoPutOutcome::default());
+        }
+
+        let mut inner = self.inner.lock().expect("action cache mutex poisoned");
+        let ts = inner.next_ts_ns();
+        let tx = inner.conn.transaction()?;
+
+        let mut candidate_digests: Vec<String> = Vec::new();
+        let old_digest: Option<String> = tx
+            .query_row(
+                "SELECT obj_digest FROM dtlto_object_cache WHERE namespace = ?1 AND cache_key = ?2",
+                params![namespace, cache_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(old) = old_digest
+            && old != obj_digest
+        {
+            candidate_digests.push(old);
+        }
+
+        tx.execute(
+            "INSERT OR REPLACE INTO dtlto_object_cache
+             (namespace, cache_key, obj_digest, obj_raw_size, last_accessed_ns)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![namespace, cache_key, obj_digest, obj_raw_size_i64, ts],
+        )?;
+
+        let (count_raw, total_bytes_raw): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(obj_raw_size), 0)
+             FROM dtlto_object_cache
+             WHERE namespace = ?1",
+            params![namespace],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut count_u64 = u64::try_from(count_raw).unwrap_or(0);
+        let mut bytes_u64 = u64::try_from(total_bytes_raw).unwrap_or(0);
+        let mut evicted_entries = 0u64;
+
+        while count_u64 > max_entries_per_tenant || bytes_u64 > max_bytes_per_tenant {
+            let victim: Option<(String, String, i64)> = tx
+                .query_row(
+                    "SELECT cache_key, obj_digest, obj_raw_size
+                     FROM dtlto_object_cache
+                     WHERE namespace = ?1 AND cache_key != ?2
+                     ORDER BY last_accessed_ns ASC, rowid ASC
+                     LIMIT 1",
+                    params![namespace, cache_key],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let Some((victim_key, victim_digest, victim_size_raw)) = victim else {
+                break;
+            };
+            let deleted = tx.execute(
+                "DELETE FROM dtlto_object_cache WHERE namespace = ?1 AND cache_key = ?2",
+                params![namespace, victim_key],
+            )?;
+            if deleted == 0 {
+                break;
+            }
+            count_u64 = count_u64.saturating_sub(1);
+            let victim_size = u64::try_from(victim_size_raw).unwrap_or(0);
+            bytes_u64 = bytes_u64.saturating_sub(victim_size);
+            evicted_entries += 1;
+            candidate_digests.push(victim_digest);
+        }
+
+        let mut seen = HashSet::new();
+        let mut unreferenced_evicted_digests = Vec::new();
+        if !candidate_digests.is_empty() {
+            let mut exists_stmt = tx.prepare(
+                "SELECT EXISTS(
+                     SELECT 1 FROM dtlto_object_cache WHERE namespace = ?1 AND obj_digest = ?2
+                 )",
+            )?;
+            for digest in candidate_digests {
+                if !seen.insert(digest.clone()) {
+                    continue;
+                }
+                let still_referenced: i64 =
+                    exists_stmt.query_row(params![namespace, digest], |row| row.get(0))?;
+                if still_referenced == 0 {
+                    unreferenced_evicted_digests.push(digest);
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(DtltoPutOutcome {
+            unreferenced_evicted_digests,
+            evicted_entries,
+        })
+    }
+
+    /// Deletes all Rust (`action_cache`), C/C++ (`c_action_cache`), build-script
+    /// (`build_script_manifests`, `build_script_action_cache`), and ThinLTO object
+    /// (`dtlto_object_cache`) entries for a private tenant namespace in a single SQLite
+    /// transaction, rotating its `cache_epoch` atomically. Rejects empty, `"public"`, and `"legacy"`.
+    pub fn purge_namespace_detailed(&self, namespace: &str) -> anyhow::Result<ActionCachePurgeOutcome> {
         anyhow::ensure!(
             !namespace.is_empty()
                 && namespace != PUBLIC_NAMESPACE
@@ -972,6 +1219,10 @@ impl ActionCache {
             "DELETE FROM build_script_action_cache WHERE namespace = ?1",
             params![namespace],
         )?;
+        let dtlto_deleted = tx.execute(
+            "DELETE FROM dtlto_object_cache WHERE namespace = ?1",
+            params![namespace],
+        )?;
         let prev_epoch: Option<String> = tx
             .query_row(
                 "SELECT cache_epoch FROM namespace_cache_epoch WHERE namespace = ?1",
@@ -989,7 +1240,19 @@ impl ActionCache {
             params![namespace, new_epoch],
         )?;
         tx.commit()?;
-        Ok((rust_deleted as u64, c_deleted as u64))
+        Ok(ActionCachePurgeOutcome {
+            rust_entries_deleted: rust_deleted as u64,
+            c_entries_deleted: c_deleted as u64,
+            dtlto_entries_deleted: dtlto_deleted as u64,
+        })
+    }
+
+    /// Deletes all Rust (`action_cache`), C/C++ (`c_action_cache`), build-script, and DTLTO
+    /// object entries for a private tenant namespace in a single SQLite transaction, returning
+    /// `(rust_entries_deleted, c_entries_deleted)`.
+    pub fn purge_namespace(&self, namespace: &str) -> anyhow::Result<(u64, u64)> {
+        let out = self.purge_namespace_detailed(namespace)?;
+        Ok((out.rust_entries_deleted, out.c_entries_deleted))
     }
 }
 
@@ -2180,5 +2443,139 @@ mod tests {
             reopened2.inner.lock().unwrap().last_ts_ns,
             even_higher_manifest_ts
         );
+    }
+
+    #[test]
+    fn dtlto_object_cache_lru_caps_overwrite_shared_digest_and_purge() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("action-cache-dtlto.db");
+        let ac = ActionCache::open(&db_path, 100, 1024 * 1024).unwrap();
+
+        // Rejects empty / "public" namespace and oversized u64 > i64::MAX.
+        assert!(
+            ac.put_dtlto_object("", "k", "d", 10, 20_000, 4 * 1024 * 1024 * 1024)
+                .is_err()
+        );
+        assert!(
+            ac.put_dtlto_object(PUBLIC_NAMESPACE, "k", "d", 10, 20_000, 4 * 1024 * 1024 * 1024)
+                .is_err()
+        );
+        assert!(
+            ac.put_dtlto_object("acme", "k", "d", (i64::MAX as u64) + 1, 20_000, u64::MAX)
+                .is_err()
+        );
+
+        // Disabled caps or single oversized object skip insert without wiping existing rows.
+        ac.put_dtlto_object("acme", "k_keep", "d_keep", 100, 10, 250)
+            .unwrap();
+        let disabled = ac
+            .put_dtlto_object("acme", "k_skip1", "d_skip1", 10, 0, 250)
+            .unwrap();
+        assert!(disabled.unreferenced_evicted_digests.is_empty());
+        assert_eq!(disabled.evicted_entries, 0);
+        let oversized = ac
+            .put_dtlto_object("acme", "k_skip2", "d_skip2", 251, 10, 250)
+            .unwrap();
+        assert!(oversized.unreferenced_evicted_digests.is_empty());
+        assert_eq!(oversized.evicted_entries, 0);
+        assert!(ac.is_dtlto_digest_referenced("acme", "d_keep").unwrap());
+
+        // Entry cap (max_entries = 2): inserting k1, k2 (shared digest d_shared), touching k_keep,
+        // then inserting k3 evicts oldest k1 WITHOUT reporting d_shared as unreferenced because k2 still holds it.
+        ac.put_dtlto_object("acme", "k1", "d_shared", 50, 20_000, 4 * 1024 * 1024 * 1024)
+            .unwrap();
+        ac.put_dtlto_object("acme", "k2", "d_shared", 50, 20_000, 4 * 1024 * 1024 * 1024)
+            .unwrap();
+        let touched = ac
+            .get_dtlto_objects_batch(
+                "acme",
+                &["k_keep".to_string(), "missing".to_string()],
+            )
+            .unwrap();
+        assert_eq!(
+            touched.get("k_keep"),
+            Some(&DtltoCachedObject {
+                obj_digest: "d_keep".to_string(),
+                obj_raw_size: 100,
+            })
+        );
+        assert!(!touched.contains_key("missing"));
+
+        let evict_entry = ac
+            .put_dtlto_object("acme", "k3", "d3", 50, 3, 4 * 1024 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(evict_entry.evicted_entries, 1);
+        assert!(
+            evict_entry.unreferenced_evicted_digests.is_empty(),
+            "d_shared is still referenced by k2"
+        );
+        assert!(ac.is_dtlto_digest_referenced("acme", "d_shared").unwrap());
+
+        // Byte cap (max_bytes = 150): currently k2(50) + k_keep(100) + k3(50) = 200.
+        // Putting k4(60) with max_entries=10, max_bytes=150 must evict k2 (oldest) AND k_keep (next oldest)
+        // leaving k3(50) + k4(60) = 110 <= 150, reporting both d_shared and d_keep as unreferenced.
+        let evict_bytes = ac
+            .put_dtlto_object("acme", "k4", "d4", 60, 10, 150)
+            .unwrap();
+        assert_eq!(evict_bytes.evicted_entries, 2);
+        let mut unref = evict_bytes.unreferenced_evicted_digests.clone();
+        unref.sort();
+        assert_eq!(unref, vec!["d_keep".to_string(), "d_shared".to_string()]);
+        assert!(!ac.is_dtlto_digest_referenced("acme", "d_shared").unwrap());
+        assert!(!ac.is_dtlto_digest_referenced("acme", "d_keep").unwrap());
+        assert!(ac.is_dtlto_digest_referenced("acme", "d3").unwrap());
+        assert!(ac.is_dtlto_digest_referenced("acme", "d4").unwrap());
+
+        // Overwrite k3 with a different digest d3_v2: returns old d3 as unreferenced.
+        let overwrite = ac
+            .put_dtlto_object("acme", "k3", "d3_v2", 40, 10, 150)
+            .unwrap();
+        assert_eq!(overwrite.evicted_entries, 0);
+        assert_eq!(
+            overwrite.unreferenced_evicted_digests,
+            vec!["d3".to_string()]
+        );
+        assert!(!ac.is_dtlto_digest_referenced("acme", "d3").unwrap());
+        assert!(ac.is_dtlto_digest_referenced("acme", "d3_v2").unwrap());
+
+        // delete_dtlto_objects_batch deletes stale rows cleanly.
+        assert_eq!(
+            ac.delete_dtlto_objects_batch("acme", &["k3".to_string(), "nope".to_string()])
+                .unwrap(),
+            1
+        );
+        assert!(!ac.is_dtlto_digest_referenced("acme", "d3_v2").unwrap());
+
+        // Reopen reseeds last_ts_ns from dtlto_object_cache as well.
+        let future_dtlto_ts = system_now_ns().saturating_add(2_000_000_000_000);
+        {
+            let inner = ac.inner.lock().unwrap();
+            inner
+                .conn
+                .execute(
+                    "UPDATE dtlto_object_cache SET last_accessed_ns = ?1 WHERE namespace = 'acme' AND cache_key = 'k4'",
+                    params![future_dtlto_ts],
+                )
+                .unwrap();
+        }
+        drop(ac);
+        let reopened = ActionCache::open(&db_path, 100, 1024 * 1024).unwrap();
+        assert_eq!(reopened.inner.lock().unwrap().last_ts_ns, future_dtlto_ts);
+
+        // Tenant isolation & purge_namespace_detailed.
+        reopened
+            .put_dtlto_object("globex", "k_g", "d_g", 25, 20_000, 4 * 1024 * 1024 * 1024)
+            .unwrap();
+        let purge = reopened.purge_namespace_detailed("acme").unwrap();
+        assert_eq!(
+            purge,
+            ActionCachePurgeOutcome {
+                rust_entries_deleted: 0,
+                c_entries_deleted: 0,
+                dtlto_entries_deleted: 1,
+            }
+        );
+        assert!(!reopened.is_dtlto_digest_referenced("acme", "d4").unwrap());
+        assert!(reopened.is_dtlto_digest_referenced("globex", "d_g").unwrap());
     }
 }

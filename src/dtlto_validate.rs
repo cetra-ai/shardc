@@ -14,6 +14,7 @@ pub const MAX_DTLTO_ID_BYTES: usize = 128;
 pub const MAX_DTLTO_SINGLE_INPUT_BYTES: u64 = 512 * 1024 * 1024;
 pub const DTLTO_TASK_TIMEOUT_SECS: u64 = 300;
 pub const DTLTO_MAX_PEER_ATTEMPTS: u32 = 3; // attempt 1 (4 GiB) -> OOM retry 2 (8 GiB) -> OOM retry 3 (16 GiB)
+pub const DTLTO_OBJECT_CACHE_KEY_DOMAIN: &[u8] = b"shardc-dtlto-obj-v1\0";
 
 const MIN_DTLTO_LLVM_MAJOR: u32 = 22;
 const MAX_DTLTO_LLVM_MAJOR: u32 = 1000;
@@ -322,6 +323,61 @@ pub fn validate_dtlto_backend_task(task: &ThinLtoBackendTask) -> Result<Vec<Stri
     Ok(common_backend_args)
 }
 
+fn feed_len_prefixed_bytes(h: &mut blake3::Hasher, bytes: &[u8]) {
+    h.update(&(bytes.len() as u64).to_le_bytes());
+    h.update(bytes);
+}
+
+fn feed_len_prefixed_str(h: &mut blake3::Hasher, s: &str) {
+    feed_len_prefixed_bytes(h, s.as_bytes());
+}
+
+/// Computes the canonical, tenant-scoped Cloud ThinLTO Object Cache key for one backend job.
+///
+/// Keyed by `llvm_major` (NOT clang minor) so rolling AMI point-release upgrades retain cache hits.
+/// Rejects empty or `"public"` namespaces.
+pub fn compute_dtlto_object_cache_key(
+    namespace: &str,
+    llvm_major: u32,
+    target_triple: &str,
+    validated_common_args: &[String],
+    job: &crate::proto::ThinLtoJobSpec,
+) -> Result<String, String> {
+    if namespace.is_empty() || namespace == "public" {
+        return Err(format!(
+            "DTLTO object cache key requires a non-public tenant namespace, got {namespace:?}"
+        ));
+    }
+
+    let mut h = blake3::Hasher::new();
+    feed_len_prefixed_bytes(&mut h, DTLTO_OBJECT_CACHE_KEY_DOMAIN);
+    feed_len_prefixed_str(&mut h, namespace);
+    h.update(&llvm_major.to_le_bytes());
+    feed_len_prefixed_str(&mut h, target_triple);
+
+    h.update(&(validated_common_args.len() as u64).to_le_bytes());
+    for arg in validated_common_args {
+        feed_len_prefixed_str(&mut h, arg);
+    }
+
+    feed_len_prefixed_str(&mut h, &job.primary_bc_name);
+    feed_len_prefixed_str(&mut h, &job.primary_bc_digest);
+    feed_len_prefixed_str(&mut h, &job.index_bc_digest);
+
+    let sorted_imports: BTreeSet<(&str, &str)> = job
+        .imports
+        .iter()
+        .map(|imp| (imp.name.as_str(), imp.digest.as_str()))
+        .collect();
+    h.update(&(sorted_imports.len() as u64).to_le_bytes());
+    for (name, imp_digest) in sorted_imports {
+        feed_len_prefixed_str(&mut h, name);
+        feed_len_prefixed_str(&mut h, imp_digest);
+    }
+
+    Ok(h.finalize().to_hex().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,5 +584,143 @@ mod tests {
             min_memory_bytes: 0,
         };
         assert!(validate_dtlto_backend_task(&task).is_ok());
+    }
+
+    #[test]
+    fn compute_dtlto_object_cache_key_is_deterministic_order_invariant_and_tenant_scoped() {
+        let base_job = ThinLtoJobSpec {
+            job_index: 0,
+            primary_bc_name: "mod0.bc".to_string(),
+            primary_bc_digest: digest('a'),
+            index_bc_name: "mod0.thinlto.bc".to_string(),
+            index_bc_digest: digest('b'),
+            imports: vec![
+                ThinLtoImportInput {
+                    name: "imp_b.bc".to_string(),
+                    digest: digest('d'),
+                },
+                ThinLtoImportInput {
+                    name: "imp_a.bc".to_string(),
+                    digest: digest('c'),
+                },
+            ],
+        };
+        let args = vec![
+            "--target=x86_64-unknown-linux-gnu".to_string(),
+            "-O2".to_string(),
+        ];
+
+        let k_base = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &base_job,
+        )
+        .unwrap();
+        assert_eq!(k_base.len(), 64);
+        assert!(is_valid_blake3_hex(&k_base));
+
+        // Import order and duplicate imports must not change the key.
+        let mut reordered_job = base_job.clone();
+        reordered_job.imports.reverse();
+        reordered_job.imports.push(ThinLtoImportInput {
+            name: "imp_a.bc".to_string(),
+            digest: digest('c'),
+        });
+        reordered_job.job_index = 42;
+        reordered_job.index_bc_name = "renamed.thinlto.bc".to_string();
+        let k_reordered = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &reordered_job,
+        )
+        .unwrap();
+        assert_eq!(k_base, k_reordered);
+
+        // Tenant isolation: different namespace -> different key; empty/"public" rejected.
+        assert!(
+            compute_dtlto_object_cache_key("", 22, "x86_64-unknown-linux-gnu", &args, &base_job)
+                .is_err()
+        );
+        assert!(
+            compute_dtlto_object_cache_key(
+                "public",
+                22,
+                "x86_64-unknown-linux-gnu",
+                &args,
+                &base_job
+            )
+            .is_err()
+        );
+        let k_other_ns = compute_dtlto_object_cache_key(
+            "globex",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &base_job,
+        )
+        .unwrap();
+        assert_ne!(k_base, k_other_ns);
+
+        // Sensitive to llvm_major, target_triple, common_backend_args, primary_bc_digest, index_bc_digest.
+        let k_llvm23 = compute_dtlto_object_cache_key(
+            "acme",
+            23,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &base_job,
+        )
+        .unwrap();
+        assert_ne!(k_base, k_llvm23);
+
+        let k_aarch64 = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "aarch64-unknown-linux-gnu",
+            &args,
+            &base_job,
+        )
+        .unwrap();
+        assert_ne!(k_base, k_aarch64);
+
+        let k_o3 = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &[
+                "--target=x86_64-unknown-linux-gnu".to_string(),
+                "-O3".to_string(),
+            ],
+            &base_job,
+        )
+        .unwrap();
+        assert_ne!(k_base, k_o3);
+
+        let mut diff_primary = base_job.clone();
+        diff_primary.primary_bc_digest = digest('e');
+        let k_diff_primary = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &diff_primary,
+        )
+        .unwrap();
+        assert_ne!(k_base, k_diff_primary);
+
+        let mut diff_index = base_job;
+        diff_index.index_bc_digest = digest('f');
+        let k_diff_index = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &diff_index,
+        )
+        .unwrap();
+        assert_ne!(k_base, k_diff_index);
     }
 }

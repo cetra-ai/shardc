@@ -54,6 +54,8 @@ pub const DEFAULT_BITCODE_JOB_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 G
 pub const DEFAULT_DTLTO_JOB_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 pub const DEFAULT_COORDINATOR_DTLTO_TRANSIENT_CAS_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
 pub const DEFAULT_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER: usize = 4;
+pub const DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_ENTRIES_PER_TENANT: u64 = 20_000;
+pub const DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 pub const MIN_JOB_MEMORY_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
 pub const DEFAULT_JOBS_MEMORY_MAX_FRACTION: f64 = 0.85;
 pub const MIN_JOBS_MEMORY_MAX_FRACTION: f64 = 0.10;
@@ -330,6 +332,8 @@ pub struct CoordinatorConfig {
     pub min_client_version: Option<String>,
     pub dtlto_transient_cas_max_bytes: u64,
     pub dtlto_max_parked_leaders_per_worker: usize,
+    pub dtlto_cache_max_entries_per_tenant: u64,
+    pub dtlto_cache_max_bytes_per_tenant: u64,
 }
 
 impl Default for CoordinatorConfig {
@@ -399,6 +403,9 @@ impl Default for CoordinatorConfig {
             dtlto_transient_cas_max_bytes: DEFAULT_COORDINATOR_DTLTO_TRANSIENT_CAS_MAX_BYTES,
             dtlto_max_parked_leaders_per_worker:
                 DEFAULT_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER,
+            dtlto_cache_max_entries_per_tenant:
+                DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_ENTRIES_PER_TENANT,
+            dtlto_cache_max_bytes_per_tenant: DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT,
         }
     }
 }
@@ -1153,6 +1160,18 @@ impl Config {
         if let Some(val) = env("SHARDC_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER") {
             config.coordinator.dtlto_max_parked_leaders_per_worker = parse_env_int(
                 "SHARDC_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_DTLTO_CACHE_MAX_ENTRIES_PER_TENANT") {
+            config.coordinator.dtlto_cache_max_entries_per_tenant = parse_env_int(
+                "SHARDC_COORDINATOR_DTLTO_CACHE_MAX_ENTRIES_PER_TENANT",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT") {
+            config.coordinator.dtlto_cache_max_bytes_per_tenant = parse_env_int(
+                "SHARDC_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT",
                 &val,
             )?;
         }
@@ -6415,6 +6434,14 @@ allow_client_build_script_cache_writes = false
             4
         );
         assert_eq!(
+            default_cfg.coordinator.dtlto_cache_max_entries_per_tenant,
+            20_000
+        );
+        assert_eq!(
+            default_cfg.coordinator.dtlto_cache_max_bytes_per_tenant,
+            4 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
             default_cfg.coordinator_dtlto_transient_cas_dir(),
             default_cfg
                 .resolved_data_dir()
@@ -6429,6 +6456,10 @@ allow_client_build_script_cache_writes = false
                 Some("17179869184".to_string())
             }
             "SHARDC_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER" => Some("8".to_string()),
+            "SHARDC_COORDINATOR_DTLTO_CACHE_MAX_ENTRIES_PER_TENANT" => Some("5000".to_string()),
+            "SHARDC_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT" => {
+                Some("1073741824".to_string())
+            }
             _ => None,
         })
         .unwrap();
@@ -6438,6 +6469,14 @@ allow_client_build_script_cache_writes = false
             17_179_869_184
         );
         assert_eq!(overridden.coordinator.dtlto_max_parked_leaders_per_worker, 8);
+        assert_eq!(
+            overridden.coordinator.dtlto_cache_max_entries_per_tenant,
+            5_000
+        );
+        assert_eq!(
+            overridden.coordinator.dtlto_cache_max_bytes_per_tenant,
+            1_073_741_824
+        );
         assert_eq!(
             overridden.coordinator_dtlto_transient_cas_dir(),
             PathBuf::from("/tmp/shardc-dtlto-test/coordinator/dtlto-transient")
