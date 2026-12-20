@@ -2217,6 +2217,7 @@ mod tests {
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => (result, inline_outputs),
             other => panic!("expected Completed for real .rlib in bwrap, got {other:?}"),
         };
@@ -2777,6 +2778,7 @@ pub const DATA: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.t
                 ExecutionOutcome::Completed {
                     result,
                     inline_outputs,
+                    ..
                 } => (result, inline_outputs),
                 other => panic!("expected Completed for {real_path}, got {other:?}"),
             };
@@ -4033,6 +4035,7 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => (result, inline_outputs),
             other => panic!("expected Completed for {real_out_path}, got {other:?}"),
         };

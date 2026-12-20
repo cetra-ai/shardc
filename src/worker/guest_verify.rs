@@ -939,6 +939,8 @@ impl HostOutputBlobReceiver {
                                 embeds_canonical_out_path: false,
                             },
                             inline_outputs: Vec::new(),
+                            dtlto_fallback: false,
+                            dtlto_telemetry: None,
                         },
                         blobs_to_upload: Vec::new(),
                         _staging_guard: None,
@@ -1139,6 +1141,8 @@ impl HostOutputBlobReceiver {
                             embeds_canonical_out_path: path_leaks.embeds_out,
                         },
                         inline_outputs,
+                        dtlto_fallback: false,
+                        dtlto_telemetry: None,
                     },
                     blobs_to_upload,
                     _staging_guard: if needs_staging_guard {
@@ -1926,6 +1930,7 @@ mod tests {
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => {
                 assert!(result.embeds_canonical_src_path);
                 assert!(!result.embeds_canonical_out_path);

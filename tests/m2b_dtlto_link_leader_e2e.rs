@@ -2517,6 +2517,7 @@ fn main() {
                     bridge,
                     local_clang_bin: None,
                     work_dir: sandbox_root.path().join("work"),
+                    transparent_dtlto: false,
                 }),
                 real_ws_manifest_root: None,
             },
@@ -2529,6 +2530,7 @@ fn main() {
         ExecutionOutcome::Completed {
             result,
             inline_outputs,
+            ..
         } => {
             assert_eq!(
                 result.exit_code,
