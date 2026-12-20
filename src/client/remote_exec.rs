@@ -14,8 +14,9 @@ use crate::cas::{
 };
 use crate::client::classify::{SearchDir, lexical_normalize};
 use crate::client::collect::{
-    WorkspaceRootManifest, append_in_target_native_so_stubs_sync, attach_ws_manifest_entry,
-    discover_workspace_root_manifest, remove_ws_manifest_entry,
+    WorkspaceExtraFile, WorkspaceRootManifest, append_in_target_native_so_stubs_sync,
+    attach_ws_extra_entries, attach_ws_manifest_entry, discover_workspace_root_manifest,
+    remove_ws_extra_entries, remove_ws_manifest_entry,
 };
 use crate::client::daemon::{
     ClusterCapabilities, PipelinedMetadataDelivery, RemoteDaemonOutcome,
@@ -1772,6 +1773,7 @@ pub(crate) struct DirectManifestEnvCtx<'a> {
     pub(crate) forced_split_debuginfo: Option<&'static str>,
     pub(crate) clippy_env_options: Option<ClippyEnvOptions<'a>>,
     pub(crate) ws_manifest: Option<&'a WorkspaceRootManifest>,
+    pub(crate) ws_extra_files: &'a [WorkspaceExtraFile],
 }
 
 /// Returns `Some(real_ws_root_string)` iff `wm.host_path.parent()` is a valid strict
@@ -1883,6 +1885,7 @@ fn apply_direct_layout_and_env(
     preserve_out_dir_env_path: bool,
     has_workspace_layout_worker: bool,
     has_ws_manifest_worker: bool,
+    has_ws_extra_files_worker: bool,
     has_real_ws_manifest_worker: bool,
 ) {
     let ws_rel = if preserve_manifest_env_paths
@@ -1936,6 +1939,20 @@ fn apply_direct_layout_and_env(
         manifest_env_ctx.extra_dep_args,
         manifest_env_ctx.forced_split_debuginfo,
     );
+    let removed_ws_extra_bytes: u64 = manifest_env_ctx
+        .ws_extra_files
+        .iter()
+        .filter(|f| {
+            let canon = format!("{}{}", crate::action_key::WS_EXTRA_PREFIX, f.ws_rel_path);
+            req.input_manifest
+                .iter()
+                .any(|entry| entry.canonical_path == canon)
+        })
+        .map(|f| f.bytes.len() as u64)
+        .sum();
+    if remove_ws_extra_entries(&mut req.input_manifest) {
+        req.source_bytes = req.source_bytes.saturating_sub(removed_ws_extra_bytes);
+    }
     let want_canonical_ws = !preserve_manifest_env_paths
         && has_ws_manifest_worker
         && ws_rel
@@ -1987,6 +2004,34 @@ fn apply_direct_layout_and_env(
         }
         req.real_ws_manifest_root.clear();
         mapping.ws_manifest_host_path = None;
+    }
+    if !preserve_manifest_env_paths
+        && has_ws_extra_files_worker
+        && ws_rel.as_deref().is_some_and(|r| !r.is_empty())
+        && !manifest_env_ctx.ws_extra_files.is_empty()
+    {
+        let mut remaining_budget = config
+            .client
+            .max_source_bytes
+            .saturating_sub(req.source_bytes);
+        let mut fitting_count = 0usize;
+        let mut added_bytes = 0u64;
+        for f in manifest_env_ctx.ws_extra_files {
+            let len = f.bytes.len() as u64;
+            if len > remaining_budget {
+                break;
+            }
+            remaining_budget -= len;
+            added_bytes = added_bytes.saturating_add(len);
+            fitting_count += 1;
+        }
+        if fitting_count > 0 {
+            attach_ws_extra_entries(
+                &mut req.input_manifest,
+                &manifest_env_ctx.ws_extra_files[..fitting_count],
+            );
+            req.source_bytes = req.source_bytes.saturating_add(added_bytes);
+        }
     }
     mapping.canonical_manifest_dir = canon_mdir;
     mapping.canonical_ws_root = ws_rel.map(|_| lexical_normalize(cwd));
@@ -2137,6 +2182,7 @@ pub(crate) async fn try_remote_execute(
         preserve_out_dir_env_path,
         caps.has_workspace_layout_worker,
         caps.has_ws_manifest_worker,
+        caps.has_ws_extra_files_worker,
         caps.has_real_ws_manifest_worker,
     );
 
@@ -2378,6 +2424,7 @@ pub(crate) async fn try_remote_execute(
                                 preserve_out_dir_env_path,
                                 caps.has_workspace_layout_worker,
                                 caps.has_ws_manifest_worker,
+                                caps.has_ws_extra_files_worker,
                                 caps.has_real_ws_manifest_worker,
                             );
                             continue 'reactive;
@@ -2421,6 +2468,7 @@ pub(crate) async fn try_remote_execute(
                                 true,
                                 caps.has_workspace_layout_worker,
                                 caps.has_ws_manifest_worker,
+                                caps.has_ws_extra_files_worker,
                                 caps.has_real_ws_manifest_worker,
                             );
                             continue 'reactive;
@@ -2457,6 +2505,7 @@ pub(crate) async fn try_remote_execute(
                                 preserve_out_dir_env_path,
                                 caps.has_workspace_layout_worker,
                                 caps.has_ws_manifest_worker,
+                                caps.has_ws_extra_files_worker,
                                 caps.has_real_ws_manifest_worker,
                             );
                             continue 'reactive;
@@ -2478,6 +2527,18 @@ pub(crate) async fn try_remote_execute(
             && let Some(wm) = manifest_env_ctx.ws_manifest
         {
             blobs.insert(wm.digest.clone(), wm.bytes.clone());
+        }
+        if crate::action_key::request_has_ws_extra_files(&req) {
+            for f in manifest_env_ctx.ws_extra_files {
+                let canon = format!("{}{}", crate::action_key::WS_EXTRA_PREFIX, f.ws_rel_path);
+                if req
+                    .input_manifest
+                    .iter()
+                    .any(|entry| entry.canonical_path == canon)
+                {
+                    blobs.insert(f.digest.clone(), f.bytes.clone());
+                }
+            }
         }
 
         let mut all_digests: Vec<String> = Vec::with_capacity(blobs.len() + stub_input_paths.len());
@@ -2629,6 +2690,7 @@ pub(crate) async fn try_remote_execute(
                                             preserve_out_dir_env_path,
                                             caps.has_workspace_layout_worker,
                                             caps.has_ws_manifest_worker,
+                                            caps.has_ws_extra_files_worker,
                                             caps.has_real_ws_manifest_worker,
                                         );
                                         continue 'reactive;
@@ -2672,6 +2734,7 @@ pub(crate) async fn try_remote_execute(
                                             true,
                                             caps.has_workspace_layout_worker,
                                             caps.has_ws_manifest_worker,
+                                            caps.has_ws_extra_files_worker,
                                             caps.has_real_ws_manifest_worker,
                                         );
                                         continue 'reactive;
@@ -2708,6 +2771,7 @@ pub(crate) async fn try_remote_execute(
                                             preserve_out_dir_env_path,
                                             caps.has_workspace_layout_worker,
                                             caps.has_ws_manifest_worker,
+                                            caps.has_ws_extra_files_worker,
                                             caps.has_real_ws_manifest_worker,
                                         );
                                         continue 'reactive;

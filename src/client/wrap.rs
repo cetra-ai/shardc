@@ -21,9 +21,10 @@ use crate::client::classify::{
     strip_incremental_codegen_args,
 };
 use crate::client::collect::{
-    ClippyConfigSource, CollectOptions, WorkspaceRootManifest,
-    append_in_target_native_so_stubs_daemon, attach_ws_manifest_entry,
-    detect_is_workspace_crate, discover_clippy_config, discover_workspace_root_manifest,
+    ClippyConfigSource, CollectOptions, WorkspaceExtraFile, WorkspaceRootManifest,
+    append_in_target_native_so_stubs_daemon, attach_ws_extra_entries, attach_ws_manifest_entry,
+    detect_is_workspace_crate, discover_clippy_config, discover_workspace_extra_files,
+    discover_workspace_root_manifest, remove_ws_extra_entries,
     try_collect_cargo_inputs_with_daemon_options, try_collect_cargo_inputs_with_options,
 };
 #[cfg(unix)]
@@ -2885,6 +2886,7 @@ async fn run_wrap_traced(
         let mut fallback_reason: Option<String> = None;
         let mut current_env_ws_rel = initial_ws_rel;
         let mut cached_ws_manifest: Option<Option<WorkspaceRootManifest>> = None;
+        let mut cached_ws_extra_files: Option<Vec<WorkspaceExtraFile>> = None;
 
         for bundle_attempt in 0..2 {
             let use_bundles_this_attempt =
@@ -3018,6 +3020,7 @@ async fn run_wrap_traced(
             let mut ws_manifest_bytes_len: Option<u64> = None;
             let mut ws_manifest_host_path: Option<PathBuf> = None;
             let mut real_ws_manifest_root = String::new();
+            let mut ws_extra_bytes_len: u64 = 0;
             if preserve_manifest_env_paths {
                 crate::client::remote_exec::sync_preserved_real_ws_manifest(
                     &mut collected.input_manifest,
@@ -3062,6 +3065,50 @@ async fn run_wrap_traced(
                 }
                 ws_manifest_bytes_len = Some(wm.bytes.len() as u64);
                 ws_manifest_host_path = Some(wm.host_path.clone());
+            }
+            if !preserve_manifest_env_paths
+                && daemon_caps.is_some_and(|c| c.has_ws_extra_files_worker)
+                && let Some(rel) = ws_rel.as_deref().filter(|r| !r.is_empty())
+                && let Some(mdir) = manifest_dir
+            {
+                let cached = cached_ws_extra_files.get_or_insert_with(|| {
+                    discover_workspace_extra_files(
+                        mdir,
+                        cwd,
+                        rel,
+                        Some(&classified.input_rs_abs),
+                        config.client.max_source_bytes,
+                    )
+                });
+                let mut remaining_budget = config
+                    .client
+                    .max_source_bytes
+                    .saturating_sub(collected.source_bytes);
+                let mut selected_count = 0usize;
+                let mut added_bytes = 0u64;
+                for f in cached.iter() {
+                    let len = f.bytes.len() as u64;
+                    if len > remaining_budget {
+                        break;
+                    }
+                    remaining_budget -= len;
+                    added_bytes = added_bytes.saturating_add(len);
+                    selected_count += 1;
+                }
+                if selected_count > 0 {
+                    let selected = &cached[..selected_count];
+                    for f in selected {
+                        collected
+                            .blob_paths
+                            .insert(f.digest.clone(), f.host_path.clone());
+                    }
+                    collected.source_bytes = collected.source_bytes.saturating_add(added_bytes);
+                    ws_extra_bytes_len = added_bytes;
+                    attach_ws_extra_entries(&mut collected.input_manifest, selected);
+                    if let Some(t) = trace.as_mut() {
+                        t.set_input_files(collected.input_manifest.len() as u32);
+                    }
+                }
             }
 
             let remap_args = portable_canonical_remap_args(
@@ -3866,6 +3913,14 @@ async fn run_wrap_traced(
                             );
                             mapping.canonical_manifest_dir = None;
                             mapping.canonical_ws_root = None;
+                            if remove_ws_extra_entries(&mut req.input_manifest) {
+                                req.source_bytes =
+                                    req.source_bytes.saturating_sub(ws_extra_bytes_len);
+                                ws_extra_bytes_len = 0;
+                                if let Some(t) = trace.as_mut() {
+                                    t.set_input_files(req.input_manifest.len() as u32);
+                                }
+                            }
                             crate::client::remote_exec::sync_preserved_real_ws_manifest(
                                 &mut req.input_manifest,
                                 &mut req.source_bytes,
@@ -4069,6 +4124,14 @@ async fn run_wrap_traced(
                             );
                             mapping.canonical_manifest_dir = None;
                             mapping.canonical_ws_root = None;
+                            if remove_ws_extra_entries(&mut req.input_manifest) {
+                                req.source_bytes =
+                                    req.source_bytes.saturating_sub(ws_extra_bytes_len);
+                                ws_extra_bytes_len = 0;
+                                if let Some(t) = trace.as_mut() {
+                                    t.set_input_files(req.input_manifest.len() as u32);
+                                }
+                            }
                             crate::client::remote_exec::sync_preserved_real_ws_manifest(
                                 &mut req.input_manifest,
                                 &mut req.source_bytes,
@@ -4441,6 +4504,31 @@ async fn run_wrap_traced(
     } else {
         None
     };
+    let direct_ws_rel = if is_workspace_crate && !classified.has_user_src_remap {
+        workspace_relative_subdir(
+            manifest_dir,
+            classified.input_rs_is_relative,
+            &collected.client_src_root,
+            cwd,
+        )
+    } else {
+        None
+    };
+    let ws_extra_files = if is_workspace_crate
+        && !classified.has_user_src_remap
+        && let Some(rel) = direct_ws_rel.as_deref().filter(|r| !r.is_empty())
+        && let Some(mdir) = manifest_dir
+    {
+        discover_workspace_extra_files(
+            mdir,
+            cwd,
+            rel,
+            Some(&classified.input_rs_abs),
+            config.client.max_source_bytes,
+        )
+    } else {
+        Vec::new()
+    };
     let mut mapping = PathMapping {
         src_root: collected.client_src_root,
         out_dir_root: out_dir_env_norm.clone(),
@@ -4473,6 +4561,7 @@ async fn run_wrap_traced(
         forced_split_debuginfo,
         clippy_env_options,
         ws_manifest: ws_manifest.as_ref(),
+        ws_extra_files: &ws_extra_files,
     };
 
     match try_remote_execute(
@@ -12468,6 +12557,7 @@ mod tests {
             has_out_dir_mount_worker: false,
             has_workspace_layout_worker: false,
             has_ws_manifest_worker: false,
+            has_ws_extra_files_worker: false,
             has_real_ws_manifest_worker: false,
             has_self_contained_linking_worker: false,
             has_clippy_worker: false,

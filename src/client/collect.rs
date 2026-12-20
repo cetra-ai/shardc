@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
@@ -340,6 +340,208 @@ pub(crate) fn attach_ws_manifest_entry(
 
 pub(crate) fn remove_ws_manifest_entry(input_manifest: &mut Vec<InputFile>) {
     input_manifest.retain(|f| f.canonical_path != crate::action_key::WS_MANIFEST_CANONICAL_PATH);
+}
+
+/// A validated workspace-ancestor file ready to attach as `ws_extra/<ws_rel_path>`.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkspaceExtraFile {
+    /// Relative path from workspace root (e.g. `"README.md"` or `"docs/spec.txt"`).
+    pub ws_rel_path: String,
+    pub host_path: PathBuf,
+    pub digest: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Discovers regular files outside `manifest_dir` but strictly inside `ws_root`
+/// referenced via `..` in `include_str!`/`include_bytes!`/`include!` macros inside
+/// `manifest_dir`.
+///
+/// Security & correctness invariants:
+/// - Returns empty if `ws_rel.is_empty()`.
+/// - Resolves each literal against `cand.rs_file.parent()` using `lexical_normalize`.
+/// - Skips paths that stay inside `manifest_dir` (already collected under `src/`) or
+///   escape outside `ws_root` (both lexically AND via `fs::canonicalize` containment
+///   check against `fs::canonicalize(ws_root)`, preventing symlink escape).
+/// - Skips paths inside `.git/` or `target/` components, symlinks pointing outside
+///   `ws_root`, non-regular files, and any path where
+///   `!is_valid_ws_extra_canonical_path(&format!("ws_extra/{rel}"))` or
+///   `ws_extra_rel_conflicts_with_ws_rel(&rel, ws_rel)`.
+/// - Deduplicates by `ws_rel_path` (sorted), rejects any file/dir prefix collision,
+///   caps count at `MAX_WS_EXTRA_FILES`, and stops adding files that would exceed
+///   `max_total_bytes` (remaining source budget).
+pub(crate) fn discover_workspace_extra_files(
+    manifest_dir: &Path,
+    ws_root: &Path,
+    ws_rel: &str,
+    input_rs: Option<&Path>,
+    max_total_bytes: u64,
+) -> Vec<WorkspaceExtraFile> {
+    if ws_rel.is_empty() {
+        return Vec::new();
+    }
+
+    let ws_root_norm = lexical_normalize(ws_root);
+    let mdir_norm = lexical_normalize(&ws_root_norm.join(manifest_dir));
+    let input_rs_norm = input_rs.map(|p| lexical_normalize(&ws_root_norm.join(p)));
+    let Ok(ws_root_canon) = fs::canonicalize(&ws_root_norm) else {
+        return Vec::new();
+    };
+
+    let candidates =
+        crate::client::env::scan_crate_rs_for_parent_includes(&mdir_norm, input_rs_norm.as_deref());
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let mut deduped: BTreeMap<String, (PathBuf, u64)> = BTreeMap::new();
+    for cand in candidates {
+        if Path::new(&cand.literal).is_absolute() || cand.literal.starts_with('/') {
+            continue;
+        }
+        let rs_abs = lexical_normalize(&ws_root_norm.join(&cand.rs_file));
+        let Some(rs_parent) = rs_abs.parent() else {
+            continue;
+        };
+        let resolved = lexical_normalize(&rs_parent.join(&cand.literal));
+        if resolved.starts_with(&mdir_norm) {
+            continue;
+        }
+        let Ok(rel_path) = resolved.strip_prefix(&ws_root_norm) else {
+            continue;
+        };
+
+        let mut segments: Vec<&str> = Vec::new();
+        let mut bad_component = false;
+        for comp in rel_path.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    let Some(s) = seg.to_str() else {
+                        bad_component = true;
+                        break;
+                    };
+                    if s == ".git" || s == "target" {
+                        bad_component = true;
+                        break;
+                    }
+                    segments.push(s);
+                }
+                _ => {
+                    bad_component = true;
+                    break;
+                }
+            }
+        }
+        if bad_component || segments.is_empty() {
+            continue;
+        }
+        let ws_rel_path = segments.join("/");
+
+        let Ok(resolved_canon) = fs::canonicalize(&resolved) else {
+            continue;
+        };
+        let Ok(canon_rel) = resolved_canon.strip_prefix(&ws_root_canon) else {
+            continue;
+        };
+        if canon_rel
+            .components()
+            .any(|c| matches!(c, Component::Normal(s) if s == ".git" || s == "target"))
+        {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&resolved_canon) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+
+        let canonical_path = format!("{}{ws_rel_path}", crate::action_key::WS_EXTRA_PREFIX);
+        if !crate::action_key::is_valid_ws_extra_canonical_path(&canonical_path)
+            || crate::action_key::ws_extra_rel_conflicts_with_ws_rel(&ws_rel_path, ws_rel)
+        {
+            continue;
+        }
+
+        deduped
+            .entry(ws_rel_path)
+            .or_insert((resolved_canon, meta.len()));
+    }
+
+    let mut out = Vec::new();
+    let mut seen_rels: HashSet<String> = HashSet::new();
+    let mut ancestor_dirs: HashSet<String> = HashSet::new();
+    let mut total_bytes: u64 = 0;
+
+    for (ws_rel_path, (resolved_canon, meta_len)) in deduped {
+        if out.len() >= crate::action_key::MAX_WS_EXTRA_FILES {
+            break;
+        }
+        if ancestor_dirs.contains(&ws_rel_path) {
+            continue;
+        }
+        let mut has_prefix_collision = false;
+        for (idx, _) in ws_rel_path.match_indices('/') {
+            if seen_rels.contains(&ws_rel_path[..idx]) {
+                has_prefix_collision = true;
+                break;
+            }
+        }
+        if has_prefix_collision {
+            continue;
+        }
+
+        let remaining_budget = max_total_bytes.saturating_sub(total_bytes);
+        if meta_len > remaining_budget {
+            break;
+        }
+        let Ok(bytes) = fs::read(&resolved_canon) else {
+            continue;
+        };
+        if bytes.len() as u64 > remaining_budget {
+            break;
+        }
+
+        for (idx, _) in ws_rel_path.match_indices('/') {
+            ancestor_dirs.insert(ws_rel_path[..idx].to_string());
+        }
+        seen_rels.insert(ws_rel_path.clone());
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        out.push(WorkspaceExtraFile {
+            ws_rel_path,
+            host_path: resolved_canon,
+            digest,
+            bytes,
+        });
+    }
+
+    out
+}
+
+pub(crate) fn attach_ws_extra_entries(
+    input_manifest: &mut Vec<InputFile>,
+    ws_extras: &[WorkspaceExtraFile],
+) {
+    remove_ws_extra_entries(input_manifest);
+    for f in ws_extras {
+        input_manifest.push(InputFile {
+            canonical_path: format!("{}{}", crate::action_key::WS_EXTRA_PREFIX, f.ws_rel_path),
+            digest: f.digest.clone(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            symlink_target: String::new(),
+        });
+    }
+    input_manifest.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
+}
+
+pub(crate) fn remove_ws_extra_entries(input_manifest: &mut Vec<InputFile>) -> bool {
+    let before = input_manifest.len();
+    input_manifest.retain(|f| {
+        f.canonical_path != "ws_extra"
+            && !f.canonical_path.starts_with(crate::action_key::WS_EXTRA_PREFIX)
+    });
+    input_manifest.len() != before
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4040,6 +4242,133 @@ exclude = ["crates"]
         let member_len = fs::metadata(member.join("Cargo.toml")).unwrap().len();
         assert!(member_len < ws_toml.len() as u64);
         assert!(discover_workspace_root_manifest(&member, &ws, member_len).is_none());
+    }
+
+    #[test]
+    fn discover_workspace_extra_files_resolves_and_enforces_containment_and_caps() {
+        let tmp = TempDir::new().unwrap();
+        let outside = tmp.path().join("outside_secret.txt");
+        fs::write(&outside, b"top-secret").unwrap();
+
+        let ws = tmp.path().join("ws");
+        let member = ws.join("src/cmd");
+        let bin_dir = member.join("src/bin");
+        let docs_dir = ws.join("docs");
+        let git_dir = ws.join(".git");
+        let target_dir = ws.join("target");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&docs_dir).unwrap();
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"src/cmd\"]\n").unwrap();
+        fs::write(ws.join("README.md"), b"hello-readme").unwrap();
+        fs::write(docs_dir.join("spec.txt"), b"spec-body").unwrap();
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(target_dir.join("foo"), b"target-bytes").unwrap();
+        fs::write(member.join("inside.txt"), b"inside-member").unwrap();
+
+        // Symlinks for escape and .git/target leak tests.
+        std::os::unix::fs::symlink(&outside, docs_dir.join("escape.txt")).unwrap();
+        std::os::unix::fs::symlink(git_dir.join("HEAD"), docs_dir.join("git_link.txt")).unwrap();
+        std::os::unix::fs::symlink(target_dir.join("foo"), docs_dir.join("target_link.txt"))
+            .unwrap();
+
+        let greptime_rs = bin_dir.join("greptime.rs");
+        let abs_readme_literal = format!("{}/a/../README.md", ws.display());
+        let escape_outside_literal = "../../../../../outside_secret.txt";
+        fs::write(
+            &greptime_rs,
+            format!(
+                r#"
+#![doc = include_str!("../../../../README.md")]
+const SPEC: &[u8] = include_bytes!("../../../../docs/spec.txt");
+const ABS: &str = include_str!("{abs_readme_literal}");
+const INSIDE: &str = include_str!("../../inside.txt");
+const ESCAPE_LEX: &str = include_str!("{escape_outside_literal}");
+const ESCAPE_SYM: &str = include_str!("../../../../docs/escape.txt");
+const GIT_LINK: &str = include_str!("../../../../docs/git_link.txt");
+const TARGET_LINK: &str = include_str!("../../../../docs/target_link.txt");
+const GIT_DIR: &str = include_str!("../../../../.git/HEAD");
+const TARGET_DIR: &str = include_str!("../../../../target/foo");
+const ROOT_TOML: &str = include_str!("../../../../Cargo.toml");
+const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
+"#,
+            ),
+        )
+        .unwrap();
+
+        // 1. Discovers README.md and docs/spec.txt with absolute and relative manifest_dir.
+        let found_abs = discover_workspace_extra_files(
+            &member,
+            &ws,
+            "src/cmd",
+            Some(&greptime_rs),
+            1024 * 1024,
+        );
+        let rels_abs: Vec<&str> = found_abs.iter().map(|f| f.ws_rel_path.as_str()).collect();
+        assert_eq!(rels_abs, vec!["README.md", "docs/spec.txt"]);
+
+        let found_rel = discover_workspace_extra_files(
+            Path::new("src/cmd"),
+            &ws,
+            "src/cmd",
+            Some(Path::new("src/cmd/src/bin/greptime.rs")),
+            1024 * 1024,
+        );
+        let rels_rel: Vec<&str> = found_rel.iter().map(|f| f.ws_rel_path.as_str()).collect();
+        assert_eq!(rels_rel, vec!["README.md", "docs/spec.txt"]);
+
+        // Empty ws_rel returns empty.
+        assert!(
+            discover_workspace_extra_files(&ws, &ws, "", Some(&greptime_rs), 1024 * 1024)
+                .is_empty()
+        );
+
+        // File colliding with ws_rel (e.g. ws_rel = "docs" excludes "docs/spec.txt").
+        assert_eq!(
+            discover_workspace_extra_files(&member, &ws, "docs", Some(&greptime_rs), 1024 * 1024)
+                .iter()
+                .map(|f| f.ws_rel_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["README.md"]
+        );
+
+        // 2. Budget enforcement: "README.md" (12 bytes) + "docs/spec.txt" (9 bytes) -> budget 15 keeps only README.md.
+        let found_budget =
+            discover_workspace_extra_files(&member, &ws, "src/cmd", Some(&greptime_rs), 15);
+        assert_eq!(
+            found_budget
+                .iter()
+                .map(|f| f.ws_rel_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["README.md"]
+        );
+
+        // 3. MAX_WS_EXTRA_FILES cap.
+        let cap_ws = tmp.path().join("cap_ws");
+        let cap_member = cap_ws.join("crates/m");
+        let cap_src = cap_member.join("src");
+        let cap_shared = cap_ws.join("shared");
+        fs::create_dir_all(&cap_src).unwrap();
+        fs::create_dir_all(&cap_shared).unwrap();
+        let mut cap_code = String::new();
+        for idx in 0..(crate::action_key::MAX_WS_EXTRA_FILES + 5) {
+            let name = format!("f{idx:03}.txt");
+            fs::write(cap_shared.join(&name), b"x").unwrap();
+            cap_code.push_str(&format!(
+                "const C{idx}: &str = include_str!(\"../../../shared/{name}\");\n"
+            ));
+        }
+        let cap_lib = cap_src.join("lib.rs");
+        fs::write(&cap_lib, cap_code).unwrap();
+        let found_capped = discover_workspace_extra_files(
+            &cap_member,
+            &cap_ws,
+            "crates/m",
+            Some(&cap_lib),
+            1024 * 1024,
+        );
+        assert_eq!(found_capped.len(), crate::action_key::MAX_WS_EXTRA_FILES);
     }
 
     #[test]

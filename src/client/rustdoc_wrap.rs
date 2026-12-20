@@ -17,9 +17,10 @@ use crate::client::classify::{
     strip_indices_and_remap, take_eq_or_next,
 };
 use crate::client::collect::{
-    CollectOptions, WorkspaceRootManifest, append_in_target_native_so_stubs_daemon,
-    attach_ws_manifest_entry, detect_is_workspace_crate, discover_workspace_root_manifest,
-    try_collect_cargo_inputs_with_daemon_options,
+    CollectOptions, WorkspaceExtraFile, WorkspaceRootManifest,
+    append_in_target_native_so_stubs_daemon, attach_ws_extra_entries, attach_ws_manifest_entry,
+    detect_is_workspace_crate, discover_workspace_extra_files, discover_workspace_root_manifest,
+    remove_ws_extra_entries, try_collect_cargo_inputs_with_daemon_options,
 };
 use crate::client::daemon::{DaemonClient, RemoteDaemonOutcome};
 use crate::client::dag::DagStore;
@@ -1989,6 +1990,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             && real_manifest_and_out_dir_mounts_overlap(manifest_dir, out_dir_env));
     let daemon_has_ws_layout_worker = caps.is_some_and(|c| c.has_workspace_layout_worker);
     let daemon_has_ws_manifest_worker = caps.is_some_and(|c| c.has_ws_manifest_worker);
+    let daemon_has_ws_extra_files_worker = caps.is_some_and(|c| c.has_ws_extra_files_worker);
     let daemon_has_real_ws_manifest_worker = caps.is_some_and(|c| c.has_real_ws_manifest_worker);
 
     let temp_root = tempfile::Builder::new()
@@ -2018,6 +2020,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
 
     let mut fallback_reason = String::from("daemon_execute_error");
     let mut cached_ws_manifest: Option<Option<WorkspaceRootManifest>> = None;
+    let mut cached_ws_extra_files: Option<Vec<WorkspaceExtraFile>> = None;
 
     'bundle: for bundle_attempt in 0..2 {
         let use_bundles_this_attempt =
@@ -2095,6 +2098,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         let mut ws_manifest_bytes_len: Option<u64> = None;
         let mut ws_manifest_host_path: Option<PathBuf> = None;
         let mut real_ws_manifest_root = String::new();
+        let mut ws_extra_bytes_len: u64 = 0;
         if preserve_manifest_env_paths {
             sync_preserved_real_ws_manifest(
                 &mut collected.input_manifest,
@@ -2139,6 +2143,50 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             }
             ws_manifest_bytes_len = Some(wm.bytes.len() as u64);
             ws_manifest_host_path = Some(wm.host_path.clone());
+        }
+        if !preserve_manifest_env_paths
+            && daemon_has_ws_extra_files_worker
+            && let Some(rel) = ws_rel.as_deref().filter(|r| !r.is_empty())
+            && let Some(mdir) = manifest_dir
+        {
+            let cached = cached_ws_extra_files.get_or_insert_with(|| {
+                discover_workspace_extra_files(
+                    mdir,
+                    cwd,
+                    rel,
+                    Some(&remote.input_rs_abs),
+                    config.client.max_source_bytes,
+                )
+            });
+            let mut remaining_budget = config
+                .client
+                .max_source_bytes
+                .saturating_sub(collected.source_bytes);
+            let mut selected_count = 0usize;
+            let mut added_bytes = 0u64;
+            for f in cached.iter() {
+                let len = f.bytes.len() as u64;
+                if len > remaining_budget {
+                    break;
+                }
+                remaining_budget -= len;
+                added_bytes = added_bytes.saturating_add(len);
+                selected_count += 1;
+            }
+            if selected_count > 0 {
+                let selected = &cached[..selected_count];
+                for f in selected {
+                    collected
+                        .blob_paths
+                        .insert(f.digest.clone(), f.host_path.clone());
+                }
+                collected.source_bytes = collected.source_bytes.saturating_add(added_bytes);
+                ws_extra_bytes_len = added_bytes;
+                attach_ws_extra_entries(&mut collected.input_manifest, selected);
+                if let Some(t) = trace.as_mut() {
+                    t.set_input_files(collected.input_manifest.len() as u32);
+                }
+            }
         }
 
         let canon_mdir = canonical_manifest_dir_for_ws_rel(ws_rel.as_deref());
@@ -2626,6 +2674,14 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                             );
                             mapping.canonical_manifest_dir = None;
                             mapping.canonical_ws_root = None;
+                            if remove_ws_extra_entries(&mut req.input_manifest) {
+                                req.source_bytes =
+                                    req.source_bytes.saturating_sub(ws_extra_bytes_len);
+                                ws_extra_bytes_len = 0;
+                                if let Some(t) = trace.as_mut() {
+                                    t.set_input_files(req.input_manifest.len() as u32);
+                                }
+                            }
                             sync_preserved_real_ws_manifest(
                                 &mut req.input_manifest,
                                 &mut req.source_bytes,

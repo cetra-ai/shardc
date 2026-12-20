@@ -1087,6 +1087,8 @@ pub enum DaemonResponse {
         #[serde(default)]
         has_ws_manifest_worker: bool,
         #[serde(default)]
+        has_ws_extra_files_worker: bool,
+        #[serde(default)]
         has_real_ws_manifest_worker: bool,
         #[serde(default)]
         has_self_contained_linking_worker: bool,
@@ -1748,6 +1750,7 @@ pub struct ClusterCapabilities {
     pub has_out_dir_mount_worker: bool,
     pub has_workspace_layout_worker: bool,
     pub has_ws_manifest_worker: bool,
+    pub has_ws_extra_files_worker: bool,
     pub has_real_ws_manifest_worker: bool,
     pub has_self_contained_linking_worker: bool,
     pub has_clippy_worker: bool,
@@ -1806,6 +1809,10 @@ impl ClusterCapabilities {
             .workers
             .iter()
             .any(|w| w.supports_ws_manifest && w.supports_workspace_layout);
+        let has_ws_extra_files_worker = status
+            .workers
+            .iter()
+            .any(|w| w.supports_ws_extra_files && w.supports_workspace_layout);
         let has_real_ws_manifest_worker = status
             .workers
             .iter()
@@ -1837,6 +1844,7 @@ impl ClusterCapabilities {
             has_out_dir_mount_worker,
             has_workspace_layout_worker,
             has_ws_manifest_worker,
+            has_ws_extra_files_worker,
             has_real_ws_manifest_worker,
             has_self_contained_linking_worker,
             has_clippy_worker,
@@ -1974,6 +1982,7 @@ impl ClusterHostSnapshot {
         let requires_real_ws_manifest = crate::action_key::request_requires_real_ws_manifest(req);
         let requires_ws_manifest =
             crate::action_key::request_has_ws_manifest(req) && !requires_real_ws_manifest;
+        let requires_ws_extra_files = crate::action_key::request_has_ws_extra_files(req);
         let require_cranelift = crate::action_key::request_requires_cranelift(req);
         let require_clippy = crate::action_key::request_requires_clippy(req);
         let require_rustdoc = crate::action_key::request_requires_rustdoc(req);
@@ -2004,6 +2013,9 @@ impl ClusterHostSnapshot {
                     return false;
                 }
                 if requires_ws_manifest && !w.supports_ws_manifest {
+                    return false;
+                }
+                if requires_ws_extra_files && !w.supports_ws_extra_files {
                     return false;
                 }
                 if requires_real_ws_manifest && !w.supports_real_ws_manifest {
@@ -7450,6 +7462,7 @@ async fn handle_connection_with_guard(
                     has_out_dir_mount_worker: caps.has_out_dir_mount_worker,
                     has_workspace_layout_worker: caps.has_workspace_layout_worker,
                     has_ws_manifest_worker: caps.has_ws_manifest_worker,
+                    has_ws_extra_files_worker: caps.has_ws_extra_files_worker,
                     has_real_ws_manifest_worker: caps.has_real_ws_manifest_worker,
                     has_self_contained_linking_worker: caps.has_self_contained_linking_worker,
                     has_clippy_worker: caps.has_clippy_worker,
@@ -18121,6 +18134,7 @@ impl DaemonClient {
                 has_out_dir_mount_worker,
                 has_workspace_layout_worker,
                 has_ws_manifest_worker,
+                has_ws_extra_files_worker,
                 has_real_ws_manifest_worker,
                 has_self_contained_linking_worker,
                 has_clippy_worker,
@@ -18143,6 +18157,7 @@ impl DaemonClient {
                     has_out_dir_mount_worker,
                     has_workspace_layout_worker,
                     has_ws_manifest_worker,
+                    has_ws_extra_files_worker,
                     has_real_ws_manifest_worker,
                     has_self_contained_linking_worker,
                     has_clippy_worker,
@@ -23419,6 +23434,7 @@ esac
                 has_out_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
                 has_ws_manifest_worker: false,
+                has_ws_extra_files_worker: false,
                 has_real_ws_manifest_worker: false,
                 has_self_contained_linking_worker: false,
                 has_clippy_worker: false,
@@ -23452,6 +23468,7 @@ esac
                 has_out_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
                 has_ws_manifest_worker: false,
+                has_ws_extra_files_worker: false,
                 has_real_ws_manifest_worker: false,
                 has_self_contained_linking_worker: false,
                 has_clippy_worker: false,
@@ -26504,6 +26521,7 @@ esac
                 has_out_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
                 has_ws_manifest_worker: false,
+                has_ws_extra_files_worker: false,
                 has_real_ws_manifest_worker: false,
                 has_self_contained_linking_worker: false,
                 has_clippy_worker: false,
@@ -26632,6 +26650,7 @@ esac
                 has_out_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
                 has_ws_manifest_worker: false,
+                has_ws_extra_files_worker: false,
                 has_real_ws_manifest_worker: false,
                 has_self_contained_linking_worker: false,
                 has_clippy_worker: false,
@@ -26776,6 +26795,7 @@ esac
                 has_out_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
                 has_ws_manifest_worker: false,
+                has_ws_extra_files_worker: false,
                 has_real_ws_manifest_worker: false,
                 has_self_contained_linking_worker: false,
                 has_clippy_worker: false,
@@ -26806,6 +26826,7 @@ esac
                 has_out_dir_mount_worker: false,
                 has_workspace_layout_worker: false,
                 has_ws_manifest_worker: false,
+                has_ws_extra_files_worker: false,
                 has_real_ws_manifest_worker: false,
                 has_self_contained_linking_worker: false,
                 has_clippy_worker: false,
@@ -36502,6 +36523,115 @@ esac
         );
         assert_eq!(
             snap_mixed.best_eligible_worker_speed(&ws_manifest_req, None, false),
+            Some(2.5)
+        );
+    }
+
+    #[test]
+    fn cluster_capabilities_and_best_speed_respect_supports_ws_extra_files() {
+        use crate::proto::{EnvVar, InputFile, InputKind, ToolchainInfo, WorkerSummary};
+
+        let base_req = make_client_test_request("1.101.0-nightly", false);
+        let tc = ToolchainInfo {
+            rustc_release: base_req.rustc_release.clone(),
+            commit_hash: base_req.rustc_commit_hash.clone(),
+            commit_date: base_req.rustc_commit_date.clone(),
+            host_triple: base_req.host_triple.clone(),
+            llvm_version: base_req.llvm_version.clone(),
+            target_triples: vec![base_req.target_triple.clone()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
+            clippy_supported: false,
+            rustdoc_supported: false,
+        };
+        let make_worker =
+            |id: &str, speed: f64, supports_workspace_layout: bool, supports_ws_extra_files: bool| {
+                WorkerSummary {
+                    worker_id: id.to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    active_jobs: 0,
+                    toolchains: vec![tc.clone()],
+                    glibc_version: None,
+                    speed_score: speed,
+                    auto_install_toolchains: false,
+                    last_heartbeat_ms_ago: 0,
+                    rtt_ms: 1.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: false,
+                    supports_manifest_dir_mount: false,
+                    supports_out_dir_mount: false,
+                    supports_workspace_layout,
+                    supports_ws_manifest: false,
+                    supports_real_ws_manifest: false,
+                    supports_self_contained_linking: false,
+                    supports_ws_extra_files,
+                    clang: None,
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
+                    sandbox_mode: String::new(),
+                }
+            };
+
+        // Worker with supports_ws_extra_files=true and supports_workspace_layout=false must NOT set has_ws_extra_files_worker.
+        let unlayouted_status = ClusterStatus {
+            workers: vec![make_worker("w-fast-no-layout", 12.0, false, true)],
+            ..Default::default()
+        };
+        assert!(
+            !ClusterCapabilities::from_status(&unlayouted_status).has_ws_extra_files_worker
+        );
+
+        let no_extra_status = ClusterStatus {
+            workers: vec![make_worker("w-fast-no-extra", 12.0, true, false)],
+            ..Default::default()
+        };
+        assert!(
+            !ClusterCapabilities::from_status(&no_extra_status).has_ws_extra_files_worker
+        );
+
+        let mixed_status = ClusterStatus {
+            workers: vec![
+                make_worker("w-fast-no-extra", 12.0, true, false),
+                make_worker("w-slow-ws-extra", 2.5, true, true),
+            ],
+            ..Default::default()
+        };
+        assert!(ClusterCapabilities::from_status(&mixed_status).has_ws_extra_files_worker);
+
+        let snap_no_extra = ClusterHostSnapshot::from_status(&no_extra_status);
+        let snap_mixed = ClusterHostSnapshot::from_status(&mixed_status);
+
+        let mut plain_ws_req = base_req.clone();
+        plain_ws_req.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/ws/crates/demo".to_string(),
+        }];
+        assert_eq!(
+            snap_mixed.best_eligible_worker_speed(&plain_ws_req, None, false),
+            Some(12.0)
+        );
+
+        let mut ws_extra_req = plain_ws_req;
+        ws_extra_req.input_manifest = vec![InputFile {
+            canonical_path: "ws_extra/README.md".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: "b".repeat(64),
+            symlink_target: String::new(),
+        }];
+        assert_eq!(
+            snap_no_extra.best_eligible_worker_speed(&ws_extra_req, None, false),
+            None
+        );
+        assert_eq!(
+            snap_mixed.best_eligible_worker_speed(&ws_extra_req, None, false),
             Some(2.5)
         );
     }

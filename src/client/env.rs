@@ -541,6 +541,36 @@ fn match_env_macro_delimiter(bytes: &[u8], idx: usize) -> Option<usize> {
     }
 }
 
+fn match_include_macro_delimiter(bytes: &[u8], idx: usize) -> Option<usize> {
+    let rest = &bytes[idx..];
+    let name_len = if rest.starts_with(b"include_bytes") {
+        13
+    } else if rest.starts_with(b"include_str") {
+        11
+    } else if rest.starts_with(b"include") {
+        7
+    } else {
+        return None;
+    };
+
+    let mut j = idx + name_len;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'!') {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if matches!(bytes.get(j), Some(b'(' | b'[' | b'{')) {
+        Some(j)
+    } else {
+        None
+    }
+}
+
 /// Attempts to skip a Rust comment, character literal, raw string literal, or
 /// normal string literal starting at `i`, returning `Some(next_i)`. For a `'`
 /// that begins a lifetime rather than a char literal, returns `Some(i + 1)`.
@@ -967,6 +997,190 @@ fn scan_crate_rs_for_env_with_limits(
         },
         truncated,
     }
+}
+
+/// A raw relative path literal extracted from `include_str!("...")`,
+/// `include_bytes!("...")`, or `include!("...")` in a `.rs` file inside a crate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CrateIncludeLiteral {
+    pub rs_file: PathBuf,
+    pub literal: String,
+}
+
+fn scan_rs_bytes_for_parent_includes(bytes: &[u8], out: &mut Vec<String>) {
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(next_i) = try_skip_rust_non_code(bytes, i) {
+            i = next_i;
+            continue;
+        }
+
+        if bytes[i] == b'i'
+            && is_ident_boundary(bytes, i)
+            && let Some(delim_idx) = match_include_macro_delimiter(bytes, i)
+        {
+            let expected_close = match bytes[delim_idx] {
+                b'(' => b')',
+                b'[' => b']',
+                b'{' => b'}',
+                _ => unreachable!(),
+            };
+            let mut arg_start = delim_idx + 1;
+            while arg_start < bytes.len() && bytes[arg_start].is_ascii_whitespace() {
+                arg_start += 1;
+            }
+            if let Some((lit, consumed)) = try_parse_rust_string_literal(&bytes[arg_start..]) {
+                let mut close_idx = arg_start + consumed;
+                while close_idx < bytes.len() && bytes[close_idx].is_ascii_whitespace() {
+                    close_idx += 1;
+                }
+                if bytes.get(close_idx) == Some(&b',') {
+                    close_idx += 1;
+                    while close_idx < bytes.len() && bytes[close_idx].is_ascii_whitespace() {
+                        close_idx += 1;
+                    }
+                }
+                if bytes.get(close_idx) == Some(&expected_close) {
+                    if lit.contains("..") {
+                        out.push(lit);
+                    }
+                    i = close_idx + 1;
+                } else {
+                    i = arg_start + consumed;
+                }
+            } else {
+                i = delim_idx + 1;
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+}
+
+struct RsParentIncludeScanState {
+    files_scanned: usize,
+    bytes_scanned: usize,
+    max_files: usize,
+    max_bytes: usize,
+    seen_files: HashSet<PathBuf>,
+    seen_literals: HashSet<(PathBuf, String)>,
+    results: Vec<CrateIncludeLiteral>,
+}
+
+impl RsParentIncludeScanState {
+    fn cap_reached(&self) -> bool {
+        self.files_scanned >= self.max_files || self.bytes_scanned >= self.max_bytes
+    }
+
+    fn scan_file(&mut self, path: &Path) {
+        if self.cap_reached() {
+            return;
+        }
+        let norm = lexical_normalize(path);
+        let dedup_key = fs::canonicalize(&norm).unwrap_or_else(|_| norm.clone());
+        if !self.seen_files.insert(dedup_key) {
+            return;
+        }
+        let Ok(file) = fs::File::open(path) else {
+            return;
+        };
+        let remaining = self.max_bytes.saturating_sub(self.bytes_scanned);
+        if remaining == 0 {
+            return;
+        }
+        let mut buf = Vec::new();
+        if file
+            .take((remaining as u64).saturating_add(1))
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return;
+        }
+        if buf.len() > remaining {
+            buf.truncate(remaining);
+        }
+        self.files_scanned += 1;
+        self.bytes_scanned += buf.len();
+        let mut literals = Vec::new();
+        scan_rs_bytes_for_parent_includes(&buf, &mut literals);
+        for literal in literals {
+            if self.seen_literals.insert((norm.clone(), literal.clone())) {
+                self.results.push(CrateIncludeLiteral {
+                    rs_file: norm.clone(),
+                    literal,
+                });
+            }
+        }
+    }
+
+    fn scan_rs_dir(&mut self, dir: &Path) {
+        if self.cap_reached() {
+            return;
+        }
+        let Ok(read_dir) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<fs::DirEntry> = read_dir.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            if self.cap_reached() {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if ft.is_dir() {
+                let name = entry.file_name();
+                if name == "target" || name == ".git" {
+                    continue;
+                }
+                self.scan_rs_dir(&path);
+            } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                self.scan_file(&path);
+            }
+        }
+    }
+}
+
+/// Scans `.rs` files in `manifest_dir` (and `input_rs` if provided) using the same
+/// comment/string/char-literal-aware Rust lexer and bounded file/byte limits as
+/// `scan_crate_rs_for_env`, returning deduplicated `(rs_file, literal)` pairs for
+/// `include_str!`, `include_bytes!`, and `include!` macros whose string literal
+/// argument contains `".."`.
+pub(crate) fn scan_crate_rs_for_parent_includes(
+    manifest_dir: &Path,
+    input_rs: Option<&Path>,
+) -> Vec<CrateIncludeLiteral> {
+    scan_crate_rs_for_parent_includes_with_limits(
+        manifest_dir,
+        input_rs,
+        MAX_ENV_SCAN_FILES,
+        MAX_ENV_SCAN_BYTES,
+    )
+}
+
+fn scan_crate_rs_for_parent_includes_with_limits(
+    manifest_dir: &Path,
+    input_rs: Option<&Path>,
+    max_files: usize,
+    max_bytes: usize,
+) -> Vec<CrateIncludeLiteral> {
+    let mut state = RsParentIncludeScanState {
+        files_scanned: 0,
+        bytes_scanned: 0,
+        max_files,
+        max_bytes,
+        seen_files: HashSet::new(),
+        seen_literals: HashSet::new(),
+        results: Vec::new(),
+    };
+    if let Some(rs_path) = input_rs {
+        state.scan_file(rs_path);
+    }
+    state.scan_rs_dir(manifest_dir);
+    state.results
 }
 
 /// Scans a crate's `.rs` source files (reusing `scan_crate_rs_for_env`) to detect whether
@@ -3835,5 +4049,83 @@ pub fn dummy() {}
             vec!["MY_BUILD_VAR"]
         );
         assert!(res_no_auto.blocked_secret_keys.is_empty());
+    }
+
+    #[test]
+    fn scan_crate_rs_for_parent_includes_handles_doc_attr_raw_strings_comments_and_skips_local() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mdir = tmp.path().join("crate");
+        let bin_dir = mdir.join("src/bin");
+        let sub_dir = mdir.join("src");
+        let target_dir = mdir.join("target");
+        let git_dir = mdir.join(".git");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&git_dir).unwrap();
+
+        let main_rs = bin_dir.join("greptime.rs");
+        fs::write(
+            &main_rs,
+            r####"
+#![doc = include_str!("../../../../README.md")]
+const A: &str = include_str!("../../a.md",);
+const B: &[u8] = std::include_bytes!(r"../../assets/x.bin");
+core::include!("../shared.rs");
+const LOCAL: &str = include_str!("local.txt");
+const DYNAMIC: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../x"));
+const EXTRA_ARG: &str = include_str!("../../ignored_extra.md", extra);
+// include_str!("../../ignored_line_comment.md");
+/* include_str!("../../ignored_block_comment.md"); */
+const IN_STR: &str = "include_str!(\"../../ignored_in_string.md\")";
+const UNRELATED: &str = my_include_str!("../../ignored_macro.md");
+"####,
+        )
+        .unwrap();
+
+        // Duplicate inclusion inside another file and target/.git files that must be skipped.
+        let lib_rs = sub_dir.join("lib.rs");
+        fs::write(&lib_rs, r#"const L: &str = include_str!("../shared2.md");"#).unwrap();
+        fs::write(
+            target_dir.join("gen.rs"),
+            r#"const T: &str = include_str!("../../from_target.md");"#,
+        )
+        .unwrap();
+        fs::write(
+            git_dir.join("hook.rs"),
+            r#"const G: &str = include_str!("../../from_git.md");"#,
+        )
+        .unwrap();
+
+        let found = scan_crate_rs_for_parent_includes(&mdir, Some(&main_rs));
+        assert_eq!(
+            found,
+            vec![
+                CrateIncludeLiteral {
+                    rs_file: main_rs.clone(),
+                    literal: "../../../../README.md".to_string(),
+                },
+                CrateIncludeLiteral {
+                    rs_file: main_rs.clone(),
+                    literal: "../../a.md".to_string(),
+                },
+                CrateIncludeLiteral {
+                    rs_file: main_rs.clone(),
+                    literal: "../../assets/x.bin".to_string(),
+                },
+                CrateIncludeLiteral {
+                    rs_file: main_rs.clone(),
+                    literal: "../shared.rs".to_string(),
+                },
+                CrateIncludeLiteral {
+                    rs_file: lib_rs.clone(),
+                    literal: "../shared2.md".to_string(),
+                },
+            ]
+        );
+
+        // Even with max_files = 1, input_rs is scanned first and not scanned twice.
+        let capped = scan_crate_rs_for_parent_includes_with_limits(&mdir, Some(&main_rs), 1, 1024 * 1024);
+        assert_eq!(capped.len(), 4);
+        assert!(capped.iter().all(|c| c.rs_file == main_rs));
     }
 }
