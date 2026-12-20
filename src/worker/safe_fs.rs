@@ -411,6 +411,106 @@ mod imp {
         remove_entry_at(parent_fd.as_raw_fd(), &leaf_c, 0)
     }
 
+    pub(super) fn write_confined_regular_file_atomic(
+        root_dir: &Path,
+        parts: &[&OsStr],
+        bytes: &[u8],
+        mode: u32,
+    ) -> io::Result<()> {
+        use std::io::Write as _;
+
+        let (leaf, parents) = parts
+            .split_last()
+            .expect("validated rel_path has >= 1 component");
+        let dir_fd = open_confined_dir_nofollow(root_dir, parents)?;
+        let dir_raw = dir_fd.as_raw_fd();
+        let leaf_c = os_str_to_cstr(leaf)?;
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        loop {
+            let rc = unsafe {
+                libc::fstatat(
+                    dir_raw,
+                    leaf_c.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc == 0 {
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "target is not a regular file",
+                    ));
+                }
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                break;
+            }
+            return Err(err);
+        }
+
+        let seq = super::HARDLINK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".tmp.write.{}.{}", std::process::id(), seq);
+        let tmp_c = CString::new(tmp_name).expect("ascii tmp name has no NUL");
+        let tmp_fd = open_with_retry(|| unsafe {
+            libc::openat(
+                dir_raw,
+                tmp_c.as_ptr(),
+                libc::O_CREAT
+                    | libc::O_EXCL
+                    | libc::O_WRONLY
+                    | libc::O_NOFOLLOW
+                    | libc::O_CLOEXEC,
+                mode as libc::c_uint,
+            )
+        })?;
+
+        let mut tmp_file = File::from(tmp_fd);
+        let write_res = tmp_file.write_all(bytes);
+        drop(tmp_file);
+        if let Err(err) = write_res {
+            unsafe {
+                libc::unlinkat(dir_raw, tmp_c.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+
+        if unsafe { libc::renameat(dir_raw, tmp_c.as_ptr(), dir_raw, leaf_c.as_ptr()) } != 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                libc::unlinkat(dir_raw, tmp_c.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn unlink_confined_file(root_dir: &Path, parts: &[&OsStr]) -> io::Result<()> {
+        let (leaf, parents) = parts
+            .split_last()
+            .expect("validated rel_path has >= 1 component");
+        let parent_fd = match open_confined_dir_nofollow(root_dir, parents) {
+            Ok(fd) => fd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let leaf_c = os_str_to_cstr(leaf)?;
+        if unsafe { libc::unlinkat(parent_fd.as_raw_fd(), leaf_c.as_ptr(), 0) } != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOENT) {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn connect_confined_unix_stream(
         root_dir: &Path,
         rel_path: &Path,
@@ -533,6 +633,25 @@ mod imp {
             "remove_dir_all_confined is only supported on Unix",
         ))
     }
+
+    pub(super) fn write_confined_regular_file_atomic(
+        _root_dir: &Path,
+        _parts: &[&OsStr],
+        _bytes: &[u8],
+        _mode: u32,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "write_confined_regular_file_atomic is only supported on Unix",
+        ))
+    }
+
+    pub(super) fn unlink_confined_file(_root_dir: &Path, _parts: &[&OsStr]) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unlink_confined_file is only supported on Unix",
+        ))
+    }
 }
 
 /// Opens `rel_path` strictly beneath `root_dir` as a directory fd using
@@ -584,6 +703,28 @@ pub fn hardlink_confined_regular_file(
 pub fn remove_dir_all_confined(root_dir: &Path, rel_path: &Path) -> io::Result<()> {
     let parts = validate_rel_components(rel_path)?;
     imp::remove_dir_all_confined(root_dir, &parts)
+}
+
+/// Atomically writes `bytes` to a regular file at `rel_path` strictly beneath `root_dir`,
+/// requiring the parent directory to already exist (`open_confined_dir_nofollow`), rejecting
+/// pre-existing symlinks or non-regular targets (`fstatat(AT_SYMLINK_NOFOLLOW)`), writing to a
+/// unique `O_CREAT | O_EXCL | O_NOFOLLOW` sibling temp file with `mode`, and replacing via
+/// `renameat`.
+pub fn write_confined_regular_file_atomic(
+    root_dir: &Path,
+    rel_path: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> io::Result<()> {
+    let parts = validate_rel_components(rel_path)?;
+    imp::write_confined_regular_file_atomic(root_dir, &parts, bytes, mode)
+}
+
+/// Symlink-safely unlinks a non-directory entry at `rel_path` strictly beneath `root_dir`,
+/// treating missing parent directories (`NotFound`) and missing targets (`ENOENT`) as `Ok(())`.
+pub fn unlink_confined_file(root_dir: &Path, rel_path: &Path) -> io::Result<()> {
+    let parts = validate_rel_components(rel_path)?;
+    imp::unlink_confined_file(root_dir, &parts)
 }
 
 /// Race-free, symlink-proof Unix Domain Socket connect strictly beneath `root_dir`.
@@ -989,5 +1130,126 @@ mod tests {
         assert!(!dst_dir.join("single.txt").exists());
         assert!(!dst_dir.join("single_sym").exists());
         assert_eq!(std::fs::read(&canary).unwrap(), b"keep-me");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_confined_regular_file_atomic_and_unlink_reject_symlinks_and_traversal() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::Builder::new()
+            .prefix("sfs-atomic-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+
+        let outside = tempfile::Builder::new()
+            .prefix("sfs-atomic-out-")
+            .tempdir_in("/tmp")
+            .expect("outside tempdir");
+        let outside_canary = outside.path().join("canary.txt");
+        std::fs::write(&outside_canary, b"untouched").unwrap();
+
+        // 1. Atomic create & regular-file overwrite
+        write_confined_regular_file_atomic(root, Path::new("sub/out.o"), b"v1-bytes", 0o644)
+            .expect("atomic create");
+        assert_eq!(std::fs::read(root.join("sub/out.o")).unwrap(), b"v1-bytes");
+        let mode = std::fs::symlink_metadata(root.join("sub/out.o"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_ne!(mode & 0o400, 0);
+
+        write_confined_regular_file_atomic(root, Path::new("sub/out.o"), b"v2-longer", 0o644)
+            .expect("atomic overwrite");
+        assert_eq!(std::fs::read(root.join("sub/out.o")).unwrap(), b"v2-longer");
+
+        // 2. Missing parent directory fails with ENOENT (NotFound)
+        let missing_parent = write_confined_regular_file_atomic(
+            root,
+            Path::new("missing_dir/out.o"),
+            b"abc",
+            0o644,
+        )
+        .expect_err("missing parent must fail");
+        assert_eq!(missing_parent.kind(), io::ErrorKind::NotFound);
+
+        // 3. Pre-existing symlink target is rejected with InvalidInput (never clobbers outside file)
+        symlink(&outside_canary, root.join("sub/sym_target")).unwrap();
+        let sym_target_err = write_confined_regular_file_atomic(
+            root,
+            Path::new("sub/sym_target"),
+            b"pwned",
+            0o644,
+        )
+        .expect_err("symlink target must be rejected");
+        assert_eq!(sym_target_err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&outside_canary).unwrap(), b"untouched");
+
+        // Pre-existing directory target is also rejected with InvalidInput
+        std::fs::create_dir_all(root.join("sub/existing_dir")).unwrap();
+        let dir_target_err = write_confined_regular_file_atomic(
+            root,
+            Path::new("sub/existing_dir"),
+            b"pwned",
+            0o644,
+        )
+        .expect_err("directory target must be rejected");
+        assert_eq!(dir_target_err.kind(), io::ErrorKind::InvalidInput);
+
+        // 4. Symlink parent directory is rejected with ENOTDIR (Linux) or ELOOP (BSD/macOS)
+        symlink(outside.path(), root.join("sym_parent")).unwrap();
+        let sym_parent_err = write_confined_regular_file_atomic(
+            root,
+            Path::new("sym_parent/escape.o"),
+            b"pwned",
+            0o644,
+        )
+        .expect_err("symlink parent must be rejected");
+        assert!(
+            matches!(
+                sym_parent_err.raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::ENOTDIR)
+            ),
+            "unexpected errno: {sym_parent_err:?}"
+        );
+        assert!(!outside.path().join("escape.o").exists());
+
+        // 5. Traversal / non-normal paths rejected for both write and unlink
+        for bad in ["", ".", "..", "sub/../sub/out.o", "/tmp/abs.o", "./sub/out.o"] {
+            assert_eq!(
+                write_confined_regular_file_atomic(root, Path::new(bad), b"x", 0o644)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                unlink_confined_file(root, Path::new(bad))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+
+        // 6. unlink_confined_file removes existing file and is idempotent on missing file / missing parent
+        unlink_confined_file(root, Path::new("sub/out.o")).expect("unlink existing");
+        assert!(!root.join("sub/out.o").exists());
+        unlink_confined_file(root, Path::new("sub/out.o")).expect("unlink missing file -> Ok");
+        unlink_confined_file(root, Path::new("no_such_parent/file.o"))
+            .expect("unlink missing parent -> Ok");
+
+        // Unlinking through a symlink parent is still rejected with ENOTDIR (Linux) or ELOOP
+        let unlink_sym_parent = unlink_confined_file(root, Path::new("sym_parent/canary.txt"))
+            .expect_err("unlink via symlink parent must fail");
+        assert!(
+            matches!(
+                unlink_sym_parent.raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::ENOTDIR)
+            ),
+            "unexpected errno: {unlink_sym_parent:?}"
+        );
+        assert_eq!(std::fs::read(&outside_canary).unwrap(), b"untouched");
     }
 }

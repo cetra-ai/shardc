@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read as _, SeekFrom, Write as _};
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -40,8 +40,6 @@ use crate::worker::toolchain::{is_darwin_target, is_windows_msvc_target};
 
 const MAX_OUTPUT_REL_PATH_BYTES: usize = 4096;
 const MACHO_HEADER_64_BYTES: usize = 32;
-const MAX_RLIB_AR_MEMBERS: usize = 65_536;
-const MAX_GNU_LONG_NAMES_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Fatal violation across the untrusted-guest boundary; callers MUST hard-teardown the microVM.
 #[derive(Debug, thiserror::Error)]
@@ -1547,255 +1545,31 @@ pub fn verify_rlib_has_no_bitcode_members<R: std::io::Read + std::io::Seek>(
     total_len: u64,
     rel_path: &str,
 ) -> Result<(), GuestProtocolViolation> {
-    if total_len < 8 {
-        return Err(GuestProtocolViolation::Policy(format!(
-            "bitcode shard .rlib {rel_path:?} truncated ({total_len} < 8 bytes)"
-        )));
-    }
-    reader.seek(SeekFrom::Start(0)).map_err(|e| {
-        GuestProtocolViolation::Policy(format!("failed seeking .rlib {rel_path:?}: {e}"))
-    })?;
-    let mut magic = [0u8; 8];
-    reader.read_exact(&mut magic).map_err(|e| {
-        GuestProtocolViolation::Policy(format!("failed reading .rlib magic in {rel_path:?}: {e}"))
-    })?;
-    if &magic == b"!<thin>\n" {
-        return Err(GuestProtocolViolation::Policy(format!(
-            "thin archive not allowed for bitcode shard .rlib {rel_path:?}"
-        )));
-    }
-    if &magic != b"!<arch>\n" {
-        return Err(GuestProtocolViolation::Policy(format!(
-            "invalid ar archive magic in bitcode shard .rlib {rel_path:?}"
-        )));
-    }
+    use crate::worker::rlib_unpack::{ArScanError, scan_ar_members};
 
-    let mut offset: u64 = 8;
-    let mut member_count: usize = 0;
-    let mut gnu_long_names: Vec<u8> = Vec::new();
-    let mut saw_gnu_long_names = false;
-    let mut is_coff_longnames = false;
-
-    while offset < total_len {
-        if member_count >= MAX_RLIB_AR_MEMBERS {
-            return Err(GuestProtocolViolation::Policy(format!(
-                "bitcode shard .rlib {rel_path:?} exceeded max {MAX_RLIB_AR_MEMBERS} members"
-            )));
-        }
-        member_count += 1;
-
-        let Some(body_start) = offset.checked_add(60).filter(|&end| end <= total_len) else {
-            return Err(GuestProtocolViolation::Policy(format!(
-                "truncated ar member header in .rlib {rel_path:?} at offset {offset}"
-            )));
-        };
-        reader.seek(SeekFrom::Start(offset)).map_err(|e| {
-            GuestProtocolViolation::Policy(format!("failed seeking .rlib {rel_path:?}: {e}"))
-        })?;
-        let mut header = [0u8; 60];
-        reader.read_exact(&mut header).map_err(|e| {
-            GuestProtocolViolation::Policy(format!(
-                "failed reading ar member header in .rlib {rel_path:?}: {e}"
-            ))
-        })?;
-        if &header[58..60] != b"`\n" {
-            return Err(GuestProtocolViolation::Policy(format!(
-                "invalid ar member trailer in .rlib {rel_path:?} at offset {offset}"
-            )));
-        }
-
-        let size_str = std::str::from_utf8(&header[48..58])
-            .map_err(|e| {
-                GuestProtocolViolation::Policy(format!(
-                    "non-UTF8 ar member size in .rlib {rel_path:?}: {e}"
-                ))
-            })?
-            .trim();
-        let member_size: u64 = size_str.parse().map_err(|e| {
-            GuestProtocolViolation::Policy(format!(
-                "invalid ar member size {size_str:?} in .rlib {rel_path:?}: {e}"
-            ))
-        })?;
-        let Some(body_end) = body_start
-            .checked_add(member_size)
-            .filter(|&end| end <= total_len)
-        else {
-            return Err(GuestProtocolViolation::Policy(format!(
-                "ar member size {member_size} exceeds .rlib {rel_path:?} total length {total_len}"
-            )));
-        };
-        let next_offset = if (member_size & 1) == 1 && body_end < total_len {
-            body_end.checked_add(1).ok_or_else(|| {
-                GuestProtocolViolation::Policy("ar member offset overflow".to_string())
-            })?
-        } else {
-            body_end
-        };
-
-        let raw_name = std::str::from_utf8(&header[0..16])
-            .map_err(|e| {
-                GuestProtocolViolation::Policy(format!(
-                    "non-UTF8 ar member name in .rlib {rel_path:?}: {e}"
-                ))
-            })?
-            .trim_end_matches(' ');
-
-        let (name, payload_start, payload_len) = if raw_name == "/" || raw_name == "/SYM64/" {
-            offset = next_offset;
-            continue;
-        } else if raw_name == "//" {
-            if saw_gnu_long_names {
-                return Err(GuestProtocolViolation::Policy(format!(
-                    "duplicate GNU long-name table in .rlib {rel_path:?}"
-                )));
-            }
-            if member_size > MAX_GNU_LONG_NAMES_BYTES {
-                return Err(GuestProtocolViolation::Policy(format!(
-                    "GNU long-name table size {member_size} exceeds max {MAX_GNU_LONG_NAMES_BYTES} in .rlib {rel_path:?}"
-                )));
-            }
-            gnu_long_names = vec![0u8; member_size as usize];
-            reader.seek(SeekFrom::Start(body_start)).map_err(|e| {
-                GuestProtocolViolation::Policy(format!("failed seeking .rlib {rel_path:?}: {e}"))
-            })?;
-            reader.read_exact(&mut gnu_long_names).map_err(|e| {
-                GuestProtocolViolation::Policy(format!(
-                    "failed reading GNU long-name table in .rlib {rel_path:?}: {e}"
-                ))
-            })?;
-            let coff_table_body = gnu_long_names
-                .strip_suffix(b"\n")
-                .unwrap_or(&gnu_long_names);
-            is_coff_longnames = coff_table_body.ends_with(b"\0") && !coff_table_body.contains(&b'\n');
-            saw_gnu_long_names = true;
-            offset = next_offset;
-            continue;
-        } else if let Some(off_str) = raw_name.strip_prefix('/') {
-            let name_off: usize = off_str.parse().map_err(|e| {
-                GuestProtocolViolation::Policy(format!(
-                    "invalid GNU long-name offset {off_str:?} in .rlib {rel_path:?}: {e}"
-                ))
-            })?;
-            let slice = gnu_long_names.get(name_off..).ok_or_else(|| {
-                GuestProtocolViolation::Policy(format!(
-                    "GNU long-name offset {name_off} out of bounds in .rlib {rel_path:?}"
-                ))
-            })?;
-
-            let name_bytes = if is_coff_longnames {
-                let nul_pos = slice.iter().position(|&b| b == 0).ok_or_else(|| {
-                    GuestProtocolViolation::Policy(format!(
-                        "unterminated COFF long member name at offset {name_off} in .rlib {rel_path:?}"
-                    ))
-                })?;
-                let bytes = &slice[..nul_pos];
-                if bytes.is_empty() {
-                    return Err(GuestProtocolViolation::Policy(format!(
-                        "empty COFF long member name at offset {name_off} in .rlib {rel_path:?}"
-                    )));
-                }
-                if bytes.contains(&b'/') || bytes.contains(&b'\\') {
-                    return Err(GuestProtocolViolation::Policy(format!(
-                        "path separator in COFF long member name at offset {name_off} in .rlib {rel_path:?}"
-                    )));
-                }
-                bytes
-            } else {
-                let nl_pos = slice.iter().position(|&b| b == b'\n').ok_or_else(|| {
-                    GuestProtocolViolation::Policy(format!(
-                        "unterminated GNU long member name at offset {name_off} in .rlib {rel_path:?}"
-                    ))
-                })?;
-                let mut bytes = &slice[..nl_pos];
-                if let Some(stripped) = bytes.strip_suffix(b"/") {
-                    bytes = stripped;
-                }
-                if bytes.contains(&0) {
-                    return Err(GuestProtocolViolation::Policy(format!(
-                        "embedded NUL byte in GNU long member name in .rlib {rel_path:?}"
-                    )));
-                }
-                bytes
-            };
-            let name = std::str::from_utf8(name_bytes)
-                .map_err(|e| {
-                    GuestProtocolViolation::Policy(format!(
-                        "non-UTF8 long member name in .rlib {rel_path:?}: {e}"
-                    ))
-                })?
-                .to_string();
-            (name, body_start, member_size)
-        } else if let Some(len_str) = raw_name.strip_prefix("#1/") {
-            let name_len: u64 = len_str.parse().map_err(|e| {
-                GuestProtocolViolation::Policy(format!(
-                    "invalid BSD long-name length {len_str:?} in .rlib {rel_path:?}: {e}"
-                ))
-            })?;
-            let max_name_len = (MAX_OUTPUT_REL_PATH_BYTES as u64).min(member_size);
-            if name_len > max_name_len {
-                return Err(GuestProtocolViolation::Policy(format!(
-                    "BSD long-name length {name_len} exceeds max {max_name_len} in .rlib {rel_path:?}"
-                )));
-            }
-            let mut name_buf = vec![0u8; name_len as usize];
-            reader.seek(SeekFrom::Start(body_start)).map_err(|e| {
-                GuestProtocolViolation::Policy(format!("failed seeking .rlib {rel_path:?}: {e}"))
-            })?;
-            reader.read_exact(&mut name_buf).map_err(|e| {
-                GuestProtocolViolation::Policy(format!(
-                    "failed reading BSD long member name in .rlib {rel_path:?}: {e}"
-                ))
-            })?;
-            let name_raw = std::str::from_utf8(&name_buf).map_err(|e| {
-                GuestProtocolViolation::Policy(format!(
-                    "non-UTF8 BSD long member name in .rlib {rel_path:?}: {e}"
-                ))
-            })?;
-            let trimmed = name_raw.trim_end_matches('\0');
-            if trimmed.contains('\0') {
-                return Err(GuestProtocolViolation::Policy(format!(
-                    "interior NUL byte in BSD long member name in .rlib {rel_path:?}"
-                )));
-            }
-            let payload_start = body_start.checked_add(name_len).ok_or_else(|| {
-                GuestProtocolViolation::Policy("BSD ar payload offset overflow".to_string())
-            })?;
-            (trimmed.to_string(), payload_start, member_size - name_len)
-        } else {
-            if raw_name.contains('\0') {
-                return Err(GuestProtocolViolation::Policy(format!(
-                    "NUL byte in ar member name {raw_name:?} in .rlib {rel_path:?}"
-                )));
-            }
-            (
-                raw_name.trim_end_matches('/').to_string(),
-                body_start,
-                member_size,
-            )
-        };
-
-        if name.ends_with(".rcgu.o") {
-            let is_bc = is_llvm_bitcode_reader(reader, payload_start, payload_len).map_err(|e| {
-                GuestProtocolViolation::Policy(format!(
-                    "failed reading .rlib {rel_path:?} member {name:?}: {e}"
-                ))
-            })?;
+    scan_ar_members(reader, total_len, |r, member| {
+        if member.name.ends_with(".rcgu.o") {
+            let is_bc = is_llvm_bitcode_reader(r, member.payload_offset, member.payload_len)?;
             if is_bc {
-                return Err(GuestProtocolViolation::Policy(format!(
-                    "bitcode shard .rlib {rel_path:?} contains uncompiled LLVM bitcode member {name:?}"
+                return Err(ArScanError::InvalidFormat(format!(
+                    "bitcode shard .rlib {rel_path:?} contains uncompiled LLVM bitcode member {:?}",
+                    member.name
                 )));
             }
         }
-
-        offset = next_offset;
-    }
-
-    if offset != total_len {
-        return Err(GuestProtocolViolation::Policy(format!(
-            "bitcode shard .rlib {rel_path:?} has trailing bytes ({offset} != {total_len})"
-        )));
-    }
-    Ok(())
+        Ok(())
+    })
+    .map_err(|err| match err {
+        ArScanError::ThinArchive => GuestProtocolViolation::Policy(format!(
+            "thin archive not allowed for bitcode shard .rlib {rel_path:?}"
+        )),
+        ArScanError::InvalidFormat(msg) => {
+            GuestProtocolViolation::Policy(format!("{msg} in .rlib {rel_path:?}"))
+        }
+        ArScanError::Io(e) => GuestProtocolViolation::Policy(format!(
+            "failed reading .rlib {rel_path:?}: {e}"
+        )),
+    })
 }
 
 /// Host-side verifier for an untrusted guest's `RunBitcodeCguJob` response.
