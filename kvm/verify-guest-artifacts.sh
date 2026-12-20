@@ -268,6 +268,17 @@ for key in ("clang_version", "lld_version", "dsymutil_version", "llvm_ar_version
     major = int(ver.split(".", 1)[0])
     assert major >= 19, f"expected {key} >= 19, got {ver!r}"
 
+clang_major = int(str(m.get("clang_version", "")).split(".", 1)[0])
+lld_major = int(str(m.get("lld_version", "")).split(".", 1)[0])
+assert clang_major == lld_major and clang_major < 22, (
+    f"unexpected default clang/lld drift: clang={m.get('clang_version')!r}, lld={m.get('lld_version')!r}"
+)
+
+clang_22_v = str(m.get("clang_22_version", ""))
+assert clang_22_v.startswith("22."), f"expected clang_22_version 22.x, got {clang_22_v!r}"
+clang_23_v = str(m.get("clang_23_version", ""))
+assert clang_23_v.startswith("23."), f"expected clang_23_version 23.x, got {clang_23_v!r}"
+
 for key in ("gcc_version", "bwrap_version", "shardc_sha256"):
     assert str(m.get(key, "")).strip(), f"missing {key} in manifest"
 
@@ -290,7 +301,7 @@ clang_v = m["clang_version"]
 lld_v = m["lld_version"]
 gcc_v = m["gcc_version"]
 bwrap_v = m["bwrap_version"]
-print(f"OK: manifest verified (glibc={glibc}, clang={clang_v}, lld={lld_v}, gcc={gcc_v}, bwrap={bwrap_v})")
+print(f"OK: manifest verified (glibc={glibc}, clang={clang_v}, clang22={clang_22_v}, clang23={clang_23_v}, lld={lld_v}, gcc={gcc_v}, bwrap={bwrap_v})")
 PY
 
         fsck.erofs "${ROOTFS}"
@@ -303,6 +314,10 @@ PY
             /usr/bin/bwrap
             /usr/bin/gcc
             /usr/bin/clang
+            /usr/bin/clang-22
+            /usr/bin/clang-23
+            /usr/lib/llvm-22/bin/clang
+            /usr/lib/llvm-23/bin/clang
             /usr/bin/ld.lld
             /usr/bin/ld64.lld
             /usr/bin/lld-link

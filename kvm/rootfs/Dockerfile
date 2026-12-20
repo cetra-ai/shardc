@@ -18,11 +18,15 @@ RUN apt-get update \
     && curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/keyrings/llvm-snapshot.asc \
     && chmod 0644 /etc/apt/keyrings/llvm-snapshot.asc \
     && echo "deb [signed-by=/etc/apt/keyrings/llvm-snapshot.asc] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-${LLVM_VERSION} main" > /etc/apt/sources.list.d/llvm.list \
+    && echo "deb [signed-by=/etc/apt/keyrings/llvm-snapshot.asc] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-22 main" >> /etc/apt/sources.list.d/llvm.list \
+    && echo "deb [signed-by=/etc/apt/keyrings/llvm-snapshot.asc] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-23 main" >> /etc/apt/sources.list.d/llvm.list \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
         "clang-${LLVM_VERSION}" \
         "lld-${LLVM_VERSION}" \
         "llvm-${LLVM_VERSION}" \
+        clang-22 \
+        clang-23 \
     && ln -sf "clang-${LLVM_VERSION}" /usr/bin/clang \
     && ln -sf "clang++-${LLVM_VERSION}" /usr/bin/clang++ \
     && ln -sf "ld.lld-${LLVM_VERSION}" /usr/bin/ld.lld \
@@ -31,6 +35,8 @@ RUN apt-get update \
     && ln -sf "dsymutil-${LLVM_VERSION}" /usr/bin/dsymutil \
     && ln -sf "llvm-ar-${LLVM_VERSION}" /usr/bin/llvm-ar \
     && /usr/bin/clang --version \
+    && /usr/bin/clang-22 --version \
+    && /usr/bin/clang-23 --version \
     && /usr/bin/clang++ --version \
     && /usr/bin/ld.lld --version \
     && /usr/bin/ld64.lld --version \
@@ -53,6 +59,8 @@ RUN apt-get update \
         printf 'glibc=%s\n' "$(ldd --version | head -n1)"; \
         printf 'gcc=%s\n' "$(/usr/bin/gcc --version | head -n1)"; \
         printf 'clang=%s\n' "$(/usr/bin/clang --version | head -n1)"; \
+        printf 'clang_22=%s\n' "$(/usr/bin/clang-22 --version | head -n1)"; \
+        printf 'clang_23=%s\n' "$(/usr/bin/clang-23 --version | head -n1)"; \
         printf 'lld=%s\n' "$(/usr/bin/ld.lld --version | head -n1)"; \
         printf 'dsymutil=%s\n' "$(/usr/bin/dsymutil --version | head -n1)"; \
         printf 'llvm_ar=%s\n' "$(/usr/bin/llvm-ar --version | head -n1)"; \

@@ -223,6 +223,8 @@ manifest = {
     "glibc_version": extract_ver("glibc", r"(\d+\.\d+(?:\.\d+)?)\s*$"),
     "gcc_version": extract_ver("gcc", r"(\d+\.\d+\.\d+)\s*$"),
     "clang_version": extract_ver("clang", r"version\s+(\d+\.\d+\.\d+)"),
+    "clang_22_version": extract_ver("clang_22", r"version\s+(\d+\.\d+\.\d+)"),
+    "clang_23_version": extract_ver("clang_23", r"version\s+(\d+\.\d+\.\d+)"),
     "lld_version": extract_ver("lld", r"LLD\s+(\d+\.\d+\.\d+)"),
     "dsymutil_version": extract_ver("dsymutil", r"version\s+(\d+\.\d+\.\d+)"),
     "llvm_ar_version": extract_ver("llvm_ar", r"version\s+(\d+\.\d+\.\d+)"),
