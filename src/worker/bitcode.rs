@@ -29,7 +29,12 @@ const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const ELFDATA2MSB: u8 = 2;
 const SHT_PROGBITS: u32 = 1;
+const SHT_NOBITS: u32 = 8;
+const SHF_COMPRESSED: u64 = 0x800;
 const SHF_EXCLUDE: u64 = 0x8000_0000;
+const MAX_ELF_SHENTSIZE: usize = 4096;
+const MAX_ELF_SHNUM: usize = 65_536;
+const MAX_ELF_SHSTRTAB_BYTES: u64 = 16 * 1024 * 1024;
 const LLVM_LTO_NAME: &[u8] = b".llvm.lto";
 const LLVM_BC_PADDED: &[u8; 10] = b".llvmbc\0\0\0";
 
@@ -464,6 +469,245 @@ pub fn rename_llvm_lto_to_llvmbc(obj_bytes: &mut [u8]) -> anyhow::Result<bool> {
     }
 
     Ok(true)
+}
+
+/// Locates a named section (e.g. `b".llvmbc"`) inside an ELF32/ELF64 relocatable object
+/// spanning `[obj_offset .. obj_offset + obj_len)` in `reader` without loading the full object.
+/// Handles little/big-endian, `SHN_XINDEX` (`e_shnum == 0`, `e_shstrndx == 0xffff`), bounds caps
+/// (`e_shentsize <= 4096`, `shnum <= 65_536`, `.shstrtab <= 16 MiB`), streams section headers
+/// sequentially into a single reusable `e_shentsize`-byte buffer (true O(1) section-header RAM),
+/// validates `.shstrtab` (`sh_type != SHT_NOBITS`, `sh_flags & SHF_COMPRESSED == 0`, checked OOB
+/// via `checked_add`, `<= 16 MiB`), checks `SHF_COMPRESSED` (`0x800`) BEFORE skipping `sh_size == 0`,
+/// skips `SHT_NOBITS` / 0-size non-compressed sections, and fails closed (`Err`) on `SHF_COMPRESSED`,
+/// duplicate matching sections, or any OOB / integer-overflow spans (`checked_add` everywhere).
+/// Returns `Ok(Some((rel_section_offset, section_len)))` or `Ok(None)` if absent.
+pub fn find_elf_section_span_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    obj_offset: u64,
+    obj_len: u64,
+    section_name: &[u8],
+) -> anyhow::Result<Option<(u64, u64)>> {
+    use std::io::SeekFrom;
+
+    let _obj_end = obj_offset
+        .checked_add(obj_len)
+        .ok_or_else(|| anyhow::anyhow!("ELF object span overflow"))?;
+    anyhow::ensure!(obj_len >= 16, "invalid ELF magic or truncated header");
+
+    let mut ident = [0u8; 16];
+    reader.seek(SeekFrom::Start(obj_offset))?;
+    reader.read_exact(&mut ident)?;
+    anyhow::ensure!(&ident[..4] == ELF_MAGIC, "invalid ELF magic");
+
+    let is_64 = match ident[EI_CLASS] {
+        ELFCLASS32 => false,
+        ELFCLASS64 => true,
+        other => anyhow::bail!("unsupported ELF class {other}"),
+    };
+    let endian = match ident[EI_DATA] {
+        ELFDATA2LSB => ElfEndian::Little,
+        ELFDATA2MSB => ElfEndian::Big,
+        other => anyhow::bail!("unsupported ELF endianness {other}"),
+    };
+
+    let (min_ehdr, min_shdr) = if is_64 { (64usize, 64usize) } else { (52usize, 40usize) };
+    anyhow::ensure!(obj_len >= min_ehdr as u64, "truncated ELF header");
+
+    let mut ehdr = [0u8; 64];
+    ehdr[..16].copy_from_slice(&ident);
+    reader.read_exact(&mut ehdr[16..min_ehdr])?;
+
+    let (e_shoff, e_shentsize, e_shnum, e_shstrndx) = if is_64 {
+        (
+            endian.read_u64(&ehdr, 40)?,
+            endian.read_u16(&ehdr, 58)? as usize,
+            endian.read_u16(&ehdr, 60)?,
+            endian.read_u16(&ehdr, 62)?,
+        )
+    } else {
+        (
+            u64::from(endian.read_u32(&ehdr, 32)?),
+            endian.read_u16(&ehdr, 46)? as usize,
+            endian.read_u16(&ehdr, 48)?,
+            endian.read_u16(&ehdr, 50)?,
+        )
+    };
+
+    if e_shoff == 0 {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        e_shentsize >= min_shdr && e_shentsize <= MAX_ELF_SHENTSIZE,
+        "ELF e_shentsize {e_shentsize} outside {min_shdr}..={MAX_ELF_SHENTSIZE}"
+    );
+
+    let mut shdr_buf = vec![0u8; e_shentsize];
+
+    let (shnum, shstrndx) = if e_shnum == 0 || e_shstrndx == 0xffff {
+        let sh0_end = e_shoff
+            .checked_add(e_shentsize as u64)
+            .ok_or_else(|| anyhow::anyhow!("ELF section 0 header offset overflow"))?;
+        anyhow::ensure!(sh0_end <= obj_len, "ELF section 0 header out of bounds");
+        let abs_sh0_off = obj_offset
+            .checked_add(e_shoff)
+            .ok_or_else(|| anyhow::anyhow!("ELF section 0 absolute offset overflow"))?;
+        reader.seek(SeekFrom::Start(abs_sh0_off))?;
+        reader.read_exact(&mut shdr_buf)?;
+        let (sh0_size, sh0_link) = if is_64 {
+            (
+                endian.read_u64(&shdr_buf, 32)?,
+                endian.read_u32(&shdr_buf, 40)?,
+            )
+        } else {
+            (
+                u64::from(endian.read_u32(&shdr_buf, 20)?),
+                endian.read_u32(&shdr_buf, 24)?,
+            )
+        };
+        let resolved_shnum = if e_shnum == 0 {
+            usize::try_from(sh0_size).context("ELF sh0.sh_size overflows usize")?
+        } else {
+            usize::from(e_shnum)
+        };
+        let resolved_shstrndx = if e_shstrndx == 0xffff {
+            usize::try_from(sh0_link).context("ELF sh0.sh_link overflows usize")?
+        } else {
+            usize::from(e_shstrndx)
+        };
+        (resolved_shnum, resolved_shstrndx)
+    } else {
+        (usize::from(e_shnum), usize::from(e_shstrndx))
+    };
+
+    anyhow::ensure!(
+        shnum <= MAX_ELF_SHNUM,
+        "ELF shnum {shnum} exceeds max {MAX_ELF_SHNUM}"
+    );
+    if shnum == 0 || shstrndx == 0 {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        shstrndx < shnum,
+        "ELF shstrndx {shstrndx} >= shnum {shnum}"
+    );
+
+    let sh_table_bytes = (shnum as u64)
+        .checked_mul(e_shentsize as u64)
+        .ok_or_else(|| anyhow::anyhow!("ELF section header table size overflow"))?;
+    let sh_table_end = e_shoff
+        .checked_add(sh_table_bytes)
+        .ok_or_else(|| anyhow::anyhow!("ELF section header table end overflow"))?;
+    anyhow::ensure!(
+        sh_table_end <= obj_len,
+        "ELF section header table out of bounds"
+    );
+    let _abs_sh_table_end = obj_offset
+        .checked_add(sh_table_end)
+        .ok_or_else(|| anyhow::anyhow!("ELF section header table absolute end overflow"))?;
+
+    let strtab_hdr_rel = (shstrndx as u64)
+        .checked_mul(e_shentsize as u64)
+        .and_then(|off| e_shoff.checked_add(off))
+        .ok_or_else(|| anyhow::anyhow!("ELF .shstrtab header offset overflow"))?;
+    let strtab_hdr_abs = obj_offset
+        .checked_add(strtab_hdr_rel)
+        .ok_or_else(|| anyhow::anyhow!("ELF .shstrtab header absolute offset overflow"))?;
+    reader.seek(SeekFrom::Start(strtab_hdr_abs))?;
+    reader.read_exact(&mut shdr_buf)?;
+
+    let (strtab_type, strtab_flags, strtab_off, strtab_size) = if is_64 {
+        (
+            endian.read_u32(&shdr_buf, 4)?,
+            endian.read_u64(&shdr_buf, 8)?,
+            endian.read_u64(&shdr_buf, 24)?,
+            endian.read_u64(&shdr_buf, 32)?,
+        )
+    } else {
+        (
+            endian.read_u32(&shdr_buf, 4)?,
+            u64::from(endian.read_u32(&shdr_buf, 8)?),
+            u64::from(endian.read_u32(&shdr_buf, 16)?),
+            u64::from(endian.read_u32(&shdr_buf, 20)?),
+        )
+    };
+    anyhow::ensure!(
+        strtab_type != SHT_NOBITS,
+        "ELF .shstrtab cannot have type SHT_NOBITS"
+    );
+    anyhow::ensure!(
+        (strtab_flags & SHF_COMPRESSED) == 0,
+        "ELF .shstrtab cannot be SHF_COMPRESSED"
+    );
+    anyhow::ensure!(
+        strtab_size <= MAX_ELF_SHSTRTAB_BYTES,
+        "ELF .shstrtab size {strtab_size} exceeds max {MAX_ELF_SHSTRTAB_BYTES}"
+    );
+    let strtab_end = strtab_off
+        .checked_add(strtab_size)
+        .ok_or_else(|| anyhow::anyhow!("ELF .shstrtab end overflow"))?;
+    anyhow::ensure!(strtab_end <= obj_len, "ELF .shstrtab section out of bounds");
+    let abs_strtab_off = obj_offset
+        .checked_add(strtab_off)
+        .ok_or_else(|| anyhow::anyhow!("ELF .shstrtab absolute offset overflow"))?;
+
+    let mut strtab = vec![0u8; strtab_size as usize];
+    reader.seek(SeekFrom::Start(abs_strtab_off))?;
+    reader.read_exact(&mut strtab)?;
+
+    let abs_sh1_off = e_shoff
+        .checked_add(e_shentsize as u64)
+        .and_then(|rel| obj_offset.checked_add(rel))
+        .ok_or_else(|| anyhow::anyhow!("ELF section 1 header offset overflow"))?;
+    reader.seek(SeekFrom::Start(abs_sh1_off))?;
+
+    let mut found: Option<(u64, u64)> = None;
+    for _idx in 1..shnum {
+        reader.read_exact(&mut shdr_buf)?;
+        let sh_name = endian.read_u32(&shdr_buf, 0)? as usize;
+        let nul_pos = read_strtab_cstr_end(&strtab, sh_name)?;
+        if &strtab[sh_name..nul_pos] != section_name {
+            continue;
+        }
+        let sh_type = endian.read_u32(&shdr_buf, 4)?;
+        let (sh_flags, sh_offset, sh_size) = if is_64 {
+            (
+                endian.read_u64(&shdr_buf, 8)?,
+                endian.read_u64(&shdr_buf, 24)?,
+                endian.read_u64(&shdr_buf, 32)?,
+            )
+        } else {
+            (
+                u64::from(endian.read_u32(&shdr_buf, 8)?),
+                u64::from(endian.read_u32(&shdr_buf, 16)?),
+                u64::from(endian.read_u32(&shdr_buf, 20)?),
+            )
+        };
+        if (sh_flags & SHF_COMPRESSED) != 0 {
+            anyhow::bail!(
+                "ELF section {} has SHF_COMPRESSED set",
+                String::from_utf8_lossy(section_name)
+            );
+        }
+        if sh_type == SHT_NOBITS || sh_size == 0 {
+            continue;
+        }
+        let sec_end = sh_offset
+            .checked_add(sh_size)
+            .ok_or_else(|| anyhow::anyhow!("ELF section span overflow"))?;
+        anyhow::ensure!(sec_end <= obj_len, "ELF section out of bounds");
+        let _abs_sec_end = obj_offset
+            .checked_add(sec_end)
+            .ok_or_else(|| anyhow::anyhow!("ELF section absolute span overflow"))?;
+        if found.is_some() {
+            anyhow::bail!(
+                "duplicate ELF section {}",
+                String::from_utf8_lossy(section_name)
+            );
+        }
+        found = Some((sh_offset, sh_size));
+    }
+
+    Ok(found)
 }
 
 fn validate_rlib_member_name(member_name: &str) -> anyhow::Result<()> {
@@ -3671,5 +3915,310 @@ fn main() {
                 "expected valid ELF object for opt-level={opt}"
             );
         }
+    }
+
+    #[derive(Clone, Copy)]
+    struct TestElfSection<'a> {
+        name: &'a [u8],
+        sh_type: u32,
+        sh_flags: u64,
+        data: &'a [u8],
+        oob_offset: Option<u64>,
+        oob_size: Option<u64>,
+    }
+
+    fn build_test_elf64_le_with_sections(
+        sections: &[TestElfSection<'_>],
+        use_shn_xindex: bool,
+        corrupt_shstrtab_compressed: bool,
+    ) -> Vec<u8> {
+        let mut shstrtab = vec![0u8];
+        let mut name_offsets = Vec::with_capacity(sections.len());
+        for sec in sections {
+            name_offsets.push(shstrtab.len() as u32);
+            shstrtab.extend_from_slice(sec.name);
+            shstrtab.push(0);
+        }
+        let shstrtab_name_off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".shstrtab\0");
+
+        let mut buf = vec![0u8; 64];
+        let mut sec_offsets = Vec::with_capacity(sections.len());
+        for sec in sections {
+            let off = buf.len() as u64;
+            buf.extend_from_slice(sec.data);
+            sec_offsets.push(off);
+        }
+        let shstrtab_off = buf.len() as u64;
+        let shstrtab_size = shstrtab.len() as u64;
+        buf.extend_from_slice(&shstrtab);
+        while buf.len() % 8 != 0 {
+            buf.push(0);
+        }
+
+        let shoff = buf.len() as u64;
+        let shnum = 1 + sections.len() + 1;
+        let shstrndx = 1 + sections.len();
+
+        buf[0..4].copy_from_slice(ELF_MAGIC);
+        buf[4] = ELFCLASS64;
+        buf[5] = ELFDATA2LSB;
+        buf[6] = 1;
+        buf[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[40..48].copy_from_slice(&shoff.to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        if use_shn_xindex {
+            buf[60..62].copy_from_slice(&0u16.to_le_bytes());
+            buf[62..64].copy_from_slice(&0xffffu16.to_le_bytes());
+        } else {
+            buf[60..62].copy_from_slice(&(shnum as u16).to_le_bytes());
+            buf[62..64].copy_from_slice(&(shstrndx as u16).to_le_bytes());
+        }
+
+        // Section 0 (null header; carries sh_size=shnum and sh_link=shstrndx when SHN_XINDEX)
+        let mut sh0 = [0u8; 64];
+        if use_shn_xindex {
+            sh0[32..40].copy_from_slice(&(shnum as u64).to_le_bytes());
+            sh0[40..44].copy_from_slice(&(shstrndx as u32).to_le_bytes());
+        }
+        buf.extend_from_slice(&sh0);
+
+        for (i, sec) in sections.iter().enumerate() {
+            let mut sh = [0u8; 64];
+            sh[0..4].copy_from_slice(&name_offsets[i].to_le_bytes());
+            sh[4..8].copy_from_slice(&sec.sh_type.to_le_bytes());
+            sh[8..16].copy_from_slice(&sec.sh_flags.to_le_bytes());
+            let off = sec.oob_offset.unwrap_or(sec_offsets[i]);
+            let size = sec.oob_size.unwrap_or(sec.data.len() as u64);
+            sh[24..32].copy_from_slice(&off.to_le_bytes());
+            sh[32..40].copy_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(&sh);
+        }
+
+        let mut sh_strtab = [0u8; 64];
+        sh_strtab[0..4].copy_from_slice(&shstrtab_name_off.to_le_bytes());
+        sh_strtab[4..8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        if corrupt_shstrtab_compressed {
+            sh_strtab[8..16].copy_from_slice(&SHF_COMPRESSED.to_le_bytes());
+        }
+        sh_strtab[24..32].copy_from_slice(&shstrtab_off.to_le_bytes());
+        sh_strtab[32..40].copy_from_slice(&shstrtab_size.to_le_bytes());
+        buf.extend_from_slice(&sh_strtab);
+
+        buf
+    }
+
+    #[test]
+    fn find_elf_section_span_reader_handles_elf64_shn_xindex_and_rejects_compressed() {
+        let bc_payload = b"BC\xc0\xde-embedded-bitcode-payload";
+        let elf_ok = build_test_elf64_le_with_sections(
+            &[
+                TestElfSection {
+                    name: b".text",
+                    sh_type: SHT_PROGBITS,
+                    sh_flags: 0x6,
+                    data: b"\xc3",
+                    oob_offset: None,
+                    oob_size: None,
+                },
+                TestElfSection {
+                    name: b".llvmbc",
+                    sh_type: SHT_PROGBITS,
+                    sh_flags: SHF_EXCLUDE,
+                    data: bc_payload,
+                    oob_offset: None,
+                    oob_size: None,
+                },
+            ],
+            true,
+            false,
+        );
+        // Test with non-zero obj_offset inside a larger stream (simulating an ar member).
+        let mut framed = vec![0xaa; 37];
+        framed.extend_from_slice(&elf_ok);
+        framed.extend_from_slice(b"trailing");
+        let mut cur = std::io::Cursor::new(&framed);
+        let (rel_off, len) =
+            find_elf_section_span_reader(&mut cur, 37, elf_ok.len() as u64, b".llvmbc")
+                .expect("valid SHN_XINDEX ELF64 should parse")
+                .expect("expected .llvmbc section");
+        assert_eq!(len, bc_payload.len() as u64);
+        let abs_start = 37 + rel_off as usize;
+        assert_eq!(&framed[abs_start..abs_start + len as usize], bc_payload);
+
+        // Absent .llvmbc -> Ok(None)
+        let elf_absent = build_test_elf64_le_with_sections(
+            &[TestElfSection {
+                name: b".text",
+                sh_type: SHT_PROGBITS,
+                sh_flags: 0x6,
+                data: b"\xc3",
+                oob_offset: None,
+                oob_size: None,
+            }],
+            false,
+            false,
+        );
+        assert_eq!(
+            find_elf_section_span_reader(
+                &mut std::io::Cursor::new(&elf_absent),
+                0,
+                elf_absent.len() as u64,
+                b".llvmbc"
+            )
+            .unwrap(),
+            None
+        );
+
+        // SHT_NOBITS and 0-size non-compressed .llvmbc -> Ok(None)
+        let elf_nobits = build_test_elf64_le_with_sections(
+            &[
+                TestElfSection {
+                    name: b".llvmbc",
+                    sh_type: SHT_NOBITS,
+                    sh_flags: 0,
+                    data: b"",
+                    oob_offset: None,
+                    oob_size: Some(64),
+                },
+                TestElfSection {
+                    name: b".llvmbc",
+                    sh_type: SHT_PROGBITS,
+                    sh_flags: 0,
+                    data: b"",
+                    oob_offset: None,
+                    oob_size: None,
+                },
+            ],
+            false,
+            false,
+        );
+        assert_eq!(
+            find_elf_section_span_reader(
+                &mut std::io::Cursor::new(&elf_nobits),
+                0,
+                elf_nobits.len() as u64,
+                b".llvmbc"
+            )
+            .unwrap(),
+            None
+        );
+
+        // 0-byte with SHF_COMPRESSED -> Err (SHF_COMPRESSED checked BEFORE sh_size == 0)
+        let elf_zero_compressed = build_test_elf64_le_with_sections(
+            &[TestElfSection {
+                name: b".llvmbc",
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_COMPRESSED,
+                data: b"",
+                oob_offset: None,
+                oob_size: None,
+            }],
+            false,
+            false,
+        );
+        assert!(
+            find_elf_section_span_reader(
+                &mut std::io::Cursor::new(&elf_zero_compressed),
+                0,
+                elf_zero_compressed.len() as u64,
+                b".llvmbc"
+            )
+            .is_err()
+        );
+
+        // Non-empty SHF_COMPRESSED -> Err
+        let elf_compressed = build_test_elf64_le_with_sections(
+            &[TestElfSection {
+                name: b".llvmbc",
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_COMPRESSED | SHF_EXCLUDE,
+                data: bc_payload,
+                oob_offset: None,
+                oob_size: None,
+            }],
+            false,
+            false,
+        );
+        assert!(
+            find_elf_section_span_reader(
+                &mut std::io::Cursor::new(&elf_compressed),
+                0,
+                elf_compressed.len() as u64,
+                b".llvmbc"
+            )
+            .is_err()
+        );
+
+        // Compressed .shstrtab -> Err
+        let elf_bad_strtab = build_test_elf64_le_with_sections(&[], false, true);
+        assert!(
+            find_elf_section_span_reader(
+                &mut std::io::Cursor::new(&elf_bad_strtab),
+                0,
+                elf_bad_strtab.len() as u64,
+                b".llvmbc"
+            )
+            .is_err()
+        );
+
+        // Duplicate .llvmbc -> Err
+        let elf_dup = build_test_elf64_le_with_sections(
+            &[
+                TestElfSection {
+                    name: b".llvmbc",
+                    sh_type: SHT_PROGBITS,
+                    sh_flags: SHF_EXCLUDE,
+                    data: bc_payload,
+                    oob_offset: None,
+                    oob_size: None,
+                },
+                TestElfSection {
+                    name: b".llvmbc",
+                    sh_type: SHT_PROGBITS,
+                    sh_flags: SHF_EXCLUDE,
+                    data: bc_payload,
+                    oob_offset: None,
+                    oob_size: None,
+                },
+            ],
+            false,
+            false,
+        );
+        assert!(
+            find_elf_section_span_reader(
+                &mut std::io::Cursor::new(&elf_dup),
+                0,
+                elf_dup.len() as u64,
+                b".llvmbc"
+            )
+            .is_err()
+        );
+
+        // OOB / integer overflow span -> Err
+        let elf_oob = build_test_elf64_le_with_sections(
+            &[TestElfSection {
+                name: b".llvmbc",
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_EXCLUDE,
+                data: bc_payload,
+                oob_offset: Some(u64::MAX - 4),
+                oob_size: Some(32),
+            }],
+            false,
+            false,
+        );
+        assert!(
+            find_elf_section_span_reader(
+                &mut std::io::Cursor::new(&elf_oob),
+                0,
+                elf_oob.len() as u64,
+                b".llvmbc"
+            )
+            .is_err()
+        );
     }
 }

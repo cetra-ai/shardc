@@ -20,6 +20,7 @@ pub const ENV_LLD_DTLTO_IPC_SOCKET: &str = "SHARDC_LLD_DTLTO_IPC_SOCKET";
 pub const ENV_LLD_DTLTO_DIR: &str = "SHARDC_LLD_DTLTO_DIR";
 pub const ENV_LLD_DTLTO_HELPER: &str = "SHARDC_LLD_DTLTO_HELPER";
 pub const ENV_LLD_DTLTO_FALLBACK_SENTINEL: &str = "SHARDC_LLD_DTLTO_FALLBACK_SENTINEL";
+pub const ENV_LLD_DTLTO_TRANSPARENT: &str = "SHARDC_LLD_DTLTO_TRANSPARENT";
 pub const DTLTO_REMOTE_COMPILER_MARKER: &str = "/__shardc__/dtlto-clang";
 pub const DEFAULT_LINK_BOOST_SLOTS: u32 = 8;
 pub const LLD_DRIVER_BIN_NAME: &str = "shardc-lld-driver";
@@ -53,6 +54,7 @@ struct DtltoDriverConfig<'a> {
     dtlto_dir: &'a Path,
     helper: &'a Path,
     fallback_sentinel: Option<&'a Path>,
+    transparent_dtlto: bool,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -2641,6 +2643,18 @@ fn run_lld_driver_inner(
             && prefix_args[0] == "-flavor"
             && prefix_args[1] == "gnu"
     });
+    if dtlto_armed.is_none()
+        && let Some(dtlto_cfg) = dtlto.filter(|c| c.transparent_dtlto)
+    {
+        let reason = format!(
+            "transparent DTLTO could not arm lld driver (flavor={:?}, bitcode_ipc={})",
+            meta.flavor,
+            bitcode_ipc_sock.is_some()
+        );
+        send_cleanup_for_fallback_and_wait(dtlto_cfg.ipc_sock, &reason);
+        write_fallback_sentinel(dtlto_cfg.fallback_sentinel, &reason);
+        return 1;
+    }
     if let Some(dtlto_cfg) = dtlto_armed {
         let mut original_lld_args = lld_args.clone();
         match crate::worker::rlib_unpack::unpack_rlibs_for_dtlto(
@@ -2649,6 +2663,7 @@ fn run_lld_driver_inner(
             crate::dtlto_validate::DTLTO_CANONICAL_DIR,
             crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
             &orig_cwd,
+            dtlto_cfg.transparent_dtlto,
         ) {
             Ok(outcome) if outcome.staged_bitcode_count > 0 => {
                 let mut dtlto_args = outcome.rewritten_args;
@@ -2682,16 +2697,24 @@ fn run_lld_driver_inner(
                 }
                 let fallback_reason = dtlto_cfg.fallback_sentinel.and_then(|sentinel| {
                     if sentinel.exists() {
-                        let reason = std::fs::read_to_string(sentinel)
-                            .ok()
-                            .map(|s| s.trim().to_string())
+                        let raw = std::fs::read_to_string(sentinel).ok();
+                        let trimmed = raw
+                            .as_deref()
+                            .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| {
-                                format!(
-                                    "DTLTO distributor requested whole-link fallback (exit {code})"
-                                )
-                            });
-                        let _ = std::fs::remove_file(sentinel);
+                            .map(str::to_string);
+                        let reason = trimmed.unwrap_or_else(|| {
+                            let synth = format!(
+                                "DTLTO distributor requested whole-link fallback (exit {code})"
+                            );
+                            if dtlto_cfg.transparent_dtlto {
+                                write_fallback_sentinel(Some(sentinel), &synth);
+                            }
+                            synth
+                        });
+                        if !dtlto_cfg.transparent_dtlto {
+                            let _ = std::fs::remove_file(sentinel);
+                        }
                         Some(reason)
                     } else {
                         None
@@ -2700,6 +2723,14 @@ fn run_lld_driver_inner(
                 let Some(reason) = fallback_reason else {
                     return code;
                 };
+                if dtlto_cfg.transparent_dtlto {
+                    eprintln!(
+                        "{LLD_DRIVER_BIN_NAME} (dtlto): transparent whole-link fallback requested: {reason}"
+                    );
+                    send_cleanup_for_fallback_and_wait(dtlto_cfg.ipc_sock, &reason);
+                    write_fallback_sentinel(dtlto_cfg.fallback_sentinel, &reason);
+                    return 1;
+                }
                 eprintln!(
                     "{LLD_DRIVER_BIN_NAME} (dtlto): falling back to single-worker rust-lld: {reason}"
                 );
@@ -2724,8 +2755,24 @@ fn run_lld_driver_inner(
                     fallback_ref,
                 );
             }
-            Ok(_outcome) => {}
+            Ok(_outcome) => {
+                if dtlto_cfg.transparent_dtlto {
+                    let reason = "transparent DTLTO staged 0 bitcode objects".to_string();
+                    eprintln!("{LLD_DRIVER_BIN_NAME} (dtlto): {reason}");
+                    send_cleanup_for_fallback_and_wait(dtlto_cfg.ipc_sock, &reason);
+                    write_fallback_sentinel(dtlto_cfg.fallback_sentinel, &reason);
+                    return 1;
+                }
+            }
             Err(crate::worker::rlib_unpack::UnpackRlibsError::Fallback(reason)) => {
+                if dtlto_cfg.transparent_dtlto {
+                    eprintln!(
+                        "{LLD_DRIVER_BIN_NAME} (dtlto): transparent unpack fallback: {reason}"
+                    );
+                    send_cleanup_for_fallback_and_wait(dtlto_cfg.ipc_sock, &reason);
+                    write_fallback_sentinel(dtlto_cfg.fallback_sentinel, &reason);
+                    return 1;
+                }
                 eprintln!(
                     "{LLD_DRIVER_BIN_NAME} (dtlto): unpack fallback to single-worker rust-lld: {reason}"
                 );
@@ -2879,6 +2926,7 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
     let dtlto_fallback_sentinel = std::env::var_os(ENV_LLD_DTLTO_FALLBACK_SENTINEL)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+    let dtlto_transparent = std::env::var_os(ENV_LLD_DTLTO_TRANSPARENT).is_some_and(|v| v == "1");
     let dtlto_cfg = match (dtlto_ipc_sock.as_deref(), dtlto_dir.as_deref(), dtlto_helper.as_deref())
     {
         (Some(ipc_sock), Some(dtlto_dir), Some(helper)) => Some(DtltoDriverConfig {
@@ -2886,6 +2934,7 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
             dtlto_dir,
             helper,
             fallback_sentinel: dtlto_fallback_sentinel.as_deref(),
+            transparent_dtlto: dtlto_transparent,
         }),
         _ => None,
     };
@@ -5255,6 +5304,7 @@ exit 0
                 dtlto_dir: &dtlto_dir,
                 helper: &fake_helper,
                 fallback_sentinel: Some(&driver_sentinel),
+                transparent_dtlto: false,
             }),
         );
         assert_eq!(code_a, 0);
@@ -5314,6 +5364,7 @@ exit 0
                 dtlto_dir: &dtlto_dir,
                 helper: &fake_helper,
                 fallback_sentinel: Some(&driver_sentinel),
+                transparent_dtlto: false,
             }),
         );
         assert_eq!(code_b, 0);
@@ -5329,5 +5380,194 @@ exit 0
         boost_server.join().unwrap();
         let _ = std::fs::remove_file(&ipc_sock);
         let _ = std::fs::remove_file(&boost_sock);
+    }
+
+    #[test]
+    fn transparent_dtlto_fallback_preserves_sentinel_and_does_not_respawn_lld() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sysroot_dir = dir.path().join("sysroot");
+        let rustc_sysroot = dir.path().join("rustc_sysroot");
+        let dtlto_dir = dir.path().join("dtlto");
+        std::fs::create_dir_all(sysroot_dir.join("crt")).unwrap();
+        for crt in ["Scrt1.o", "crti.o", "crtbeginS.o", "crtendS.o", "crtn.o"] {
+            std::fs::write(sysroot_dir.join("crt").join(crt), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        }
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+        let meta = sample_meta(true);
+        std::fs::write(
+            sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let mut bc_payload = crate::worker::bitcode::LLVM_BITCODE_MAGIC.to_vec();
+        bc_payload.extend_from_slice(b"bitcode-body");
+        let rlib_bytes = build_test_ar(&[("dep.rcgu.o/", &bc_payload)]);
+        let rlib_path = dir.path().join("libdep.rlib");
+        std::fs::write(&rlib_path, &rlib_bytes).unwrap();
+        let main_o = dir.path().join("main.o");
+        std::fs::write(&main_o, b"\x7fELF\x02\x01\x01\x00").unwrap();
+
+        let lld_spawn_count_file = dir.path().join("lld_spawns.txt");
+        let fake_rust_lld = dir.path().join("rust-lld");
+        let driver_sentinel = dir.path().join("dtlto_fallback");
+        let fallback_file = dir.path().join("lld_fallback.txt");
+        let fake_helper = dir.path().join("shardc-helper");
+        std::fs::write(&fake_helper, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        std::fs::write(
+            &fake_rust_lld,
+            format!(
+                r#"#!/bin/sh
+printf 'spawn\n' >> '{spawns}'
+printf 'peer OOM transparent fallback' > '{sentinel}'
+exit 1
+"#,
+                spawns = lld_spawn_count_file.display(),
+                sentinel = driver_sentinel.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rust_lld, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ipc_sock = std::env::temp_dir().join(format!(
+            "mr-test-tdtlto-ipc-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let _ = std::fs::remove_file(&ipc_sock);
+        let ipc_listener = UnixListener::bind(&ipc_sock).unwrap();
+
+        let reasons = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let reasons_c = std::sync::Arc::clone(&reasons);
+        let ipc_server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = ipc_listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: LldDtltoIpcRequest = serde_json::from_str(line.trim()).unwrap();
+                match req {
+                    LldDtltoIpcRequest::CleanupForFallback { reason } => {
+                        reasons_c.lock().unwrap().push(reason);
+                    }
+                    other => panic!("expected CleanupForFallback, got {other:?}"),
+                }
+                let mut resp = serde_json::to_string(&LldDtltoIpcResponse {
+                    ok: true,
+                    fallback_whole_link: false,
+                    error: String::new(),
+                })
+                .unwrap();
+                resp.push('\n');
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let base_args = vec![
+            "-pie".to_string(),
+            main_o.to_string_lossy().into_owned(),
+            rlib_path.to_string_lossy().into_owned(),
+        ];
+
+        // 1. Distributor sentinel fallback in transparent mode: exits 1, preserves sentinel,
+        //    does NOT write lld_fallback.txt, and spawns rust-lld only ONCE (no Tier-2 respawn).
+        let code1 = run_lld_driver_inner(
+            &base_args,
+            &fake_rust_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            None,
+            None,
+            None,
+            None,
+            Some(DtltoDriverConfig {
+                ipc_sock: &ipc_sock,
+                dtlto_dir: &dtlto_dir,
+                helper: &fake_helper,
+                fallback_sentinel: Some(&driver_sentinel),
+                transparent_dtlto: true,
+            }),
+        );
+        assert_eq!(code1, 1);
+        assert!(driver_sentinel.exists(), "fallback_sentinel must be preserved");
+        assert_eq!(
+            std::fs::read_to_string(&driver_sentinel).unwrap(),
+            "peer OOM transparent fallback"
+        );
+        assert!(!fallback_file.exists(), "lld_fallback.txt must NOT be written");
+        assert_eq!(
+            std::fs::read_to_string(&lld_spawn_count_file).unwrap().lines().count(),
+            1,
+            "single-worker rust-lld must NOT be re-spawned in transparent mode"
+        );
+
+        // 2. Unpack failure (0 staged bitcode) in transparent mode: exits 1, writes sentinel, no respawn.
+        let _ = std::fs::remove_file(&driver_sentinel);
+        let code2 = run_lld_driver_inner(
+            &["-pie".to_string(), main_o.to_string_lossy().into_owned()],
+            &fake_rust_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            None,
+            None,
+            None,
+            None,
+            Some(DtltoDriverConfig {
+                ipc_sock: &ipc_sock,
+                dtlto_dir: &dtlto_dir,
+                helper: &fake_helper,
+                fallback_sentinel: Some(&driver_sentinel),
+                transparent_dtlto: true,
+            }),
+        );
+        assert_eq!(code2, 1);
+        assert!(driver_sentinel.exists());
+        assert!(!fallback_file.exists());
+        assert_eq!(
+            std::fs::read_to_string(&lld_spawn_count_file).unwrap().lines().count(),
+            1
+        );
+
+        // 3. dtlto_armed.is_none() (e.g., bitcode_ipc_sock present) while transparent_dtlto == true:
+        //    fails closed with CleanupForFallback + sentinel + exit 1 without spawning rust-lld.
+        let _ = std::fs::remove_file(&driver_sentinel);
+        let fake_bc_sock = dir.path().join("bc.sock");
+        let code3 = run_lld_driver_inner(
+            &base_args,
+            &fake_rust_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            Some(&fake_bc_sock),
+            None,
+            None,
+            None,
+            Some(DtltoDriverConfig {
+                ipc_sock: &ipc_sock,
+                dtlto_dir: &dtlto_dir,
+                helper: &fake_helper,
+                fallback_sentinel: Some(&driver_sentinel),
+                transparent_dtlto: true,
+            }),
+        );
+        assert_eq!(code3, 1);
+        assert!(driver_sentinel.exists());
+        assert!(!fallback_file.exists());
+        assert_eq!(
+            std::fs::read_to_string(&lld_spawn_count_file).unwrap().lines().count(),
+            1
+        );
+
+        ipc_server.join().unwrap();
+        assert_eq!(reasons.lock().unwrap().len(), 3);
+        let _ = std::fs::remove_file(&ipc_sock);
     }
 }

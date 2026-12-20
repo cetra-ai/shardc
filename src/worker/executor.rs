@@ -150,6 +150,8 @@ pub enum ExecutionOutcome {
     Completed {
         result: ActionResult,
         inline_outputs: Vec<InlineBlob>,
+        dtlto_fallback: bool,
+        dtlto_telemetry: Option<crate::proto::DtltoJobTelemetry>,
     },
     ShardCompleted {
         all_cgu_names: Vec<String>,
@@ -249,6 +251,7 @@ pub struct DtltoLinkLeaderConfig {
     pub bridge: Arc<dyn DtltoHostBridge>,
     pub local_clang_bin: Option<PathBuf>,
     pub work_dir: PathBuf,
+    pub transparent_dtlto: bool,
 }
 
 pub struct ExecutionContext {
@@ -1412,6 +1415,9 @@ enum DtltoConnOutcome {
     Done {
         resumed_slots: Option<(u32, bool)>,
         distribute_handled: bool,
+        wall_ms: u64,
+        local_fallback_jobs: u64,
+        fallback_reason: Option<String>,
     },
     Fatal(ExecutionOutcome),
 }
@@ -1746,19 +1752,15 @@ fn parse_and_validate_dist_file(
     })
 }
 
-fn cleanup_dtlto_intermediates(
-    dtlto_dir: &Path,
-    emit_dir: &Path,
-    tracked_emit_intermediates: &std::sync::Mutex<HashSet<PathBuf>>,
-) -> Result<(), String> {
-    match std::fs::read_dir(dtlto_dir) {
+fn wipe_confined_dir_children(dir: &Path) -> Result<(), String> {
+    match std::fs::read_dir(dir) {
         Ok(entries) => {
             for entry in entries {
-                let entry = entry.map_err(|e| format!("failed reading dtlto dir entry: {e}"))?;
+                let entry = entry.map_err(|e| format!("failed reading dir entry: {e}"))?;
                 let name = entry.file_name();
-                safe_fs::remove_dir_all_confined(dtlto_dir, Path::new(&name)).map_err(|e| {
+                safe_fs::remove_dir_all_confined(dir, Path::new(&name)).map_err(|e| {
                     format!(
-                        "failed removing confined dtlto child {:?}: {e}",
+                        "failed removing confined child {:?}: {e}",
                         name.to_string_lossy()
                     )
                 })?;
@@ -1766,12 +1768,18 @@ fn cleanup_dtlto_intermediates(
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            return Err(format!(
-                "failed reading dtlto dir {}: {e}",
-                dtlto_dir.display()
-            ));
+            return Err(format!("failed reading dir {}: {e}", dir.display()));
         }
     }
+    Ok(())
+}
+
+fn cleanup_dtlto_intermediates(
+    dtlto_dir: &Path,
+    emit_dir: &Path,
+    tracked_emit_intermediates: &std::sync::Mutex<HashSet<PathBuf>>,
+) -> Result<(), String> {
+    wipe_confined_dir_children(dtlto_dir)?;
 
     let tracked: Vec<PathBuf> = {
         let mut guard = tracked_emit_intermediates
@@ -1955,19 +1963,22 @@ async fn handle_dtlto_ipc_connection(
                 &crate::worker::lld_driver::LldDtltoIpcResponse {
                     ok: false,
                     fallback_whole_link: true,
-                    error: err,
+                    error: err.clone(),
                 },
             )
             .await;
             return DtltoConnOutcome::Done {
                 resumed_slots: None,
                 distribute_handled: false,
+                wall_ms: 0,
+                local_fallback_jobs: 0,
+                fallback_reason: Some(err),
             };
         }
     };
 
     let dist_file_path = match req {
-        crate::worker::lld_driver::LldDtltoIpcRequest::CleanupForFallback { reason: _ } => {
+        crate::worker::lld_driver::LldDtltoIpcRequest::CleanupForFallback { reason } => {
             let cleanup_res =
                 cleanup_dtlto_intermediates_async(&dtlto_dir, &emit_dir, &tracked_emit_intermediates)
                     .await;
@@ -1984,9 +1995,13 @@ async fn handle_dtlto_ipc_connection(
                 },
             };
             send_dtlto_ipc_response(&mut stream, &resp).await;
+            let trimmed = reason.trim();
             return DtltoConnOutcome::Done {
                 resumed_slots: None,
                 distribute_handled: false,
+                wall_ms: 0,
+                local_fallback_jobs: 0,
+                fallback_reason: (!trimmed.is_empty()).then(|| trimmed.to_string()),
             };
         }
         crate::worker::lld_driver::LldDtltoIpcRequest::Distribute { dist_file_path } => {
@@ -1995,21 +2010,26 @@ async fn handle_dtlto_ipc_connection(
     };
 
     if distribute_already_handled {
+        let err = "duplicate DTLTO distribute request".to_string();
         send_dtlto_ipc_response(
             &mut stream,
             &crate::worker::lld_driver::LldDtltoIpcResponse {
                 ok: false,
                 fallback_whole_link: true,
-                error: "duplicate DTLTO distribute request".to_string(),
+                error: err.clone(),
             },
         )
         .await;
         return DtltoConnOutcome::Done {
             resumed_slots: None,
             distribute_handled: true,
+            wall_ms: 0,
+            local_fallback_jobs: 0,
+            fallback_reason: Some(err),
         };
     }
 
+    let distribute_start = std::time::Instant::now();
     let parse_res = {
         let emit_dir_c = emit_dir.clone();
         let dtlto_dir_c = dtlto_dir.clone();
@@ -2045,16 +2065,20 @@ async fn handle_dtlto_ipc_connection(
                 &crate::worker::lld_driver::LldDtltoIpcResponse {
                     ok: false,
                     fallback_whole_link: true,
-                    error: err,
+                    error: err.clone(),
                 },
             )
             .await;
             return DtltoConnOutcome::Done {
                 resumed_slots: None,
                 distribute_handled: true,
+                wall_ms: u64::try_from(distribute_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                local_fallback_jobs: 0,
+                fallback_reason: Some(err),
             };
         }
         Err(err) => {
+            let err_msg = format!("dist-file.json validation task panicked: {err}");
             let _ = cleanup_dtlto_intermediates_async(
                 &dtlto_dir,
                 &emit_dir,
@@ -2066,13 +2090,16 @@ async fn handle_dtlto_ipc_connection(
                 &crate::worker::lld_driver::LldDtltoIpcResponse {
                     ok: false,
                     fallback_whole_link: true,
-                    error: format!("dist-file.json validation task panicked: {err}"),
+                    error: err_msg.clone(),
                 },
             )
             .await;
             return DtltoConnOutcome::Done {
                 resumed_slots: None,
                 distribute_handled: true,
+                wall_ms: u64::try_from(distribute_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                local_fallback_jobs: 0,
+                fallback_reason: Some(err_msg),
             };
         }
     };
@@ -2105,13 +2132,16 @@ async fn handle_dtlto_ipc_connection(
             &crate::worker::lld_driver::LldDtltoIpcResponse {
                 ok: false,
                 fallback_whole_link: true,
-                error: err,
+                error: err.clone(),
             },
         )
         .await;
         return DtltoConnOutcome::Done {
             resumed_slots: None,
             distribute_handled: true,
+            wall_ms: u64::try_from(distribute_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            local_fallback_jobs: 0,
+            fallback_reason: Some(err),
         };
     }
 
@@ -2141,18 +2171,22 @@ async fn handle_dtlto_ipc_connection(
             &tracked_emit_intermediates,
         )
         .await;
+        let err_msg = "DTLTO leader zero-slot park rejected".to_string();
         send_dtlto_ipc_response(
             &mut stream,
             &crate::worker::lld_driver::LldDtltoIpcResponse {
                 ok: false,
                 fallback_whole_link: true,
-                error: "DTLTO leader zero-slot park rejected".to_string(),
+                error: err_msg.clone(),
             },
         )
         .await;
         return DtltoConnOutcome::Done {
             resumed_slots: None,
             distribute_handled: true,
+            wall_ms: u64::try_from(distribute_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            local_fallback_jobs: 0,
+            fallback_reason: Some(err_msg),
         };
     }
 
@@ -2187,13 +2221,16 @@ async fn handle_dtlto_ipc_connection(
                 &crate::worker::lld_driver::LldDtltoIpcResponse {
                     ok: false,
                     fallback_whole_link: true,
-                    error: err,
+                    error: err.clone(),
                 },
             )
             .await;
             return DtltoConnOutcome::Done {
                 resumed_slots: Some((granted_slots, cgroup_updated)),
                 distribute_handled: true,
+                wall_ms: u64::try_from(distribute_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                local_fallback_jobs: 0,
+                fallback_reason: Some(err),
             };
         }
     };
@@ -2206,7 +2243,7 @@ async fn handle_dtlto_ipc_connection(
         )));
     };
 
-    let validate_and_materialize: Result<(), String> = async {
+    let validate_and_materialize: Result<u64, String> = async {
         if outcome.results.len() != job_count {
             return Err(format!(
                 "DTLTO batch {batch_id} returned {} results, expected {job_count}",
@@ -2338,6 +2375,7 @@ async fn handle_dtlto_ipc_connection(
             }
         }
 
+        let local_job_count = local_jobs.len() as u64;
         if !local_jobs.is_empty() {
             let Some(clang_bin) = dtlto_cfg.local_clang_bin.as_ref() else {
                 return Err("Tier-1 DTLTO fallback requested but no local clang binary configured".to_string());
@@ -2609,12 +2647,13 @@ async fn handle_dtlto_ipc_connection(
             }
         }
 
-        Ok(())
+        Ok(local_job_count)
     }
     .await;
 
-    match validate_and_materialize {
-        Ok(()) => {
+    let wall_ms = u64::try_from(distribute_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (local_fallback_jobs, fallback_reason) = match validate_and_materialize {
+        Ok(local_fallback_jobs) => {
             send_dtlto_ipc_response(
                 &mut stream,
                 &crate::worker::lld_driver::LldDtltoIpcResponse {
@@ -2624,6 +2663,7 @@ async fn handle_dtlto_ipc_connection(
                 },
             )
             .await;
+            (local_fallback_jobs, None)
         }
         Err(err) => {
             let _ = cleanup_dtlto_intermediates_async(
@@ -2637,16 +2677,20 @@ async fn handle_dtlto_ipc_connection(
                 &crate::worker::lld_driver::LldDtltoIpcResponse {
                     ok: false,
                     fallback_whole_link: true,
-                    error: err,
+                    error: err.clone(),
                 },
             )
             .await;
+            (0, Some(err))
         }
-    }
+    };
 
     DtltoConnOutcome::Done {
         resumed_slots: Some((granted_slots, cgroup_updated)),
         distribute_handled: true,
+        wall_ms,
+        local_fallback_jobs,
+        fallback_reason,
     }
 }
 
@@ -3805,6 +3849,153 @@ fn should_strip_dtlto_env_key(key: &str) -> bool {
         || key == crate::worker::lld_driver::ENV_LLD_DTLTO_DIR
         || key == crate::worker::lld_driver::ENV_LLD_DTLTO_HELPER
         || key == crate::worker::lld_driver::ENV_LLD_DTLTO_FALLBACK_SENTINEL
+        || key == crate::worker::lld_driver::ENV_LLD_DTLTO_TRANSPARENT
+}
+
+fn is_non_codegen_two_arg_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-L" | "-l"
+            | "-A"
+            | "--allow"
+            | "-W"
+            | "--warn"
+            | "-D"
+            | "--deny"
+            | "-F"
+            | "--forbid"
+            | "--force-warn"
+            | "--cfg"
+            | "--check-cfg"
+            | "--crate-name"
+            | "--crate-type"
+            | "--out-dir"
+            | "--emit"
+            | "--extern"
+            | "--remap-path-prefix"
+            | "--remap-path-scope"
+            | "--edition"
+            | "--error-format"
+            | "--json"
+            | "--color"
+            | "--diagnostic-width"
+            | "--cap-lints"
+            | "--target"
+            | "-o"
+            | "--sysroot"
+            | "--print"
+            | "--explain"
+            | "-Z"
+    )
+}
+
+fn rewrite_args_for_transparent_dtlto(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len() + 2);
+    let mut i = 0usize;
+    let mut saw_dashdash = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            out.push("-C".to_string());
+            out.push("linker-plugin-lto".to_string());
+            out.extend(args[i..].iter().cloned());
+            saw_dashdash = true;
+            break;
+        }
+        if arg == "-C" || arg == "--codegen" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                let raw_key = val.split_once('=').map_or(val.as_str(), |(k, _)| k);
+                let norm_key = raw_key.replace('_', "-");
+                if !matches!(norm_key.as_str(), "lto" | "linker-plugin-lto") {
+                    out.push(arg.clone());
+                    out.push(val.clone());
+                }
+                i += 2;
+                continue;
+            }
+            out.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--codegen=") {
+            let raw_key = val.split_once('=').map_or(val, |(k, _)| k);
+            let norm_key = raw_key.replace('_', "-");
+            if !matches!(norm_key.as_str(), "lto" | "linker-plugin-lto") {
+                out.push(arg.clone());
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-C")
+            && !val.is_empty()
+        {
+            let raw_key = val.split_once('=').map_or(val, |(k, _)| k);
+            let norm_key = raw_key.replace('_', "-");
+            if !matches!(norm_key.as_str(), "lto" | "linker-plugin-lto") {
+                out.push(arg.clone());
+            }
+            i += 1;
+            continue;
+        }
+        if is_non_codegen_two_arg_flag(arg) {
+            out.push(arg.clone());
+            if let Some(next) = args.get(i + 1)
+                && next != "--"
+            {
+                out.push(next.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(arg.clone());
+        i += 1;
+    }
+    if !saw_dashdash {
+        out.push("-C".to_string());
+        out.push("linker-plugin-lto".to_string());
+    }
+    out
+}
+
+fn record_dtlto_fallback_reason(slot: &mut Option<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || slot.is_some() {
+        return;
+    }
+    let max_bytes = crate::telemetry::MAX_REASON_STR_BYTES;
+    let bounded = if trimmed.len() <= max_bytes {
+        trimmed.to_string()
+    } else {
+        let mut end = max_bytes;
+        while !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        trimmed[..end].to_string()
+    };
+    *slot = Some(bounded);
+}
+
+fn build_dtlto_job_telemetry(
+    wall_ms: u64,
+    local_fallback_jobs: u64,
+    fallback_reason: Option<&str>,
+) -> Option<crate::proto::DtltoJobTelemetry> {
+    if wall_ms == 0 && local_fallback_jobs == 0 && fallback_reason.is_none() {
+        None
+    } else {
+        Some(crate::proto::DtltoJobTelemetry {
+            jobs: 0,
+            hits: 0,
+            misses: 0,
+            wall_ms,
+            local_fallback_jobs,
+            fallback_reason: fallback_reason.unwrap_or_default().to_string(),
+        })
+    }
 }
 
 #[allow(clippy::result_large_err)]
@@ -3928,6 +4119,10 @@ impl Executor for LocalProcessExecutor {
             flavor: crate::client::sysroot::SysrootFlavor,
         }
 
+        let is_transparent_dtlto_req = ctx
+            .dtlto_config
+            .as_ref()
+            .is_some_and(|c| c.transparent_dtlto);
         let (sysroot_lld_env, sysroot_client_glibc, has_lld_fallback_sentinel) =
             if ctx.link_mode == LinkMode::ClientVirtualSysroot {
                 let Some(ref lld_cfg) = ctx.sysroot_lld else {
@@ -3966,7 +4161,8 @@ impl Executor for LocalProcessExecutor {
                     };
                 }
                 let flavor = sysroot_meta.flavor;
-                if crate::action_key::args_have_linker_plugin_lto(&ctx.normalized_args)
+                if (crate::action_key::args_have_linker_plugin_lto(&ctx.normalized_args)
+                    || is_transparent_dtlto_req)
                     && (flavor != crate::client::sysroot::SysrootFlavor::Linux
                         || !crate::worker::toolchain::is_lld_bin_inside_sysroot(
                             &lld_cfg.lld_bin,
@@ -4132,18 +4328,22 @@ impl Executor for LocalProcessExecutor {
                 (None, None, None)
             };
 
-        let dtlto_cfg_armed = if is_linux_ns
+        let mut dtlto_cfg_armed = if is_linux_ns
             && ctx.link_mode == LinkMode::ClientVirtualSysroot
             && sysroot_lld_env.is_some()
-            && crate::action_key::args_have_linker_plugin_lto(&ctx.normalized_args)
+            && ((!is_transparent_dtlto_req
+                && crate::action_key::args_have_linker_plugin_lto(&ctx.normalized_args))
+                || (is_transparent_dtlto_req
+                    && crate::action_key::args_have_effective_thin_lto_only(&ctx.normalized_args)))
         {
             ctx.dtlto_config.as_ref()
         } else {
             None
         };
+        let mut dtlto_fallback = is_transparent_dtlto_req && dtlto_cfg_armed.is_none();
         let (
-            dtlto_dir_opt,
-            dtlto_sock_path,
+            mut dtlto_dir_opt,
+            mut dtlto_sock_path,
             _dtlto_sock_guard,
             mut dtlto_listener,
             tracked_emit_intermediates,
@@ -4292,6 +4492,9 @@ impl Executor for LocalProcessExecutor {
         let mut lld_swap_handled = false;
         let mut dtlto_accepts: usize = 0;
         let mut dtlto_distribute_handled = false;
+        let mut dtlto_wall_ms: u64 = 0;
+        let mut dtlto_local_fallback_jobs: u64 = 0;
+        let mut dtlto_fallback_reason: Option<String> = None;
         let mut attempt = 0u8;
 
         let (stdout, stderr, mut bc_driver, pipelined_uploaded_digests) = 'attempt_loop: loop {
@@ -4369,7 +4572,14 @@ impl Executor for LocalProcessExecutor {
                 final_args.push("-Z".to_string());
                 final_args.push(format!("threads={}", ctx.parallel_frontend_threads));
             }
-            final_args.extend(expanded_args.iter().cloned());
+            if dtlto_cfg_armed
+                .as_ref()
+                .is_some_and(|c| c.transparent_dtlto)
+            {
+                final_args.extend(rewrite_args_for_transparent_dtlto(&expanded_args));
+            } else {
+                final_args.extend(expanded_args.iter().cloned());
+            }
             if let Some(ref lld_env) = sysroot_lld_env {
                 let pos = final_args
                     .iter()
@@ -4538,13 +4748,16 @@ impl Executor for LocalProcessExecutor {
                         format!("{CANONICAL_PREFIX}/ctl/bc_lld_err.txt"),
                     ));
                 }
-                if lld_boost_sock_path.is_some() {
+                if lld_boost_sock_path.is_some() && lld_boost_listener.is_some() {
                     env_vars.push((
                         crate::worker::lld_driver::ENV_LLD_BOOST_IPC_SOCKET.to_string(),
                         format!("{CANONICAL_PREFIX}/lld_boost.sock"),
                     ));
                 }
-                if dtlto_dir_opt.is_some() && dtlto_sock_path.is_some() {
+                if let Some(dtlto_cfg) = dtlto_cfg_armed
+                    && dtlto_dir_opt.is_some()
+                    && dtlto_sock_path.is_some()
+                {
                     env_vars.push((
                         crate::worker::lld_driver::ENV_LLD_DTLTO_IPC_SOCKET.to_string(),
                         format!("{CANONICAL_PREFIX}/dtlto.sock"),
@@ -4561,6 +4774,12 @@ impl Executor for LocalProcessExecutor {
                         crate::worker::lld_driver::ENV_LLD_DTLTO_FALLBACK_SENTINEL.to_string(),
                         format!("{CANONICAL_PREFIX}/ctl/dtlto_fallback"),
                     ));
+                    if dtlto_cfg.transparent_dtlto {
+                        env_vars.push((
+                            crate::worker::lld_driver::ENV_LLD_DTLTO_TRANSPARENT.to_string(),
+                            "1".to_string(),
+                        ));
+                    }
                 }
                 let in_sandbox_cwd = if canonical_ws_rel_dir.is_some() {
                     format!("{CANONICAL_PREFIX}/ws")
@@ -4582,7 +4801,9 @@ impl Executor for LocalProcessExecutor {
                         .and_then(|e| e.dsymutil_bin.as_deref()),
                     bc_objs_host_dir: bc_obj_dir_opt.as_deref(),
                     bc_lld_sock_host_path: bc_lld_sock_path.as_deref(),
-                    lld_boost_sock_host_path: lld_boost_sock_path.as_deref(),
+                    lld_boost_sock_host_path: lld_boost_sock_path
+                        .as_deref()
+                        .filter(|_| lld_boost_listener.is_some()),
                     dtlto_host_dir: dtlto_dir_opt.as_deref(),
                     dtlto_sock_host_path: dtlto_sock_path.as_deref(),
                     mount_emit_dir: ctx.rustdoc_test.is_none(),
@@ -4675,7 +4896,8 @@ impl Executor for LocalProcessExecutor {
                     .env_remove(crate::worker::lld_driver::ENV_LLD_DTLTO_IPC_SOCKET)
                     .env_remove(crate::worker::lld_driver::ENV_LLD_DTLTO_DIR)
                     .env_remove(crate::worker::lld_driver::ENV_LLD_DTLTO_HELPER)
-                    .env_remove(crate::worker::lld_driver::ENV_LLD_DTLTO_FALLBACK_SENTINEL);
+                    .env_remove(crate::worker::lld_driver::ENV_LLD_DTLTO_FALLBACK_SENTINEL)
+                    .env_remove(crate::worker::lld_driver::ENV_LLD_DTLTO_TRANSPARENT);
                 if non_ns_ws_manifest_staged
                     && let Some(exe) = self.helper_exe.as_deref()
                 {
@@ -4979,7 +5201,7 @@ impl Executor for LocalProcessExecutor {
         let mut bc_lld_swap_err: Option<String> = None;
         let mut last_cgroup_slots: u32 = current_held_slots;
 
-        let status = if let Some(ref mut drv) = bc_driver {
+        let (status, had_inflight_dtlto) = if let Some(ref mut drv) = bc_driver {
             'rustc_wait: loop {
                 if !lld_boost_handled
                     && current_held_slots > 1
@@ -5035,7 +5257,7 @@ impl Executor for LocalProcessExecutor {
                     res = child.wait() => {
                         pg_guard.disarm_process();
                         match res {
-                            Ok(status) => break status,
+                            Ok(status) => break (status, false),
                             Err(e) => {
                                 drv.watcher_stop.store(true, Ordering::Release);
                                 drv.bg_tasks.abort_all();
@@ -5117,7 +5339,7 @@ impl Executor for LocalProcessExecutor {
                                                     bc_lld_swap_err.get_or_insert_with(|| {
                                                         "rustc exited prematurely during bitcode lld swap".to_string()
                                                     });
-                                                    break 'rustc_wait status;
+                                                    break 'rustc_wait (status, false);
                                                 }
                                                 Err(e) => {
                                                     drv.watcher_stop.store(true, Ordering::Release);
@@ -5186,7 +5408,7 @@ impl Executor for LocalProcessExecutor {
                                                         bc_lld_swap_err.get_or_insert_with(|| {
                                                             "rustc exited prematurely during bitcode lld swap".to_string()
                                                         });
-                                                        break 'rustc_wait status;
+                                                        break 'rustc_wait (status, false);
                                                     }
                                                     Err(e) => {
                                                         drv.watcher_stop.store(true, Ordering::Release);
@@ -5227,7 +5449,7 @@ impl Executor for LocalProcessExecutor {
                                                     bc_lld_swap_err.get_or_insert_with(|| {
                                                         "rustc exited prematurely during bitcode lld swap".to_string()
                                                     });
-                                                    break 'rustc_wait status;
+                                                    break 'rustc_wait (status, false);
                                                 }
                                                 Err(e) => {
                                                     drv.bg_tasks.abort_all();
@@ -5275,7 +5497,7 @@ impl Executor for LocalProcessExecutor {
                                                     bc_lld_swap_err.get_or_insert_with(|| {
                                                         "rustc exited prematurely during bitcode lld swap".to_string()
                                                     });
-                                                    break 'rustc_wait status;
+                                                    break 'rustc_wait (status, false);
                                                 }
                                                 Err(e) => {
                                                     drv.bg_tasks.abort_all();
@@ -5341,7 +5563,7 @@ impl Executor for LocalProcessExecutor {
                                                 bc_lld_swap_err.get_or_insert_with(|| {
                                                     "rustc exited prematurely during bitcode lld swap".to_string()
                                                 });
-                                                break 'rustc_wait status;
+                                                break 'rustc_wait (status, false);
                                             }
                                             Err(e) => {
                                                 return ExecutionOutcome::ExecutionError(format!(
@@ -5404,7 +5626,7 @@ impl Executor for LocalProcessExecutor {
                                                 bc_lld_swap_err.get_or_insert_with(|| {
                                                     "rustc exited prematurely during bitcode lld swap".to_string()
                                                 });
-                                                break 'rustc_wait status;
+                                                break 'rustc_wait (status, false);
                                             }
                                             Err(e) => {
                                                 return ExecutionOutcome::ExecutionError(format!(
@@ -5517,38 +5739,22 @@ impl Executor for LocalProcessExecutor {
                             ctx.job_id, ctx.timeout
                         ));
                     }
-                    res = child.wait() => {
-                        pg_guard.disarm_process();
-                        let had_inflight_dtlto = dtlto_conn_fut.take().is_some();
-                        if had_inflight_dtlto
-                            && let Some(dtlto_cfg) = dtlto_cfg_armed
-                        {
-                            cleanup_dtlto_abort_state(
-                                &dtlto_abort_state,
-                                &dtlto_cfg.bridge,
-                                &ctx.job_id,
-                                "rustc exited prematurely during DTLTO IPC",
-                            )
-                            .await;
-                        }
-                        match res {
-                            Ok(status) => {
-                                break status;
-                            }
-                            Err(e) => {
-                                return ExecutionOutcome::ExecutionError(format!(
-                                    "failed waiting on child process: {e}"
-                                ));
-                            }
-                        }
-                    }
                     outcome = async { dtlto_conn_fut.as_mut().expect("checked").await }, if dtlto_conn_fut.is_some() => {
                         dtlto_conn_fut = None;
                         match outcome {
                             DtltoConnOutcome::Done {
                                 resumed_slots,
                                 distribute_handled,
+                                wall_ms,
+                                local_fallback_jobs,
+                                fallback_reason,
                             } => {
+                                dtlto_wall_ms = dtlto_wall_ms.saturating_add(wall_ms);
+                                dtlto_local_fallback_jobs =
+                                    dtlto_local_fallback_jobs.saturating_add(local_fallback_jobs);
+                                if let Some(reason) = fallback_reason {
+                                    record_dtlto_fallback_reason(&mut dtlto_fallback_reason, &reason);
+                                }
                                 if distribute_handled {
                                     dtlto_distribute_handled = true;
                                 }
@@ -5571,6 +5777,31 @@ impl Executor for LocalProcessExecutor {
                                 }
                                 kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
                                 return exec_err;
+                            }
+                        }
+                    }
+                    res = child.wait() => {
+                        pg_guard.disarm_process();
+                        let had_inflight_dtlto = dtlto_conn_fut.take().is_some();
+                        if had_inflight_dtlto
+                            && let Some(dtlto_cfg) = dtlto_cfg_armed
+                        {
+                            cleanup_dtlto_abort_state(
+                                &dtlto_abort_state,
+                                &dtlto_cfg.bridge,
+                                &ctx.job_id,
+                                "rustc exited prematurely during DTLTO IPC",
+                            )
+                            .await;
+                        }
+                        match res {
+                            Ok(status) => {
+                                break (status, had_inflight_dtlto);
+                            }
+                            Err(e) => {
+                                return ExecutionOutcome::ExecutionError(format!(
+                                    "failed waiting on child process: {e}"
+                                ));
                             }
                         }
                     }
@@ -5659,6 +5890,8 @@ impl Executor for LocalProcessExecutor {
                         lld_boost_accepts = lld_boost_accepts.saturating_add(1);
                         let max_boost_accepts = if ctx.rustdoc_test.is_some() {
                             1024
+                        } else if is_transparent_dtlto_req {
+                            3
                         } else if dtlto_cfg_armed.is_some() {
                             2
                         } else {
@@ -5778,6 +6011,12 @@ impl Executor for LocalProcessExecutor {
                     embeds_canonical_out_path: false,
                 },
                 inline_outputs: Vec::new(),
+                dtlto_fallback,
+                dtlto_telemetry: build_dtlto_job_telemetry(
+                    dtlto_wall_ms,
+                    dtlto_local_fallback_jobs,
+                    dtlto_fallback_reason.as_deref(),
+                ),
             };
         }
 
@@ -5866,6 +6105,85 @@ impl Executor for LocalProcessExecutor {
             {
                 attempt = 1;
                 continue 'attempt_loop;
+            }
+            if attempt == 0
+                && !had_inflight_dtlto
+                && dtlto_cfg_armed
+                    .as_ref()
+                    .is_some_and(|c| c.transparent_dtlto)
+            {
+                let ctl_dir = ctx.sandbox.ctl_dir.clone();
+                let sentinel_res = tokio::task::spawn_blocking(move || {
+                    safe_fs::read_confined_string_capped(
+                        &ctl_dir,
+                        Path::new("dtlto_fallback"),
+                        MAX_SENTINEL_BYTES,
+                    )
+                })
+                .await;
+                match sentinel_res {
+                    Ok(Ok(raw)) => {
+                        dtlto_fallback = true;
+                        let trimmed = raw.trim();
+                        let reason = if trimmed.is_empty() {
+                            "transparent DTLTO whole-link fallback".to_string()
+                        } else {
+                            trimmed.to_string()
+                        };
+                        record_dtlto_fallback_reason(&mut dtlto_fallback_reason, &reason);
+
+                        let ctl_dir = ctx.sandbox.ctl_dir.clone();
+                        let dtlto_dir_c = dtlto_dir_opt.clone();
+                        let emit_dir_c = ctx.sandbox.emit_dir.clone();
+                        let tracked_c = Arc::clone(&tracked_emit_intermediates);
+                        let cleanup_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                            safe_fs::unlink_confined_file(&ctl_dir, Path::new("dtlto_fallback"))
+                                .map_err(|e| format!("failed unlinking ctl/dtlto_fallback: {e}"))?;
+                            safe_fs::unlink_confined_file(&ctl_dir, Path::new("lld_fallback.txt"))
+                                .map_err(|e| {
+                                    format!("failed unlinking ctl/lld_fallback.txt: {e}")
+                                })?;
+                            if let Some(ref dtlto_dir) = dtlto_dir_c {
+                                cleanup_dtlto_intermediates(dtlto_dir, &emit_dir_c, &tracked_c)?;
+                            }
+                            wipe_confined_dir_children(&emit_dir_c)?;
+                            Ok(())
+                        })
+                        .await;
+                        match cleanup_res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(msg)) => {
+                                return ExecutionOutcome::ExecutionError(format!(
+                                    "failed cleaning transparent DTLTO fallback state: {msg}"
+                                ));
+                            }
+                            Err(e) => {
+                                return ExecutionOutcome::ExecutionError(format!(
+                                    "transparent DTLTO fallback cleanup task panicked: {e}"
+                                ));
+                            }
+                        }
+
+                        dtlto_cfg_armed = None;
+                        dtlto_dir_opt = None;
+                        dtlto_sock_path = None;
+                        dtlto_listener = None;
+                        current_held_slots = current_held_slots.max(1);
+                        attempt = 1;
+                        continue 'attempt_loop;
+                    }
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(Err(e)) => {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "rejected unsafe dtlto_fallback sentinel: {e}"
+                        ));
+                    }
+                    Err(e) => {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "dtlto_fallback sentinel read task failed: {e}"
+                        ));
+                    }
+                }
             }
             if ctx.link_mode == LinkMode::ClientVirtualSysroot {
                 if has_lld_fallback_sentinel {
@@ -5995,6 +6313,12 @@ impl Executor for LocalProcessExecutor {
                     embeds_canonical_out_path: false,
                 },
                 inline_outputs: Vec::new(),
+                dtlto_fallback,
+                dtlto_telemetry: build_dtlto_job_telemetry(
+                    dtlto_wall_ms,
+                    dtlto_local_fallback_jobs,
+                    dtlto_fallback_reason.as_deref(),
+                ),
             };
         }
 
@@ -6812,6 +7136,12 @@ impl Executor for LocalProcessExecutor {
                 embeds_canonical_out_path: path_leaks.embeds_out,
             },
             inline_outputs,
+            dtlto_fallback,
+            dtlto_telemetry: build_dtlto_job_telemetry(
+                dtlto_wall_ms,
+                dtlto_local_fallback_jobs,
+                dtlto_fallback_reason.as_deref(),
+            ),
         }
     }
 }
@@ -6926,6 +7256,7 @@ mod tests {
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => (result, inline_outputs),
             ExecutionOutcome::ShardCompleted { .. } => {
                 panic!("expected Completed, got ShardCompleted")
@@ -7030,6 +7361,7 @@ mod tests {
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => (result, inline_outputs),
             ExecutionOutcome::ShardCompleted { .. } => {
                 panic!("expected Completed, got ShardCompleted")
@@ -7183,6 +7515,7 @@ mod tests {
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs: _,
+                ..
             } => (result, ()),
             ExecutionOutcome::ShardCompleted { .. } => {
                 panic!("expected Completed, got ShardCompleted")
@@ -7337,6 +7670,7 @@ mod tests {
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => (result, inline_outputs),
             ExecutionOutcome::ShardCompleted { .. } => {
                 panic!("expected Completed, got ShardCompleted")
@@ -7422,6 +7756,7 @@ mod tests {
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => (result, inline_outputs),
             ExecutionOutcome::ShardCompleted { .. } => {
                 panic!("expected Completed, got ShardCompleted")
@@ -7487,6 +7822,7 @@ mod tests {
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => (result, inline_outputs),
             ExecutionOutcome::ShardCompleted { .. } => {
                 panic!("expected Completed, got ShardCompleted")
@@ -7626,6 +7962,7 @@ mod tests {
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => (result, inline_outputs),
             ExecutionOutcome::ShardCompleted { .. } => {
                 panic!("expected Completed, got ShardCompleted")
@@ -7740,6 +8077,7 @@ mod tests {
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => (result, inline_outputs),
             ExecutionOutcome::ShardCompleted { .. } => {
                 panic!("expected Completed, got ShardCompleted")
@@ -8468,6 +8806,7 @@ mod tests {
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => (result, inline_outputs),
             other => panic!("expected Completed for real bin, got {other:?}"),
         };
@@ -8787,6 +9126,7 @@ exec "$SHARDC_LLD_BIN" "$@"
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => (result, inline_outputs),
             other => panic!("expected Completed, got {other:?}"),
         };
@@ -9588,6 +9928,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => (result, inline_outputs),
             other => panic!("expected Completed, got {other:?}"),
         };
@@ -9710,6 +10051,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => {
                 assert_eq!(result.exit_code, 0);
                 assert!(inline_outputs.is_empty());
@@ -11963,6 +12305,7 @@ print("FORK_CONTAINED")
                 ExecutionOutcome::Completed {
                     result,
                     inline_outputs,
+                    ..
                 } => (result, inline_outputs, uploader),
                 other => panic!("expected Completed, got {other:?}"),
             }
@@ -13216,6 +13559,7 @@ echo "running 1 test from $PWD/lib.rs"
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => {
                 assert_eq!(result.exit_code, 0);
                 let stdout_str = String::from_utf8_lossy(&result.stdout);
@@ -13753,6 +14097,7 @@ done
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => {
                 assert_eq!(result.exit_code, 0);
                 let manifest_out = result
@@ -13786,6 +14131,7 @@ done
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => {
                 assert_eq!(result.exit_code, 0);
                 let manifest_out = result
@@ -13816,6 +14162,7 @@ done
             ExecutionOutcome::Completed {
                 result,
                 inline_outputs,
+                ..
             } => {
                 assert_eq!(result.exit_code, 0);
                 assert_eq!(
@@ -14254,6 +14601,7 @@ done
             bridge: bridge_park_reject.clone(),
             local_clang_bin: None,
             work_dir: work_dir.clone(),
+            transparent_dtlto: false,
         };
         let srv_fut = handle_dtlto_ipc_connection(
             server_stream,
@@ -14378,6 +14726,7 @@ with open(out_dir + "/output.o", "wb") as f:
             bridge: bridge_tier1.clone(),
             local_clang_bin: Some(fake_clang),
             work_dir: work_dir.clone(),
+            transparent_dtlto: false,
         };
         let srv_fut2 = handle_dtlto_ipc_connection(
             server_stream2,
@@ -14421,7 +14770,10 @@ with open(out_dir + "/output.o", "wb") as f:
             conn_out2,
             DtltoConnOutcome::Done {
                 resumed_slots: Some((2, false)),
-                distribute_handled: true
+                distribute_handled: true,
+                local_fallback_jobs: 1,
+                fallback_reason: None,
+                ..
             }
         ));
         let native_o_bytes = std::fs::read(emit_dir.join("bin.0.native.o")).unwrap();
@@ -14440,5 +14792,67 @@ with open(out_dir + "/output.o", "wb") as f:
         assert!(!emit_dir.join("bin.0.thinlto.bc.imports").exists());
         assert!(!emit_dir.join("bin.0.native.o").exists());
         assert!(emit_dir.join("final_bin").is_file());
+    }
+
+    #[test]
+    fn rewrite_args_for_transparent_dtlto_strips_all_lto_variants_and_preserves_rest() {
+        let args: Vec<String> = vec![
+            "--crate-name",
+            "demo",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "lto=thin",
+            "-Clto=fat",
+            "--codegen=lto=thin",
+            "--codegen",
+            "lto=yes",
+            "-C",
+            "linker_plugin_lto=off",
+            "--codegen=linker-plugin-lto=no",
+            "-C",
+            "lto_foo=1",
+            "--cfg",
+            "-Clto=thin",
+            "-Z",
+            "threads=4",
+            "--",
+            "-C",
+            "lto=thin",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let rewritten = rewrite_args_for_transparent_dtlto(&args);
+        assert_eq!(
+            rewritten,
+            vec![
+                "--crate-name",
+                "demo",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "lto_foo=1",
+                "--cfg",
+                "-Clto=thin",
+                "-Z",
+                "threads=4",
+                "-C",
+                "linker-plugin-lto",
+                "--",
+                "-C",
+                "lto=thin",
+            ]
+        );
+
+        let without_dashdash: Vec<String> = vec!["--crate-type", "bin", "-C", "lto=thin"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            rewrite_args_for_transparent_dtlto(&without_dashdash),
+            vec!["--crate-type", "bin", "-C", "linker-plugin-lto"]
+        );
     }
 }

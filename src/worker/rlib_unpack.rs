@@ -616,12 +616,20 @@ fn stage_native_slice<R: Read + Seek>(
     Ok(format!("{canonical_base}/native/{final_name}"))
 }
 
+#[derive(Debug, Clone, Copy)]
+enum RlibMemberKind {
+    RawBitcode,
+    EmbeddedLlvmbc { rel_off: u64, len: u64 },
+    NativeElf,
+}
+
 pub fn unpack_rlibs_for_dtlto(
     lld_args: &[String],
     dtlto_stage_dir: &Path,
     canonical_dtlto_dir: &str,
     max_staged_bytes: u64,
     cwd: &Path,
+    extract_embedded_llvmbc: bool,
 ) -> Result<UnpackRlibsOutcome, UnpackRlibsError> {
     let canonical_base = canonical_dtlto_dir.trim_end_matches('/');
     let mut rewritten_args = Vec::with_capacity(lld_args.len());
@@ -731,8 +739,9 @@ pub fn unpack_rlibs_for_dtlto(
                 .len();
 
             // Pass 1 (O(1) RAM): validate every non-metadata member is LLVM bitcode or ELF,
-            // and count bitcode members.
+            // cache member kind + spans, and count bitcode members.
             let mut bitcode_members: usize = 0;
+            let mut cached_members: Vec<(RlibMemberKind, u64, u64)> = Vec::new();
             scan_ar_members(&mut file, total_len, |r, member| {
                 if is_skipped_rlib_member(&member.name) {
                     return Ok(());
@@ -740,6 +749,11 @@ pub fn unpack_rlibs_for_dtlto(
                 let is_bc = is_llvm_bitcode_reader(r, member.payload_offset, member.payload_len)?;
                 if is_bc {
                     bitcode_members += 1;
+                    cached_members.push((
+                        RlibMemberKind::RawBitcode,
+                        member.payload_offset,
+                        member.payload_len,
+                    ));
                     return Ok(());
                 }
                 if member.payload_len < 4 {
@@ -756,6 +770,55 @@ pub fn unpack_rlibs_for_dtlto(
                         "unsupported non-ELF rlib member {:?}",
                         member.name
                     )));
+                }
+                if extract_embedded_llvmbc {
+                    match crate::worker::bitcode::find_elf_section_span_reader(
+                        r,
+                        member.payload_offset,
+                        member.payload_len,
+                        b".llvmbc",
+                    ) {
+                        Ok(Some((rel_off, len))) => {
+                            let sec_abs =
+                                member.payload_offset.checked_add(rel_off).ok_or_else(|| {
+                                    ArScanError::InvalidFormat(format!(
+                                        "rlib member {:?} .llvmbc offset overflow",
+                                        member.name
+                                    ))
+                                })?;
+                            if !is_llvm_bitcode_reader(r, sec_abs, len)? {
+                                return Err(ArScanError::InvalidFormat(format!(
+                                    "non-bitcode .llvmbc section in rlib member {:?}",
+                                    member.name
+                                )));
+                            }
+                            bitcode_members += 1;
+                            cached_members.push((
+                                RlibMemberKind::EmbeddedLlvmbc { rel_off, len },
+                                member.payload_offset,
+                                member.payload_len,
+                            ));
+                        }
+                        Ok(None) => {
+                            cached_members.push((
+                                RlibMemberKind::NativeElf,
+                                member.payload_offset,
+                                member.payload_len,
+                            ));
+                        }
+                        Err(err) => {
+                            return Err(ArScanError::InvalidFormat(format!(
+                                "invalid .llvmbc ELF section in rlib member {:?}: {err}",
+                                member.name
+                            )));
+                        }
+                    }
+                } else {
+                    cached_members.push((
+                        RlibMemberKind::NativeElf,
+                        member.payload_offset,
+                        member.payload_len,
+                    ));
                 }
                 Ok(())
             })?;
@@ -776,24 +839,17 @@ pub fn unpack_rlibs_for_dtlto(
 
             let archive_idx = next_archive_idx;
             next_archive_idx += 1;
-            let mut member_idx: usize = 0;
-            let mut staged_members: Vec<String> = Vec::new();
-            let mut pass2_err: Option<UnpackRlibsError> = None;
+            let mut staged_members: Vec<String> = Vec::with_capacity(cached_members.len());
 
-            // Pass 2 (O(1) RAM): stream bitcode and native ELF members to disk.
-            let scan_res = scan_ar_members(&mut file, total_len, |r, member| {
-                if is_skipped_rlib_member(&member.name) {
-                    return Ok(());
-                }
-                let cur_member_idx = member_idx;
-                member_idx += 1;
-
-                let is_bc = is_llvm_bitcode_reader(r, member.payload_offset, member.payload_len)?;
-                let staged_path = if is_bc {
-                    stage_bitcode_slice(
-                        r,
-                        member.payload_offset,
-                        member.payload_len,
+            // Pass 2 (O(1) RAM): stream cached bitcode, embedded .llvmbc, and native ELF spans to disk.
+            for (cur_member_idx, (kind, payload_offset, payload_len)) in
+                cached_members.into_iter().enumerate()
+            {
+                let staged_path = match kind {
+                    RlibMemberKind::RawBitcode => stage_bitcode_slice(
+                        &mut file,
+                        payload_offset,
+                        payload_len,
                         dtlto_stage_dir,
                         canonical_base,
                         max_staged_bytes,
@@ -801,12 +857,30 @@ pub fn unpack_rlibs_for_dtlto(
                         &mut staged_total_bytes,
                         &mut staged_bitcode_count,
                         &mut bitcode_digest_counts,
-                    )
-                } else {
-                    stage_native_slice(
-                        r,
-                        member.payload_offset,
-                        member.payload_len,
+                    )?,
+                    RlibMemberKind::EmbeddedLlvmbc { rel_off, len } => {
+                        let sec_abs = payload_offset.checked_add(rel_off).ok_or_else(|| {
+                            UnpackRlibsError::Fallback(
+                                "rlib .llvmbc section offset overflow".to_string(),
+                            )
+                        })?;
+                        stage_bitcode_slice(
+                            &mut file,
+                            sec_abs,
+                            len,
+                            dtlto_stage_dir,
+                            canonical_base,
+                            max_staged_bytes,
+                            &mut staged_dir_created,
+                            &mut staged_total_bytes,
+                            &mut staged_bitcode_count,
+                            &mut bitcode_digest_counts,
+                        )?
+                    }
+                    RlibMemberKind::NativeElf => stage_native_slice(
+                        &mut file,
+                        payload_offset,
+                        payload_len,
                         archive_idx,
                         cur_member_idx,
                         dtlto_stage_dir,
@@ -816,24 +890,10 @@ pub fn unpack_rlibs_for_dtlto(
                         &mut native_dir_created,
                         &mut staged_total_bytes,
                         &mut staged_native_count,
-                    )
+                    )?,
                 };
-
-                match staged_path {
-                    Ok(path) => {
-                        staged_members.push(path);
-                        Ok(())
-                    }
-                    Err(err) => {
-                        pass2_err = Some(err);
-                        Err(ArScanError::InvalidFormat("unpack aborted".to_string()))
-                    }
-                }
-            });
-            if let Some(err) = pass2_err {
-                return Err(err);
+                staged_members.push(staged_path);
             }
-            scan_res?;
 
             if whole_archive {
                 rewritten_args.extend(staged_members);
@@ -1030,6 +1090,7 @@ mod tests {
             "/__shardc__/dtlto",
             DEFAULT_MAX_DTLTO_STAGED_BYTES,
             &work,
+            false,
         )
         .expect("unpack should succeed");
 
@@ -1094,6 +1155,7 @@ mod tests {
             "/__shardc__/dtlto",
             DEFAULT_MAX_DTLTO_STAGED_BYTES,
             &work,
+            false,
         )
         .unwrap();
         assert_eq!(res_no_nat.staged_bitcode_count, 1);
@@ -1111,6 +1173,7 @@ mod tests {
                 "/__shardc__/dtlto",
                 DEFAULT_MAX_DTLTO_STAGED_BYTES,
                 &work,
+                false,
             ),
             Err(UnpackRlibsError::Fallback(_))
         ));
@@ -1124,6 +1187,7 @@ mod tests {
                 "/__shardc__/dtlto",
                 DEFAULT_MAX_DTLTO_STAGED_BYTES,
                 &work,
+                false,
             ),
             Err(UnpackRlibsError::Fallback(_))
         ));
@@ -1136,6 +1200,7 @@ mod tests {
                 "/__shardc__/dtlto",
                 DEFAULT_MAX_DTLTO_STAGED_BYTES,
                 &work,
+                false,
             ),
             Err(UnpackRlibsError::Fallback(_))
         ));
@@ -1152,6 +1217,7 @@ mod tests {
                 "/__shardc__/dtlto",
                 DEFAULT_MAX_DTLTO_STAGED_BYTES,
                 &work,
+                false,
             ),
             Err(UnpackRlibsError::Fallback(_))
         ));
@@ -1164,8 +1230,161 @@ mod tests {
             "/__shardc__/dtlto",
             expected_bytes - 1,
             &work,
+            false,
         )
         .expect_err("cap exceeded must fail closed");
         assert!(matches!(cap_err, UnpackRlibsError::Fallback(_)));
+    }
+
+    fn make_elf64_le_with_llvmbc(llvmbc_payload: Option<&[u8]>) -> Vec<u8> {
+        let shstrtab: &[u8] = if llvmbc_payload.is_some() {
+            b"\0.shstrtab\0.llvmbc\0"
+        } else {
+            b"\0.shstrtab\0.text\0"
+        };
+        let sec_data = llvmbc_payload.unwrap_or(b"\xc3");
+        let sec_off = 64usize;
+        let shstrtab_off = sec_off + sec_data.len();
+        let shdr_off = (shstrtab_off + shstrtab.len() + 7) & !7;
+        let shnum = 3usize;
+        let mut buf = vec![0u8; shdr_off + shnum * 64];
+
+        buf[0..4].copy_from_slice(ELF_MAGIC);
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[40..48].copy_from_slice(&(shdr_off as u64).to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&(shnum as u16).to_le_bytes());
+        buf[62..64].copy_from_slice(&2u16.to_le_bytes());
+
+        buf[sec_off..sec_off + sec_data.len()].copy_from_slice(sec_data);
+        buf[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(shstrtab);
+
+        let s1 = shdr_off + 64;
+        buf[s1..s1 + 4].copy_from_slice(&11u32.to_le_bytes());
+        buf[s1 + 4..s1 + 8].copy_from_slice(&1u32.to_le_bytes()); // SHT_PROGBITS
+        buf[s1 + 8..s1 + 16].copy_from_slice(&0x8000_0000u64.to_le_bytes());
+        buf[s1 + 24..s1 + 32].copy_from_slice(&(sec_off as u64).to_le_bytes());
+        buf[s1 + 32..s1 + 40].copy_from_slice(&(sec_data.len() as u64).to_le_bytes());
+
+        let s2 = shdr_off + 128;
+        buf[s2..s2 + 4].copy_from_slice(&1u32.to_le_bytes());
+        buf[s2 + 4..s2 + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        buf[s2 + 24..s2 + 32].copy_from_slice(&(shstrtab_off as u64).to_le_bytes());
+        buf[s2 + 32..s2 + 40].copy_from_slice(&(shstrtab.len() as u64).to_le_bytes());
+
+        buf
+    }
+
+    #[test]
+    fn unpack_rlibs_extracts_embedded_llvmbc_only_when_enabled_and_preserves_native_and_builtins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+
+        let embedded_bc = make_bitcode(b"embedded-cgu-0");
+        let digest_bc = blake3::hash(&embedded_bc).to_hex().to_string();
+        let elf_with_bc = make_elf64_le_with_llvmbc(Some(&embedded_bc));
+        let elf_native_c = make_elf64_le_with_llvmbc(None);
+        let native_digest = blake3::hash(&elf_native_c).to_hex().to_string();
+
+        // Standard unmodified .rlib containing an ELF .o with .llvmbc + a native C .o without .llvmbc
+        let mut mixed_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut mixed_rlib, "lib.rmeta/", b"rmeta-bytes");
+        push_ar_member(&mut mixed_rlib, "cgu0.rcgu.o/", &elf_with_bc);
+        push_ar_member(&mut mixed_rlib, "c_helper.o/", &elf_native_c);
+        fs::write(work.join("libmixed-1111.rlib"), &mixed_rlib).unwrap();
+
+        // Pure-native .rlib (only native ELF without .llvmbc)
+        let mut pure_native_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut pure_native_rlib, "pure_c.o/", &elf_native_c);
+        fs::write(work.join("libpure_native.rlib"), &pure_native_rlib).unwrap();
+
+        // Excluded compiler_builtins .rlib even with .llvmbc
+        let mut builtins_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut builtins_rlib, "cb.rcgu.o/", &elf_with_bc);
+        fs::write(work.join("libcompiler_builtins-9999.rlib"), &builtins_rlib).unwrap();
+
+        let args = vec![
+            "libmixed-1111.rlib".to_string(),
+            "libpure_native.rlib".to_string(),
+            "libcompiler_builtins-9999.rlib".to_string(),
+        ];
+
+        // 1. extract_embedded_llvmbc = false leaves ELF .o with .llvmbc untouched.
+        let stage_disabled = tmp.path().join("stage_disabled");
+        let out_disabled = unpack_rlibs_for_dtlto(
+            &args,
+            &stage_disabled,
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            &work,
+            false,
+        )
+        .expect("extract_embedded_llvmbc=false should succeed");
+        assert_eq!(out_disabled.staged_bitcode_count, 0);
+        assert_eq!(out_disabled.staged_native_count, 0);
+        assert_eq!(out_disabled.rewritten_args, args);
+        assert!(!stage_disabled.exists());
+
+        // 2. extract_embedded_llvmbc = true extracts .llvmbc, keeps native C .o in native/,
+        //    passes through pure-native .rlib and excludes libcompiler_builtins*.
+        let stage_enabled = tmp.path().join("stage_enabled");
+        let out_enabled = unpack_rlibs_for_dtlto(
+            &args,
+            &stage_enabled,
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            &work,
+            true,
+        )
+        .expect("extract_embedded_llvmbc=true should succeed");
+        assert_eq!(out_enabled.staged_bitcode_count, 1);
+        assert_eq!(out_enabled.staged_native_count, 1);
+        assert_eq!(
+            out_enabled.staged_total_bytes,
+            (embedded_bc.len() + elf_native_c.len()) as u64
+        );
+        assert_eq!(
+            out_enabled.rewritten_args,
+            vec![
+                "--start-lib".to_string(),
+                format!("/__shardc__/dtlto/{digest_bc}.bc"),
+                format!("/__shardc__/dtlto/native/0_1_{native_digest}.o"),
+                "--end-lib".to_string(),
+                "libpure_native.rlib".to_string(),
+                "libcompiler_builtins-9999.rlib".to_string(),
+            ]
+        );
+        assert_eq!(
+            fs::read(stage_enabled.join(format!("{digest_bc}.bc"))).unwrap(),
+            embedded_bc
+        );
+        assert_eq!(
+            fs::read(stage_enabled.join(format!("native/0_1_{native_digest}.o"))).unwrap(),
+            elf_native_c
+        );
+
+        // 3. Non-bitcode .llvmbc section fails closed with Fallback.
+        let mut non_bc_rlib = b"!<arch>\n".to_vec();
+        let bad_elf = make_elf64_le_with_llvmbc(Some(b"NOT_LLVM_BITCODE"));
+        push_ar_member(&mut non_bc_rlib, "bad.rcgu.o/", &bad_elf);
+        fs::write(work.join("libnon_bc_llvmbc.rlib"), &non_bc_rlib).unwrap();
+        assert!(matches!(
+            unpack_rlibs_for_dtlto(
+                &["libnon_bc_llvmbc.rlib".to_string()],
+                &tmp.path().join("stage_bad_llvmbc"),
+                "/__shardc__/dtlto",
+                DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                &work,
+                true,
+            ),
+            Err(UnpackRlibsError::Fallback(_))
+        ));
     }
 }
