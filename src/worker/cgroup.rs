@@ -1617,15 +1617,20 @@ mod tests {
         assert_eq!(l8.memory_max_bytes, 14 * GIB);
         assert_eq!(l8.pids_max, 192);
 
-        // 12 slots: 2 GiB + 18 GiB -> clamped to 16 GiB, 64 + 192 = 256.
+        // 12 slots: 2 GiB + 18 GiB = 20 GiB (< 32 GiB cap), 64 + 192 = 256.
         let l12 = policy.compute_rustc_limits(12, None);
-        assert_eq!(l12.memory_max_bytes, 16 * GIB);
+        assert_eq!(l12.memory_max_bytes, 20 * GIB);
         assert_eq!(l12.pids_max, 256);
 
-        // 16 slots: 16 GiB, 64 + 256 = 320.
+        // 16 slots: 2 GiB + 24 GiB = 26 GiB (< 32 GiB cap), 64 + 256 = 320.
         let l16 = policy.compute_rustc_limits(16, None);
-        assert_eq!(l16.memory_max_bytes, 16 * GIB);
+        assert_eq!(l16.memory_max_bytes, 26 * GIB);
         assert_eq!(l16.pids_max, 320);
+
+        // 24 slots: 2 GiB + 36 GiB -> clamped to 32 GiB cap, 64 + 384 = 448.
+        let l24 = policy.compute_rustc_limits(24, None);
+        assert_eq!(l24.memory_max_bytes, 32 * GIB);
+        assert_eq!(l24.pids_max, 448);
 
         // Parent jobs/memory.max cap clamps and aligns down to 4 KiB page boundary.
         let capped = policy.compute_rustc_limits(12, Some(6 * GIB + 1234));
@@ -1727,12 +1732,12 @@ mod tests {
             8 * GIB
         );
 
-        // 1 slot with 32 GiB floor -> clamped to 16 GiB policy max.
+        // 1 slot with 48 GiB floor -> clamped to 32 GiB policy max.
         assert_eq!(
             policy
-                .compute_rustc_limits_with_floor(1, None, 32 * GIB)
+                .compute_rustc_limits_with_floor(1, None, 48 * GIB)
                 .memory_max_bytes,
-            16 * GIB
+            32 * GIB
         );
 
         // Parent cap 6 GiB + 1234 -> clamped and page-aligned down to 6 GiB.
@@ -1759,11 +1764,15 @@ mod tests {
     #[test]
     fn effective_max_job_memory_bytes_clamps_to_parent_and_handles_disabled() {
         let policy = CgroupResourcePolicy::default();
-        assert_eq!(policy.effective_max_job_memory_bytes(None), 16 * GIB);
-        assert_eq!(policy.effective_max_job_memory_bytes(Some(0)), 16 * GIB);
+        assert_eq!(policy.effective_max_job_memory_bytes(None), 32 * GIB);
+        assert_eq!(policy.effective_max_job_memory_bytes(Some(0)), 32 * GIB);
+        assert_eq!(
+            policy.effective_max_job_memory_bytes(Some(48 * GIB)),
+            32 * GIB
+        );
         assert_eq!(
             policy.effective_max_job_memory_bytes(Some(24 * GIB)),
-            16 * GIB
+            24 * GIB
         );
         assert_eq!(
             policy.effective_max_job_memory_bytes(Some(6 * GIB + 1234)),
@@ -1797,7 +1806,7 @@ mod tests {
                 supports_memory_swap_max: true,
                 supports_oom_policy: true,
             };
-            assert_eq!(systemd.effective_max_job_memory_bytes(), 16 * GIB);
+            assert_eq!(systemd.effective_max_job_memory_bytes(), 32 * GIB);
         }
     }
 
@@ -2452,11 +2461,11 @@ print(f"fork_blocked_at={len(pids)}")
             }
         );
 
-        // Escalation above max_job_memory_bytes (16 GiB) clamps to max_job_memory_bytes.
+        // Escalation above max_job_memory_bytes (32 GiB) clamps to max_job_memory_bytes.
         assert_eq!(
-            policy.compute_dtlto_limits(None, 32 * GIB),
+            policy.compute_dtlto_limits(None, 48 * GIB),
             CgroupJobLimits {
-                memory_max_bytes: 16 * GIB,
+                memory_max_bytes: 32 * GIB,
                 pids_max: 64,
             }
         );

@@ -13583,10 +13583,12 @@ mod tests {
         );
         fs::write(&so_235_path, &so_235_bytes).unwrap();
         let so_235_digest = DagStore::hash_file(&so_235_path).unwrap();
-        let json_235 = format!(
-            r#"{{"$message_type":"artifact","artifact":"{}","emit":"link"}}"#,
-            so_235_path.display()
-        );
+        let json_235 = serde_json::json!({
+            "$message_type": "artifact",
+            "artifact": so_235_path,
+            "emit": "link",
+        })
+        .to_string();
         maybe_record_local_json_artifact(
             json_235.as_bytes(),
             tmp.path(),
@@ -13609,10 +13611,12 @@ mod tests {
         );
         fs::write(&so_priv_path, &so_priv_bytes).unwrap();
         let so_priv_digest = DagStore::hash_file(&so_priv_path).unwrap();
-        let json_priv = format!(
-            r#"{{"$message_type":"artifact","artifact":"{}","emit":"link"}}"#,
-            so_priv_path.display()
-        );
+        let json_priv = serde_json::json!({
+            "$message_type": "artifact",
+            "artifact": so_priv_path,
+            "emit": "link",
+        })
+        .to_string();
         maybe_record_local_json_artifact(
             json_priv.as_bytes(),
             tmp.path(),
