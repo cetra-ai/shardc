@@ -474,6 +474,16 @@ fn main() {
             }
             assert!(fs::metadata("/dev/tty").is_ok(), "expected /dev/tty metadata probe to succeed");
         }
+        "proc_fd_dir_listing" => {
+            for p in ["/proc/self/fd", "/proc/thread-self/fd"] {
+                let mut count = 0usize;
+                for entry in fs::read_dir(p).expect("read_dir proc fd") {
+                    let _ = entry.expect("proc fd entry");
+                    count += 1;
+                }
+                assert!(count > 0, "expected non-empty {p}");
+            }
+        }
         other => panic!("unknown probe mode: {other}"),
     }
 }
@@ -1393,5 +1403,26 @@ fn observer_returns_enxio_on_dev_tty_open_and_stays_qualified() {
             );
         }
         other => panic!("expected Tier1Portable for /dev/tty open_dev_tty_rw, got {other:?}"),
+    }
+}
+
+#[test]
+fn observer_exempts_proc_self_fd_dir_listing_without_recording_pid() {
+    assert_supported();
+    let tc = toolchain();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = base_config(tmp.path(), &tc.probe_bin);
+
+    let run = run_probe(&cfg, "proc_fd_dir_listing", &[], Vec::new());
+    assert_eq!(run.exit_code, 0);
+    match run.outcome {
+        ObservedOutcome::Qualified { tier, external_deps } => {
+            assert_eq!(tier, ObservedTier::Tier1Portable);
+            assert!(
+                external_deps.is_empty(),
+                "expected zero /proc/*/fd DirListing observations, got {external_deps:?}"
+            );
+        }
+        other => panic!("expected Tier1Portable for proc_fd_dir_listing, got {other:?}"),
     }
 }

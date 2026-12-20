@@ -1469,6 +1469,12 @@ impl ObserverState {
             return true;
         }
 
+        if matches!(kind, AccessKind::ReadOrStat { .. } | AccessKind::DirListing)
+            && is_exempt_proc_fd_dir(resolved_path, tgid, tid)
+        {
+            return true;
+        }
+
         // Remaining Rule F exemptions apply strictly to ReadOrStat (never DirListing or Exec).
         if !matches!(kind, AccessKind::ReadOrStat { .. }) {
             return false;
@@ -1776,23 +1782,49 @@ fn is_allowed_proc_comm_mutation(path: &Path, tgid: u32, tid: u32) -> bool {
         && comps.next().is_none()
 }
 
-fn is_exempt_proc_metadata(path: &Path, tgid: u32, tid: u32) -> bool {
+fn proc_thread_leaf(path: &Path, tgid: u32, tid: u32) -> Option<&OsStr> {
     let tgid_s = tgid.to_string();
     let tid_s = tid.to_string();
     let mut comps = path.components();
     if comps.next() != Some(Component::RootDir) {
-        return false;
+        return None;
     }
     if comps.next() != Some(Component::Normal(OsStr::new("proc"))) {
-        return false;
+        return None;
     }
     let Some(Component::Normal(pid)) = comps.next() else {
-        return false;
+        return None;
     };
     let Some(Component::Normal(next)) = comps.next() else {
-        return false;
+        return None;
     };
-    let is_allowed_leaf = |leaf: &OsStr| -> bool {
+    if pid == OsStr::new(&tgid_s) && next == OsStr::new("task") {
+        let Some(Component::Normal(task_tid)) = comps.next() else {
+            return None;
+        };
+        if !is_all_ascii_digits(task_tid) {
+            return None;
+        }
+        let Some(Component::Normal(leaf)) = comps.next() else {
+            return None;
+        };
+        return comps.next().is_none().then_some(leaf);
+    }
+    ((pid == OsStr::new(&tgid_s) || pid == OsStr::new(&tid_s)) && comps.next().is_none())
+        .then_some(next)
+}
+
+/// Returns `true` iff `path` is the exact `/proc/<tgid>/fd`, `/proc/<tid>/fd`,
+/// or `/proc/<tgid>/task/<task_tid>/fd` directory (no trailing `/<N>` component).
+/// Safe to exempt for both `ReadOrStat` and `DirListing` because `comps.next().is_none()`
+/// guarantees `/proc/<pid>/fd/<N>` magic symlinks never match and continue to resolve
+/// via `is_proc_magic_symlink_path` to their real target path.
+fn is_exempt_proc_fd_dir(path: &Path, tgid: u32, tid: u32) -> bool {
+    proc_thread_leaf(path, tgid, tid) == Some(OsStr::new("fd"))
+}
+
+fn is_exempt_proc_metadata(path: &Path, tgid: u32, tid: u32) -> bool {
+    proc_thread_leaf(path, tgid, tid).is_some_and(|leaf| {
         matches!(
             leaf.to_str(),
             Some(
@@ -1808,24 +1840,10 @@ fn is_exempt_proc_metadata(path: &Path, tgid: u32, tid: u32) -> bool {
                     | "mountinfo"
                     | "cgroup"
                     | "comm"
+                    | "fd"
             )
         )
-    };
-    if pid == OsStr::new(&tgid_s) && next == OsStr::new("task") {
-        let Some(Component::Normal(task_tid)) = comps.next() else {
-            return false;
-        };
-        if !is_all_ascii_digits(task_tid) {
-            return false;
-        }
-        let Some(Component::Normal(leaf)) = comps.next() else {
-            return false;
-        };
-        return comps.next().is_none() && is_allowed_leaf(leaf);
-    }
-    (pid == OsStr::new(&tgid_s) || pid == OsStr::new(&tid_s))
-        && is_allowed_leaf(next)
-        && comps.next().is_none()
+    })
 }
 
 fn push_path_components_front(path: &Path, pending: &mut VecDeque<PendingComp>) {
@@ -3520,5 +3538,137 @@ mod tests {
                 "expected VcsOrNestedCargo for dangling .git symlink (follow_symlinks={follow_symlinks})"
             );
         }
+    }
+
+    #[test]
+    fn is_exempt_proc_fd_dir_and_dir_listing_exempt_own_fd_dir_only() {
+        assert!(is_exempt_proc_fd_dir(Path::new("/proc/1234/fd"), 1234, 1234));
+        assert!(is_exempt_proc_fd_dir(Path::new("/proc/1235/fd"), 1234, 1235));
+        assert!(is_exempt_proc_fd_dir(
+            Path::new("/proc/1234/task/1235/fd"),
+            1234,
+            1235
+        ));
+        assert!(!is_exempt_proc_fd_dir(
+            Path::new("/proc/1234/fd/3"),
+            1234,
+            1234
+        ));
+        assert!(!is_exempt_proc_fd_dir(Path::new("/proc/9999/fd"), 1234, 1234));
+        assert!(!is_exempt_proc_fd_dir(
+            Path::new("/proc/1234/task/1235/fd/3"),
+            1234,
+            1235
+        ));
+
+        assert!(is_exempt_proc_metadata(Path::new("/proc/1234/fd"), 1234, 1234));
+        assert!(is_exempt_proc_metadata(Path::new("/proc/1235/fd"), 1234, 1235));
+        assert!(is_exempt_proc_metadata(
+            Path::new("/proc/1234/task/1235/fd"),
+            1234,
+            1235
+        ));
+        assert!(!is_exempt_proc_metadata(
+            Path::new("/proc/1234/fd/3"),
+            1234,
+            1234
+        ));
+        assert!(!is_exempt_proc_metadata(
+            Path::new("/proc/9999/fd"),
+            1234,
+            1234
+        ));
+        assert!(!is_exempt_proc_metadata(
+            Path::new("/proc/1234/task/1235/fd/3"),
+            1234,
+            1235
+        ));
+
+        let td = tempfile::tempdir().unwrap();
+        let cfg = base_test_config(td.path());
+        fs::create_dir_all(&cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&cfg.out_dir).unwrap();
+        let priv_tmp = td.path().join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+
+        let self_tgid = std::process::id();
+        let self_tid = unsafe { libc::syscall(libc::SYS_gettid) as u32 };
+        let tgid_fd = PathBuf::from(format!("/proc/{self_tgid}/fd"));
+        let tid_fd = PathBuf::from(format!("/proc/{self_tid}/fd"));
+        let task_tid_fd = PathBuf::from(format!("/proc/{self_tgid}/task/{self_tid}/fd"));
+
+        let mut state = ObserverState::new(&cfg, priv_tmp.clone());
+        for p in [
+            Path::new("/proc/self/fd"),
+            Path::new("/proc/thread-self/fd"),
+            tgid_fd.as_path(),
+            tid_fd.as_path(),
+            task_tid_fd.as_path(),
+        ] {
+            let reply = state.observe_path_op(
+                self_tgid,
+                self_tid,
+                Path::new("/"),
+                p,
+                AccessKind::DirListing,
+                false,
+                false,
+            );
+            assert_eq!(reply, SyscallReply::Continue);
+        }
+        let (outcome, _) = state.finish(0);
+        assert!(
+            matches!(
+                outcome,
+                ObservedOutcome::Qualified {
+                    tier: ObservedTier::Tier1Portable,
+                    ref external_deps,
+                } if external_deps.is_empty()
+            ),
+            "expected Tier1Portable with empty external_deps for own /proc/*/fd DirListing, got {outcome:?}"
+        );
+
+        let mut other_pid_state = ObserverState::new(&cfg, priv_tmp.clone());
+        other_pid_state.observe_path_op(
+            self_tgid,
+            self_tid,
+            Path::new("/"),
+            Path::new("/proc/999999999/fd"),
+            AccessKind::DirListing,
+            false,
+            false,
+        );
+        let (other_outcome, _) = other_pid_state.finish(0);
+        assert!(
+            matches!(
+                other_outcome,
+                ObservedOutcome::Qualified {
+                    tier: ObservedTier::Tier2Observed,
+                    ref external_deps,
+                } if !external_deps.is_empty()
+            ),
+            "other PID's /proc/<pid>/fd must not be exempted, got {other_outcome:?}"
+        );
+
+        let mut mut_state = ObserverState::new(&cfg, priv_tmp);
+        mut_state.observe_path_op(
+            self_tgid,
+            self_tid,
+            Path::new("/"),
+            Path::new("/proc/self/fd"),
+            AccessKind::Mutation {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+        let (mut_outcome, _) = mut_state.finish(0);
+        assert!(
+            matches!(
+                mut_outcome,
+                ObservedOutcome::Disqualified(DisqualificationReason::SideEffectOutsideOutDir(_))
+            ),
+            "Mutation on /proc/self/fd must still disqualify, got {mut_outcome:?}"
+        );
     }
 }

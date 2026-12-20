@@ -1351,3 +1351,123 @@ fn main() {{
     pw.shutdown().await;
     coord.shutdown().await;
 }
+
+#[test]
+fn tier2_proc_self_fd_dir_listing_hits_across_runs_e2e() {
+    run_with_large_stack(run_tier2_proc_self_fd_dir_listing_hits_across_runs_e2e());
+}
+
+async fn run_tier2_proc_self_fd_dir_listing_hits_across_runs_e2e() {
+    assert_eq!(
+        probe_observer_support(),
+        ObserverSupportStatus::Supported,
+        "Linux SECCOMP_RET_USER_NOTIF observer must be supported for build-script Tier 2 E2E"
+    );
+
+    let root: TempDir = tempfile::Builder::new().prefix("t2fd").tempdir().unwrap();
+    let coord = TestCoordinator::start_multitenant(root.path()).await;
+    let tenant_tok = coord.create_token(AuthRole::Tenant, Some("tenant-t2fd"), "tenant-t2fd");
+    let ta = TestDaemonClient::start(root.path(), "ta", &coord.coord_url, &tenant_tok).await;
+
+    let ext_file = root.path().join("ext_config.txt");
+    fs::write(&ext_file, "rev=1\n").unwrap();
+
+    let build_rs = format!(
+        r#"use std::fs;
+use std::path::PathBuf;
+use std::time::{{SystemTime, UNIX_EPOCH}};
+
+fn main() {{
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let fd_count = fs::read_dir("/proc/self/fd").unwrap().count();
+    assert!(fd_count > 0);
+    let tfd_count = fs::read_dir("/proc/thread-self/fd").unwrap().count();
+    assert!(tfd_count > 0);
+    let ext_data = fs::read_to_string({ext_file:?}).unwrap();
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let pid = std::process::id();
+    let gen_path = out_dir.join("fd_probe.rs");
+    fs::write(
+        &gen_path,
+        format!("ext={{ext_data:?}}\nnonce={{nonce}}\npid={{pid}}\n"),
+    )
+    .unwrap();
+    println!("cargo::rustc-env=OUT_FD_PROBE={{}}", gen_path.display());
+}}
+"#,
+        ext_file = ext_file,
+    );
+
+    let manifest_dir = create_synthetic_crates_io_crate(root.path(), "proc_fd_ext", &build_rs);
+    let wrapped = ta
+        .compile_and_wrap_crate("proc_fd_ext", &manifest_dir, "pfd1")
+        .await;
+
+    let out_1 = root.path().join("out_1");
+    let out_2 = root.path().join("out_2");
+    let out_3 = root.path().join("out_3");
+    for d in [&out_1, &out_2, &out_3] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    // Run 1: misses and publishes a Tier 2 manifest (external file only, no /proc/<pid>/fd).
+    let res_1 = ta.run_stub(&wrapped, &out_1, &[]).await;
+    assert!(
+        res_1.status.success(),
+        "run 1 failed: {}",
+        String::from_utf8_lossy(&res_1.stderr)
+    );
+    let stdout_1 = String::from_utf8(res_1.stdout).unwrap();
+    let bytes_1 = fs::read(out_1.join("fd_probe.rs")).unwrap();
+    let body_1 = String::from_utf8(bytes_1.clone()).unwrap();
+    assert!(body_1.contains("ext=\"rev=1\\n\""));
+    let s1 = ta.info().await.build_script_stats;
+    assert_eq!(s1.misses, 1);
+    assert_eq!(s1.published, 1);
+    assert_eq!(s1.local_hits, 0);
+    assert_eq!(s1.disqualifications, 0);
+
+    // Run 2: fresh OUT_DIR and new child process PID -> MUST hit cache without re-executing.
+    let res_2 = ta.run_stub(&wrapped, &out_2, &[]).await;
+    assert!(
+        res_2.status.success(),
+        "run 2 failed: {}",
+        String::from_utf8_lossy(&res_2.stderr)
+    );
+    let stdout_2 = String::from_utf8(res_2.stdout).unwrap();
+    let bytes_2 = fs::read(out_2.join("fd_probe.rs")).unwrap();
+    assert_eq!(
+        bytes_2, bytes_1,
+        "Run 2 must hit cache with bit-identical fd_probe.rs (no re-execution)"
+    );
+    assert_eq!(
+        stdout_2,
+        stdout_1.replace(&out_1.display().to_string(), &out_2.display().to_string()),
+        "Run 2 stdout must rewrite OUT_DIR cleanly"
+    );
+    let s2 = ta.info().await.build_script_stats;
+    assert_eq!(s2.misses, 1);
+    assert_eq!(s2.local_hits, 1);
+    assert_eq!(s2.disqualifications, 0);
+
+    // Run 3: modify the external file -> MUST miss and re-execute.
+    fs::write(&ext_file, "rev=2\n").unwrap();
+    let res_3 = ta.run_stub(&wrapped, &out_3, &[]).await;
+    assert!(
+        res_3.status.success(),
+        "run 3 failed: {}",
+        String::from_utf8_lossy(&res_3.stderr)
+    );
+    let bytes_3 = fs::read(out_3.join("fd_probe.rs")).unwrap();
+    let body_3 = String::from_utf8(bytes_3.clone()).unwrap();
+    assert!(body_3.contains("ext=\"rev=2\\n\""));
+    assert_ne!(bytes_3, bytes_1);
+    let s3 = ta.info().await.build_script_stats;
+    assert_eq!(s3.misses, 2);
+    assert_eq!(s3.published, 2);
+    assert_eq!(s3.local_hits, 1);
+    assert_eq!(s3.disqualifications, 0);
+
+    ta.shutdown().await;
+    coord.shutdown().await;
+}
