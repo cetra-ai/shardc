@@ -3549,7 +3549,9 @@ async fn run_worker_inner(
                 supports_self_contained_linking: kvm_ctx
                     .as_ref()
                     .map_or(true, |k| k.guest_caps.supports_self_contained_linking),
-                supports_ws_extra_files: false,
+                supports_ws_extra_files: kvm_ctx
+                    .as_ref()
+                    .map_or(true, |k| k.guest_caps.supports_ws_extra_files),
                 clang: advertised_clang,
                 supports_darwin_dsymutil: advertised_darwin_dsymutil,
                 supports_darwin_llvm_ar: advertised_darwin_llvm_ar,
@@ -6438,6 +6440,20 @@ async fn run_assigned_job(
             &out_tx,
             job_id,
             "kvm guest does not support LINK_MODE_SELF_CONTAINED".to_string(),
+        )
+        .await;
+        return;
+    }
+    if crate::action_key::request_has_ws_extra_files(&req)
+        && kvm_ctx
+            .as_ref()
+            .is_some_and(|k| !k.guest_caps.supports_ws_extra_files)
+    {
+        remove_cancel(&active_cancels, &job_id);
+        send_job_error(
+            &out_tx,
+            job_id,
+            "kvm guest does not support ws_extra files".to_string(),
         )
         .await;
         return;

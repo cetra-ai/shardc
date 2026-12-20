@@ -660,7 +660,7 @@ mod linux_ops {
                 supports_real_ws_manifest: true,
                 supports_self_contained_linking: true,
                 supports_msvc_lld,
-                supports_ws_extra_files: false,
+                supports_ws_extra_files: true,
             })
         }
 

@@ -185,6 +185,9 @@ impl SandboxManager {
         let mut tree_roots: HashSet<&str> = HashSet::new();
         let mut seen_clippy_conf = false;
         let mut seen_ws_manifest = false;
+        let mut ws_extra_seen_rels: HashSet<&str> = HashSet::new();
+        let mut ws_extra_ancestor_dirs: HashSet<&str> = HashSet::new();
+        let mut ws_extra_count = 0usize;
         for entry in manifest {
             let kind = InputKind::try_from(entry.kind)
                 .map_err(|_| anyhow::anyhow!("unknown InputKind value: {}", entry.kind))?;
@@ -240,6 +243,44 @@ impl SandboxManager {
                 }
                 seen_ws_manifest = true;
             }
+            if entry.canonical_path == "ws_extra"
+                || entry
+                    .canonical_path
+                    .starts_with(crate::action_key::WS_EXTRA_PREFIX)
+            {
+                ws_extra_count += 1;
+                if ws_extra_count > crate::action_key::MAX_WS_EXTRA_FILES {
+                    anyhow::bail!(
+                        "ws_extra entries exceed MAX_WS_EXTRA_FILES ({})",
+                        crate::action_key::MAX_WS_EXTRA_FILES
+                    );
+                }
+                if kind != InputKind::Regular {
+                    anyhow::bail!(
+                        "ws_extra entry {:?} must be InputKind::Regular",
+                        entry.canonical_path
+                    );
+                }
+                if entry.is_executable || !entry.symlink_target.is_empty() {
+                    anyhow::bail!(
+                        "ws_extra entry {:?} must have is_executable=false and empty symlink_target",
+                        entry.canonical_path
+                    );
+                }
+                let Some(rel) = crate::action_key::parse_valid_ws_extra_rel(&entry.canonical_path)
+                else {
+                    anyhow::bail!("invalid ws_extra canonical_path: {:?}", entry.canonical_path);
+                };
+                if !ws_extra_seen_rels.insert(rel) {
+                    anyhow::bail!(
+                        "duplicate ws_extra entry in input manifest: {:?}",
+                        entry.canonical_path
+                    );
+                }
+                for (idx, _) in rel.match_indices('/') {
+                    ws_extra_ancestor_dirs.insert(&rel[..idx]);
+                }
+            }
             if kind == InputKind::Symlink && entry.canonical_path == "sysroot/metadata.json" {
                 anyhow::bail!("Symlink entry for \"sysroot/metadata.json\" is disallowed");
             }
@@ -262,6 +303,14 @@ impl SandboxManager {
                 if !tree_roots.insert(entry.canonical_path.as_str()) {
                     anyhow::bail!("duplicate TreeBundle entry for {:?}", entry.canonical_path);
                 }
+            }
+        }
+        for &rel in &ws_extra_seen_rels {
+            if ws_extra_ancestor_dirs.contains(rel) {
+                anyhow::bail!(
+                    "ws_extra file/directory prefix collision at {:?}",
+                    format!("{}{rel}", crate::action_key::WS_EXTRA_PREFIX)
+                );
             }
         }
         if tree_roots.contains("sysroot")
@@ -665,10 +714,123 @@ fn validate_canonical_rel_path(canonical_path: &str) -> anyhow::Result<&Path> {
         Some("ws_manifest") => anyhow::bail!(
             "ws_manifest canonical_path must be \"ws_manifest/Cargo.toml\", got {canonical_path:?}"
         ),
+        Some("ws_extra")
+            if crate::action_key::is_valid_ws_extra_canonical_path(canonical_path) =>
+        {
+            Ok(path)
+        }
+        Some("ws_extra") => {
+            anyhow::bail!("invalid ws_extra canonical_path: {canonical_path:?}")
+        }
         _ => anyhow::bail!(
-            "canonical_path must start with src/, out/, deps/, native/, sysroot/, clippy_conf/, or ws_manifest/: {canonical_path:?}"
+            "canonical_path must start with src/, out/, deps/, native/, sysroot/, clippy_conf/, ws_manifest/, or ws_extra/: {canonical_path:?}"
         ),
     }
+}
+
+/// Walks `<job_dir>/ws_extra` (if it exists) without following symlinks and returns
+/// sorted `(ws_relative_posix_path, host_abs_path)` pairs for every regular file.
+/// Fails closed if any symlink/non-regular file is encountered, if count exceeds
+/// `MAX_WS_EXTRA_FILES`, if any path fails `parse_valid_ws_extra_rel`, or if any
+/// entry conflicts with `ws_rel` via `ws_extra_rel_conflicts_with_ws_rel`.
+pub(crate) fn collect_staged_ws_extra_files(
+    job_dir: &Path,
+    ws_rel: &str,
+) -> anyhow::Result<Vec<(String, PathBuf)>> {
+    let ws_extra_root = job_dir.join("ws_extra");
+    let root_meta = match fs::symlink_metadata(&ws_extra_root) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "failed inspecting staged ws_extra dir {}",
+                    ws_extra_root.display()
+                )
+            });
+        }
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        anyhow::bail!(
+            "staged ws_extra path must be a real directory: {}",
+            ws_extra_root.display()
+        );
+    }
+    if ws_rel.is_empty() {
+        anyhow::bail!("ws_extra cannot be staged with empty ws_rel");
+    }
+
+    let mut out = Vec::new();
+    walk_ws_extra_dir(&ws_extra_root, "", 0, ws_rel, &mut out)?;
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn walk_ws_extra_dir(
+    dir: &Path,
+    rel_prefix: &str,
+    depth: usize,
+    ws_rel: &str,
+    out: &mut Vec<(String, PathBuf)>,
+) -> anyhow::Result<()> {
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry_res in fs::read_dir(dir)
+        .with_context(|| format!("failed reading ws_extra directory {}", dir.display()))?
+    {
+        let entry = entry_res.with_context(|| {
+            format!("failed reading entry in ws_extra directory {}", dir.display())
+        })?;
+        let file_name = entry.file_name();
+        let name = file_name.to_str().ok_or_else(|| {
+            anyhow::anyhow!("non-UTF-8 entry name in ws_extra: {:?}", file_name)
+        })?;
+        entries.push((name.to_string(), entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, path) in entries {
+        let next_depth = depth + 1;
+        if next_depth > crate::action_key::MAX_WS_EXTRA_PATH_DEPTH {
+            anyhow::bail!(
+                "staged ws_extra path exceeds MAX_WS_EXTRA_PATH_DEPTH ({})",
+                crate::action_key::MAX_WS_EXTRA_PATH_DEPTH
+            );
+        }
+        let rel = if rel_prefix.is_empty() {
+            name
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("failed inspecting ws_extra entry {}", path.display()))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            anyhow::bail!("symlink not allowed in ws_extra: {}", path.display());
+        }
+        if ft.is_dir() {
+            walk_ws_extra_dir(&path, &rel, next_depth, ws_rel, out)?;
+        } else if ft.is_file() {
+            if out.len() + 1 > crate::action_key::MAX_WS_EXTRA_FILES {
+                anyhow::bail!(
+                    "staged ws_extra files exceed MAX_WS_EXTRA_FILES ({})",
+                    crate::action_key::MAX_WS_EXTRA_FILES
+                );
+            }
+            let canonical = format!("{}{rel}", crate::action_key::WS_EXTRA_PREFIX);
+            if crate::action_key::parse_valid_ws_extra_rel(&canonical).is_none() {
+                anyhow::bail!("invalid staged ws_extra path: {canonical:?}");
+            }
+            if crate::action_key::ws_extra_rel_conflicts_with_ws_rel(&rel, ws_rel) {
+                anyhow::bail!(
+                    "staged ws_extra path {canonical:?} conflicts with workspace member path {ws_rel:?}"
+                );
+            }
+            out.push((rel, path));
+        } else {
+            anyhow::bail!("non-regular file in ws_extra: {}", path.display());
+        }
+    }
+    Ok(())
 }
 
 fn validate_symlink_target(dest_rel: &Path, symlink_target: &str) -> anyhow::Result<()> {
@@ -1710,5 +1872,195 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn materialize_accepts_ws_extra_and_rejects_invalid_and_collisions() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let readme_bytes = b"# Workspace README\n";
+        let guide_bytes = b"guide text\n";
+        let readme_digest = mgr
+            .cas
+            .put_bytes(None, false, readme_bytes, Duration::from_secs(10))
+            .unwrap();
+        let guide_digest = mgr
+            .cas
+            .put_bytes(None, false, guide_bytes, Duration::from_secs(10))
+            .unwrap();
+        let exec_digest = mgr
+            .cas
+            .put_bytes(None, true, readme_bytes, Duration::from_secs(10))
+            .unwrap();
+
+        let mk_reg = |canonical_path: &str, digest: &str| InputFile {
+            canonical_path: canonical_path.to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: digest.to_string(),
+            symlink_target: String::new(),
+        };
+
+        let sb = mgr
+            .materialize(
+                "job-ws-extra-ok",
+                &[
+                    mk_reg("ws_extra/README.md", &readme_digest),
+                    mk_reg("ws_extra/docs/guide.md", &guide_digest),
+                ],
+            )
+            .unwrap();
+        let readme_path = sb.job_dir.join("ws_extra/README.md");
+        let guide_path = sb.job_dir.join("ws_extra/docs/guide.md");
+        assert_eq!(fs::read(&readme_path).unwrap(), readme_bytes);
+        assert_eq!(fs::metadata(&readme_path).unwrap().mode() & 0o777, 0o444);
+        assert_eq!(fs::read(&guide_path).unwrap(), guide_bytes);
+        assert_eq!(fs::metadata(&guide_path).unwrap().mode() & 0o777, 0o444);
+
+        for (idx, bad_path) in [
+            "ws_extra",
+            "ws_extra/",
+            "ws_extra/Cargo.toml",
+            "ws_extra/Cargo.toml/x",
+            "ws_extra/../README.md",
+            "ws_extra/./README.md",
+            "ws_extra/__shardc__/a",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                mgr.materialize(
+                    &format!("job-ws-extra-bad-{idx}"),
+                    &[mk_reg(bad_path, &readme_digest)],
+                )
+                .is_err(),
+                "expected rejection for {bad_path:?}"
+            );
+        }
+
+        assert!(
+            mgr.materialize(
+                "job-ws-extra-symlink",
+                &[InputFile {
+                    canonical_path: "ws_extra/README.md".to_string(),
+                    kind: InputKind::Symlink as i32,
+                    is_executable: false,
+                    digest: String::new(),
+                    symlink_target: "../src/README.md".to_string(),
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            mgr.materialize(
+                "job-ws-extra-exec",
+                &[InputFile {
+                    canonical_path: "ws_extra/README.md".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: true,
+                    digest: exec_digest,
+                    symlink_target: String::new(),
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            mgr.materialize(
+                "job-ws-extra-dup",
+                &[
+                    mk_reg("ws_extra/README.md", &readme_digest),
+                    mk_reg("ws_extra/README.md", &readme_digest),
+                ],
+            )
+            .is_err()
+        );
+
+        let too_many: Vec<InputFile> = (0..=crate::action_key::MAX_WS_EXTRA_FILES)
+            .map(|i| mk_reg(&format!("ws_extra/f{i}.txt"), &readme_digest))
+            .collect();
+        assert!(mgr.materialize("job-ws-extra-too-many", &too_many).is_err());
+
+        assert!(
+            mgr.materialize(
+                "job-ws-extra-collision",
+                &[
+                    mk_reg("ws_extra/a", &readme_digest),
+                    mk_reg("ws_extra/a/b", &guide_digest),
+                ],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn collect_staged_ws_extra_files_rejects_symlink_and_ws_rel_conflict() {
+        let dir = TempDir::new().unwrap();
+
+        let job_empty = dir.path().join("job_empty");
+        fs::create_dir_all(&job_empty).unwrap();
+        assert!(
+            collect_staged_ws_extra_files(&job_empty, "src/cmd")
+                .unwrap()
+                .is_empty()
+        );
+
+        let job_ok = dir.path().join("job_ok");
+        fs::create_dir_all(job_ok.join("ws_extra/docs")).unwrap();
+        fs::create_dir_all(job_ok.join("ws_extra/src/other")).unwrap();
+        fs::write(job_ok.join("ws_extra/README.md"), b"readme").unwrap();
+        fs::write(job_ok.join("ws_extra/docs/guide.md"), b"guide").unwrap();
+        fs::write(job_ok.join("ws_extra/src/other/spec.txt"), b"spec").unwrap();
+        let collected = collect_staged_ws_extra_files(&job_ok, "src/cmd").unwrap();
+        assert_eq!(
+            collected,
+            vec![
+                (
+                    "README.md".to_string(),
+                    job_ok.join("ws_extra/README.md")
+                ),
+                (
+                    "docs/guide.md".to_string(),
+                    job_ok.join("ws_extra/docs/guide.md")
+                ),
+                (
+                    "src/other/spec.txt".to_string(),
+                    job_ok.join("ws_extra/src/other/spec.txt")
+                ),
+            ]
+        );
+
+        // Rejects symlink inside ws_extra/
+        let job_sym = dir.path().join("job_sym");
+        fs::create_dir_all(job_sym.join("ws_extra")).unwrap();
+        symlink("/etc/passwd", job_sym.join("ws_extra/leak.txt")).unwrap();
+        assert!(collect_staged_ws_extra_files(&job_sym, "src/cmd").is_err());
+
+        // Rejects symlink as ws_extra itself
+        let job_root_sym = dir.path().join("job_root_sym");
+        fs::create_dir_all(&job_root_sym).unwrap();
+        symlink(job_ok.join("ws_extra"), job_root_sym.join("ws_extra")).unwrap();
+        assert!(collect_staged_ws_extra_files(&job_root_sym, "src/cmd").is_err());
+
+        // Rejects file colliding with ws_rel ("src/cmd") or its parent ("src")
+        let job_conflict_member = dir.path().join("job_conflict_member");
+        fs::create_dir_all(job_conflict_member.join("ws_extra/src")).unwrap();
+        fs::write(job_conflict_member.join("ws_extra/src/cmd"), b"x").unwrap();
+        assert!(collect_staged_ws_extra_files(&job_conflict_member, "src/cmd").is_err());
+
+        let job_conflict_parent = dir.path().join("job_conflict_parent");
+        fs::create_dir_all(job_conflict_parent.join("ws_extra")).unwrap();
+        fs::write(job_conflict_parent.join("ws_extra/src"), b"x").unwrap();
+        assert!(collect_staged_ws_extra_files(&job_conflict_parent, "src/cmd").is_err());
+
+        // Rejects empty ws_rel when ws_extra exists
+        assert!(collect_staged_ws_extra_files(&job_ok, "").is_err());
     }
 }

@@ -1278,6 +1278,14 @@ mod imp {
                 "real_ws_manifest_root requires real_manifest_dir_mount and cannot be combined with canonical_ws_rel_dir"
             );
         }
+        if (spec.canonical_ws_rel_dir.is_none_or(str::is_empty)
+            || spec.real_ws_manifest_root.is_some())
+            && std::fs::symlink_metadata(spec.job_dir.join("ws_extra")).is_ok()
+        {
+            anyhow::bail!(
+                "ws_extra requires non-empty canonical_ws_rel_dir and cannot be combined with real_ws_manifest_root"
+            );
+        }
         if let Some(ws_rel) = spec.canonical_ws_rel_dir {
             let ws_dest = if ws_rel.is_empty() {
                 format!("{CANONICAL_PREFIX}/ws")
@@ -1299,6 +1307,15 @@ mod imp {
                     args.push(OsString::from("--ro-bind"));
                     args.push(ws_manifest_host.into_os_string());
                     args.push(OsString::from(format!("{CANONICAL_PREFIX}/ws/Cargo.toml")));
+                }
+            }
+            if !ws_rel.is_empty() {
+                for (extra_rel, host_path) in
+                    crate::worker::sandbox::collect_staged_ws_extra_files(spec.job_dir, ws_rel)?
+                {
+                    args.push(OsString::from("--ro-bind"));
+                    args.push(host_path.into_os_string());
+                    args.push(OsString::from(format!("{CANONICAL_PREFIX}/ws/{extra_rel}")));
                 }
             }
         }
@@ -4015,5 +4032,126 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
             err.to_string().contains("overlaps worker read-only mount"),
             "expected overlap error, got: {err:#}"
         );
+    }
+
+    #[test]
+    fn build_bwrap_command_mounts_ws_extra_files_ro_and_rejects_conflicts() {
+        let dir = TempDir::new().unwrap();
+        let fake_tc = dir.path().join("fake-tc");
+        let rustc_sysroot = fake_tc.join("sysroot");
+        let rustc_bin_dir = fake_tc.join("bin");
+        let rustc_bin = rustc_bin_dir.join("rustc");
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&rustc_bin_dir).unwrap();
+        std::fs::write(&rustc_bin, b"#!/bin/sh\n").unwrap();
+
+        let ctl_dir = dir.path().join("ctl");
+        let args: Vec<String> = Vec::new();
+        let env: Vec<(String, String)> = Vec::new();
+
+        let run_bwrap = |job_dir: &Path,
+                         ws_rel: Option<&str>,
+                         mdir: Option<&str>,
+                         ws_root: Option<&str>|
+         -> anyhow::Result<Vec<String>> {
+            let spec = BwrapMountSpec {
+                bwrap_bin: Path::new("/usr/bin/bwrap"),
+                job_dir,
+                ctl_dir: &ctl_dir,
+                rustc_bin: &rustc_bin,
+                rustc_sysroot: &rustc_sysroot,
+                lld_driver_host_exe: None,
+                lld_bin_host: None,
+                dsymutil_bin_host: None,
+                bc_objs_host_dir: None,
+                bc_lld_sock_host_path: None,
+                lld_boost_sock_host_path: None,
+                mount_emit_dir: true,
+                doctest_capture_host_exe: None,
+                doctest_capture_host_dir: None,
+                cargo_locate_host_exe: None,
+                env_vars: &env,
+                jobserver_fifo_in_sandbox: None,
+                in_sandbox_cwd: if ws_rel.is_some() {
+                    "/__shardc__/ws/src/cmd"
+                } else {
+                    "/__shardc__/src"
+                },
+                in_sandbox_args: &args,
+                max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+                real_manifest_dir_mount: mdir,
+                real_out_dir_mount: None,
+                real_ws_manifest_root: ws_root,
+                canonical_ws_rel_dir: ws_rel,
+                cpu_slots: 1,
+                min_memory_bytes: 0,
+                cgroup_cpu: &CgroupCpuController::Disabled,
+                seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+            };
+            let (cmd, _, _) = build_bwrap_rustc_command(&spec)?;
+            Ok(cmd
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect())
+        };
+
+        // 1. Valid ws_extra/README.md and ws_extra/docs/spec.txt with canonical_ws_rel_dir = Some("src/cmd")
+        let job_ok = dir.path().join("job_ok");
+        std::fs::create_dir_all(job_ok.join("src")).unwrap();
+        std::fs::create_dir_all(job_ok.join("ws_extra/docs")).unwrap();
+        let readme_host = job_ok.join("ws_extra/README.md");
+        let spec_host = job_ok.join("ws_extra/docs/spec.txt");
+        std::fs::write(&readme_host, b"readme").unwrap();
+        std::fs::write(&spec_host, b"spec").unwrap();
+        let argv = run_bwrap(&job_ok, Some("src/cmd"), None, None).unwrap();
+        let readme_host_str = readme_host.to_string_lossy().into_owned();
+        let spec_host_str = spec_host.to_string_lossy().into_owned();
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--ro-bind", readme_host_str.as_str(), "/__shardc__/ws/README.md"]),
+            "expected --ro-bind for ws_extra/README.md in {argv:?}"
+        );
+        assert!(
+            argv.windows(3).any(|w| {
+                w == [
+                    "--ro-bind",
+                    spec_host_str.as_str(),
+                    "/__shardc__/ws/docs/spec.txt",
+                ]
+            }),
+            "expected --ro-bind for ws_extra/docs/spec.txt in {argv:?}"
+        );
+
+        // 2. Rejects ws_extra/src (ancestor of src/cmd)
+        let job_conflict = dir.path().join("job_conflict");
+        std::fs::create_dir_all(job_conflict.join("ws_extra")).unwrap();
+        std::fs::write(job_conflict.join("ws_extra/src"), b"conflict").unwrap();
+        assert!(run_bwrap(&job_conflict, Some("src/cmd"), None, None).is_err());
+
+        // 3. Rejects ws_extra/README.md when canonical_ws_rel_dir is Some("") or None
+        assert!(run_bwrap(&job_ok, Some(""), None, None).is_err());
+        assert!(run_bwrap(&job_ok, None, None, None).is_err());
+
+        // 4. Rejects ws_extra/ when real_ws_manifest_root.is_some()
+        std::fs::create_dir_all(job_ok.join("ws_manifest")).unwrap();
+        std::fs::write(job_ok.join("ws_manifest/Cargo.toml"), b"[workspace]\n").unwrap();
+        assert!(
+            run_bwrap(
+                &job_ok,
+                None,
+                Some("/home/dev/ws/crates/core"),
+                Some("/home/dev/ws"),
+            )
+            .is_err()
+        );
+
+        // 5. Rejects a dangling ws_extra symlink
+        let job_dangling = dir.path().join("job_dangling");
+        std::fs::create_dir_all(&job_dangling).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/target", job_dangling.join("ws_extra")).unwrap();
+        assert!(run_bwrap(&job_dangling, Some("src/cmd"), None, None).is_err());
+        assert!(run_bwrap(&job_dangling, Some(""), None, None).is_err());
+        assert!(run_bwrap(&job_dangling, None, None, None).is_err());
     }
 }

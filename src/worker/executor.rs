@@ -2270,11 +2270,31 @@ async fn reconcile_and_repack_bitcode_rlibs(
     Ok(())
 }
 
+fn stage_hardlink_or_copy(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    if let Err(link_err) = std::fs::hard_link(src, dst) {
+        // Fall back to copy if hard links are unsupported across mounts,
+        // keeping `canonicalize` at `dst` (matching bwrap's `--ro-bind`).
+        if let Err(copy_err) = std::fs::copy(src, dst) {
+            return Err(copy_err).with_context(|| {
+                format!(
+                    "failed staging {} into {} (hard_link failed with: {link_err})",
+                    src.display(),
+                    dst.display()
+                )
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Prepares `<job_dir>/ws[/<rel>]` for non-ns workers when `canonical_ws_rel_dir` is `Some(rel)`:
-/// - `rel == ""`: renames `<job_dir>/src` -> `<job_dir>/ws` and symlinks `<job_dir>/src -> ws`
-///   (so `<job_dir>/ws` is a real directory and `getcwd() == CARGO_MANIFEST_DIR == <job_dir>/ws`).
-/// - `rel == "a/b"` (`k` segments): creates `<job_dir>/ws/a` real directories and symlinks
-///   `<job_dir>/ws/a/b -> ../../src` (`"../" * k + "src"`).
+/// - `rel == ""`: fails closed if `ws_extra` exists, then renames `<job_dir>/src` -> `<job_dir>/ws`
+///   and symlinks `<job_dir>/src -> ws` (so `<job_dir>/ws` is a real directory and
+///   `getcwd() == CARGO_MANIFEST_DIR == <job_dir>/ws`).
+/// - `rel == "a/b"`: creates `<job_dir>/ws/a` real directories, moves `<job_dir>/src` ->
+///   `<job_dir>/ws/a/b` so `<job_dir>/ws/a/b` is a real directory (ensuring `..` paths
+///   resolve inside `<job_dir>/ws`), symlinks `<job_dir>/src -> ws/a/b`, and stages any
+///   `ws_manifest/Cargo.toml` and `ws_extra/<extra_rel>` files into `<job_dir>/ws/`.
 ///
 /// Returns `<job_dir>/ws` as the child working directory.
 fn setup_non_ns_workspace_layout(job_dir: &Path, rel: &str) -> anyhow::Result<PathBuf> {
@@ -2288,6 +2308,9 @@ fn setup_non_ns_workspace_layout(job_dir: &Path, rel: &str) -> anyhow::Result<Pa
 
     let ws_dir = job_dir.join("ws");
     if rel.is_empty() {
+        if std::fs::symlink_metadata(job_dir.join("ws_extra")).is_ok() {
+            anyhow::bail!("ws_extra requires non-empty canonical_ws_rel_dir");
+        }
         std::fs::rename(job_dir.join("src"), &ws_dir).with_context(|| {
             format!(
                 "failed renaming {} to {}",
@@ -2299,9 +2322,9 @@ fn setup_non_ns_workspace_layout(job_dir: &Path, rel: &str) -> anyhow::Result<Pa
             format!("failed symlinking {} -> ws", job_dir.join("src").display())
         })?;
     } else {
-        let k = rel.split('/').count();
-        let link_path = ws_dir.join(rel);
-        if let Some(parent) = link_path.parent() {
+        let ws_extras = crate::worker::sandbox::collect_staged_ws_extra_files(job_dir, rel)?;
+        let member_dir = ws_dir.join(rel);
+        if let Some(parent) = member_dir.parent() {
             std::fs::create_dir_all(parent).with_context(|| {
                 format!(
                     "failed creating workspace member parent dir {}",
@@ -2309,27 +2332,37 @@ fn setup_non_ns_workspace_layout(job_dir: &Path, rel: &str) -> anyhow::Result<Pa
                 )
             })?;
         }
-        let target = format!("{}src", "../".repeat(k));
-        std::os::unix::fs::symlink(&target, &link_path)
-            .with_context(|| format!("failed symlinking {} -> {target}", link_path.display()))?;
+        std::fs::rename(job_dir.join("src"), &member_dir).with_context(|| {
+            format!(
+                "failed renaming {} to {}",
+                job_dir.join("src").display(),
+                member_dir.display()
+            )
+        })?;
+        let src_target = format!("ws/{rel}");
+        std::os::unix::fs::symlink(&src_target, job_dir.join("src")).with_context(|| {
+            format!(
+                "failed symlinking {} -> {src_target}",
+                job_dir.join("src").display()
+            )
+        })?;
         if crate::action_key::can_stage_ws_manifest_for_rel(rel) {
             let ws_manifest_src = job_dir.join("ws_manifest").join("Cargo.toml");
             if ws_manifest_src.is_file() {
-                let ws_manifest_dst = ws_dir.join("Cargo.toml");
-                if let Err(link_err) = std::fs::hard_link(&ws_manifest_src, &ws_manifest_dst) {
-                    // Fall back to copy if hard links are unsupported across mounts,
-                    // keeping `canonicalize` at `<job_dir>/ws/Cargo.toml` (matching bwrap's `--ro-bind`).
-                    if let Err(copy_err) = std::fs::copy(&ws_manifest_src, &ws_manifest_dst) {
-                        return Err(copy_err).with_context(|| {
-                            format!(
-                                "failed staging {} into {} (hard_link failed with: {link_err})",
-                                ws_manifest_src.display(),
-                                ws_manifest_dst.display()
-                            )
-                        });
-                    }
-                }
+                stage_hardlink_or_copy(&ws_manifest_src, &ws_dir.join("Cargo.toml"))?;
             }
+        }
+        for (extra_rel, src_path) in ws_extras {
+            let dst_path = ws_dir.join(&extra_rel);
+            if let Some(parent) = dst_path.parent() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "failed creating ws_extra parent dir {}",
+                        parent.display()
+                    )
+                })?;
+            }
+            stage_hardlink_or_copy(&src_path, &dst_path)?;
         }
     }
     Ok(ws_dir)
@@ -2787,6 +2820,11 @@ impl Executor for LocalProcessExecutor {
                     }
                 }
             } else {
+                if std::fs::symlink_metadata(ctx.sandbox.job_dir.join("ws_extra")).is_ok() {
+                    return ExecutionOutcome::ExecutionError(
+                        "ws_extra requires non-empty canonical_ws_rel_dir".to_string(),
+                    );
+                }
                 Some(ctx.sandbox.src_dir.clone())
             }
         } else {
@@ -10075,11 +10113,16 @@ print("FORK_CONTAINED")
         std::fs::write(job_member.join("src/lib.rs"), b"member").unwrap();
         let ws_member = setup_non_ns_workspace_layout(&job_member, "a/b").unwrap();
         assert_eq!(ws_member, job_member.join("ws"));
+        let member_src_link = job_member.join("src");
         assert!(
-            std::fs::symlink_metadata(job_member.join("src"))
+            std::fs::symlink_metadata(&member_src_link)
                 .unwrap()
                 .file_type()
-                .is_dir()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_link(&member_src_link).unwrap(),
+            Path::new("ws/a/b")
         );
         assert!(
             std::fs::symlink_metadata(ws_member.join("a"))
@@ -10087,24 +10130,29 @@ print("FORK_CONTAINED")
                 .file_type()
                 .is_dir()
         );
-        let member_link = ws_member.join("a/b");
+        let member_dir = ws_member.join("a/b");
         assert!(
-            std::fs::symlink_metadata(&member_link)
+            std::fs::symlink_metadata(&member_dir)
                 .unwrap()
                 .file_type()
-                .is_symlink()
+                .is_dir()
         );
         assert_eq!(
-            std::fs::read_link(&member_link).unwrap(),
-            Path::new("../../src")
-        );
-        assert_eq!(
-            std::fs::canonicalize(&member_link).unwrap(),
-            std::fs::canonicalize(job_member.join("src")).unwrap()
-        );
-        assert_eq!(
-            std::fs::read(member_link.join("lib.rs")).unwrap(),
+            std::fs::read(member_dir.join("lib.rs")).unwrap(),
             b"member"
+        );
+        assert_eq!(
+            std::fs::read(member_src_link.join("lib.rs")).unwrap(),
+            b"member"
+        );
+        std::fs::write(ws_member.join("README.md"), b"ws-readme").unwrap();
+        assert_eq!(
+            std::fs::read(member_dir.join("../../README.md")).unwrap(),
+            b"ws-readme"
+        );
+        assert_eq!(
+            std::fs::canonicalize(member_dir.join("../../README.md")).unwrap(),
+            std::fs::canonicalize(ws_member.join("README.md")).unwrap()
         );
 
         assert!(setup_non_ns_workspace_layout(&job_member, "../escape").is_err());
@@ -10123,6 +10171,63 @@ print("FORK_CONTAINED")
             std::fs::canonicalize(&staged_cargo_toml).unwrap(),
             std::fs::canonicalize(&ws_staged).unwrap().join("Cargo.toml")
         );
+    }
+
+    #[test]
+    fn setup_non_ns_workspace_layout_stages_ws_extra_files_and_rejects_root_ws_extra() {
+        let dir = TempDir::new().unwrap();
+
+        let job_ok = dir.path().join("job_ok");
+        std::fs::create_dir_all(job_ok.join("src")).unwrap();
+        std::fs::create_dir_all(job_ok.join("ws_extra/docs")).unwrap();
+        std::fs::write(job_ok.join("src/lib.rs"), b"member").unwrap();
+        std::fs::write(job_ok.join("ws_extra/README.md"), b"readme-bytes").unwrap();
+        std::fs::write(job_ok.join("ws_extra/docs/spec.txt"), b"spec-bytes").unwrap();
+
+        let ws_dir = setup_non_ns_workspace_layout(&job_ok, "src/cmd").unwrap();
+        assert_eq!(
+            std::fs::read(ws_dir.join("README.md")).unwrap(),
+            b"readme-bytes"
+        );
+        assert_eq!(
+            std::fs::read(ws_dir.join("docs/spec.txt")).unwrap(),
+            b"spec-bytes"
+        );
+        assert!(
+            std::fs::symlink_metadata(ws_dir.join("README.md"))
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert!(
+            std::fs::symlink_metadata(ws_dir.join("docs/spec.txt"))
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(
+            std::fs::read(ws_dir.join("src/cmd/../../README.md")).unwrap(),
+            b"readme-bytes"
+        );
+        assert_eq!(
+            std::fs::canonicalize(ws_dir.join("src/cmd/../../README.md")).unwrap(),
+            std::fs::canonicalize(ws_dir.join("README.md")).unwrap()
+        );
+
+        // Rejects ws_extra/ when rel == ""
+        let job_root_extra = dir.path().join("job_root_extra");
+        std::fs::create_dir_all(job_root_extra.join("src")).unwrap();
+        std::fs::create_dir_all(job_root_extra.join("ws_extra")).unwrap();
+        std::fs::write(job_root_extra.join("ws_extra/README.md"), b"x").unwrap();
+        assert!(setup_non_ns_workspace_layout(&job_root_extra, "").is_err());
+
+        // Rejects dangling ws_extra symlink when rel == "" or nested
+        let job_dangling_root = dir.path().join("job_dangling_root");
+        std::fs::create_dir_all(job_dangling_root.join("src")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/target", job_dangling_root.join("ws_extra"))
+            .unwrap();
+        assert!(setup_non_ns_workspace_layout(&job_dangling_root, "").is_err());
+        assert!(setup_non_ns_workspace_layout(&job_dangling_root, "src/cmd").is_err());
     }
 
     #[tokio::test]
