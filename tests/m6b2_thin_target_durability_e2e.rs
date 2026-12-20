@@ -71,6 +71,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_THIN_TARGET",
     "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
     "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
+    "SHARDC_DISABLE_STUB_SWEEP",
+    "SHARDC_DISABLE_STUB_RETRY",
     "RUSTDOC",
     "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
@@ -82,6 +84,25 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "CARGO_MANIFEST_DIR",
     "OUT_DIR",
 ];
+
+fn path_without_shardc_shims() -> std::ffi::OsString {
+    let orig = std::env::var_os("PATH").unwrap_or_default();
+    let kept: Vec<PathBuf> = std::env::split_paths(&orig)
+        .filter(|dir| {
+            let cargo = dir.join("cargo");
+            if let Ok(target) = fs::read_link(&cargo)
+                && target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "shardc")
+            {
+                return false;
+            }
+            !dir.ends_with(".shardc/shims")
+        })
+        .collect();
+    std::env::join_paths(kept).unwrap_or(orig)
+}
 
 fn send_sync_daemon_shutdown(socket_path: &Path) {
     let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket_path) else {
@@ -155,6 +176,7 @@ impl ClientTestEnv {
             cmd.env_remove(key);
         }
         cmd.env("SHARDC_COLOCATED_WORKER", "1")
+            .env("PATH", path_without_shardc_shims())
             .env("SHARDC_DATA_DIR", &self.client_data_dir)
             .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
@@ -1206,6 +1228,58 @@ async fn e2e_m6b2_session_lease_protects_stubs_under_cas_pressure_and_releases_o
     worker.shutdown().await;
 }
 
+fn write_stub_recovery_workspace(ws_root: &Path) {
+    write_file(
+        &ws_root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"lib_a\", \"lib_b\", \"app_bin\"]\n",
+    );
+    write_file(
+        &ws_root.join("lib_a/Cargo.toml"),
+        "[package]\nname = \"lib_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws_root.join("lib_a/src/lib.rs"),
+        "pub fn seed() -> i32 { 13 }\n",
+    );
+    write_file(
+        &ws_root.join("lib_b/Cargo.toml"),
+        "[package]\nname = \"lib_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlib_a = { path = \"../lib_a\" }\n",
+    );
+    write_file(
+        &ws_root.join("lib_b/src/lib.rs"),
+        "pub fn combined() -> i32 { lib_a::seed() + 29 }\n",
+    );
+    write_file(
+        &ws_root.join("app_bin/Cargo.toml"),
+        "[package]\nname = \"app_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlib_b = { path = \"../lib_b\" }\n",
+    );
+    write_file(
+        &ws_root.join("app_bin/src/main.rs"),
+        "fn main() { println!(\"recovered:{}\", lib_b::combined()); }\n",
+    );
+}
+
+fn collect_lib_a_b_stub_digests(profile_dir: &Path) -> Vec<String> {
+    let lib_a_rlibs = find_crate_artifacts(profile_dir, "lib_a", "rlib");
+    let lib_a_rmetas = find_crate_artifacts(profile_dir, "lib_a", "rmeta");
+    let lib_b_rlibs = find_crate_artifacts(profile_dir, "lib_b", "rlib");
+    let lib_b_rmetas = find_crate_artifacts(profile_dir, "lib_b", "rmeta");
+    assert!(
+        !lib_a_rlibs.is_empty()
+            && !lib_a_rmetas.is_empty()
+            && !lib_b_rlibs.is_empty()
+            && !lib_b_rmetas.is_empty(),
+        "expected .rlib and .rmeta stubs for both lib_a and lib_b"
+    );
+    lib_a_rlibs
+        .iter()
+        .chain(lib_a_rmetas.iter())
+        .chain(lib_b_rlibs.iter())
+        .chain(lib_b_rmetas.iter())
+        .map(|p| assert_is_stub(p).digest)
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_m6b2_cleared_cas_batch_eviction_recovery_and_clean_rerun() {
     let mut coord1 = TestCoordinator::start().await;
@@ -1214,35 +1288,7 @@ async fn e2e_m6b2_cleared_cas_batch_eviction_recovery_and_clean_rerun() {
 
     let env = ClientTestEnv::new().await;
     let ws = TempDir::new().unwrap();
-
-    write_file(
-        &ws.path().join("Cargo.toml"),
-        "[workspace]\nresolver = \"2\"\nmembers = [\"lib_a\", \"lib_b\", \"app_bin\"]\n",
-    );
-    write_file(
-        &ws.path().join("lib_a/Cargo.toml"),
-        "[package]\nname = \"lib_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    );
-    write_file(
-        &ws.path().join("lib_a/src/lib.rs"),
-        "pub fn seed() -> i32 { 13 }\n",
-    );
-    write_file(
-        &ws.path().join("lib_b/Cargo.toml"),
-        "[package]\nname = \"lib_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlib_a = { path = \"../lib_a\" }\n",
-    );
-    write_file(
-        &ws.path().join("lib_b/src/lib.rs"),
-        "pub fn combined() -> i32 { lib_a::seed() + 29 }\n",
-    );
-    write_file(
-        &ws.path().join("app_bin/Cargo.toml"),
-        "[package]\nname = \"app_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlib_b = { path = \"../lib_b\" }\n",
-    );
-    write_file(
-        &ws.path().join("app_bin/src/main.rs"),
-        "fn main() { println!(\"recovered:{}\", lib_b::combined()); }\n",
-    );
+    write_stub_recovery_workspace(ws.path());
 
     let cfg_path = ws.path().join("shardc.toml");
     write_file(
@@ -1262,27 +1308,7 @@ async fn e2e_m6b2_cleared_cas_batch_eviction_recovery_and_clean_rerun() {
     assert_output_ok(&out_b, "build lib_b into MRSTUB01 stubs on coord1");
 
     let thin_target_profile = ws.path().join("target/shardc/release");
-    let lib_a_rlibs = find_crate_artifacts(&thin_target_profile, "lib_a", "rlib");
-    let lib_a_rmetas = find_crate_artifacts(&thin_target_profile, "lib_a", "rmeta");
-    let lib_b_rlibs = find_crate_artifacts(&thin_target_profile, "lib_b", "rlib");
-    let lib_b_rmetas = find_crate_artifacts(&thin_target_profile, "lib_b", "rmeta");
-    assert!(
-        !lib_a_rlibs.is_empty()
-            && !lib_a_rmetas.is_empty()
-            && !lib_b_rlibs.is_empty()
-            && !lib_b_rmetas.is_empty(),
-        "expected .rlib and .rmeta stubs for both lib_a and lib_b"
-    );
-    let mut all_stub_paths = Vec::new();
-    for p in lib_a_rlibs
-        .iter()
-        .chain(lib_a_rmetas.iter())
-        .chain(lib_b_rlibs.iter())
-        .chain(lib_b_rmetas.iter())
-    {
-        assert_is_stub(p);
-        all_stub_paths.push(p.clone());
-    }
+    let _ = collect_lib_a_b_stub_digests(&thin_target_profile);
 
     // Switch to a fresh empty Coordinator + Worker (cleared CAS) while keeping target/shardc/.
     env.shutdown_daemon().await;
@@ -1298,7 +1324,9 @@ async fn e2e_m6b2_cleared_cas_batch_eviction_recovery_and_clean_rerun() {
         &format!("[client]\ncoordinator_url = \"{}\"\n", coord2.coord_url),
     );
 
-    let out_fail = env
+    // Option A detects coord2's new cas_epoch and runs Option 1 pre-flight sweep upfront so
+    // building app_bin succeeds on the very first invocation without missing-stub errors or retry.
+    let out_recover = env
         .shardc_command(
             ws.path(),
             &["--config", cfg_arg, "cargo", "build", "--release", "-p", "app_bin"],
@@ -1306,45 +1334,183 @@ async fn e2e_m6b2_cleared_cas_batch_eviction_recovery_and_clean_rerun() {
         .output()
         .await
         .unwrap();
-    assert!(
-        !out_fail.status.success(),
-        "expected non-zero exit when building app_bin against cleared CAS"
+    assert_output_ok(
+        &out_recover,
+        "single-pass cargo build --release -p app_bin on coord2",
     );
-    let stderr_fail = String::from_utf8_lossy(&out_fail.stderr);
+    let stderr_recover = String::from_utf8_lossy(&out_recover.stderr);
     assert!(
-        stderr_fail.contains("missing CAS stub"),
-        "expected 'missing CAS stub' in stderr:\n{stderr_fail}"
+        !stderr_recover.contains("missing CAS stub"),
+        "expected pre-flight sweep to avoid missing CAS stub diagnostic, got stderr:\n{stderr_recover}"
     );
     assert!(
-        stderr_fail.contains("re-run") || stderr_fail.contains("cas_max_bytes"),
-        "expected re-run / cas_max_bytes guidance in stderr:\n{stderr_fail}"
+        !stderr_recover.contains("retrying build once"),
+        "expected pre-flight sweep to succeed without mid-build retry, got stderr:\n{stderr_recover}"
     );
-
-    // Every evicted lib_a and lib_b .rlib and paired .rmeta stub must be deleted in that single pass.
-    for p in &all_stub_paths {
-        assert!(
-            !p.exists(),
-            "stale stub {} should have been removed in single-pass cleanup",
-            p.display()
-        );
-    }
-
-    // Immediate re-run against coord2 cleanly recompiles evicted crates and links app_bin.
-    let out_rerun = env
-        .shardc_command(
-            ws.path(),
-            &["--config", cfg_arg, "cargo", "build", "--release", "-p", "app_bin"],
-        )
-        .output()
-        .await
-        .unwrap();
-    assert_output_ok(&out_rerun, "re-run cargo build --release -p app_bin on coord2");
 
     let thin_target_bin = thin_target_profile.join("app_bin");
     assert_eq!(run_binary_stdout(&thin_target_bin).await, "recovered:42");
 
     env.shutdown_daemon().await;
     worker2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_m6b2_mid_build_eviction_triggers_single_automatic_retry() {
+    let mut coord1 = TestCoordinator::start().await;
+    let worker1 = RealWorkerHandle::spawn(&coord1.coord_url, Some("w-m6b2-retry-1"), 2);
+    coord1.wait_for_worker_count(1).await;
+
+    let env = ClientTestEnv::new().await;
+    let ws = TempDir::new().unwrap();
+    write_stub_recovery_workspace(ws.path());
+
+    let cfg_path = ws.path().join("shardc.toml");
+    write_file(
+        &cfg_path,
+        &format!("[client]\ncoordinator_url = \"{}\"\n", coord1.coord_url),
+    );
+    let cfg_arg = cfg_path.to_str().unwrap();
+
+    let out_b = env
+        .shardc_command(
+            ws.path(),
+            &["--config", cfg_arg, "cargo", "build", "--release", "-p", "lib_b"],
+        )
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out_b, "build lib_b into MRSTUB01 stubs on coord1");
+
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let _ = collect_lib_a_b_stub_digests(&thin_target_profile);
+
+    // Switch to a fresh empty Coordinator + Worker while keeping stale stubs on disk.
+    env.shutdown_daemon().await;
+    worker1.shutdown().await;
+    drop(coord1);
+
+    let mut coord2 = TestCoordinator::start().await;
+    let worker2 = RealWorkerHandle::spawn(&coord2.coord_url, Some("w-m6b2-retry-2"), 2);
+    coord2.wait_for_worker_count(1).await;
+
+    write_file(
+        &cfg_path,
+        &format!("[client]\ncoordinator_url = \"{}\"\n", coord2.coord_url),
+    );
+
+    // Bypass pre-flight sweep to simulate a mid-build CAS eviction where Cargo starts with
+    // stale stubs still on disk; Option 2 must clean them and automatically retry once.
+    let out_retry = env
+        .shardc_command(
+            ws.path(),
+            &["--config", cfg_arg, "cargo", "build", "--release", "-p", "app_bin"],
+        )
+        .env("SHARDC_DISABLE_STUB_SWEEP", "1")
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(
+        &out_retry,
+        "mid-build stale-stub single automatic retry for app_bin",
+    );
+    let stderr_retry = String::from_utf8_lossy(&out_retry.stderr);
+    assert!(
+        stderr_retry.contains("retrying build once"),
+        "expected automatic 1-shot retry banner in stderr:\n{stderr_retry}"
+    );
+
+    let thin_target_bin = thin_target_profile.join("app_bin");
+    assert_eq!(run_binary_stdout(&thin_target_bin).await, "recovered:42");
+
+    env.shutdown_daemon().await;
+    worker2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_m6b2_eviction_seq_triggers_preflight_resweep_without_coordinator_restart() {
+    let mut coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6b2-evict-seq"), 2);
+    coord.wait_for_worker_count(1).await;
+
+    let env = ClientTestEnv::new().await;
+    let ws = TempDir::new().unwrap();
+    write_stub_recovery_workspace(ws.path());
+
+    let cfg_path = ws.path().join("shardc.toml");
+    write_file(
+        &cfg_path,
+        &format!("[client]\ncoordinator_url = \"{}\"\n", coord.coord_url),
+    );
+    let cfg_arg = cfg_path.to_str().unwrap();
+
+    // Build lib_b into MRSTUB01 stubs; the running daemon records sweep watermark at seq == 0.
+    let out_b = env
+        .shardc_command(
+            ws.path(),
+            &["--config", cfg_arg, "cargo", "build", "--release", "-p", "lib_b"],
+        )
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out_b, "build lib_b into MRSTUB01 stubs on coord");
+
+    let thin_target_profile = ws.path().join("target/shardc/release");
+    let stub_digests = collect_lib_a_b_stub_digests(&thin_target_profile);
+
+    // Expire active session leases and evict all local CAS blobs past CAS_PIN_GRACE without
+    // restarting the Coordinator or the client daemon.
+    coord
+        .state
+        .expire_stale_session_leases(Instant::now() + Duration::from_secs(3600));
+    coord
+        .state
+        .cas
+        .evict_to_bytes_at(0, Instant::now() + Duration::from_secs(120));
+
+    assert!(
+        coord.state.cas_eviction_seq() > 0,
+        "expected cas_eviction_seq > 0 after local CAS eviction"
+    );
+    for digest in &stub_digests {
+        assert!(
+            !coord
+                .state
+                .cas
+                .contains_and_touch(&CasBlobKey::new(digest, false)),
+            "expected stub digest {digest} to be evicted from Coordinator CAS"
+        );
+    }
+
+    // Keeping the exact same Coordinator and running daemon, Option A detects cas_eviction_seq > 0
+    // and triggers the pre-flight re-sweep so app_bin succeeds on the first run.
+    let out_recover = env
+        .shardc_command(
+            ws.path(),
+            &["--config", cfg_arg, "cargo", "build", "--release", "-p", "app_bin"],
+        )
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(
+        &out_recover,
+        "single-pass recovery cargo build --release -p app_bin after cas_eviction_seq bump",
+    );
+    let stderr_recover = String::from_utf8_lossy(&out_recover.stderr);
+    assert!(
+        !stderr_recover.contains("missing CAS stub"),
+        "expected pre-flight re-sweep to avoid missing CAS stub diagnostic, got stderr:\n{stderr_recover}"
+    );
+    assert!(
+        !stderr_recover.contains("retrying build once"),
+        "expected pre-flight re-sweep to succeed without mid-build retry, got stderr:\n{stderr_recover}"
+    );
+
+    let thin_target_bin = thin_target_profile.join("app_bin");
+    assert_eq!(run_binary_stdout(&thin_target_bin).await, "recovered:42");
+
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
