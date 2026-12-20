@@ -920,12 +920,31 @@ fn is_off_value(v: &str) -> bool {
     matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "no" | "n")
 }
 
+/// Returns `true` when `args` enables Rust/LLVM LTO (`-C lto`, `-C lto=thin`,
+/// `-C lto=yes`, `-C lto=fat`, `-C lto=true`, `-C lto=y`) or `-C linker-plugin-lto`
+/// (honoring last-flag-wins semantics, stopping at `--`).
+pub fn args_have_lto_enabled(args: &[String]) -> bool {
+    let mut lto_enabled = false;
+    let mut linker_plugin_lto = false;
+    scan_codegen_flags_until_dashdash(args, |item| match item {
+        ScannedArg::Codegen("lto", v) => {
+            lto_enabled = v.is_none_or(|s| !is_off_value(s));
+        }
+        ScannedArg::Codegen("linker-plugin-lto", v) => {
+            linker_plugin_lto = v.is_none_or(|s| !is_off_value(s));
+        }
+        _ => {}
+    });
+    lto_enabled || linker_plugin_lto
+}
+
 /// Returns `true` when normalized rustc args enable LTO, `linker-plugin-lto`, or
 /// an optimizing level (`-O` / `opt-level=2|3|s|z`) combined with `codegen-units=1`
 /// (using last-flag-wins semantics via `scan_codegen_flags_until_dashdash`).
 pub fn args_indicate_high_memory_compile(args: &[String]) -> bool {
-    let mut lto_enabled = false;
-    let mut linker_plugin_lto = false;
+    if args_have_lto_enabled(args) {
+        return true;
+    }
     let mut codegen_units: Option<u32> = None;
     let mut high_opt_level = false;
     scan_codegen_flags_until_dashdash(args, |item| match item {
@@ -935,18 +954,12 @@ pub fn args_indicate_high_memory_compile(args: &[String]) -> bool {
         ScannedArg::Codegen("opt-level", Some(v)) => {
             high_opt_level = matches!(v, "2" | "3" | "s" | "z");
         }
-        ScannedArg::Codegen("lto", v) => {
-            lto_enabled = v.is_none_or(|s| !is_off_value(s));
-        }
-        ScannedArg::Codegen("linker-plugin-lto", v) => {
-            linker_plugin_lto = v.is_none_or(|s| !is_off_value(s));
-        }
         ScannedArg::Codegen("codegen-units", v) => {
             codegen_units = v.and_then(|s| s.parse::<u32>().ok());
         }
         _ => {}
     });
-    lto_enabled || linker_plugin_lto || (codegen_units == Some(1) && high_opt_level)
+    codegen_units == Some(1) && high_opt_level
 }
 
 pub fn request_indicates_high_memory_compile(req: &ExecuteRequest) -> bool {
@@ -3581,6 +3594,54 @@ mod tests {
         assert_eq!(compute_action_key(&base2), k_empty);
         base2.real_ws_manifest_root = "/ws".to_string();
         assert_ne!(compute_action_key(&base2), k_empty);
+    }
+
+    #[test]
+    fn args_have_lto_enabled_handles_all_lto_values_and_last_flag_wins() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        assert!(!args_have_lto_enabled(&s(&[])));
+
+        for args in [
+            &["-C", "lto"][..],
+            &["-Clto"][..],
+            &["-C", "lto=thin"][..],
+            &["-Clto=fat"][..],
+            &["-C", "lto=yes"][..],
+            &["-C", "lto=true"][..],
+            &["-C", "lto=y"][..],
+        ] {
+            assert!(args_have_lto_enabled(&s(args)), "expected true for {args:?}");
+        }
+
+        for args in [
+            &["-C", "lto=off"][..],
+            &["-C", "lto=no"][..],
+            &["-C", "lto=false"][..],
+            &["-C", "lto=n"][..],
+        ] {
+            assert!(
+                !args_have_lto_enabled(&s(args)),
+                "expected false for {args:?}"
+            );
+        }
+
+        assert!(!args_have_lto_enabled(&s(&[
+            "-C", "lto=thin", "-C", "lto=off"
+        ])));
+        assert!(args_have_lto_enabled(&s(&[
+            "-C", "lto=off", "-C", "lto=thin"
+        ])));
+
+        assert!(args_have_lto_enabled(&s(&["-C", "linker-plugin-lto"])));
+        assert!(!args_have_lto_enabled(&s(&[
+            "-C",
+            "linker-plugin-lto",
+            "-C",
+            "linker-plugin-lto=no"
+        ])));
+
+        assert!(!args_have_lto_enabled(&s(&["--", "-C", "lto=thin"])));
     }
 
     #[test]

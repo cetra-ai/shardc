@@ -281,6 +281,23 @@ impl SlotReclaimTracker {
     }
 }
 
+pub(crate) fn should_enable_slot_reclaim(
+    is_linux_ns: bool,
+    current_held_slots: u32,
+    is_bitcode_shard: bool,
+    has_shard_execution: bool,
+    has_slot_control_tx: bool,
+    normalized_args: &[String],
+) -> bool {
+    is_linux_ns
+        && current_held_slots >= 2
+        && !is_bitcode_shard
+        && !has_shard_execution
+        && has_slot_control_tx
+        && crate::coordinator::state::effective_codegen_slot_cap(normalized_args) > 1
+        && !crate::action_key::args_have_lto_enabled(normalized_args)
+}
+
 pub fn is_plugin_loader_error(stderr: &[u8]) -> bool {
     let lower = String::from_utf8_lossy(stderr).to_lowercase();
     lower.contains("couldn't load codegen backend")
@@ -3928,12 +3945,14 @@ impl Executor for LocalProcessExecutor {
                 }
             }
         } else {
-            let reclaim_enabled = is_linux_ns
-                && current_held_slots >= 2
-                && !is_bitcode_shard
-                && ctx.shard_execution.is_none()
-                && ctx.slot_control_tx.is_some()
-                && crate::coordinator::state::effective_codegen_slot_cap(&ctx.normalized_args) > 1;
+            let reclaim_enabled = should_enable_slot_reclaim(
+                is_linux_ns,
+                current_held_slots,
+                is_bitcode_shard,
+                ctx.shard_execution.is_some(),
+                ctx.slot_control_tx.is_some(),
+                &ctx.normalized_args,
+            );
             let mut reclaim_interval = tokio::time::interval_at(
                 tokio::time::Instant::now() + Duration::from_millis(250),
                 Duration::from_millis(250),
@@ -9199,6 +9218,73 @@ rust-lld: error: unable to find library -l\"quoted\n\
         // At capacity=1, never reclaims further (even with adversarial idle > cap).
         assert_eq!(tracker.observe(1, 1), 0);
         assert_eq!(tracker.observe(1, 5), 0);
+    }
+
+    #[test]
+    fn should_enable_slot_reclaim_disables_for_lto_and_allows_non_lto() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // Normal multi-CGU release -> enabled
+        assert!(should_enable_slot_reclaim(
+            true,
+            16,
+            false,
+            false,
+            true,
+            &s(&["-C", "opt-level=3", "-C", "codegen-units=16"]),
+        ));
+
+        // ThinLTO -> disabled
+        assert!(!should_enable_slot_reclaim(
+            true,
+            16,
+            false,
+            false,
+            true,
+            &s(&["-C", "opt-level=3", "-C", "lto=thin", "-C", "codegen-units=16"]),
+        ));
+
+        // Explicit -C lto=off after -C lto=thin -> enabled
+        assert!(should_enable_slot_reclaim(
+            true,
+            16,
+            false,
+            false,
+            true,
+            &s(&["-C", "lto=thin", "-C", "lto=off", "-C", "codegen-units=16"]),
+        ));
+
+        // -C linker-plugin-lto -> disabled
+        assert!(!should_enable_slot_reclaim(
+            true,
+            16,
+            false,
+            false,
+            true,
+            &s(&["-C", "linker-plugin-lto", "-C", "codegen-units=16"]),
+        ));
+
+        // codegen-units=1 -> disabled
+        assert!(!should_enable_slot_reclaim(
+            true,
+            16,
+            false,
+            false,
+            true,
+            &s(&["-C", "opt-level=3", "-C", "codegen-units=1"]),
+        ));
+
+        // current_held_slots=1, !is_linux_ns, or is_bitcode_shard=true -> disabled
+        let multi_cgu = s(&["-C", "opt-level=3", "-C", "codegen-units=16"]);
+        assert!(!should_enable_slot_reclaim(
+            true, 1, false, false, true, &multi_cgu,
+        ));
+        assert!(!should_enable_slot_reclaim(
+            false, 16, false, false, true, &multi_cgu,
+        ));
+        assert!(!should_enable_slot_reclaim(
+            true, 16, true, false, true, &multi_cgu,
+        ));
     }
 
     #[cfg(target_os = "linux")]
