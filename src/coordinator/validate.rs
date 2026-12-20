@@ -271,6 +271,39 @@ pub fn validate_execute_request_args_and_env_with_inline_limits(
         return Err(format!("invalid target_triple: {:?}", req.target_triple));
     }
 
+    if link_mode != LinkMode::None
+        && crate::action_key::args_have_linker_plugin_lto(&req.normalized_args)
+    {
+        if driver_kind == DriverKind::RustdocTest {
+            return Err(
+                "DRIVER_KIND_RUSTDOC_TEST does not support -C linker-plugin-lto linking"
+                    .to_string(),
+            );
+        }
+        if link_mode != LinkMode::ClientVirtualSysroot {
+            return Err(
+                "-C linker-plugin-lto linking requires LINK_MODE_CLIENT_VIRTUAL_SYSROOT"
+                    .to_string(),
+            );
+        }
+        if crate::toolchain::is_darwin_target(&req.target_triple)
+            || crate::toolchain::is_windows_msvc_target(&req.target_triple)
+            || crate::toolchain::is_self_contained_wasm_target(&req.target_triple)
+            || !req.target_triple.contains("linux")
+            || req.target_triple.contains("musl")
+        {
+            return Err(format!(
+                "-C linker-plugin-lto linking is only supported for Linux non-musl targets, got {:?}",
+                req.target_triple
+            ));
+        }
+        if crate::action_key::request_is_proc_macro(req) {
+            return Err(
+                "-C linker-plugin-lto linking is not allowed for proc-macro crates".to_string(),
+            );
+        }
+    }
+
     validate_clippy_conf_manifest(&req.input_manifest, driver_kind)?;
     validate_ws_manifest_manifest(
         &req.input_manifest,
@@ -5067,5 +5100,196 @@ mod tests {
             mk_entry("ws_extra/a/c"),
         ];
         assert!(validate_execute_request_args_and_env(&collision_req).is_err());
+    }
+
+    #[test]
+    fn linker_plugin_lto_link_validation_matrix() {
+        // Accepted: Linux glibc ClientVirtualSysroot bin / --test / cdylib with -C linker-plugin-lto
+        for (label, args) in [
+            (
+                "bin",
+                &[
+                    "--crate-name",
+                    "app",
+                    "--crate-type",
+                    "bin",
+                    "--out-dir",
+                    "/__shardc__/emit",
+                    "-C",
+                    "linker-plugin-lto",
+                    "/__shardc__/src/main.rs",
+                ][..],
+            ),
+            (
+                "test",
+                &[
+                    "--crate-name",
+                    "app_test",
+                    "--test",
+                    "--out-dir",
+                    "/__shardc__/emit",
+                    "-C",
+                    "linker-plugin-lto=yes",
+                    "/__shardc__/src/lib.rs",
+                ][..],
+            ),
+            (
+                "cdylib",
+                &[
+                    "--crate-name",
+                    "plugin",
+                    "--crate-type",
+                    "cdylib",
+                    "--out-dir",
+                    "/__shardc__/emit",
+                    "-Clinker-plugin-lto=true",
+                    "/__shardc__/src/lib.rs",
+                ][..],
+            ),
+        ] {
+            let req = req_with_args(args, LinkMode::ClientVirtualSysroot);
+            assert_eq!(
+                validate_execute_request_args_and_env(&req),
+                Ok(()),
+                "expected Linux glibc ClientVirtualSysroot {label} to be accepted"
+            );
+        }
+
+        // Accepted: LinkMode::None .rlib with boolean -C linker-plugin-lto
+        let rlib_req = req_with_args(
+            &[
+                "--crate-name",
+                "mylib",
+                "--crate-type",
+                "rlib",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-C",
+                "linker-plugin-lto",
+                "/__shardc__/src/lib.rs",
+            ],
+            LinkMode::None,
+        );
+        assert_eq!(validate_execute_request_args_and_env(&rlib_req), Ok(()));
+
+        // Rejected: WorkerNativeLibc
+        let native_req = req_with_args(
+            &[
+                "--crate-name",
+                "app",
+                "--crate-type",
+                "bin",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-C",
+                "linker-plugin-lto",
+                "/__shardc__/src/main.rs",
+            ],
+            LinkMode::WorkerNativeLibc,
+        );
+        assert!(validate_execute_request_args_and_env(&native_req).is_err());
+
+        // Rejected: SelfContained (even on wasm32)
+        let mut self_contained_req = req_with_args(
+            &[
+                "--crate-name",
+                "app",
+                "--crate-type",
+                "bin",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-C",
+                "linker-plugin-lto",
+                "/__shardc__/src/main.rs",
+            ],
+            LinkMode::SelfContained,
+        );
+        self_contained_req.target_triple = "wasm32-unknown-unknown".to_string();
+        assert!(validate_execute_request_args_and_env(&self_contained_req).is_err());
+
+        // Rejected: DriverKind::RustdocTest
+        let mut rustdoc_req = req_with_args(
+            &[
+                "--crate-name",
+                "doctest",
+                "--crate-type",
+                "bin",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-C",
+                "linker-plugin-lto",
+                "/__shardc__/src/main.rs",
+            ],
+            LinkMode::ClientVirtualSysroot,
+        );
+        rustdoc_req.driver_kind = DriverKind::RustdocTest as i32;
+        assert!(validate_execute_request_args_and_env(&rustdoc_req).is_err());
+
+        // Rejected: proc-macro under ClientVirtualSysroot
+        let proc_macro_req = req_with_args(
+            &[
+                "--crate-name",
+                "my_macro",
+                "--crate-type",
+                "proc-macro",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-C",
+                "linker-plugin-lto",
+                "/__shardc__/src/lib.rs",
+            ],
+            LinkMode::ClientVirtualSysroot,
+        );
+        assert!(validate_execute_request_args_and_env(&proc_macro_req).is_err());
+
+        // Rejected: Darwin, Windows MSVC, musl, and wasm32 under ClientVirtualSysroot
+        for target in [
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "x86_64-unknown-linux-musl",
+            "wasm32-unknown-unknown",
+        ] {
+            let mut req = req_with_args(
+                &[
+                    "--crate-name",
+                    "app",
+                    "--crate-type",
+                    "bin",
+                    "--out-dir",
+                    "/__shardc__/emit",
+                    "-C",
+                    "linker-plugin-lto",
+                    "/__shardc__/src/main.rs",
+                ],
+                LinkMode::ClientVirtualSysroot,
+            );
+            req.target_triple = target.to_string();
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected rejection for target {target}"
+            );
+        }
+
+        // Rejected: path-valued -C linker-plugin-lto=/tmp/p.so (both None and ClientVirtualSysroot)
+        for mode in [LinkMode::None, LinkMode::ClientVirtualSysroot] {
+            let bad_path_req = req_with_args(
+                &[
+                    "--crate-name",
+                    "mylib",
+                    "--crate-type",
+                    "lib",
+                    "--out-dir",
+                    "/__shardc__/emit",
+                    "-C",
+                    "linker-plugin-lto=/tmp/p.so",
+                    "/__shardc__/src/lib.rs",
+                ],
+                mode,
+            );
+            assert!(
+                validate_execute_request_args_and_env(&bad_path_req).is_err(),
+                "expected path-valued linker-plugin-lto rejection for {mode:?}"
+            );
+        }
     }
 }
