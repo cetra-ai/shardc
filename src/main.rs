@@ -227,6 +227,15 @@ fn run() -> anyhow::Result<i32> {
     }
 
     #[cfg(unix)]
+    if let Invocation::InternalDtltoDistributor { args } = invocation {
+        return Ok(shardc::worker::lld_driver::run_dtlto_distributor_from_args(&args));
+    }
+    #[cfg(not(unix))]
+    if let Invocation::InternalDtltoDistributor { .. } = invocation {
+        anyhow::bail!("__internal-dtlto-distributor is only supported on Unix/Linux");
+    }
+
+    #[cfg(unix)]
     if let Invocation::GuestInit { args } = invocation {
         return match shardc::guest::run_guest_init_cli(&args) {
             Ok(()) => Ok(0),
@@ -440,6 +449,9 @@ fn run() -> anyhow::Result<i32> {
             unreachable!("handled synchronously before Tokio runtime")
         }
         Invocation::InternalBitcodeCompile { .. } => {
+            unreachable!("handled synchronously before Tokio runtime")
+        }
+        Invocation::InternalDtltoDistributor { .. } => {
             unreachable!("handled synchronously before Tokio runtime")
         }
         Invocation::GuestInit { .. } => {

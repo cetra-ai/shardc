@@ -3126,6 +3126,8 @@ impl Executor for LocalProcessExecutor {
                     bc_objs_host_dir: bc_obj_dir_opt.as_deref(),
                     bc_lld_sock_host_path: bc_lld_sock_path.as_deref(),
                     lld_boost_sock_host_path: lld_boost_sock_path.as_deref(),
+                    dtlto_host_dir: None,
+                    dtlto_sock_host_path: None,
                     mount_emit_dir: ctx.rustdoc_test.is_none(),
                     doctest_capture_host_exe: ctx
                         .rustdoc_test

@@ -5,6 +5,7 @@ use clap::Parser;
 pub const CARGO_LOCATE_BIN_NAME: &str = "shardc-cargo-locate";
 pub const GUEST_INIT_BIN_NAME: &str = "shardc-guest-init";
 pub const INTERNAL_BITCODE_COMPILE_SUBCOMMAND: &str = "__internal-bitcode-compile";
+pub const INTERNAL_DTLTO_DISTRIBUTOR_SUBCOMMAND: &str = "__internal-dtlto-distributor";
 pub const INTERNAL_GUEST_INIT_SUBCOMMAND: &str = "__internal-guest-init";
 pub const INTERNAL_GUEST_WORKER_SUBCOMMAND: &str = "__internal-guest-worker";
 
@@ -29,6 +30,9 @@ pub enum Invocation {
         args: Vec<String>,
     },
     InternalBitcodeCompile {
+        args: Vec<String>,
+    },
+    InternalDtltoDistributor {
         args: Vec<String>,
     },
     GuestInit {
@@ -715,6 +719,11 @@ pub fn parse_invocation(
     raw_args: &[String],
     wrapper_mode_env: bool,
 ) -> Result<Invocation, clap::Error> {
+    if raw_args.get(1).map(String::as_str) == Some(INTERNAL_DTLTO_DISTRIBUTOR_SUBCOMMAND) {
+        return Ok(Invocation::InternalDtltoDistributor {
+            args: raw_args[2..].to_vec(),
+        });
+    }
     let argv0_name = raw_args
         .first()
         .and_then(|a| extract_argv_basename(a))
@@ -841,6 +850,7 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -865,6 +875,7 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -899,6 +910,7 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -946,6 +958,7 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -970,6 +983,7 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -989,6 +1003,7 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -1010,6 +1025,7 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -1052,6 +1068,7 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -1292,6 +1309,7 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -1322,6 +1340,7 @@ mod tests {
             | Invocation::DoctestCapture { .. }
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
+            | Invocation::InternalDtltoDistributor { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -3543,6 +3562,41 @@ mod tests {
                 assert_eq!(args, vec!["-c", "a.c"]);
             }
             other => panic!("expected CcWrapper, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn internal_dtlto_distributor_takes_precedence_over_lld_driver_argv0() {
+        let inv_lld_argv0 = parse_invocation(
+            &args(&[
+                "shardc-lld-driver",
+                INTERNAL_DTLTO_DISTRIBUTOR_SUBCOMMAND,
+                "foo.json",
+            ]),
+            true,
+        )
+        .unwrap();
+        match inv_lld_argv0 {
+            Invocation::InternalDtltoDistributor { args } => {
+                assert_eq!(args, vec!["foo.json"]);
+            }
+            other => panic!("expected InternalDtltoDistributor, got {other:?}"),
+        }
+
+        let inv_canonical_argv0 = parse_invocation(
+            &args(&[
+                "/__shardc__/bin/shardc",
+                INTERNAL_DTLTO_DISTRIBUTOR_SUBCOMMAND,
+                "foo.json",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv_canonical_argv0 {
+            Invocation::InternalDtltoDistributor { args } => {
+                assert_eq!(args, vec!["foo.json"]);
+            }
+            other => panic!("expected InternalDtltoDistributor, got {other:?}"),
         }
     }
 }

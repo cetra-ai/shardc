@@ -28,6 +28,8 @@ pub struct BwrapMountSpec<'a> {
     pub bc_objs_host_dir: Option<&'a Path>,
     pub bc_lld_sock_host_path: Option<&'a Path>,
     pub lld_boost_sock_host_path: Option<&'a Path>,
+    pub dtlto_host_dir: Option<&'a Path>,
+    pub dtlto_sock_host_path: Option<&'a Path>,
     pub mount_emit_dir: bool,
     pub doctest_capture_host_exe: Option<&'a Path>,
     pub doctest_capture_host_dir: Option<&'a Path>,
@@ -1523,10 +1525,13 @@ mod imp {
             && spec.job_dir.join("ws_manifest").join("Cargo.toml").is_file();
         let mount_cargo_locate =
             (ws_manifest_staged || real_ws_manifest_staged) && spec.cargo_locate_host_exe.is_some();
+        let mount_dtlto_helper =
+            spec.dtlto_host_dir.is_some() && spec.lld_driver_host_exe.is_some();
         if spec.lld_driver_host_exe.is_some()
             || spec.dsymutil_bin_host.is_some()
             || spec.doctest_capture_host_exe.is_some()
             || mount_cargo_locate
+            || mount_dtlto_helper
         {
             args.push(OsString::from("--dir"));
             args.push(OsString::from(format!("{CANONICAL_PREFIX}/bin")));
@@ -1538,6 +1543,11 @@ mod imp {
                     driver_exe.display()
                 )
             })?;
+            if spec.dtlto_host_dir.is_some() {
+                args.push(OsString::from("--ro-bind"));
+                args.push(canon_exe.clone().into_os_string());
+                args.push(OsString::from(format!("{CANONICAL_PREFIX}/bin/shardc")));
+            }
             args.push(OsString::from("--ro-bind"));
             args.push(canon_exe.into_os_string());
             args.push(OsString::from(format!(
@@ -1695,6 +1705,16 @@ mod imp {
             args.push(OsString::from("--bind"));
             args.push(sock.as_os_str().to_os_string());
             args.push(OsString::from(format!("{CANONICAL_PREFIX}/lld_boost.sock")));
+        }
+        if let Some(dir) = spec.dtlto_host_dir {
+            args.push(OsString::from("--bind"));
+            args.push(dir.as_os_str().to_os_string());
+            args.push(OsString::from(crate::dtlto_validate::DTLTO_CANONICAL_DIR));
+        }
+        if let Some(sock) = spec.dtlto_sock_host_path {
+            args.push(OsString::from("--bind"));
+            args.push(sock.as_os_str().to_os_string());
+            args.push(OsString::from(format!("{CANONICAL_PREFIX}/dtlto.sock")));
         }
 
         if let Some(mount_path_str) = spec.real_manifest_dir_mount {
@@ -2904,6 +2924,8 @@ exit 0
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
+                dtlto_host_dir: None,
+                dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
                 doctest_capture_host_dir: None,
@@ -3190,6 +3212,8 @@ fn main() {
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
+                dtlto_host_dir: None,
+                dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
                 doctest_capture_host_dir: None,
@@ -3518,6 +3542,8 @@ fn main() {{
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
+                dtlto_host_dir: None,
+                dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
                 doctest_capture_host_dir: None,
@@ -3578,6 +3604,8 @@ fn main() {{
             bc_objs_host_dir: None,
             bc_lld_sock_host_path: None,
             lld_boost_sock_host_path: None,
+            dtlto_host_dir: None,
+            dtlto_sock_host_path: None,
             mount_emit_dir: true,
             doctest_capture_host_exe: None,
             doctest_capture_host_dir: None,
@@ -3671,6 +3699,8 @@ fn main() {{
             bc_objs_host_dir: None,
             bc_lld_sock_host_path: None,
             lld_boost_sock_host_path: None,
+            dtlto_host_dir: None,
+            dtlto_sock_host_path: None,
             mount_emit_dir: true,
             doctest_capture_host_exe: None,
             doctest_capture_host_dir: None,
@@ -3763,6 +3793,8 @@ fn main() {{
             bc_objs_host_dir: None,
             bc_lld_sock_host_path: None,
             lld_boost_sock_host_path: None,
+            dtlto_host_dir: None,
+            dtlto_sock_host_path: None,
             mount_emit_dir: true,
             doctest_capture_host_exe: None,
             doctest_capture_host_dir: None,
@@ -3834,6 +3866,8 @@ fn main() {{
             bc_objs_host_dir: None,
             bc_lld_sock_host_path: None,
             lld_boost_sock_host_path: None,
+            dtlto_host_dir: None,
+            dtlto_sock_host_path: None,
             mount_emit_dir: false,
             doctest_capture_host_exe: Some(&cap_exe),
             doctest_capture_host_dir: Some(&cap_dir),
@@ -4056,6 +4090,8 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
+                dtlto_host_dir: None,
+                dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
                 doctest_capture_host_dir: None,
@@ -4138,6 +4174,8 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
+                dtlto_host_dir: None,
+                dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
                 doctest_capture_host_dir: None,
@@ -4311,6 +4349,8 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
+                dtlto_host_dir: None,
+                dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
                 doctest_capture_host_dir: None,
@@ -4466,6 +4506,8 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
+                dtlto_host_dir: None,
+                dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
                 doctest_capture_host_dir: None,
@@ -4773,6 +4815,94 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
             crate::worker::clang::is_valid_object_for_target(&out.obj_bytes, host_triple),
             "expected valid ET_REL ELF64 object for {host_triple} ({} bytes)",
             out.obj_bytes.len()
+        );
+    }
+
+    #[test]
+    fn bwrap_rustc_mounts_disk_backed_dtlto_dir_sock_and_shardc_helper() {
+        let dir = TempDir::new().unwrap();
+        let fake_tc = dir.path().join("fake-tc");
+        let rustc_sysroot = fake_tc.join("sysroot");
+        let rustc_bin_dir = fake_tc.join("bin");
+        let rustc_bin = rustc_bin_dir.join("rustc");
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&rustc_bin_dir).unwrap();
+        std::fs::write(&rustc_bin, b"#!/bin/sh\n").unwrap();
+
+        let driver_bin = dir.path().join("shardc");
+        std::fs::write(&driver_bin, b"#!/bin/sh\n").unwrap();
+        let canon_driver = std::fs::canonicalize(&driver_bin).unwrap();
+        let canon_driver_str = canon_driver.to_string_lossy().into_owned();
+
+        let job_dir = dir.path().join("job");
+        let ctl_dir = dir.path().join("ctl");
+        let dtlto_dir = job_dir.join("dtlto");
+        let dtlto_sock = dir.path().join("dtlto.sock");
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+        std::fs::write(&dtlto_sock, b"").unwrap();
+        let dtlto_dir_str = dtlto_dir.to_string_lossy().into_owned();
+        let dtlto_sock_str = dtlto_sock.to_string_lossy().into_owned();
+
+        let args: Vec<String> = Vec::new();
+        let env: Vec<(String, String)> = Vec::new();
+        let spec = BwrapMountSpec {
+            bwrap_bin: Path::new("/usr/bin/bwrap"),
+            job_dir: &job_dir,
+            ctl_dir: &ctl_dir,
+            rustc_bin: &rustc_bin,
+            rustc_sysroot: &rustc_sysroot,
+            lld_driver_host_exe: Some(&driver_bin),
+            lld_bin_host: None,
+            dsymutil_bin_host: None,
+            bc_objs_host_dir: None,
+            bc_lld_sock_host_path: None,
+            lld_boost_sock_host_path: None,
+            dtlto_host_dir: Some(&dtlto_dir),
+            dtlto_sock_host_path: Some(&dtlto_sock),
+            mount_emit_dir: true,
+            doctest_capture_host_exe: None,
+            doctest_capture_host_dir: None,
+            cargo_locate_host_exe: None,
+            env_vars: &env,
+            jobserver_fifo_in_sandbox: None,
+            in_sandbox_cwd: "/__shardc__/src",
+            in_sandbox_args: &args,
+            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            real_manifest_dir_mount: None,
+            real_out_dir_mount: None,
+            real_ws_manifest_root: None,
+            canonical_ws_rel_dir: None,
+            cpu_slots: 1,
+            min_memory_bytes: 0,
+            cgroup_cpu: &CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        };
+        let (cmd, _, _) = build_bwrap_rustc_command(&spec).unwrap();
+        let argv: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--bind", dtlto_dir_str.as_str(), "/__shardc__/dtlto"]),
+            "expected --bind <dir> /__shardc__/dtlto in {argv:?}"
+        );
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--bind", dtlto_sock_str.as_str(), "/__shardc__/dtlto.sock"]),
+            "expected --bind <sock> /__shardc__/dtlto.sock in {argv:?}"
+        );
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--ro-bind", canon_driver_str.as_str(), "/__shardc__/bin/shardc"]),
+            "expected --ro-bind <exe> /__shardc__/bin/shardc in {argv:?}"
+        );
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--ro-bind", canon_driver_str.as_str(), "/__shardc__/bin/shardc-lld-driver"]),
+            "expected --ro-bind <exe> /__shardc__/bin/shardc-lld-driver in {argv:?}"
         );
     }
 }
