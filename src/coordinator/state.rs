@@ -29,6 +29,7 @@ use crate::coordinator::auth::{
 use crate::coordinator::builds::BuildStore;
 use crate::coordinator::cas_visibility::CasVisibilityStore;
 use crate::coordinator::crates_io::CratesIoFetcher;
+use crate::coordinator::dtlto_transient::DtltoTransientStore;
 use crate::coordinator::prewarm::{PrewarmQueueCounts, PrewarmQueueStore};
 use crate::coordinator::singleflight::InFlightCompileRegistry;
 use crate::coordinator::usage::{UsageCounters, UsageStore};
@@ -40,8 +41,9 @@ use crate::proto::{
     ActionResult, BitcodeCguDone, BitcodeCguEmit, BlobChunk, CancelJob, ClangTargetCapability,
     ClangToolchainInfo, ClusterStatus, CoordinatorToWorker, DirectBlobHint, DtltoLeaderResumeGrant,
     ExecuteRequest, GlibcVersion, InlineBlob, InstallToolchain, JobPipelinedMetadata, OutputFile,
-    ShardCompileError, ShardCompleted, ToolchainInfo, WorkerHeartbeat, WorkerRegister,
-    WorkerSummary, coordinator_to_worker,
+    ShardCompileError, ShardCompleted, ThinLtoBackendDone, ThinLtoBackendTask, ThinLtoBatchSubmit,
+    ThinLtoJobResult, ThinLtoJobSpec, ThinLtoRequestBlobs, ToolchainInfo, WorkerHeartbeat,
+    WorkerRegister, WorkerSummary, coordinator_to_worker,
 };
 use crate::s3_cas::{S3CasConfig, S3CasStore};
 use crate::stub::is_stub_eligible_output;
@@ -646,6 +648,7 @@ struct WorkerSessionEntry {
     glibc_version: Option<GlibcVersion>,
     active_jobs: HashSet<String>,
     active_bitcode_tasks: HashSet<String>,
+    active_dtlto_tasks: HashSet<String>,
     parked_dtlto_leaders: HashSet<String>,
     reserved_extra_slots: HashMap<String, usize>,
     last_speed_score: f64,
@@ -722,7 +725,10 @@ fn mark_worker_busy_locked(worker: &mut WorkerSessionEntry) {
 }
 
 fn refresh_worker_idle_locked(worker: &mut WorkerSessionEntry, now_secs: u64) {
-    if worker.active_jobs.is_empty() && worker.active_bitcode_tasks.is_empty() {
+    if worker.active_jobs.is_empty()
+        && worker.active_bitcode_tasks.is_empty()
+        && worker.active_dtlto_tasks.is_empty()
+    {
         worker.idle_since_unix_secs = Some(now_secs);
     }
 }
@@ -732,6 +738,7 @@ fn worker_active_load(w: &WorkerSessionEntry) -> usize {
         .len()
         .saturating_sub(w.parked_dtlto_leaders.len())
         + w.active_bitcode_tasks.len()
+        + w.active_dtlto_tasks.len()
         + w.reserved_extra_slots.values().sum::<usize>()
 }
 
@@ -757,6 +764,75 @@ struct DtltoResumeWaiter {
     session_id: u64,
     namespace: String,
     desired_extra_slots: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DtltoBatchPhase {
+    AwaitingBlobs,
+    Running,
+}
+
+#[derive(Debug)]
+struct DtltoBatchState {
+    parent_job_id: String,
+    leader_worker_id: String,
+    leader_session_id: u64,
+    leader_token_id: Option<String>,
+    namespace: String,
+    allowed_pools: Option<Vec<String>>,
+    fair_share_weight: u32,
+    require_microvm: bool,
+    llvm_major: u32,
+    target_triple: String,
+    common_backend_args: Vec<String>,
+    unique_digests: Vec<String>,
+    jobs: Vec<ThinLtoJobSpec>,
+    phase: DtltoBatchPhase,
+    batch_pins: HashMap<String, PinGuard>,
+    remaining_missing_digests: HashSet<String>,
+    authorized_peer_tokens: HashSet<String>,
+    remaining_jobs: usize,
+}
+
+#[derive(Debug, Clone)]
+struct QueuedDtltoTask {
+    batch_id: String,
+    parent_job_id: String,
+    job_spec: ThinLtoJobSpec,
+    attempts: u32,
+    required_min_memory_bytes: u64,
+    target_min_memory_bytes: u64,
+    excluded_workers: HashSet<String>,
+    seq: u64,
+}
+
+#[derive(Debug)]
+struct InFlightDtltoTask {
+    batch_id: String,
+    parent_job_id: String,
+    job_spec: ThinLtoJobSpec,
+    worker_id: String,
+    session_id: u64,
+    namespace: String,
+    attempts: u32,
+    min_memory_bytes: u64,
+    required_min_memory_bytes: u64,
+    target_min_memory_bytes: u64,
+    excluded_workers: HashSet<String>,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct DtltoCleanupWork {
+    cancel_peer_tasks: Vec<(
+        String,
+        String,
+        Option<mpsc::UnboundedSender<Result<CoordinatorToWorker, Status>>>,
+        mpsc::Sender<Result<CoordinatorToWorker, Status>>,
+    )>,
+    remove_worker_auths: Vec<(String, Vec<String>)>,
+    transient_releases: Vec<(Vec<PinGuard>, Vec<String>)>,
+    drop_output_pins: Vec<PinGuard>,
 }
 
 fn pending_resume_waiters_for_worker(
@@ -991,6 +1067,12 @@ struct InFlightJob {
     pipelined_sent: u8,
     reserved_slots: usize,
     early_release_extra_slots: usize,
+    allowed_pools: Option<Vec<String>>,
+    fair_share_weight: u32,
+    require_microvm: bool,
+    leader_token_id: Option<String>,
+    dtlto_output_pins: Vec<PinGuard>,
+    dtlto_leader_output_digests: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -1092,6 +1174,10 @@ struct RegistryInner {
     tenant_auto_install_quota: TenantAutoInstallQuotaMap,
     wait_queue: BTreeMap<u64, QueuedWaiter>,
     dtlto_resume_waiters: VecDeque<DtltoResumeWaiter>,
+    dtlto_batches: HashMap<String, DtltoBatchState>,
+    dtlto_task_queue: VecDeque<QueuedDtltoTask>,
+    in_flight_dtlto_tasks: HashMap<String, InFlightDtltoTask>,
+    next_dtlto_seq: u64,
     next_waiter_seq: u64,
     last_cluster_activity_unix_secs: u64,
 }
@@ -1302,6 +1388,7 @@ pub struct CoordinatorMetricsSnapshot {
 #[derive(Debug)]
 pub struct CoordinatorState {
     pub cas: Arc<CasStore>,
+    pub dtlto_transient: Arc<DtltoTransientStore>,
     pub hot_cache: Arc<HotChunkCache>,
     pub action_cache: Arc<ActionCache>,
     pub config: CoordinatorConfig,
@@ -1565,6 +1652,37 @@ impl CoordinatorState {
         prewarm_queue: Arc<PrewarmQueueStore>,
         s3_cas: Option<Arc<S3CasStore>>,
     ) -> Arc<Self> {
+        let dtlto_transient = DtltoTransientStore::open_temp(config.dtlto_transient_cas_max_bytes)
+            .expect("temp dtlto transient store");
+        Self::with_auth_visibility_usage_builds_prewarm_s3_and_dtlto(
+            cas,
+            dtlto_transient,
+            action_cache,
+            config,
+            crates_io_fetcher,
+            auth_store,
+            cas_visibility,
+            usage,
+            builds,
+            prewarm_queue,
+            s3_cas,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_auth_visibility_usage_builds_prewarm_s3_and_dtlto(
+        cas: Arc<CasStore>,
+        dtlto_transient: Arc<DtltoTransientStore>,
+        action_cache: Arc<ActionCache>,
+        config: CoordinatorConfig,
+        crates_io_fetcher: Option<Arc<CratesIoFetcher>>,
+        auth_store: Option<Arc<TokenStore>>,
+        cas_visibility: Option<Arc<CasVisibilityStore>>,
+        usage: Arc<UsageStore>,
+        builds: Arc<BuildStore>,
+        prewarm_queue: Arc<PrewarmQueueStore>,
+        s3_cas: Option<Arc<S3CasStore>>,
+    ) -> Arc<Self> {
         let hot_cache = HotChunkCache::new(config.hot_cache_max_bytes);
         action_cache.set_max_private_entries_per_namespace(
             (config.max_private_ac_entries_per_tenant > 0)
@@ -1620,6 +1738,7 @@ impl CoordinatorState {
         }
         Arc::new(Self {
             cas,
+            dtlto_transient,
             hot_cache,
             action_cache,
             config,
@@ -1697,9 +1816,14 @@ impl CoordinatorState {
             config.coordinator.prewarm_max_queue_entries,
             config.coordinator.prewarm_max_attempts,
         )?;
+        let dtlto_transient = DtltoTransientStore::open_wiped(
+            &config.coordinator_dtlto_transient_cas_dir(),
+            config.coordinator.dtlto_transient_cas_max_bytes,
+        )?;
         let crates_io_fetcher = build_crates_io_fetcher(&config.coordinator);
-        Ok(Self::with_auth_visibility_usage_builds_prewarm_and_s3_cas(
+        Ok(Self::with_auth_visibility_usage_builds_prewarm_s3_and_dtlto(
             cas,
+            dtlto_transient,
             action_cache,
             config.coordinator.clone(),
             crates_io_fetcher,
@@ -1835,13 +1959,14 @@ impl CoordinatorState {
     }
 
     pub fn shutdown_all_workers(&self) {
-        let (shutdown_txs, orphaned_senders, orphaned_bitcode) = {
+        let (shutdown_txs, orphaned_senders, orphaned_bitcode, dtlto_cleanup) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let workers = std::mem::take(&mut inner.workers);
             let mut shutdown_txs = Vec::with_capacity(workers.len());
             let mut senders = Vec::new();
             let mut bitcode_orphans = Vec::new();
             let mut credits = Vec::new();
+            let mut dtlto_cleanup = DtltoCleanupWork::default();
             for (_worker_id, mut entry) in workers {
                 if let Some(stx) = entry.shutdown_tx.take() {
                     shutdown_txs.push(stx);
@@ -1852,6 +1977,7 @@ impl CoordinatorState {
                     &mut senders,
                     &mut bitcode_orphans,
                     &mut credits,
+                    &mut dtlto_cleanup,
                 );
             }
             for (ns, ms) in credits {
@@ -1864,7 +1990,8 @@ impl CoordinatorState {
                 }
             }
             inner.dtlto_resume_waiters.clear();
-            (shutdown_txs, senders, bitcode_orphans)
+            inner.dtlto_task_queue.clear();
+            (shutdown_txs, senders, bitcode_orphans, dtlto_cleanup)
         };
 
         for stx in shutdown_txs {
@@ -1875,6 +2002,7 @@ impl CoordinatorState {
             orphaned_bitcode,
             "coordinator shutting down",
         );
+        self.execute_dtlto_cleanup(dtlto_cleanup);
     }
 
     pub fn cancel_tenant_queued_waiters(&self, tenant_id: &str) -> usize {
@@ -2281,7 +2409,15 @@ impl CoordinatorState {
             };
         let returned_secret = direct_fetch_hmac_secret.clone();
 
-        let (orphaned_senders, orphaned_bitcode, old_shutdown_tx, worker_id_for_event, replaced_info) = {
+        let (
+            orphaned_senders,
+            orphaned_bitcode,
+            old_shutdown_tx,
+            worker_id_for_event,
+            replaced_info,
+            dtlto_cleanup,
+            should_pump_dtlto,
+        ) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             if self.is_multi_tenant()
                 && let Some(existing) = inner.workers.get(&reg.worker_id)
@@ -2317,6 +2453,7 @@ impl CoordinatorState {
                 glibc_version: reg.glibc_version,
                 active_jobs: HashSet::new(),
                 active_bitcode_tasks: HashSet::new(),
+                active_dtlto_tasks: HashSet::new(),
                 parked_dtlto_leaders: HashSet::new(),
                 reserved_extra_slots: HashMap::new(),
                 last_speed_score: initial_speed,
@@ -2350,19 +2487,21 @@ impl CoordinatorState {
             let mut senders = Vec::new();
             let mut bitcode_orphans = Vec::new();
             let mut credits = Vec::new();
+            let mut dtlto_cleanup = DtltoCleanupWork::default();
             let mut old_shutdown = None;
             let mut replaced_info: Option<(String, usize)> = None;
             if let Some(mut old) = old_entry {
                 let replaced_pool = old.tenant_pool.clone();
                 old_shutdown = old.shutdown_tx.take();
-                drain_worker_orphans_locked(
+                let dtlto_orphans = drain_worker_orphans_locked(
                     &mut inner,
                     old,
                     &mut senders,
                     &mut bitcode_orphans,
                     &mut credits,
+                    &mut dtlto_cleanup,
                 );
-                let orphan_count = senders.len() + bitcode_orphans.len();
+                let orphan_count = senders.len() + bitcode_orphans.len() + dtlto_orphans;
                 if orphan_count > 0 {
                     replaced_info = Some((replaced_pool, orphan_count));
                 }
@@ -2373,12 +2512,15 @@ impl CoordinatorState {
             drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
             wake_eligible_waiters_locked(&mut inner);
             inner.auto_install_notify.notify_waiters();
+            let should_pump_dtlto = !inner.dtlto_task_queue.is_empty();
             (
                 senders,
                 bitcode_orphans,
                 old_shutdown,
                 worker_id_for_event,
                 replaced_info,
+                dtlto_cleanup,
+                should_pump_dtlto,
             )
         };
 
@@ -2386,6 +2528,10 @@ impl CoordinatorState {
             let _ = old_tx.send(());
         }
         notify_worker_orphans(orphaned_senders, orphaned_bitcode, "worker session replaced");
+        self.execute_dtlto_cleanup(dtlto_cleanup);
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
         if let Some((replaced_pool, orphan_count)) = replaced_info {
             self.admin_events.record(
                 AdminEventSeverity::Error,
@@ -2610,7 +2756,16 @@ impl CoordinatorState {
     }
 
     pub fn unregister_worker_session(&self, worker_id: &str, session_id: u64) {
-        let (orphaned_senders, orphaned_bitcode, was_draining, pool, orphan_count, remaining_ready) = {
+        let (
+            orphaned_senders,
+            orphaned_bitcode,
+            was_draining,
+            pool,
+            orphan_count,
+            remaining_ready,
+            dtlto_cleanup,
+            should_pump_dtlto,
+        ) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let is_owner = inner
                 .workers
@@ -2631,14 +2786,16 @@ impl CoordinatorState {
             let mut senders = Vec::new();
             let mut bitcode_orphans = Vec::new();
             let mut credits = Vec::new();
-            drain_worker_orphans_locked(
+            let mut dtlto_cleanup = DtltoCleanupWork::default();
+            let dtlto_orphans = drain_worker_orphans_locked(
                 &mut inner,
                 old,
                 &mut senders,
                 &mut bitcode_orphans,
                 &mut credits,
+                &mut dtlto_cleanup,
             );
-            let orphan_count = senders.len() + bitcode_orphans.len();
+            let orphan_count = senders.len() + bitcode_orphans.len() + dtlto_orphans;
             let remaining_ready = inner.workers.values().filter(|w| !w.draining).count();
             for (ns, ms) in credits {
                 self.credit_active_compile_ms(&ns, ms);
@@ -2646,6 +2803,7 @@ impl CoordinatorState {
             drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
             wake_eligible_waiters_locked(&mut inner);
             inner.auto_install_notify.notify_waiters();
+            let should_pump_dtlto = !inner.dtlto_task_queue.is_empty();
             (
                 senders,
                 bitcode_orphans,
@@ -2653,10 +2811,16 @@ impl CoordinatorState {
                 pool,
                 orphan_count,
                 remaining_ready,
+                dtlto_cleanup,
+                should_pump_dtlto,
             )
         };
 
         notify_worker_orphans(orphaned_senders, orphaned_bitcode, "worker disconnected");
+        self.execute_dtlto_cleanup(dtlto_cleanup);
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
         if !was_draining || orphan_count > 0 {
             let severity = if remaining_ready == 0 {
                 AdminEventSeverity::Critical
@@ -3137,6 +3301,8 @@ impl CoordinatorState {
             orphaned_bitcode,
             evicted_details,
             remaining_ready,
+            dtlto_cleanup,
+            should_pump_dtlto,
         ) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let expired_ids: Vec<String> = inner
@@ -3150,6 +3316,7 @@ impl CoordinatorState {
             let mut senders = Vec::new();
             let mut bitcode_orphans = Vec::new();
             let mut credits = Vec::new();
+            let mut dtlto_cleanup = DtltoCleanupWork::default();
             let mut evicted_details: Vec<(String, String, usize)> = Vec::new();
             for worker_id in &expired_ids {
                 if let Some(mut old) = inner.workers.remove(worker_id) {
@@ -3158,14 +3325,16 @@ impl CoordinatorState {
                     if let Some(stx) = old.shutdown_tx.take() {
                         shutdown_txs.push(stx);
                     }
-                    drain_worker_orphans_locked(
+                    let dtlto_orphans = drain_worker_orphans_locked(
                         &mut inner,
                         old,
                         &mut senders,
                         &mut bitcode_orphans,
                         &mut credits,
+                        &mut dtlto_cleanup,
                     );
-                    let orphans = (senders.len() + bitcode_orphans.len()) - before_orphans;
+                    let orphans =
+                        (senders.len() + bitcode_orphans.len()) - before_orphans + dtlto_orphans;
                     evicted_details.push((worker_id.clone(), pool, orphans));
                     inner
                         .auto_install_history
@@ -3184,6 +3353,7 @@ impl CoordinatorState {
                 wake_eligible_waiters_locked(&mut inner);
                 inner.auto_install_notify.notify_waiters();
             }
+            let should_pump_dtlto = !expired_ids.is_empty() && !inner.dtlto_task_queue.is_empty();
             (
                 expired_ids,
                 shutdown_txs,
@@ -3191,6 +3361,8 @@ impl CoordinatorState {
                 bitcode_orphans,
                 evicted_details,
                 remaining_ready,
+                dtlto_cleanup,
+                should_pump_dtlto,
             )
         };
 
@@ -3202,6 +3374,10 @@ impl CoordinatorState {
             orphaned_bitcode,
             "worker heartbeat lease expired",
         );
+        self.execute_dtlto_cleanup(dtlto_cleanup);
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
         if !evicted_details.is_empty() {
             let severity = if remaining_ready == 0 {
                 AdminEventSeverity::Critical
@@ -3630,6 +3806,12 @@ impl CoordinatorState {
                 pipelined_sent: 0,
                 reserved_slots: cpu_slots as usize,
                 early_release_extra_slots,
+                allowed_pools: access.allowed_pools.clone(),
+                fair_share_weight: access.fair_share_weight,
+                require_microvm: access.require_microvm,
+                leader_token_id: owner_token_id.clone(),
+                dtlto_output_pins: Vec::new(),
+                dtlto_leader_output_digests: Vec::new(),
             },
         );
         inc_tenant_active(&mut inner, &access.namespace, cpu_slots as usize);
@@ -3841,6 +4023,12 @@ impl CoordinatorState {
                 pipelined_sent: 0,
                 reserved_slots: 1,
                 early_release_extra_slots: 0,
+                allowed_pools: access.allowed_pools.clone(),
+                fair_share_weight: access.fair_share_weight,
+                require_microvm: access.require_microvm,
+                leader_token_id: owner_token_id.clone(),
+                dtlto_output_pins: Vec::new(),
+                dtlto_leader_output_digests: Vec::new(),
             },
         );
         inc_tenant_active(&mut inner, &access.namespace, 1);
@@ -3979,6 +4167,12 @@ impl CoordinatorState {
                     pipelined_sent: 0,
                     reserved_slots: 1,
                     early_release_extra_slots: 0,
+                    allowed_pools: access.allowed_pools.clone(),
+                    fair_share_weight: access.fair_share_weight,
+                    require_microvm: access.require_microvm,
+                    leader_token_id: owner_token_id.clone(),
+                    dtlto_output_pins: Vec::new(),
+                    dtlto_leader_output_digests: Vec::new(),
                 },
             );
             inc_tenant_active(&mut inner, &access.namespace, 1);
@@ -4133,6 +4327,12 @@ impl CoordinatorState {
                     pipelined_sent: 0,
                     reserved_slots: 1,
                     early_release_extra_slots: 0,
+                    allowed_pools: access.allowed_pools.clone(),
+                    fair_share_weight: access.fair_share_weight,
+                    require_microvm: access.require_microvm,
+                    leader_token_id: owner_token_id.clone(),
+                    dtlto_output_pins: Vec::new(),
+                    dtlto_leader_output_digests: Vec::new(),
                 },
             );
             inc_tenant_active(&mut inner, &access.namespace, 1);
@@ -4365,6 +4565,12 @@ impl CoordinatorState {
                 pipelined_sent: 0,
                 reserved_slots: cpu_slots as usize,
                 early_release_extra_slots,
+                allowed_pools: access.allowed_pools.clone(),
+                fair_share_weight: access.fair_share_weight,
+                require_microvm: access.require_microvm,
+                leader_token_id: owner_token_id.clone(),
+                dtlto_output_pins: Vec::new(),
+                dtlto_leader_output_digests: Vec::new(),
             },
         );
         inc_tenant_active(&mut inner, &access.namespace, cpu_slots as usize);
@@ -4394,7 +4600,7 @@ impl CoordinatorState {
     }
 
     pub fn deliver_bitcode_cgu_emit(&self, session_id: u64, emit: BitcodeCguEmit) {
-        let emit_tx = {
+        let (emit_tx, should_pump_dtlto) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let early_release = {
                 let Some(job) = inner.in_flight_jobs.get_mut(&emit.parent_job_id) else {
@@ -4414,22 +4620,37 @@ impl CoordinatorState {
                     self.config.max_cpu_slots_per_job,
                 );
             }
-            inner.bitcode_emit_txs.get(&emit.parent_job_id).cloned()
+            let should_pump_dtlto = early_release > 0 && !inner.dtlto_task_queue.is_empty();
+            (
+                inner.bitcode_emit_txs.get(&emit.parent_job_id).cloned(),
+                should_pump_dtlto,
+            )
         };
         if let Some(tx) = emit_tx {
             let _ = tx.send(emit);
         }
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
     }
 
     pub fn release_job_slots(&self, session_id: u64, job_id: &str, released_slots: u32) -> usize {
-        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-        release_job_slots_locked(
-            &mut inner,
-            session_id,
-            job_id,
-            released_slots as usize,
-            self.config.max_cpu_slots_per_job,
-        )
+        let (released, should_pump_dtlto) = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let released = release_job_slots_locked(
+                &mut inner,
+                session_id,
+                job_id,
+                released_slots as usize,
+                self.config.max_cpu_slots_per_job,
+            );
+            let should_pump_dtlto = released > 0 && !inner.dtlto_task_queue.is_empty();
+            (released, should_pump_dtlto)
+        };
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
+        released
     }
 
     pub fn grant_extra_job_slots(
@@ -4609,7 +4830,7 @@ impl CoordinatorState {
         session_id: u64,
         done: BitcodeCguDone,
     ) -> Option<FinishedBitcodeTaskMeta> {
-        let (done_tx, meta) = {
+        let (done_tx, meta, should_pump_dtlto) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let existing = inner.bitcode_tasks.get(&done.task_id)?;
             if existing.session_id != session_id {
@@ -4630,19 +4851,23 @@ impl CoordinatorState {
             inner.last_cluster_activity_unix_secs = now_secs;
             drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
             wake_eligible_waiters_locked(&mut inner);
+            let should_pump_dtlto = !inner.dtlto_task_queue.is_empty();
             let meta = FinishedBitcodeTaskMeta {
                 worker_id: task.worker_id,
                 namespace: task.namespace,
                 cgu_id: task.cgu_id,
             };
-            (task.done_tx, meta)
+            (task.done_tx, meta, should_pump_dtlto)
         };
         let _ = done_tx.send(done);
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
         Some(meta)
     }
 
     pub fn cancel_bitcode_cgu_task(&self, task_id: &str, reason: &str) {
-        let worker_tx = {
+        let (worker_tx, should_pump_dtlto) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let Some(task) = inner.bitcode_tasks.remove(task_id) else {
                 return;
@@ -4663,7 +4888,8 @@ impl CoordinatorState {
             inner.last_cluster_activity_unix_secs = now_secs;
             drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
             wake_eligible_waiters_locked(&mut inner);
-            tx
+            let should_pump_dtlto = !inner.dtlto_task_queue.is_empty();
+            (tx, should_pump_dtlto)
         };
         if let Some(tx) = worker_tx {
             let msg = CoordinatorToWorker {
@@ -4676,10 +4902,13 @@ impl CoordinatorState {
                 tracing::warn!(%task_id, error = %err, "failed to enqueue CancelJob for bitcode CGU task");
             }
         }
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
     }
 
     pub fn cleanup_bitcode_parent_and_tasks(&self, parent_job_id: &str, reason: &str) {
-        let cancel_targets = {
+        let (cancel_targets, should_pump_dtlto) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let removed_parent = inner.bitcode_emit_txs.remove(parent_job_id).is_some();
             let task_ids: Vec<String> = inner
@@ -4714,7 +4943,9 @@ impl CoordinatorState {
                 drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
                 wake_eligible_waiters_locked(&mut inner);
             }
-            targets
+            let should_pump_dtlto =
+                (removed_parent || had_tasks) && !inner.dtlto_task_queue.is_empty();
+            (targets, should_pump_dtlto)
         };
         for (task_id, tx) in cancel_targets {
             let msg = CoordinatorToWorker {
@@ -4727,10 +4958,13 @@ impl CoordinatorState {
                 tracing::warn!(%task_id, error = %err, "failed to enqueue CancelJob during bitcode parent cleanup");
             }
         }
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
     }
 
     pub fn emit_pipelined_metadata(&self, session_id: u64, pm: JobPipelinedMetadata) {
-        let event_tx = {
+        let (event_tx, should_pump_dtlto) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let (early_release, event_tx) = {
                 let RegistryInner {
@@ -4767,12 +5001,15 @@ impl CoordinatorState {
                     self.config.max_cpu_slots_per_job,
                 );
             }
-            let Some(event_tx) = event_tx else {
-                return;
-            };
-            event_tx
+            let should_pump_dtlto = early_release > 0 && !inner.dtlto_task_queue.is_empty();
+            (event_tx, should_pump_dtlto)
         };
-        let _ = event_tx.send(JobEvent::PipelinedMetadata(pm));
+        if let Some(event_tx) = event_tx {
+            let _ = event_tx.send(JobEvent::PipelinedMetadata(pm));
+        }
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
     }
 
     pub fn finish_job(
@@ -4781,17 +5018,27 @@ impl CoordinatorState {
         job_id: &str,
         event: JobEvent,
     ) -> Option<FinishedJobMeta> {
-        let (event_tx, meta) = {
+        let (event_tx, meta, cleanup, should_pump_dtlto) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let existing = inner.in_flight_jobs.get(job_id)?;
             if existing.session_id != session_id {
                 return None;
             }
-            let job = inner.in_flight_jobs.remove(job_id).expect("checked above");
-            if let Some((ns, elapsed_ms)) =
-                dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots)
-            {
-                self.credit_active_compile_ms(&ns, elapsed_ms);
+            let mut job = inner.in_flight_jobs.remove(job_id).expect("checked above");
+            let mut credits = Vec::new();
+            if let Some(credit) = dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots) {
+                credits.push(credit);
+            }
+            let mut cleanup = DtltoCleanupWork::default();
+            cleanup_in_flight_job_dtlto_locked(
+                &mut inner,
+                job_id,
+                &mut job,
+                &mut cleanup,
+                &mut credits,
+            );
+            for (ns, ms) in credits {
+                self.credit_active_compile_ms(&ns, ms);
             }
             let now_secs = current_unix_secs();
             if let Some(worker) = inner.workers.get_mut(&job.worker_id)
@@ -4807,16 +5054,21 @@ impl CoordinatorState {
             inner.last_cluster_activity_unix_secs = now_secs;
             drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
             wake_eligible_waiters_locked(&mut inner);
+            let should_pump_dtlto = !inner.dtlto_task_queue.is_empty();
             let meta = FinishedJobMeta {
                 worker_id: job.worker_id,
                 namespace: job.namespace,
                 label: job.label,
                 kind: job.kind,
             };
-            (job.event_tx, meta)
+            (job.event_tx, meta, cleanup, should_pump_dtlto)
         };
 
+        self.execute_dtlto_cleanup(cleanup);
         let _ = event_tx.send(event);
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
         Some(meta)
     }
 
@@ -4824,15 +5076,25 @@ impl CoordinatorState {
     /// so RAII `Drop` guards in unary `ExecuteC` cancel in-flight worker jobs
     /// deterministically on client HTTP/2 disconnect without spawning.
     pub fn cancel_job_sync(&self, job_id: &str, reason: &str) {
-        let worker_tx = {
+        let (worker_tx, cleanup, should_pump_dtlto) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-            let Some(job) = inner.in_flight_jobs.remove(job_id) else {
+            let Some(mut job) = inner.in_flight_jobs.remove(job_id) else {
                 return;
             };
-            if let Some((ns, elapsed_ms)) =
-                dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots)
-            {
-                self.credit_active_compile_ms(&ns, elapsed_ms);
+            let mut credits = Vec::new();
+            if let Some(credit) = dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots) {
+                credits.push(credit);
+            }
+            let mut cleanup = DtltoCleanupWork::default();
+            cleanup_in_flight_job_dtlto_locked(
+                &mut inner,
+                job_id,
+                &mut job,
+                &mut cleanup,
+                &mut credits,
+            );
+            for (ns, ms) in credits {
+                self.credit_active_compile_ms(&ns, ms);
             }
             let now_secs = current_unix_secs();
             let tx = if let Some(worker) = inner.workers.get_mut(&job.worker_id)
@@ -4850,9 +5112,11 @@ impl CoordinatorState {
             inner.last_cluster_activity_unix_secs = now_secs;
             drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
             wake_eligible_waiters_locked(&mut inner);
-            tx
+            let should_pump_dtlto = !inner.dtlto_task_queue.is_empty();
+            (tx, cleanup, should_pump_dtlto)
         };
 
+        self.execute_dtlto_cleanup(cleanup);
         if let Some((reliable_tx, tx)) = worker_tx {
             let msg = CoordinatorToWorker {
                 msg: Some(coordinator_to_worker::Msg::CancelJob(CancelJob {
@@ -4869,6 +5133,9 @@ impl CoordinatorState {
                 tracing::warn!(%job_id, error = %err, "failed to enqueue CancelJob on worker channel");
             }
         }
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
     }
 
     pub fn park_dtlto_leader_job(
@@ -4883,50 +5150,961 @@ impl CoordinatorState {
                     .to_string(),
             );
         }
-        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-        let (old_slots, ns) = {
-            let Some(job) = inner.in_flight_jobs.get(job_id) else {
-                return Err("job not found".to_string());
+        let should_pump_dtlto = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let (old_slots, ns) = {
+                let Some(job) = inner.in_flight_jobs.get(job_id) else {
+                    return Err("job not found".to_string());
+                };
+                if job.worker_id != worker_id || job.session_id != session_id {
+                    return Err("job not owned by worker session".to_string());
+                }
+                if job.reserved_slots == 0 {
+                    return Err("job is already parked".to_string());
+                }
+                (job.reserved_slots, job.namespace.clone())
+            };
+            {
+                let Some(worker) = inner.workers.get(worker_id) else {
+                    return Err("worker session not found".to_string());
+                };
+                if worker.session_id != session_id {
+                    return Err("worker session mismatch".to_string());
+                }
+                if worker.parked_dtlto_leaders.len() >= self.config.dtlto_max_parked_leaders_per_worker
+                {
+                    return Err(format!(
+                        "worker parked DTLTO leader limit reached ({})",
+                        self.config.dtlto_max_parked_leaders_per_worker
+                    ));
+                }
+            }
+
+            if let Some(job) = inner.in_flight_jobs.get_mut(job_id) {
+                job.reserved_slots = 0;
+                job.early_release_extra_slots = 0;
+            }
+            if let Some(worker) = inner.workers.get_mut(worker_id) {
+                worker.reserved_extra_slots.remove(job_id);
+                worker.parked_dtlto_leaders.insert(job_id.to_string());
+                worker.last_heartbeat = Instant::now();
+            }
+            if let Some((ns, elapsed_ms)) = dec_tenant_active(&mut inner, &ns, old_slots) {
+                self.credit_active_compile_ms(&ns, elapsed_ms);
+            }
+            drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
+            wake_eligible_waiters_locked(&mut inner);
+            !inner.dtlto_task_queue.is_empty()
+        };
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
+        Ok(())
+    }
+
+    fn add_worker_digest_auth(&self, worker_token_id: &str, digests: &[String]) {
+        if worker_token_id.is_empty() || digests.is_empty() {
+            return;
+        }
+        let mut cas_auth = self
+            .worker_cas_auth
+            .lock()
+            .expect("worker_cas_auth mutex poisoned");
+        let map = cas_auth
+            .active_digests
+            .entry(worker_token_id.to_string())
+            .or_default();
+        for d in digests {
+            if !d.is_empty() {
+                *map.entry(d.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    fn remove_worker_digest_auth(&self, worker_token_id: &str, digests: &[String]) {
+        if worker_token_id.is_empty() || digests.is_empty() {
+            return;
+        }
+        let mut cas_auth = self
+            .worker_cas_auth
+            .lock()
+            .expect("worker_cas_auth mutex poisoned");
+        if let Some(map) = cas_auth.active_digests.get_mut(worker_token_id) {
+            for d in digests {
+                if d.is_empty() {
+                    continue;
+                }
+                if let Some(count) = map.get_mut(d) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        map.remove(d);
+                    }
+                }
+            }
+            if map.is_empty() {
+                cas_auth.active_digests.remove(worker_token_id);
+            }
+        }
+    }
+
+    fn execute_dtlto_cleanup(&self, cleanup: DtltoCleanupWork) {
+        for (task_id, reason, reliable_tx, tx) in cleanup.cancel_peer_tasks {
+            let msg = CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::CancelJob(CancelJob {
+                    job_id: task_id.clone(),
+                    reason,
+                })),
+            };
+            let send_res = if let Some(rtx) = reliable_tx {
+                rtx.send(Ok(msg)).map_err(|e| e.to_string())
+            } else {
+                tx.try_send(Ok(msg)).map_err(|e| e.to_string())
+            };
+            if let Err(err) = send_res {
+                tracing::warn!(%task_id, error = %err, "failed to enqueue CancelJob for DTLTO peer task");
+            }
+        }
+        for (token, digests) in cleanup.remove_worker_auths {
+            self.remove_worker_digest_auth(&token, &digests);
+        }
+        for (pins, digests) in cleanup.transient_releases {
+            self.dtlto_transient.release_batch_pins(pins, &digests);
+        }
+        drop(cleanup.drop_output_pins);
+    }
+
+    pub fn submit_dtlto_batch(
+        &self,
+        worker_id: &str,
+        session_id: u64,
+        leader_token_id: Option<&str>,
+        submit: ThinLtoBatchSubmit,
+    ) -> ThinLtoRequestBlobs {
+        let reject = |reason: String| ThinLtoRequestBlobs {
+            batch_id: submit.batch_id.clone(),
+            parent_job_id: submit.parent_job_id.clone(),
+            missing_digests: Vec::new(),
+            rejected_reason: reason,
+        };
+        let validated = match crate::dtlto_validate::validate_dtlto_batch_submit(&submit) {
+            Ok(v) => v,
+            Err(err) => return reject(err),
+        };
+
+        let (ns, allowed_pools, fair_share_weight, require_microvm) = {
+            let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let Some(job) = inner.in_flight_jobs.get(&submit.parent_job_id) else {
+                return reject("parent job not found".to_string());
             };
             if job.worker_id != worker_id || job.session_id != session_id {
-                return Err("job not owned by worker session".to_string());
+                return reject("parent job not owned by worker session".to_string());
             }
-            if job.reserved_slots == 0 {
-                return Err("job is already parked".to_string());
-            }
-            (job.reserved_slots, job.namespace.clone())
-        };
-        {
-            let Some(worker) = inner.workers.get(worker_id) else {
-                return Err("worker session not found".to_string());
-            };
-            if worker.session_id != session_id {
-                return Err("worker session mismatch".to_string());
-            }
-            if worker.parked_dtlto_leaders.len() >= self.config.dtlto_max_parked_leaders_per_worker
+            if !inner
+                .workers
+                .get(worker_id)
+                .is_some_and(|w| w.session_id == session_id)
             {
-                return Err(format!(
-                    "worker parked DTLTO leader limit reached ({})",
-                    self.config.dtlto_max_parked_leaders_per_worker
-                ));
+                return reject("worker session not found".to_string());
+            }
+            if inner.dtlto_batches.contains_key(&submit.batch_id) {
+                return reject("duplicate DTLTO batch_id".to_string());
+            }
+            (
+                job.namespace.clone(),
+                job.allowed_pools.clone(),
+                job.fair_share_weight,
+                job.require_microvm,
+            )
+        };
+
+        if self.is_tenant_suspended(&ns) {
+            return reject("tenant is suspended".to_string());
+        }
+
+        let owner_key = leader_token_id.unwrap_or("");
+        let mut batch_pins = HashMap::new();
+        let mut missing_digests = Vec::new();
+        for d in &validated.unique_digests {
+            if let Some(pin) = self
+                .dtlto_transient
+                .pin_present_for_owner(d, &ns, owner_key)
+            {
+                batch_pins.insert(d.clone(), pin);
+            } else {
+                missing_digests.push(d.clone());
             }
         }
 
-        if let Some(job) = inner.in_flight_jobs.get_mut(job_id) {
-            job.reserved_slots = 0;
-            job.early_release_extra_slots = 0;
+        if !missing_digests.is_empty() && self.dtlto_transient.max_bytes() == 0 {
+            let pinned_digests: Vec<String> = batch_pins.keys().cloned().collect();
+            let pins: Vec<PinGuard> = batch_pins.into_values().collect();
+            self.dtlto_transient
+                .release_batch_pins(pins, &pinned_digests);
+            return reject(
+                "DTLTO transient store is disabled (dtlto_transient_cas_max_bytes=0)".to_string(),
+            );
         }
-        if let Some(worker) = inner.workers.get_mut(worker_id) {
-            worker.reserved_extra_slots.remove(job_id);
-            worker.parked_dtlto_leaders.insert(job_id.to_string());
-            worker.last_heartbeat = Instant::now();
+
+        let race_rejected = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let parent_ok = inner
+                .in_flight_jobs
+                .get(&submit.parent_job_id)
+                .is_some_and(|j| j.worker_id == worker_id && j.session_id == session_id)
+                && inner
+                    .workers
+                    .get(worker_id)
+                    .is_some_and(|w| w.session_id == session_id);
+            if !parent_ok {
+                Some((
+                    "parent job or worker session no longer active".to_string(),
+                    batch_pins,
+                ))
+            } else if inner.dtlto_batches.contains_key(&submit.batch_id) {
+                Some(("duplicate DTLTO batch_id".to_string(), batch_pins))
+            } else {
+                let remaining_missing_digests: HashSet<String> =
+                    missing_digests.iter().cloned().collect();
+                let remaining_jobs = submit.jobs.len();
+                inner.dtlto_batches.insert(
+                    submit.batch_id.clone(),
+                    DtltoBatchState {
+                        parent_job_id: submit.parent_job_id.clone(),
+                        leader_worker_id: worker_id.to_string(),
+                        leader_session_id: session_id,
+                        leader_token_id: leader_token_id.map(str::to_string),
+                        namespace: ns,
+                        allowed_pools,
+                        fair_share_weight,
+                        require_microvm,
+                        llvm_major: submit.llvm_major,
+                        target_triple: submit.target_triple,
+                        common_backend_args: validated.common_backend_args,
+                        unique_digests: validated.unique_digests,
+                        jobs: submit.jobs,
+                        phase: DtltoBatchPhase::AwaitingBlobs,
+                        batch_pins,
+                        remaining_missing_digests,
+                        authorized_peer_tokens: HashSet::new(),
+                        remaining_jobs,
+                    },
+                );
+                None
+            }
+        };
+
+        if let Some((reason, stale_pins)) = race_rejected {
+            let pinned_digests: Vec<String> = stale_pins.keys().cloned().collect();
+            let pins: Vec<PinGuard> = stale_pins.into_values().collect();
+            self.dtlto_transient
+                .release_batch_pins(pins, &pinned_digests);
+            return reject(reason);
         }
-        if let Some((ns, elapsed_ms)) = dec_tenant_active(&mut inner, &ns, old_slots) {
-            self.credit_active_compile_ms(&ns, elapsed_ms);
+
+        ThinLtoRequestBlobs {
+            batch_id: submit.batch_id,
+            parent_job_id: submit.parent_job_id,
+            missing_digests,
+            rejected_reason: String::new(),
         }
-        drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
-        wake_eligible_waiters_locked(&mut inner);
+    }
+
+    pub fn validate_dtlto_transient_upload_digest(
+        &self,
+        batch_id: &str,
+        worker_token_id: Option<&str>,
+        digest: &str,
+        total_size: u64,
+    ) -> Result<(String, String), Status> {
+        let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let Some(batch) = inner.dtlto_batches.get(batch_id) else {
+            return Err(Status::failed_precondition("DTLTO batch not found"));
+        };
+        if batch.phase != DtltoBatchPhase::AwaitingBlobs {
+            return Err(Status::failed_precondition(
+                "DTLTO batch is not awaiting transient blobs",
+            ));
+        }
+        if self.is_multi_tenant()
+            && (worker_token_id.is_none() || batch.leader_token_id.as_deref() != worker_token_id)
+        {
+            return Err(Status::permission_denied(
+                "caller token does not own DTLTO batch",
+            ));
+        }
+        if total_size > crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "DTLTO transient blob size {total_size} exceeds max ({})",
+                crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES
+            )));
+        }
+        if !batch.remaining_missing_digests.contains(digest) {
+            return Err(Status::invalid_argument(format!(
+                "digest {digest} is not requested by DTLTO batch {batch_id}"
+            )));
+        }
+        Ok((
+            batch.namespace.clone(),
+            batch.leader_token_id.clone().unwrap_or_default(),
+        ))
+    }
+
+    pub fn record_dtlto_transient_blob_pinned(
+        &self,
+        batch_id: &str,
+        digest: &str,
+        pin: PinGuard,
+    ) -> Result<(), (Status, PinGuard)> {
+        let res = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            if let Some(batch) = inner.dtlto_batches.get_mut(batch_id)
+                && batch.phase == DtltoBatchPhase::AwaitingBlobs
+                && batch.remaining_missing_digests.contains(digest)
+                && !batch.batch_pins.contains_key(digest)
+            {
+                batch.remaining_missing_digests.remove(digest);
+                batch.batch_pins.insert(digest.to_string(), pin);
+                Ok(())
+            } else {
+                Err((
+                    Status::failed_precondition("DTLTO batch is not awaiting this transient digest"),
+                    pin,
+                ))
+            }
+        };
+        res
+    }
+
+    pub fn mark_dtlto_batch_inputs_ready(
+        &self,
+        worker_id: &str,
+        session_id: u64,
+        batch_id: &str,
+        parent_job_id: &str,
+    ) -> Result<(), String> {
+        {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let Some(batch) = inner.dtlto_batches.get(batch_id) else {
+                return Err("DTLTO batch not found".to_string());
+            };
+            if batch.leader_worker_id != worker_id
+                || batch.leader_session_id != session_id
+                || batch.parent_job_id != parent_job_id
+            {
+                return Err("DTLTO batch not owned by worker session/parent job".to_string());
+            }
+            if batch.phase != DtltoBatchPhase::AwaitingBlobs {
+                return Err("DTLTO batch is not in AwaitingBlobs state".to_string());
+            }
+            if !batch.remaining_missing_digests.is_empty() {
+                return Err(format!(
+                    "DTLTO batch still missing {} transient blob(s)",
+                    batch.remaining_missing_digests.len()
+                ));
+            }
+            if !inner
+                .in_flight_jobs
+                .get(parent_job_id)
+                .is_some_and(|j| j.worker_id == worker_id && j.session_id == session_id)
+            {
+                return Err("DTLTO parent job is no longer active".to_string());
+            }
+            let jobs = {
+                let batch = inner
+                    .dtlto_batches
+                    .get_mut(batch_id)
+                    .expect("checked above");
+                batch.phase = DtltoBatchPhase::Running;
+                std::mem::take(&mut batch.jobs)
+            };
+            for job_spec in jobs {
+                let seq = inner.next_dtlto_seq;
+                inner.next_dtlto_seq += 1;
+                inner.dtlto_task_queue.push_back(QueuedDtltoTask {
+                    batch_id: batch_id.to_string(),
+                    parent_job_id: parent_job_id.to_string(),
+                    job_spec,
+                    attempts: 0,
+                    required_min_memory_bytes: 0,
+                    target_min_memory_bytes: 0,
+                    excluded_workers: HashSet::new(),
+                    seq,
+                });
+            }
+        }
+        self.pump_dtlto_scheduler();
         Ok(())
+    }
+
+    pub fn cancel_dtlto_batch(
+        &self,
+        worker_id: &str,
+        session_id: u64,
+        batch_id: &str,
+        parent_job_id: &str,
+    ) {
+        let (cleanup, should_pump_dtlto) = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let owned = inner.dtlto_batches.get(batch_id).is_some_and(|b| {
+                b.leader_worker_id == worker_id
+                    && b.leader_session_id == session_id
+                    && b.parent_job_id == parent_job_id
+            });
+            if !owned {
+                return;
+            }
+            let mut cleanup = DtltoCleanupWork::default();
+            let mut credits = Vec::new();
+            cancel_dtlto_batch_locked(
+                &mut inner,
+                batch_id,
+                "DTLTO batch canceled by leader",
+                &mut cleanup,
+                &mut credits,
+            );
+            for (ns, ms) in credits {
+                self.credit_active_compile_ms(&ns, ms);
+            }
+            drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
+            wake_eligible_waiters_locked(&mut inner);
+            let should_pump_dtlto = !inner.dtlto_task_queue.is_empty();
+            (cleanup, should_pump_dtlto)
+        };
+        self.execute_dtlto_cleanup(cleanup);
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
+    }
+
+    pub fn complete_dtlto_backend_task(
+        &self,
+        worker_id: &str,
+        session_id: u64,
+        peer_token_id: Option<&str>,
+        done: ThinLtoBackendDone,
+    ) {
+        let (task, leader_token_id, batch_live, should_pump_early) = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let Some(existing) = inner.in_flight_dtlto_tasks.get(&done.task_id) else {
+                return;
+            };
+            if existing.worker_id != worker_id || existing.session_id != session_id {
+                return;
+            }
+            let task = inner
+                .in_flight_dtlto_tasks
+                .remove(&done.task_id)
+                .expect("checked above");
+            if let Some((ns, elapsed_ms)) = dec_tenant_active(&mut inner, &task.namespace, 1) {
+                self.credit_active_compile_ms(&ns, elapsed_ms);
+            }
+            let now_secs = current_unix_secs();
+            if let Some(worker) = inner.workers.get_mut(worker_id)
+                && worker.session_id == session_id
+            {
+                worker.active_dtlto_tasks.remove(&done.task_id);
+                refresh_worker_idle_locked(worker, now_secs);
+                worker.last_heartbeat = Instant::now();
+            }
+            inner.last_cluster_activity_unix_secs = now_secs;
+
+            if let Some(leader_tok) = inner
+                .dtlto_batches
+                .get(&task.batch_id)
+                .map(|b| b.leader_token_id.clone())
+            {
+                (task, leader_tok, true, false)
+            } else {
+                drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
+                wake_eligible_waiters_locked(&mut inner);
+                let should_pump = !inner.dtlto_task_queue.is_empty();
+                (task, None, false, should_pump)
+            }
+        };
+        if !batch_live {
+            if should_pump_early {
+                self.pump_dtlto_scheduler();
+            }
+            return;
+        }
+
+        let mut effective_ok = done.ok;
+        let mut coord_error = String::new();
+        let mut output_pin: Option<PinGuard> = None;
+        let mut authed_leader_cas_digest: Option<String> = None;
+
+        if done.ok {
+            if !crate::dtlto_validate::is_valid_blake3_hex(&done.obj_digest) {
+                effective_ok = false;
+                coord_error = format!("invalid DTLTO output digest {:?}", done.obj_digest);
+            } else if done.obj_raw_size == 0 {
+                effective_ok = false;
+                coord_error = "DTLTO output obj_raw_size must be > 0".to_string();
+            } else if !done.obj_zstd_inline.is_empty() {
+                let raw_ok =
+                    done.obj_raw_size <= crate::worker::bitcode::BITCODE_INLINE_MAX_RAW_BYTES as u64;
+                let wire_ok = raw_ok
+                    && done.obj_zstd_inline.len()
+                        <= crate::worker::bitcode::bitcode_inline_max_wire_bytes(
+                            done.obj_raw_size as usize,
+                        );
+                if !wire_ok {
+                    effective_ok = false;
+                    coord_error = format!(
+                        "DTLTO inline output exceeds size limits (raw={}, zstd={})",
+                        done.obj_raw_size,
+                        done.obj_zstd_inline.len()
+                    );
+                }
+            } else {
+                let peer_tok = peer_token_id.unwrap_or("");
+                if self.is_multi_tenant()
+                    && !self.verify_worker_output_provenance(
+                        &[peer_tok],
+                        &task.namespace,
+                        &done.obj_digest,
+                    )
+                {
+                    effective_ok = false;
+                    coord_error = format!(
+                        "DTLTO output digest {} failed worker provenance check",
+                        done.obj_digest
+                    );
+                } else {
+                    match self.pin_or_verify_blob_any_tier(&done.obj_digest, Duration::ZERO) {
+                        Ok((pin_opt, cas_size)) => {
+                            if cas_size != done.obj_raw_size {
+                                drop(pin_opt);
+                                effective_ok = false;
+                                coord_error = format!(
+                                    "DTLTO output size mismatch: reported {}, cas {cas_size}",
+                                    done.obj_raw_size
+                                );
+                            } else {
+                                output_pin = pin_opt;
+                                if let Some(ref leader_tok) = leader_token_id {
+                                    self.add_worker_digest_auth(
+                                        leader_tok,
+                                        std::slice::from_ref(&done.obj_digest),
+                                    );
+                                    authed_leader_cas_digest = Some(done.obj_digest.clone());
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            effective_ok = false;
+                            coord_error = format!(
+                                "DTLTO output digest {} unavailable in CAS: {err}",
+                                done.obj_digest
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let failure_reason = if !coord_error.is_empty() {
+            coord_error
+        } else if !done.error.is_empty() {
+            done.error.clone()
+        } else {
+            "DTLTO backend task failed".to_string()
+        };
+
+        let mut cleanup = DtltoCleanupWork::default();
+        let should_pump_dtlto = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let batch_leader = inner
+                .dtlto_batches
+                .get(&task.batch_id)
+                .map(|b| (b.leader_worker_id.clone(), b.leader_session_id));
+            let parent_live = batch_leader.as_ref().is_some_and(|(lw, ls)| {
+                inner
+                    .in_flight_jobs
+                    .get(&task.parent_job_id)
+                    .is_some_and(|j| j.worker_id == *lw && j.session_id == *ls)
+            });
+
+            if !parent_live {
+                if let Some(pin) = output_pin {
+                    cleanup.drop_output_pins.push(pin);
+                }
+                if let (Some(leader_tok), Some(d)) = (leader_token_id, authed_leader_cas_digest) {
+                    cleanup.remove_worker_auths.push((leader_tok, vec![d]));
+                }
+            } else if effective_ok {
+                let (leader_worker_id, leader_session_id) = batch_leader.expect("checked above");
+                let parent_job = inner
+                    .in_flight_jobs
+                    .get_mut(&task.parent_job_id)
+                    .expect("checked above");
+                if let Some(pin) = output_pin {
+                    parent_job.dtlto_output_pins.push(pin);
+                }
+                if let Some(d) = authed_leader_cas_digest {
+                    parent_job.dtlto_leader_output_digests.push(d);
+                }
+                if let Some(leader) = inner.workers.get(&leader_worker_id)
+                    && leader.session_id == leader_session_id
+                {
+                    let msg = CoordinatorToWorker {
+                        msg: Some(coordinator_to_worker::Msg::ThinLtoJobResult(
+                            ThinLtoJobResult {
+                                batch_id: task.batch_id.clone(),
+                                parent_job_id: task.parent_job_id.clone(),
+                                job_index: task.job_spec.job_index,
+                                compile_locally: false,
+                                obj_digest: done.obj_digest,
+                                obj_raw_size: done.obj_raw_size,
+                                obj_zstd_inline: done.obj_zstd_inline,
+                                error: String::new(),
+                                from_cache: false,
+                            },
+                        )),
+                    };
+                    let _ = send_reliable_to_worker(leader, msg);
+                }
+                mark_dtlto_job_finished_locked(&mut inner, &task.batch_id, &mut cleanup);
+            } else if task.attempts < crate::dtlto_validate::DTLTO_MAX_PEER_ATTEMPTS {
+                let mut required_min_memory_bytes = task.required_min_memory_bytes;
+                let mut target_min_memory_bytes = task.target_min_memory_bytes;
+                let mut excluded_workers = task.excluded_workers;
+                if !done.ok && done.oom_killed {
+                    let failed_limit = done
+                        .oom_limit_bytes
+                        .max(crate::config::DEFAULT_DTLTO_JOB_MEMORY_BYTES)
+                        .max(task.min_memory_bytes);
+                    required_min_memory_bytes = failed_limit.saturating_add(1);
+                    target_min_memory_bytes = failed_limit.saturating_mul(2);
+                } else {
+                    excluded_workers.insert(worker_id.to_string());
+                }
+                inner.dtlto_task_queue.push_back(QueuedDtltoTask {
+                    batch_id: task.batch_id,
+                    parent_job_id: task.parent_job_id,
+                    job_spec: task.job_spec,
+                    attempts: task.attempts,
+                    required_min_memory_bytes,
+                    target_min_memory_bytes,
+                    excluded_workers,
+                    seq: task.seq,
+                });
+            } else {
+                let (leader_worker_id, leader_session_id) = batch_leader.expect("checked above");
+                if let Some(leader) = inner.workers.get(&leader_worker_id)
+                    && leader.session_id == leader_session_id
+                {
+                    let msg = CoordinatorToWorker {
+                        msg: Some(coordinator_to_worker::Msg::ThinLtoJobResult(
+                            ThinLtoJobResult {
+                                batch_id: task.batch_id.clone(),
+                                parent_job_id: task.parent_job_id.clone(),
+                                job_index: task.job_spec.job_index,
+                                compile_locally: true,
+                                obj_digest: String::new(),
+                                obj_raw_size: 0,
+                                obj_zstd_inline: Vec::new(),
+                                error: failure_reason,
+                                from_cache: false,
+                            },
+                        )),
+                    };
+                    let _ = send_reliable_to_worker(leader, msg);
+                }
+                mark_dtlto_job_finished_locked(&mut inner, &task.batch_id, &mut cleanup);
+            }
+
+            drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
+            wake_eligible_waiters_locked(&mut inner);
+            !inner.dtlto_task_queue.is_empty()
+        };
+        self.execute_dtlto_cleanup(cleanup);
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
+    }
+
+    pub fn pump_dtlto_scheduler(&self) {
+        let mut skipped_peers: HashSet<String> = HashSet::new();
+        let mut cleanup = DtltoCleanupWork::default();
+
+        loop {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            if inner.dtlto_task_queue.is_empty() {
+                break;
+            }
+
+            // Step 1 & 2: drop orphaned tasks and fast-fail tasks with zero compatible peers.
+            let pending_tasks = std::mem::take(&mut inner.dtlto_task_queue);
+            let mut fast_failed = Vec::new();
+            for task in pending_tasks {
+                let Some(batch) = inner.dtlto_batches.get(&task.batch_id) else {
+                    continue;
+                };
+                let has_compatible_peer = inner.workers.values().any(|w| {
+                    worker_compatible_for_dtlto(w, batch, task.required_min_memory_bytes)
+                });
+                if has_compatible_peer {
+                    inner.dtlto_task_queue.push_back(task);
+                } else {
+                    fast_failed.push((
+                        task.batch_id,
+                        task.parent_job_id,
+                        task.job_spec.job_index,
+                        batch.leader_worker_id.clone(),
+                        batch.leader_session_id,
+                    ));
+                }
+            }
+            for (batch_id, parent_job_id, job_index, leader_worker_id, leader_session_id) in
+                fast_failed
+            {
+                if let Some(leader) = inner.workers.get(&leader_worker_id)
+                    && leader.session_id == leader_session_id
+                {
+                    let msg = CoordinatorToWorker {
+                        msg: Some(coordinator_to_worker::Msg::ThinLtoJobResult(
+                            ThinLtoJobResult {
+                                batch_id: batch_id.clone(),
+                                parent_job_id,
+                                job_index,
+                                compile_locally: true,
+                                obj_digest: String::new(),
+                                obj_raw_size: 0,
+                                obj_zstd_inline: Vec::new(),
+                                error: "no compatible DTLTO peer worker".to_string(),
+                                from_cache: false,
+                            },
+                        )),
+                    };
+                    let _ = send_reliable_to_worker(leader, msg);
+                }
+                mark_dtlto_job_finished_locked(&mut inner, &batch_id, &mut cleanup);
+            }
+            if inner.dtlto_task_queue.is_empty() {
+                break;
+            }
+
+            // Step 3 & 4: pick next dispatchable task by tenant fair-share and best candidate peer.
+            let mut sim_active = inner.tenant_active_jobs.clone();
+            for rw in &inner.dtlto_resume_waiters {
+                if !rw.namespace.is_empty() {
+                    *sim_active.entry(rw.namespace.clone()).or_insert(0) += 1;
+                }
+            }
+
+            let chosen = {
+                let mut best: Option<(usize, FairShareCandidateKey<'_>, String)> = None;
+                for (idx, task) in inner.dtlto_task_queue.iter().enumerate() {
+                    let Some(batch) = inner.dtlto_batches.get(&task.batch_id) else {
+                        continue;
+                    };
+                    let Some(tenant_cap) = inner
+                        .in_flight_jobs
+                        .get(&batch.parent_job_id)
+                        .map(|j| j.tenant_max_concurrent_jobs)
+                    else {
+                        continue;
+                    };
+                    let tenant_active = tenant_active_for(&inner, &batch.namespace)
+                        + pending_resume_waiters_for_ns(
+                            &inner.dtlto_resume_waiters,
+                            &batch.namespace,
+                        );
+                    if tenant_cap.is_some_and(|cap| tenant_active >= cap as usize) {
+                        continue;
+                    }
+
+                    let has_non_excluded_compatible = inner.workers.values().any(|w| {
+                        worker_compatible_for_dtlto(w, batch, task.required_min_memory_bytes)
+                            && !task.excluded_workers.contains(&w.worker_id)
+                    });
+                    let free_candidates: Vec<&WorkerSessionEntry> = inner
+                        .workers
+                        .values()
+                        .filter(|w| {
+                            if !worker_compatible_for_dtlto(w, batch, task.required_min_memory_bytes)
+                            {
+                                return false;
+                            }
+                            if has_non_excluded_compatible
+                                && task.excluded_workers.contains(&w.worker_id)
+                            {
+                                return false;
+                            }
+                            if skipped_peers.contains(&w.worker_id) {
+                                return false;
+                            }
+                            let cap = if w.cpu_cores > 0 {
+                                w.max_concurrent_jobs.min(w.cpu_cores)
+                            } else {
+                                w.max_concurrent_jobs
+                            } as usize;
+                            worker_active_load(w)
+                                + pending_resume_waiters_for_worker(
+                                    &inner.dtlto_resume_waiters,
+                                    &w.worker_id,
+                                )
+                                < cap
+                        })
+                        .collect();
+                    if free_candidates.is_empty() {
+                        continue;
+                    }
+
+                    let key = FairShareCandidateKey {
+                        namespace: batch.namespace.as_str(),
+                        fair_share_weight: batch.fair_share_weight,
+                        clamped_est_ms: 0,
+                        seq: task.seq,
+                    };
+                    let is_better = match best {
+                        None => true,
+                        Some((_, best_key, _)) => {
+                            cmp_fair_share_candidate(&sim_active, key, best_key)
+                                == std::cmp::Ordering::Less
+                        }
+                    };
+                    if is_better {
+                        let chosen_peer = free_candidates
+                            .into_iter()
+                            .min_by(|a, b| {
+                                let mem_ord = if task.required_min_memory_bytes > 0 {
+                                    b.max_job_memory_bytes.cmp(&a.max_job_memory_bytes)
+                                } else {
+                                    std::cmp::Ordering::Equal
+                                };
+                                mem_ord.then_with(|| {
+                                    cmp_shard_worker(a, b, 500.0, Some(batch.namespace.as_str()))
+                                })
+                            })
+                            .map(|w| w.worker_id.clone())
+                            .expect("free_candidates non-empty");
+                        best = Some((idx, key, chosen_peer));
+                    }
+                }
+                best.map(|(idx, _, peer_id)| (idx, peer_id))
+            };
+
+            let Some((chosen_idx, chosen_peer_id)) = chosen else {
+                break;
+            };
+
+            // Step 5: Atomic peer CAS-auth pre-step outside inner lock.
+            let auth_needed = {
+                let peer = &inner.workers[&chosen_peer_id];
+                let task = &inner.dtlto_task_queue[chosen_idx];
+                let batch = &inner.dtlto_batches[&task.batch_id];
+                peer.owner_token_id.as_ref().and_then(|tok| {
+                    (!batch.authorized_peer_tokens.contains(tok)).then(|| {
+                        (
+                            task.batch_id.clone(),
+                            tok.clone(),
+                            batch.unique_digests.clone(),
+                        )
+                    })
+                })
+            };
+            if let Some((batch_id, tok, unique_digests)) = auth_needed {
+                drop(inner);
+                self.add_worker_digest_auth(&tok, &unique_digests);
+                let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+                if let Some(batch) = inner.dtlto_batches.get_mut(&batch_id) {
+                    if !batch.authorized_peer_tokens.insert(tok.clone()) {
+                        cleanup.remove_worker_auths.push((tok, unique_digests));
+                    }
+                } else {
+                    cleanup.remove_worker_auths.push((tok, unique_digests));
+                }
+                continue;
+            }
+
+            // Step 6: Send-before-commit dispatch.
+            let task_id = format!("dtlto-{}", Uuid::new_v4());
+            let (send_res, task_min_memory, batch_ns) = {
+                let task = &inner.dtlto_task_queue[chosen_idx];
+                let batch = &inner.dtlto_batches[&task.batch_id];
+                let peer = &inner.workers[&chosen_peer_id];
+                let task_min_memory = if task.target_min_memory_bytes > 0 {
+                    let cap = if peer.max_job_memory_bytes > 0 {
+                        peer.max_job_memory_bytes
+                    } else {
+                        u64::MAX
+                    };
+                    task.target_min_memory_bytes
+                        .min(cap)
+                        .max(task.required_min_memory_bytes)
+                } else {
+                    0
+                };
+                let task_msg = CoordinatorToWorker {
+                    msg: Some(coordinator_to_worker::Msg::ThinLtoBackendTask(
+                        ThinLtoBackendTask {
+                            task_id: task_id.clone(),
+                            batch_id: task.batch_id.clone(),
+                            parent_job_id: task.parent_job_id.clone(),
+                            job_index: task.job_spec.job_index,
+                            llvm_major: batch.llvm_major,
+                            target_triple: batch.target_triple.clone(),
+                            common_backend_args: batch.common_backend_args.clone(),
+                            primary_bc_name: task.job_spec.primary_bc_name.clone(),
+                            primary_bc_digest: task.job_spec.primary_bc_digest.clone(),
+                            index_bc_name: task.job_spec.index_bc_name.clone(),
+                            index_bc_digest: task.job_spec.index_bc_digest.clone(),
+                            imports: task.job_spec.imports.clone(),
+                            tenant_id: batch.namespace.clone(),
+                            min_memory_bytes: task_min_memory,
+                        },
+                    )),
+                };
+                (
+                    peer.tx.try_send(Ok(task_msg)),
+                    task_min_memory,
+                    batch.namespace.clone(),
+                )
+            };
+            if send_res.is_err() {
+                skipped_peers.insert(chosen_peer_id);
+                continue;
+            }
+
+            let mut task = inner
+                .dtlto_task_queue
+                .remove(chosen_idx)
+                .expect("chosen task exists");
+            task.attempts += 1;
+            let now_secs = current_unix_secs();
+            let peer_session_id = {
+                let peer = inner
+                    .workers
+                    .get_mut(&chosen_peer_id)
+                    .expect("chosen peer exists");
+                peer.active_dtlto_tasks.insert(task_id.clone());
+                mark_worker_busy_locked(peer);
+                peer.session_id
+            };
+            inner.last_cluster_activity_unix_secs = now_secs;
+            inner.in_flight_dtlto_tasks.insert(
+                task_id,
+                InFlightDtltoTask {
+                    batch_id: task.batch_id,
+                    parent_job_id: task.parent_job_id,
+                    job_spec: task.job_spec,
+                    worker_id: chosen_peer_id,
+                    session_id: peer_session_id,
+                    namespace: batch_ns.clone(),
+                    attempts: task.attempts,
+                    min_memory_bytes: task_min_memory,
+                    required_min_memory_bytes: task.required_min_memory_bytes,
+                    target_min_memory_bytes: task.target_min_memory_bytes,
+                    excluded_workers: task.excluded_workers,
+                    seq: task.seq,
+                },
+            );
+            inc_tenant_active(&mut inner, &batch_ns, 1);
+        }
+
+        self.execute_dtlto_cleanup(cleanup);
     }
 
     pub fn resume_dtlto_leader_job(
@@ -5660,45 +6838,58 @@ impl CoordinatorState {
     }
 
     pub fn drain_worker(&self, worker_id: &str) -> DrainWorkerOutcome {
-        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-        let Some(worker) = inner.workers.get_mut(worker_id) else {
-            return DrainWorkerOutcome {
-                found: false,
-                draining: false,
-                active_jobs: 0,
-                active_bitcode_tasks: 0,
-                worker_tx: None,
+        let (outcome, should_pump_dtlto) = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let Some(worker) = inner.workers.get_mut(worker_id) else {
+                return DrainWorkerOutcome {
+                    found: false,
+                    draining: false,
+                    active_jobs: 0,
+                    active_bitcode_tasks: 0,
+                    worker_tx: None,
+                };
             };
+            worker.draining = true;
+            let outcome = DrainWorkerOutcome {
+                found: true,
+                draining: true,
+                active_jobs: u32::try_from(worker.active_jobs.len()).unwrap_or(u32::MAX),
+                active_bitcode_tasks: u32::try_from(worker.active_bitcode_tasks.len())
+                    .unwrap_or(u32::MAX),
+                worker_tx: Some(worker.tx.clone()),
+            };
+            inner
+                .in_flight_auto_installs
+                .retain(|(wid, _, _, _, _), _| wid != worker_id);
+            inner.auto_install_notify.notify_waiters();
+            let should_pump_dtlto = !inner.dtlto_task_queue.is_empty();
+            (outcome, should_pump_dtlto)
         };
-        worker.draining = true;
-        let outcome = DrainWorkerOutcome {
-            found: true,
-            draining: true,
-            active_jobs: u32::try_from(worker.active_jobs.len()).unwrap_or(u32::MAX),
-            active_bitcode_tasks: u32::try_from(worker.active_bitcode_tasks.len())
-                .unwrap_or(u32::MAX),
-            worker_tx: Some(worker.tx.clone()),
-        };
-        inner
-            .in_flight_auto_installs
-            .retain(|(wid, _, _, _, _), _| wid != worker_id);
-        inner.auto_install_notify.notify_waiters();
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
         outcome
     }
 
     pub fn mark_worker_draining(&self, worker_id: &str, session_id: u64) -> bool {
-        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-        let Some(worker) = inner.workers.get_mut(worker_id) else {
-            return false;
+        let should_pump_dtlto = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let Some(worker) = inner.workers.get_mut(worker_id) else {
+                return false;
+            };
+            if worker.session_id != session_id {
+                return false;
+            }
+            worker.draining = true;
+            inner
+                .in_flight_auto_installs
+                .retain(|(wid, _, _, _, _), _| wid != worker_id);
+            inner.auto_install_notify.notify_waiters();
+            !inner.dtlto_task_queue.is_empty()
         };
-        if worker.session_id != session_id {
-            return false;
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
         }
-        worker.draining = true;
-        inner
-            .in_flight_auto_installs
-            .retain(|(wid, _, _, _, _), _| wid != worker_id);
-        inner.auto_install_notify.notify_waiters();
         true
     }
 
@@ -6897,9 +8088,13 @@ impl CoordinatorState {
                 .filter(|w| !w.draining)
                 .map(|w| w.max_concurrent_jobs)
                 .fold(0u32, u32::saturating_add);
-            let active_jobs = inner.in_flight_jobs.len() + inner.bitcode_tasks.len();
+            let active_jobs = inner.in_flight_jobs.len()
+                + inner.bitcode_tasks.len()
+                + inner.in_flight_dtlto_tasks.len();
             let cluster_idle_seconds = if !inner.in_flight_jobs.is_empty()
                 || !inner.bitcode_tasks.is_empty()
+                || !inner.in_flight_dtlto_tasks.is_empty()
+                || !inner.dtlto_task_queue.is_empty()
                 || !inner.wait_queue.is_empty()
             {
                 0
@@ -8232,8 +9427,12 @@ fn drain_worker_orphans_locked(
     job_senders: &mut Vec<mpsc::UnboundedSender<JobEvent>>,
     bitcode_orphans: &mut Vec<OrphanedBitcodeTask>,
     credits: &mut Vec<(String, u64)>,
-) {
-    if !old.active_jobs.is_empty() || !old.active_bitcode_tasks.is_empty() {
+    dtlto_cleanup: &mut DtltoCleanupWork,
+) -> usize {
+    if !old.active_jobs.is_empty()
+        || !old.active_bitcode_tasks.is_empty()
+        || !old.active_dtlto_tasks.is_empty()
+    {
         inner.last_cluster_activity_unix_secs = current_unix_secs();
     }
     let session_id = old.session_id;
@@ -8244,11 +9443,12 @@ fn drain_worker_orphans_locked(
     for job_id in old.active_jobs {
         if let Some(existing) = inner.in_flight_jobs.get(&job_id)
             && existing.session_id == session_id
-            && let Some(job) = inner.in_flight_jobs.remove(&job_id)
+            && let Some(mut job) = inner.in_flight_jobs.remove(&job_id)
         {
             if let Some(credit) = dec_tenant_active(inner, &job.namespace, job.reserved_slots) {
                 credits.push(credit);
             }
+            cleanup_in_flight_job_dtlto_locked(inner, &job_id, &mut job, dtlto_cleanup, credits);
             job_senders.push(job.event_tx);
         }
     }
@@ -8268,6 +9468,203 @@ fn drain_worker_orphans_locked(
             });
         }
     }
+    let mut dtlto_orphan_count = 0usize;
+    for task_id in old.active_dtlto_tasks {
+        if let Some(existing) = inner.in_flight_dtlto_tasks.get(&task_id)
+            && existing.session_id == session_id
+            && let Some(mut task) = inner.in_flight_dtlto_tasks.remove(&task_id)
+        {
+            dtlto_orphan_count += 1;
+            if let Some(credit) = dec_tenant_active(inner, &task.namespace, 1) {
+                credits.push(credit);
+            }
+            if inner.dtlto_batches.contains_key(&task.batch_id) {
+                if task.attempts < crate::dtlto_validate::DTLTO_MAX_PEER_ATTEMPTS {
+                    task.excluded_workers.insert(old_worker_id.clone());
+                    inner.dtlto_task_queue.push_back(QueuedDtltoTask {
+                        batch_id: task.batch_id,
+                        parent_job_id: task.parent_job_id,
+                        job_spec: task.job_spec,
+                        attempts: task.attempts,
+                        required_min_memory_bytes: task.required_min_memory_bytes,
+                        target_min_memory_bytes: task.target_min_memory_bytes,
+                        excluded_workers: task.excluded_workers,
+                        seq: task.seq,
+                    });
+                } else {
+                    if let Some((leader_worker_id, leader_session_id)) = inner
+                        .dtlto_batches
+                        .get(&task.batch_id)
+                        .map(|b| (b.leader_worker_id.clone(), b.leader_session_id))
+                        && let Some(leader) = inner.workers.get(&leader_worker_id)
+                        && leader.session_id == leader_session_id
+                    {
+                        let msg = CoordinatorToWorker {
+                            msg: Some(coordinator_to_worker::Msg::ThinLtoJobResult(
+                                ThinLtoJobResult {
+                                    batch_id: task.batch_id.clone(),
+                                    parent_job_id: task.parent_job_id.clone(),
+                                    job_index: task.job_spec.job_index,
+                                    compile_locally: true,
+                                    obj_digest: String::new(),
+                                    obj_raw_size: 0,
+                                    obj_zstd_inline: Vec::new(),
+                                    error: "peer worker disconnected".to_string(),
+                                    from_cache: false,
+                                },
+                            )),
+                        };
+                        let _ = send_reliable_to_worker(leader, msg);
+                    }
+                    mark_dtlto_job_finished_locked(inner, &task.batch_id, dtlto_cleanup);
+                }
+            }
+        }
+    }
+    dtlto_orphan_count
+}
+
+fn cancel_dtlto_batch_locked(
+    inner: &mut RegistryInner,
+    batch_id: &str,
+    reason: &str,
+    cleanup: &mut DtltoCleanupWork,
+    credits: &mut Vec<(String, u64)>,
+) {
+    let Some(batch) = inner.dtlto_batches.remove(batch_id) else {
+        return;
+    };
+    inner.dtlto_task_queue.retain(|t| t.batch_id != batch_id);
+    let in_flight_ids: Vec<String> = inner
+        .in_flight_dtlto_tasks
+        .iter()
+        .filter(|(_, t)| t.batch_id == batch_id)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let now_secs = current_unix_secs();
+    if !in_flight_ids.is_empty() {
+        inner.last_cluster_activity_unix_secs = now_secs;
+    }
+    for task_id in in_flight_ids {
+        if let Some(task) = inner.in_flight_dtlto_tasks.remove(&task_id) {
+            if let Some(credit) = dec_tenant_active(inner, &task.namespace, 1) {
+                credits.push(credit);
+            }
+            if let Some(peer) = inner.workers.get_mut(&task.worker_id)
+                && peer.session_id == task.session_id
+            {
+                peer.active_dtlto_tasks.remove(&task_id);
+                refresh_worker_idle_locked(peer, now_secs);
+                cleanup.cancel_peer_tasks.push((
+                    task_id,
+                    reason.to_string(),
+                    peer.reliable_tx.clone(),
+                    peer.tx.clone(),
+                ));
+            }
+        }
+    }
+    for peer_token_id in batch.authorized_peer_tokens {
+        cleanup
+            .remove_worker_auths
+            .push((peer_token_id, batch.unique_digests.clone()));
+    }
+    let pins: Vec<PinGuard> = batch.batch_pins.into_values().collect();
+    if !pins.is_empty() || !batch.unique_digests.is_empty() {
+        cleanup.transient_releases.push((pins, batch.unique_digests));
+    }
+}
+
+fn cleanup_in_flight_job_dtlto_locked(
+    inner: &mut RegistryInner,
+    job_id: &str,
+    job: &mut InFlightJob,
+    cleanup: &mut DtltoCleanupWork,
+    credits: &mut Vec<(String, u64)>,
+) {
+    let batch_ids: Vec<String> = inner
+        .dtlto_batches
+        .iter()
+        .filter(|(_, b)| b.parent_job_id == job_id)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for batch_id in batch_ids {
+        cancel_dtlto_batch_locked(
+            inner,
+            &batch_id,
+            "parent link job ended",
+            cleanup,
+            credits,
+        );
+    }
+    if !job.dtlto_output_pins.is_empty() {
+        cleanup
+            .drop_output_pins
+            .append(&mut job.dtlto_output_pins);
+    }
+    if let Some(ref tok) = job.leader_token_id
+        && !job.dtlto_leader_output_digests.is_empty()
+    {
+        cleanup.remove_worker_auths.push((
+            tok.clone(),
+            std::mem::take(&mut job.dtlto_leader_output_digests),
+        ));
+    }
+}
+
+fn mark_dtlto_job_finished_locked(
+    inner: &mut RegistryInner,
+    batch_id: &str,
+    cleanup: &mut DtltoCleanupWork,
+) {
+    let finished = if let Some(batch) = inner.dtlto_batches.get_mut(batch_id) {
+        batch.remaining_jobs = batch.remaining_jobs.saturating_sub(1);
+        batch.remaining_jobs == 0
+    } else {
+        false
+    };
+    if finished && let Some(batch) = inner.dtlto_batches.remove(batch_id) {
+        for peer_token_id in batch.authorized_peer_tokens {
+            cleanup
+                .remove_worker_auths
+                .push((peer_token_id, batch.unique_digests.clone()));
+        }
+        let pins: Vec<PinGuard> = batch.batch_pins.into_values().collect();
+        if !pins.is_empty() || !batch.unique_digests.is_empty() {
+            cleanup.transient_releases.push((pins, batch.unique_digests));
+        }
+    }
+}
+
+fn worker_compatible_for_dtlto(
+    w: &WorkerSessionEntry,
+    batch: &DtltoBatchState,
+    required_min_memory_bytes: u64,
+) -> bool {
+    if w.draining
+        || w.max_concurrent_jobs == 0
+        || w.sandbox_mode != crate::config::SANDBOX_MODE_LINUX_NS
+    {
+        return false;
+    }
+    if batch.require_microvm && !is_microvm_mode(&w.sandbox_mode) {
+        return false;
+    }
+    if let Some(ref pools) = batch.allowed_pools
+        && !pools.iter().any(|p| p == &w.tenant_pool)
+    {
+        return false;
+    }
+    let has_backend = w.dtlto_clang_backends.iter().any(|b| {
+        b.llvm_major == batch.llvm_major
+            && b.supported_targets.iter().any(|t| t == &batch.target_triple)
+    });
+    if !has_backend {
+        return false;
+    }
+    required_min_memory_bytes == 0
+        || w.max_job_memory_bytes == 0
+        || w.max_job_memory_bytes >= required_min_memory_bytes
 }
 
 fn notify_worker_orphans(
@@ -10954,6 +12351,7 @@ mod tests {
                 max_job_memory_bytes: 0,
                 active_jobs: HashSet::new(),
                 active_bitcode_tasks: HashSet::new(),
+                active_dtlto_tasks: HashSet::new(),
                 parked_dtlto_leaders: HashSet::new(),
                 reserved_extra_slots: HashMap::new(),
                 toolchains,
@@ -21475,5 +22873,695 @@ mod tests {
             state_zero.resume_dtlto_leader_job("w-drain", s_drain, &j_leader.job_id, 4),
             ResumeDtltoResult::Granted(1)
         );
+    }
+
+    #[tokio::test]
+    async fn dtlto_queued_scheduler_fair_share_pools_oom_retry_zero_peer_and_leader_pin_lifetime()
+    {
+        use crate::coordinator::auth::AuthRole;
+        use crate::proto::{
+            DtltoClangBackend, ThinLtoBackendDone, ThinLtoBatchSubmit, ThinLtoJobSpec,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                dtlto_transient_cas_max_bytes: 16 * 1024 * 1024,
+                dtlto_max_parked_leaders_per_worker: 2,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let store = state.auth_store.as_ref().unwrap();
+
+        let issue_worker_token = |pool: &str, label: &str| {
+            store
+                .create_token(crate::coordinator::auth::CreateTokenParams {
+                    role: AuthRole::Worker,
+                    tenant_id: None,
+                    allowed_pools: vec![pool.to_string()],
+                    worker_id_prefix: None,
+                    quotas: None,
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap()
+                .record
+                .token_id
+        };
+        let tok_leader = issue_worker_token("pool-a", "leader");
+        let tok_peer_a1 = issue_worker_token("pool-a", "p1");
+        let tok_peer_a2 = issue_worker_token("pool-a", "p2");
+        let tok_peer_b = issue_worker_token("pool-b", "pb");
+
+        let reg_ns_worker = |id: &str,
+                             pool: &str,
+                             tok: &str,
+                             slots: u32,
+                             mem_bytes: u64,
+                             has_clang: bool| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(64);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let principal = AuthPrincipal::Worker {
+                token_id: tok.to_string(),
+                allowed_pools: vec![pool.to_string()],
+                worker_id_prefix: None,
+            };
+            let backends = if has_clang {
+                vec![DtltoClangBackend {
+                    llvm_major: 22,
+                    supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut tc = sharding_toolchain(true);
+            tc.supports_bundled_rust_lld = true;
+            tc.supports_sysroot_lld_linking = true;
+            tc.supports_dtlto_leader = true;
+            state
+                .register_worker_for_principal(
+                    &principal,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        tenant_pool: pool.to_string(),
+                        sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                        cpu_cores: slots,
+                        max_concurrent_jobs: slots,
+                        max_job_memory_bytes: mem_bytes,
+                        toolchains: vec![tc],
+                        dtlto_clang_backends: backends,
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            (sid, rx)
+        };
+
+        let four_gib = 4 * 1024 * 1024 * 1024u64;
+        let eight_gib = 8 * 1024 * 1024 * 1024u64;
+        let (sid_leader, mut rx_leader) =
+            reg_ns_worker("w-leader", "pool-a", &tok_leader, 1, four_gib, false);
+        let (sid_p1, mut rx_p1) =
+            reg_ns_worker("w-peer-a1", "pool-a", &tok_peer_a1, 1, four_gib, true);
+        let (sid_p2, mut rx_p2) =
+            reg_ns_worker("w-peer-a2", "pool-a", &tok_peer_a2, 1, eight_gib, true);
+        let (_sid_pb, mut rx_pb) =
+            reg_ns_worker("w-peer-b", "pool-b", &tok_peer_b, 4, eight_gib, true);
+
+        let pool_a_access = DispatchAccess {
+            allowed_pools: Some(vec!["pool-a".to_string()]),
+            require_sandboxed: true,
+            require_microvm: false,
+            allow_auto_install: false,
+            auto_install_daily_limit: None,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+        let mut req = sharding_request();
+        req.allow_cgu_sharding = false;
+
+        let first_job = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            Some("w-peer-a2"),
+            None,
+            false,
+            &pool_a_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        let second_job = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            Some("w-peer-a2"),
+            None,
+            false,
+            &pool_a_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        let (leader_job, blocker_job, blocker_sid) = if first_job.worker_id == "w-leader" {
+            (first_job, second_job, sid_p1)
+        } else {
+            (second_job, first_job, sid_p1)
+        };
+        assert_eq!(leader_job.worker_id, "w-leader");
+        assert_eq!(blocker_job.worker_id, "w-peer-a1");
+        state
+            .park_dtlto_leader_job("w-leader", sid_leader, &leader_job.job_id)
+            .unwrap();
+
+        let stage_transient = |batch_id: &str, payload: &[u8], tok: &str, ns: &str| -> String {
+            let d = blake3::hash(payload).to_hex().to_string();
+            let guard = state
+                .dtlto_transient
+                .reserve_upload_bytes(payload.len() as u64)
+                .unwrap();
+            let mut writer = state.dtlto_transient.begin_write(&d).unwrap();
+            writer.write_chunk(payload).unwrap();
+            let pin = state
+                .dtlto_transient
+                .commit_and_pin(writer, guard, &d, ns, tok)
+                .unwrap();
+            state
+                .record_dtlto_transient_blob_pinned(batch_id, &d, pin)
+                .unwrap();
+            d
+        };
+
+        // 1. Submit a 10-job batch for pool-a.
+        let bc_payload = b"primary-bc-payload";
+        let idx_payload = b"index-bc-payload";
+        let bc_digest = blake3::hash(bc_payload).to_hex().to_string();
+        let idx_digest = blake3::hash(idx_payload).to_hex().to_string();
+        let jobs10: Vec<ThinLtoJobSpec> = (0..10u32)
+            .map(|i| ThinLtoJobSpec {
+                job_index: i,
+                primary_bc_name: format!("{bc_digest}.{i}.bc"),
+                primary_bc_digest: bc_digest.clone(),
+                index_bc_name: format!("{idx_digest}.{i}.thinlto.bc"),
+                index_bc_digest: idx_digest.clone(),
+                imports: Vec::new(),
+            })
+            .collect();
+        let req_blobs = state.submit_dtlto_batch(
+            "w-leader",
+            sid_leader,
+            Some(&tok_leader),
+            ThinLtoBatchSubmit {
+                batch_id: "batch-10".to_string(),
+                parent_job_id: leader_job.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: jobs10,
+            },
+        );
+        assert!(req_blobs.rejected_reason.is_empty());
+        assert_eq!(req_blobs.missing_digests.len(), 2);
+
+        stage_transient("batch-10", bc_payload, &tok_leader, "acme");
+        stage_transient("batch-10", idx_payload, &tok_leader, "acme");
+        assert!(state.dtlto_transient.live_bytes() > 0);
+        assert_eq!(state.cas.stats().blob_count, 0);
+
+        state
+            .mark_dtlto_batch_inputs_ready("w-leader", sid_leader, "batch-10", &leader_job.job_id)
+            .unwrap();
+
+        // Only w-peer-a2 is free (1 slot); w-peer-b (pool-b) MUST NOT receive anything!
+        let msg_p2 = rx_p2.try_recv().expect("w-peer-a2 should get 1st task");
+        let task0 = match msg_p2.unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert!(rx_p2.try_recv().is_err());
+        assert!(rx_p1.try_recv().is_err());
+        assert!(rx_pb.try_recv().is_err(), "pool-b peer must be isolated");
+        assert!(state.can_worker_download_digest(&tok_peer_a2, &bc_digest));
+        assert!(!state.can_worker_download_digest(&tok_peer_b, &bc_digest));
+
+        // Finishing the regular job on w-peer-a1 wakes the queued DTLTO task!
+        state.finish_job(
+            blocker_sid,
+            &blocker_job.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        let msg_p1 = rx_p1.try_recv().expect("w-peer-a1 should wake on finish_job");
+        let task1 = match msg_p1.unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+
+        // 2. OOM retry on w-peer-a1 (4 GiB) -> routes ONLY to higher-RAM w-peer-a2 (8 GiB)!
+        state.complete_dtlto_backend_task(
+            "w-peer-a1",
+            sid_p1,
+            Some(&tok_peer_a1),
+            ThinLtoBackendDone {
+                task_id: task1.task_id.clone(),
+                batch_id: task1.batch_id.clone(),
+                parent_job_id: task1.parent_job_id.clone(),
+                job_index: task1.job_index,
+                ok: false,
+                oom_killed: true,
+                oom_limit_bytes: four_gib,
+                error: "oom".to_string(),
+                ..Default::default()
+            },
+        );
+        let msg_p1_next = rx_p1.try_recv().expect("w-peer-a1 gets next queued task");
+        let task2 = match msg_p1_next.unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert_ne!(task2.job_index, task1.job_index);
+
+        let obj_bytes = b"\x7fELF-fake-rel-object";
+        let (obj_digest, obj_pin) = state
+            .cas
+            .put_bytes_and_pin(None, false, obj_bytes, Duration::ZERO)
+            .unwrap();
+        drop(obj_pin);
+        state.record_worker_uploaded_digest(&tok_peer_a2, &obj_digest);
+
+        // Complete task0 on w-peer-a2 -> task1 (OOM-escalated) dispatches to w-peer-a2 with 8 GiB!
+        state.complete_dtlto_backend_task(
+            "w-peer-a2",
+            sid_p2,
+            Some(&tok_peer_a2),
+            ThinLtoBackendDone {
+                task_id: task0.task_id.clone(),
+                batch_id: task0.batch_id.clone(),
+                parent_job_id: task0.parent_job_id.clone(),
+                job_index: task0.job_index,
+                ok: true,
+                obj_digest: obj_digest.clone(),
+                obj_raw_size: obj_bytes.len() as u64,
+                ..Default::default()
+            },
+        );
+        let msg_p2_oom_retry = rx_p2.try_recv().expect("w-peer-a2 gets OOM retry");
+        let task1_retry = match msg_p2_oom_retry.unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert_eq!(task1_retry.job_index, task1.job_index);
+        assert_eq!(task1_retry.min_memory_bytes, eight_gib);
+
+        // 3. Buggy/malicious `ok: true, oom_killed: true` with invalid digest on w-peer-a1:
+        //    must NOT trigger OOM escalation, must add w-peer-a1 to excluded_workers instead!
+        state.complete_dtlto_backend_task(
+            "w-peer-a1",
+            sid_p1,
+            Some(&tok_peer_a1),
+            ThinLtoBackendDone {
+                task_id: task2.task_id.clone(),
+                batch_id: task2.batch_id.clone(),
+                parent_job_id: task2.parent_job_id.clone(),
+                job_index: task2.job_index,
+                ok: true,
+                oom_killed: true,
+                oom_limit_bytes: four_gib,
+                obj_digest: "not-a-valid-digest".to_string(),
+                obj_raw_size: 10,
+                ..Default::default()
+            },
+        );
+        let msg_p1_after_buggy = rx_p1.try_recv().expect("w-peer-a1 gets task3");
+        let task3 = match msg_p1_after_buggy.unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert_ne!(task3.job_index, task2.job_index);
+
+        // Complete task1_retry with duplicate identical `.o` digest -> increments leader auth twice.
+        state.complete_dtlto_backend_task(
+            "w-peer-a2",
+            sid_p2,
+            Some(&tok_peer_a2),
+            ThinLtoBackendDone {
+                task_id: task1_retry.task_id.clone(),
+                batch_id: task1_retry.batch_id.clone(),
+                parent_job_id: task1_retry.parent_job_id.clone(),
+                job_index: task1_retry.job_index,
+                ok: true,
+                obj_digest: obj_digest.clone(),
+                obj_raw_size: obj_bytes.len() as u64,
+                ..Default::default()
+            },
+        );
+        let msg_p2_excl = rx_p2.try_recv().expect("w-peer-a2 gets task2");
+        let task2_retry = match msg_p2_excl.unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert_eq!(task2_retry.job_index, task2.job_index);
+        assert_eq!(task2_retry.min_memory_bytes, 0);
+
+        // 4. Test excluded_workers fallback on disconnect + zero-compatible-peer fast-fail.
+        state.complete_dtlto_backend_task(
+            "w-peer-a1",
+            sid_p1,
+            Some(&tok_peer_a1),
+            ThinLtoBackendDone {
+                task_id: task3.task_id.clone(),
+                batch_id: task3.batch_id.clone(),
+                parent_job_id: task3.parent_job_id.clone(),
+                job_index: task3.job_index,
+                ok: false,
+                error: "err".to_string(),
+                ..Default::default()
+            },
+        );
+        state.unregister_worker_session("w-peer-a2", sid_p2);
+        let msg_p1_fallback = rx_p1
+            .try_recv()
+            .expect("w-peer-a1 should receive task when w-peer-a2 disconnects");
+        let current_task = match msg_p1_fallback.unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        state.record_worker_uploaded_digest(&tok_peer_a1, &obj_digest);
+        state.complete_dtlto_backend_task(
+            "w-peer-a1",
+            sid_p1,
+            Some(&tok_peer_a1),
+            ThinLtoBackendDone {
+                task_id: current_task.task_id.clone(),
+                batch_id: current_task.batch_id.clone(),
+                parent_job_id: current_task.parent_job_id.clone(),
+                job_index: current_task.job_index,
+                ok: true,
+                obj_digest: obj_digest.clone(),
+                obj_raw_size: obj_bytes.len() as u64,
+                ..Default::default()
+            },
+        );
+        let _next_p1_task = match rx_p1.try_recv().unwrap().unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        // Unregister w-peer-a1 -> zero compatible peers remain for pool-a -> all remaining tasks fast-fail
+        // with compile_locally=true AND batch-10 finalizes (transient live_bytes == 0)!
+        state.unregister_worker_session("w-peer-a1", sid_p1);
+
+        let mut ok_count = 0usize;
+        let mut local_count = 0usize;
+        while let Ok(item) = rx_leader.try_recv() {
+            if let Some(coordinator_to_worker::Msg::ThinLtoJobResult(res)) = item.unwrap().msg {
+                if res.compile_locally {
+                    local_count += 1;
+                    assert!(!res.error.is_empty());
+                } else {
+                    ok_count += 1;
+                    assert_eq!(res.obj_digest, obj_digest);
+                }
+            }
+        }
+        assert_eq!(ok_count, 3);
+        assert_eq!(local_count, 7);
+        assert_eq!(
+            state.dtlto_transient.live_bytes(),
+            0,
+            "transient blobs must be deleted immediately when batch finalizes"
+        );
+        assert!(!state.can_worker_download_digest(&tok_peer_a2, &bc_digest));
+        assert!(state.can_worker_download_digest(&tok_leader, &obj_digest));
+        assert!(state.cas.is_pinned(&obj_digest));
+
+        // 5. Verify duplicate identical `.o` digests decrement worker_cas_auth cleanly to 0 on finish_job,
+        //    and pin is released.
+        state.finish_job(
+            sid_leader,
+            &leader_job.job_id,
+            JobEvent::Failed("link done".to_string()),
+        );
+        assert!(!state.can_worker_download_digest(&tok_leader, &obj_digest));
+        assert!(!state.cas.is_pinned(&obj_digest));
+
+        // 6. Verify tenant fair-share scheduling + DTLTO_MAX_PEER_ATTEMPTS exhaustion + leader disconnect cleanup.
+        let (sid_p3, mut rx_p3) =
+            reg_ns_worker("w-peer-a3", "pool-a", &tok_peer_a1, 2, eight_gib, true);
+        let beta_access = DispatchAccess {
+            allowed_pools: Some(vec!["pool-a".to_string()]),
+            require_sandboxed: true,
+            require_microvm: false,
+            allow_auto_install: false,
+            auto_install_daily_limit: None,
+            namespace: "beta".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+        let gamma_access = DispatchAccess {
+            namespace: "gamma".to_string(),
+            ..beta_access.clone()
+        };
+        // Assign leader2 (acme) on w-leader and park it, then assign leader_beta (beta) on w-leader and park it.
+        let leader2 = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            Some("w-peer-a3"),
+            None,
+            false,
+            &pool_a_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned leader2, got {other:?}"),
+        };
+        assert_eq!(leader2.worker_id, "w-leader");
+        state
+            .park_dtlto_leader_job("w-leader", sid_leader, &leader2.job_id)
+            .unwrap();
+        let leader_beta = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            Some("w-peer-a3"),
+            None,
+            false,
+            &beta_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned leader_beta, got {other:?}"),
+        };
+        assert_eq!(leader_beta.worker_id, "w-leader");
+        state
+            .park_dtlto_leader_job("w-leader", sid_leader, &leader_beta.job_id)
+            .unwrap();
+
+        // Fill both slots of w-peer-a3: 1 acme job + 1 gamma job -> acme active=1, beta active=0.
+        let mut single_req = req.clone();
+        single_req.estimated_duration_ms = 100;
+        let _blocker_acme = match state.try_assign_job_for_waiter_with_access(
+            &single_req,
+            Some("w-leader"),
+            None,
+            false,
+            &pool_a_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned blocker_acme, got {other:?}"),
+        };
+        let blocker_gamma = match state.try_assign_job_for_waiter_with_access(
+            &single_req,
+            Some("w-leader"),
+            None,
+            false,
+            &gamma_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned blocker_gamma, got {other:?}"),
+        };
+
+        let b2_payload = b"leader-disconnect-bc";
+        let b2_digest = blake3::hash(b2_payload).to_hex().to_string();
+        let req2 = state.submit_dtlto_batch(
+            "w-leader",
+            sid_leader,
+            Some(&tok_leader),
+            ThinLtoBatchSubmit {
+                batch_id: "batch-retries".to_string(),
+                parent_job_id: leader2.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![
+                    ThinLtoJobSpec {
+                        job_index: 0,
+                        primary_bc_name: format!("{b2_digest}.0.bc"),
+                        primary_bc_digest: b2_digest.clone(),
+                        index_bc_name: format!("{idx_digest}.0.thinlto.bc"),
+                        index_bc_digest: idx_digest.clone(),
+                        imports: Vec::new(),
+                    },
+                    ThinLtoJobSpec {
+                        job_index: 1,
+                        primary_bc_name: format!("{b2_digest}.1.bc"),
+                        primary_bc_digest: b2_digest.clone(),
+                        index_bc_name: format!("{idx_digest}.1.thinlto.bc"),
+                        index_bc_digest: idx_digest.clone(),
+                        imports: Vec::new(),
+                    },
+                ],
+            },
+        );
+        assert!(req2.rejected_reason.is_empty());
+        stage_transient("batch-retries", b2_payload, &tok_leader, "acme");
+        stage_transient("batch-retries", idx_payload, &tok_leader, "acme");
+        state
+            .mark_dtlto_batch_inputs_ready(
+                "w-leader",
+                sid_leader,
+                "batch-retries",
+                &leader2.job_id,
+            )
+            .unwrap();
+
+        let req_beta = state.submit_dtlto_batch(
+            "w-leader",
+            sid_leader,
+            Some(&tok_leader),
+            ThinLtoBatchSubmit {
+                batch_id: "batch-beta".to_string(),
+                parent_job_id: leader_beta.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![ThinLtoJobSpec {
+                    job_index: 0,
+                    primary_bc_name: format!("{b2_digest}.0.bc"),
+                    primary_bc_digest: b2_digest.clone(),
+                    index_bc_name: format!("{idx_digest}.0.thinlto.bc"),
+                    index_bc_digest: idx_digest.clone(),
+                    imports: Vec::new(),
+                }],
+            },
+        );
+        assert!(req_beta.rejected_reason.is_empty());
+        stage_transient("batch-beta", b2_payload, &tok_leader, "beta");
+        stage_transient("batch-beta", idx_payload, &tok_leader, "beta");
+        state
+            .mark_dtlto_batch_inputs_ready(
+                "w-leader",
+                sid_leader,
+                "batch-beta",
+                &leader_beta.job_id,
+            )
+            .unwrap();
+
+        // Free 1 slot (blocker_gamma) -> acme active=1, beta active=0 -> beta MUST dispatch first!
+        state.finish_job(
+            sid_p3,
+            &blocker_gamma.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        let fair_first = match rx_p3.try_recv().unwrap().unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert_eq!(fair_first.batch_id, "batch-beta");
+        assert_eq!(fair_first.tenant_id, "beta");
+
+        // Complete beta task and finish blocker_acme -> w-peer-a3 now has 2 free slots for batch-retries!
+        // Drain blocker_acme first so w-peer-a3 has 1 slot free after fair_first completes (keep 1 slot
+        // occupied by another dummy or just use 1 slot? Let's finish blocker_acme AND fair_first, wait:
+        // with 2 free slots, batch-retries dispatches both job 0 & job 1 concurrently; that's fine too!).
+        // Even cleaner: cancel batch-beta or complete fair_first with failure? No, let's finish blocker_acme
+        // while keeping beta? Actually finishing fair_first with failure? No, let's cancel batch-beta and
+        // test batch-retries with 1 slot by lowering or just failing both job 0 & job 1 3 times!
+        // Wait: if we finish blocker_acme first, acme job 0 dispatches; then fail fair_first -> beta retries.
+        // Instead, complete fair_first with ok: true (using obj_digest, recording provenance for beta?
+        // wait: provenance was recorded for tok_peer_a2, let's record for tok_peer_a1 too).
+        state.record_worker_uploaded_digest(&tok_peer_a1, &obj_digest);
+        state.complete_dtlto_backend_task(
+            "w-peer-a3",
+            sid_p3,
+            Some(&tok_peer_a1),
+            ThinLtoBackendDone {
+                task_id: fair_first.task_id,
+                batch_id: fair_first.batch_id,
+                parent_job_id: fair_first.parent_job_id,
+                job_index: fair_first.job_index,
+                ok: true,
+                obj_digest: obj_digest.clone(),
+                obj_raw_size: obj_bytes.len() as u64,
+                ..Default::default()
+            },
+        );
+        // acme job 0 dispatches into the freed slot while blocker_acme occupies the 2nd slot (1 slot free)!
+        let t_a1 = match rx_p3.try_recv().unwrap().unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert_eq!(t_a1.batch_id, "batch-retries");
+        assert_eq!(t_a1.job_index, 0);
+        // Drain beta's ThinLtoJobResult from rx_leader.
+        let _beta_res = rx_leader.try_recv().unwrap();
+
+        // Fail job 0 (attempt 1) -> since w-peer-a3 is the only compatible peer, job 0 (lower seq) retries immediately!
+        state.complete_dtlto_backend_task(
+            "w-peer-a3",
+            sid_p3,
+            Some(&tok_peer_a1),
+            ThinLtoBackendDone {
+                task_id: t_a1.task_id,
+                batch_id: t_a1.batch_id,
+                parent_job_id: t_a1.parent_job_id,
+                job_index: t_a1.job_index,
+                ok: false,
+                error: "fail-1".to_string(),
+                ..Default::default()
+            },
+        );
+        let t_a2 = match rx_p3.try_recv().unwrap().unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert_eq!(t_a2.job_index, 0);
+        // Fail job 0 (attempt 2) -> dispatches job 0 (attempt 3).
+        state.complete_dtlto_backend_task(
+            "w-peer-a3",
+            sid_p3,
+            Some(&tok_peer_a1),
+            ThinLtoBackendDone {
+                task_id: t_a2.task_id,
+                batch_id: t_a2.batch_id,
+                parent_job_id: t_a2.parent_job_id,
+                job_index: t_a2.job_index,
+                ok: false,
+                error: "fail-2".to_string(),
+                ..Default::default()
+            },
+        );
+        let t_a3 = match rx_p3.try_recv().unwrap().unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert_eq!(t_a3.job_index, 0);
+        // Fail job 0 (attempt 3 == DTLTO_MAX_PEER_ATTEMPTS) -> emits compile_locally = true, error = "fail-3"!
+        state.complete_dtlto_backend_task(
+            "w-peer-a3",
+            sid_p3,
+            Some(&tok_peer_a1),
+            ThinLtoBackendDone {
+                task_id: t_a3.task_id,
+                batch_id: t_a3.batch_id,
+                parent_job_id: t_a3.parent_job_id,
+                job_index: t_a3.job_index,
+                ok: false,
+                error: "fail-3".to_string(),
+                ..Default::default()
+            },
+        );
+        let exhausted_res = match rx_leader.try_recv().unwrap().unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoJobResult(r) => r,
+            other => panic!("expected ThinLtoJobResult, got {other:?}"),
+        };
+        assert_eq!(exhausted_res.job_index, 0);
+        assert!(exhausted_res.compile_locally);
+        assert_eq!(exhausted_res.error, "fail-3");
+
+        // Job 1 (attempt 1) is now in flight on w-peer-a3; disconnect leader -> cancels peer task & deletes transient blobs!
+        let t_b1_id = match rx_p3.try_recv().unwrap().unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t.task_id,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        state.unregister_worker_session("w-leader", sid_leader);
+        let cancel_msg = rx_p3.try_recv().expect("peer must receive CancelJob");
+        match cancel_msg.unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::CancelJob(c) => {
+                assert_eq!(c.job_id, t_b1_id);
+            }
+            other => panic!("expected CancelJob, got {other:?}"),
+        }
+        assert_eq!(state.dtlto_transient.live_bytes(), 0);
+        let _ = sid_p3;
     }
 }
