@@ -5854,6 +5854,13 @@ impl CoordinatorState {
         {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let Some(batch) = inner.dtlto_batches.get(batch_id) else {
+                let parent_active = inner
+                    .in_flight_jobs
+                    .get(parent_job_id)
+                    .is_some_and(|j| j.worker_id == worker_id && j.session_id == session_id);
+                if !parent_active {
+                    return Ok(());
+                }
                 return Err("DTLTO batch not found".to_string());
             };
             if batch.leader_worker_id != worker_id
@@ -6076,8 +6083,10 @@ impl CoordinatorState {
                                                 .pin_evict_gate
                                                 .read()
                                                 .expect("pin_evict_gate poisoned");
-                                            let vis_ok = match self.cas_visibility {
+                                            let (had_vis, vis_ok) = match self.cas_visibility {
                                                 Some(ref vis) => {
+                                                    let had_vis = vis
+                                                        .has_dtlto_blob(cache_ns, &done.obj_digest);
                                                     if let Err(err) = vis.record_dtlto_blob(
                                                         cache_ns,
                                                         &done.obj_digest,
@@ -6089,12 +6098,12 @@ impl CoordinatorState {
                                                             error = %err,
                                                             "failed to record inline DTLTO blob in cas_visibility"
                                                         );
-                                                        false
+                                                        (had_vis, false)
                                                     } else {
-                                                        true
+                                                        (had_vis, true)
                                                     }
                                                 }
-                                                None => true,
+                                                None => (false, true),
                                             };
                                             if vis_ok {
                                                 match self.action_cache.put_dtlto_object(
@@ -6113,7 +6122,10 @@ impl CoordinatorState {
                                                         Some(outcome)
                                                     }
                                                     Err(err) => {
-                                                        if let Some(ref vis) = self.cas_visibility {
+                                                        if !had_vis
+                                                            && let Some(ref vis) =
+                                                                self.cas_visibility
+                                                        {
                                                             let _ = vis
                                                                 .remove_dtlto_namespace_digest(
                                                                     cache_ns,
@@ -6202,8 +6214,10 @@ impl CoordinatorState {
                                     if can_cache {
                                         let cache_key =
                                             task.cache_key.as_deref().expect("checked above");
-                                        let vis_ok = match self.cas_visibility {
+                                        let (had_vis, vis_ok) = match self.cas_visibility {
                                             Some(ref vis) => {
+                                                let had_vis =
+                                                    vis.has_dtlto_blob(cache_ns, &done.obj_digest);
                                                 if let Err(err) = vis.record_dtlto_blob(
                                                     cache_ns,
                                                     &done.obj_digest,
@@ -6215,12 +6229,12 @@ impl CoordinatorState {
                                                         error = %err,
                                                         "failed to record CAS DTLTO blob in cas_visibility"
                                                     );
-                                                    false
+                                                    (had_vis, false)
                                                 } else {
-                                                    true
+                                                    (had_vis, true)
                                                 }
                                             }
-                                            None => true,
+                                            None => (false, true),
                                         };
                                         if vis_ok {
                                             match self.action_cache.put_dtlto_object(
@@ -6233,7 +6247,9 @@ impl CoordinatorState {
                                             ) {
                                                 Ok(outcome) => Some(outcome),
                                                 Err(err) => {
-                                                    if let Some(ref vis) = self.cas_visibility {
+                                                    if !had_vis
+                                                        && let Some(ref vis) = self.cas_visibility
+                                                    {
                                                         let _ = vis.remove_dtlto_namespace_digest(
                                                             cache_ns,
                                                             &done.obj_digest,
@@ -24906,12 +24922,21 @@ mod tests {
         assert_eq!(hits2[0].obj_digest, obj0_d);
         assert!(hits2[0].obj_zstd_inline.is_empty());
         assert!(state.can_worker_download_digest(&tok_leader, &obj0_d));
+        assert!(
+            state
+                .mark_dtlto_batch_inputs_ready("w-leader", sid_leader, "b-unknown", &j2.job_id)
+                .is_err()
+        );
         state
             .mark_dtlto_batch_inputs_ready("w-leader", sid_leader, "b-hit", &j2.job_id)
             .unwrap();
         assert_eq!(state.dtlto_queued_task_count(), 0);
         state.finish_job(sid_leader, &j2.job_id, JobEvent::Failed("done".to_string()));
         assert!(!state.can_worker_download_digest(&tok_leader, &obj0_d));
+        // Late BatchInputsReady after finish_job completed the parent job is an idempotent no-op.
+        state
+            .mark_dtlto_batch_inputs_ready("w-leader", sid_leader, "b-hit", &j2.job_id)
+            .unwrap();
 
         // 3. Cross-tenant isolation: `beta` must NOT hit `acme`'s cached `.o` (and `public` bypasses cache).
         let j_beta = assign_leader(&beta_access);

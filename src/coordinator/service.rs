@@ -8389,7 +8389,12 @@ async fn run_execute_dispatch_body(
     let mut pipelined_inlined_digests: HashSet<String> = HashSet::new();
     let mut oom_min_memory_bytes: u64 = oom_min_memory_bytes_from_sharded;
     let mut retried_oom: bool = oom_min_memory_bytes > 0;
-    let mut saved_oom_result: Option<(ActionResult, u64, u64)> = saved_oom_result_from_sharded;
+    let mut saved_oom_result: Option<(
+        ActionResult,
+        u64,
+        u64,
+        Option<crate::proto::DtltoJobTelemetry>,
+    )> = saved_oom_result_from_sharded.map(|(res, dur, cpu_ms)| (res, dur, cpu_ms, None));
 
     'attempt: loop {
         let effective_queue_wait_ms = if req.prefer_remote_queue && req.local_idle_slots == 0 {
@@ -8505,7 +8510,9 @@ async fn run_execute_dispatch_body(
                     }
                     if tokio::time::Instant::now() >= queue_deadline {
                         drop(waiter);
-                        if let Some((oom_res, oom_dur, oom_cpu_ms)) = saved_oom_result.take() {
+                        if let Some((oom_res, oom_dur, oom_cpu_ms, oom_dtlto_telemetry)) =
+                            saved_oom_result.take()
+                        {
                             state.usage.record_job(&caller_namespace, true, oom_cpu_ms, oom_dur);
                             let _ = send_completed_event(
                                 &tx,
@@ -8516,7 +8523,7 @@ async fn run_execute_dispatch_body(
                                 0.0,
                                 Vec::new(),
                                 None,
-                                None,
+                                oom_dtlto_telemetry,
                             )
                             .await;
                             return;
@@ -8557,7 +8564,8 @@ async fn run_execute_dispatch_body(
                                 continue;
                             }
                             None => {
-                                if let Some((oom_res, oom_dur, oom_cpu_ms)) = saved_oom_result.take()
+                                if let Some((oom_res, oom_dur, oom_cpu_ms, oom_dtlto_telemetry)) =
+                                    saved_oom_result.take()
                                 {
                                     state.usage.record_job(
                                         &caller_namespace,
@@ -8574,7 +8582,7 @@ async fn run_execute_dispatch_body(
                                         0.0,
                                         Vec::new(),
                                         None,
-                                        None,
+                                        oom_dtlto_telemetry,
                                     )
                                     .await;
                                     return;
@@ -8598,7 +8606,9 @@ async fn run_execute_dispatch_body(
                         }
                         _ = tokio::time::sleep_until(queue_deadline) => {
                             drop(waiter);
-                            if let Some((oom_res, oom_dur, oom_cpu_ms)) = saved_oom_result.take() {
+                            if let Some((oom_res, oom_dur, oom_cpu_ms, oom_dtlto_telemetry)) =
+                                saved_oom_result.take()
+                            {
                                 state.usage.record_job(
                                     &caller_namespace,
                                     true,
@@ -8614,7 +8624,7 @@ async fn run_execute_dispatch_body(
                                     0.0,
                                     Vec::new(),
                                     None,
-                                    None,
+                                    oom_dtlto_telemetry,
                                 )
                                 .await;
                                 return;
@@ -8665,7 +8675,9 @@ async fn run_execute_dispatch_body(
                         exclude_worker_id = None;
                         continue;
                     }
-                    if let Some((oom_res, oom_dur, oom_cpu_ms)) = saved_oom_result.take() {
+                    if let Some((oom_res, oom_dur, oom_cpu_ms, oom_dtlto_telemetry)) =
+                        saved_oom_result.take()
+                    {
                         state.usage.record_job(&caller_namespace, true, oom_cpu_ms, oom_dur);
                         let _ = send_completed_event(
                             &tx,
@@ -8676,7 +8688,7 @@ async fn run_execute_dispatch_body(
                             0.0,
                             Vec::new(),
                             None,
-                            None,
+                            oom_dtlto_telemetry,
                         )
                         .await;
                         return;
@@ -9414,7 +9426,8 @@ async fn run_execute_dispatch_body(
                             if assigned_max_job_memory_bytes <= failed_limit {
                                 exclude_worker_id = Some(worker_id);
                             }
-                            saved_oom_result = Some((result, duration_ms, oom_cpu_ms));
+                            saved_oom_result =
+                                Some((result, duration_ms, oom_cpu_ms, dtlto_telemetry));
                             continue 'attempt;
                         }
                         let cpu_ms = duration_ms.saturating_mul(u64::from(

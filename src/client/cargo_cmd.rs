@@ -2376,7 +2376,7 @@ pub(crate) fn format_dtlto_summary_line(
     summary: &crate::client::trace::DtltoTelemetry,
 ) -> Option<String> {
     if summary.jobs > 0 {
-        let pct = ((summary.hits as u128 * 100) / summary.jobs as u128) as u64;
+        let pct = ((summary.hits as u128 * 100) / summary.jobs as u128).min(100) as u64;
         let remote = summary.misses.saturating_sub(summary.local_fallback_jobs);
         let local_suffix = if summary.local_fallback_jobs > 0 {
             format!(", {} local fallback", summary.local_fallback_jobs)
