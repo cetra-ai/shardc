@@ -950,7 +950,14 @@ fn scan_codegen_flags_until_dashdash(args: &[String], mut on_item: impl FnMut(Sc
             continue;
         }
         on_item(ScannedArg::Flag(arg));
-        i += 1;
+        if is_non_codegen_two_arg_flag(arg)
+            && let Some(next) = args.get(i + 1)
+            && next != "--"
+        {
+            i += 2;
+        } else {
+            i += 1;
+        }
     }
 }
 
@@ -1049,7 +1056,7 @@ pub fn request_requires_bundled_rust_lld(req: &ExecuteRequest) -> bool {
         && args_have_linker_plugin_lto(&req.normalized_args)
 }
 
-fn is_non_codegen_two_arg_flag(arg: &str) -> bool {
+pub(crate) fn is_non_codegen_two_arg_flag(arg: &str) -> bool {
     matches!(
         arg,
         "-L" | "-l"
@@ -4016,6 +4023,18 @@ mod tests {
             "-C",
             "linker-plugin-lto"
         ])));
+        assert!(!args_have_linker_plugin_lto(&s(&[
+            "--cfg",
+            "-Clinker-plugin-lto",
+            "-C",
+            "lto=thin"
+        ])));
+        assert!(args_have_linker_plugin_lto(&s(&[
+            "-C",
+            "linker-plugin-lto",
+            "--cfg",
+            "-Clinker-plugin-lto=off"
+        ])));
     }
 
     #[test]
@@ -4397,6 +4416,18 @@ mod tests {
         ])));
         assert!(!args_have_effective_thin_lto_only(&s(&[
             "--",
+            "-C",
+            "lto=thin"
+        ])));
+        assert!(!args_have_linker_plugin_lto(&s(&[
+            "--cfg",
+            "-Clinker-plugin-lto",
+            "-C",
+            "lto=thin"
+        ])));
+        assert!(args_have_effective_thin_lto_only(&s(&[
+            "--cfg",
+            "-Clinker-plugin-lto",
             "-C",
             "lto=thin"
         ])));

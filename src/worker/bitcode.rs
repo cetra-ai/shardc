@@ -653,6 +653,7 @@ pub fn find_elf_section_span_reader<R: std::io::Read + std::io::Seek>(
     let mut strtab = vec![0u8; strtab_size as usize];
     reader.seek(SeekFrom::Start(abs_strtab_off))?;
     reader.read_exact(&mut strtab)?;
+    anyhow::ensure!(strtab.last() == Some(&0), "unterminated ELF .shstrtab");
 
     let abs_sh1_off = e_shoff
         .checked_add(e_shentsize as u64)
@@ -664,8 +665,12 @@ pub fn find_elf_section_span_reader<R: std::io::Read + std::io::Seek>(
     for _idx in 1..shnum {
         reader.read_exact(&mut shdr_buf)?;
         let sh_name = endian.read_u32(&shdr_buf, 0)? as usize;
-        let nul_pos = read_strtab_cstr_end(&strtab, sh_name)?;
-        if &strtab[sh_name..nul_pos] != section_name {
+        anyhow::ensure!(
+            sh_name < strtab.len(),
+            "ELF sh_name offset {sh_name} out of .shstrtab bounds"
+        );
+        let tail = &strtab[sh_name..];
+        if !(tail.starts_with(section_name) && tail.get(section_name.len()) == Some(&0)) {
             continue;
         }
         let sh_type = endian.read_u32(&shdr_buf, 4)?;
@@ -4219,6 +4224,111 @@ fn main() {
                 b".llvmbc"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn find_elf_section_span_reader_rejects_unterminated_shstrtab_and_scans_large_strtab_linearly() {
+        // Unterminated .shstrtab -> Err in O(1) before scanning sections.
+        let mut elf_unterminated = build_test_elf64_le_with_sections(
+            &[TestElfSection {
+                name: b".llvmbc",
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_EXCLUDE,
+                data: b"BC\xc0\xde",
+                oob_offset: None,
+                oob_size: None,
+            }],
+            false,
+            false,
+        );
+        // Locate shstrtab section header (last 64-byte header) to flip its last byte from NUL.
+        let sh_strtab_hdr_start = elf_unterminated.len() - 64;
+        let strtab_off = u64::from_le_bytes(
+            elf_unterminated[sh_strtab_hdr_start + 24..sh_strtab_hdr_start + 32]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let strtab_size = u64::from_le_bytes(
+            elf_unterminated[sh_strtab_hdr_start + 32..sh_strtab_hdr_start + 40]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        assert_eq!(elf_unterminated[strtab_off + strtab_size - 1], 0);
+        elf_unterminated[strtab_off + strtab_size - 1] = b'X';
+        assert!(
+            find_elf_section_span_reader(
+                &mut std::io::Cursor::new(&elf_unterminated),
+                0,
+                elf_unterminated.len() as u64,
+                b".llvmbc"
+            )
+            .is_err()
+        );
+
+        // Large non-matching .shstrtab with many sections pointing to a 512 KiB name must scan
+        // in O(shnum) without quadratic strlen scans.
+        let long_name = vec![b'a'; 512 * 1024];
+        let mut sections = Vec::with_capacity(2001);
+        for _ in 0..2000 {
+            sections.push(TestElfSection {
+                name: &long_name,
+                sh_type: SHT_PROGBITS,
+                sh_flags: 0,
+                data: b"",
+                oob_offset: None,
+                oob_size: None,
+            });
+        }
+        // Build with 2000 non-matching sections that share the same huge sh_name offset (offset 1)
+        // by overriding sh_name after construction, plus a final .llvmbc section.
+        sections.clear();
+        sections.push(TestElfSection {
+            name: &long_name,
+            sh_type: SHT_PROGBITS,
+            sh_flags: 0,
+            data: b"",
+            oob_offset: None,
+            oob_size: None,
+        });
+        for _ in 0..1999 {
+            sections.push(TestElfSection {
+                name: b".x",
+                sh_type: SHT_PROGBITS,
+                sh_flags: 0,
+                data: b"",
+                oob_offset: None,
+                oob_size: None,
+            });
+        }
+        let payload = b"BC\xc0\xde-linear";
+        sections.push(TestElfSection {
+            name: b".llvmbc",
+            sh_type: SHT_PROGBITS,
+            sh_flags: SHF_EXCLUDE,
+            data: payload,
+            oob_offset: None,
+            oob_size: None,
+        });
+        let mut elf_large = build_test_elf64_le_with_sections(&sections, false, false);
+        let e_shoff = u64::from_le_bytes(elf_large[40..48].try_into().unwrap()) as usize;
+        // Point sections 2..=2000 to offset 1 (the 512 KiB non-matching string).
+        for idx in 2..=2000 {
+            let hdr_off = e_shoff + idx * 64;
+            elf_large[hdr_off..hdr_off + 4].copy_from_slice(&1u32.to_le_bytes());
+        }
+        let span = find_elf_section_span_reader(
+            &mut std::io::Cursor::new(&elf_large),
+            0,
+            elf_large.len() as u64,
+            b".llvmbc",
+        )
+        .unwrap()
+        .expect("expected .llvmbc section");
+        assert_eq!(span.1, payload.len() as u64);
+        assert_eq!(
+            &elf_large[span.0 as usize..span.0 as usize + span.1 as usize],
+            payload
         );
     }
 }

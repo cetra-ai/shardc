@@ -2960,8 +2960,8 @@ pub fn classify_driver_args_for_host_with_sysroot(
             RemoteLinkKind::Bin | RemoteLinkKind::Test
         ) && crate::action_key::args_have_effective_thin_lto_only(
             &normalized_args,
-        ) && crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS
-            .contains(&effective_target);
+        ) && (effective_target.is_empty()
+            || crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&effective_target));
 
         let remote = ClassifiedRemote {
             input_rs_abs,
@@ -7668,6 +7668,13 @@ mod tests {
             (
                 s(&["--crate-type", "bin", "-C", "lto=thin", "src/main.rs"]),
                 Some("aarch64-unknown-linux-gnu"),
+                RemoteLinkKind::Bin,
+            ),
+            (
+                // Native Linux host without explicit `--target` (`native_host_default_target_triple() == None`);
+                // target triple is resolved from `toolchain.host_triple` and validated by `select_request_thinlto_mode`.
+                s(&["--crate-type", "bin", "-C", "lto=thin", "src/main.rs"]),
+                None,
                 RemoteLinkKind::Bin,
             ),
             (

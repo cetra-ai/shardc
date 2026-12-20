@@ -3852,43 +3852,6 @@ fn should_strip_dtlto_env_key(key: &str) -> bool {
         || key == crate::worker::lld_driver::ENV_LLD_DTLTO_TRANSPARENT
 }
 
-fn is_non_codegen_two_arg_flag(arg: &str) -> bool {
-    matches!(
-        arg,
-        "-L" | "-l"
-            | "-A"
-            | "--allow"
-            | "-W"
-            | "--warn"
-            | "-D"
-            | "--deny"
-            | "-F"
-            | "--forbid"
-            | "--force-warn"
-            | "--cfg"
-            | "--check-cfg"
-            | "--crate-name"
-            | "--crate-type"
-            | "--out-dir"
-            | "--emit"
-            | "--extern"
-            | "--remap-path-prefix"
-            | "--remap-path-scope"
-            | "--edition"
-            | "--error-format"
-            | "--json"
-            | "--color"
-            | "--diagnostic-width"
-            | "--cap-lints"
-            | "--target"
-            | "-o"
-            | "--sysroot"
-            | "--print"
-            | "--explain"
-            | "-Z"
-    )
-}
-
 fn rewrite_args_for_transparent_dtlto(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len() + 2);
     let mut i = 0usize;
@@ -3939,7 +3902,7 @@ fn rewrite_args_for_transparent_dtlto(args: &[String]) -> Vec<String> {
             i += 1;
             continue;
         }
-        if is_non_codegen_two_arg_flag(arg) {
+        if crate::action_key::is_non_codegen_two_arg_flag(arg) {
             out.push(arg.clone());
             if let Some(next) = args.get(i + 1)
                 && next != "--"
