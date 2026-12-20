@@ -42,6 +42,11 @@ pub(crate) const MAX_CONCURRENT_BITCODE_CGU_READS: usize = 8;
 pub(crate) const MAX_EMIT_DIR_FILES: usize = 4096;
 pub(crate) const MAX_EMIT_DIR_DIRS: usize = 1024;
 pub(crate) const MAX_EMIT_DIR_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+pub(crate) const DTLTO_IPC_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DTLTO_IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const MAX_DTLTO_IPC_REQUEST_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_DTLTO_IPC_ACCEPTS_PER_JOB: usize = 4;
+pub(crate) const MAX_DIST_FILE_JSON_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum OutputUploadPayload {
@@ -193,6 +198,59 @@ pub struct RustdocTestExecConfig {
     pub capture_bin: PathBuf,
 }
 
+/// Confined handle opened via `safe_fs::open_confined_regular_file` /
+/// `safe_fs::hardlink_confined_regular_file` (NEVER raw `fs::File::open` on a PathBuf!).
+#[derive(Debug, Clone)]
+pub struct ConfinedHostFile {
+    pub root_dir: PathBuf,
+    pub rel_path: PathBuf,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug)]
+pub struct DtltoBatchExecutionOutcome {
+    pub results: Vec<crate::proto::ThinLtoJobResult>,
+}
+
+#[async_trait::async_trait]
+pub trait DtltoHostBridge: Send + Sync {
+    /// Two-phase Coordinator batch submit -> upload missing transient blobs via `safe_fs` -> Ok(()).
+    /// MUST cancel the batch and remove mailbox on any upload/count failure after Phase-1 accept!
+    async fn submit_and_upload_missing(
+        &self,
+        submit: crate::proto::ThinLtoBatchSubmit,
+        digest_to_host_file: HashMap<String, ConfinedHostFile>,
+    ) -> Result<(), String>;
+
+    /// Signal inputs ready and collect all `job_count` `ThinLtoJobResult` frames (also handling late
+    /// `ThinLtoRequestBlobs { rejected_reason }` rejections from `mark_dtlto_batch_inputs_ready`!).
+    async fn run_batch_and_collect_results(
+        &self,
+        batch_id: &str,
+        parent_job_id: &str,
+        job_count: usize,
+    ) -> Result<DtltoBatchExecutionOutcome, String>;
+
+    /// Download a CAS-backed `.o` output (when `obj_zstd_inline` is empty) into raw bytes.
+    async fn download_output_object(
+        &self,
+        digest: &str,
+        expected_raw_size: u64,
+    ) -> Result<Vec<u8>, String>;
+
+    /// Best-effort cancel of an active batch and mailbox cleanup on timeout/error/fallback.
+    async fn cancel_batch(&self, batch_id: &str, parent_job_id: &str, reason: &str);
+}
+
+#[derive(Clone)]
+pub struct DtltoLinkLeaderConfig {
+    pub llvm_major: u32,
+    pub target_triple: String,
+    pub bridge: Arc<dyn DtltoHostBridge>,
+    pub local_clang_bin: Option<PathBuf>,
+    pub work_dir: PathBuf,
+}
+
 pub struct ExecutionContext {
     pub job_id: String,
     pub rustc_bin: PathBuf,
@@ -212,6 +270,7 @@ pub struct ExecutionContext {
     pub min_memory_bytes: u64,
     pub slot_control_tx: Option<tokio::sync::mpsc::UnboundedSender<SlotControlMsg>>,
     pub rustdoc_test: Option<RustdocTestExecConfig>,
+    pub dtlto_config: Option<DtltoLinkLeaderConfig>,
     pub real_ws_manifest_root: Option<String>,
 }
 
@@ -221,6 +280,17 @@ pub enum SlotControlMsg {
     Release(u32),
     /// Request up to `desired_extra` additional CPU slots for link-time boost (`rust-lld`).
     RequestBoost {
+        desired_extra: u32,
+        reply_tx: tokio::sync::oneshot::Sender<u32>,
+    },
+    /// Park Link Leader at 0 compute slots while peers execute DTLTO modules.
+    /// Returns `true` iff Coordinator acknowledged parking and all worker permits were released.
+    ParkDtlto {
+        reply_tx: tokio::sync::oneshot::Sender<bool>,
+    },
+    /// Resume Link Leader with priority (1 base + 0..=desired_extra_slots).
+    /// Returns total granted slots (`0` iff cancelled/rejected/disconnected).
+    ResumeDtlto {
         desired_extra: u32,
         reply_tx: tokio::sync::oneshot::Sender<u32>,
     },
@@ -1297,6 +1367,1280 @@ async fn handle_lld_boost_connection(
             Ok::<(), std::io::Error>(())
         })
         .await;
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DistFileJson {
+    common: DistFileCommon,
+    jobs: Vec<DistFileJob>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DistFileCommon {
+    args: Vec<String>,
+    #[serde(default)]
+    inputs: Vec<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DistFileJob {
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    inputs: Vec<String>,
+    #[serde(default)]
+    outputs: Vec<String>,
+}
+
+struct ParsedDistFile {
+    submit: crate::proto::ThinLtoBatchSubmit,
+    validated_common_args: Vec<String>,
+    digest_to_host_file: HashMap<String, ConfinedHostFile>,
+    job_out_rels: Vec<PathBuf>,
+}
+
+#[derive(Default)]
+struct DtltoAbortState {
+    active_batch_id: std::sync::Mutex<Option<String>>,
+    tier1_cancels: std::sync::Mutex<Vec<tokio::sync::oneshot::Sender<()>>>,
+    tier1_tasks: tokio::sync::Mutex<tokio::task::JoinSet<()>>,
+    stage_dirs: std::sync::Mutex<Vec<tempfile::TempDir>>,
+}
+
+enum DtltoConnOutcome {
+    Done {
+        resumed_slots: Option<u32>,
+        distribute_handled: bool,
+    },
+    Fatal(ExecutionOutcome),
+}
+
+fn parse_single_dtlto_job_args<'a>(args: &'a [String]) -> Result<(&'a str, &'a str, &'a str), String> {
+    let mut primary: Option<&'a str> = None;
+    let mut index: Option<&'a str> = None;
+    let mut out: Option<&'a str> = None;
+    let mut k = 0usize;
+    while k < args.len() {
+        let tok = args[k].as_str();
+        if tok == "-o" {
+            let Some(val) = args.get(k + 1).map(String::as_str) else {
+                return Err("DTLTO job.args has trailing -o without output path".to_string());
+            };
+            if val.is_empty() || out.is_some() {
+                return Err("DTLTO job.args has invalid or duplicate -o".to_string());
+            }
+            out = Some(val);
+            k += 2;
+        } else if let Some(val) = tok.strip_prefix("-o") {
+            if val.is_empty() || out.is_some() {
+                return Err("DTLTO job.args has invalid or duplicate -o<out>".to_string());
+            }
+            out = Some(val);
+            k += 1;
+        } else if let Some(val) = tok.strip_prefix("-fthinlto-index=") {
+            if val.is_empty() || index.is_some() {
+                return Err("DTLTO job.args has invalid or duplicate -fthinlto-index=".to_string());
+            }
+            index = Some(val);
+            k += 1;
+        } else if !tok.is_empty() && !tok.starts_with('-') && !tok.starts_with('@') {
+            if primary.is_some() {
+                return Err(format!("DTLTO job.args has duplicate positional input {tok:?}"));
+            }
+            primary = Some(tok);
+            k += 1;
+        } else {
+            return Err(format!("DTLTO job.args contains disallowed token {tok:?}"));
+        }
+    }
+    match (primary, index, out) {
+        (Some(p), Some(i), Some(o)) => Ok((p, i, o)),
+        _ => Err("DTLTO job.args missing required primary, -fthinlto-index=, or -o".to_string()),
+    }
+}
+
+fn hash_confined_dtlto_input_bounded(
+    root_dir: &Path,
+    rel_path: &Path,
+) -> Result<(String, u64), String> {
+    use std::io::Read as _;
+
+    let mut file = safe_fs::open_confined_regular_file(root_dir, rel_path).map_err(|e| {
+        format!(
+            "failed opening confined DTLTO input {}: {e}",
+            rel_path.display()
+        )
+    })?;
+    let meta_len = file
+        .metadata()
+        .map_err(|e| {
+            format!(
+                "failed stat on confined DTLTO input {}: {e}",
+                rel_path.display()
+            )
+        })?
+        .len();
+    if meta_len > crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES {
+        return Err(format!(
+            "DTLTO input {} size ({meta_len}) exceeds cap ({})",
+            rel_path.display(),
+            crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES
+        ));
+    }
+
+    let limit = crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES.saturating_add(1);
+    let mut limited = std::io::Read::by_ref(&mut file).take(limit);
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total_bytes: u64 = 0;
+    loop {
+        match limited.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total_bytes = total_bytes.saturating_add(n as u64);
+                if total_bytes > crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES {
+                    return Err(format!(
+                        "DTLTO input {} streamed bytes exceed cap ({})",
+                        rel_path.display(),
+                        crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES
+                    ));
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed reading confined DTLTO input {}: {e}",
+                    rel_path.display()
+                ));
+            }
+        }
+    }
+    Ok((hasher.finalize().to_hex().to_string(), total_bytes))
+}
+
+fn parse_and_validate_dist_file(
+    dist_file_path: &str,
+    emit_dir: &Path,
+    dtlto_dir: &Path,
+    target_triple: &str,
+    llvm_major: u32,
+    parent_job_id: &str,
+    tracked_emit_intermediates: &std::sync::Mutex<HashSet<PathBuf>>,
+) -> Result<ParsedDistFile, String> {
+    let raw_path = Path::new(dist_file_path);
+    let (dist_root, dist_rel) = if let Some(rel) =
+        safe_fs::resolve_rel_under_root(emit_dir, "/__shardc__/emit", raw_path)
+    {
+        tracked_emit_intermediates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(rel.clone());
+        (emit_dir, rel)
+    } else if let Some(rel) = safe_fs::resolve_rel_under_root(
+        dtlto_dir,
+        crate::dtlto_validate::DTLTO_CANONICAL_DIR,
+        raw_path,
+    ) {
+        (dtlto_dir, rel)
+    } else {
+        return Err(format!(
+            "dist-file.json path {dist_file_path:?} escapes emit/dtlto roots"
+        ));
+    };
+
+    let bytes = safe_fs::read_confined_bytes(dist_root, &dist_rel, MAX_DIST_FILE_JSON_BYTES)
+        .map_err(|e| format!("failed reading confined dist-file.json {dist_file_path:?}: {e}"))?;
+    let dist: DistFileJson = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("failed parsing dist-file.json {dist_file_path:?}: {e}"))?;
+
+    if !dist.common.inputs.is_empty() {
+        return Err("dist-file.json common.inputs must be empty".to_string());
+    }
+    if dist.jobs.is_empty() {
+        return Err("dist-file.json jobs must not be empty".to_string());
+    }
+    if dist.jobs.len() > crate::dtlto_validate::MAX_DTLTO_JOBS_PER_LINK {
+        return Err(format!(
+            "dist-file.json jobs count ({}) exceeds max ({})",
+            dist.jobs.len(),
+            crate::dtlto_validate::MAX_DTLTO_JOBS_PER_LINK
+        ));
+    }
+    if dist.common.args.len() < 2
+        || dist.common.args[0] != crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER
+        || dist.common.args[1] != "-c"
+    {
+        return Err(
+            "dist-file.json common.args must start with [\"/__shardc__/dtlto-clang\", \"-c\", ...]"
+                .to_string(),
+        );
+    }
+    let validated_common_args = crate::dtlto_validate::validate_dtlto_common_backend_args(
+        &dist.common.args[2..],
+        target_triple,
+    )?;
+
+    let mut hashed_cache: HashMap<(PathBuf, PathBuf), (String, u64)> = HashMap::new();
+    let mut digest_to_host_file: HashMap<String, ConfinedHostFile> = HashMap::new();
+    let mut job_specs = Vec::with_capacity(dist.jobs.len());
+    let mut job_out_rels = Vec::with_capacity(dist.jobs.len());
+
+    let mut hash_or_cached = |root_dir: &Path, rel_path: &Path| -> Result<String, String> {
+        let cache_key = (root_dir.to_path_buf(), rel_path.to_path_buf());
+        if let Some((digest, _)) = hashed_cache.get(&cache_key) {
+            return Ok(digest.clone());
+        }
+        let (digest, size_bytes) = hash_confined_dtlto_input_bounded(root_dir, rel_path)?;
+        if !digest_to_host_file.contains_key(&digest) {
+            if digest_to_host_file.len() >= crate::dtlto_validate::MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH {
+                return Err(format!(
+                    "DTLTO unique inputs exceed max ({})",
+                    crate::dtlto_validate::MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH
+                ));
+            }
+            digest_to_host_file.insert(
+                digest.clone(),
+                ConfinedHostFile {
+                    root_dir: root_dir.to_path_buf(),
+                    rel_path: rel_path.to_path_buf(),
+                    size_bytes,
+                },
+            );
+        }
+        hashed_cache.insert(cache_key, (digest.clone(), size_bytes));
+        Ok(digest)
+    };
+
+    for (idx, job) in dist.jobs.iter().enumerate() {
+        let (primary, idx_path, out_path) = parse_single_dtlto_job_args(&job.args)?;
+        if job.outputs.len() != 1 || job.outputs[0] != out_path {
+            return Err(format!(
+                "DTLTO job {idx} outputs {:?} do not match -o {out_path:?}",
+                job.outputs
+            ));
+        }
+        let out_rel =
+            safe_fs::resolve_rel_under_root(emit_dir, "/__shardc__/emit", Path::new(out_path))
+                .ok_or_else(|| {
+                    format!("DTLTO job {idx} output {out_path:?} escapes emit_dir")
+                })?;
+        tracked_emit_intermediates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(out_rel.clone());
+        job_out_rels.push(out_rel);
+
+        if job.inputs.len() < 2 || job.inputs[0] != primary || job.inputs[1] != idx_path {
+            return Err(format!(
+                "DTLTO job {idx} inputs must start with [primary, index]"
+            ));
+        }
+        if job.inputs.len() - 2 > crate::dtlto_validate::MAX_DTLTO_IMPORTS_PER_JOB {
+            return Err(format!(
+                "DTLTO job {idx} imports count ({}) exceeds max ({})",
+                job.inputs.len() - 2,
+                crate::dtlto_validate::MAX_DTLTO_IMPORTS_PER_JOB
+            ));
+        }
+
+        let primary_rel = safe_fs::resolve_rel_under_root(
+            dtlto_dir,
+            crate::dtlto_validate::DTLTO_CANONICAL_DIR,
+            Path::new(primary),
+        )
+        .ok_or_else(|| {
+            format!("DTLTO job {idx} primary {primary:?} must reside under /__shardc__/dtlto")
+        })?;
+        if primary_rel.components().count() != 1 {
+            return Err(format!(
+                "DTLTO job {idx} primary {primary:?} must be a single-component filename under /__shardc__/dtlto"
+            ));
+        }
+        let primary_bc_name = primary_rel
+            .to_str()
+            .ok_or_else(|| format!("DTLTO job {idx} primary filename is not UTF-8"))?
+            .to_string();
+        let primary_bc_digest = hash_or_cached(dtlto_dir, &primary_rel)?;
+
+        let (idx_root, idx_rel) = if let Some(rel) =
+            safe_fs::resolve_rel_under_root(emit_dir, "/__shardc__/emit", Path::new(idx_path))
+        {
+            {
+                let mut guard = tracked_emit_intermediates
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.insert(rel.clone());
+                if let Some(rel_str) = rel.to_str() {
+                    guard.insert(PathBuf::from(format!("{rel_str}.imports")));
+                }
+            }
+            (emit_dir, rel)
+        } else if let Some(rel) = safe_fs::resolve_rel_under_root(
+            dtlto_dir,
+            crate::dtlto_validate::DTLTO_CANONICAL_DIR,
+            Path::new(idx_path),
+        ) {
+            (dtlto_dir, rel)
+        } else {
+            return Err(format!(
+                "DTLTO job {idx} index {idx_path:?} escapes emit/dtlto roots"
+            ));
+        };
+        let index_bc_digest = hash_or_cached(idx_root, &idx_rel)?;
+        let index_bc_name = format!("{index_bc_digest}.thinlto.bc");
+
+        let mut imports = Vec::with_capacity(job.inputs.len() - 2);
+        for imp_path in &job.inputs[2..] {
+            let imp_rel = safe_fs::resolve_rel_under_root(
+                dtlto_dir,
+                crate::dtlto_validate::DTLTO_CANONICAL_DIR,
+                Path::new(imp_path),
+            )
+            .ok_or_else(|| {
+                format!("DTLTO job {idx} import {imp_path:?} must reside under /__shardc__/dtlto")
+            })?;
+            if imp_rel.components().count() != 1 {
+                return Err(format!(
+                    "DTLTO job {idx} import {imp_path:?} must be a single-component filename under /__shardc__/dtlto"
+                ));
+            }
+            let imp_name = imp_rel
+                .to_str()
+                .ok_or_else(|| format!("DTLTO job {idx} import filename is not UTF-8"))?
+                .to_string();
+            let imp_digest = hash_or_cached(dtlto_dir, &imp_rel)?;
+            imports.push(crate::proto::ThinLtoImportInput {
+                name: imp_name,
+                digest: imp_digest,
+            });
+        }
+
+        job_specs.push(crate::proto::ThinLtoJobSpec {
+            job_index: idx as u32,
+            primary_bc_name,
+            primary_bc_digest,
+            index_bc_name,
+            index_bc_digest,
+            imports,
+        });
+    }
+
+    let batch_id = format!("dtlto-{}", uuid::Uuid::new_v4().simple());
+    let submit = crate::proto::ThinLtoBatchSubmit {
+        batch_id,
+        parent_job_id: parent_job_id.to_string(),
+        llvm_major,
+        target_triple: target_triple.to_string(),
+        common_backend_args: validated_common_args.clone(),
+        jobs: job_specs,
+    };
+    crate::dtlto_validate::validate_dtlto_batch_submit(&submit)?;
+
+    Ok(ParsedDistFile {
+        submit,
+        validated_common_args,
+        digest_to_host_file,
+        job_out_rels,
+    })
+}
+
+fn cleanup_dtlto_intermediates(
+    dtlto_dir: &Path,
+    emit_dir: &Path,
+    tracked_emit_intermediates: &std::sync::Mutex<HashSet<PathBuf>>,
+) -> Result<(), String> {
+    match std::fs::read_dir(dtlto_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("failed reading dtlto dir entry: {e}"))?;
+                let name = entry.file_name();
+                safe_fs::remove_dir_all_confined(dtlto_dir, Path::new(&name)).map_err(|e| {
+                    format!(
+                        "failed removing confined dtlto child {:?}: {e}",
+                        name.to_string_lossy()
+                    )
+                })?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "failed reading dtlto dir {}: {e}",
+                dtlto_dir.display()
+            ));
+        }
+    }
+
+    let tracked: Vec<PathBuf> = {
+        let mut guard = tracked_emit_intermediates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.drain().collect()
+    };
+    for rel in tracked {
+        safe_fs::unlink_confined_file(emit_dir, &rel).map_err(|e| {
+            format!(
+                "failed unlinking tracked emit intermediate {}: {e}",
+                rel.display()
+            )
+        })?;
+    }
+
+    for entry in WalkDir::new(emit_dir).follow_links(false) {
+        let entry =
+            entry.map_err(|e| format!("failed walking emit_dir for DTLTO cleanup: {e}"))?;
+        if entry.file_type().is_file()
+            && entry.file_name().to_str().is_some_and(|n| {
+                n.ends_with(".dist-file.json")
+                    || n.ends_with(".thinlto.bc")
+                    || n.ends_with(".imports")
+                    || n.ends_with(".native.o")
+            })
+        {
+            let rel = entry
+                .path()
+                .strip_prefix(emit_dir)
+                .map_err(|e| format!("failed computing emit intermediate rel path: {e}"))?;
+            safe_fs::unlink_confined_file(emit_dir, rel).map_err(|e| {
+                format!(
+                    "failed unlinking DTLTO intermediate {}: {e}",
+                    rel.display()
+                )
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn cleanup_dtlto_intermediates_async(
+    dtlto_dir: &Path,
+    emit_dir: &Path,
+    tracked_emit_intermediates: &Arc<std::sync::Mutex<HashSet<PathBuf>>>,
+) -> Result<(), String> {
+    let dtlto_dir_c = dtlto_dir.to_path_buf();
+    let emit_dir_c = emit_dir.to_path_buf();
+    let tracked_c = Arc::clone(tracked_emit_intermediates);
+    tokio::task::spawn_blocking(move || {
+        cleanup_dtlto_intermediates(&dtlto_dir_c, &emit_dir_c, &tracked_c)
+    })
+    .await
+    .map_err(|e| format!("DTLTO cleanup task failed: {e}"))?
+}
+
+async fn cleanup_dtlto_abort_state(
+    state: &DtltoAbortState,
+    bridge: &Arc<dyn DtltoHostBridge>,
+    job_id: &str,
+    reason: &str,
+) {
+    let cancels: Vec<_> = {
+        let mut guard = state
+            .tier1_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    for tx in cancels {
+        let _ = tx.send(());
+    }
+    {
+        let mut tasks = state.tier1_tasks.lock().await;
+        while tasks.join_next().await.is_some() {}
+    }
+    let dirs: Vec<_> = {
+        let mut guard = state.stage_dirs.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    if !dirs.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || drop(dirs)).await;
+    }
+    let batch_id = {
+        let mut guard = state
+            .active_batch_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    if let Some(batch_id) = batch_id {
+        bridge.cancel_batch(&batch_id, job_id, reason).await;
+    }
+}
+
+async fn send_dtlto_ipc_response(
+    stream: &mut tokio::net::UnixStream,
+    resp: &crate::worker::lld_driver::LldDtltoIpcResponse,
+) {
+    if let Ok(mut payload) = serde_json::to_string(resp) {
+        payload.push('\n');
+        let _ = tokio::time::timeout(DTLTO_IPC_WRITE_TIMEOUT, async {
+            stream.write_all(payload.as_bytes()).await?;
+            stream.flush().await?;
+            let _ = stream.shutdown().await;
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+    }
+}
+
+async fn resume_dtlto_slots(
+    slot_control_tx: Option<&tokio::sync::mpsc::UnboundedSender<SlotControlMsg>>,
+    cgroup_guard: Option<&crate::worker::cgroup::JobCgroupGuard>,
+) -> Option<u32> {
+    let tx = slot_control_tx?;
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let desired_extra = crate::worker::lld_driver::DEFAULT_LINK_BOOST_SLOTS.saturating_sub(1);
+    if tx
+        .send(SlotControlMsg::ResumeDtlto {
+            desired_extra,
+            reply_tx,
+        })
+        .is_err()
+    {
+        return None;
+    }
+    let granted = reply_rx.await.unwrap_or(0);
+    if granted == 0 {
+        return None;
+    }
+    if let Some(cg) = cgroup_guard {
+        let _ = cg.update_cpu_slots(granted).await;
+    }
+    Some(granted)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_dtlto_ipc_connection(
+    mut stream: tokio::net::UnixStream,
+    job_id: String,
+    emit_dir: PathBuf,
+    dtlto_dir: PathBuf,
+    dtlto_cfg: DtltoLinkLeaderConfig,
+    sandbox_mode: WorkerSandboxMode,
+    min_memory_bytes: u64,
+    remaining_timeout: Duration,
+    slot_control_tx: Option<tokio::sync::mpsc::UnboundedSender<SlotControlMsg>>,
+    cgroup_guard: Option<&crate::worker::cgroup::JobCgroupGuard>,
+    tracked_emit_intermediates: Arc<std::sync::Mutex<HashSet<PathBuf>>>,
+    abort_state: Arc<DtltoAbortState>,
+    distribute_already_handled: bool,
+) -> DtltoConnOutcome {
+    let mut req_line = String::new();
+    let read_res = {
+        let mut reader = BufReader::new((&mut stream).take(MAX_DTLTO_IPC_REQUEST_BYTES as u64 + 1));
+        tokio::time::timeout(DTLTO_IPC_READ_TIMEOUT, reader.read_line(&mut req_line)).await
+    };
+    let parsed_req: Result<crate::worker::lld_driver::LldDtltoIpcRequest, String> = match read_res {
+        Ok(Ok(0)) => Err("DTLTO IPC socket closed before request".to_string()),
+        Ok(Ok(_)) if req_line.len() > MAX_DTLTO_IPC_REQUEST_BYTES => {
+            Err("DTLTO IPC request exceeded 16 KiB limit".to_string())
+        }
+        Ok(Ok(_)) => serde_json::from_str(req_line.trim_end_matches(['\r', '\n']))
+            .map_err(|e| format!("invalid DTLTO IPC request JSON: {e}")),
+        Ok(Err(e)) => Err(format!("DTLTO IPC read failed: {e}")),
+        Err(_elapsed) => Err(format!(
+            "DTLTO IPC read timed out after {DTLTO_IPC_READ_TIMEOUT:?}"
+        )),
+    };
+
+    let req = match parsed_req {
+        Ok(r) => r,
+        Err(err) => {
+            send_dtlto_ipc_response(
+                &mut stream,
+                &crate::worker::lld_driver::LldDtltoIpcResponse {
+                    ok: false,
+                    fallback_whole_link: true,
+                    error: err,
+                },
+            )
+            .await;
+            return DtltoConnOutcome::Done {
+                resumed_slots: None,
+                distribute_handled: false,
+            };
+        }
+    };
+
+    let dist_file_path = match req {
+        crate::worker::lld_driver::LldDtltoIpcRequest::CleanupForFallback { reason: _ } => {
+            let cleanup_res =
+                cleanup_dtlto_intermediates_async(&dtlto_dir, &emit_dir, &tracked_emit_intermediates)
+                    .await;
+            let resp = match cleanup_res {
+                Ok(()) => crate::worker::lld_driver::LldDtltoIpcResponse {
+                    ok: true,
+                    fallback_whole_link: false,
+                    error: String::new(),
+                },
+                Err(err) => crate::worker::lld_driver::LldDtltoIpcResponse {
+                    ok: false,
+                    fallback_whole_link: false,
+                    error: err,
+                },
+            };
+            send_dtlto_ipc_response(&mut stream, &resp).await;
+            return DtltoConnOutcome::Done {
+                resumed_slots: None,
+                distribute_handled: false,
+            };
+        }
+        crate::worker::lld_driver::LldDtltoIpcRequest::Distribute { dist_file_path } => {
+            dist_file_path
+        }
+    };
+
+    if distribute_already_handled {
+        send_dtlto_ipc_response(
+            &mut stream,
+            &crate::worker::lld_driver::LldDtltoIpcResponse {
+                ok: false,
+                fallback_whole_link: true,
+                error: "duplicate DTLTO distribute request".to_string(),
+            },
+        )
+        .await;
+        return DtltoConnOutcome::Done {
+            resumed_slots: None,
+            distribute_handled: true,
+        };
+    }
+
+    let parse_res = {
+        let emit_dir_c = emit_dir.clone();
+        let dtlto_dir_c = dtlto_dir.clone();
+        let target_triple_c = dtlto_cfg.target_triple.clone();
+        let llvm_major = dtlto_cfg.llvm_major;
+        let job_id_c = job_id.clone();
+        let tracked_c = Arc::clone(&tracked_emit_intermediates);
+        tokio::task::spawn_blocking(move || {
+            parse_and_validate_dist_file(
+                &dist_file_path,
+                &emit_dir_c,
+                &dtlto_dir_c,
+                &target_triple_c,
+                llvm_major,
+                &job_id_c,
+                &tracked_c,
+            )
+        })
+        .await
+    };
+
+    let parsed = match parse_res {
+        Ok(Ok(p)) => p,
+        Ok(Err(err)) => {
+            let _ = cleanup_dtlto_intermediates_async(
+                &dtlto_dir,
+                &emit_dir,
+                &tracked_emit_intermediates,
+            )
+            .await;
+            send_dtlto_ipc_response(
+                &mut stream,
+                &crate::worker::lld_driver::LldDtltoIpcResponse {
+                    ok: false,
+                    fallback_whole_link: true,
+                    error: err,
+                },
+            )
+            .await;
+            return DtltoConnOutcome::Done {
+                resumed_slots: None,
+                distribute_handled: true,
+            };
+        }
+        Err(err) => {
+            let _ = cleanup_dtlto_intermediates_async(
+                &dtlto_dir,
+                &emit_dir,
+                &tracked_emit_intermediates,
+            )
+            .await;
+            send_dtlto_ipc_response(
+                &mut stream,
+                &crate::worker::lld_driver::LldDtltoIpcResponse {
+                    ok: false,
+                    fallback_whole_link: true,
+                    error: format!("dist-file.json validation task panicked: {err}"),
+                },
+            )
+            .await;
+            return DtltoConnOutcome::Done {
+                resumed_slots: None,
+                distribute_handled: true,
+            };
+        }
+    };
+
+    let batch_id = parsed.submit.batch_id.clone();
+    let job_count = parsed.submit.jobs.len();
+
+    if let Err(err) = dtlto_cfg
+        .bridge
+        .submit_and_upload_missing(parsed.submit.clone(), parsed.digest_to_host_file.clone())
+        .await
+    {
+        let _ = cleanup_dtlto_intermediates_async(
+            &dtlto_dir,
+            &emit_dir,
+            &tracked_emit_intermediates,
+        )
+        .await;
+        send_dtlto_ipc_response(
+            &mut stream,
+            &crate::worker::lld_driver::LldDtltoIpcResponse {
+                ok: false,
+                fallback_whole_link: true,
+                error: err,
+            },
+        )
+        .await;
+        return DtltoConnOutcome::Done {
+            resumed_slots: None,
+            distribute_handled: true,
+        };
+    }
+
+    *abort_state
+        .active_batch_id
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(batch_id.clone());
+
+    let parked = if let Some(ref tx) = slot_control_tx {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if tx.send(SlotControlMsg::ParkDtlto { reply_tx }).is_ok() {
+            reply_rx.await.unwrap_or(false)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if !parked {
+        *abort_state
+            .active_batch_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        dtlto_cfg
+            .bridge
+            .cancel_batch(&batch_id, &job_id, "park rejected")
+            .await;
+        let _ = cleanup_dtlto_intermediates_async(
+            &dtlto_dir,
+            &emit_dir,
+            &tracked_emit_intermediates,
+        )
+        .await;
+        send_dtlto_ipc_response(
+            &mut stream,
+            &crate::worker::lld_driver::LldDtltoIpcResponse {
+                ok: false,
+                fallback_whole_link: true,
+                error: "DTLTO leader zero-slot park rejected".to_string(),
+            },
+        )
+        .await;
+        return DtltoConnOutcome::Done {
+            resumed_slots: None,
+            distribute_handled: true,
+        };
+    }
+
+    let collect_res = dtlto_cfg
+        .bridge
+        .run_batch_and_collect_results(&batch_id, &job_id, job_count)
+        .await;
+    *abort_state
+        .active_batch_id
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+
+    let outcome = match collect_res {
+        Ok(o) => o,
+        Err(err) => {
+            dtlto_cfg.bridge.cancel_batch(&batch_id, &job_id, &err).await;
+            let Some(granted_slots) =
+                resume_dtlto_slots(slot_control_tx.as_ref(), cgroup_guard).await
+            else {
+                return DtltoConnOutcome::Fatal(ExecutionOutcome::ExecutionError(format!(
+                    "DTLTO leader resume failed after batch error for job {job_id}: {err}"
+                )));
+            };
+            let _ = cleanup_dtlto_intermediates_async(
+                &dtlto_dir,
+                &emit_dir,
+                &tracked_emit_intermediates,
+            )
+            .await;
+            send_dtlto_ipc_response(
+                &mut stream,
+                &crate::worker::lld_driver::LldDtltoIpcResponse {
+                    ok: false,
+                    fallback_whole_link: true,
+                    error: err,
+                },
+            )
+            .await;
+            return DtltoConnOutcome::Done {
+                resumed_slots: Some(granted_slots),
+                distribute_handled: true,
+            };
+        }
+    };
+
+    let Some(granted_slots) = resume_dtlto_slots(slot_control_tx.as_ref(), cgroup_guard).await
+    else {
+        return DtltoConnOutcome::Fatal(ExecutionOutcome::ExecutionError(format!(
+            "DTLTO leader resume rejected/cancelled for job {job_id}"
+        )));
+    };
+
+    let validate_and_materialize: Result<(), String> = async {
+        if outcome.results.len() != job_count {
+            return Err(format!(
+                "DTLTO batch {batch_id} returned {} results, expected {job_count}",
+                outcome.results.len()
+            ));
+        }
+        let mut by_index: Vec<Option<crate::proto::ThinLtoJobResult>> =
+            (0..job_count).map(|_| None).collect();
+        for res in outcome.results {
+            if res.batch_id != batch_id || res.parent_job_id != job_id {
+                return Err(format!(
+                    "DTLTO result batch/job mismatch: got ({}, {}), expected ({batch_id}, {job_id})",
+                    res.batch_id, res.parent_job_id
+                ));
+            }
+            let idx = res.job_index as usize;
+            if idx >= job_count {
+                return Err(format!(
+                    "DTLTO result job_index {idx} out of range (job_count={job_count})"
+                ));
+            }
+            if by_index[idx].is_some() {
+                return Err(format!("duplicate DTLTO result for job_index {idx}"));
+            }
+            by_index[idx] = Some(res);
+        }
+
+        let mut local_jobs: Vec<usize> = Vec::new();
+        let mut remote_tasks = tokio::task::JoinSet::new();
+        let remote_sem = Arc::new(tokio::sync::Semaphore::new(8));
+
+        for (idx, slot) in by_index.into_iter().enumerate() {
+            let res = slot.ok_or_else(|| format!("missing DTLTO result for job_index {idx}"))?;
+            if res.compile_locally {
+                local_jobs.push(idx);
+                continue;
+            }
+            if res.obj_raw_size == 0
+                || res.obj_raw_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+            {
+                return Err(format!(
+                    "DTLTO job {idx} returned invalid obj_raw_size {}",
+                    res.obj_raw_size
+                ));
+            }
+            if !crate::dtlto_validate::is_valid_blake3_hex(&res.obj_digest) {
+                return Err(format!(
+                    "DTLTO job {idx} returned invalid obj_digest {:?}",
+                    res.obj_digest
+                ));
+            }
+            let bridge_c = Arc::clone(&dtlto_cfg.bridge);
+            let target_c = dtlto_cfg.target_triple.clone();
+            let emit_dir_c = emit_dir.clone();
+            let out_rel_c = parsed.job_out_rels[idx].clone();
+            let sem_c = Arc::clone(&remote_sem);
+            remote_tasks.spawn(async move {
+                let _permit = sem_c
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| "remote DTLTO materialize semaphore closed".to_string())?;
+                let bytes = if !res.obj_zstd_inline.is_empty() {
+                    let zstd = res.obj_zstd_inline;
+                    let raw_len = res.obj_raw_size as usize;
+                    tokio::task::spawn_blocking(move || {
+                        crate::worker::bitcode::decompress_bitcode_inline(&zstd, raw_len)
+                            .map_err(|e| format!("DTLTO inline .o decompress failed: {e:#}"))
+                    })
+                    .await
+                    .map_err(|e| format!("DTLTO inline .o decompress task panicked: {e}"))??
+                } else {
+                    bridge_c
+                        .download_output_object(&res.obj_digest, res.obj_raw_size)
+                        .await?
+                };
+                let expected_digest = res.obj_digest;
+                let expected_size = res.obj_raw_size;
+                tokio::task::spawn_blocking(move || -> Result<(), String> {
+                    if bytes.len() as u64 != expected_size {
+                        return Err(format!(
+                            "DTLTO job {idx} output size mismatch: expected {expected_size}, got {}",
+                            bytes.len()
+                        ));
+                    }
+                    let actual_digest = blake3::hash(&bytes).to_hex().to_string();
+                    if actual_digest != expected_digest {
+                        return Err(format!(
+                            "DTLTO job {idx} output digest mismatch: expected {expected_digest}, got {actual_digest}"
+                        ));
+                    }
+                    if !crate::worker::clang::is_valid_object_for_target(&bytes, &target_c) {
+                        return Err(format!(
+                            "DTLTO job {idx} output is not a valid object for target {target_c}"
+                        ));
+                    }
+                    safe_fs::write_confined_regular_file_atomic(
+                        &emit_dir_c,
+                        &out_rel_c,
+                        &bytes,
+                        0o644,
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "DTLTO job {idx} failed atomic write to {}: {e}",
+                            out_rel_c.display()
+                        )
+                    })?;
+                    Ok(())
+                })
+                .await
+                .map_err(|e| format!("DTLTO remote materialize task panicked: {e}"))??;
+                Ok::<(), String>(())
+            });
+        }
+
+        while let Some(joined) = remote_tasks.join_next().await {
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    remote_tasks.abort_all();
+                    while remote_tasks.join_next().await.is_some() {}
+                    return Err(e);
+                }
+                Err(e) => {
+                    remote_tasks.abort_all();
+                    while remote_tasks.join_next().await.is_some() {}
+                    return Err(format!("DTLTO remote materialize task failed: {e}"));
+                }
+            }
+        }
+
+        if !local_jobs.is_empty() {
+            let Some(clang_bin) = dtlto_cfg.local_clang_bin.as_ref() else {
+                return Err("Tier-1 DTLTO fallback requested but no local clang binary configured".to_string());
+            };
+            let (bwrap_bin, max_job_fsize_bytes, cgroup_cpu, seccomp_mode) = match &sandbox_mode {
+                WorkerSandboxMode::LinuxNs {
+                    bwrap_bin,
+                    max_job_fsize_bytes,
+                    cgroup_cpu,
+                    seccomp_mode,
+                    ..
+                } => (
+                    bwrap_bin.clone(),
+                    *max_job_fsize_bytes,
+                    cgroup_cpu.clone(),
+                    *seccomp_mode,
+                ),
+                WorkerSandboxMode::None => {
+                    return Err("Tier-1 DTLTO fallback requires linux-ns sandbox mode".to_string());
+                }
+            };
+
+            let mut dedup_entries: Vec<(String, ConfinedHostFile)> = Vec::new();
+            let mut staged_names: HashMap<String, String> = HashMap::new();
+            for &idx in &local_jobs {
+                let job = &parsed.submit.jobs[idx];
+                let mut job_inputs = Vec::with_capacity(2 + job.imports.len());
+                job_inputs.push((&job.primary_bc_name, &job.primary_bc_digest));
+                job_inputs.push((&job.index_bc_name, &job.index_bc_digest));
+                for imp in &job.imports {
+                    job_inputs.push((&imp.name, &imp.digest));
+                }
+                for (name, digest) in job_inputs {
+                    if let Some(prev) = staged_names.get(name) {
+                        if prev != digest {
+                            return Err(format!(
+                                "Tier-1 DTLTO stage name collision on {name:?}: {prev} vs {digest}"
+                            ));
+                        }
+                        continue;
+                    }
+                    let host_file = parsed
+                        .digest_to_host_file
+                        .get(digest)
+                        .cloned()
+                        .ok_or_else(|| {
+                            format!("missing ConfinedHostFile for Tier-1 digest {digest}")
+                        })?;
+                    staged_names.insert(name.clone(), digest.clone());
+                    dedup_entries.push((name.clone(), host_file));
+                }
+            }
+
+            let work_dir_c = dtlto_cfg.work_dir.clone();
+            let stage_dir = tokio::task::spawn_blocking(move || -> Result<tempfile::TempDir, String> {
+                let dir = tempfile::Builder::new()
+                    .prefix("dtlto-leader-stage-")
+                    .tempdir_in(&work_dir_c)
+                    .map_err(|e| {
+                        format!(
+                            "failed creating Tier-1 DTLTO stage_dir in {}: {e}",
+                            work_dir_c.display()
+                        )
+                    })?;
+                for (name, host_file) in dedup_entries {
+                    let dst_rel = Path::new(&name);
+                    match safe_fs::hardlink_confined_regular_file(
+                        &host_file.root_dir,
+                        &host_file.rel_path,
+                        dir.path(),
+                        dst_rel,
+                        false,
+                        false,
+                    ) {
+                        Ok(()) => {}
+                        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                            let mut file = safe_fs::open_confined_regular_file(
+                                &host_file.root_dir,
+                                &host_file.rel_path,
+                            )
+                            .map_err(|oe| {
+                                format!(
+                                    "failed opening Tier-1 input {}: {oe}",
+                                    host_file.rel_path.display()
+                                )
+                            })?;
+                            let bytes = safe_fs::read_opened_file_bounded(
+                                &mut file,
+                                crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES as usize,
+                            )
+                            .map_err(|re| {
+                                format!(
+                                    "failed reading Tier-1 input {}: {re}",
+                                    host_file.rel_path.display()
+                                )
+                            })?;
+                            safe_fs::write_confined_regular_file_atomic(
+                                dir.path(),
+                                dst_rel,
+                                &bytes,
+                                0o444,
+                            )
+                            .map_err(|we| {
+                                format!("failed writing Tier-1 staged input {name}: {we}")
+                            })?;
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "failed hardlinking Tier-1 input {} -> {name}: {e}",
+                                host_file.rel_path.display()
+                            ));
+                        }
+                    }
+                }
+                Ok(dir)
+            })
+            .await
+            .map_err(|e| format!("Tier-1 DTLTO staging task panicked: {e}"))??;
+
+            let stage_dir_path = stage_dir.path().to_path_buf();
+            abort_state
+                .stage_dirs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(stage_dir);
+
+            let tier1_sem = Arc::new(tokio::sync::Semaphore::new((granted_slots as usize).max(1)));
+            let (res_tx, mut res_rx) = tokio::sync::mpsc::unbounded_channel::<Result<(), String>>();
+            {
+                let mut tasks = abort_state.tier1_tasks.lock().await;
+                let mut cancels = abort_state
+                    .tier1_cancels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for idx in local_jobs {
+                    let job = parsed.submit.jobs[idx].clone();
+                    let out_rel = parsed.job_out_rels[idx].clone();
+                    let sem_c = Arc::clone(&tier1_sem);
+                    let res_tx_c = res_tx.clone();
+                    let bwrap_bin_c = bwrap_bin.clone();
+                    let clang_bin_c = clang_bin.clone();
+                    let stage_dir_c = stage_dir_path.clone();
+                    let target_c = dtlto_cfg.target_triple.clone();
+                    let common_args_c = parsed.validated_common_args.clone();
+                    let cgroup_cpu_c = cgroup_cpu.clone();
+                    let emit_dir_c = emit_dir.clone();
+                    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                    cancels.push(cancel_tx);
+                    tasks.spawn(async move {
+                        let _permit = match sem_c.acquire_owned().await {
+                            Ok(p) => p,
+                            Err(_) => {
+                                let _ = res_tx_c
+                                    .send(Err("Tier-1 DTLTO semaphore closed".to_string()));
+                                return;
+                            }
+                        };
+                        let compile_res = crate::worker::bwrap::run_bwrap_dtlto_compile_with_cgroup(
+                            &bwrap_bin_c,
+                            max_job_fsize_bytes,
+                            &clang_bin_c,
+                            &stage_dir_c,
+                            &job.primary_bc_name,
+                            &job.index_bc_name,
+                            &target_c,
+                            &common_args_c,
+                            min_memory_bytes,
+                            remaining_timeout,
+                            &cgroup_cpu_c,
+                            seccomp_mode,
+                            cancel_rx,
+                        )
+                        .await;
+                        match compile_res {
+                            Ok(out) => {
+                                let target_check = target_c;
+                                let write_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                                    if !crate::worker::clang::is_valid_object_for_target(
+                                        &out.obj_bytes,
+                                        &target_check,
+                                    ) {
+                                        return Err(format!(
+                                            "Tier-1 DTLTO job {idx} output is not a valid object for {target_check}"
+                                        ));
+                                    }
+                                    safe_fs::write_confined_regular_file_atomic(
+                                        &emit_dir_c,
+                                        &out_rel,
+                                        &out.obj_bytes,
+                                        0o644,
+                                    )
+                                    .map_err(|e| {
+                                        format!(
+                                            "Tier-1 DTLTO job {idx} failed atomic write to {}: {e}",
+                                            out_rel.display()
+                                        )
+                                    })?;
+                                    Ok(())
+                                })
+                                .await;
+                                match write_res {
+                                    Ok(Ok(())) => {
+                                        let _ = res_tx_c.send(Ok(()));
+                                    }
+                                    Ok(Err(e)) => {
+                                        let _ = res_tx_c.send(Err(e));
+                                    }
+                                    Err(e) => {
+                                        let _ = res_tx_c.send(Err(format!(
+                                            "Tier-1 DTLTO job {idx} write task panicked: {e}"
+                                        )));
+                                    }
+                                }
+                            }
+                            Err(crate::worker::bwrap::BwrapDtltoError::Cancelled) => {
+                                let _ = res_tx_c
+                                    .send(Err(format!("Tier-1 DTLTO job {idx} cancelled")));
+                            }
+                            Err(crate::worker::bwrap::BwrapDtltoError::OomKilled {
+                                stderr, ..
+                            }) => {
+                                let _ = res_tx_c.send(Err(format!(
+                                    "Tier-1 DTLTO job {idx} OOM killed: {stderr}"
+                                )));
+                            }
+                            Err(crate::worker::bwrap::BwrapDtltoError::Failed(e)) => {
+                                let _ = res_tx_c.send(Err(format!(
+                                    "Tier-1 DTLTO job {idx} failed: {e:#}"
+                                )));
+                            }
+                        }
+                    });
+                }
+            }
+            drop(res_tx);
+
+            let mut first_err: Option<String> = None;
+            {
+                let mut tasks = abort_state.tier1_tasks.lock().await;
+                while let Some(joined) = tasks.join_next().await {
+                    if let Err(e) = joined {
+                        first_err.get_or_insert_with(|| {
+                            format!("Tier-1 DTLTO compile task panicked: {e}")
+                        });
+                    }
+                }
+            }
+            abort_state
+                .tier1_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            while let Some(r) = res_rx.recv().await {
+                if let Err(e) = r {
+                    first_err.get_or_insert(e);
+                }
+            }
+            let dirs: Vec<_> = {
+                let mut guard = abort_state
+                    .stage_dirs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *guard)
+            };
+            if !dirs.is_empty() {
+                let _ = tokio::task::spawn_blocking(move || drop(dirs)).await;
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+        }
+
+        Ok(())
+    }
+    .await;
+
+    match validate_and_materialize {
+        Ok(()) => {
+            send_dtlto_ipc_response(
+                &mut stream,
+                &crate::worker::lld_driver::LldDtltoIpcResponse {
+                    ok: true,
+                    fallback_whole_link: false,
+                    error: String::new(),
+                },
+            )
+            .await;
+        }
+        Err(err) => {
+            let _ = cleanup_dtlto_intermediates_async(
+                &dtlto_dir,
+                &emit_dir,
+                &tracked_emit_intermediates,
+            )
+            .await;
+            send_dtlto_ipc_response(
+                &mut stream,
+                &crate::worker::lld_driver::LldDtltoIpcResponse {
+                    ok: false,
+                    fallback_whole_link: true,
+                    error: err,
+                },
+            )
+            .await;
+        }
+    }
+
+    DtltoConnOutcome::Done {
+        resumed_slots: Some(granted_slots),
+        distribute_handled: true,
     }
 }
 
@@ -2450,6 +3794,13 @@ fn should_filter_worker_env_key(key: &str, is_rustdoc_test: bool) -> bool {
         || (is_rustdoc_test && upper == "RUSTC_BOOTSTRAP")
 }
 
+fn should_strip_dtlto_env_key(key: &str) -> bool {
+    key == crate::worker::lld_driver::ENV_LLD_DTLTO_IPC_SOCKET
+        || key == crate::worker::lld_driver::ENV_LLD_DTLTO_DIR
+        || key == crate::worker::lld_driver::ENV_LLD_DTLTO_HELPER
+        || key == crate::worker::lld_driver::ENV_LLD_DTLTO_FALLBACK_SENTINEL
+}
+
 #[allow(clippy::result_large_err)]
 pub(crate) fn inspect_opened_elf(
     file: &std::fs::File,
@@ -2775,6 +4126,85 @@ impl Executor for LocalProcessExecutor {
                 (None, None, None)
             };
 
+        let dtlto_cfg_armed = if is_linux_ns
+            && ctx.link_mode == LinkMode::ClientVirtualSysroot
+            && sysroot_lld_env.is_some()
+            && crate::action_key::args_have_linker_plugin_lto(&ctx.normalized_args)
+        {
+            ctx.dtlto_config.as_ref()
+        } else {
+            None
+        };
+        let (
+            dtlto_dir_opt,
+            dtlto_sock_path,
+            _dtlto_sock_guard,
+            mut dtlto_listener,
+            tracked_emit_intermediates,
+            dtlto_abort_state,
+        ) = if dtlto_cfg_armed.is_some() {
+            let dtlto_dir = ctx.sandbox.job_dir.join("dtlto");
+            if let Err(e) = std::fs::create_dir_all(&dtlto_dir) {
+                return ExecutionOutcome::ExecutionError(format!(
+                    "failed creating DTLTO stage dir {}: {e}",
+                    dtlto_dir.display()
+                ));
+            }
+            #[cfg(unix)]
+            if let Err(e) =
+                std::fs::set_permissions(&dtlto_dir, std::fs::Permissions::from_mode(0o700))
+            {
+                return ExecutionOutcome::ExecutionError(format!(
+                    "failed setting permissions on DTLTO stage dir {}: {e}",
+                    dtlto_dir.display()
+                ));
+            }
+            let sock_dir = match tempfile::Builder::new().prefix("mr-dt-").tempdir() {
+                Ok(d) => d,
+                Err(e) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed creating DTLTO IPC socket dir: {e}"
+                    ));
+                }
+            };
+            let sock_path = sock_dir.path().join("s");
+            let listener = match tokio::net::UnixListener::bind(&sock_path) {
+                Ok(l) => l,
+                Err(e) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed binding DTLTO IPC socket {}: {e}",
+                        sock_path.display()
+                    ));
+                }
+            };
+            #[cfg(unix)]
+            if let Err(e) =
+                std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+            {
+                return ExecutionOutcome::ExecutionError(format!(
+                    "failed setting permissions on DTLTO IPC socket {}: {e}",
+                    sock_path.display()
+                ));
+            }
+            (
+                Some(dtlto_dir),
+                Some(sock_path),
+                Some(sock_dir),
+                Some(listener),
+                Arc::new(std::sync::Mutex::new(HashSet::new())),
+                Arc::new(DtltoAbortState::default()),
+            )
+        } else {
+            (
+                None,
+                None,
+                None,
+                None,
+                Arc::new(std::sync::Mutex::new(HashSet::new())),
+                Arc::new(DtltoAbortState::default()),
+            )
+        };
+
         let real_manifest_dir_mount =
             crate::action_key::requested_manifest_dir_mount_from_env(&ctx.normalized_env);
         let real_out_dir_mount =
@@ -2854,6 +4284,8 @@ impl Executor for LocalProcessExecutor {
         let mut lld_boost_handled = false;
         let mut lld_boost_accepts: usize = 0;
         let mut lld_swap_handled = false;
+        let mut dtlto_accepts: usize = 0;
+        let mut dtlto_distribute_handled = false;
         let mut attempt = 0u8;
 
         let (stdout, stderr, mut bc_driver, pipelined_uploaded_digests) = 'attempt_loop: loop {
@@ -3047,6 +4479,7 @@ impl Executor for LocalProcessExecutor {
                     .filter(|e| {
                         e.key != crate::worker::lld_driver::ENV_LLD_THREADS
                             && e.key != crate::worker::lld_driver::ENV_LLD_BOOST_IPC_SOCKET
+                            && !should_strip_dtlto_env_key(&e.key)
                             && (!is_darwin_sysroot || e.key != "SDKROOT")
                             && !should_filter_worker_env_key(&e.key, is_rustdoc_test)
                     })
@@ -3105,6 +4538,24 @@ impl Executor for LocalProcessExecutor {
                         format!("{CANONICAL_PREFIX}/lld_boost.sock"),
                     ));
                 }
+                if dtlto_dir_opt.is_some() && dtlto_sock_path.is_some() {
+                    env_vars.push((
+                        crate::worker::lld_driver::ENV_LLD_DTLTO_IPC_SOCKET.to_string(),
+                        format!("{CANONICAL_PREFIX}/dtlto.sock"),
+                    ));
+                    env_vars.push((
+                        crate::worker::lld_driver::ENV_LLD_DTLTO_DIR.to_string(),
+                        crate::dtlto_validate::DTLTO_CANONICAL_DIR.to_string(),
+                    ));
+                    env_vars.push((
+                        crate::worker::lld_driver::ENV_LLD_DTLTO_HELPER.to_string(),
+                        format!("{CANONICAL_PREFIX}/bin/shardc"),
+                    ));
+                    env_vars.push((
+                        crate::worker::lld_driver::ENV_LLD_DTLTO_FALLBACK_SENTINEL.to_string(),
+                        format!("{CANONICAL_PREFIX}/ctl/dtlto_fallback"),
+                    ));
+                }
                 let in_sandbox_cwd = if canonical_ws_rel_dir.is_some() {
                     format!("{CANONICAL_PREFIX}/ws")
                 } else {
@@ -3126,8 +4577,8 @@ impl Executor for LocalProcessExecutor {
                     bc_objs_host_dir: bc_obj_dir_opt.as_deref(),
                     bc_lld_sock_host_path: bc_lld_sock_path.as_deref(),
                     lld_boost_sock_host_path: lld_boost_sock_path.as_deref(),
-                    dtlto_host_dir: None,
-                    dtlto_sock_host_path: None,
+                    dtlto_host_dir: dtlto_dir_opt.as_deref(),
+                    dtlto_sock_host_path: dtlto_sock_path.as_deref(),
                     mount_emit_dir: ctx.rustdoc_test.is_none(),
                     doctest_capture_host_exe: ctx
                         .rustdoc_test
@@ -3175,6 +4626,7 @@ impl Executor for LocalProcessExecutor {
                 for env in &ctx.normalized_env {
                     if (is_darwin_sysroot && env.key == "SDKROOT")
                         || should_filter_worker_env_key(&env.key, is_rustdoc_test)
+                        || should_strip_dtlto_env_key(&env.key)
                     {
                         continue;
                     }
@@ -3213,7 +4665,11 @@ impl Executor for LocalProcessExecutor {
                     .env_remove("CARGO_MAKEFLAGS")
                     .env_remove("CARGO")
                     .env_remove(crate::worker::lld_driver::ENV_LLD_THREADS)
-                    .env_remove(crate::worker::lld_driver::ENV_LLD_BOOST_IPC_SOCKET);
+                    .env_remove(crate::worker::lld_driver::ENV_LLD_BOOST_IPC_SOCKET)
+                    .env_remove(crate::worker::lld_driver::ENV_LLD_DTLTO_IPC_SOCKET)
+                    .env_remove(crate::worker::lld_driver::ENV_LLD_DTLTO_DIR)
+                    .env_remove(crate::worker::lld_driver::ENV_LLD_DTLTO_HELPER)
+                    .env_remove(crate::worker::lld_driver::ENV_LLD_DTLTO_FALLBACK_SENTINEL);
                 if non_ns_ws_manifest_staged
                     && let Some(exe) = self.helper_exe.as_deref()
                 {
@@ -4017,15 +5473,38 @@ impl Executor for LocalProcessExecutor {
                 3
             };
             let mut reclaim_tracker = SlotReclaimTracker::new(required_stable_ticks);
+            let mut dtlto_conn_fut: Option<
+                std::pin::Pin<Box<dyn std::future::Future<Output = DtltoConnOutcome> + Send + '_>>,
+            > = None;
 
             loop {
                 tokio::select! {
                     biased;
                     _ = &mut cancel_fut => {
+                        drop(dtlto_conn_fut.take());
+                        if let Some(dtlto_cfg) = dtlto_cfg_armed {
+                            cleanup_dtlto_abort_state(
+                                &dtlto_abort_state,
+                                &dtlto_cfg.bridge,
+                                &ctx.job_id,
+                                "job cancelled",
+                            )
+                            .await;
+                        }
                         kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
                         return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
                     }
                     _ = &mut sleep => {
+                        drop(dtlto_conn_fut.take());
+                        if let Some(dtlto_cfg) = dtlto_cfg_armed {
+                            cleanup_dtlto_abort_state(
+                                &dtlto_abort_state,
+                                &dtlto_cfg.bridge,
+                                &ctx.job_id,
+                                "job timed out",
+                            )
+                            .await;
+                        }
                         kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
                         return ExecutionOutcome::ExecutionError(format!(
                             "job {} timed out after {:?}",
@@ -4033,9 +5512,21 @@ impl Executor for LocalProcessExecutor {
                         ));
                     }
                     res = child.wait() => {
+                        pg_guard.disarm_process();
+                        let had_inflight_dtlto = dtlto_conn_fut.take().is_some();
+                        if had_inflight_dtlto
+                            && let Some(dtlto_cfg) = dtlto_cfg_armed
+                        {
+                            cleanup_dtlto_abort_state(
+                                &dtlto_abort_state,
+                                &dtlto_cfg.bridge,
+                                &ctx.job_id,
+                                "rustc exited prematurely during DTLTO IPC",
+                            )
+                            .await;
+                        }
                         match res {
                             Ok(status) => {
-                                pg_guard.disarm_process();
                                 break status;
                             }
                             Err(e) => {
@@ -4043,6 +5534,67 @@ impl Executor for LocalProcessExecutor {
                                     "failed waiting on child process: {e}"
                                 ));
                             }
+                        }
+                    }
+                    outcome = async { dtlto_conn_fut.as_mut().expect("checked").await }, if dtlto_conn_fut.is_some() => {
+                        dtlto_conn_fut = None;
+                        match outcome {
+                            DtltoConnOutcome::Done {
+                                resumed_slots,
+                                distribute_handled,
+                            } => {
+                                if distribute_handled {
+                                    dtlto_distribute_handled = true;
+                                }
+                                if let Some(slots) = resumed_slots {
+                                    current_held_slots = slots;
+                                    last_cgroup_slots = slots;
+                                }
+                            }
+                            DtltoConnOutcome::Fatal(exec_err) => {
+                                if let Some(dtlto_cfg) = dtlto_cfg_armed {
+                                    cleanup_dtlto_abort_state(
+                                        &dtlto_abort_state,
+                                        &dtlto_cfg.bridge,
+                                        &ctx.job_id,
+                                        "DTLTO fatal abort",
+                                    )
+                                    .await;
+                                }
+                                kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                return exec_err;
+                            }
+                        }
+                    }
+                    dtlto_accept_res = async { dtlto_listener.as_ref().expect("checked").accept().await }, if dtlto_listener.is_some() && dtlto_conn_fut.is_none() => {
+                        dtlto_accepts = dtlto_accepts.saturating_add(1);
+                        if dtlto_accepts >= MAX_DTLTO_IPC_ACCEPTS_PER_JOB || dtlto_accept_res.is_err() {
+                            let _ = dtlto_listener.take();
+                        }
+                        if let Ok((stream, _)) = dtlto_accept_res
+                            && let Some(dtlto_cfg) = dtlto_cfg_armed
+                            && let Some(ref dtlto_dir) = dtlto_dir_opt
+                        {
+                            let remaining_timeout = sleep
+                                .as_ref()
+                                .deadline()
+                                .saturating_duration_since(tokio::time::Instant::now())
+                                .max(Duration::from_secs(1));
+                            dtlto_conn_fut = Some(Box::pin(handle_dtlto_ipc_connection(
+                                stream,
+                                ctx.job_id.clone(),
+                                ctx.sandbox.emit_dir.clone(),
+                                dtlto_dir.clone(),
+                                dtlto_cfg.clone(),
+                                self.sandbox_mode.clone(),
+                                ctx.min_memory_bytes,
+                                remaining_timeout,
+                                ctx.slot_control_tx.clone(),
+                                cgroup_guard.as_ref(),
+                                Arc::clone(&tracked_emit_intermediates),
+                                Arc::clone(&dtlto_abort_state),
+                                dtlto_distribute_handled,
+                            )));
                         }
                     }
                     _ = reclaim_interval.tick(), if reclaim_enabled && !lld_boost_handled => {
@@ -4094,13 +5646,17 @@ impl Executor for LocalProcessExecutor {
                             }
                         }
                     }
-                    boost_accept_res = async { lld_boost_listener.as_ref().expect("checked").accept().await }, if lld_boost_listener.is_some() => {
+                    boost_accept_res = async { lld_boost_listener.as_ref().expect("checked").accept().await }, if lld_boost_listener.is_some() && dtlto_conn_fut.is_none() => {
                         lld_boost_handled = true;
                         lld_boost_accepts = lld_boost_accepts.saturating_add(1);
-                        if ctx.rustdoc_test.is_none()
-                            || lld_boost_accepts >= 1024
-                            || boost_accept_res.is_err()
-                        {
+                        let max_boost_accepts = if ctx.rustdoc_test.is_some() {
+                            1024
+                        } else if dtlto_cfg_armed.is_some() {
+                            2
+                        } else {
+                            1
+                        };
+                        if lld_boost_accepts >= max_boost_accepts || boost_accept_res.is_err() {
                             let _ = lld_boost_listener.take();
                         }
                         if let Ok((stream, _)) = boost_accept_res {
@@ -4789,6 +6345,19 @@ impl Executor for LocalProcessExecutor {
             }
         }
 
+        if let Some(ref dtlto_dir) = dtlto_dir_opt
+            && let Err(msg) = cleanup_dtlto_intermediates_async(
+                dtlto_dir,
+                &ctx.sandbox.emit_dir,
+                &tracked_emit_intermediates,
+            )
+            .await
+        {
+            return ExecutionOutcome::ExecutionError(format!(
+                "failed cleaning DTLTO intermediates: {msg}"
+            ));
+        }
+
         let emitted = match collect_emit_dir_entries(
             &ctx.sandbox.emit_dir,
             MAX_EMIT_DIR_FILES,
@@ -5335,6 +6904,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -5438,6 +7008,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -5513,6 +7084,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -5589,6 +7161,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -5742,6 +7315,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -5827,6 +7401,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -5891,6 +7466,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -6028,6 +7604,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -6141,6 +7718,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -6266,6 +7844,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -6321,6 +7900,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -6377,6 +7957,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -6443,6 +8024,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -6608,6 +8190,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -6702,6 +8285,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -6862,6 +8446,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -6938,6 +8523,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -6989,6 +8575,7 @@ mod tests {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -7178,6 +8765,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -7297,6 +8885,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -7381,6 +8970,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -7421,6 +9011,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -7617,6 +9208,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -7686,6 +9278,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -7806,6 +9399,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                             parallel_frontend_threads: 0,
                             cpu_slots: 1,
                             min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                             slot_control_tx: None,
                             rustdoc_test: None,
@@ -7972,6 +9566,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -8093,6 +9688,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -8161,6 +9757,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -8279,6 +9876,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -8335,6 +9933,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -8582,6 +10181,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -8773,6 +10373,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 4,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -8838,6 +10439,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 4,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -8880,6 +10482,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -8935,6 +10538,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 4,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -9168,6 +10772,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -9221,6 +10826,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -9425,6 +11031,7 @@ sleep 1.5
                         parallel_frontend_threads: 0,
                         cpu_slots: 4,
                         min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                         slot_control_tx: Some(slot_tx),
                         rustdoc_test: None,
@@ -9798,6 +11405,7 @@ fn main() {
                         parallel_frontend_threads: 0,
                         cpu_slots: 4,
                         min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                         slot_control_tx: Some(slot_tx),
                         rustdoc_test: None,
@@ -9832,6 +11440,12 @@ fn main() {
                     );
                     let _ = reply_tx.send(4);
                     boost_granted = true;
+                }
+                SlotControlMsg::ParkDtlto { reply_tx } => {
+                    let _ = reply_tx.send(false);
+                }
+                SlotControlMsg::ResumeDtlto { reply_tx, .. } => {
+                    let _ = reply_tx.send(0);
                 }
             }
         }
@@ -9935,6 +11549,7 @@ fn main() {
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -10070,6 +11685,7 @@ print("FORK_CONTAINED")
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -10326,6 +11942,7 @@ print("FORK_CONTAINED")
                         parallel_frontend_threads: 0,
                         cpu_slots: 1,
                         min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                         slot_control_tx: None,
                         rustdoc_test: None,
@@ -10918,6 +12535,7 @@ lld-link: error: could not open '.lib': No such file or directory\n\
                             parallel_frontend_threads: 0,
                             cpu_slots: 1,
                             min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                             slot_control_tx: None,
                             rustdoc_test: None,
@@ -11380,6 +12998,7 @@ lld-link: error: could not open '.lib': No such file or directory\n\
                             parallel_frontend_threads: 0,
                             cpu_slots: 1,
                             min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                             slot_control_tx: None,
                             rustdoc_test: None,
@@ -11571,6 +13190,7 @@ echo "running 1 test from $PWD/lib.rs"
                     parallel_frontend_threads: 4,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: Some(RustdocTestExecConfig {
@@ -11668,6 +13288,7 @@ echo "running 1 test from $PWD/lib.rs"
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -11763,6 +13384,7 @@ done
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: Some(RustdocTestExecConfig {
@@ -11835,6 +13457,7 @@ done
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: Some(RustdocTestExecConfig {
@@ -11889,6 +13512,7 @@ done
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: Some(RustdocTestExecConfig {
@@ -11948,6 +13572,7 @@ done
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: Some(RustdocTestExecConfig {
@@ -12095,6 +13720,7 @@ done
                             parallel_frontend_threads: 0,
                             cpu_slots: 1,
                             min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                             slot_control_tx: None,
                             rustdoc_test: Some(RustdocTestExecConfig {
@@ -12323,6 +13949,7 @@ done
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
                     min_memory_bytes: 0,
+                    dtlto_config: None,
                     real_ws_manifest_root: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
@@ -12341,5 +13968,469 @@ done
             ),
             "expected LinkFallback for out-of-sysroot lld, got {outcome:?}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dtlto_dist_file_validation_confinement_and_emit_dir_cleanup() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as TokioBufReader};
+
+        struct MockDtltoBridge {
+            compile_locally: bool,
+            submitted: std::sync::Mutex<Vec<crate::proto::ThinLtoBatchSubmit>>,
+            cancelled: std::sync::Mutex<Vec<(String, String, String)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl DtltoHostBridge for MockDtltoBridge {
+            async fn submit_and_upload_missing(
+                &self,
+                submit: crate::proto::ThinLtoBatchSubmit,
+                _digest_to_host_file: HashMap<String, ConfinedHostFile>,
+            ) -> Result<(), String> {
+                self.submitted.lock().unwrap().push(submit);
+                Ok(())
+            }
+
+            async fn run_batch_and_collect_results(
+                &self,
+                batch_id: &str,
+                parent_job_id: &str,
+                job_count: usize,
+            ) -> Result<DtltoBatchExecutionOutcome, String> {
+                let mut results = Vec::with_capacity(job_count);
+                for idx in 0..job_count {
+                    results.push(crate::proto::ThinLtoJobResult {
+                        batch_id: batch_id.to_string(),
+                        parent_job_id: parent_job_id.to_string(),
+                        job_index: idx as u32,
+                        compile_locally: self.compile_locally,
+                        obj_digest: String::new(),
+                        obj_raw_size: 0,
+                        obj_zstd_inline: Vec::new(),
+                        error: String::new(),
+                        from_cache: false,
+                    });
+                }
+                Ok(DtltoBatchExecutionOutcome { results })
+            }
+
+            async fn download_output_object(
+                &self,
+                _digest: &str,
+                _expected_raw_size: u64,
+            ) -> Result<Vec<u8>, String> {
+                Err("not expected in local fallback test".to_string())
+            }
+
+            async fn cancel_batch(&self, batch_id: &str, parent_job_id: &str, reason: &str) {
+                self.cancelled.lock().unwrap().push((
+                    batch_id.to_string(),
+                    parent_job_id.to_string(),
+                    reason.to_string(),
+                ));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let dtlto_dir = dir.path().join("dtlto");
+        let emit_dir = dir.path().join("emit");
+        let work_dir = dir.path().join("work");
+        std::fs::create_dir_all(dtlto_dir.join("native")).unwrap();
+        std::fs::create_dir_all(&emit_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let primary_bytes = b"BC\xc0\xdeprimary";
+        let imp_bytes = b"BC\xc0\xdeimport";
+        let idx_bytes = b"thinlto-index-payload";
+        let primary_digest = blake3::hash(primary_bytes).to_hex().to_string();
+        let imp_digest = blake3::hash(imp_bytes).to_hex().to_string();
+        let idx_digest = blake3::hash(idx_bytes).to_hex().to_string();
+
+        let primary_name = format!("{primary_digest}.bc");
+        let imp_name = format!("{imp_digest}.bc");
+        std::fs::write(dtlto_dir.join(&primary_name), primary_bytes).unwrap();
+        std::fs::write(dtlto_dir.join(&imp_name), imp_bytes).unwrap();
+        std::fs::write(dtlto_dir.join("native/0_0_abc.o"), b"native").unwrap();
+        std::fs::write(emit_dir.join("bin.0.thinlto.bc"), idx_bytes).unwrap();
+        std::fs::write(emit_dir.join("bin.0.thinlto.bc.imports"), b"").unwrap();
+        std::fs::write(emit_dir.join("final_bin"), b"keep-me").unwrap();
+
+        let valid_json = serde_json::json!({
+            "common": {
+                "args": [
+                    crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER,
+                    "-c",
+                    "--target=x86_64-unknown-linux-gnu",
+                    "-O2",
+                    "-fPIC"
+                ],
+                "inputs": []
+            },
+            "jobs": [{
+                "args": [
+                    format!("/__shardc__/dtlto/{primary_name}"),
+                    "-fthinlto-index=/__shardc__/emit/bin.0.thinlto.bc",
+                    "-o",
+                    "/__shardc__/emit/bin.0.native.o"
+                ],
+                "inputs": [
+                    format!("/__shardc__/dtlto/{primary_name}"),
+                    "/__shardc__/emit/bin.0.thinlto.bc",
+                    format!("/__shardc__/dtlto/{imp_name}")
+                ],
+                "outputs": ["/__shardc__/emit/bin.0.native.o"]
+            }]
+        });
+        let dist_path = emit_dir.join("bin.dist-file.json");
+        std::fs::write(&dist_path, serde_json::to_vec(&valid_json).unwrap()).unwrap();
+
+        // 1. Valid dist-file.json parsing & flag stripping.
+        let tracked = std::sync::Mutex::new(HashSet::new());
+        let parsed = parse_and_validate_dist_file(
+            "/__shardc__/emit/bin.dist-file.json",
+            &emit_dir,
+            &dtlto_dir,
+            "x86_64-unknown-linux-gnu",
+            22,
+            "job-1",
+            &tracked,
+        )
+        .expect("valid dist-file.json must parse");
+        assert_eq!(
+            parsed.validated_common_args,
+            vec!["--target=x86_64-unknown-linux-gnu", "-O2", "-fPIC"]
+        );
+        assert_eq!(parsed.submit.jobs.len(), 1);
+        assert_eq!(parsed.submit.jobs[0].primary_bc_name, primary_name);
+        assert_eq!(
+            parsed.submit.jobs[0].index_bc_name,
+            format!("{idx_digest}.thinlto.bc")
+        );
+        assert_eq!(parsed.submit.jobs[0].imports[0].name, imp_name);
+        assert_eq!(parsed.digest_to_host_file.len(), 3);
+        {
+            let t = tracked.lock().unwrap();
+            assert!(t.contains(Path::new("bin.dist-file.json")));
+            assert!(t.contains(Path::new("bin.0.thinlto.bc")));
+            assert!(t.contains(Path::new("bin.0.thinlto.bc.imports")));
+            assert!(t.contains(Path::new("bin.0.native.o")));
+        }
+
+        // 2. Reject non-single-component or emit-rooted primary/imports.
+        std::fs::create_dir_all(dtlto_dir.join("sub")).unwrap();
+        std::fs::write(dtlto_dir.join("sub/nested.bc"), primary_bytes).unwrap();
+        std::fs::write(emit_dir.join("bad_imp.bc"), imp_bytes).unwrap();
+        for bad_json in [
+            serde_json::json!({
+                "common": { "args": [crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER, "-c", "-O2"], "inputs": [] },
+                "jobs": [{
+                    "args": ["/__shardc__/dtlto/sub/nested.bc", "-fthinlto-index=/__shardc__/emit/bin.0.thinlto.bc", "-o/__shardc__/emit/bin.0.native.o"],
+                    "inputs": ["/__shardc__/dtlto/sub/nested.bc", "/__shardc__/emit/bin.0.thinlto.bc"],
+                    "outputs": ["/__shardc__/emit/bin.0.native.o"]
+                }]
+            }),
+            serde_json::json!({
+                "common": { "args": [crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER, "-c", "-O2"], "inputs": [] },
+                "jobs": [{
+                    "args": [format!("/__shardc__/dtlto/{primary_name}"), "-fthinlto-index=/__shardc__/emit/bin.0.thinlto.bc", "-o", "/__shardc__/emit/bin.0.native.o"],
+                    "inputs": [format!("/__shardc__/dtlto/{primary_name}"), "/__shardc__/emit/bin.0.thinlto.bc", "/__shardc__/emit/bad_imp.bc"],
+                    "outputs": ["/__shardc__/emit/bin.0.native.o"]
+                }]
+            }),
+            // 3. Reject unexpected job.args tokens.
+            serde_json::json!({
+                "common": { "args": [crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER, "-c", "-O2"], "inputs": [] },
+                "jobs": [{
+                    "args": [format!("/__shardc__/dtlto/{primary_name}"), "-Xclang", "-fthinlto-index=/__shardc__/emit/bin.0.thinlto.bc", "-o", "/__shardc__/emit/bin.0.native.o"],
+                    "inputs": [format!("/__shardc__/dtlto/{primary_name}"), "/__shardc__/emit/bin.0.thinlto.bc"],
+                    "outputs": ["/__shardc__/emit/bin.0.native.o"]
+                }]
+            }),
+        ] {
+            let bad_path = emit_dir.join("bad.dist-file.json");
+            std::fs::write(&bad_path, serde_json::to_vec(&bad_json).unwrap()).unwrap();
+            assert!(
+                parse_and_validate_dist_file(
+                    "/__shardc__/emit/bad.dist-file.json",
+                    &emit_dir,
+                    &dtlto_dir,
+                    "x86_64-unknown-linux-gnu",
+                    22,
+                    "job-1",
+                    &tracked,
+                )
+                .is_err()
+            );
+        }
+
+        // 4. Reject symlink replacement on ConfinedHostFile.
+        let outside_file = dir.path().join("outside.bc");
+        std::fs::write(&outside_file, b"outside").unwrap();
+        let sym_name = "sym.bc";
+        symlink(&outside_file, dtlto_dir.join(sym_name)).unwrap();
+        let sym_json = serde_json::json!({
+            "common": { "args": [crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER, "-c", "-O2"], "inputs": [] },
+            "jobs": [{
+                "args": [format!("/__shardc__/dtlto/{sym_name}"), "-fthinlto-index=/__shardc__/emit/bin.0.thinlto.bc", "-o", "/__shardc__/emit/bin.0.native.o"],
+                "inputs": [format!("/__shardc__/dtlto/{sym_name}"), "/__shardc__/emit/bin.0.thinlto.bc"],
+                "outputs": ["/__shardc__/emit/bin.0.native.o"]
+            }]
+        });
+        std::fs::write(emit_dir.join("sym.dist-file.json"), serde_json::to_vec(&sym_json).unwrap()).unwrap();
+        assert!(
+            parse_and_validate_dist_file(
+                "/__shardc__/emit/sym.dist-file.json",
+                &emit_dir,
+                &dtlto_dir,
+                "x86_64-unknown-linux-gnu",
+                22,
+                "job-1",
+                &tracked,
+            )
+            .is_err()
+        );
+        let _ = std::fs::remove_file(dtlto_dir.join(sym_name));
+
+        // 5. Reject >cap sparse input.
+        let sparse_name = "sparse.bc";
+        {
+            let f = std::fs::File::create(dtlto_dir.join(sparse_name)).unwrap();
+            f.set_len(crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES + 1)
+                .unwrap();
+        }
+        let sparse_json = serde_json::json!({
+            "common": { "args": [crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER, "-c", "-O2"], "inputs": [] },
+            "jobs": [{
+                "args": [format!("/__shardc__/dtlto/{sparse_name}"), "-fthinlto-index=/__shardc__/emit/bin.0.thinlto.bc", "-o", "/__shardc__/emit/bin.0.native.o"],
+                "inputs": [format!("/__shardc__/dtlto/{sparse_name}"), "/__shardc__/emit/bin.0.thinlto.bc"],
+                "outputs": ["/__shardc__/emit/bin.0.native.o"]
+            }]
+        });
+        std::fs::write(emit_dir.join("sparse.dist-file.json"), serde_json::to_vec(&sparse_json).unwrap()).unwrap();
+        assert!(
+            parse_and_validate_dist_file(
+                "/__shardc__/emit/sparse.dist-file.json",
+                &emit_dir,
+                &dtlto_dir,
+                "x86_64-unknown-linux-gnu",
+                22,
+                "job-1",
+                &tracked,
+            )
+            .is_err()
+        );
+        let _ = std::fs::remove_file(dtlto_dir.join(sparse_name));
+
+        // 6. ParkDtlto == false fails closed, calls cancel_batch, cleans intermediates, and returns fallback_whole_link = true.
+        let bridge_park_reject = Arc::new(MockDtltoBridge {
+            compile_locally: false,
+            submitted: std::sync::Mutex::new(Vec::new()),
+            cancelled: std::sync::Mutex::new(Vec::new()),
+        });
+        let (slot_tx_rej, mut slot_rx_rej) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(msg) = slot_rx_rej.recv().await {
+                if let SlotControlMsg::ParkDtlto { reply_tx } = msg {
+                    let _ = reply_tx.send(false);
+                }
+            }
+        });
+        let (mut client_stream, server_stream) = tokio::net::UnixStream::pair().unwrap();
+        let tracked_arc = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let abort_state = Arc::new(DtltoAbortState::default());
+        let leader_cfg_rej = DtltoLinkLeaderConfig {
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            bridge: bridge_park_reject.clone(),
+            local_clang_bin: None,
+            work_dir: work_dir.clone(),
+        };
+        let srv_fut = handle_dtlto_ipc_connection(
+            server_stream,
+            "job-park-rej".to_string(),
+            emit_dir.clone(),
+            dtlto_dir.clone(),
+            leader_cfg_rej,
+            WorkerSandboxMode::None,
+            0,
+            Duration::from_secs(10),
+            Some(slot_tx_rej),
+            None,
+            Arc::clone(&tracked_arc),
+            Arc::clone(&abort_state),
+            false,
+        );
+        let cli_fut = async move {
+            let req = serde_json::to_string(&crate::worker::lld_driver::LldDtltoIpcRequest::Distribute {
+                dist_file_path: "/__shardc__/emit/bin.dist-file.json".to_string(),
+            })
+            .unwrap();
+            client_stream
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .unwrap();
+            client_stream.flush().await.unwrap();
+            let mut reader = TokioBufReader::new(client_stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            serde_json::from_str::<crate::worker::lld_driver::LldDtltoIpcResponse>(line.trim()).unwrap()
+        };
+        let (_, resp_rej) = tokio::join!(srv_fut, cli_fut);
+        assert!(!resp_rej.ok);
+        assert!(resp_rej.fallback_whole_link);
+        assert_eq!(bridge_park_reject.cancelled.lock().unwrap().len(), 1);
+        assert!(dtlto_dir.is_dir(), "dtlto mountpoint must remain intact");
+        assert!(
+            std::fs::read_dir(&dtlto_dir).unwrap().next().is_none(),
+            "dtlto children must be cleaned on park-rejected fallback"
+        );
+        assert!(!emit_dir.join("bin.dist-file.json").exists());
+        assert!(!emit_dir.join("bin.0.thinlto.bc").exists());
+        assert!(!emit_dir.join("bin.0.thinlto.bc.imports").exists());
+        assert!(emit_dir.join("final_bin").is_file());
+
+        // 7. Tier-1 local fallback via fake bwrap + fake clang + atomic .native.o + cleanup.
+        std::fs::write(dtlto_dir.join(&primary_name), primary_bytes).unwrap();
+        std::fs::write(dtlto_dir.join(&imp_name), imp_bytes).unwrap();
+        std::fs::create_dir_all(dtlto_dir.join("native")).unwrap();
+        std::fs::write(dtlto_dir.join("native/0_0_abc.o"), b"native").unwrap();
+        std::fs::write(emit_dir.join("bin.0.thinlto.bc"), idx_bytes).unwrap();
+        std::fs::write(emit_dir.join("bin.0.thinlto.bc.imports"), b"").unwrap();
+        std::fs::write(&dist_path, serde_json::to_vec(&valid_json).unwrap()).unwrap();
+
+        let fake_clang = dir.path().join("clang-22");
+        std::fs::write(&fake_clang, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_clang, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_bwrap = dir.path().join("fake_bwrap.sh");
+        std::fs::write(
+            &fake_bwrap,
+            r#"#!/bin/sh
+OUT_DIR=""
+STAGE_DIR=""
+PREV=""
+PREV2=""
+for arg in "$@"; do
+  if [ "$PREV2" = "--bind" ] && [ "$arg" = "/__shardc__/emit" ]; then
+    OUT_DIR="$PREV"
+  fi
+  if [ "$PREV2" = "--ro-bind" ] && [ "$arg" = "/__shardc__/dtlto" ]; then
+    STAGE_DIR="$PREV"
+  fi
+  PREV2="$PREV"
+  PREV="$arg"
+done
+[ -n "$OUT_DIR" ] && [ -n "$STAGE_DIR" ] || exit 2
+/usr/bin/python3 -c '
+import sys
+out_dir = sys.argv[1]
+buf = bytearray(64)
+buf[0:4] = b"\x7fELF"
+buf[4] = 2
+buf[5] = 1
+buf[6] = 1
+buf[16:18] = (1).to_bytes(2, "little")
+buf[18:20] = (62).to_bytes(2, "little")
+buf[20:24] = (1).to_bytes(4, "little")
+with open(out_dir + "/output.o", "wb") as f:
+    f.write(buf)
+' "$OUT_DIR"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bridge_tier1 = Arc::new(MockDtltoBridge {
+            compile_locally: true,
+            submitted: std::sync::Mutex::new(Vec::new()),
+            cancelled: std::sync::Mutex::new(Vec::new()),
+        });
+        let (slot_tx_ok, mut slot_rx_ok) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(msg) = slot_rx_ok.recv().await {
+                match msg {
+                    SlotControlMsg::ParkDtlto { reply_tx } => {
+                        let _ = reply_tx.send(true);
+                    }
+                    SlotControlMsg::ResumeDtlto { reply_tx, .. } => {
+                        let _ = reply_tx.send(2);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let (mut client_stream2, server_stream2) = tokio::net::UnixStream::pair().unwrap();
+        let tracked_arc2 = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let abort_state2 = Arc::new(DtltoAbortState::default());
+        let leader_cfg_tier1 = DtltoLinkLeaderConfig {
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            bridge: bridge_tier1.clone(),
+            local_clang_bin: Some(fake_clang),
+            work_dir: work_dir.clone(),
+        };
+        let srv_fut2 = handle_dtlto_ipc_connection(
+            server_stream2,
+            "job-tier1".to_string(),
+            emit_dir.clone(),
+            dtlto_dir.clone(),
+            leader_cfg_tier1,
+            WorkerSandboxMode::LinuxNs {
+                bwrap_bin: fake_bwrap,
+                max_job_fsize_bytes: 0,
+                helper_exe: None,
+                cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+                seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+            },
+            0,
+            Duration::from_secs(10),
+            Some(slot_tx_ok),
+            None,
+            Arc::clone(&tracked_arc2),
+            Arc::clone(&abort_state2),
+            false,
+        );
+        let cli_fut2 = async move {
+            let req = serde_json::to_string(&crate::worker::lld_driver::LldDtltoIpcRequest::Distribute {
+                dist_file_path: "/__shardc__/emit/bin.dist-file.json".to_string(),
+            })
+            .unwrap();
+            client_stream2
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .unwrap();
+            client_stream2.flush().await.unwrap();
+            let mut reader = TokioBufReader::new(client_stream2);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            serde_json::from_str::<crate::worker::lld_driver::LldDtltoIpcResponse>(line.trim()).unwrap()
+        };
+        let (conn_out2, resp_tier1) = tokio::join!(srv_fut2, cli_fut2);
+        assert!(resp_tier1.ok, "Tier-1 fallback failed: {}", resp_tier1.error);
+        assert!(matches!(
+            conn_out2,
+            DtltoConnOutcome::Done {
+                resumed_slots: Some(2),
+                distribute_handled: true
+            }
+        ));
+        let native_o_bytes = std::fs::read(emit_dir.join("bin.0.native.o")).unwrap();
+        assert!(crate::worker::clang::is_valid_object_for_target(
+            &native_o_bytes,
+            "x86_64-unknown-linux-gnu"
+        ));
+
+        // 8. cleanup_dtlto_intermediates removes <job_dir>/dtlto/native/ + emit_dir intermediates while keeping <job_dir>/dtlto intact.
+        cleanup_dtlto_intermediates(&dtlto_dir, &emit_dir, &tracked_arc2)
+            .expect("cleanup_dtlto_intermediates must succeed");
+        assert!(dtlto_dir.is_dir(), "dtlto mountpoint must stay intact");
+        assert!(std::fs::read_dir(&dtlto_dir).unwrap().next().is_none());
+        assert!(!emit_dir.join("bin.dist-file.json").exists());
+        assert!(!emit_dir.join("bin.0.thinlto.bc").exists());
+        assert!(!emit_dir.join("bin.0.thinlto.bc.imports").exists());
+        assert!(!emit_dir.join("bin.0.native.o").exists());
+        assert!(emit_dir.join("final_bin").is_file());
     }
 }

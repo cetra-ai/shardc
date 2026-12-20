@@ -611,6 +611,7 @@ impl LegacyWorkerHandle {
                                                     cpu_slots: 1,
                                                     slot_control_tx: None,
                                                     rustdoc_test: None,
+                                                    dtlto_config: None,
                                                     min_memory_bytes: 0,
                                                     real_ws_manifest_root: None,
                                                 },
