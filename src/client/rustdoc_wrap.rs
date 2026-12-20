@@ -10,8 +10,8 @@ use anyhow::Context;
 use tempfile::NamedTempFile;
 
 use crate::client::classify::{
-    ClassifiedRemote, CrateTimeKind, DirectExtern, RemoteLinkKind, SearchDir,
-    TargetLinkArgValidator, apply_remote_link_codegen_action, check_codegen_value,
+    ClassifiedRemote, CrateTimeKind, DirectExtern, LinuxLinkArgNormalizer, RemoteLinkKind,
+    SearchDir, TargetLinkArgValidator, apply_remote_link_codegen_action, check_codegen_value,
     expand_response_files, intern_search_dir, lexical_normalize, maybe_update_debuginfo,
     maybe_update_opt_level, maybe_update_split_debuginfo, push_remap_for_root,
     strip_indices_and_remap, take_eq_or_next,
@@ -339,6 +339,7 @@ pub(crate) fn classify_rustdoc_test_args(
         false,
         None,
         false,
+        false,
     ) {
         return RustdocClassification::LocalOnly(reason);
     }
@@ -346,6 +347,7 @@ pub(crate) fn classify_rustdoc_test_args(
     let is_darwin = crate::toolchain::is_darwin_target(effective_target);
     let mut darwin_link_arg_validator =
         crate::coordinator::validate::DarwinLinkArgValidator::default();
+    let mut linux_link_arg_normalizer = LinuxLinkArgNormalizer::new(None);
     let mut external_framework_search_dirs: Vec<PathBuf> = Vec::new();
 
     // Pass 2: validate and normalize rustdoc --test args.
@@ -757,7 +759,7 @@ pub(crate) fn classify_rustdoc_test_args(
                 if is_darwin {
                     TargetLinkArgValidator::Darwin(&mut darwin_link_arg_validator)
                 } else {
-                    TargetLinkArgValidator::Default
+                    TargetLinkArgValidator::Linux(&mut linux_link_arg_normalizer)
                 },
                 false,
             );
@@ -956,6 +958,10 @@ pub(crate) fn classify_rustdoc_test_args(
         None,
     );
 
+    if !is_darwin && linux_link_arg_normalizer.finish().is_err() {
+        local_only!("unsupported codegen flag");
+    }
+
     if is_darwin {
         if darwin_link_arg_validator.finish().is_err() {
             local_only!("unsupported codegen flag");
@@ -1014,6 +1020,7 @@ pub(crate) fn classify_rustdoc_test_args(
         requires_external_native_linking,
         has_user_src_remap,
         debuginfo_enabled,
+        linker_plugin_lto: false,
         extra_filename: None,
         normalized_args,
     };
@@ -1861,6 +1868,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         external_framework_search_dirs: &remote.external_framework_search_dirs,
         in_target_native_dirs: &in_target_native_dirs,
         needs_external_sysroot,
+        requires_bundled_rust_lld: false,
         proactive_libs: &proactive_libs,
         max_external_static_bytes: config.client.thin_target_max_external_static_bytes,
         min_macos_version_override: min_macos_version_override.as_deref(),

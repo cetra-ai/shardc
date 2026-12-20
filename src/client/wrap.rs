@@ -16,8 +16,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use crate::action_key::{validate_clippy_args, validate_clippy_disable_docs_links};
 use crate::client::classify::{
     Classification, ClassifiedLocalLink, ClassifiedRemote, CrateTimeKind, DagLocalContext,
-    RemoteLinkKind, args_contain_target_cpu_native, classify_driver_args_for_host,
-    crate_time_key, expand_response_files, lexical_normalize, rewrite_target_cpu_native_args,
+    RemoteLinkKind, args_contain_link_arg_b, args_contain_target_cpu_native,
+    classify_driver_args_for_host, classify_driver_args_for_host_with_sysroot, crate_time_key,
+    expand_response_files, lexical_normalize, rewrite_target_cpu_native_args,
     strip_incremental_codegen_args,
 };
 use crate::client::collect::{
@@ -666,6 +667,45 @@ fn resolve_exec_stub_shebang_path(config: &Config) -> Option<PathBuf> {
     Some(link_path)
 }
 
+async fn resolve_rustc_sysroot_from_probed_or_local(
+    probed: &ProbedToolchain,
+    rustc_path: &Path,
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+) -> Option<PathBuf> {
+    if let Some(p) = probed
+        .sysroot_rustc
+        .as_deref()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+    {
+        return Some(p);
+    }
+    let program = resolve_local_program(rustc_path, cwd, client_env, inherit_os_env);
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.arg("--print")
+        .arg("sysroot")
+        .current_dir(cwd)
+        .stdin(Stdio::null());
+    if !inherit_os_env {
+        cmd.env_clear().envs(client_env);
+    }
+    cmd.env_remove("SHARDC_AUTH_TOKEN");
+    let output = cmd.output().await.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let s = std::str::from_utf8(&output.stdout).ok()?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[allow(clippy::too_many_arguments)]
 async fn maybe_install_build_script_trampoline(
@@ -704,41 +744,16 @@ async fn maybe_install_build_script_trampoline(
         },
     };
 
-    let sysroot = match probed
-        .sysroot_rustc
-        .as_deref()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-    {
-        Some(p) => p,
-        None => {
-            let program = resolve_local_program(rustc_path, cwd, client_env, inherit_os_env);
-            let mut cmd = tokio::process::Command::new(&program);
-            cmd.arg("--print")
-                .arg("sysroot")
-                .current_dir(cwd)
-                .stdin(Stdio::null());
-            if !inherit_os_env {
-                cmd.env_clear().envs(client_env);
-            }
-            cmd.env_remove("SHARDC_AUTH_TOKEN");
-            let Ok(output) = cmd.output().await else {
-                return;
-            };
-            if !output.status.success() {
-                return;
-            }
-            let Ok(s) = std::str::from_utf8(&output.stdout) else {
-                return;
-            };
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return;
-            }
-            PathBuf::from(trimmed)
-        }
+    let Some(sysroot) = resolve_rustc_sysroot_from_probed_or_local(
+        &probed,
+        rustc_path,
+        cwd,
+        client_env,
+        inherit_os_env,
+    )
+    .await
+    else {
+        return;
     };
 
     let Some(shebang_path) = resolve_shardc_exec_stub_shebang_path_only(config) else {
@@ -1553,8 +1568,37 @@ async fn run_wrap_traced(
         classify_args = Cow::Owned(stripped);
     }
 
+    let rustc_sysroot = if !is_clippy && args_contain_link_arg_b(&classify_args, cwd) {
+        if pre_probed_driver.is_none()
+            && let Ok(pair) = probe_driver_with_daemon_or_local(
+                daemon,
+                rustc_path,
+                cwd,
+                client_env,
+                inherit_os_env,
+            )
+            .await
+        {
+            pre_probed_driver = Some(pair);
+        }
+        if let Some((ref probed, _)) = pre_probed_driver {
+            resolve_rustc_sysroot_from_probed_or_local(
+                probed,
+                rustc_path,
+                cwd,
+                client_env,
+                inherit_os_env,
+            )
+            .await
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let classify_started = trace.is_some().then(Instant::now);
-    let classification = classify_driver_args_for_host(
+    let classification = classify_driver_args_for_host_with_sysroot(
         &classify_args,
         cwd,
         manifest_dir,
@@ -1563,6 +1607,7 @@ async fn run_wrap_traced(
         &config.client.exclude_crates,
         crate::toolchain::native_host_default_target_triple(),
         is_clippy,
+        rustc_sysroot.as_deref(),
     );
     if let (Some(t), Some(started)) = (trace.as_mut(), classify_started) {
         t.set_classify_ms(started.elapsed().as_millis() as u64);
@@ -2124,6 +2169,7 @@ async fn run_wrap_traced(
             classified.debuginfo_enabled,
             classified.split_debuginfo.as_deref(),
             has_darwin_dsymutil_worker,
+            classified.linker_plugin_lto,
         )
     {
         tracing::debug!(
@@ -2546,6 +2592,7 @@ async fn run_wrap_traced(
             external_framework_search_dirs: &classified.external_framework_search_dirs,
             in_target_native_dirs: &in_target_native_dirs,
             needs_external_sysroot,
+            requires_bundled_rust_lld: classified.linker_plugin_lto,
             proactive_libs: &proactive_libs,
             max_external_static_bytes: config.client.thin_target_max_external_static_bytes,
             min_macos_version_override: min_macos_version_override.as_deref(),
@@ -4256,6 +4303,7 @@ async fn run_wrap_traced(
                                         .external_framework_search_dirs,
                                     in_target_native_dirs: &in_target_native_dirs,
                                     needs_external_sysroot,
+                                    requires_bundled_rust_lld: classified.linker_plugin_lto,
                                     proactive_libs: &proactive_libs,
                                     max_external_static_bytes: config
                                         .client
@@ -12595,6 +12643,9 @@ mod tests {
             has_clippy_worker: false,
             has_rustdoc_worker: false,
             has_auto_install_worker: false,
+            has_bundled_rust_lld_worker: false,
+            has_dtlto_leader_worker: false,
+            has_dtlto_clang_backend_worker: false,
         };
         let newer_worker_caps = ClusterCapabilities {
             min_native_linking_glibc: Some((2, 39)),
@@ -12634,15 +12685,15 @@ mod tests {
         // 1. bin / --test (`is_proc_macro == false`): prefers CLIENT_VIRTUAL_SYSROOT whenever
         //    sysroot_compatible, even if an equal/older-glibc WORKER_NATIVE_LIBC worker exists.
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, newer_worker_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, newer_worker_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, no_native_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, no_native_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
 
@@ -12650,20 +12701,20 @@ mod tests {
         // sysroot is unavailable or lld/bundles are unsupported, iff worker_glibc <= client_glibc
         // AND requires_virtual_sysroot == false.
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, false, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, no_lld_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, no_lld_caps, true, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, no_bundle_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, no_bundle_caps, true, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         // Newer worker + no sysroot/lld -> None (local fallback).
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, newer_worker_caps, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, newer_worker_caps, false, false, false),
             None
         );
         assert_eq!(
@@ -12676,6 +12727,7 @@ mod tests {
                     ..newer_worker_caps
                 },
                 true,
+                false,
                 false,
             ),
             None
@@ -12685,36 +12737,36 @@ mod tests {
         //    min_native_linking_glibc <= client_glibc, even if sysroot_lld + base_sysroot exist
         //    (when requires_virtual_sysroot == false).
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, true, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, false, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, no_lld_caps, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, no_lld_caps, false, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
 
         // proc-macro falls back to CLIENT_VIRTUAL_SYSROOT when only newer-glibc workers exist
         // (or no native-linking workers exist) and sysroot_compatible is true.
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, newer_worker_caps, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, newer_worker_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, no_native_caps, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, no_native_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
 
         // proc-macro returns None when neither native_compatible nor sysroot_compatible holds.
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, newer_worker_caps, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, newer_worker_caps, false, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, no_native_caps, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, no_native_caps, false, false, false),
             None
         );
         assert_eq!(
@@ -12728,75 +12780,76 @@ mod tests {
                 },
                 true,
                 false,
+                false,
             ),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, ClusterCapabilities::default(), true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, ClusterCapabilities::default(), true, false, false),
             None
         );
 
         // Native-linking worker with unknown glibc (`min_native_linking_glibc: None`) is treated as
         // incompatible for native linking and falls back to ClientVirtualSysroot / None.
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, unknown_native_glibc_caps, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, unknown_native_glibc_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, unknown_native_glibc_caps, false, false),
+            select_remote_link_mode(true, linux_target, client_glibc, unknown_native_glibc_caps, false, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, unknown_native_glibc_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, unknown_native_glibc_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, unknown_native_glibc_caps, false, false),
+            select_remote_link_mode(false, linux_target, client_glibc, unknown_native_glibc_caps, false, false, false),
             None
         );
 
         // Strictly older worker glibc (2.31 < 2.35): proc-macro picks WorkerNativeLibc, bin picks ClientVirtualSysroot.
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, strictly_older_worker_caps, true, false),
+            select_remote_link_mode(true, linux_target, client_glibc, strictly_older_worker_caps, true, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, strictly_older_worker_caps, true, false),
+            select_remote_link_mode(false, linux_target, client_glibc, strictly_older_worker_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
 
         // 3. When requires_virtual_sysroot == true, NEVER selects WorkerNativeLibc for either
         //    bin/--test or proc-macro!
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, true, true),
+            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, true, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, false, true),
+            select_remote_link_mode(false, linux_target, client_glibc, older_or_equal_caps, false, true, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, no_lld_caps, true, true),
+            select_remote_link_mode(false, linux_target, client_glibc, no_lld_caps, true, true, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(false, linux_target, client_glibc, no_bundle_caps, true, true),
+            select_remote_link_mode(false, linux_target, client_glibc, no_bundle_caps, true, true, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, true, true),
+            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, true, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, false, true),
+            select_remote_link_mode(true, linux_target, client_glibc, older_or_equal_caps, false, true, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, strictly_older_worker_caps, true, true),
+            select_remote_link_mode(true, linux_target, client_glibc, strictly_older_worker_caps, true, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(true, linux_target, client_glibc, no_lld_caps, true, true),
+            select_remote_link_mode(true, linux_target, client_glibc, no_lld_caps, true, true, false),
             None
         );
 
@@ -12808,6 +12861,7 @@ mod tests {
             linux_target,
             client_glibc,
             older_or_equal_caps,
+            false,
             false
         ));
         assert!(should_prepare_base_sysroot(
@@ -12815,6 +12869,7 @@ mod tests {
             linux_target,
             client_glibc,
             newer_worker_caps,
+            false,
             false
         ));
         assert!(!should_prepare_base_sysroot(
@@ -12822,6 +12877,7 @@ mod tests {
             linux_target,
             client_glibc,
             no_lld_caps,
+            false,
             false
         ));
         assert!(!should_prepare_base_sysroot(
@@ -12829,6 +12885,7 @@ mod tests {
             linux_target,
             client_glibc,
             no_bundle_caps,
+            false,
             false
         ));
         assert!(!should_prepare_base_sysroot(
@@ -12836,6 +12893,7 @@ mod tests {
             linux_target,
             client_glibc,
             older_or_equal_caps,
+            false,
             false
         ));
         assert!(should_prepare_base_sysroot(
@@ -12843,27 +12901,31 @@ mod tests {
             linux_target,
             client_glibc,
             older_or_equal_caps,
-            true
+            true,
+            false
         ));
         assert!(!should_prepare_base_sysroot(
             true,
             linux_target,
             client_glibc,
             no_lld_caps,
-            true
+            true,
+            false
         ));
         assert!(!should_prepare_base_sysroot(
             false,
             linux_target,
             client_glibc,
             no_bundle_caps,
-            true
+            true,
+            false
         ));
         assert!(should_prepare_base_sysroot(
             true,
             linux_target,
             client_glibc,
             newer_worker_caps,
+            false,
             false
         ));
         assert!(should_prepare_base_sysroot(
@@ -12871,6 +12933,7 @@ mod tests {
             linux_target,
             client_glibc,
             no_native_caps,
+            false,
             false
         ));
         assert!(!should_prepare_base_sysroot(
@@ -12882,6 +12945,7 @@ mod tests {
                 ..newer_worker_caps
             },
             false,
+            false,
         ));
 
         // 5. Darwin target with client_glibc = None: uses has_darwin_lld_worker, rejects proc-macro,
@@ -12891,6 +12955,7 @@ mod tests {
             darwin_target,
             None,
             older_or_equal_caps,
+            false,
             false
         ));
         assert!(should_prepare_base_sysroot(
@@ -12898,6 +12963,7 @@ mod tests {
             darwin_target,
             None,
             darwin_lld_caps,
+            false,
             false
         ));
         assert!(!should_prepare_base_sysroot(
@@ -12905,18 +12971,19 @@ mod tests {
             darwin_target,
             None,
             darwin_lld_caps,
-            true
+            true,
+            false
         ));
         assert_eq!(
-            select_remote_link_mode(false, darwin_target, None, darwin_lld_caps, true, false),
+            select_remote_link_mode(false, darwin_target, None, darwin_lld_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, darwin_target, None, older_or_equal_caps, true, false),
+            select_remote_link_mode(false, darwin_target, None, older_or_equal_caps, true, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, darwin_target, None, darwin_lld_caps, true, false),
+            select_remote_link_mode(true, darwin_target, None, darwin_lld_caps, true, false, false),
             None
         );
         assert!(!should_prepare_base_sysroot(
@@ -12924,10 +12991,11 @@ mod tests {
             linux_target,
             None,
             older_or_equal_caps,
+            false,
             false
         ));
         assert_eq!(
-            select_remote_link_mode(false, linux_target, None, older_or_equal_caps, true, false),
+            select_remote_link_mode(false, linux_target, None, older_or_equal_caps, true, false, false),
             None
         );
 
@@ -12937,6 +13005,7 @@ mod tests {
             windows_target,
             None,
             older_or_equal_caps,
+            false,
             false
         ));
         assert!(should_prepare_base_sysroot(
@@ -12944,6 +13013,7 @@ mod tests {
             windows_target,
             None,
             msvc_lld_caps,
+            false,
             false
         ));
         assert!(!should_prepare_base_sysroot(
@@ -12951,18 +13021,19 @@ mod tests {
             windows_target,
             None,
             msvc_lld_caps,
-            true
+            true,
+            false
         ));
         assert_eq!(
-            select_remote_link_mode(false, windows_target, None, msvc_lld_caps, true, false),
+            select_remote_link_mode(false, windows_target, None, msvc_lld_caps, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, windows_target, None, older_or_equal_caps, true, false),
+            select_remote_link_mode(false, windows_target, None, older_or_equal_caps, true, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, windows_target, None, msvc_lld_caps, true, false),
+            select_remote_link_mode(true, windows_target, None, msvc_lld_caps, true, false, false),
             None
         );
 
@@ -12979,6 +13050,7 @@ mod tests {
             wasm_target,
             None,
             self_contained_caps,
+            false,
             false
         ));
         assert!(!should_prepare_base_sysroot(
@@ -12986,22 +13058,23 @@ mod tests {
             wasm_target,
             client_glibc,
             self_contained_caps,
+            false,
             false
         ));
         assert_eq!(
-            select_remote_link_mode(false, wasm_target, None, self_contained_caps, false, false),
+            select_remote_link_mode(false, wasm_target, None, self_contained_caps, false, false, false),
             Some(LinkMode::SelfContained)
         );
         assert_eq!(
-            select_remote_link_mode(false, wasm_target, None, older_or_equal_caps, false, false),
+            select_remote_link_mode(false, wasm_target, None, older_or_equal_caps, false, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(false, wasm_target, None, self_contained_caps, false, true),
+            select_remote_link_mode(false, wasm_target, None, self_contained_caps, false, true, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, wasm_target, None, self_contained_caps, false, false),
+            select_remote_link_mode(true, wasm_target, None, self_contained_caps, false, false, false),
             None
         );
     }
@@ -13022,6 +13095,7 @@ mod tests {
             linux_target,
             client_glibc,
             None,
+            false,
             false
         ));
         assert!(should_prepare_base_sysroot_opt(
@@ -13029,13 +13103,7 @@ mod tests {
             linux_target,
             client_glibc,
             None,
-            true
-        ));
-        assert!(should_prepare_base_sysroot_opt(
             true,
-            linux_target,
-            client_glibc,
-            None,
             false
         ));
         assert!(should_prepare_base_sysroot_opt(
@@ -13043,38 +13111,47 @@ mod tests {
             linux_target,
             client_glibc,
             None,
-            true
+            false,
+            false
+        ));
+        assert!(should_prepare_base_sysroot_opt(
+            true,
+            linux_target,
+            client_glibc,
+            None,
+            true,
+            false
         ));
 
         // Unknown capabilities (None): ClientVirtualSysroot when base sysroot is ready;
         // WorkerNativeLibc when base sysroot is missing and !requires_virtual_sysroot;
         // None when base sysroot is missing and requires_virtual_sysroot.
         assert_eq!(
-            select_remote_link_mode_opt(false, linux_target, client_glibc, None, true, false),
+            select_remote_link_mode_opt(false, linux_target, client_glibc, None, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode_opt(false, linux_target, client_glibc, None, true, true),
+            select_remote_link_mode_opt(false, linux_target, client_glibc, None, true, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode_opt(true, linux_target, client_glibc, None, true, false),
+            select_remote_link_mode_opt(true, linux_target, client_glibc, None, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode_opt(false, linux_target, client_glibc, None, false, false),
+            select_remote_link_mode_opt(false, linux_target, client_glibc, None, false, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode_opt(true, linux_target, client_glibc, None, false, false),
+            select_remote_link_mode_opt(true, linux_target, client_glibc, None, false, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode_opt(false, linux_target, client_glibc, None, false, true),
+            select_remote_link_mode_opt(false, linux_target, client_glibc, None, false, true, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode_opt(true, linux_target, client_glibc, None, false, true),
+            select_remote_link_mode_opt(true, linux_target, client_glibc, None, false, true, false),
             None
         );
 
@@ -13084,6 +13161,7 @@ mod tests {
             darwin_target,
             None,
             None,
+            false,
             false
         ));
         assert!(!should_prepare_base_sysroot_opt(
@@ -13091,18 +13169,19 @@ mod tests {
             darwin_target,
             None,
             None,
+            false,
             false
         ));
         assert_eq!(
-            select_remote_link_mode_opt(false, darwin_target, None, None, true, false),
+            select_remote_link_mode_opt(false, darwin_target, None, None, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode_opt(false, darwin_target, None, None, false, false),
+            select_remote_link_mode_opt(false, darwin_target, None, None, false, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode_opt(true, darwin_target, None, None, true, false),
+            select_remote_link_mode_opt(true, darwin_target, None, None, true, false, false),
             None
         );
 
@@ -13113,6 +13192,7 @@ mod tests {
             windows_target,
             None,
             None,
+            false,
             false
         ));
         assert!(!should_prepare_base_sysroot_opt(
@@ -13120,18 +13200,19 @@ mod tests {
             windows_target,
             None,
             None,
+            false,
             false
         ));
         assert_eq!(
-            select_remote_link_mode_opt(false, windows_target, None, None, true, false),
+            select_remote_link_mode_opt(false, windows_target, None, None, true, false, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode_opt(false, windows_target, None, None, false, false),
+            select_remote_link_mode_opt(false, windows_target, None, None, false, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode_opt(true, windows_target, None, None, true, false),
+            select_remote_link_mode_opt(true, windows_target, None, None, true, false, false),
             None
         );
 
@@ -13142,10 +13223,11 @@ mod tests {
             linux_target,
             client_glibc,
             Some(empty_caps),
+            false,
             false
         ));
         assert_eq!(
-            select_remote_link_mode_opt(false, linux_target, client_glibc, Some(empty_caps), true, false),
+            select_remote_link_mode_opt(false, linux_target, client_glibc, Some(empty_caps), true, false, false),
             None
         );
 
@@ -13158,22 +13240,23 @@ mod tests {
             wasm_target,
             None,
             None,
+            false,
             false
         ));
         assert_eq!(
-            select_remote_link_mode_opt(false, wasm_target, None, None, false, false),
+            select_remote_link_mode_opt(false, wasm_target, None, None, false, false, false),
             Some(LinkMode::SelfContained)
         );
         assert_eq!(
-            select_remote_link_mode_opt(false, wasm_target, None, None, false, true),
+            select_remote_link_mode_opt(false, wasm_target, None, None, false, true, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode_opt(true, wasm_target, None, None, false, false),
+            select_remote_link_mode_opt(true, wasm_target, None, None, false, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode_opt(false, wasm_target, None, Some(empty_caps), false, false),
+            select_remote_link_mode_opt(false, wasm_target, None, Some(empty_caps), false, false, false),
             None
         );
     }
@@ -13275,6 +13358,7 @@ mod tests {
             requires_external_native_linking: false,
             has_user_src_remap: false,
             debuginfo_enabled: false,
+            linker_plugin_lto: false,
             extra_filename: None,
             normalized_args: Vec::new(),
         };
@@ -15932,6 +16016,7 @@ mod tests {
             requires_external_native_linking: false,
             has_user_src_remap: false,
             debuginfo_enabled: false,
+            linker_plugin_lto: false,
             extra_filename: None,
             normalized_args: Vec::new(),
         };
@@ -16144,6 +16229,7 @@ mod tests {
             requires_external_native_linking: false,
             has_user_src_remap: false,
             debuginfo_enabled: false,
+            linker_plugin_lto: false,
             extra_filename: None,
             normalized_args: Vec::new(),
         };
@@ -16195,6 +16281,7 @@ mod tests {
                 RemoteLinkKind::Bin,
                 false,
                 None,
+                false,
                 false
             ),
             Ok(())
@@ -16207,6 +16294,7 @@ mod tests {
                 RemoteLinkKind::Test,
                 false,
                 None,
+                false,
                 false
             ),
             Ok(())
@@ -16220,6 +16308,7 @@ mod tests {
                 RemoteLinkKind::Bin,
                 true,
                 None,
+                false,
                 false
             ),
             Err("darwin_debuginfo_local_link")
@@ -16233,7 +16322,8 @@ mod tests {
                 RemoteLinkKind::Bin,
                 true,
                 None,
-                true
+                true,
+                false
             ),
             Ok(())
         );
@@ -16245,7 +16335,8 @@ mod tests {
                 RemoteLinkKind::Bin,
                 true,
                 Some("unpacked"),
-                true
+                true,
+                false
             ),
             Ok(())
         );
@@ -16257,7 +16348,8 @@ mod tests {
                 RemoteLinkKind::Bin,
                 true,
                 Some("off"),
-                true
+                true,
+                false
             ),
             Err("darwin_debuginfo_local_link")
         );
@@ -16270,7 +16362,8 @@ mod tests {
                 RemoteLinkKind::ProcMacro,
                 false,
                 None,
-                true
+                true,
+                false
             ),
             Err("ineligible_remote_link_target")
         );
@@ -16282,7 +16375,8 @@ mod tests {
                 RemoteLinkKind::Cdylib,
                 false,
                 None,
-                true
+                true,
+                false
             ),
             Err("ineligible_remote_link_target")
         );
@@ -16294,7 +16388,8 @@ mod tests {
                 RemoteLinkKind::None,
                 false,
                 None,
-                true
+                true,
+                false
             ),
             Err("ineligible_remote_link_target")
         );
@@ -16308,6 +16403,7 @@ mod tests {
                 false,
                 None,
                 true,
+                false,
             ),
             Err("ineligible_remote_link_target")
         );
@@ -16319,7 +16415,8 @@ mod tests {
                 RemoteLinkKind::Bin,
                 false,
                 None,
-                true
+                true,
+                false
             ),
             Err("ineligible_remote_link_target")
         );
@@ -16333,6 +16430,7 @@ mod tests {
                 RemoteLinkKind::Bin,
                 true,
                 None,
+                false,
                 false
             ),
             Ok(())
@@ -16345,6 +16443,7 @@ mod tests {
                 RemoteLinkKind::Test,
                 true,
                 None,
+                false,
                 false
             ),
             Ok(())
@@ -16357,6 +16456,7 @@ mod tests {
                 RemoteLinkKind::ProcMacro,
                 true,
                 None,
+                false,
                 false
             ),
             Ok(())
@@ -16369,6 +16469,7 @@ mod tests {
                 RemoteLinkKind::Cdylib,
                 true,
                 None,
+                false,
                 false
             ),
             Ok(())
@@ -16381,6 +16482,7 @@ mod tests {
                 RemoteLinkKind::None,
                 true,
                 None,
+                false,
                 false
             ),
             Err("ineligible_remote_link_target")
@@ -16393,6 +16495,7 @@ mod tests {
                 RemoteLinkKind::Bin,
                 false,
                 None,
+                false,
                 false
             ),
             Err("ineligible_remote_link_target")
@@ -16405,6 +16508,7 @@ mod tests {
                 RemoteLinkKind::Bin,
                 false,
                 None,
+                false,
                 false
             ),
             Err("ineligible_remote_link_target")
@@ -16417,6 +16521,7 @@ mod tests {
                 RemoteLinkKind::Bin,
                 false,
                 None,
+                false,
                 false,
             ),
             Err("ineligible_remote_link_target")
@@ -16435,6 +16540,7 @@ mod tests {
                     false,
                     None,
                     false,
+                    false,
                 ),
                 Ok(())
             );
@@ -16446,6 +16552,7 @@ mod tests {
                     RemoteLinkKind::Cdylib,
                     false,
                     None,
+                    false,
                     false,
                 ),
                 Ok(())
@@ -16459,6 +16566,7 @@ mod tests {
                     false,
                     None,
                     false,
+                    false,
                 ),
                 Err("ineligible_remote_link_target")
             );
@@ -16470,6 +16578,7 @@ mod tests {
                     RemoteLinkKind::ProcMacro,
                     false,
                     None,
+                    false,
                     false,
                 ),
                 Err("ineligible_remote_link_target")
@@ -16490,6 +16599,7 @@ mod tests {
                         dbg,
                         None,
                         false,
+                        false,
                     ),
                     Ok(())
                 );
@@ -16505,6 +16615,7 @@ mod tests {
                     false,
                     None,
                     false,
+                    false,
                 ),
                 Err("ineligible_remote_link_target")
             );
@@ -16518,6 +16629,7 @@ mod tests {
                 false,
                 None,
                 false,
+                false,
             ),
             Err("ineligible_remote_link_target")
         );
@@ -16529,6 +16641,7 @@ mod tests {
                 RemoteLinkKind::Bin,
                 false,
                 None,
+                false,
                 false,
             ),
             Err("ineligible_remote_link_target")
@@ -16547,6 +16660,7 @@ mod tests {
                 true,
                 Some("unpacked"),
                 true,
+                false,
             ),
             Ok(())
         );
@@ -16559,6 +16673,7 @@ mod tests {
                 true,
                 Some("packed"),
                 true,
+                false,
             ),
             Ok(())
         );
@@ -16570,6 +16685,7 @@ mod tests {
                 RemoteLinkKind::Bin,
                 true,
                 Some("unpacked"),
+                false,
                 false,
             ),
             Err("darwin_debuginfo_local_link")
@@ -16583,6 +16699,7 @@ mod tests {
                 true,
                 Some("off"),
                 true,
+                false,
             ),
             Err("darwin_debuginfo_local_link")
         );

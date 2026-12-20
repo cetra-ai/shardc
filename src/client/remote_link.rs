@@ -182,6 +182,7 @@ impl SysrootManifestDigests {
 ///   and either `debuginfo_enabled == false` OR (`split_debuginfo != Some("off")` && `has_darwin_dsymutil_worker`).
 /// - Windows MSVC: native `x86_64-pc-windows-msvc`, only `bin`/`--test`/`cdylib` (NOT `proc-macro`).
 /// - Self-contained wasm (`wasm32-unknown-unknown`): only `bin`/`cdylib` from any host (no glibc needed).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn is_remote_link_target_eligible(
     host_triple: &str,
     target_triple: &str,
@@ -190,11 +191,18 @@ pub(crate) fn is_remote_link_target_eligible(
     debuginfo_enabled: bool,
     split_debuginfo: Option<&str>,
     has_darwin_dsymutil_worker: bool,
+    linker_plugin_lto: bool,
 ) -> Result<(), &'static str> {
     if remote_link_kind == RemoteLinkKind::None {
         return Err("ineligible_remote_link_target");
     }
+    if linker_plugin_lto && remote_link_kind == RemoteLinkKind::ProcMacro {
+        return Err("ineligible_remote_link_target");
+    }
     if crate::toolchain::is_darwin_target(target_triple) {
+        if linker_plugin_lto {
+            return Err("ineligible_remote_link_target");
+        }
         if target_triple != "aarch64-apple-darwin" || host_triple != "aarch64-apple-darwin" {
             return Err("ineligible_remote_link_target");
         }
@@ -207,6 +215,9 @@ pub(crate) fn is_remote_link_target_eligible(
         return Ok(());
     }
     if crate::toolchain::is_windows_msvc_target(target_triple) {
+        if linker_plugin_lto {
+            return Err("ineligible_remote_link_target");
+        }
         if target_triple != "x86_64-pc-windows-msvc" || host_triple != "x86_64-pc-windows-msvc" {
             return Err("ineligible_remote_link_target");
         }
@@ -219,6 +230,9 @@ pub(crate) fn is_remote_link_target_eligible(
         return Ok(());
     }
     if crate::toolchain::is_self_contained_wasm_target(target_triple) {
+        if linker_plugin_lto {
+            return Err("ineligible_remote_link_target");
+        }
         return if matches!(remote_link_kind, RemoteLinkKind::Bin | RemoteLinkKind::Cdylib) {
             Ok(())
         } else {
@@ -254,16 +268,22 @@ pub(crate) fn should_prepare_base_sysroot(
     client_glibc: Option<GlibcVersion>,
     caps: ClusterCapabilities,
     requires_virtual_sysroot: bool,
+    requires_bundled_rust_lld: bool,
 ) -> bool {
     if crate::toolchain::is_self_contained_wasm_target(target_triple) {
         return false;
     }
     let is_darwin = crate::toolchain::is_darwin_target(target_triple);
     let is_msvc = crate::toolchain::is_windows_msvc_target(target_triple);
+    if requires_bundled_rust_lld && (is_darwin || is_msvc || is_proc_macro) {
+        return false;
+    }
     let has_lld = if is_darwin {
         caps.has_darwin_lld_worker
     } else if is_msvc {
         caps.has_msvc_lld_worker
+    } else if requires_bundled_rust_lld {
+        caps.has_bundled_rust_lld_worker
     } else {
         caps.has_sysroot_lld_worker
     };
@@ -275,6 +295,7 @@ pub(crate) fn should_prepare_base_sysroot(
     }
     client_glibc.is_some()
         && (requires_virtual_sysroot
+            || requires_bundled_rust_lld
             || !is_proc_macro
             || !is_native_worker_glibc_compatible(client_glibc, caps))
 }
@@ -286,19 +307,26 @@ pub(crate) fn select_remote_link_mode(
     caps: ClusterCapabilities,
     has_base_sysroot: bool,
     requires_virtual_sysroot: bool,
+    requires_bundled_rust_lld: bool,
 ) -> Option<LinkMode> {
     if crate::toolchain::is_self_contained_wasm_target(target_triple) {
         return (!is_proc_macro
             && !requires_virtual_sysroot
+            && !requires_bundled_rust_lld
             && caps.has_self_contained_linking_worker)
             .then_some(LinkMode::SelfContained);
     }
     let is_darwin = crate::toolchain::is_darwin_target(target_triple);
     let is_msvc = crate::toolchain::is_windows_msvc_target(target_triple);
+    if requires_bundled_rust_lld && (is_darwin || is_msvc || is_proc_macro) {
+        return None;
+    }
     let has_lld = if is_darwin {
         caps.has_darwin_lld_worker
     } else if is_msvc {
         caps.has_msvc_lld_worker
+    } else if requires_bundled_rust_lld {
+        caps.has_bundled_rust_lld_worker
     } else {
         caps.has_sysroot_lld_worker
     };
@@ -306,7 +334,7 @@ pub(crate) fn select_remote_link_mode(
     if is_darwin || is_msvc {
         return (!is_proc_macro && sysroot_compatible).then_some(LinkMode::ClientVirtualSysroot);
     }
-    if requires_virtual_sysroot {
+    if requires_virtual_sysroot || requires_bundled_rust_lld {
         return (client_glibc.is_some() && sysroot_compatible)
             .then_some(LinkMode::ClientVirtualSysroot);
     }
@@ -334,6 +362,7 @@ pub(crate) fn should_prepare_base_sysroot_opt(
     client_glibc: Option<GlibcVersion>,
     caps: Option<ClusterCapabilities>,
     requires_virtual_sysroot: bool,
+    requires_bundled_rust_lld: bool,
 ) -> bool {
     if crate::toolchain::is_self_contained_wasm_target(target_triple) {
         return false;
@@ -345,11 +374,15 @@ pub(crate) fn should_prepare_base_sysroot_opt(
             client_glibc,
             c,
             requires_virtual_sysroot,
+            requires_bundled_rust_lld,
         ),
         None => {
-            if crate::toolchain::is_darwin_target(target_triple)
-                || crate::toolchain::is_windows_msvc_target(target_triple)
-            {
+            let is_darwin_or_msvc = crate::toolchain::is_darwin_target(target_triple)
+                || crate::toolchain::is_windows_msvc_target(target_triple);
+            if requires_bundled_rust_lld && (is_darwin_or_msvc || is_proc_macro) {
+                return false;
+            }
+            if is_darwin_or_msvc {
                 !is_proc_macro
             } else {
                 client_glibc.is_some()
@@ -365,6 +398,7 @@ pub(crate) fn select_remote_link_mode_opt(
     caps: Option<ClusterCapabilities>,
     has_base_sysroot: bool,
     requires_virtual_sysroot: bool,
+    requires_bundled_rust_lld: bool,
 ) -> Option<LinkMode> {
     match caps {
         Some(c) => select_remote_link_mode(
@@ -374,20 +408,30 @@ pub(crate) fn select_remote_link_mode_opt(
             c,
             has_base_sysroot,
             requires_virtual_sysroot,
+            requires_bundled_rust_lld,
         ),
         None => {
             if crate::toolchain::is_self_contained_wasm_target(target_triple) {
-                return (!is_proc_macro && !requires_virtual_sysroot)
+                return (!is_proc_macro
+                    && !requires_virtual_sysroot
+                    && !requires_bundled_rust_lld)
                     .then_some(LinkMode::SelfContained);
             }
             let is_virtual_only = crate::toolchain::is_darwin_target(target_triple)
                 || crate::toolchain::is_windows_msvc_target(target_triple);
+            if requires_bundled_rust_lld && (is_virtual_only || is_proc_macro) {
+                return None;
+            }
             if has_base_sysroot
                 && (is_virtual_only || client_glibc.is_some())
                 && (!is_virtual_only || !is_proc_macro)
             {
                 Some(LinkMode::ClientVirtualSysroot)
-            } else if !is_virtual_only && !requires_virtual_sysroot && client_glibc.is_some() {
+            } else if !is_virtual_only
+                && !requires_virtual_sysroot
+                && !requires_bundled_rust_lld
+                && client_glibc.is_some()
+            {
                 Some(LinkMode::WorkerNativeLibc)
             } else {
                 None
@@ -652,6 +696,7 @@ pub(crate) struct DaemonSysrootRequest<'a> {
     pub(crate) external_framework_search_dirs: &'a [PathBuf],
     pub(crate) in_target_native_dirs: &'a [PathBuf],
     pub(crate) needs_external_sysroot: bool,
+    pub(crate) requires_bundled_rust_lld: bool,
     pub(crate) proactive_libs: &'a [ExternalLibRequest],
     pub(crate) max_external_static_bytes: u64,
     pub(crate) min_macos_version_override: Option<&'a str>,
@@ -673,6 +718,7 @@ pub(crate) async fn prepare_daemon_remote_link_sysroot(
         req.client_glibc,
         req.caps,
         req.needs_external_sysroot,
+        req.requires_bundled_rust_lld,
     ) {
         if req.needs_external_sysroot {
             match req
@@ -725,6 +771,7 @@ pub(crate) async fn prepare_daemon_remote_link_sysroot(
         req.caps,
         base_sysroot_meta.is_some(),
         req.needs_external_sysroot,
+        req.requires_bundled_rust_lld,
     );
     let Some(link_mode) = selected else {
         tracing::debug!(
@@ -867,4 +914,227 @@ pub(crate) fn collect_mapping_dep_dirs(
         .collect();
     dep_dirs.extend(extra_dep_dirs.iter().map(|d| (d.idx, d.path.clone())));
     dep_dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linker_plugin_lto_requires_bundled_rust_lld_and_never_falls_back_to_native() {
+        let linux_target = "x86_64-unknown-linux-gnu";
+        let client_glibc = Some(GlibcVersion {
+            major: 2,
+            minor: 35,
+        });
+
+        let bundled_caps = ClusterCapabilities {
+            has_tree_bundle_worker: true,
+            has_bundled_rust_lld_worker: true,
+            has_sysroot_lld_worker: true,
+            has_native_linking_worker: true,
+            min_native_linking_glibc: Some((2, 35)),
+            ..ClusterCapabilities::default()
+        };
+        let sysroot_lld_only_caps = ClusterCapabilities {
+            has_tree_bundle_worker: true,
+            has_bundled_rust_lld_worker: false,
+            has_sysroot_lld_worker: true,
+            has_native_linking_worker: true,
+            min_native_linking_glibc: Some((2, 35)),
+            ..ClusterCapabilities::default()
+        };
+        let native_only_caps = ClusterCapabilities {
+            has_tree_bundle_worker: false,
+            has_bundled_rust_lld_worker: false,
+            has_sysroot_lld_worker: false,
+            has_native_linking_worker: true,
+            min_native_linking_glibc: Some((2, 35)),
+            ..ClusterCapabilities::default()
+        };
+
+        assert!(should_prepare_base_sysroot(
+            false,
+            linux_target,
+            client_glibc,
+            bundled_caps,
+            false,
+            true,
+        ));
+        assert!(!should_prepare_base_sysroot(
+            false,
+            linux_target,
+            client_glibc,
+            sysroot_lld_only_caps,
+            false,
+            true,
+        ));
+        assert!(!should_prepare_base_sysroot(
+            false,
+            linux_target,
+            client_glibc,
+            native_only_caps,
+            false,
+            true,
+        ));
+
+        assert_eq!(
+            select_remote_link_mode(false, linux_target, client_glibc, bundled_caps, true, false, true),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode(false, linux_target, client_glibc, bundled_caps, false, false, true),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode(
+                false,
+                linux_target,
+                client_glibc,
+                sysroot_lld_only_caps,
+                true,
+                false,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode(
+                false,
+                linux_target,
+                client_glibc,
+                native_only_caps,
+                true,
+                false,
+                true,
+            ),
+            None
+        );
+
+        // Fail-closed in caps == None branches: never returns WorkerNativeLibc or SelfContained,
+        // and rejects Darwin / MSVC / Wasm / ProcMacro.
+        assert_eq!(
+            select_remote_link_mode_opt(false, linux_target, client_glibc, None, false, false, true),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(false, linux_target, client_glibc, None, true, false, true),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert!(!should_prepare_base_sysroot_opt(
+            true,
+            linux_target,
+            client_glibc,
+            None,
+            false,
+            true,
+        ));
+        assert_eq!(
+            select_remote_link_mode_opt(true, linux_target, client_glibc, None, true, false, true),
+            None
+        );
+        assert!(!should_prepare_base_sysroot_opt(
+            false,
+            "aarch64-apple-darwin",
+            None,
+            None,
+            false,
+            true,
+        ));
+        assert_eq!(
+            select_remote_link_mode_opt(false, "aarch64-apple-darwin", None, None, true, false, true),
+            None
+        );
+        assert!(!should_prepare_base_sysroot_opt(
+            false,
+            "x86_64-pc-windows-msvc",
+            None,
+            None,
+            false,
+            true,
+        ));
+        assert_eq!(
+            select_remote_link_mode_opt(
+                false,
+                "x86_64-pc-windows-msvc",
+                None,
+                None,
+                true,
+                false,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode_opt(false, "wasm32-unknown-unknown", None, None, false, false, true),
+            None
+        );
+
+        // is_remote_link_target_eligible rejects Darwin, MSVC, Wasm, ProcMacro, musl when linker_plugin_lto = true.
+        assert_eq!(
+            is_remote_link_target_eligible(
+                linux_target,
+                linux_target,
+                client_glibc,
+                RemoteLinkKind::Bin,
+                false,
+                None,
+                false,
+                true,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                linux_target,
+                linux_target,
+                client_glibc,
+                RemoteLinkKind::ProcMacro,
+                false,
+                None,
+                false,
+                true,
+            ),
+            Err("ineligible_remote_link_target")
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                "aarch64-apple-darwin",
+                "aarch64-apple-darwin",
+                None,
+                RemoteLinkKind::Bin,
+                false,
+                None,
+                false,
+                true,
+            ),
+            Err("ineligible_remote_link_target")
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                "x86_64-pc-windows-msvc",
+                "x86_64-pc-windows-msvc",
+                None,
+                RemoteLinkKind::Bin,
+                false,
+                None,
+                false,
+                true,
+            ),
+            Err("ineligible_remote_link_target")
+        );
+        assert_eq!(
+            is_remote_link_target_eligible(
+                linux_target,
+                "wasm32-unknown-unknown",
+                None,
+                RemoteLinkKind::Bin,
+                false,
+                None,
+                false,
+                true,
+            ),
+            Err("ineligible_remote_link_target")
+        );
+    }
 }

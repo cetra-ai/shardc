@@ -73,6 +73,7 @@ pub struct ClassifiedRemote {
     pub has_user_src_remap: bool,
     /// True when `-g` or `-C debuginfo=<non-zero>` is active (last flag wins).
     pub debuginfo_enabled: bool,
+    pub linker_plugin_lto: bool,
     pub extra_filename: Option<String>,
     pub normalized_args: Vec<String>,
 }
@@ -635,11 +636,303 @@ fn check_link_arg_token(tok: &str) -> bool {
 
 fn is_strippable_remote_linker_driver(driver: &str) -> bool {
     matches!(driver, "cc" | "gcc" | "clang")
+        || driver
+            .strip_prefix("clang-")
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn is_strippable_fuse_ld_token(tok: &str) -> bool {
     tok.strip_prefix("-fuse-ld=")
         .is_some_and(|v| matches!(v, "mold" | "lld" | "ld.lld" | "gold" | "bfd"))
+}
+
+pub fn args_contain_link_arg_b(args: &[String], cwd: &Path) -> bool {
+    let Ok(expanded) = expand_response_files(args, cwd) else {
+        return false;
+    };
+    let mut i = 0;
+    while i < expanded.len() {
+        let arg = &expanded[i];
+        if arg == "--" {
+            break;
+        }
+        let (cg_val, step) = if arg == "-C" || arg == "--codegen" {
+            let Some(next) = expanded.get(i + 1) else {
+                break;
+            };
+            (Some(next.as_str()), 2)
+        } else if let Some(rest) = arg.strip_prefix("--codegen=") {
+            (Some(rest), 1)
+        } else if let Some(rest) = arg.strip_prefix("-C") {
+            (Some(rest), 1)
+        } else if is_two_arg_value_flag(arg) {
+            (None, if i + 1 < expanded.len() { 2 } else { 1 })
+        } else {
+            (None, 1)
+        };
+        if let Some(val) = cg_val
+            && let Some((raw_key, opt_val)) = val.split_once('=')
+        {
+            match raw_key.replace('_', "-").as_str() {
+                "link-arg" => {
+                    if opt_val.starts_with("-B") {
+                        return true;
+                    }
+                }
+                "link-args" => {
+                    if opt_val.split_ascii_whitespace().any(|t| t.starts_with("-B")) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += step;
+    }
+    false
+}
+
+fn is_verified_sysroot_gcc_ld(path_str: &str, sysroot: &Path) -> bool {
+    if path_str.is_empty() || path_str.contains('\0') {
+        return false;
+    }
+    let candidate = Path::new(path_str);
+    let (norm_path, norm_sysroot) = match (fs::canonicalize(candidate), fs::canonicalize(sysroot)) {
+        (Ok(cp), Ok(cs)) => (cp, cs),
+        _ => (lexical_normalize(candidate), lexical_normalize(sysroot)),
+    };
+    let Ok(rel) = norm_path.strip_prefix(&norm_sysroot) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    let (
+        Some(Component::Normal(c0)),
+        Some(Component::Normal(c1)),
+        Some(Component::Normal(c2)),
+        Some(Component::Normal(c3)),
+        Some(Component::Normal(c4)),
+        None,
+    ) = (
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+    )
+    else {
+        return false;
+    };
+    c0 == "lib"
+        && c1 == "rustlib"
+        && c2.to_str().is_some_and(crate::toolchain::validate_toolchain_spec)
+        && c3 == "bin"
+        && c4 == "gcc-ld"
+}
+
+fn is_valid_thinlto_val(v: &str) -> bool {
+    !v.is_empty()
+        && !v
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == 0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LinuxPendingLinkArg {
+    #[default]
+    None,
+    ExpectBPath,
+    ExpectThinLtoVal,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LinuxTokenAction {
+    Keep,
+    Strip,
+    Replace(String),
+    Disqualify,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LinuxLinkArgNormalizer {
+    rustc_sysroot: Option<PathBuf>,
+    pending: LinuxPendingLinkArg,
+}
+
+impl LinuxLinkArgNormalizer {
+    pub(crate) fn new(rustc_sysroot: Option<&Path>) -> Self {
+        Self {
+            rustc_sysroot: rustc_sysroot.map(Path::to_path_buf),
+            pending: LinuxPendingLinkArg::None,
+        }
+    }
+
+    pub(crate) fn is_idle(&self) -> bool {
+        self.pending == LinuxPendingLinkArg::None
+    }
+
+    pub(crate) fn finish(&self) -> Result<(), ()> {
+        if self.pending == LinuxPendingLinkArg::None {
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn push_token(&mut self, tok: &str) -> LinuxTokenAction {
+        match self.pending {
+            LinuxPendingLinkArg::ExpectBPath => {
+                if self
+                    .rustc_sysroot
+                    .as_deref()
+                    .is_some_and(|s| is_verified_sysroot_gcc_ld(tok, s))
+                {
+                    self.pending = LinuxPendingLinkArg::None;
+                    LinuxTokenAction::Strip
+                } else {
+                    LinuxTokenAction::Disqualify
+                }
+            }
+            LinuxPendingLinkArg::ExpectThinLtoVal => {
+                let Some(rest) = tok.strip_prefix("-Wl,") else {
+                    return LinuxTokenAction::Disqualify;
+                };
+                let mut subs = rest.split(',');
+                let Some(first) = subs.next() else {
+                    return LinuxTokenAction::Disqualify;
+                };
+                if !is_valid_thinlto_val(first) {
+                    return LinuxTokenAction::Disqualify;
+                }
+                self.pending = LinuxPendingLinkArg::None;
+                self.process_wl_subtokens(tok, subs, true)
+            }
+            LinuxPendingLinkArg::None => {
+                if self.is_idle() && is_strippable_fuse_ld_token(tok) {
+                    return LinuxTokenAction::Strip;
+                }
+                if tok == "-B" {
+                    if self.rustc_sysroot.is_none() {
+                        return LinuxTokenAction::Disqualify;
+                    }
+                    self.pending = LinuxPendingLinkArg::ExpectBPath;
+                    return LinuxTokenAction::Strip;
+                }
+                if let Some(path) = tok.strip_prefix("-B") {
+                    return if self
+                        .rustc_sysroot
+                        .as_deref()
+                        .is_some_and(|s| is_verified_sysroot_gcc_ld(path, s))
+                    {
+                        LinuxTokenAction::Strip
+                    } else {
+                        LinuxTokenAction::Disqualify
+                    };
+                }
+                if let Some(rest) = tok.strip_prefix("-Wl,") {
+                    if rest.is_empty() {
+                        return LinuxTokenAction::Disqualify;
+                    }
+                    return self.process_wl_subtokens(tok, rest.split(','), false);
+                }
+                if check_link_arg_token(tok) {
+                    LinuxTokenAction::Keep
+                } else {
+                    LinuxTokenAction::Disqualify
+                }
+            }
+        }
+    }
+
+    fn process_wl_subtokens<'a>(
+        &mut self,
+        original_tok: &str,
+        subs: impl Iterator<Item = &'a str>,
+        mut stripped_any: bool,
+    ) -> LinuxTokenAction {
+        let mut expect_z_val = false;
+        let mut expect_u_val = false;
+        let mut expect_thinlto_val = false;
+        let mut kept_subs: Vec<&str> = Vec::new();
+
+        for sub in subs {
+            if sub.is_empty() {
+                return LinuxTokenAction::Disqualify;
+            }
+            if expect_z_val {
+                kept_subs.push(sub);
+                expect_z_val = false;
+                continue;
+            }
+            if expect_u_val {
+                kept_subs.push(sub);
+                expect_u_val = false;
+                continue;
+            }
+            if expect_thinlto_val {
+                if !is_valid_thinlto_val(sub) {
+                    return LinuxTokenAction::Disqualify;
+                }
+                expect_thinlto_val = false;
+                stripped_any = true;
+                continue;
+            }
+            if sub == "-z" {
+                expect_z_val = true;
+                kept_subs.push(sub);
+                continue;
+            }
+            if sub == "-u" || sub == "--undefined" {
+                expect_u_val = true;
+                kept_subs.push(sub);
+                continue;
+            }
+            if let Some(val) = sub
+                .strip_prefix("--thinlto-jobs=")
+                .or_else(|| sub.strip_prefix("--thinlto-cache-dir="))
+                .or_else(|| sub.strip_prefix("--thinlto-cache-policy="))
+            {
+                if !is_valid_thinlto_val(val) {
+                    return LinuxTokenAction::Disqualify;
+                }
+                stripped_any = true;
+                continue;
+            }
+            if matches!(
+                sub,
+                "--thinlto-jobs" | "--thinlto-cache-dir" | "--thinlto-cache-policy"
+            ) {
+                expect_thinlto_val = true;
+                stripped_any = true;
+                continue;
+            }
+            kept_subs.push(sub);
+        }
+
+        if expect_z_val || expect_u_val {
+            return LinuxTokenAction::Disqualify;
+        }
+        if expect_thinlto_val {
+            self.pending = LinuxPendingLinkArg::ExpectThinLtoVal;
+        }
+
+        if kept_subs.is_empty() {
+            return LinuxTokenAction::Strip;
+        }
+        if !stripped_any {
+            return if check_link_arg_token(original_tok) {
+                LinuxTokenAction::Keep
+            } else {
+                LinuxTokenAction::Disqualify
+            };
+        }
+        let rewritten = format!("-Wl,{}", kept_subs.join(","));
+        if check_link_arg_token(&rewritten) {
+            LinuxTokenAction::Replace(rewritten)
+        } else {
+            LinuxTokenAction::Disqualify
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -651,7 +944,7 @@ enum RemoteLinkCodegenAction {
 }
 
 pub(crate) enum TargetLinkArgValidator<'a> {
-    Default,
+    Linux(&'a mut LinuxLinkArgNormalizer),
     Darwin(&'a mut DarwinLinkArgValidator),
     WindowsMsvc(&'a mut MsvcLinkArgValidator),
 }
@@ -718,15 +1011,14 @@ fn classify_remote_link_codegen_val(
                         RemoteLinkCodegenAction::Disqualify
                     }
                 }
-                TargetLinkArgValidator::Default => {
-                    if is_strippable_fuse_ld_token(v) {
-                        RemoteLinkCodegenAction::StripWhole
-                    } else if check_link_arg_token(v) {
-                        RemoteLinkCodegenAction::Keep
-                    } else {
-                        RemoteLinkCodegenAction::Disqualify
+                TargetLinkArgValidator::Linux(normalizer) => match normalizer.push_token(v) {
+                    LinuxTokenAction::Keep => RemoteLinkCodegenAction::Keep,
+                    LinuxTokenAction::Strip => RemoteLinkCodegenAction::StripWhole,
+                    LinuxTokenAction::Replace(new_tok) => {
+                        RemoteLinkCodegenAction::ReplaceValue(format!("link-arg={new_tok}"))
                     }
-                }
+                    LinuxTokenAction::Disqualify => RemoteLinkCodegenAction::Disqualify,
+                },
             }
         }
         "link-args" => {
@@ -737,39 +1029,48 @@ fn classify_remote_link_codegen_val(
                 return RemoteLinkCodegenAction::Disqualify;
             };
             let mut total = 0usize;
-            let mut kept = Vec::new();
-            let is_target_validated = !matches!(link_arg_validator, TargetLinkArgValidator::Default);
+            let mut kept: Vec<String> = Vec::new();
+            let mut modified = false;
+            let is_target_validated = matches!(
+                link_arg_validator,
+                TargetLinkArgValidator::Darwin(_) | TargetLinkArgValidator::WindowsMsvc(_)
+            );
             for tok in v.split_ascii_whitespace() {
                 total += 1;
                 match &mut link_arg_validator {
                     TargetLinkArgValidator::Darwin(validator) => {
                         if validator.is_idle() && is_strippable_fuse_ld_token(tok) {
+                            modified = true;
                             continue;
                         }
                         if validator.push_token(tok).is_err() {
                             return RemoteLinkCodegenAction::Disqualify;
                         }
+                        kept.push(tok.to_string());
                     }
                     TargetLinkArgValidator::WindowsMsvc(validator) => {
                         if validator.push_token(tok).is_err() {
                             return RemoteLinkCodegenAction::Disqualify;
                         }
+                        kept.push(tok.to_string());
                     }
-                    TargetLinkArgValidator::Default => {
-                        if is_strippable_fuse_ld_token(tok) {
-                            continue;
+                    TargetLinkArgValidator::Linux(normalizer) => match normalizer.push_token(tok) {
+                        LinuxTokenAction::Keep => kept.push(tok.to_string()),
+                        LinuxTokenAction::Strip => {
+                            modified = true;
                         }
-                        if !check_link_arg_token(tok) {
-                            return RemoteLinkCodegenAction::Disqualify;
+                        LinuxTokenAction::Replace(new_tok) => {
+                            modified = true;
+                            kept.push(new_tok);
                         }
-                    }
+                        LinuxTokenAction::Disqualify => return RemoteLinkCodegenAction::Disqualify,
+                    },
                 }
-                kept.push(tok);
             }
             if is_target_validated && total == 0 {
                 return RemoteLinkCodegenAction::Disqualify;
             }
-            if kept.len() == total {
+            if !modified {
                 RemoteLinkCodegenAction::Keep
             } else if kept.is_empty() {
                 RemoteLinkCodegenAction::StripWhole
@@ -1341,6 +1642,31 @@ pub fn classify_driver_args_for_host(
     default_target_triple: Option<&str>,
     is_clippy: bool,
 ) -> Classification {
+    classify_driver_args_for_host_with_sysroot(
+        args,
+        cwd,
+        manifest_dir,
+        out_dir_env,
+        cargo_target_dir_env,
+        exclude_crates,
+        default_target_triple,
+        is_clippy,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn classify_driver_args_for_host_with_sysroot(
+    args: &[String],
+    cwd: &Path,
+    manifest_dir: Option<&Path>,
+    out_dir_env: Option<&Path>,
+    cargo_target_dir_env: Option<&Path>,
+    exclude_crates: &[String],
+    default_target_triple: Option<&str>,
+    is_clippy: bool,
+    rustc_sysroot: Option<&Path>,
+) -> Classification {
     let manifest_dir_norm = manifest_dir.map(|p| lexical_normalize(&cwd.join(p)));
     let out_dir_env_norm = out_dir_env.map(|p| lexical_normalize(&cwd.join(p)));
     let cargo_target_dir_norm = cargo_target_dir_env.map(|p| lexical_normalize(&cwd.join(p)));
@@ -1428,6 +1754,7 @@ pub fn classify_driver_args_for_host(
     let mut remote_link_disqualified = false;
     let mut darwin_link_arg_validator = DarwinLinkArgValidator::default();
     let mut msvc_link_arg_validator = MsvcLinkArgValidator::default();
+    let mut linux_link_arg_normalizer = LinuxLinkArgNormalizer::new(rustc_sysroot);
     let mut remote_link_strip_indices: Vec<usize> = Vec::new();
     let mut remote_link_value_replacements: Vec<(usize, String)> = Vec::new();
     let mut linker_only_indices: Vec<usize> = Vec::new();
@@ -1680,7 +2007,7 @@ pub fn classify_driver_args_for_host(
                 } else if is_windows_msvc {
                     TargetLinkArgValidator::WindowsMsvc(&mut msvc_link_arg_validator)
                 } else {
-                    TargetLinkArgValidator::Default
+                    TargetLinkArgValidator::Linux(&mut linux_link_arg_normalizer)
                 },
                 is_self_contained_wasm,
             );
@@ -1731,7 +2058,7 @@ pub fn classify_driver_args_for_host(
                 } else if is_windows_msvc {
                     TargetLinkArgValidator::WindowsMsvc(&mut msvc_link_arg_validator)
                 } else {
-                    TargetLinkArgValidator::Default
+                    TargetLinkArgValidator::Linux(&mut linux_link_arg_normalizer)
                 },
                 is_self_contained_wasm,
             );
@@ -1778,7 +2105,7 @@ pub fn classify_driver_args_for_host(
                 } else if is_windows_msvc {
                     TargetLinkArgValidator::WindowsMsvc(&mut msvc_link_arg_validator)
                 } else {
-                    TargetLinkArgValidator::Default
+                    TargetLinkArgValidator::Linux(&mut linux_link_arg_normalizer)
                 },
                 is_self_contained_wasm,
             );
@@ -2225,6 +2552,7 @@ pub fn classify_driver_args_for_host(
 
     if (is_darwin && darwin_link_arg_validator.finish().is_err())
         || (is_windows_msvc && msvc_link_arg_validator.finish().is_err())
+        || (!is_darwin && !is_windows_msvc && linux_link_arg_normalizer.finish().is_err())
     {
         remote_link_disqualified = true;
     }
@@ -2323,6 +2651,7 @@ pub fn classify_driver_args_for_host(
             requires_external_native_linking: false,
             has_user_src_remap,
             debuginfo_enabled,
+            linker_plugin_lto,
             extra_filename: stripped_extra_filename,
             normalized_args,
         });
@@ -2391,6 +2720,7 @@ pub fn classify_driver_args_for_host(
             requires_external_native_linking: false,
             has_user_src_remap,
             debuginfo_enabled,
+            linker_plugin_lto,
             extra_filename: stripped_extra_filename,
             normalized_args,
         });
@@ -2420,10 +2750,16 @@ pub fn classify_driver_args_for_host(
 
     let proc_macro_disqualified =
         remote_link_kind == RemoteLinkKind::ProcMacro && (has_external_dylib_lib || has_framework_lib);
+    let linker_plugin_lto_allowed = !linker_plugin_lto
+        || (!is_darwin
+            && !is_windows_msvc
+            && !is_self_contained_wasm
+            && !effective_target.contains("musl")
+            && remote_link_kind != RemoteLinkKind::ProcMacro);
     let remote_link_eligible = remote_link_kind != RemoteLinkKind::None
         && !remote_link_disqualified
         && !proc_macro_disqualified
-        && !linker_plugin_lto
+        && linker_plugin_lto_allowed
         && !rpath_enabled
         && !(prefer_dynamic_enabled && remote_link_kind != RemoteLinkKind::ProcMacro);
     let (in_target_verbatim_static_files, has_external_static_lib) = if remote_link_eligible {
@@ -2559,6 +2895,7 @@ pub fn classify_driver_args_for_host(
                 requires_external_native_linking: false,
                 has_user_src_remap,
                 debuginfo_enabled,
+                linker_plugin_lto: false,
                 extra_filename: None,
                 normalized_args: filtered_args,
             },
@@ -2640,6 +2977,7 @@ pub fn classify_driver_args_for_host(
             requires_external_native_linking,
             has_user_src_remap,
             debuginfo_enabled,
+            linker_plugin_lto,
             extra_filename: None,
             normalized_args,
         };
@@ -3708,6 +4046,11 @@ mod tests {
                 RemoteLinkKind::Bin,
                 CrateTimeKind::Bin,
             ),
+            (
+                s(&["--crate-type", "bin", "-C", "linker-plugin-lto", "src/main.rs"]),
+                RemoteLinkKind::Bin,
+                CrateTimeKind::Bin,
+            ),
         ] {
             match classify_rustc_args(&remote_args, cwd, Some(cwd), None, None, &[]) {
                 Classification::RemoteLinkable {
@@ -3726,7 +4069,49 @@ mod tests {
 
         for local_args in [
             s(&["--crate-type", "staticlib", "src/lib.rs"]),
-            s(&["--crate-type", "bin", "-C", "linker-plugin-lto", "src/main.rs"]),
+            s(&[
+                "--crate-type",
+                "proc-macro",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            s(&[
+                "--crate-type",
+                "bin",
+                "--target",
+                "aarch64-apple-darwin",
+                "-C",
+                "linker-plugin-lto",
+                "src/main.rs",
+            ]),
+            s(&[
+                "--crate-type",
+                "bin",
+                "--target",
+                "x86_64-pc-windows-msvc",
+                "-C",
+                "linker-plugin-lto",
+                "src/main.rs",
+            ]),
+            s(&[
+                "--crate-type",
+                "bin",
+                "--target",
+                "wasm32-unknown-unknown",
+                "-C",
+                "linker-plugin-lto",
+                "src/main.rs",
+            ]),
+            s(&[
+                "--crate-type",
+                "bin",
+                "--target",
+                "x86_64-unknown-linux-musl",
+                "-C",
+                "linker-plugin-lto",
+                "src/main.rs",
+            ]),
             s(&["--crate-type", "bin", "-C", "incremental=/tmp/inc", "src/main.rs"]),
             s(&["--crate-type", "bin", "-C", "save-temps", "src/main.rs"]),
             s(&["--crate-type", "bin", "--emit=asm", "src/main.rs"]),
@@ -6760,6 +7145,475 @@ mod tests {
                     panic!("expected LocalOnly for external -L dir with {artifact}, got {other:?}")
                 }
             }
+        }
+    }
+
+    #[test]
+    fn linker_plugin_lto_linux_bin_test_cdylib_remote_linkable_and_others_local_only() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+
+        for (args, expected_kind) in [
+            (
+                s(&[
+                    "--crate-type",
+                    "bin",
+                    "--target",
+                    "x86_64-unknown-linux-gnu",
+                    "-C",
+                    "linker-plugin-lto",
+                    "src/main.rs",
+                ]),
+                RemoteLinkKind::Bin,
+            ),
+            (
+                s(&[
+                    "--test",
+                    "--target",
+                    "x86_64-unknown-linux-gnu",
+                    "-Clinker-plugin-lto=yes",
+                    "tests/it.rs",
+                ]),
+                RemoteLinkKind::Test,
+            ),
+            (
+                s(&[
+                    "--crate-type",
+                    "cdylib",
+                    "--target",
+                    "aarch64-unknown-linux-gnu",
+                    "--codegen=linker_plugin_lto=on",
+                    "src/lib.rs",
+                ]),
+                RemoteLinkKind::Cdylib,
+            ),
+        ] {
+            match classify_driver_args_for_host_with_sysroot(
+                &args,
+                cwd,
+                Some(cwd),
+                None,
+                None,
+                &[],
+                Some("x86_64-unknown-linux-gnu"),
+                false,
+                None,
+            ) {
+                Classification::RemoteLinkable {
+                    remote,
+                    shardable_fallback: None,
+                    ..
+                } => {
+                    assert_eq!(remote.remote_link_kind, expected_kind);
+                    assert!(remote.linker_plugin_lto);
+                }
+                other => panic!("expected RemoteLinkable for {args:?}, got {other:?}"),
+            }
+        }
+
+        for local_args in [
+            s(&[
+                "--crate-type",
+                "proc-macro",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            s(&[
+                "--crate-type",
+                "bin",
+                "--target",
+                "aarch64-apple-darwin",
+                "-C",
+                "linker-plugin-lto",
+                "src/main.rs",
+            ]),
+            s(&[
+                "--crate-type",
+                "bin",
+                "--target",
+                "x86_64-pc-windows-msvc",
+                "-C",
+                "linker-plugin-lto",
+                "src/main.rs",
+            ]),
+            s(&[
+                "--crate-type",
+                "bin",
+                "--target",
+                "wasm32-unknown-unknown",
+                "-C",
+                "linker-plugin-lto",
+                "src/main.rs",
+            ]),
+            s(&[
+                "--crate-type",
+                "bin",
+                "--target",
+                "x86_64-unknown-linux-musl",
+                "-C",
+                "linker-plugin-lto",
+                "src/main.rs",
+            ]),
+        ] {
+            assert!(
+                matches!(
+                    classify_driver_args_for_host_with_sysroot(
+                        &local_args,
+                        cwd,
+                        Some(cwd),
+                        None,
+                        None,
+                        &[],
+                        Some("x86_64-unknown-linux-gnu"),
+                        false,
+                        None,
+                    ),
+                    Classification::LocalOnly { .. }
+                ),
+                "expected LocalOnly for {local_args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn strips_verified_sysroot_gcc_ld_b_and_rejects_unverified_b() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+        let sysroot = cwd.join("toolchain");
+        let gcc_ld = sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld");
+        fs::create_dir_all(&gcc_ld).unwrap();
+        let gcc_ld_str = gcc_ld.to_string_lossy().to_string();
+
+        // 1. 1-token -B<sysroot>/.../gcc-ld, 2-token -B <path>, and inside -C link-args="..."
+        for args in [
+            s(&[
+                "--crate-type",
+                "bin",
+                "-C",
+                &format!("link-arg=-B{gcc_ld_str}"),
+                "src/main.rs",
+            ]),
+            s(&[
+                "--crate-type",
+                "bin",
+                "-C",
+                "link-arg=-B",
+                "-C",
+                &format!("link-arg={gcc_ld_str}"),
+                "src/main.rs",
+            ]),
+            s(&[
+                "--crate-type",
+                "bin",
+                "-C",
+                &format!("link-args=-B {gcc_ld_str} -Wl,-z,relro"),
+                "src/main.rs",
+            ]),
+        ] {
+            assert!(args_contain_link_arg_b(&args, cwd));
+            match classify_driver_args_for_host_with_sysroot(
+                &args,
+                cwd,
+                Some(cwd),
+                None,
+                None,
+                &[],
+                Some("x86_64-unknown-linux-gnu"),
+                false,
+                Some(&sysroot),
+            ) {
+                Classification::RemoteLinkable { remote, .. } => {
+                    assert!(
+                        !remote.normalized_args.iter().any(|a| a.contains("-B")),
+                        "expected -B to be stripped from {:?}",
+                        remote.normalized_args
+                    );
+                }
+                other => panic!("expected RemoteLinkable for {args:?}, got {other:?}"),
+            }
+        }
+
+        // 2. Rejects -B when rustc_sysroot == None, arbitrary -B/usr/bin, wrong suffix, and dangling -B at EOF.
+        let verified_1tok = s(&[
+            "--crate-type",
+            "bin",
+            "-C",
+            &format!("link-arg=-B{gcc_ld_str}"),
+            "src/main.rs",
+        ]);
+        assert!(matches!(
+            classify_driver_args_for_host_with_sysroot(
+                &verified_1tok,
+                cwd,
+                Some(cwd),
+                None,
+                None,
+                &[],
+                Some("x86_64-unknown-linux-gnu"),
+                false,
+                None,
+            ),
+            Classification::ShardableLocalLink(_)
+        ));
+
+        let wrong_suffix = sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/bin/other");
+        fs::create_dir_all(&wrong_suffix).unwrap();
+        let bad_cases = vec![
+            s(&["--crate-type", "bin", "-C", "link-arg=-B/usr/bin", "src/main.rs"]),
+            s(&[
+                "--crate-type",
+                "bin",
+                "-C",
+                &format!("link-arg=-B{}", wrong_suffix.display()),
+                "src/main.rs",
+            ]),
+            s(&["--crate-type", "bin", "-C", "link-arg=-B", "src/main.rs"]),
+            s(&[
+                "--crate-type",
+                "bin",
+                "-C",
+                "link-arg=-B",
+                "-C",
+                "link-arg=-fuse-ld=lld",
+                "src/main.rs",
+            ]),
+        ];
+        for bad in bad_cases {
+            assert!(
+                matches!(
+                    classify_driver_args_for_host_with_sysroot(
+                        &bad,
+                        cwd,
+                        Some(cwd),
+                        None,
+                        None,
+                        &[],
+                        Some("x86_64-unknown-linux-gnu"),
+                        false,
+                        Some(&sysroot),
+                    ),
+                    Classification::ShardableLocalLink(_)
+                ),
+                "expected ShardableLocalLink (disqualified) for {bad:?}"
+            );
+        }
+
+        // 3. Rejects symlink escape outside sysroot.
+        #[cfg(unix)]
+        {
+            let outside = cwd.join("outside_bin");
+            fs::create_dir_all(&outside).unwrap();
+            let esc_sysroot = cwd.join("esc_sysroot");
+            let esc_bin = esc_sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/bin");
+            fs::create_dir_all(&esc_bin).unwrap();
+            let esc_gcc_ld = esc_bin.join("gcc-ld");
+            std::os::unix::fs::symlink(&outside, &esc_gcc_ld).unwrap();
+            let esc_args = s(&[
+                "--crate-type",
+                "bin",
+                "-C",
+                &format!("link-arg=-B{}", esc_gcc_ld.display()),
+                "src/main.rs",
+            ]);
+            assert!(matches!(
+                classify_driver_args_for_host_with_sysroot(
+                    &esc_args,
+                    cwd,
+                    Some(cwd),
+                    None,
+                    None,
+                    &[],
+                    Some("x86_64-unknown-linux-gnu"),
+                    false,
+                    Some(&esc_sysroot),
+                ),
+                Classification::ShardableLocalLink(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn strips_thinlto_wl_flags_all_forms_and_rejects_malformed() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+        let sysroot = cwd.join("toolchain");
+        let gcc_ld = sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld");
+        fs::create_dir_all(&gcc_ld).unwrap();
+        let gcc_ld_str = gcc_ld.to_string_lossy().to_string();
+
+        // 1. Fully stripped forms + -C linker=clang-22
+        let full_strip_args = s(&[
+            "--crate-type",
+            "bin",
+            "-C",
+            "linker=clang-22",
+            "-C",
+            "linker-plugin-lto",
+            "-C",
+            "link-arg=-Wl,--thinlto-jobs=16",
+            "-C",
+            "link-arg=-Wl,--thinlto-cache-dir=/tmp/c",
+            "-C",
+            "link-arg=-Wl,--thinlto-cache-policy=cache_size_bytes=8g",
+            "-C",
+            "link-arg=-Wl,--thinlto-jobs,16",
+            "-C",
+            "link-arg=-Wl,--thinlto-jobs",
+            "-C",
+            "link-arg=-Wl,16",
+            "src/main.rs",
+        ]);
+        match classify_driver_args_for_host_with_sysroot(
+            &full_strip_args,
+            cwd,
+            Some(cwd),
+            None,
+            None,
+            &[],
+            Some("x86_64-unknown-linux-gnu"),
+            false,
+            Some(&sysroot),
+        ) {
+            Classification::RemoteLinkable {
+                remote,
+                shardable_fallback: None,
+                ..
+            } => {
+                assert!(remote.linker_plugin_lto);
+                assert!(!remote.normalized_args.iter().any(|a| a.contains("clang-22")));
+                assert!(!remote.normalized_args.iter().any(|a| a.contains("thinlto")));
+                assert!(!remote.normalized_args.iter().any(|a| a.contains("-Wl,16")));
+            }
+            other => panic!("expected RemoteLinkable, got {other:?}"),
+        }
+
+        // 2. Mixed -Wl,--as-needed,--thinlto-jobs=16,-z,relro -> ReplaceValue
+        let mixed_wl = s(&[
+            "--crate-type",
+            "bin",
+            "-C",
+            "linker-plugin-lto",
+            "-C",
+            "link-arg=-Wl,--as-needed,--thinlto-jobs=16,-z,relro",
+            "src/main.rs",
+        ]);
+        match classify_driver_args_for_host_with_sysroot(
+            &mixed_wl,
+            cwd,
+            Some(cwd),
+            None,
+            None,
+            &[],
+            Some("x86_64-unknown-linux-gnu"),
+            false,
+            Some(&sysroot),
+        ) {
+            Classification::RemoteLinkable { remote, .. } => {
+                assert!(
+                    remote
+                        .normalized_args
+                        .iter()
+                        .any(|a| a == "link-arg=-Wl,--as-needed,-z,relro"),
+                    "unexpected normalized_args: {:?}",
+                    remote.normalized_args
+                );
+            }
+            other => panic!("expected RemoteLinkable, got {other:?}"),
+        }
+
+        // 3. Mixed -C link-args="-fuse-ld=lld -B<sysroot>/.../gcc-ld -Wl,--thinlto-jobs=16 -Wl,-z,relro"
+        let mixed_link_args = s(&[
+            "--crate-type",
+            "bin",
+            "-C",
+            "linker-plugin-lto",
+            "-C",
+            &format!("link-args=-fuse-ld=lld -B{gcc_ld_str} -Wl,--thinlto-jobs=16 -Wl,-z,relro"),
+            "src/main.rs",
+        ]);
+        match classify_driver_args_for_host_with_sysroot(
+            &mixed_link_args,
+            cwd,
+            Some(cwd),
+            None,
+            None,
+            &[],
+            Some("x86_64-unknown-linux-gnu"),
+            false,
+            Some(&sysroot),
+        ) {
+            Classification::RemoteLinkable { remote, .. } => {
+                assert!(
+                    remote
+                        .normalized_args
+                        .iter()
+                        .any(|a| a == "link-args=-Wl,-z,relro"),
+                    "unexpected normalized_args: {:?}",
+                    remote.normalized_args
+                );
+            }
+            other => panic!("expected RemoteLinkable, got {other:?}"),
+        }
+
+        // 4. Rejects malformed thinlto flags (with linker-plugin-lto -> LocalOnly because disqualified & shardable_fallback=None).
+        for malformed in [
+            s(&[
+                "--crate-type",
+                "bin",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "link-arg=-Wl,--thinlto-jobs=",
+                "src/main.rs",
+            ]),
+            s(&[
+                "--crate-type",
+                "bin",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "link-arg=-Wl,-z,--thinlto-jobs=16",
+                "src/main.rs",
+            ]),
+            s(&[
+                "--crate-type",
+                "bin",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "link-arg=-Wl,--thinlto-jobs=16,-T,evil.ld",
+                "src/main.rs",
+            ]),
+            s(&[
+                "--crate-type",
+                "bin",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "link-arg=-Wl,--thinlto-cache-dir",
+                "src/main.rs",
+            ]),
+        ] {
+            assert!(
+                matches!(
+                    classify_driver_args_for_host_with_sysroot(
+                        &malformed,
+                        cwd,
+                        Some(cwd),
+                        None,
+                        None,
+                        &[],
+                        Some("x86_64-unknown-linux-gnu"),
+                        false,
+                        Some(&sysroot),
+                    ),
+                    Classification::LocalOnly { .. }
+                ),
+                "expected LocalOnly for malformed {malformed:?}"
+            );
         }
     }
 }
