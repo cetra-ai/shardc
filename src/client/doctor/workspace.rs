@@ -1264,6 +1264,7 @@ mod tests {
                 supports_ws_manifest: false,
                 supports_real_ws_manifest: false,
                 supports_self_contained_linking: false,
+                supports_ws_extra_files: false,
                 clang: None,
                 supports_darwin_dsymutil: true,
                 supports_darwin_llvm_ar: true,

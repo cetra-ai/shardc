@@ -2047,6 +2047,7 @@ async fn m13d_prewarmer_darwin_target_demand_queue_e2e() {
                 supports_ws_manifest: false,
                 supports_real_ws_manifest: false,
                 supports_self_contained_linking: false,
+                supports_ws_extra_files: false,
                 clang: None,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,

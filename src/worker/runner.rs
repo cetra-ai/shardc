@@ -3549,6 +3549,7 @@ async fn run_worker_inner(
                 supports_self_contained_linking: kvm_ctx
                     .as_ref()
                     .map_or(true, |k| k.guest_caps.supports_self_contained_linking),
+                supports_ws_extra_files: false,
                 clang: advertised_clang,
                 supports_darwin_dsymutil: advertised_darwin_dsymutil,
                 supports_darwin_llvm_ar: advertised_darwin_llvm_ar,

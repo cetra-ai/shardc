@@ -822,6 +822,7 @@ mod tests {
                     supports_real_ws_manifest: false,
                     supports_self_contained_linking: false,
                     supports_msvc_lld: false,
+                    supports_ws_extra_files: false,
                 },
                 vcpu_count: 4,
                 mem_size_mib: 2048,

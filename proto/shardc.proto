@@ -272,6 +272,7 @@ message WorkerSummary {
   bool supports_ws_manifest = 20;
   bool supports_real_ws_manifest = 21;
   bool supports_self_contained_linking = 22;
+  bool supports_ws_extra_files = 23;
 }
 
 message ClusterStatus {
@@ -584,6 +585,7 @@ message WorkerRegister {
   uint64 max_job_memory_bytes = 22;
   bool supports_real_ws_manifest = 23;
   bool supports_self_contained_linking = 24;
+  bool supports_ws_extra_files = 25;
 }
 
 message WorkerHeartbeat {

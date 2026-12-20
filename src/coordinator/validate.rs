@@ -277,6 +277,11 @@ pub fn validate_execute_request_args_and_env_with_inline_limits(
         &req.normalized_env,
         &req.real_ws_manifest_root,
     )?;
+    validate_ws_extra_manifest(
+        &req.input_manifest,
+        &req.normalized_env,
+        &req.real_ws_manifest_root,
+    )?;
     validate_inline_inputs_with_limits(
         &req.input_manifest,
         &req.inline_inputs,
@@ -424,6 +429,102 @@ pub fn validate_ws_manifest_manifest(
             "real_ws_manifest_root requires ws_manifest/Cargo.toml in input_manifest".to_string(),
         );
     }
+    Ok(())
+}
+
+/// Validates `ws_extra/` entries in `manifest`:
+/// - `kind == InputKind::Regular`, `!is_executable`, `symlink_target.is_empty()`
+/// - valid `ws_extra/<rel>` via `parse_valid_ws_extra_rel`
+/// - cardinality `<= MAX_WS_EXTRA_FILES`, no duplicates, and no pairwise file/dir prefix collision
+///   (e.g. `ws_extra/foo` and `ws_extra/foo/bar`)
+/// - `real_ws_manifest_root.is_empty()` (cannot combine `ws_extra/` with `real_ws_manifest_root`)
+/// - `canonical_ws_rel_dir_from_env(normalized_env)` is `Some(ws_rel)` with `!ws_rel.is_empty()`
+/// - `!ws_extra_rel_conflicts_with_ws_rel(rel, ws_rel)`
+pub fn validate_ws_extra_manifest(
+    manifest: &[InputFile],
+    normalized_env: &[EnvVar],
+    real_ws_manifest_root: &str,
+) -> Result<(), String> {
+    let mut seen_rels: HashSet<&str> = HashSet::new();
+    let mut ancestor_dirs: HashSet<&str> = HashSet::new();
+    let mut ws_extra_count = 0usize;
+
+    for entry in manifest {
+        if entry.canonical_path == "ws_extra"
+            || entry.canonical_path.starts_with(crate::action_key::WS_EXTRA_PREFIX)
+        {
+            ws_extra_count += 1;
+            if ws_extra_count > crate::action_key::MAX_WS_EXTRA_FILES {
+                return Err(format!(
+                    "ws_extra manifest entries exceed MAX_WS_EXTRA_FILES ({})",
+                    crate::action_key::MAX_WS_EXTRA_FILES
+                ));
+            }
+            if entry.kind != InputKind::Regular as i32 {
+                return Err(format!(
+                    "ws_extra manifest entry {:?} must be INPUT_KIND_REGULAR",
+                    entry.canonical_path
+                ));
+            }
+            if entry.is_executable || !entry.symlink_target.is_empty() {
+                return Err(format!(
+                    "ws_extra manifest entry {:?} must not be executable or have symlink_target",
+                    entry.canonical_path
+                ));
+            }
+            let Some(rel) = crate::action_key::parse_valid_ws_extra_rel(&entry.canonical_path)
+            else {
+                return Err(format!(
+                    "invalid ws_extra canonical_path: {:?}",
+                    entry.canonical_path
+                ));
+            };
+            if !seen_rels.insert(rel) {
+                return Err(format!(
+                    "duplicate ws_extra manifest entry: {:?}",
+                    entry.canonical_path
+                ));
+            }
+            for (idx, _) in rel.match_indices('/') {
+                ancestor_dirs.insert(&rel[..idx]);
+            }
+        }
+    }
+
+    if seen_rels.is_empty() {
+        return Ok(());
+    }
+
+    if !real_ws_manifest_root.is_empty() {
+        return Err("ws_extra entries cannot be combined with real_ws_manifest_root".to_string());
+    }
+
+    let Some(ws_rel) = crate::action_key::canonical_ws_rel_dir_from_env(normalized_env) else {
+        return Err(
+            "ws_extra entries require canonical workspace layout CARGO_MANIFEST_DIR".to_string(),
+        );
+    };
+    if ws_rel.is_empty() {
+        return Err(
+            "ws_extra entries require non-empty workspace member relative path".to_string(),
+        );
+    }
+
+    for &rel in &seen_rels {
+        if ancestor_dirs.contains(rel) {
+            return Err(format!(
+                "ws_extra file/directory prefix collision at {:?}",
+                format!("{}{rel}", crate::action_key::WS_EXTRA_PREFIX)
+            ));
+        }
+        if crate::action_key::ws_extra_rel_conflicts_with_ws_rel(rel, ws_rel) {
+            return Err(format!(
+                "ws_extra entry {:?} conflicts with workspace member path {ws_rel:?}",
+                format!("{}{rel}", crate::action_key::WS_EXTRA_PREFIX)
+            ));
+        }
+    }
+
     Ok(())
 }
 
@@ -4855,5 +4956,116 @@ mod tests {
                 "expected execute request rejection for MSVC link-arg {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn validate_ws_extra_manifest_accepts_valid_and_rejects_invalid_and_collisions() {
+        let mk_entry = |path: &str| InputFile {
+            canonical_path: path.to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: "a".repeat(64),
+            symlink_target: String::new(),
+        };
+
+        let mut valid_req = base_valid_request();
+        valid_req.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/ws/src/cmd".to_string(),
+        }];
+        valid_req.input_manifest = vec![mk_entry("ws_extra/README.md"), mk_entry("ws_extra/docs/a.md")];
+        assert_eq!(validate_execute_request_args_and_env(&valid_req), Ok(()));
+
+        // Rejects real_ws_manifest_root non-empty (even with ws_manifest/Cargo.toml + real CARGO_MANIFEST_DIR).
+        let mut with_real_ws = valid_req.clone();
+        with_real_ws.real_ws_manifest_root = "/home/dev/ws".to_string();
+        with_real_ws.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/home/dev/ws/src/cmd".to_string(),
+        }];
+        with_real_ws.input_manifest.push(mk_entry("ws_manifest/Cargo.toml"));
+        assert!(validate_execute_request_args_and_env(&with_real_ws).is_err());
+
+        // Rejects missing canonical workspace CARGO_MANIFEST_DIR.
+        let mut missing_ws_env = valid_req.clone();
+        missing_ws_env.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/src".to_string(),
+        }];
+        assert!(validate_execute_request_args_and_env(&missing_ws_env).is_err());
+
+        // Rejects root workspace CARGO_MANIFEST_DIR=/__shardc__/ws (empty ws_rel).
+        let mut empty_ws_rel = valid_req.clone();
+        empty_ws_rel.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/ws".to_string(),
+        }];
+        assert!(validate_execute_request_args_and_env(&empty_ws_rel).is_err());
+
+        // Rejects non-regular kinds (Symlink and TreeBundle).
+        for kind in [InputKind::Symlink as i32, InputKind::TreeBundle as i32] {
+            let mut req = valid_req.clone();
+            req.input_manifest = vec![InputFile {
+                kind,
+                ..mk_entry("ws_extra/README.md")
+            }];
+            assert!(validate_execute_request_args_and_env(&req).is_err());
+        }
+
+        // Rejects is_executable = true.
+        let mut exec_req = valid_req.clone();
+        exec_req.input_manifest = vec![InputFile {
+            is_executable: true,
+            ..mk_entry("ws_extra/README.md")
+        }];
+        assert!(validate_execute_request_args_and_env(&exec_req).is_err());
+
+        // Rejects non-empty symlink_target.
+        let mut sym_target_req = valid_req.clone();
+        sym_target_req.input_manifest = vec![InputFile {
+            symlink_target: "../target".to_string(),
+            ..mk_entry("ws_extra/README.md")
+        }];
+        assert!(validate_execute_request_args_and_env(&sym_target_req).is_err());
+
+        // Rejects duplicate path.
+        let mut dup_req = valid_req.clone();
+        dup_req.input_manifest = vec![mk_entry("ws_extra/README.md"), mk_entry("ws_extra/README.md")];
+        assert!(validate_execute_request_args_and_env(&dup_req).is_err());
+
+        // Rejects > MAX_WS_EXTRA_FILES.
+        let mut too_many_req = valid_req.clone();
+        too_many_req.input_manifest = (0..=crate::action_key::MAX_WS_EXTRA_FILES)
+            .map(|i| mk_entry(&format!("ws_extra/f_{i}.txt")))
+            .collect();
+        assert!(validate_execute_request_args_and_env(&too_many_req).is_err());
+
+        // Rejects collision with ws_rel and Cargo.toml and invalid ws_extra paths.
+        for bad_path in [
+            "ws_extra",
+            "ws_extra/",
+            "ws_extra/src",
+            "ws_extra/src/cmd",
+            "ws_extra/src/cmd/x",
+            "ws_extra/Cargo.toml",
+            "ws_extra/Cargo.toml/x",
+            "ws_extra/../README.md",
+        ] {
+            let mut req = valid_req.clone();
+            req.input_manifest = vec![mk_entry(bad_path)];
+            assert!(
+                validate_execute_request_args_and_env(&req).is_err(),
+                "expected rejection for {bad_path:?}"
+            );
+        }
+
+        // Rejects non-adjacent file/dir prefix collision ("a", "a-b", "a/c").
+        let mut collision_req = valid_req.clone();
+        collision_req.input_manifest = vec![
+            mk_entry("ws_extra/a"),
+            mk_entry("ws_extra/a-b"),
+            mk_entry("ws_extra/a/c"),
+        ];
+        assert!(validate_execute_request_args_and_env(&collision_req).is_err());
     }
 }

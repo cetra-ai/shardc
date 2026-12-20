@@ -1504,6 +1504,7 @@ async fn wasm32_falls_back_when_worker_lacks_self_contained_capability() {
             supports_ws_manifest: false,
             supports_real_ws_manifest: false,
             supports_self_contained_linking: false,
+            supports_ws_extra_files: false,
             clang: None,
             supports_darwin_dsymutil: false,
             supports_darwin_llvm_ar: false,

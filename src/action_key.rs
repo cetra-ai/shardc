@@ -283,6 +283,78 @@ pub fn request_requires_real_ws_manifest(req: &ExecuteRequest) -> bool {
         || (requested_manifest_dir_mount(req).is_some() && request_has_ws_manifest(req))
 }
 
+pub const WS_EXTRA_PREFIX: &str = "ws_extra/";
+pub const MAX_WS_EXTRA_FILES: usize = 64;
+pub const MAX_WS_EXTRA_PATH_DEPTH: usize = 16;
+pub const MAX_WS_EXTRA_PATH_LEN: usize = 4096;
+
+/// Returns `Some(rel)` (the workspace-root-relative path after `"ws_extra/"`) iff
+/// `canonical_path` is a valid `ws_extra/<rel>` staging path:
+/// - starts with `"ws_extra/"` with non-empty `rel` (`rel.len() <= MAX_WS_EXTRA_PATH_LEN`)
+/// - contains no NUL, backslash, ASCII control chars, or substring `"__shardc__"` (`!rel.contains("__shardc__")`, matching `workspace_relative_subdir`)
+/// - every `/`-separated segment is non-empty and not `.` or `..`
+/// - depth (segment count) `<= MAX_WS_EXTRA_PATH_DEPTH`
+/// - does not equal `"Cargo.toml"` or start with `"Cargo.toml/"`
+pub fn parse_valid_ws_extra_rel(canonical_path: &str) -> Option<&str> {
+    let rel = canonical_path.strip_prefix(WS_EXTRA_PREFIX)?;
+    if rel.is_empty() || rel.len() > MAX_WS_EXTRA_PATH_LEN {
+        return None;
+    }
+    if rel.contains('\0')
+        || rel.contains('\\')
+        || rel.chars().any(|c| c.is_ascii_control())
+        || rel.contains("__shardc__")
+    {
+        return None;
+    }
+    if rel == "Cargo.toml" || rel.starts_with("Cargo.toml/") {
+        return None;
+    }
+    let mut depth = 0usize;
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        depth += 1;
+        if depth > MAX_WS_EXTRA_PATH_DEPTH {
+            return None;
+        }
+    }
+    Some(rel)
+}
+
+/// Returns `true` iff `canonical_path` is a valid `ws_extra/<rel>` path.
+pub fn is_valid_ws_extra_canonical_path(canonical_path: &str) -> bool {
+    parse_valid_ws_extra_rel(canonical_path).is_some()
+}
+
+/// Returns `true` iff `extra_rel` (a validated path relative to workspace root)
+/// collides with `Cargo.toml` or with the member directory `ws_rel` (either equal to
+/// `ws_rel`, nested under `ws_rel/`, or an ancestor prefix of `ws_rel`).
+pub fn ws_extra_rel_conflicts_with_ws_rel(extra_rel: &str, ws_rel: &str) -> bool {
+    if extra_rel.is_empty()
+        || ws_rel.is_empty()
+        || extra_rel == "Cargo.toml"
+        || extra_rel.starts_with("Cargo.toml/")
+        || extra_rel == ws_rel
+    {
+        return true;
+    }
+    extra_rel
+        .strip_prefix(ws_rel)
+        .is_some_and(|rest| rest.starts_with('/'))
+        || ws_rel
+            .strip_prefix(extra_rel)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Returns `true` iff `req.input_manifest` contains any `"ws_extra"` or `"ws_extra/..."` entry.
+pub fn request_has_ws_extra_files(req: &ExecuteRequest) -> bool {
+    req.input_manifest
+        .iter()
+        .any(|f| f.canonical_path == "ws_extra" || f.canonical_path.starts_with(WS_EXTRA_PREFIX))
+}
+
 fn is_safe_rustdoc_filter_token(tok: &str) -> bool {
     !tok.is_empty()
         && !tok.starts_with('-')
@@ -3816,5 +3888,81 @@ mod tests {
             other.target_triple = other_target.to_string();
             assert!(!analyze_bitcode_sharding(&other).eligible);
         }
+    }
+
+    #[test]
+    fn ws_extra_path_validation_conflict_and_action_key_sensitivity() {
+        assert_eq!(parse_valid_ws_extra_rel("ws_extra/README.md"), Some("README.md"));
+        assert_eq!(
+            parse_valid_ws_extra_rel("ws_extra/docs/shared/info.md"),
+            Some("docs/shared/info.md")
+        );
+        assert!(is_valid_ws_extra_canonical_path("ws_extra/README.md"));
+        assert!(is_valid_ws_extra_canonical_path("ws_extra/docs/shared/info.md"));
+
+        let depth_16 = format!("ws_extra/{}", vec!["d"; MAX_WS_EXTRA_PATH_DEPTH].join("/"));
+        assert!(is_valid_ws_extra_canonical_path(&depth_16));
+        let depth_17 = format!("ws_extra/{}", vec!["d"; MAX_WS_EXTRA_PATH_DEPTH + 1].join("/"));
+        assert!(!is_valid_ws_extra_canonical_path(&depth_17));
+
+        for bad in [
+            "ws_extra",
+            "ws_extra/",
+            "ws_extra/Cargo.toml",
+            "ws_extra/Cargo.toml/x",
+            "ws_extra/../README.md",
+            "ws_extra/./README.md",
+            "ws_extra/a//b",
+            "ws_extra/a\\b",
+            "ws_extra/__shardc__/a",
+            "ws_extra/a\0b",
+            "ws_extra/a\nb",
+            &depth_17,
+        ] {
+            assert_eq!(parse_valid_ws_extra_rel(bad), None, "bad={bad:?}");
+            assert!(!is_valid_ws_extra_canonical_path(bad), "bad={bad:?}");
+        }
+
+        // Conflict checks against ws_rel = "src/cmd"
+        for conflict in ["src/cmd", "src/cmd/foo", "src", "Cargo.toml", "Cargo.toml/x", ""] {
+            assert!(
+                ws_extra_rel_conflicts_with_ws_rel(conflict, "src/cmd"),
+                "expected conflict for {conflict:?}"
+            );
+        }
+        assert!(ws_extra_rel_conflicts_with_ws_rel("README.md", ""));
+        for ok in ["README.md", "src/other/file.txt", "src2/file.txt"] {
+            assert!(
+                !ws_extra_rel_conflicts_with_ws_rel(ok, "src/cmd"),
+                "unexpected conflict for {ok:?}"
+            );
+        }
+
+        let base = sample_request();
+        assert!(!request_has_ws_extra_files(&base));
+        let base_key = compute_action_key(&base);
+
+        let mut with_extra_a = base.clone();
+        with_extra_a.input_manifest.push(InputFile {
+            canonical_path: "ws_extra/README.md".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: "a".repeat(64),
+            symlink_target: String::new(),
+        });
+        assert!(request_has_ws_extra_files(&with_extra_a));
+        let key_a = compute_action_key(&with_extra_a);
+        assert_ne!(base_key, key_a);
+
+        let mut with_extra_b = base.clone();
+        with_extra_b.input_manifest.push(InputFile {
+            canonical_path: "ws_extra/README.md".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: "b".repeat(64),
+            symlink_target: String::new(),
+        });
+        let key_b = compute_action_key(&with_extra_b);
+        assert_ne!(key_a, key_b);
     }
 }

@@ -658,6 +658,7 @@ struct WorkerSessionEntry {
     supports_workspace_layout: bool,
     supports_ws_manifest: bool,
     supports_real_ws_manifest: bool,
+    supports_ws_extra_files: bool,
     supports_self_contained_linking: bool,
     supports_conditional_overlapped_upload: bool,
     supports_darwin_dsymutil: bool,
@@ -919,6 +920,7 @@ struct RustWaiterSpec {
     requires_workspace_layout: bool,
     requires_ws_manifest: bool,
     requires_real_ws_manifest: bool,
+    requires_ws_extra_files: bool,
     require_cranelift: bool,
     require_darwin_dsymutil: bool,
     require_clippy: bool,
@@ -1935,6 +1937,7 @@ impl CoordinatorState {
         let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
         let requires_real_ws_manifest = crate::action_key::request_requires_real_ws_manifest(req);
         let requires_ws_manifest = request_has_ws_manifest(req) && !requires_real_ws_manifest;
+        let requires_ws_extra_files = crate::action_key::request_has_ws_extra_files(req);
         let require_cranelift = request_requires_cranelift(req);
         let require_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
         let require_clippy = request_requires_clippy(req);
@@ -1961,6 +1964,7 @@ impl CoordinatorState {
             requires_workspace_layout,
             requires_ws_manifest,
             requires_real_ws_manifest,
+            requires_ws_extra_files,
             require_cranelift,
             require_darwin_dsymutil,
             require_clippy,
@@ -2107,6 +2111,7 @@ impl CoordinatorState {
             reg.supports_out_dir_mount && is_sandboxed_mode(&sandbox_mode);
         let supports_ws_manifest = reg.supports_ws_manifest && reg.supports_workspace_layout;
         let supports_real_ws_manifest = reg.supports_real_ws_manifest && supports_manifest_dir_mount;
+        let supports_ws_extra_files = reg.supports_ws_extra_files && reg.supports_workspace_layout;
 
         let (owner_token_id, tenant_pool) = match principal {
             AuthPrincipal::Legacy => {
@@ -2223,6 +2228,7 @@ impl CoordinatorState {
                 supports_workspace_layout: reg.supports_workspace_layout,
                 supports_ws_manifest,
                 supports_real_ws_manifest,
+                supports_ws_extra_files,
                 supports_self_contained_linking: reg.supports_self_contained_linking,
                 supports_conditional_overlapped_upload: reg.supports_conditional_overlapped_upload,
                 supports_darwin_dsymutil: reg.supports_darwin_dsymutil,
@@ -4026,6 +4032,7 @@ impl CoordinatorState {
         let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
         let requires_real_ws_manifest = crate::action_key::request_requires_real_ws_manifest(req);
         let requires_ws_manifest = request_has_ws_manifest(req) && !requires_real_ws_manifest;
+        let requires_ws_extra_files = crate::action_key::request_has_ws_extra_files(req);
         let require_cranelift = request_requires_cranelift(req);
         let require_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
         let require_darwin_llvm_ar = (crate::worker::toolchain::is_darwin_target(&req.target_triple)
@@ -4075,6 +4082,7 @@ impl CoordinatorState {
                         requires_workspace_layout,
                         requires_ws_manifest,
                         requires_real_ws_manifest,
+                        requires_ws_extra_files,
                         false,
                         require_cranelift,
                         Some(target_arch),
@@ -4696,6 +4704,7 @@ impl CoordinatorState {
                     supports_workspace_layout: w.supports_workspace_layout,
                     supports_ws_manifest: w.supports_ws_manifest,
                     supports_real_ws_manifest: w.supports_real_ws_manifest,
+                    supports_ws_extra_files: w.supports_ws_extra_files,
                     supports_self_contained_linking: w.supports_self_contained_linking,
                     clang: w.clang.clone(),
                     supports_darwin_dsymutil: w.supports_darwin_dsymutil,
@@ -4907,6 +4916,7 @@ impl CoordinatorState {
                     supports_workspace_layout: bool,
                     supports_ws_manifest: bool,
                     supports_real_ws_manifest: bool,
+                    supports_ws_extra_files: bool,
                     supports_self_contained_linking: bool,
                     supports_darwin_dsymutil: bool,
                     supports_darwin_llvm_ar: bool,
@@ -4946,6 +4956,7 @@ impl CoordinatorState {
                             supports_workspace_layout: w.supports_workspace_layout,
                             supports_ws_manifest: w.supports_ws_manifest,
                             supports_real_ws_manifest: w.supports_real_ws_manifest,
+                            supports_ws_extra_files: w.supports_ws_extra_files,
                             supports_self_contained_linking: w.supports_self_contained_linking,
                             supports_darwin_dsymutil: w.supports_darwin_dsymutil,
                             supports_darwin_llvm_ar: w.supports_darwin_llvm_ar,
@@ -4985,6 +4996,7 @@ impl CoordinatorState {
                             supports_workspace_layout,
                             supports_ws_manifest,
                             supports_real_ws_manifest,
+                            supports_ws_extra_files,
                             supports_self_contained_linking,
                             supports_darwin_dsymutil,
                             supports_darwin_llvm_ar,
@@ -5020,6 +5032,7 @@ impl CoordinatorState {
                         supports_workspace_layout,
                         supports_ws_manifest,
                         supports_real_ws_manifest,
+                        supports_ws_extra_files,
                         supports_self_contained_linking,
                         clang: clang_key.as_ref().map(CanonicalClangKey::to_proto),
                         supports_darwin_dsymutil,
@@ -7671,6 +7684,7 @@ fn worker_matches_spec(
     requires_workspace_layout: bool,
     requires_ws_manifest: bool,
     requires_real_ws_manifest: bool,
+    requires_ws_extra_files: bool,
     require_cgu_sharding: bool,
     require_cranelift: bool,
     require_bitcode_target_arch: Option<&str>,
@@ -7698,6 +7712,9 @@ fn worker_matches_spec(
         return false;
     }
     if requires_real_ws_manifest && !worker.supports_real_ws_manifest {
+        return false;
+    }
+    if requires_ws_extra_files && !worker.supports_ws_extra_files {
         return false;
     }
     if (require_darwin_dsymutil && !worker.supports_darwin_dsymutil)
@@ -7857,6 +7874,7 @@ fn matches_requirements(
     let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
     let requires_real_ws_manifest = crate::action_key::request_requires_real_ws_manifest(req);
     let requires_ws_manifest = request_has_ws_manifest(req) && !requires_real_ws_manifest;
+    let requires_ws_extra_files = crate::action_key::request_has_ws_extra_files(req);
     let require_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
     let require_clippy = request_requires_clippy(req);
     let require_rustdoc = request_requires_rustdoc(req);
@@ -7878,6 +7896,7 @@ fn matches_requirements(
         requires_workspace_layout,
         requires_ws_manifest,
         requires_real_ws_manifest,
+        requires_ws_extra_files,
         require_cgu_sharding,
         require_cranelift,
         None,
@@ -7942,6 +7961,7 @@ fn worker_eligible_for_auto_install(
     let requires_workspace_layout = canonical_ws_rel_dir(req).is_some();
     let requires_real_ws_manifest = crate::action_key::request_requires_real_ws_manifest(req);
     let requires_ws_manifest = request_has_ws_manifest(req) && !requires_real_ws_manifest;
+    let requires_ws_extra_files = crate::action_key::request_has_ws_extra_files(req);
     let require_rustdoc = request_requires_rustdoc(req);
     let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
     let requires_darwin_dsymutil = crate::action_key::request_requires_darwin_dsymutil(req);
@@ -7962,6 +7982,9 @@ fn worker_eligible_for_auto_install(
         return false;
     }
     if requires_real_ws_manifest && !w.supports_real_ws_manifest {
+        return false;
+    }
+    if requires_ws_extra_files && !w.supports_ws_extra_files {
         return false;
     }
     if requires_darwin_dsymutil && !w.supports_darwin_dsymutil {
@@ -8063,6 +8086,9 @@ fn worker_eligible_for_auto_install_spec(
         return false;
     }
     if spec.requires_real_ws_manifest && !w.supports_real_ws_manifest {
+        return false;
+    }
+    if spec.requires_ws_extra_files && !w.supports_ws_extra_files {
         return false;
     }
     if spec.require_darwin_dsymutil && !w.supports_darwin_dsymutil {
@@ -8171,6 +8197,7 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
                     spec.requires_workspace_layout,
                     spec.requires_ws_manifest,
                     spec.requires_real_ws_manifest,
+                    spec.requires_ws_extra_files,
                     false,
                     spec.require_cranelift,
                     None,
@@ -10382,6 +10409,7 @@ mod tests {
                 supports_workspace_layout: false,
                 supports_ws_manifest: false,
                 supports_real_ws_manifest: false,
+                supports_ws_extra_files: false,
                 supports_self_contained_linking: false,
                 cas_advertise_url: None,
                 direct_fetch_hmac_secret: None,
@@ -10690,6 +10718,7 @@ mod tests {
                 max_job_memory_bytes: 0,
                 supports_real_ws_manifest: false,
                 supports_self_contained_linking: false,
+                supports_ws_extra_files: false,
             }
         };
 
@@ -12430,6 +12459,7 @@ mod tests {
                 max_job_memory_bytes: 0,
                 supports_real_ws_manifest: false,
                 supports_self_contained_linking: false,
+                supports_ws_extra_files: false,
             }
         };
 
@@ -13749,6 +13779,7 @@ mod tests {
                         max_job_memory_bytes: 0,
                         supports_real_ws_manifest: false,
                         supports_self_contained_linking: false,
+                        supports_ws_extra_files: false,
                     },
                     tx,
                     sd_tx,
@@ -13987,6 +14018,7 @@ mod tests {
                     max_job_memory_bytes: 0,
                     supports_real_ws_manifest: false,
                     supports_self_contained_linking: false,
+                    supports_ws_extra_files: false,
                 },
                 tx,
                 sd_tx,
@@ -14102,6 +14134,7 @@ mod tests {
                         max_job_memory_bytes: 0,
                         supports_real_ws_manifest: false,
                         supports_self_contained_linking: false,
+                        supports_ws_extra_files: false,
                     },
                     tx,
                     sd_tx,
@@ -18862,6 +18895,210 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn register_and_schedule_respect_supports_ws_extra_files_clamping_grouping_and_waiters() {
+        use crate::coordinator::auth::TenantQuotas;
+        use crate::proto::{EnvVar, InputFile, InputKind};
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(false),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let worker_token = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let tenant = AuthPrincipal::Tenant {
+            tenant_id: "acme".to_string(),
+            token_id: "tok_acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas {
+                fair_share_weight: 1,
+                max_concurrent_jobs: 16,
+                max_private_cas_bytes: 1024,
+                max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
+            },
+            suspended: false,
+        };
+        let access = state.dispatch_access_for_principal(&tenant);
+
+        let reg_worker = |id: &str,
+                          supports_workspace_layout: bool,
+                          supports_ws_extra_files: bool,
+                          speed: f64| {
+            let (tx, _rx) = mpsc::channel(8);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let sid = state.alloc_session_id();
+            state
+                .register_worker_for_principal(
+                    &worker_token,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 1,
+                        toolchains: vec![sharding_toolchain(false)],
+                        auto_install_toolchains: true,
+                        speed_score: speed,
+                        tenant_pool: "default".to_string(),
+                        sandbox_mode: crate::config::SANDBOX_MODE_NONE.to_string(),
+                        supports_workspace_layout,
+                        supports_ws_extra_files,
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            sid
+        };
+
+        // 1. Registering supports_ws_extra_files=true with supports_workspace_layout=false must clamp to false.
+        let _sid_clamped = reg_worker("w-clamped", false, true, 200.0);
+        // 2. Registering supports_workspace_layout=true with supports_ws_extra_files=false stays false.
+        let sid_ws_no_extra = reg_worker("w-ws-only", true, false, 100.0);
+
+        let admin_status_1 = state.cluster_status(None).unwrap();
+        let clamped_summary = admin_status_1
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-clamped")
+            .unwrap();
+        assert!(
+            !clamped_summary.supports_ws_extra_files,
+            "supports_ws_extra_files must be clamped to false when supports_workspace_layout is false"
+        );
+
+        let mut ws_extra_req = sharding_request();
+        ws_extra_req.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/ws/crates/sub".to_string(),
+        }];
+        ws_extra_req.input_manifest = vec![InputFile {
+            canonical_path: "ws_extra/README.md".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: "a".repeat(64),
+            symlink_target: String::new(),
+        }];
+
+        // Missing toolchain request requiring ws_extra skips workers without supports_ws_extra_files for auto_install.
+        let mut missing_tc_req = ws_extra_req.clone();
+        missing_tc_req.rustc_commit_hash = "deadbeefdeadbeef".to_string();
+        match state.try_assign_job_for_waiter_with_access(
+            &missing_tc_req,
+            None,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => {
+                assert!(
+                    auto_install_targets.is_empty(),
+                    "auto_install_targets must skip workers without supports_ws_extra_files"
+                );
+            }
+            other => panic!("expected NoEligibleWorker, got {other:?}"),
+        }
+
+        // 3. Register a worker with both supports_workspace_layout=true and supports_ws_extra_files=true.
+        let sid_ws_extra = reg_worker("w-ws-extra", true, true, 1.0);
+        let admin_status_2 = state.cluster_status(None).unwrap();
+        let yes_summary = admin_status_2
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-ws-extra")
+            .unwrap();
+        assert!(yes_summary.supports_ws_extra_files);
+
+        // Plain workspace-layout request (no ws_extra/) still routes to faster w-ws-only.
+        let mut plain_ws_req = sharding_request();
+        plain_ws_req.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/ws/crates/sub".to_string(),
+        }];
+        let plain_job = match state.try_assign_job_for_waiter_with_access(
+            &plain_ws_req,
+            None,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected plain ws job Assigned, got {other:?}"),
+        };
+        assert_eq!(plain_job.worker_id, "w-ws-only");
+
+        // Request with ws_extra/README.md routes ONLY to w-ws-extra.
+        let extra_job = match state.try_assign_job_for_waiter_with_access(
+            &ws_extra_req,
+            None,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected ws_extra job Assigned, got {other:?}"),
+        };
+        assert_eq!(extra_job.worker_id, "w-ws-extra");
+
+        // 4. Waiter for ws_extra_req wakes ONLY when w-ws-extra frees, not w-ws-only.
+        let waiter = state.register_queue_waiter_with_access(&ws_extra_req, None, access.clone());
+        let notified = waiter.notified_owned();
+        tokio::pin!(notified);
+
+        state.finish_job(
+            sid_ws_no_extra,
+            &plain_job.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut notified)
+                .await
+                .is_err(),
+            "freeing worker without supports_ws_extra_files must not wake ws_extra waiter"
+        );
+
+        state.finish_job(
+            sid_ws_extra,
+            &extra_job.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        tokio::time::timeout(Duration::from_secs(1), &mut notified)
+            .await
+            .expect("freeing supports_ws_extra_files worker must wake ws_extra waiter");
+        drop(waiter);
+
+        // 5. Tenant grouped status keeps w-ws-only and w-ws-extra distinct (plus w-clamped).
+        let tenant_status = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(
+            tenant_status.workers.len(),
+            3,
+            "workers differing by supports_ws_extra_files must stay distinct in grouped status"
+        );
+        assert_eq!(
+            tenant_status
+                .workers
+                .iter()
+                .filter(|w| w.supports_ws_extra_files)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn try_assign_job_with_memory_floor_filters_and_prefers_largest_memory_worker() {
         let dir = TempDir::new().unwrap();
         let cfg = Config {
@@ -19503,6 +19740,7 @@ mod tests {
                         max_job_memory_bytes: 0,
                         supports_real_ws_manifest: false,
                         supports_self_contained_linking: false,
+                        supports_ws_extra_files: false,
                     },
                     tx,
                     sd_tx,
@@ -19727,6 +19965,7 @@ mod tests {
             requires_workspace_layout: false,
             requires_ws_manifest: false,
             requires_real_ws_manifest: false,
+            requires_ws_extra_files: false,
             require_cranelift: false,
             require_darwin_dsymutil: false,
             require_clippy: false,
