@@ -39,6 +39,7 @@ use crate::coordinator::auth::{
     TokenStore, TokenStoreError, TrialLimitViolation, now_unix_secs,
 };
 use crate::coordinator::build_script_service::BuildScriptCacheServiceImpl;
+use crate::coordinator::dtlto_transient::TransientReserveGuard;
 use crate::coordinator::prewarm::extract_prewarm_spec_from_request;
 use crate::coordinator::singleflight::{
     CFlightCompleted, CFlightTerminal, CFollowerGuard, CJoinOrStart, CSingleflightKey,
@@ -59,6 +60,7 @@ use crate::proto::build_telemetry_service_server::{
     BuildTelemetryService, BuildTelemetryServiceServer,
 };
 use crate::proto::cas_service_server::{CasService, CasServiceServer};
+use crate::proto::dtlto_service_server::{DtltoService, DtltoServiceServer};
 use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
 use crate::proto::identity_service_server::{IdentityService, IdentityServiceServer};
 use crate::proto::prewarm_service_server::{PrewarmService, PrewarmServiceServer};
@@ -72,7 +74,7 @@ use crate::proto::{
     ConfirmPresignedUploadsResponse, CoordinatorToWorker, CratesIoHint, CreateTokenRequest,
     CreateTokenResponse, DeliverShardObjects, DirectBlobHint, DownloadBlobRequest,
     DrainWorkerRequest, DrainWorkerResponse, DrainWorkerSignal, DriverKind, DtltoLeaderParkAck,
-    DtltoLeaderResumeGrant, ExecuteCRequest,
+    DtltoLeaderResumeGrant, DtltoTransientChunk, DtltoTransientUploadResponse, ExecuteCRequest,
     ExecuteCResponse, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetAdminOverviewRequest, GetAdminOverviewResponse, GetBuildRequest,
@@ -98,7 +100,7 @@ use crate::proto::{
     RequestPresignedUploadUrlsResponse, RevokeTokenRequest, RevokeTokenResponse,
     RotateTokenRequest, RotateTokenResponse, SetTenantSuspendedRequest, SetTenantSuspendedResponse,
     ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec, ShardsAccepted,
-    TenantAdminSummary, TokenRole, UpdateTenantQuotasRequest, UpdateTenantQuotasResponse,
+    TenantAdminSummary, TokenRole, ThinLtoRequestBlobs, UpdateTenantQuotasRequest, UpdateTenantQuotasResponse,
     UploadBlobLiveAck, UploadBlobLiveStage, UploadBlobResponse, UsageBucketProto,
     VerifyAndPinOutputsRequest, VerifyAndPinOutputsResponse, WhoAmIRequest,
     WhoAmIResponse, WorkerAdminInfo, WorkerRegistered, WorkerToCoordinator,
@@ -181,6 +183,11 @@ struct BuildTelemetryServiceImpl {
 
 #[derive(Clone)]
 struct PrewarmServiceImpl {
+    state: Arc<CoordinatorState>,
+}
+
+#[derive(Clone)]
+struct DtltoServiceImpl {
     state: Arc<CoordinatorState>,
 }
 
@@ -2481,6 +2488,12 @@ enum BlobStreamSource {
         pin: PinGuard,
         zstd_level: i32,
     },
+    TransientDisk {
+        path: PathBuf,
+        total_size: u64,
+        pin: PinGuard,
+        zstd_level: i32,
+    },
     Live(Arc<LiveUploadEntry>),
     S3 {
         total_size: u64,
@@ -2738,6 +2751,19 @@ fn prepare_blob_stream_source(
                     return Ok(Some(src));
                 }
             }
+            if let Some((path, total_size, pin)) = state
+                .dtlto_transient
+                .open_for_download(digest)
+                .map_err(cas_err_to_status)?
+            {
+                let zstd_level = resolve_download_zstd_level(total_size, preferred_zstd_level);
+                return Ok(Some(BlobStreamSource::TransientDisk {
+                    path,
+                    total_size,
+                    pin,
+                    zstd_level,
+                }));
+            }
             state.hot_cache.remove(digest);
             Ok(None)
         }
@@ -2756,6 +2782,19 @@ fn prepare_blob_stream_source(
                 try_open_committed_blob_source(state, &key, digest, preferred_zstd_level)?
             {
                 return Ok(Some(src));
+            }
+            if let Some((path, total_size, pin)) = state
+                .dtlto_transient
+                .open_for_download(digest)
+                .map_err(cas_err_to_status)?
+            {
+                let zstd_level = resolve_download_zstd_level(total_size, preferred_zstd_level);
+                return Ok(Some(BlobStreamSource::TransientDisk {
+                    path,
+                    total_size,
+                    pin,
+                    zstd_level,
+                }));
             }
             state.hot_cache.remove(digest);
             Ok(None)
@@ -2842,6 +2881,47 @@ async fn stream_blob_source(
                     .insert_with_level(digest, Arc::new(acc), zstd_level);
             }
             Ok(true)
+        }
+        BlobStreamSource::TransientDisk {
+            path,
+            total_size,
+            pin,
+            zstd_level,
+        } => {
+            let (chunk_tx, mut chunk_rx) = mpsc::channel(8);
+            let enc_handle = spawn_stream_encode_file_chunks_with_level(
+                digest.clone(),
+                path,
+                total_size,
+                String::new(),
+                Some(pin),
+                Some(zstd_level),
+                chunk_tx,
+            );
+
+            let mut outcome: Result<bool, Status> = Ok(true);
+            while let Some(res) = chunk_rx.recv().await {
+                match res {
+                    Err(err) => {
+                        outcome = Err(cas_err_to_status(err));
+                        break;
+                    }
+                    Ok(chunk) => {
+                        if !sink.send_chunk(chunk).await {
+                            outcome = Ok(false);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            drop(chunk_rx);
+            let enc_res = enc_handle.await;
+            state.dtlto_transient.try_delete_if_unpinned(&digest);
+            enc_res.map_err(|e| {
+                Status::internal(format!("download_blob transient encoder task failed: {e}"))
+            })?;
+            outcome
         }
         BlobStreamSource::S3 {
             total_size,
@@ -9554,6 +9634,10 @@ impl WorkerService for WorkerServiceImpl {
         }
 
         let state = Arc::clone(&self.state);
+        let worker_token_id: Option<String> = match &principal {
+            AuthPrincipal::Worker { token_id, .. } => Some(token_id.clone()),
+            _ => None,
+        };
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -9814,11 +9898,69 @@ impl WorkerService for WorkerServiceImpl {
                                         );
                                     }
                                 }
-                                Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(_))
-                                | Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(_))
-                                | Some(worker_to_coordinator::Msg::ThinLtoBatchCancel(_))
-                                | Some(worker_to_coordinator::Msg::ThinLtoBackendDone(_)) => {
+                                Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(submit)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
+                                    let reply = state.submit_dtlto_batch(
+                                        &worker_id,
+                                        session_id,
+                                        worker_token_id.as_deref(),
+                                        submit,
+                                    );
+                                    let msg = CoordinatorToWorker {
+                                        msg: Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(
+                                            reply,
+                                        )),
+                                    };
+                                    let _ = reliable_tx.send(Ok(msg));
+                                }
+                                Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(ready)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
+                                    if let Err(reason) = state.mark_dtlto_batch_inputs_ready(
+                                        &worker_id,
+                                        session_id,
+                                        &ready.batch_id,
+                                        &ready.parent_job_id,
+                                    ) {
+                                        tracing::warn!(
+                                            %worker_id,
+                                            session_id,
+                                            batch_id = %ready.batch_id,
+                                            parent_job_id = %ready.parent_job_id,
+                                            reason = %reason,
+                                            "DTLTO batch inputs ready rejected"
+                                        );
+                                        let msg = CoordinatorToWorker {
+                                            msg: Some(
+                                                coordinator_to_worker::Msg::ThinLtoRequestBlobs(
+                                                    ThinLtoRequestBlobs {
+                                                        batch_id: ready.batch_id,
+                                                        parent_job_id: ready.parent_job_id,
+                                                        missing_digests: Vec::new(),
+                                                        rejected_reason: reason,
+                                                    },
+                                                ),
+                                            ),
+                                        };
+                                        let _ = reliable_tx.send(Ok(msg));
+                                    }
+                                }
+                                Some(worker_to_coordinator::Msg::ThinLtoBatchCancel(cancel)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
+                                    state.cancel_dtlto_batch(
+                                        &worker_id,
+                                        session_id,
+                                        &cancel.batch_id,
+                                        &cancel.parent_job_id,
+                                    );
+                                }
+                                Some(worker_to_coordinator::Msg::ThinLtoBackendDone(done)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
+                                    state.complete_dtlto_backend_task(
+                                        &worker_id,
+                                        session_id,
+                                        worker_token_id.as_deref(),
+                                        done,
+                                    );
                                 }
                                 Some(worker_to_coordinator::Msg::DtltoLeaderPark(req)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
@@ -10950,6 +11092,273 @@ impl PrewarmService for PrewarmServiceImpl {
     }
 }
 
+struct ActiveDtltoUpload {
+    batch_id: String,
+    namespace: String,
+    owner_key: String,
+    expected_digest: String,
+    expected_total_size: u64,
+    expected_offset: u64,
+    chunk_idx: usize,
+    writer: CasWriter,
+    reserve_guard: TransientReserveGuard,
+}
+
+impl ActiveDtltoUpload {
+    fn start(
+        state: &CoordinatorState,
+        worker_token_id: Option<&str>,
+        batch_id: String,
+        first: DtltoTransientChunk,
+    ) -> Result<Self, Status> {
+        if batch_id.is_empty() {
+            return Err(Status::invalid_argument(
+                "first DTLTO transient chunk must specify batch_id",
+            ));
+        }
+        CasStore::validate_digest(&first.digest)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        if first.offset != 0 {
+            return Err(Status::invalid_argument(format!(
+                "first chunk offset must be 0, got {}",
+                first.offset
+            )));
+        }
+        if first.total_size > 0 && first.raw_len == 0 {
+            return Err(Status::invalid_argument(
+                "zero-length chunk 0 for non-empty blob",
+            ));
+        }
+
+        let (namespace, owner_key) = state.validate_dtlto_transient_upload_digest(
+            &batch_id,
+            worker_token_id,
+            &first.digest,
+            first.total_size,
+        )?;
+        let reserve_guard = state
+            .dtlto_transient
+            .reserve_upload_bytes(first.total_size)
+            .map_err(Status::resource_exhausted)?;
+        let writer = state
+            .dtlto_transient
+            .begin_write(&first.digest)
+            .map_err(cas_err_to_status)?;
+
+        let mut active = Self {
+            batch_id,
+            namespace,
+            owner_key,
+            expected_digest: first.digest.clone(),
+            expected_total_size: first.total_size,
+            expected_offset: 0,
+            chunk_idx: 0,
+            writer,
+            reserve_guard,
+        };
+        active.push_chunk(first)?;
+        Ok(active)
+    }
+
+    fn push_chunk(&mut self, chunk: DtltoTransientChunk) -> Result<(), Status> {
+        let chunk_idx = self.chunk_idx;
+        if chunk_idx > 0 && !chunk.batch_id.is_empty() && chunk.batch_id != self.batch_id {
+            return Err(Status::invalid_argument(format!(
+                "chunk {chunk_idx} batch_id mismatch: expected {}, got {}",
+                self.batch_id, chunk.batch_id
+            )));
+        }
+        if chunk_idx > 0 && !chunk.digest.is_empty() && chunk.digest != self.expected_digest {
+            return Err(Status::invalid_argument(format!(
+                "chunk {chunk_idx} digest mismatch: expected {}, got {}",
+                self.expected_digest, chunk.digest
+            )));
+        }
+        if chunk.offset != self.expected_offset {
+            return Err(Status::invalid_argument(format!(
+                "non-contiguous offset at chunk {chunk_idx}: expected {}, got {}",
+                self.expected_offset, chunk.offset
+            )));
+        }
+        if chunk_idx > 0 && chunk.total_size != 0 && chunk.total_size != self.expected_total_size {
+            return Err(Status::invalid_argument(format!(
+                "chunk {chunk_idx} total_size mismatch: expected {}, got {}",
+                self.expected_total_size, chunk.total_size
+            )));
+        }
+        if chunk_idx > 0 && (self.expected_total_size == 0 || chunk.raw_len == 0) {
+            return Err(Status::invalid_argument(format!(
+                "unexpected empty or trailing chunk {chunk_idx}"
+            )));
+        }
+        if self.expected_total_size > 0 && chunk.raw_len == 0 {
+            return Err(Status::invalid_argument(format!(
+                "zero-length chunk {chunk_idx} for non-empty blob"
+            )));
+        }
+
+        let raw_len = usize::try_from(chunk.raw_len)
+            .map_err(|_| Status::invalid_argument("chunk raw_len overflow"))?;
+        let raw = decompress_chunk(&chunk.zstd_data, raw_len).map_err(cas_err_to_status)?;
+
+        let next_offset = self
+            .expected_offset
+            .checked_add(raw.len() as u64)
+            .ok_or_else(|| Status::invalid_argument("blob size overflow"))?;
+        if next_offset > self.expected_total_size {
+            return Err(Status::invalid_argument(format!(
+                "uploaded byte count {next_offset} exceeds declared total_size {}",
+                self.expected_total_size
+            )));
+        }
+
+        self.writer.write_chunk(&raw).map_err(cas_err_to_status)?;
+        self.expected_offset = next_offset;
+        self.chunk_idx += 1;
+        Ok(())
+    }
+
+    fn is_complete(&self) -> bool {
+        self.expected_offset == self.expected_total_size
+    }
+
+    fn commit_and_record(self, state: &CoordinatorState) -> Result<u64, Status> {
+        if !self.is_complete() {
+            return Err(Status::invalid_argument(format!(
+                "incomplete upload: expected {} bytes, got {}",
+                self.expected_total_size, self.expected_offset
+            )));
+        }
+        let digest = self.expected_digest;
+        let batch_id = self.batch_id;
+        let total_size = self.expected_total_size;
+        let pin = state
+            .dtlto_transient
+            .commit_and_pin(
+                self.writer,
+                self.reserve_guard,
+                &digest,
+                &self.namespace,
+                &self.owner_key,
+            )
+            .map_err(cas_err_to_status)?;
+        if let Err((status, pin)) =
+            state.record_dtlto_transient_blob_pinned(&batch_id, &digest, pin)
+        {
+            state
+                .dtlto_transient
+                .release_batch_pins(vec![pin], std::slice::from_ref(&digest));
+            return Err(status);
+        }
+        Ok(total_size)
+    }
+}
+
+fn upload_transient_blobs_blocking(
+    state: &CoordinatorState,
+    worker_token_id: Option<&str>,
+    chunk_rx: &mut mpsc::Receiver<Option<DtltoTransientChunk>>,
+) -> Result<DtltoTransientUploadResponse, Status> {
+    let mut blobs_uploaded: u32 = 0;
+    let mut bytes_uploaded: u64 = 0;
+    let mut stream_batch_id = String::new();
+    let mut active: Option<ActiveDtltoUpload> = None;
+
+    loop {
+        match chunk_rx.blocking_recv() {
+            Some(Some(chunk)) => {
+                if active.is_none() {
+                    let current_batch_id = if !chunk.batch_id.is_empty() {
+                        if stream_batch_id.is_empty() {
+                            stream_batch_id = chunk.batch_id.clone();
+                        }
+                        chunk.batch_id.clone()
+                    } else {
+                        stream_batch_id.clone()
+                    };
+                    active = Some(ActiveDtltoUpload::start(
+                        state,
+                        worker_token_id,
+                        current_batch_id,
+                        chunk,
+                    )?);
+                } else if let Some(ref mut current) = active {
+                    current.push_chunk(chunk)?;
+                }
+                if active.as_ref().is_some_and(ActiveDtltoUpload::is_complete) {
+                    let done = active.take().expect("checked above");
+                    let committed = done.commit_and_record(state)?;
+                    blobs_uploaded = blobs_uploaded.saturating_add(1);
+                    bytes_uploaded = bytes_uploaded.saturating_add(committed);
+                }
+            }
+            Some(None) => {
+                if active.is_some() {
+                    return Err(Status::invalid_argument(
+                        "incomplete blob in DTLTO transient upload",
+                    ));
+                }
+                break;
+            }
+            None => return Err(Status::cancelled("DTLTO transient upload stream aborted")),
+        }
+    }
+
+    Ok(DtltoTransientUploadResponse {
+        blobs_uploaded,
+        bytes_uploaded,
+    })
+}
+
+#[tonic::async_trait]
+impl DtltoService for DtltoServiceImpl {
+    async fn upload_transient_blobs(
+        &self,
+        request: Request<Streaming<DtltoTransientChunk>>,
+    ) -> Result<Response<DtltoTransientUploadResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Worker],
+            "DtltoService/UploadTransientBlobs",
+        )?;
+        let worker_token_id: Option<String> = match &principal {
+            AuthPrincipal::Worker { token_id, .. } => Some(token_id.clone()),
+            _ => None,
+        };
+        let mut stream = request.into_inner();
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<Option<DtltoTransientChunk>>(8);
+        let state = Arc::clone(&self.state);
+        let blocking_handle = tokio::task::spawn_blocking(move || {
+            upload_transient_blobs_blocking(&state, worker_token_id.as_deref(), &mut chunk_rx)
+        });
+
+        loop {
+            match stream.message().await {
+                Ok(Some(chunk)) => {
+                    if chunk_tx.send(Some(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = chunk_tx.send(None).await;
+                    break;
+                }
+                Err(status) => {
+                    drop(chunk_tx);
+                    let _ = blocking_handle.await;
+                    return Err(status);
+                }
+            }
+        }
+        drop(chunk_tx);
+        let resp = blocking_handle
+            .await
+            .map_err(|e| Status::internal(format!("upload_transient_blobs task failed: {e}")))??;
+        Ok(Response::new(resp))
+    }
+}
+
 pub async fn run_coordinator(config: &Config) -> anyhow::Result<()> {
     let state = CoordinatorState::open(config)?;
     let listener = TcpListener::bind(&config.coordinator.listen_addr)
@@ -11193,6 +11602,15 @@ where
         })
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+        transport.auth_interceptor.clone(),
+    );
+
+    let dtlto_svc = tonic::service::interceptor::InterceptedService::new(
+        DtltoServiceServer::new(DtltoServiceImpl {
+            state: Arc::clone(&state),
+        })
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
         transport.auth_interceptor,
     );
 
@@ -11225,6 +11643,7 @@ where
         .add_service(build_telemetry_svc)
         .add_service(prewarm_svc)
         .add_service(build_script_svc)
+        .add_service(dtlto_svc)
         .serve_with_incoming_shutdown(incoming, shutdown_signal)
         .await;
 
@@ -28412,5 +28831,915 @@ mod tests {
             .expect("coordinator server shutdown timed out")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dtlto_transient_upload_rbac_cancel_cleanup_and_download_isolation() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::proto::{
+            DtltoClangBackend, DtltoTransientChunk, ThinLtoBatchCancel, ThinLtoBatchInputsReady,
+            ThinLtoBatchSubmit, ThinLtoJobSpec,
+        };
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.dtlto_transient_cas_max_bytes = 64 * 1024 * 1024;
+            cfg.coordinator.dtlto_max_parked_leaders_per_worker = 2;
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let make_token = |role: AuthRole, tenant_id: Option<&str>, label: &str| {
+            store
+                .create_token(CreateTokenParams {
+                    role,
+                    tenant_id: tenant_id.map(str::to_string),
+                    allowed_pools: vec!["default".to_string()],
+                    worker_id_prefix: None,
+                    quotas: tenant_id.map(|_| TenantQuotas::pro()),
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap()
+                .plaintext_token
+        };
+        let tenant_secret = make_token(AuthRole::Tenant, Some("acme"), "acme");
+        let prewarmer_secret = make_token(AuthRole::Prewarmer, None, "pw");
+        let leader_secret = make_token(AuthRole::Worker, None, "w-leader");
+        let peer_secret = make_token(AuthRole::Worker, None, "w-peer");
+        let unauth_worker_secret = make_token(AuthRole::Worker, None, "w-unauth");
+
+        let ic_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        // 1. Tenant & Prewarmer tokens must be rejected from DtltoService/UploadTransientBlobs.
+        for (name, secret) in [("tenant", &tenant_secret), ("prewarmer", &prewarmer_secret)] {
+            let mut dtlto_cli = DtltoServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                ic_for(secret),
+            ));
+            let err = dtlto_cli
+                .upload_transient_blobs(tokio_stream::iter(Vec::<DtltoTransientChunk>::new()))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                Code::PermissionDenied,
+                "{name} must be denied DtltoService/UploadTransientBlobs"
+            );
+        }
+
+        // 2. Connect leader worker first, assign a job, then connect peer worker.
+        let mut leader_tc = sample_toolchain();
+        leader_tc.supports_dtlto_leader = true;
+        let connect_worker_with_secret = |worker_id: &str,
+                                          secret: &crate::transport::AuthTokenSecret,
+                                          backends: Vec<DtltoClangBackend>| {
+            let ch = coord.channel.clone();
+            let ic = ic_for(secret);
+            let worker_id = worker_id.to_string();
+            let tc = leader_tc.clone();
+            async move {
+                let mut client = WorkerServiceClient::new(InterceptedService::new(ch, ic));
+                let (tx, rx) = mpsc::channel(32);
+                tx.send(WorkerToCoordinator {
+                    msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                        worker_id: worker_id.clone(),
+                        cpu_cores: 2,
+                        max_concurrent_jobs: 2,
+                        toolchains: vec![tc],
+                        speed_score: 10.0,
+                        sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                        tenant_pool: "default".to_string(),
+                        dtlto_clang_backends: backends,
+                        ..Default::default()
+                    })),
+                })
+                .await
+                .unwrap();
+                let mut stream = client
+                    .worker_session(ReceiverStream::new(rx))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert!(matches!(
+                    stream.message().await.unwrap().unwrap().msg,
+                    Some(coordinator_to_worker::Msg::Registered(_))
+                ));
+                (tx, stream)
+            }
+        };
+
+        let (leader_tx, mut leader_rx) =
+            connect_worker_with_secret("w-dtlto-rbac-leader", &leader_secret, Vec::new()).await;
+
+        let mut tenant_exec = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_secret),
+        ));
+        let _exec_stream = tenant_exec
+            .execute(sample_execute_request(Vec::new(), None))
+            .await
+            .unwrap()
+            .into_inner();
+        let parent_job_id = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+
+        let (peer_tx, mut peer_rx) = connect_worker_with_secret(
+            "w-dtlto-rbac-peer",
+            &peer_secret,
+            vec![DtltoClangBackend {
+                llvm_major: 22,
+                supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            }],
+        )
+        .await;
+
+        let payload1 = vec![b'P'; 256];
+        let payload2 = vec![b'Q'; CHUNK_SIZE_BYTES + 128];
+        let d1 = blake3::hash(&payload1).to_hex().to_string();
+        let d2 = blake3::hash(&payload2).to_hex().to_string();
+
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(
+                    ThinLtoBatchSubmit {
+                        batch_id: "batch-rbac".to_string(),
+                        parent_job_id: parent_job_id.clone(),
+                        llvm_major: 22,
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        common_backend_args: vec!["-O2".to_string()],
+                        jobs: vec![ThinLtoJobSpec {
+                            job_index: 0,
+                            primary_bc_name: format!("{d1}.0.bc"),
+                            primary_bc_digest: d1.clone(),
+                            index_bc_name: format!("{d2}.0.thinlto.bc"),
+                            index_bc_digest: d2.clone(),
+                            imports: Vec::new(),
+                        }],
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(req)) => {
+                assert_eq!(req.batch_id, "batch-rbac");
+                assert!(req.rejected_reason.is_empty());
+                assert_eq!(req.missing_digests.len(), 2);
+            }
+            other => panic!("expected ThinLtoRequestBlobs, got {other:?}"),
+        }
+
+        let make_transient_chunks = |batch_id: &str,
+                                     digest: &str,
+                                     data: &[u8],
+                                     omit_first_batch_id: bool|
+         -> Vec<DtltoTransientChunk> {
+            let total_size = data.len() as u64;
+            let encoded = encode_blob_chunks(digest, data).unwrap();
+            encoded
+                .into_iter()
+                .enumerate()
+                .map(|(idx, c)| DtltoTransientChunk {
+                    batch_id: if idx == 0 && omit_first_batch_id {
+                        String::new()
+                    } else {
+                        batch_id.to_string()
+                    },
+                    digest: if idx == 0 {
+                        digest.to_string()
+                    } else {
+                        String::new()
+                    },
+                    total_size: if idx == 0 { total_size } else { 0 },
+                    offset: c.offset,
+                    zstd_data: c.zstd_data,
+                    raw_len: u64::from(c.raw_len),
+                })
+                .collect()
+        };
+
+        // 3. Authorized leader uploads both blobs in one stream (blob #2 inherits stream_batch_id).
+        let mut upload_chunks = make_transient_chunks("batch-rbac", &d1, &payload1, false);
+        upload_chunks.extend(make_transient_chunks("batch-rbac", &d2, &payload2, true));
+        let mut leader_dtlto = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&leader_secret),
+        ));
+        let upload_resp = leader_dtlto
+            .upload_transient_blobs(tokio_stream::iter(upload_chunks))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(upload_resp.blobs_uploaded, 2);
+        assert_eq!(
+            upload_resp.bytes_uploaded,
+            (payload1.len() + payload2.len()) as u64
+        );
+        assert!(coord.state.dtlto_transient.live_bytes() > 0);
+
+        // 4. Tenant, Prewarmer, and unauthorized Worker must NOT see transient blobs.
+        for (name, secret) in [
+            ("tenant", &tenant_secret),
+            ("prewarmer", &prewarmer_secret),
+            ("unauth-worker", &unauth_worker_secret),
+        ] {
+            let mut cas_cli = CasServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                ic_for(secret),
+            ));
+            let err = cas_cli
+                .download_blob(DownloadBlobRequest {
+                    digest: d1.clone(),
+                    preferred_zstd_level: 0,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                Code::NotFound,
+                "{name} must get NotFound for transient digest"
+            );
+        }
+
+        // 5. Mark inputs ready -> peer receives ThinLtoBackendTask and is authorized to download.
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(
+                    ThinLtoBatchInputsReady {
+                        batch_id: "batch-rbac".to_string(),
+                        parent_job_id: parent_job_id.clone(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), peer_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoBackendTask(task)) => {
+                assert_eq!(task.batch_id, "batch-rbac");
+            }
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        }
+
+        // Unauthorized worker is still denied even after peer authorization!
+        let mut unauth_cas = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&unauth_worker_secret),
+        ));
+        assert_eq!(
+            unauth_cas
+                .download_blob(DownloadBlobRequest {
+                    digest: d1.clone(),
+                    preferred_zstd_level: 0,
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::NotFound
+        );
+
+        // Authorized peer downloads [d1, d2] via BatchDownloadBlobs, pauses mid-d2 while batch cancels!
+        let mut peer_cas = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&peer_secret),
+        ));
+        let mut batch_dl = peer_cas
+            .batch_download_blobs(BatchDownloadBlobsRequest {
+                digests: vec![d1.clone(), d2.clone()],
+                preferred_zstd_level: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+
+        let mut downloaded_d1 = Vec::new();
+        let mut downloaded_d2 = Vec::new();
+        let mut in_d2 = false;
+        let mut canceled_mid_download = false;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(3), batch_dl.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            match ev.event {
+                Some(batch_download_blob_event::Event::Chunk(chunk)) => {
+                    if !chunk.digest.is_empty() && chunk.digest == d2 {
+                        in_d2 = true;
+                    }
+                    let raw = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize).unwrap();
+                    if in_d2 {
+                        downloaded_d2.extend_from_slice(&raw);
+                        if !canceled_mid_download {
+                            canceled_mid_download = true;
+                            leader_tx
+                                .send(WorkerToCoordinator {
+                                    msg: Some(worker_to_coordinator::Msg::ThinLtoBatchCancel(
+                                        ThinLtoBatchCancel {
+                                            batch_id: "batch-rbac".to_string(),
+                                            parent_job_id: parent_job_id.clone(),
+                                            reason: "cancel during active download".to_string(),
+                                        },
+                                    )),
+                                })
+                                .await
+                                .unwrap();
+                            match tokio::time::timeout(Duration::from_secs(3), peer_rx.message())
+                                .await
+                                .unwrap()
+                                .unwrap()
+                                .unwrap()
+                                .msg
+                            {
+                                Some(coordinator_to_worker::Msg::CancelJob(_)) => {}
+                                other => panic!("expected CancelJob, got {other:?}"),
+                            }
+                        }
+                    } else {
+                        downloaded_d1.extend_from_slice(&raw);
+                    }
+                }
+                other => panic!("unexpected BatchDownloadBlobEvent: {other:?}"),
+            }
+        }
+        assert!(canceled_mid_download);
+        assert_eq!(downloaded_d1, payload1);
+        assert_eq!(downloaded_d2, payload2);
+
+        // Once TransientDisk download completes, try_delete_if_unpinned cleans up d2 too.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while coord.state.dtlto_transient.live_bytes() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancel-during-active-download must leave transient live_bytes() == 0");
+
+        // 6. Cancel-during-upload must also leave dtlto_transient.live_bytes() == 0.
+        let payload3 = vec![b'R'; CHUNK_SIZE_BYTES + 64];
+        let d3 = blake3::hash(&payload3).to_hex().to_string();
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(
+                    ThinLtoBatchSubmit {
+                        batch_id: "batch-cancel-up".to_string(),
+                        parent_job_id: parent_job_id.clone(),
+                        llvm_major: 22,
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        common_backend_args: Vec::new(),
+                        jobs: vec![ThinLtoJobSpec {
+                            job_index: 0,
+                            primary_bc_name: format!("{d3}.0.bc"),
+                            primary_bc_digest: d3.clone(),
+                            index_bc_name: format!("{d3}.0.thinlto.bc"),
+                            index_bc_digest: d3.clone(),
+                            imports: Vec::new(),
+                        }],
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(req)) => {
+                assert_eq!(req.batch_id, "batch-cancel-up");
+                assert_eq!(req.missing_digests, vec![d3.clone()]);
+            }
+            other => panic!("expected ThinLtoRequestBlobs, got {other:?}"),
+        }
+
+        let chunks3 = make_transient_chunks("batch-cancel-up", &d3, &payload3, false);
+        assert_eq!(chunks3.len(), 2);
+        let (up_tx, up_rx) = mpsc::channel::<DtltoTransientChunk>(4);
+        let mut leader_dtlto_c = leader_dtlto.clone();
+        let up_task = tokio::spawn(async move {
+            leader_dtlto_c
+                .upload_transient_blobs(ReceiverStream::new(up_rx))
+                .await
+        });
+        up_tx.send(chunks3[0].clone()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchCancel(
+                    ThinLtoBatchCancel {
+                        batch_id: "batch-cancel-up".to_string(),
+                        parent_job_id: parent_job_id.clone(),
+                        reason: "cancel during upload".to_string(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = up_tx.send(chunks3[1].clone()).await;
+        drop(up_tx);
+        let up_err = up_task.await.unwrap().unwrap_err();
+        assert_eq!(up_err.code(), Code::FailedPrecondition);
+        assert_eq!(coord.state.dtlto_transient.live_bytes(), 0);
+
+        // 7. Persistent CAS, cas_eviction_seq, hot_cache, and s3_cas remained 100% untouched.
+        assert_eq!(coord.state.cas.stats().blob_count, 0);
+        assert_eq!(coord.state.cas.stats().total_bytes, 0);
+        assert_eq!(coord.state.cas_eviction_seq(), 0);
+        assert_eq!(coord.state.hot_cache.stats().entries, 0);
+        assert_eq!(coord.state.hot_cache.stats().total_bytes, 0);
+        assert!(coord.state.s3_cas.is_none());
+
+        drop(leader_tx);
+        drop(peer_tx);
+
+        // 8. Legacy coordinator also allows DtltoService upload + TransientDisk download.
+        let legacy_coord = spawn_test_coordinator().await;
+        let mut legacy_tc = sample_toolchain();
+        legacy_tc.supports_dtlto_leader = true;
+        let (leg_tx, mut leg_rx) = connect_mock_worker_opts(
+            legacy_coord.channel.clone(),
+            "w-legacy-dtlto",
+            2,
+            10.0,
+            false,
+            vec![legacy_tc],
+            None,
+        )
+        .await;
+        let mut leg_exec = exec_client(legacy_coord.channel.clone());
+        let _leg_exec_stream = leg_exec
+            .execute(sample_execute_request(Vec::new(), None))
+            .await
+            .unwrap()
+            .into_inner();
+        let leg_job_id = match tokio::time::timeout(Duration::from_secs(3), leg_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+        let leg_payload = b"legacy-transient-bc".to_vec();
+        let leg_d = blake3::hash(&leg_payload).to_hex().to_string();
+        leg_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(
+                    ThinLtoBatchSubmit {
+                        batch_id: "batch-leg".to_string(),
+                        parent_job_id: leg_job_id.clone(),
+                        llvm_major: 22,
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        common_backend_args: Vec::new(),
+                        jobs: vec![ThinLtoJobSpec {
+                            job_index: 0,
+                            primary_bc_name: format!("{leg_d}.0.bc"),
+                            primary_bc_digest: leg_d.clone(),
+                            index_bc_name: format!("{leg_d}.0.thinlto.bc"),
+                            index_bc_digest: leg_d.clone(),
+                            imports: Vec::new(),
+                        }],
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), leg_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let mut leg_dtlto = DtltoServiceClient::new(legacy_coord.channel.clone());
+        let leg_up = leg_dtlto
+            .upload_transient_blobs(tokio_stream::iter(make_transient_chunks(
+                "batch-leg",
+                &leg_d,
+                &leg_payload,
+                false,
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(leg_up.blobs_uploaded, 1);
+
+        let mut leg_cas = cas_client(legacy_coord.channel.clone());
+        let mut leg_dl = leg_cas
+            .batch_download_blobs(BatchDownloadBlobsRequest {
+                digests: vec![leg_d.clone()],
+                preferred_zstd_level: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut leg_got = Vec::new();
+        while let Some(ev) = leg_dl.message().await.unwrap() {
+            if let Some(batch_download_blob_event::Event::Chunk(chunk)) = ev.event {
+                leg_got.extend_from_slice(
+                    &decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize).unwrap(),
+                );
+            }
+        }
+        assert_eq!(leg_got, leg_payload);
+        leg_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchCancel(
+                    ThinLtoBatchCancel {
+                        batch_id: "batch-leg".to_string(),
+                        parent_job_id: leg_job_id,
+                        reason: "done".to_string(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while legacy_coord.state.dtlto_transient.live_bytes() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(legacy_coord.state.cas.stats().blob_count, 0);
+        assert_eq!(legacy_coord.state.hot_cache.stats().entries, 0);
+    }
+
+    #[tokio::test]
+    async fn dtlto_worker_session_two_phase_roundtrip_and_inputs_ready_error() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::proto::{
+            DtltoClangBackend, DtltoLeaderParkRequest, DtltoLeaderResumeRequest,
+            DtltoTransientChunk, ThinLtoBackendDone, ThinLtoBatchInputsReady, ThinLtoBatchSubmit,
+            ThinLtoJobSpec,
+        };
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.dtlto_transient_cas_max_bytes = 64 * 1024 * 1024;
+            cfg.coordinator.dtlto_max_parked_leaders_per_worker = 2;
+        })
+        .await;
+
+        let mut tc = sample_toolchain();
+        tc.supports_dtlto_leader = true;
+        let connect_ns = |worker_id: &str, backends: Vec<DtltoClangBackend>| {
+            let ch = coord.channel.clone();
+            let tc = tc.clone();
+            let worker_id = worker_id.to_string();
+            async move {
+                let mut client = worker_client(ch);
+                let (tx, rx) = mpsc::channel(32);
+                tx.send(WorkerToCoordinator {
+                    msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                        worker_id,
+                        cpu_cores: 1,
+                        max_concurrent_jobs: 1,
+                        toolchains: vec![tc],
+                        speed_score: 10.0,
+                        sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                        dtlto_clang_backends: backends,
+                        ..Default::default()
+                    })),
+                })
+                .await
+                .unwrap();
+                let mut stream = client
+                    .worker_session(ReceiverStream::new(rx))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert!(matches!(
+                    stream.message().await.unwrap().unwrap().msg,
+                    Some(coordinator_to_worker::Msg::Registered(_))
+                ));
+                (tx, stream)
+            }
+        };
+
+        let (leader_tx, mut leader_rx) = connect_ns("w-roundtrip-leader", Vec::new()).await;
+        let mut exec = exec_client(coord.channel.clone());
+        let mut exec_stream = exec
+            .execute(sample_execute_request(Vec::new(), None))
+            .await
+            .unwrap()
+            .into_inner();
+        let parent_job_id = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+
+        let (peer_tx, mut peer_rx) = connect_ns(
+            "w-roundtrip-peer",
+            vec![DtltoClangBackend {
+                llvm_major: 22,
+                supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            }],
+        )
+        .await;
+
+        // 1. Park leader at 0 slots.
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::DtltoLeaderPark(
+                    DtltoLeaderParkRequest {
+                        job_id: parent_job_id.clone(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::DtltoLeaderParkAck(ack)) => {
+                assert!(ack.parked, "park failed: {}", ack.reason);
+            }
+            other => panic!("expected DtltoLeaderParkAck, got {other:?}"),
+        }
+
+        // 2. Submit batch -> ThinLtoRequestBlobs with 2 missing digests.
+        let bc_bytes = b"primary-bitcode-bytes".to_vec();
+        let idx_bytes = b"thinlto-index-bytes".to_vec();
+        let bc_digest = blake3::hash(&bc_bytes).to_hex().to_string();
+        let idx_digest = blake3::hash(&idx_bytes).to_hex().to_string();
+
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(
+                    ThinLtoBatchSubmit {
+                        batch_id: "batch-rt".to_string(),
+                        parent_job_id: parent_job_id.clone(),
+                        llvm_major: 22,
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        common_backend_args: vec!["-O2".to_string()],
+                        jobs: vec![ThinLtoJobSpec {
+                            job_index: 0,
+                            primary_bc_name: format!("{bc_digest}.0.bc"),
+                            primary_bc_digest: bc_digest.clone(),
+                            index_bc_name: format!("{idx_digest}.0.thinlto.bc"),
+                            index_bc_digest: idx_digest.clone(),
+                            imports: Vec::new(),
+                        }],
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(req)) => {
+                assert_eq!(req.batch_id, "batch-rt");
+                assert!(req.rejected_reason.is_empty());
+                assert_eq!(req.missing_digests.len(), 2);
+            }
+            other => panic!("expected ThinLtoRequestBlobs, got {other:?}"),
+        }
+
+        // 3. Premature ThinLtoBatchInputsReady must return rejected ThinLtoRequestBlobs (never hang).
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(
+                    ThinLtoBatchInputsReady {
+                        batch_id: "batch-rt".to_string(),
+                        parent_job_id: parent_job_id.clone(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(req)) => {
+                assert_eq!(req.batch_id, "batch-rt");
+                assert_eq!(req.parent_job_id, parent_job_id);
+                assert!(req.missing_digests.is_empty());
+                assert!(
+                    !req.rejected_reason.is_empty(),
+                    "expected non-empty rejected_reason for premature InputsReady"
+                );
+            }
+            other => panic!("expected rejected ThinLtoRequestBlobs, got {other:?}"),
+        }
+
+        // 4. Upload both transient inputs via DtltoService/UploadTransientBlobs.
+        let mut chunks = Vec::new();
+        for (idx, (digest, data)) in [(&bc_digest, &bc_bytes), (&idx_digest, &idx_bytes)]
+            .into_iter()
+            .enumerate()
+        {
+            let c = encode_blob_chunks(digest, data).unwrap().pop().unwrap();
+            chunks.push(DtltoTransientChunk {
+                batch_id: if idx == 0 {
+                    "batch-rt".to_string()
+                } else {
+                    String::new()
+                },
+                digest: digest.clone(),
+                total_size: data.len() as u64,
+                offset: 0,
+                zstd_data: c.zstd_data,
+                raw_len: u64::from(c.raw_len),
+            });
+        }
+        let mut dtlto_cli = DtltoServiceClient::new(coord.channel.clone());
+        let up = dtlto_cli
+            .upload_transient_blobs(tokio_stream::iter(chunks))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(up.blobs_uploaded, 2);
+
+        // 5. Send ThinLtoBatchInputsReady -> peer receives ThinLtoBackendTask.
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(
+                    ThinLtoBatchInputsReady {
+                        batch_id: "batch-rt".to_string(),
+                        parent_job_id: parent_job_id.clone(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let task = match tokio::time::timeout(Duration::from_secs(3), peer_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoBackendTask(t)) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert_eq!(task.batch_id, "batch-rt");
+        assert_eq!(task.parent_job_id, parent_job_id);
+        assert_eq!(task.job_index, 0);
+
+        // 6. Peer downloads both transient inputs via CasService/BatchDownloadBlobs.
+        let mut peer_cas = cas_client(coord.channel.clone());
+        let mut dl = peer_cas
+            .batch_download_blobs(BatchDownloadBlobsRequest {
+                digests: vec![task.primary_bc_digest.clone(), task.index_bc_digest.clone()],
+                preferred_zstd_level: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut got_blobs: Vec<Vec<u8>> = Vec::new();
+        while let Some(ev) = dl.message().await.unwrap() {
+            if let Some(batch_download_blob_event::Event::Chunk(chunk)) = ev.event {
+                got_blobs.push(
+                    decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize).unwrap(),
+                );
+            }
+        }
+        assert_eq!(got_blobs, vec![bc_bytes, idx_bytes]);
+
+        // 7. Peer completes task with inline object -> leader receives ThinLtoJobResult.
+        let obj_bytes = b"\x7fELF-mock-thinlto-obj".to_vec();
+        let obj_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+        let obj_inline = zstd::bulk::compress(&obj_bytes, ZSTD_LEVEL_DEFAULT).unwrap();
+        peer_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBackendDone(
+                    ThinLtoBackendDone {
+                        task_id: task.task_id,
+                        batch_id: task.batch_id,
+                        parent_job_id: task.parent_job_id,
+                        job_index: 0,
+                        ok: true,
+                        obj_digest: obj_digest.clone(),
+                        obj_raw_size: obj_bytes.len() as u64,
+                        obj_zstd_inline: obj_inline.clone(),
+                        error: String::new(),
+                        duration_ms: 5,
+                        oom_killed: false,
+                        oom_limit_bytes: 0,
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoJobResult(res)) => {
+                assert_eq!(res.batch_id, "batch-rt");
+                assert_eq!(res.parent_job_id, parent_job_id);
+                assert_eq!(res.job_index, 0);
+                assert!(!res.compile_locally);
+                assert!(!res.from_cache);
+                assert_eq!(res.obj_digest, obj_digest);
+                assert_eq!(res.obj_raw_size, obj_bytes.len() as u64);
+                assert_eq!(res.obj_zstd_inline, obj_inline);
+            }
+            other => panic!("expected ThinLtoJobResult, got {other:?}"),
+        }
+
+        // Batch is finalized and transient blobs are deleted.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while coord.state.dtlto_transient.live_bytes() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("transient blobs must be deleted after batch completion");
+
+        // 8. Leader resumes and finishes parent job.
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::DtltoLeaderResume(
+                    DtltoLeaderResumeRequest {
+                        job_id: parent_job_id.clone(),
+                        desired_extra_slots: 0,
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::DtltoLeaderResumeGrant(grant)) => {
+                assert_eq!(grant.job_id, parent_job_id);
+                assert_eq!(grant.granted_slots, 1);
+            }
+            other => panic!("expected DtltoLeaderResumeGrant, got {other:?}"),
+        }
+
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: parent_job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        ..Default::default()
+                    }),
+                    duration_ms: 10,
+                    inline_outputs: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_terminal_event(&mut exec_stream).await,
+            execute_event::Event::Completed(ref c) if c.exit_code == 0
+        ));
+
+        drop(leader_tx);
+        drop(peer_tx);
     }
 }
