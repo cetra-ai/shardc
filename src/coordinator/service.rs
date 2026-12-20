@@ -49,7 +49,7 @@ use crate::coordinator::state::{
     AdminWorkerSnapshot, AssignCJobOutcome, AssignDecision, AssignedCJob, AssignedJob, AssignedShard,
     CAS_PIN_GRACE, ClientShardsAssignment, CoordinatorState, DispatchAccess, JobEvent,
     LiveReadStep, LiveUploadEntry, LiveUploadRegistry, LiveUploadTerminal, QueueWaiterGuard,
-    S3InflightGuard, SessionLeaseError, ShardedAssignment, WorkerDigestLease,
+    ResumeDtltoResult, S3InflightGuard, SessionLeaseError, ShardedAssignment, WorkerDigestLease,
     extract_crate_name_from_execute_request,
 };
 use crate::coordinator::usage::UsageCounters;
@@ -71,7 +71,8 @@ use crate::proto::{
     CHUNK_SIZE_BYTES, CObjectResult, ClusterStatus, ConfirmPresignedUploadsRequest,
     ConfirmPresignedUploadsResponse, CoordinatorToWorker, CratesIoHint, CreateTokenRequest,
     CreateTokenResponse, DeliverShardObjects, DirectBlobHint, DownloadBlobRequest,
-    DrainWorkerRequest, DrainWorkerResponse, DrainWorkerSignal, DriverKind, ExecuteCRequest,
+    DrainWorkerRequest, DrainWorkerResponse, DrainWorkerSignal, DriverKind, DtltoLeaderParkAck,
+    DtltoLeaderResumeGrant, ExecuteCRequest,
     ExecuteCResponse, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetAdminOverviewRequest, GetAdminOverviewResponse, GetBuildRequest,
@@ -9496,6 +9497,31 @@ impl WorkerService for WorkerServiceImpl {
             return Err(Status::internal("failed to send WorkerRegistered"));
         }
 
+        let (reliable_tx, mut reliable_rx) = mpsc::unbounded_channel();
+        self.state
+            .attach_worker_reliable_tx(&worker_id, session_id, reliable_tx.clone());
+        let (fwd_stop_tx, mut fwd_stop_rx) = oneshot::channel::<()>();
+        let fwd_tx = tx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut fwd_stop_rx => break,
+                    _ = fwd_tx.closed() => break,
+                    maybe_item = reliable_rx.recv() => {
+                        let Some(item) = maybe_item else { break };
+                        tokio::select! {
+                            biased;
+                            _ = &mut fwd_stop_rx => break,
+                            res = fwd_tx.send(item) => {
+                                if res.is_err() { break; }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
         let proactive_installs = self
             .state
             .collect_auto_install_for_new_worker(&worker_id, session_id);
@@ -9791,10 +9817,66 @@ impl WorkerService for WorkerServiceImpl {
                                 Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(_))
                                 | Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(_))
                                 | Some(worker_to_coordinator::Msg::ThinLtoBatchCancel(_))
-                                | Some(worker_to_coordinator::Msg::ThinLtoBackendDone(_))
-                                | Some(worker_to_coordinator::Msg::DtltoLeaderPark(_))
-                                | Some(worker_to_coordinator::Msg::DtltoLeaderResume(_)) => {
+                                | Some(worker_to_coordinator::Msg::ThinLtoBackendDone(_)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
+                                }
+                                Some(worker_to_coordinator::Msg::DtltoLeaderPark(req)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
+                                    let (parked, reason) = match state.park_dtlto_leader_job(
+                                        &worker_id,
+                                        session_id,
+                                        &req.job_id,
+                                    ) {
+                                        Ok(()) => (true, String::new()),
+                                        Err(err) => (false, err),
+                                    };
+                                    let ack = CoordinatorToWorker {
+                                        msg: Some(coordinator_to_worker::Msg::DtltoLeaderParkAck(
+                                            DtltoLeaderParkAck {
+                                                job_id: req.job_id,
+                                                parked,
+                                                reason,
+                                            },
+                                        )),
+                                    };
+                                    let _ = reliable_tx.send(Ok(ack));
+                                }
+                                Some(worker_to_coordinator::Msg::DtltoLeaderResume(req)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
+                                    match state.resume_dtlto_leader_job(
+                                        &worker_id,
+                                        session_id,
+                                        &req.job_id,
+                                        req.desired_extra_slots,
+                                    ) {
+                                        ResumeDtltoResult::Granted(slots) => {
+                                            let grant = CoordinatorToWorker {
+                                                msg: Some(
+                                                    coordinator_to_worker::Msg::DtltoLeaderResumeGrant(
+                                                        DtltoLeaderResumeGrant {
+                                                            job_id: req.job_id,
+                                                            granted_slots: slots,
+                                                        },
+                                                    ),
+                                                ),
+                                            };
+                                            let _ = reliable_tx.send(Ok(grant));
+                                        }
+                                        ResumeDtltoResult::Queued => {}
+                                        ResumeDtltoResult::Rejected(_) => {
+                                            let grant = CoordinatorToWorker {
+                                                msg: Some(
+                                                    coordinator_to_worker::Msg::DtltoLeaderResumeGrant(
+                                                        DtltoLeaderResumeGrant {
+                                                            job_id: req.job_id,
+                                                            granted_slots: 0,
+                                                        },
+                                                    ),
+                                                ),
+                                            };
+                                            let _ = reliable_tx.send(Ok(grant));
+                                        }
+                                    }
                                 }
                                 None => {}
                             },
@@ -9803,6 +9885,7 @@ impl WorkerService for WorkerServiceImpl {
                     }
                 }
             }
+            let _ = fwd_stop_tx.send(());
             drop(tx);
             state.unregister_worker_session(&worker_id, session_id);
         });
@@ -28090,5 +28173,244 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn dtlto_worker_session_park_resume_and_reliable_tx_shutdown() {
+        use crate::proto::{DtltoLeaderParkRequest, DtltoLeaderResumeRequest};
+
+        let dir = TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        config.coordinator.dtlto_max_parked_leaders_per_worker = 2;
+        let state = CoordinatorState::open(&config).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_state = Arc::clone(&state);
+        let server_task = tokio::spawn(async move {
+            serve_coordinator_on_listener_with_shutdown(listener, server_state, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+        });
+
+        let channel = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut exec = exec_client(channel.clone());
+
+        let (w1_tx, mut w1_rx) = connect_mock_worker_opts(
+            channel.clone(),
+            "w-dtlto-sess-1",
+            1,
+            10.0,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+
+        let mut exec1_stream = exec
+            .execute(sample_execute_request(Vec::new(), None))
+            .await
+            .unwrap()
+            .into_inner();
+        let aj1 = match tokio::time::timeout(Duration::from_secs(3), w1_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob #1, got {other:?}"),
+        };
+
+        // Park leader job -> DtltoLeaderParkAck { parked: true }.
+        w1_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::DtltoLeaderPark(
+                    DtltoLeaderParkRequest {
+                        job_id: aj1.job_id.clone(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), w1_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::DtltoLeaderParkAck(ack)) => {
+                assert_eq!(ack.job_id, aj1.job_id);
+                assert!(ack.parked, "expected parked=true, got reason={}", ack.reason);
+                assert!(ack.reason.is_empty());
+            }
+            other => panic!("expected DtltoLeaderParkAck, got {other:?}"),
+        }
+
+        // Second Execute (distinct crate name so it does not coalesce on singleflight)
+        // fits onto the same 1-slot worker while leader #1 is parked.
+        let mut req2 = sample_execute_request(Vec::new(), None);
+        req2.normalized_args.push("--crate-name".to_string());
+        req2.normalized_args.push("dtlto_test_crate_two".to_string());
+        let mut exec2_stream = exec.execute(req2).await.unwrap().into_inner();
+        let aj2 = match tokio::time::timeout(Duration::from_secs(3), w1_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob #2, got {other:?}"),
+        };
+
+        // Request resume for parked job #1 while #2 occupies the slot -> queued.
+        w1_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::DtltoLeaderResume(
+                    DtltoLeaderResumeRequest {
+                        job_id: aj1.job_id.clone(),
+                        desired_extra_slots: 1,
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+
+        // Unknown job resume request -> immediate DtltoLeaderResumeGrant { granted_slots: 0 }.
+        w1_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::DtltoLeaderResume(
+                    DtltoLeaderResumeRequest {
+                        job_id: "missing-job".to_string(),
+                        desired_extra_slots: 0,
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), w1_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::DtltoLeaderResumeGrant(grant)) => {
+                assert_eq!(grant.job_id, "missing-job");
+                assert_eq!(grant.granted_slots, 0);
+            }
+            other => panic!("expected rejected DtltoLeaderResumeGrant, got {other:?}"),
+        }
+
+        // Completing job #2 frees the slot and triggers queued DtltoLeaderResumeGrant for job #1.
+        w1_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj2.job_id.clone(),
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        ..Default::default()
+                    }),
+                    duration_ms: 1,
+                    inline_outputs: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(3), w1_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::DtltoLeaderResumeGrant(grant)) => {
+                assert_eq!(grant.job_id, aj1.job_id);
+                assert_eq!(grant.granted_slots, 1);
+            }
+            other => panic!("expected DtltoLeaderResumeGrant for leader #1, got {other:?}"),
+        }
+
+        // Complete job #1 as well.
+        w1_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj1.job_id.clone(),
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        ..Default::default()
+                    }),
+                    duration_ms: 1,
+                    inline_outputs: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_terminal_event(&mut exec1_stream).await,
+            execute_event::Event::Completed(ref c) if c.exit_code == 0
+        ));
+        assert!(matches!(
+            recv_terminal_event(&mut exec2_stream).await,
+            execute_event::Event::Completed(ref c) if c.exit_code == 0
+        ));
+
+        // Connect w2, stop reading w2_rx, and overflow both the 4 MiB HTTP/2 window and 256-slot tx
+        // via reliable_tx so the forwarder task is blocked in fwd_tx.send(...).
+        let (w2_tx, mut w2_rx) = connect_mock_worker_opts(
+            channel.clone(),
+            "w-dtlto-sess-2",
+            1,
+            10.0,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+        let big_id = "x".repeat(20_000);
+        for _ in 0..300 {
+            w2_tx
+                .send(WorkerToCoordinator {
+                    msg: Some(worker_to_coordinator::Msg::DtltoLeaderPark(
+                        DtltoLeaderParkRequest {
+                            job_id: big_id.clone(),
+                        },
+                    )),
+                })
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // shutdown_all_workers() must stop the forwarder and close ReceiverStream cleanly even with
+        // w2_tx still open and the outbound channel backed up.
+        state.shutdown_all_workers();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Ok(Some(_)) = w2_rx.message().await {}
+        })
+        .await
+        .expect("backed-up WorkerSession outbound stream must close on shutdown_all_workers");
+        drop(w1_tx);
+        drop(w1_rx);
+        drop(w2_tx);
+        drop(w2_rx);
+
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(3), server_task)
+            .await
+            .expect("coordinator server shutdown timed out")
+            .unwrap()
+            .unwrap();
     }
 }

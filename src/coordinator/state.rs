@@ -38,8 +38,8 @@ use crate::direct_fetch::{
 };
 use crate::proto::{
     ActionResult, BitcodeCguDone, BitcodeCguEmit, BlobChunk, CancelJob, ClangTargetCapability,
-    ClangToolchainInfo, ClusterStatus, CoordinatorToWorker, DirectBlobHint, ExecuteRequest,
-    GlibcVersion, InlineBlob, InstallToolchain, JobPipelinedMetadata, OutputFile,
+    ClangToolchainInfo, ClusterStatus, CoordinatorToWorker, DirectBlobHint, DtltoLeaderResumeGrant,
+    ExecuteRequest, GlibcVersion, InlineBlob, InstallToolchain, JobPipelinedMetadata, OutputFile,
     ShardCompileError, ShardCompleted, ToolchainInfo, WorkerHeartbeat, WorkerRegister,
     WorkerSummary, coordinator_to_worker,
 };
@@ -646,6 +646,7 @@ struct WorkerSessionEntry {
     glibc_version: Option<GlibcVersion>,
     active_jobs: HashSet<String>,
     active_bitcode_tasks: HashSet<String>,
+    parked_dtlto_leaders: HashSet<String>,
     reserved_extra_slots: HashMap<String, usize>,
     last_speed_score: f64,
     last_rtt_ms: f64,
@@ -671,6 +672,7 @@ struct WorkerSessionEntry {
     connected_at_unix_secs: u64,
     idle_since_unix_secs: Option<u64>,
     tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
+    reliable_tx: Option<mpsc::UnboundedSender<Result<CoordinatorToWorker, Status>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -726,9 +728,58 @@ fn refresh_worker_idle_locked(worker: &mut WorkerSessionEntry, now_secs: u64) {
 }
 
 fn worker_active_load(w: &WorkerSessionEntry) -> usize {
-    w.active_jobs.len()
+    w.active_jobs
+        .len()
+        .saturating_sub(w.parked_dtlto_leaders.len())
         + w.active_bitcode_tasks.len()
         + w.reserved_extra_slots.values().sum::<usize>()
+}
+
+fn send_reliable_to_worker(w: &WorkerSessionEntry, msg: CoordinatorToWorker) -> bool {
+    if let Some(ref reliable_tx) = w.reliable_tx {
+        reliable_tx.send(Ok(msg)).is_ok()
+    } else {
+        w.tx.try_send(Ok(msg)).is_ok()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeDtltoResult {
+    Granted(u32),
+    Queued,
+    Rejected(String),
+}
+
+#[derive(Debug, Clone)]
+struct DtltoResumeWaiter {
+    job_id: String,
+    worker_id: String,
+    session_id: u64,
+    namespace: String,
+    desired_extra_slots: u32,
+}
+
+fn pending_resume_waiters_for_worker(
+    resume_waiters: &VecDeque<DtltoResumeWaiter>,
+    worker_id: &str,
+) -> usize {
+    resume_waiters
+        .iter()
+        .filter(|rw| rw.worker_id == worker_id)
+        .count()
+}
+
+fn pending_resume_waiters_for_ns(
+    resume_waiters: &VecDeque<DtltoResumeWaiter>,
+    ns: &str,
+) -> usize {
+    if ns.is_empty() {
+        return 0;
+    }
+    resume_waiters
+        .iter()
+        .filter(|rw| rw.namespace == ns)
+        .count()
 }
 
 pub(crate) fn should_try_bitcode_sharding(
@@ -1040,6 +1091,7 @@ struct RegistryInner {
     auto_install_notify: Arc<tokio::sync::Notify>,
     tenant_auto_install_quota: TenantAutoInstallQuotaMap,
     wait_queue: BTreeMap<u64, QueuedWaiter>,
+    dtlto_resume_waiters: VecDeque<DtltoResumeWaiter>,
     next_waiter_seq: u64,
     last_cluster_activity_unix_secs: u64,
 }
@@ -1811,6 +1863,7 @@ impl CoordinatorState {
                     w.notify.notify_one();
                 }
             }
+            inner.dtlto_resume_waiters.clear();
             (shutdown_txs, senders, bitcode_orphans)
         };
 
@@ -2264,6 +2317,7 @@ impl CoordinatorState {
                 glibc_version: reg.glibc_version,
                 active_jobs: HashSet::new(),
                 active_bitcode_tasks: HashSet::new(),
+                parked_dtlto_leaders: HashSet::new(),
                 reserved_extra_slots: HashMap::new(),
                 last_speed_score: initial_speed,
                 last_rtt_ms,
@@ -2289,6 +2343,7 @@ impl CoordinatorState {
                 connected_at_unix_secs,
                 idle_since_unix_secs: Some(connected_at_unix_secs),
                 tx,
+                reliable_tx: None,
                 shutdown_tx: Some(shutdown_tx),
             };
             let old_entry = inner.workers.insert(reg.worker_id, new_entry);
@@ -2315,6 +2370,7 @@ impl CoordinatorState {
             for (ns, ms) in credits {
                 self.credit_active_compile_ms(&ns, ms);
             }
+            drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
             wake_eligible_waiters_locked(&mut inner);
             inner.auto_install_notify.notify_waiters();
             (
@@ -2587,6 +2643,7 @@ impl CoordinatorState {
             for (ns, ms) in credits {
                 self.credit_active_compile_ms(&ns, ms);
             }
+            drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
             wake_eligible_waiters_locked(&mut inner);
             inner.auto_install_notify.notify_waiters();
             (
@@ -2695,6 +2752,20 @@ impl CoordinatorState {
             && worker.session_id == session_id
         {
             worker.last_heartbeat = Instant::now();
+        }
+    }
+
+    pub fn attach_worker_reliable_tx(
+        &self,
+        worker_id: &str,
+        session_id: u64,
+        reliable_tx: mpsc::UnboundedSender<Result<CoordinatorToWorker, Status>>,
+    ) {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        if let Some(worker) = inner.workers.get_mut(worker_id)
+            && worker.session_id == session_id
+        {
+            worker.reliable_tx = Some(reliable_tx);
         }
     }
 
@@ -3109,6 +3180,7 @@ impl CoordinatorState {
                 self.credit_active_compile_ms(&ns, ms);
             }
             if !expired_ids.is_empty() {
+                drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
                 wake_eligible_waiters_locked(&mut inner);
                 inner.auto_install_notify.notify_waiters();
             }
@@ -3259,7 +3331,13 @@ impl CoordinatorState {
             })
             .filter(|w| {
                 has_matching_worker = true;
-                !w.draining && worker_active_load(w) < w.max_concurrent_jobs as usize
+                !w.draining
+                    && worker_active_load(w)
+                        + pending_resume_waiters_for_worker(
+                            &inner.dtlto_resume_waiters,
+                            &w.worker_id,
+                        )
+                        < w.max_concurrent_jobs as usize
             })
             .collect();
 
@@ -3356,7 +3434,8 @@ impl CoordinatorState {
             };
         }
 
-        let tenant_active = tenant_active_for(&inner, &access.namespace);
+        let tenant_active = tenant_active_for(&inner, &access.namespace)
+            + pending_resume_waiters_for_ns(&inner.dtlto_resume_waiters, &access.namespace);
         if access
             .max_concurrent_jobs
             .is_some_and(|cap| tenant_active >= cap as usize)
@@ -3376,6 +3455,7 @@ impl CoordinatorState {
             &inner.workers,
             &inner.wait_queue,
             &inner.tenant_active_jobs,
+            &inner.dtlto_resume_waiters,
             &free_candidates,
             access,
             clamped_est_ms,
@@ -3416,7 +3496,12 @@ impl CoordinatorState {
                         .as_ref()
                         .and_then(|fc| fc.get(&w.worker_id).copied())
                         .unwrap_or_else(|| {
-                            (w.max_concurrent_jobs as usize).saturating_sub(worker_active_load(w))
+                            (w.max_concurrent_jobs as usize)
+                                .saturating_sub(worker_active_load(w))
+                                .saturating_sub(pending_resume_waiters_for_worker(
+                                    &inner.dtlto_resume_waiters,
+                                    &w.worker_id,
+                                ))
                         })
                 };
                 let mem_ord = if min_job_memory_bytes > 0 || prefer_high_memory {
@@ -3482,9 +3567,11 @@ impl CoordinatorState {
 
         let job_id = Uuid::new_v4().to_string();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let pending_w = pending_resume_waiters_for_worker(&inner.dtlto_resume_waiters, &chosen_id);
         let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
-        let raw_worker_free =
-            (worker.max_concurrent_jobs as usize).saturating_sub(worker_active_load(worker));
+        let raw_worker_free = (worker.max_concurrent_jobs as usize)
+            .saturating_sub(worker_active_load(worker))
+            .saturating_sub(pending_w);
         let available_free = remaining_free
             .as_ref()
             .and_then(|fc| fc.get(&chosen_id).copied())
@@ -3503,6 +3590,7 @@ impl CoordinatorState {
             .min(tenant_free_after_waiters)
             .max(1);
         let is_solo = worker_active_load(worker) == 0
+            && pending_w == 0
             && effective_tenant_active == 0
             && !had_simulated_worker_waiters
             && unsimulated_worker_waiters == 0;
@@ -3632,7 +3720,13 @@ impl CoordinatorState {
             })
             .filter(|w| {
                 has_matching_worker = true;
-                !w.draining && worker_active_load(w) < w.max_concurrent_jobs as usize
+                !w.draining
+                    && worker_active_load(w)
+                        + pending_resume_waiters_for_worker(
+                            &inner.dtlto_resume_waiters,
+                            &w.worker_id,
+                        )
+                        < w.max_concurrent_jobs as usize
             })
             .collect();
 
@@ -3642,7 +3736,8 @@ impl CoordinatorState {
             return AssignCJobOutcome::NoMatchingWorker;
         }
 
-        let tenant_active = tenant_active_for(&inner, &access.namespace);
+        let tenant_active = tenant_active_for(&inner, &access.namespace)
+            + pending_resume_waiters_for_ns(&inner.dtlto_resume_waiters, &access.namespace);
         if access
             .max_concurrent_jobs
             .is_some_and(|cap| tenant_active >= cap as usize)
@@ -3662,6 +3757,7 @@ impl CoordinatorState {
             &inner.workers,
             &inner.wait_queue,
             &inner.tenant_active_jobs,
+            &inner.dtlto_resume_waiters,
             &free_candidates,
             access,
             0,
@@ -3698,7 +3794,12 @@ impl CoordinatorState {
                         .as_ref()
                         .and_then(|fc| fc.get(&w.worker_id).copied())
                         .unwrap_or_else(|| {
-                            (w.max_concurrent_jobs as usize).saturating_sub(worker_active_load(w))
+                            (w.max_concurrent_jobs as usize)
+                                .saturating_sub(worker_active_load(w))
+                                .saturating_sub(pending_resume_waiters_for_worker(
+                                    &inner.dtlto_resume_waiters,
+                                    &w.worker_id,
+                                ))
                         })
                 };
                 cmp_single_job_worker(
@@ -3791,7 +3892,8 @@ impl CoordinatorState {
         if !inner.wait_queue.is_empty() {
             return None;
         }
-        let tenant_active = tenant_active_for(&inner, &access.namespace);
+        let tenant_active = tenant_active_for(&inner, &access.namespace)
+            + pending_resume_waiters_for_ns(&inner.dtlto_resume_waiters, &access.namespace);
         let tenant_remaining = access
             .max_concurrent_jobs
             .map_or(usize::MAX, |cap| (cap as usize).saturating_sub(tenant_active));
@@ -3816,7 +3918,12 @@ impl CoordinatorState {
                     )
                     && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
-                    && worker_active_load(w) < w.max_concurrent_jobs.min(w.cpu_cores) as usize
+                    && worker_active_load(w)
+                        + pending_resume_waiters_for_worker(
+                            &inner.dtlto_resume_waiters,
+                            &w.worker_id,
+                        )
+                        < w.max_concurrent_jobs.min(w.cpu_cores) as usize
             })
             .collect();
 
@@ -3939,7 +4046,8 @@ impl CoordinatorState {
         if !inner.wait_queue.is_empty() {
             return None;
         }
-        let tenant_active = tenant_active_for(&inner, &access.namespace);
+        let tenant_active = tenant_active_for(&inner, &access.namespace)
+            + pending_resume_waiters_for_ns(&inner.dtlto_resume_waiters, &access.namespace);
         let tenant_remaining = access
             .max_concurrent_jobs
             .map_or(usize::MAX, |cap| (cap as usize).saturating_sub(tenant_active));
@@ -3965,7 +4073,12 @@ impl CoordinatorState {
                     )
                     && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
-                    && worker_active_load(w) < w.max_concurrent_jobs.min(w.cpu_cores) as usize
+                    && worker_active_load(w)
+                        + pending_resume_waiters_for_worker(
+                            &inner.dtlto_resume_waiters,
+                            &w.worker_id,
+                        )
+                        < w.max_concurrent_jobs.min(w.cpu_cores) as usize
             })
             .collect();
 
@@ -4099,7 +4212,8 @@ impl CoordinatorState {
         if !inner.wait_queue.is_empty() {
             return None;
         }
-        let tenant_active = tenant_active_for(&inner, &access.namespace);
+        let tenant_active = tenant_active_for(&inner, &access.namespace)
+            + pending_resume_waiters_for_ns(&inner.dtlto_resume_waiters, &access.namespace);
         if access
             .max_concurrent_jobs
             .is_some_and(|cap| tenant_active >= cap as usize)
@@ -4145,7 +4259,12 @@ impl CoordinatorState {
                         require_bundled_rust_lld,
                     ) && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
-                    && worker_active_load(w) < w.max_concurrent_jobs as usize
+                    && worker_active_load(w)
+                        + pending_resume_waiters_for_worker(
+                            &inner.dtlto_resume_waiters,
+                            &w.worker_id,
+                        )
+                        < w.max_concurrent_jobs as usize
                     && inner.workers.values().any(|other| {
                         !other.draining
                             && other.worker_id != w.worker_id
@@ -4170,8 +4289,18 @@ impl CoordinatorState {
             .iter()
             .copied()
             .min_by(|a, b| {
-                let a_free = (a.max_concurrent_jobs as usize).saturating_sub(worker_active_load(a));
-                let b_free = (b.max_concurrent_jobs as usize).saturating_sub(worker_active_load(b));
+                let a_free = (a.max_concurrent_jobs as usize)
+                    .saturating_sub(worker_active_load(a))
+                    .saturating_sub(pending_resume_waiters_for_worker(
+                        &inner.dtlto_resume_waiters,
+                        &a.worker_id,
+                    ));
+                let b_free = (b.max_concurrent_jobs as usize)
+                    .saturating_sub(worker_active_load(b))
+                    .saturating_sub(pending_resume_waiters_for_worker(
+                        &inner.dtlto_resume_waiters,
+                        &b.worker_id,
+                    ));
                 b.max_job_memory_bytes
                     .cmp(&a.max_job_memory_bytes)
                     .then_with(|| {
@@ -4189,14 +4318,16 @@ impl CoordinatorState {
 
         let job_id = Uuid::new_v4().to_string();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let pending_w = pending_resume_waiters_for_worker(&inner.dtlto_resume_waiters, &chosen_id);
         let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
-        let available_free =
-            (worker.max_concurrent_jobs as usize).saturating_sub(worker_active_load(worker));
+        let available_free = (worker.max_concurrent_jobs as usize)
+            .saturating_sub(worker_active_load(worker))
+            .saturating_sub(pending_w);
         let tenant_free = access
             .max_concurrent_jobs
             .map_or(usize::MAX, |cap| (cap as usize).saturating_sub(tenant_active));
         let capped_available_free = available_free.min(tenant_free);
-        let is_solo = worker_active_load(worker) == 0 && tenant_active == 0;
+        let is_solo = worker_active_load(worker) == 0 && pending_w == 0 && tenant_active == 0;
         let (cpu_slots, parallel_frontend_threads, early_release_extra_slots) =
             allocate_job_cpu_slots(
                 &self.config,
@@ -4275,7 +4406,13 @@ impl CoordinatorState {
                 std::mem::take(&mut job.early_release_extra_slots)
             };
             if early_release > 0 {
-                release_job_slots_locked(&mut inner, session_id, &emit.parent_job_id, early_release);
+                release_job_slots_locked(
+                    &mut inner,
+                    session_id,
+                    &emit.parent_job_id,
+                    early_release,
+                    self.config.max_cpu_slots_per_job,
+                );
             }
             inner.bitcode_emit_txs.get(&emit.parent_job_id).cloned()
         };
@@ -4286,7 +4423,13 @@ impl CoordinatorState {
 
     pub fn release_job_slots(&self, session_id: u64, job_id: &str, released_slots: u32) -> usize {
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-        release_job_slots_locked(&mut inner, session_id, job_id, released_slots as usize)
+        release_job_slots_locked(
+            &mut inner,
+            session_id,
+            job_id,
+            released_slots as usize,
+            self.config.max_cpu_slots_per_job,
+        )
     }
 
     pub fn grant_extra_job_slots(
@@ -4318,7 +4461,11 @@ impl CoordinatorState {
         else {
             return (0, None);
         };
-        if desired_extra_slots == 0 || !inner.wait_queue.is_empty() {
+        if desired_extra_slots == 0
+            || reserved_slots == 0
+            || !inner.dtlto_resume_waiters.is_empty()
+            || !inner.wait_queue.is_empty()
+        {
             return (0, Some(worker_tx));
         }
         let tenant_active = tenant_active_for(&inner, &ns);
@@ -4396,7 +4543,8 @@ impl CoordinatorState {
         if !inner.bitcode_emit_txs.contains_key(parent_job_id) {
             return None;
         }
-        let tenant_active = tenant_active_for(&inner, &access.namespace);
+        let tenant_active = tenant_active_for(&inner, &access.namespace)
+            + pending_resume_waiters_for_ns(&inner.dtlto_resume_waiters, &access.namespace);
         if access
             .max_concurrent_jobs
             .is_some_and(|cap| tenant_active >= cap as usize)
@@ -4414,7 +4562,12 @@ impl CoordinatorState {
                     && worker_matches_bitcode_cgu(w, commit_hash, llvm_version, target_arch)
                     && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
-                    && worker_active_load(w) < w.max_concurrent_jobs.min(w.cpu_cores) as usize
+                    && worker_active_load(w)
+                        + pending_resume_waiters_for_worker(
+                            &inner.dtlto_resume_waiters,
+                            &w.worker_id,
+                        )
+                        < w.max_concurrent_jobs.min(w.cpu_cores) as usize
             })
             .min_by(|a, b| cmp_shard_worker(a, b, 500.0, Some(access.namespace.as_str())))
             .map(|w| w.worker_id.clone())?;
@@ -4475,6 +4628,7 @@ impl CoordinatorState {
                 worker.last_heartbeat = Instant::now();
             }
             inner.last_cluster_activity_unix_secs = now_secs;
+            drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
             wake_eligible_waiters_locked(&mut inner);
             let meta = FinishedBitcodeTaskMeta {
                 worker_id: task.worker_id,
@@ -4507,6 +4661,7 @@ impl CoordinatorState {
                 None
             };
             inner.last_cluster_activity_unix_secs = now_secs;
+            drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
             wake_eligible_waiters_locked(&mut inner);
             tx
         };
@@ -4556,6 +4711,7 @@ impl CoordinatorState {
                 inner.last_cluster_activity_unix_secs = now_secs;
             }
             if removed_parent || had_tasks {
+                drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
                 wake_eligible_waiters_locked(&mut inner);
             }
             targets
@@ -4603,7 +4759,13 @@ impl CoordinatorState {
                 (early_release, tx)
             };
             if early_release > 0 {
-                release_job_slots_locked(&mut inner, session_id, &pm.job_id, early_release);
+                release_job_slots_locked(
+                    &mut inner,
+                    session_id,
+                    &pm.job_id,
+                    early_release,
+                    self.config.max_cpu_slots_per_job,
+                );
             }
             let Some(event_tx) = event_tx else {
                 return;
@@ -4637,10 +4799,13 @@ impl CoordinatorState {
             {
                 worker.active_jobs.remove(job_id);
                 worker.reserved_extra_slots.remove(job_id);
+                worker.parked_dtlto_leaders.remove(job_id);
                 refresh_worker_idle_locked(worker, now_secs);
                 worker.last_heartbeat = Instant::now();
             }
+            inner.dtlto_resume_waiters.retain(|rw| rw.job_id != job_id);
             inner.last_cluster_activity_unix_secs = now_secs;
+            drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
             wake_eligible_waiters_locked(&mut inner);
             let meta = FinishedJobMeta {
                 worker_id: job.worker_id,
@@ -4675,26 +4840,192 @@ impl CoordinatorState {
             {
                 worker.active_jobs.remove(job_id);
                 worker.reserved_extra_slots.remove(job_id);
+                worker.parked_dtlto_leaders.remove(job_id);
                 refresh_worker_idle_locked(worker, now_secs);
-                Some(worker.tx.clone())
+                Some((worker.reliable_tx.clone(), worker.tx.clone()))
             } else {
                 None
             };
+            inner.dtlto_resume_waiters.retain(|rw| rw.job_id != job_id);
             inner.last_cluster_activity_unix_secs = now_secs;
+            drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
             wake_eligible_waiters_locked(&mut inner);
             tx
         };
 
-        if let Some(tx) = worker_tx {
+        if let Some((reliable_tx, tx)) = worker_tx {
             let msg = CoordinatorToWorker {
                 msg: Some(coordinator_to_worker::Msg::CancelJob(CancelJob {
                     job_id: job_id.to_string(),
                     reason: reason.to_string(),
                 })),
             };
-            if let Err(err) = tx.try_send(Ok(msg)) {
+            let send_res = if let Some(rtx) = reliable_tx {
+                rtx.send(Ok(msg)).map_err(|e| e.to_string())
+            } else {
+                tx.try_send(Ok(msg)).map_err(|e| e.to_string())
+            };
+            if let Err(err) = send_res {
                 tracing::warn!(%job_id, error = %err, "failed to enqueue CancelJob on worker channel");
             }
+        }
+    }
+
+    pub fn park_dtlto_leader_job(
+        &self,
+        worker_id: &str,
+        session_id: u64,
+        job_id: &str,
+    ) -> Result<(), String> {
+        if self.config.dtlto_max_parked_leaders_per_worker == 0 {
+            return Err(
+                "DTLTO leader parking is disabled (dtlto_max_parked_leaders_per_worker=0)"
+                    .to_string(),
+            );
+        }
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let (old_slots, ns) = {
+            let Some(job) = inner.in_flight_jobs.get(job_id) else {
+                return Err("job not found".to_string());
+            };
+            if job.worker_id != worker_id || job.session_id != session_id {
+                return Err("job not owned by worker session".to_string());
+            }
+            if job.reserved_slots == 0 {
+                return Err("job is already parked".to_string());
+            }
+            (job.reserved_slots, job.namespace.clone())
+        };
+        {
+            let Some(worker) = inner.workers.get(worker_id) else {
+                return Err("worker session not found".to_string());
+            };
+            if worker.session_id != session_id {
+                return Err("worker session mismatch".to_string());
+            }
+            if worker.parked_dtlto_leaders.len() >= self.config.dtlto_max_parked_leaders_per_worker
+            {
+                return Err(format!(
+                    "worker parked DTLTO leader limit reached ({})",
+                    self.config.dtlto_max_parked_leaders_per_worker
+                ));
+            }
+        }
+
+        if let Some(job) = inner.in_flight_jobs.get_mut(job_id) {
+            job.reserved_slots = 0;
+            job.early_release_extra_slots = 0;
+        }
+        if let Some(worker) = inner.workers.get_mut(worker_id) {
+            worker.reserved_extra_slots.remove(job_id);
+            worker.parked_dtlto_leaders.insert(job_id.to_string());
+            worker.last_heartbeat = Instant::now();
+        }
+        if let Some((ns, elapsed_ms)) = dec_tenant_active(&mut inner, &ns, old_slots) {
+            self.credit_active_compile_ms(&ns, elapsed_ms);
+        }
+        drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
+        wake_eligible_waiters_locked(&mut inner);
+        Ok(())
+    }
+
+    pub fn resume_dtlto_leader_job(
+        &self,
+        worker_id: &str,
+        session_id: u64,
+        job_id: &str,
+        desired_extra_slots: u32,
+    ) -> ResumeDtltoResult {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let (ns, tenant_cap) = {
+            let Some(job) = inner.in_flight_jobs.get(job_id) else {
+                return ResumeDtltoResult::Rejected("job not found".to_string());
+            };
+            if job.worker_id != worker_id || job.session_id != session_id {
+                return ResumeDtltoResult::Rejected("job not owned by worker session".to_string());
+            }
+            if job.reserved_slots != 0 {
+                return ResumeDtltoResult::Rejected("job is not parked".to_string());
+            }
+            (job.namespace.clone(), job.tenant_max_concurrent_jobs)
+        };
+        let (worker_free, cpu_cap) = {
+            let Some(worker) = inner.workers.get(worker_id) else {
+                return ResumeDtltoResult::Rejected("worker session not found".to_string());
+            };
+            if worker.session_id != session_id {
+                return ResumeDtltoResult::Rejected("worker session mismatch".to_string());
+            }
+            if worker.max_concurrent_jobs == 0 {
+                return ResumeDtltoResult::Rejected(
+                    "worker has max_concurrent_jobs == 0".to_string(),
+                );
+            }
+            if tenant_cap == Some(0) {
+                return ResumeDtltoResult::Rejected(
+                    "tenant has max_concurrent_jobs == 0".to_string(),
+                );
+            }
+            let free =
+                (worker.max_concurrent_jobs as usize).saturating_sub(worker_active_load(worker));
+            let cap = if worker.cpu_cores > 0 {
+                worker.cpu_cores
+            } else {
+                worker.max_concurrent_jobs.max(1)
+            };
+            (free, cap)
+        };
+
+        if let Some(existing) = inner
+            .dtlto_resume_waiters
+            .iter_mut()
+            .find(|rw| rw.job_id == job_id)
+        {
+            existing.desired_extra_slots = desired_extra_slots;
+            return ResumeDtltoResult::Queued;
+        }
+
+        let tenant_free = tenant_cap
+            .map_or(usize::MAX, |c| (c as usize).saturating_sub(tenant_active_for(&inner, &ns)));
+        let pending_w = pending_resume_waiters_for_worker(&inner.dtlto_resume_waiters, worker_id);
+        let pending_ns = pending_resume_waiters_for_ns(&inner.dtlto_resume_waiters, &ns);
+
+        if worker_free > pending_w && tenant_free > pending_ns {
+            let per_job_extra_cap =
+                (self.config.max_cpu_slots_per_job.max(1) as usize).saturating_sub(1);
+            let extra = if !inner.dtlto_resume_waiters.is_empty() || !inner.wait_queue.is_empty() {
+                0
+            } else {
+                (desired_extra_slots as usize)
+                    .min(worker_free - pending_w - 1)
+                    .min(tenant_free - pending_ns - 1)
+                    .min((cpu_cap as usize).saturating_sub(1))
+                    .min(per_job_extra_cap)
+            };
+            let granted_slots = 1 + extra;
+            if let Some(job) = inner.in_flight_jobs.get_mut(job_id) {
+                job.reserved_slots = granted_slots;
+            }
+            if let Some(worker) = inner.workers.get_mut(worker_id) {
+                worker.parked_dtlto_leaders.remove(job_id);
+                if extra > 0 {
+                    worker
+                        .reserved_extra_slots
+                        .insert(job_id.to_string(), extra);
+                }
+                worker.last_heartbeat = Instant::now();
+            }
+            inc_tenant_active(&mut inner, &ns, granted_slots);
+            ResumeDtltoResult::Granted(granted_slots as u32)
+        } else {
+            inner.dtlto_resume_waiters.push_back(DtltoResumeWaiter {
+                job_id: job_id.to_string(),
+                worker_id: worker_id.to_string(),
+                session_id,
+                namespace: ns,
+                desired_extra_slots,
+            });
+            ResumeDtltoResult::Queued
         }
     }
 
@@ -7603,6 +7934,7 @@ fn cmp_shard_worker(
 
 fn free_worker_slot_counts(
     workers: &HashMap<String, WorkerSessionEntry>,
+    resume_waiters: &VecDeque<DtltoResumeWaiter>,
 ) -> HashMap<String, usize> {
     workers
         .iter()
@@ -7610,7 +7942,10 @@ fn free_worker_slot_counts(
             if w.draining {
                 return None;
             }
-            let free = (w.max_concurrent_jobs as usize).saturating_sub(worker_active_load(w));
+            let pending = pending_resume_waiters_for_worker(resume_waiters, id);
+            let free = (w.max_concurrent_jobs as usize)
+                .saturating_sub(worker_active_load(w))
+                .saturating_sub(pending);
             (free > 0).then(|| (id.clone(), free))
         })
         .collect()
@@ -7902,6 +8237,10 @@ fn drain_worker_orphans_locked(
         inner.last_cluster_activity_unix_secs = current_unix_secs();
     }
     let session_id = old.session_id;
+    let old_worker_id = old.worker_id.clone();
+    inner.dtlto_resume_waiters.retain(|rw| {
+        !(rw.worker_id == old_worker_id && rw.session_id == session_id)
+    });
     for job_id in old.active_jobs {
         if let Some(existing) = inner.in_flight_jobs.get(&job_id)
             && existing.session_id == session_id
@@ -8338,6 +8677,7 @@ fn simulate_fair_share_for_candidate(
     workers: &HashMap<String, WorkerSessionEntry>,
     wait_queue: &BTreeMap<u64, QueuedWaiter>,
     tenant_active_jobs: &HashMap<String, usize>,
+    resume_waiters: &VecDeque<DtltoResumeWaiter>,
     free_candidates: &[&WorkerSessionEntry],
     access: &DispatchAccess,
     clamped_est_ms: u64,
@@ -8347,8 +8687,13 @@ fn simulate_fair_share_for_candidate(
         return FairShareSimOutcome::NoWaiters;
     }
 
-    let mut free_counts = free_worker_slot_counts(workers);
+    let mut free_counts = free_worker_slot_counts(workers, resume_waiters);
     let mut sim_active = tenant_active_jobs.clone();
+    for rw in resume_waiters {
+        if !rw.namespace.is_empty() {
+            *sim_active.entry(rw.namespace.clone()).or_insert(0) += 1;
+        }
+    }
     let mut remaining_keys: Vec<u64> = wait_queue.keys().copied().collect();
     let virtual_pending = waiter_guard.is_none();
     let mut picked_self = false;
@@ -8518,6 +8863,7 @@ fn release_job_slots_locked(
     session_id: u64,
     job_id: &str,
     max_to_release: usize,
+    max_cpu_slots_per_job: u32,
 ) -> usize {
     if max_to_release == 0 {
         return 0;
@@ -8552,6 +8898,7 @@ fn release_job_slots_locked(
         }
     }
     let _ = dec_tenant_active(inner, &ns, actual);
+    drain_dtlto_resume_waiters_locked(inner, max_cpu_slots_per_job);
     wake_eligible_waiters_locked(inner);
     actual
 }
@@ -8627,6 +8974,98 @@ fn remove_waiter_locked(inner: &mut RegistryInner, key: u64) -> Option<QueuedWai
     Some(removed)
 }
 
+fn drain_dtlto_resume_waiters_locked(inner: &mut RegistryInner, max_cpu_slots_per_job: u32) {
+    if inner.dtlto_resume_waiters.is_empty() {
+        return;
+    }
+    let mut pending = std::mem::take(&mut inner.dtlto_resume_waiters);
+    let mut retained = VecDeque::new();
+    let per_job_extra_cap = (max_cpu_slots_per_job.max(1) as usize).saturating_sub(1);
+
+    while let Some(waiter) = pending.pop_front() {
+        let Some((ns, tenant_cap, job_worker_id, job_session_id, reserved_slots)) = inner
+            .in_flight_jobs
+            .get(&waiter.job_id)
+            .map(|j| {
+                (
+                    j.namespace.clone(),
+                    j.tenant_max_concurrent_jobs,
+                    j.worker_id.clone(),
+                    j.session_id,
+                    j.reserved_slots,
+                )
+            })
+        else {
+            continue;
+        };
+        if job_worker_id != waiter.worker_id
+            || job_session_id != waiter.session_id
+            || reserved_slots != 0
+        {
+            continue;
+        }
+        let Some((worker_free, cpu_cap, max_concurrent_jobs)) = inner
+            .workers
+            .get(&waiter.worker_id)
+            .filter(|w| w.session_id == waiter.session_id)
+            .map(|w| {
+                let free = (w.max_concurrent_jobs as usize).saturating_sub(worker_active_load(w));
+                let cap = if w.cpu_cores > 0 {
+                    w.cpu_cores
+                } else {
+                    w.max_concurrent_jobs.max(1)
+                };
+                (free, cap, w.max_concurrent_jobs)
+            })
+        else {
+            continue;
+        };
+        if max_concurrent_jobs == 0 || tenant_cap == Some(0) {
+            continue;
+        }
+        let tenant_free = tenant_cap
+            .map_or(usize::MAX, |c| (c as usize).saturating_sub(tenant_active_for(inner, &ns)));
+        if worker_free == 0 || tenant_free == 0 {
+            retained.push_back(waiter);
+            continue;
+        }
+        let other_waiters_remain = !pending.is_empty() || !retained.is_empty();
+        let extra = if other_waiters_remain || !inner.wait_queue.is_empty() {
+            0
+        } else {
+            (waiter.desired_extra_slots as usize)
+                .min(worker_free - 1)
+                .min(tenant_free - 1)
+                .min((cpu_cap as usize).saturating_sub(1))
+                .min(per_job_extra_cap)
+        };
+        let granted_slots = 1 + extra;
+        if let Some(job) = inner.in_flight_jobs.get_mut(&waiter.job_id) {
+            job.reserved_slots = granted_slots;
+        }
+        if let Some(worker) = inner.workers.get_mut(&waiter.worker_id) {
+            worker.parked_dtlto_leaders.remove(&waiter.job_id);
+            if extra > 0 {
+                worker
+                    .reserved_extra_slots
+                    .insert(waiter.job_id.clone(), extra);
+            }
+            worker.last_heartbeat = Instant::now();
+            let msg = CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::DtltoLeaderResumeGrant(
+                    DtltoLeaderResumeGrant {
+                        job_id: waiter.job_id.clone(),
+                        granted_slots: granted_slots as u32,
+                    },
+                )),
+            };
+            let _ = send_reliable_to_worker(worker, msg);
+        }
+        inc_tenant_active(inner, &ns, granted_slots);
+    }
+    inner.dtlto_resume_waiters = retained;
+}
+
 fn wake_eligible_waiters_locked(inner: &mut RegistryInner) {
     if inner.wait_queue.is_empty() {
         return;
@@ -8660,8 +9099,13 @@ fn wake_eligible_waiters_locked(inner: &mut RegistryInner) {
 
     // Pass 2: weighted fair-share simulation (including already-woken waiters in slot/cap
     // reservation so a second wake cannot double-book slots or tenant concurrency caps).
-    let mut free_counts = free_worker_slot_counts(&inner.workers);
+    let mut free_counts = free_worker_slot_counts(&inner.workers, &inner.dtlto_resume_waiters);
     let mut sim_active = inner.tenant_active_jobs.clone();
+    for rw in &inner.dtlto_resume_waiters {
+        if !rw.namespace.is_empty() {
+            *sim_active.entry(rw.namespace.clone()).or_insert(0) += 1;
+        }
+    }
     let RegistryInner {
         workers,
         wait_queue,
@@ -10510,6 +10954,7 @@ mod tests {
                 max_job_memory_bytes: 0,
                 active_jobs: HashSet::new(),
                 active_bitcode_tasks: HashSet::new(),
+                parked_dtlto_leaders: HashSet::new(),
                 reserved_extra_slots: HashMap::new(),
                 toolchains,
                 clang: None,
@@ -10538,6 +10983,7 @@ mod tests {
                 connected_at_unix_secs: 0,
                 idle_since_unix_secs: Some(0),
                 tx,
+                reliable_tx: None,
                 shutdown_tx: Some(sd_tx),
             }
         };
@@ -14504,7 +14950,7 @@ mod tests {
 
         {
             let inner = state.inner.lock().unwrap();
-            let free = free_worker_slot_counts(&inner.workers);
+            let free = free_worker_slot_counts(&inner.workers, &inner.dtlto_resume_waiters);
             assert!(!free.contains_key("w-1"));
             assert!(free.contains_key("w-2"));
         }
@@ -20790,5 +21236,244 @@ mod tests {
         assert!(worker_eligible_for_auto_install_spec(w_zero, &spec_linux, &access));
         assert!(!worker_eligible_for_auto_install_spec(w_zero, &spec_darwin, &access));
         assert!(!worker_eligible_for_auto_install_spec(w_zero, &spec_msvc, &access));
+    }
+
+    #[tokio::test]
+    async fn dtlto_zero_slot_parking_prevents_deadlock_priority_resume_and_draining_resume() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                dtlto_max_parked_leaders_per_worker: 2,
+                max_cpu_slots_per_job: 4,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let (s1, mut rx1) = register_test_worker(&state, "w-park-1", 4, 1, 10.0, false);
+        let (s2, _rx2) = register_test_worker(&state, "w-park-2", 4, 4, 5.0, false);
+
+        let acme_access = DispatchAccess {
+            allowed_pools: None,
+            require_sandboxed: false,
+            require_microvm: false,
+            allow_auto_install: false,
+            auto_install_daily_limit: None,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+        let mut req = sharding_request();
+        req.allow_cgu_sharding = false;
+        req.estimated_duration_ms = 100;
+
+        // 1. Assign leader job on w-park-1 (max_concurrent_jobs = 1).
+        let leader = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            Some("w-park-2"),
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned leader on w-park-1, got {other:?}"),
+        };
+        assert_eq!(leader.worker_id, "w-park-1");
+
+        // Let active_compile_ms accrue slightly before parking.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // 2. Park leader: worker_active_load drops to 0, active_jobs stays 1 (not idle),
+        //    active_compile_ms is credited on >0 -> 0 transition, grant_extra_job_slots is blocked.
+        state
+            .park_dtlto_leader_job("w-park-1", s1, &leader.job_id)
+            .expect("park leader should succeed");
+        {
+            let inner = state.inner.lock().unwrap();
+            let w1 = &inner.workers["w-park-1"];
+            assert_eq!(worker_active_load(w1), 0);
+            assert_eq!(w1.active_jobs.len(), 1);
+            assert!(w1.idle_since_unix_secs.is_none());
+            assert_eq!(inner.in_flight_jobs[&leader.job_id].reserved_slots, 0);
+        }
+        assert_eq!(state.live_in_flight_active_compile_ms("acme"), 0);
+        let (usage_totals, _) = state.usage.query_usage("acme", None, None, 24).unwrap();
+        assert!(
+            usage_totals.active_compile_ms >= 1,
+            "expected active_compile_ms to be credited on >0 -> 0 park transition"
+        );
+        let (parked_extra, _) = state.grant_extra_job_slots(s1, &leader.job_id, 2);
+        assert_eq!(parked_extra, 0);
+
+        // 3. With leader parked at 0 slots, another job can be assigned to the same 1-slot worker
+        //    (preventing deadlock at max_concurrent_jobs = 1).
+        let other = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            Some("w-park-2"),
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned other job on w-park-1, got {other:?}"),
+        };
+        assert_eq!(other.worker_id, "w-park-1");
+
+        // 4. Request resume while w-park-1 is busy -> Queued; repeat request deduplicates.
+        assert_eq!(
+            state.resume_dtlto_leader_job("w-park-1", s1, &leader.job_id, 2),
+            ResumeDtltoResult::Queued
+        );
+        assert_eq!(
+            state.resume_dtlto_leader_job("w-park-1", s1, &leader.job_id, 3),
+            ResumeDtltoResult::Queued
+        );
+        {
+            let inner = state.inner.lock().unwrap();
+            assert_eq!(inner.dtlto_resume_waiters.len(), 1);
+            assert_eq!(inner.dtlto_resume_waiters[0].desired_extra_slots, 3);
+        }
+
+        // Verify grant_extra_job_slots on another worker is also blocked while dtlto_resume_waiters is non-empty.
+        let w2_job = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            Some("w-park-1"),
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned on w-park-2, got {other:?}"),
+        };
+        let (extra_while_resume_pending, _) = state.grant_extra_job_slots(s2, &w2_job.job_id, 2);
+        assert_eq!(extra_while_resume_pending, 0);
+        state.finish_job(s2, &w2_job.job_id, JobEvent::Failed("done".to_string()));
+
+        // 5. Enqueue a normal wait_queue job targeting w-park-1 (excluding w-park-2).
+        let waiter =
+            state.register_queue_waiter_with_access(&req, Some("w-park-2"), acme_access.clone());
+        let mut notified = Box::pin(waiter.notified_owned());
+        notified.as_mut().enable();
+
+        // Finish `other`: parked leader MUST resume ahead of wait_queue waiter!
+        state.finish_job(s1, &other.job_id, JobEvent::Failed("done".to_string()));
+        let grant_msg = tokio::time::timeout(Duration::from_secs(1), rx1.recv())
+            .await
+            .expect("resume grant should arrive")
+            .expect("channel open")
+            .expect("ok message");
+        match grant_msg.msg {
+            Some(coordinator_to_worker::Msg::DtltoLeaderResumeGrant(g)) => {
+                assert_eq!(g.job_id, leader.job_id);
+                assert_eq!(g.granted_slots, 1);
+            }
+            other_msg => panic!("expected DtltoLeaderResumeGrant, got {other_msg:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut notified)
+                .await
+                .is_err(),
+            "wait_queue waiter must not steal slot from resuming parked leader"
+        );
+        {
+            let inner = state.inner.lock().unwrap();
+            assert!(inner.dtlto_resume_waiters.is_empty());
+            assert!(inner.workers["w-park-1"].parked_dtlto_leaders.is_empty());
+            assert_eq!(inner.in_flight_jobs[&leader.job_id].reserved_slots, 1);
+        }
+
+        // Finishing leader now frees w-park-1 and wakes wait_queue waiter.
+        state.finish_job(s1, &leader.job_id, JobEvent::Failed("done".to_string()));
+        tokio::time::timeout(Duration::from_secs(1), &mut notified)
+            .await
+            .expect("wait_queue waiter should wake after leader finishes");
+        drop(waiter);
+
+        // 6. Verify max_cpu_slots_per_job == 0 does not underflow and draining == true worker resumes cleanly.
+        let dir2 = TempDir::new().unwrap();
+        let cfg_zero_cap = Config {
+            data_dir: Some(dir2.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                dtlto_max_parked_leaders_per_worker: 2,
+                max_cpu_slots_per_job: 0,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state_zero = CoordinatorState::open(&cfg_zero_cap).unwrap();
+        let (s_drain, mut rx_drain) =
+            register_test_worker(&state_zero, "w-drain", 4, 2, 10.0, false);
+
+        let j_leader = match state_zero.try_assign_job_for_waiter_with_access(
+            &req,
+            None,
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned j_leader, got {other:?}"),
+        };
+        let j_blocker = match state_zero.try_assign_job_for_waiter_with_access(
+            &req,
+            None,
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned j_blocker, got {other:?}"),
+        };
+        state_zero
+            .park_dtlto_leader_job("w-drain", s_drain, &j_leader.job_id)
+            .unwrap();
+        let j_fill = match state_zero.try_assign_job_for_waiter_with_access(
+            &req,
+            None,
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned j_fill, got {other:?}"),
+        };
+
+        let drain_out = state_zero.drain_worker("w-drain");
+        assert!(drain_out.draining);
+
+        // Immediate resume while full -> Queued; finishing j_fill resumes j_leader even while draining!
+        assert_eq!(
+            state_zero.resume_dtlto_leader_job("w-drain", s_drain, &j_leader.job_id, 4),
+            ResumeDtltoResult::Queued
+        );
+        state_zero.finish_job(s_drain, &j_fill.job_id, JobEvent::Failed("done".to_string()));
+        let drain_grant = tokio::time::timeout(Duration::from_secs(1), rx_drain.recv())
+            .await
+            .expect("draining worker resume grant should arrive")
+            .expect("channel open")
+            .expect("ok message");
+        match drain_grant.msg {
+            Some(coordinator_to_worker::Msg::DtltoLeaderResumeGrant(g)) => {
+                assert_eq!(g.job_id, j_leader.job_id);
+                assert_eq!(g.granted_slots, 1);
+            }
+            other_msg => panic!("expected DtltoLeaderResumeGrant, got {other_msg:?}"),
+        }
+
+        // Also verify immediate resume on draining worker with max_cpu_slots_per_job == 0 grants 1 slot without underflow.
+        state_zero
+            .park_dtlto_leader_job("w-drain", s_drain, &j_leader.job_id)
+            .unwrap();
+        state_zero.finish_job(
+            s_drain,
+            &j_blocker.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        assert_eq!(
+            state_zero.resume_dtlto_leader_job("w-drain", s_drain, &j_leader.job_id, 4),
+            ResumeDtltoResult::Granted(1)
+        );
     }
 }
