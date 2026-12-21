@@ -121,6 +121,47 @@ impl Default for ThinBinariesMode {
     }
 }
 
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinLtoScope {
+    #[default]
+    Full,
+    Workspace,
+}
+
+impl ThinLtoScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Workspace => "workspace",
+        }
+    }
+}
+
+impl std::str::FromStr for ThinLtoScope {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full" => Ok(Self::Full),
+            "workspace" => Ok(Self::Workspace),
+            other => Err(format!(
+                "invalid thinlto_scope {other:?}: expected \"full\" or \"workspace\""
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct ClientConfig {
@@ -175,6 +216,8 @@ pub struct ClientConfig {
     pub thin_binaries: ThinBinariesMode,
     pub cache_build_scripts: bool,
     pub transparent_thinlto: bool,
+    pub thinlto_scope: ThinLtoScope,
+    pub thinlto_crates: Vec<String>,
 }
 
 impl Default for ClientConfig {
@@ -231,7 +274,31 @@ impl Default for ClientConfig {
             thin_binaries: ThinBinariesMode::default(),
             cache_build_scripts: true,
             transparent_thinlto: true,
+            thinlto_scope: ThinLtoScope::default(),
+            thinlto_crates: Vec::new(),
         }
+    }
+}
+
+impl ClientConfig {
+    pub fn thinlto_scope_fingerprint(&self) -> String {
+        if self.thinlto_scope == ThinLtoScope::Full {
+            return "full".to_string();
+        }
+        let mut normalized = normalize_crate_name_list(&self.thinlto_crates);
+        normalized.sort();
+        normalized.dedup();
+        if normalized.is_empty() {
+            return "workspace".to_string();
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"shardc:thinlto-scope:v1\0");
+        for name in &normalized {
+            hasher.update(&(name.len() as u64).to_le_bytes());
+            hasher.update(name.as_bytes());
+        }
+        let hex = hasher.finalize().to_hex();
+        format!("workspace:{}", &hex[..8])
     }
 }
 
@@ -804,6 +871,21 @@ impl Config {
             normalize_crate_name_list(config.client.thin_target_hydrate_crates);
         if let Some(val) = env("SHARDC_HYDRATE_CRATES") {
             config.client.thin_target_hydrate_crates = normalize_crate_name_list(val.split(','));
+        }
+        config.client.thinlto_crates = normalize_crate_name_list(config.client.thinlto_crates);
+        config.client.thinlto_crates.sort();
+        config.client.thinlto_crates.dedup();
+        if let Some(val) = env("SHARDC_THINLTO_SCOPE")
+            && !val.trim().is_empty()
+        {
+            config.client.thinlto_scope = val
+                .parse::<ThinLtoScope>()
+                .map_err(|e| anyhow::anyhow!("invalid SHARDC_THINLTO_SCOPE={val:?}: {e}"))?;
+        }
+        if let Some(val) = env("SHARDC_THINLTO_CRATES") {
+            config.client.thinlto_crates = normalize_crate_name_list(val.split(','));
+            config.client.thinlto_crates.sort();
+            config.client.thinlto_crates.dedup();
         }
         if let Some(val) = env("SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES") {
             config.client.thin_target_max_local_hydrate_bytes =
@@ -6540,6 +6622,107 @@ allow_client_build_script_cache_writes = false
                 _ => None,
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn thinlto_scope_defaults_toml_env_normalization_and_fingerprint() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(default_cfg.client.thinlto_scope, ThinLtoScope::Full);
+        assert!(default_cfg.client.thinlto_crates.is_empty());
+        assert_eq!(default_cfg.client.thinlto_scope_fingerprint(), "full");
+
+        let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            toml_file,
+            r#"[client]
+thinlto_scope = "workspace"
+thinlto_crates = ["arrow-arith", "databend_common", "arrow_arith", " "]
+"#
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(toml_file.path()), &|_| None).unwrap();
+        assert_eq!(toml_cfg.client.thinlto_scope, ThinLtoScope::Workspace);
+        assert_eq!(
+            toml_cfg.client.thinlto_crates,
+            vec!["arrow_arith", "databend_common"]
+        );
+        let fp1 = toml_cfg.client.thinlto_scope_fingerprint();
+        assert!(
+            fp1.starts_with("workspace:") && fp1.len() == "workspace:".len() + 8,
+            "unexpected fingerprint: {fp1}"
+        );
+
+        // Fingerprint is deterministic and invariant under order, dash/underscore, and duplicates.
+        let reordered = ClientConfig {
+            thinlto_scope: ThinLtoScope::Workspace,
+            thinlto_crates: vec![
+                "databend-common".to_string(),
+                "arrow_arith".to_string(),
+                "databend_common".to_string(),
+            ],
+            ..ClientConfig::default()
+        };
+        assert_eq!(reordered.thinlto_scope_fingerprint(), fp1);
+
+        // Fingerprint returns "workspace" when allowlist has only blank entries.
+        let blank_only = ClientConfig {
+            thinlto_scope: ThinLtoScope::Workspace,
+            thinlto_crates: vec!["".to_string(), "   ".to_string()],
+            ..ClientConfig::default()
+        };
+        assert_eq!(blank_only.thinlto_scope_fingerprint(), "workspace");
+
+        // Full scope always fingerprints as "full" even with non-empty thinlto_crates.
+        let full_with_crates = ClientConfig {
+            thinlto_scope: ThinLtoScope::Full,
+            thinlto_crates: vec!["arrow_arith".to_string()],
+            ..ClientConfig::default()
+        };
+        assert_eq!(full_with_crates.thinlto_scope_fingerprint(), "full");
+
+        // Env overrides: SHARDC_THINLTO_SCOPE=full overrides TOML, empty SHARDC_THINLTO_SCOPE is ignored,
+        // and SHARDC_THINLTO_CRATES="" clears TOML list.
+        let env_full = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_THINLTO_SCOPE" => Some("full".to_string()),
+            "SHARDC_THINLTO_CRATES" => Some(String::new()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_full.client.thinlto_scope, ThinLtoScope::Full);
+        assert!(env_full.client.thinlto_crates.is_empty());
+
+        let empty_scope_ignored = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_THINLTO_SCOPE" => Some("   ".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            empty_scope_ignored.client.thinlto_scope,
+            ThinLtoScope::Workspace
+        );
+        assert_eq!(
+            empty_scope_ignored.client.thinlto_crates,
+            vec!["arrow_arith", "databend_common"]
+        );
+
+        let cleared_crates = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_THINLTO_CRATES" => Some(String::new()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cleared_crates.client.thinlto_scope, ThinLtoScope::Workspace);
+        assert!(cleared_crates.client.thinlto_crates.is_empty());
+        assert_eq!(cleared_crates.client.thinlto_scope_fingerprint(), "workspace");
+
+        let err = Config::load_with_env(None, &|k| match k {
+            "SHARDC_THINLTO_SCOPE" => Some("bogus".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SHARDC_THINLTO_SCOPE"),
+            "expected error to mention SHARDC_THINLTO_SCOPE, got: {err}"
         );
     }
 }

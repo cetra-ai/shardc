@@ -64,6 +64,12 @@ pub struct Cli {
     pub thin_target: bool,
     #[arg(long, global = false, conflicts_with = "thin_target")]
     pub no_thin_target: bool,
+    /// Control which crates emit ThinLTO bitcode (`full` = all crates, `workspace` = workspace + allowlisted crates only).
+    #[arg(long, value_enum, global = false)]
+    pub thinlto_scope: Option<crate::config::ThinLtoScope>,
+    /// Additional non-workspace crate name to keep ThinLTO enabled on when `--thinlto-scope workspace` is active (repeatable or comma-separated).
+    #[arg(long = "thinlto-crate", global = false)]
+    pub thinlto_crates: Vec<String>,
     #[arg(long, global = false)]
     pub tls_ca_cert: Option<PathBuf>,
     #[arg(long, global = false)]
@@ -3597,6 +3603,46 @@ mod tests {
                 assert_eq!(args, vec!["foo.json"]);
             }
             other => panic!("expected InternalDtltoDistributor, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_thinlto_scope_and_crates_before_cargo_preserving_passthrough() {
+        let inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "--thinlto-scope",
+                "workspace",
+                "--thinlto-crate",
+                "arrow-arith",
+                "--thinlto-crate",
+                "tonic,hyper",
+                "cargo",
+                "build",
+                "--release",
+                "--help",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv {
+            Invocation::Command(cli) => {
+                assert_eq!(
+                    cli.thinlto_scope,
+                    Some(crate::config::ThinLtoScope::Workspace)
+                );
+                assert_eq!(
+                    cli.thinlto_crates,
+                    vec!["arrow-arith".to_string(), "tonic,hyper".to_string()]
+                );
+                match cli.command {
+                    Command::Cargo { args } => {
+                        assert_eq!(args, vec!["build", "--release", "--help"]);
+                    }
+                    other => panic!("expected Command::Cargo, got {other:?}"),
+                }
+            }
+            other => panic!("expected Invocation::Command, got {other:?}"),
         }
     }
 }
