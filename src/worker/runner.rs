@@ -4444,6 +4444,16 @@ fn load_speed_score(score: &AtomicU64) -> f64 {
     f64::from_bits(score.load(Ordering::Relaxed))
 }
 
+/// Applies `worker.speed_score_scale` to the startup probe. The result is also the anchor
+/// that `update_speed_score_completed` pulls the live score back to, so the scale sticks.
+fn scaled_base_speed_score(measured: f64, scale: f64) -> f64 {
+    if scale == 1.0 {
+        measured
+    } else {
+        (measured * scale).clamp(0.1, 20.0)
+    }
+}
+
 fn update_speed_score_completed(score: &AtomicU64, base_score: f64) {
     let _ = score.try_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
         let current = f64::from_bits(bits);
@@ -5735,9 +5745,18 @@ async fn run_worker_inner(
         }
     }
 
-    let base_score = tokio::task::spawn_blocking(measure_cpu_speed_score)
+    let measured_score = tokio::task::spawn_blocking(measure_cpu_speed_score)
         .await
         .unwrap_or(1.0);
+    let base_score = scaled_base_speed_score(measured_score, config.worker.speed_score_scale);
+    if base_score != measured_score {
+        tracing::info!(
+            measured_score,
+            speed_score_scale = config.worker.speed_score_scale,
+            base_score,
+            "scaled worker speed score"
+        );
+    }
     let speed_score = Arc::new(AtomicU64::new(base_score.to_bits()));
 
     let sandbox_mgr = Arc::new(SandboxManager::new_with_delta_base_cache_max(
@@ -13295,6 +13314,22 @@ mod tests {
         assert_eq!(contents, "test-worker-id");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644, "expected 0o644 permissions, got {mode:#o}");
+    }
+
+    #[test]
+    fn worker_speed_score_scale_scales_the_base_score() {
+        assert_eq!(scaled_base_speed_score(7.05, 1.0), 7.05);
+        assert!((scaled_base_speed_score(7.05, 0.3) - 2.115).abs() < 1e-9);
+        assert_eq!(scaled_base_speed_score(0.2, 0.01), 0.1);
+        assert_eq!(scaled_base_speed_score(15.0, 10.0), 20.0);
+
+        // The rolling update keeps pulling toward the scaled base, not the probe.
+        let base = scaled_base_speed_score(7.05, 0.3);
+        let score = AtomicU64::new(base.to_bits());
+        for _ in 0..10 {
+            update_speed_score_completed(&score, base);
+        }
+        assert!((load_speed_score(&score) - base).abs() < 1e-9);
     }
 
     #[test]
