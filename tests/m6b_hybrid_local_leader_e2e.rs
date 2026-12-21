@@ -10,11 +10,13 @@ use std::process::Output;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use shardc::client::daemon::{DaemonClient, DaemonRequest};
 use shardc::client::trace::TraceRecord;
 use shardc::config::{Config, SANDBOX_MODE_LINUX_NS};
 use shardc::coordinator::auth::{AuthRole, CreateTokenParams, TenantQuotas};
 use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener_with_shutdown};
+use shardc::direct_fetch::hmac_sha256;
 use shardc::proto::cas_service_client::CasServiceClient;
 use shardc::proto::cas_service_server::{CasService, CasServiceServer};
 use shardc::proto::dtlto_service_client::DtltoServiceClient;
@@ -148,6 +150,83 @@ struct RecordedS3Request {
     query: String,
     content_length_header: Option<u64>,
     body_len: usize,
+    sigv4_verified: bool,
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn verify_presigned_put_sigv4(
+    method: &str,
+    path: &str,
+    query: &str,
+    host_header: Option<&str>,
+    content_length_header: Option<u64>,
+    body_len: usize,
+) -> bool {
+    let Some(host) = host_header.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let Some(cl) = content_length_header.filter(|&cl| cl > 0) else {
+        return false;
+    };
+    if cl != body_len as u64 {
+        return false;
+    }
+
+    let mut provided_sig: Option<&str> = None;
+    let mut amz_date: Option<&str> = None;
+    let mut canonical_params: Vec<(&str, &str)> = Vec::new();
+    for pair in query.split('&').filter(|s| !s.is_empty()) {
+        let Some((k, v)) = pair.split_once('=') else {
+            return false;
+        };
+        if k == "X-Amz-Signature" {
+            provided_sig = Some(v);
+        } else {
+            if k == "X-Amz-Date" {
+                amz_date = Some(v);
+            }
+            canonical_params.push((k, v));
+        }
+    }
+
+    let Some(provided_sig) = provided_sig else {
+        return false;
+    };
+    let Some(amz_date) = amz_date.filter(|d| d.is_ascii() && d.len() >= 8) else {
+        return false;
+    };
+    canonical_params.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+    let canonical_querystring = canonical_params
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+
+    let canonical_request = format!(
+        "{method}\n{path}\n{canonical_querystring}\ncontent-length:{cl}\nhost:{host}\n\ncontent-length;host\nUNSIGNED-PAYLOAD"
+    );
+    let canonical_request_hash = hex_lower(&Sha256::digest(canonical_request.as_bytes()));
+    let date_stamp = &amz_date[..8];
+    let scope = format!("{date_stamp}/us-east-1/s3/aws4_request");
+    let string_to_sign =
+        format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{canonical_request_hash}");
+
+    let k_secret = format!("AWS4{TEST_S3_SECRET_KEY}");
+    let k_date = hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, b"us-east-1");
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let signing_key = hmac_sha256(&k_service, b"aws4_request");
+    let expected_sig = hex_lower(&hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+
+    provided_sig == expected_sig
 }
 
 struct MockS3Server {
@@ -207,11 +286,15 @@ impl MockS3Server {
                     let query = query_raw.to_string();
 
                     let mut content_length_header: Option<u64> = None;
+                    let mut host_header: Option<String> = None;
                     for line in lines {
-                        if let Some((k, v)) = line.split_once(':')
-                            && k.trim().eq_ignore_ascii_case("content-length")
-                        {
-                            content_length_header = v.trim().parse::<u64>().ok();
+                        if let Some((k, v)) = line.split_once(':') {
+                            let name = k.trim();
+                            if name.eq_ignore_ascii_case("content-length") {
+                                content_length_header = v.trim().parse::<u64>().ok();
+                            } else if name.eq_ignore_ascii_case("host") {
+                                host_header = Some(v.trim().to_string());
+                            }
                         }
                     }
                     let content_length = content_length_header.unwrap_or(0) as usize;
@@ -234,16 +317,26 @@ impl MockS3Server {
                     let body = buf[header_end..header_end + content_length].to_vec();
                     let body_len = body.len();
 
+                    let mut sigv4_verified = false;
                     if method == "PUT"
                         && query.contains("X-Amz-SignedHeaders=content-length%3Bhost")
-                        && content_length_header != Some(body_len as u64)
                     {
-                        let _ = sock
-                            .write_all(
-                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                            )
-                            .await;
-                        return;
+                        if !verify_presigned_put_sigv4(
+                            &method,
+                            &path,
+                            &query,
+                            host_header.as_deref(),
+                            content_length_header,
+                            body_len,
+                        ) {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                        sigv4_verified = true;
                     }
 
                     requests.lock().unwrap().push(RecordedS3Request {
@@ -252,6 +345,7 @@ impl MockS3Server {
                         query,
                         content_length_header,
                         body_len,
+                        sigv4_verified,
                     });
 
                     match method.as_str() {
@@ -1541,7 +1635,11 @@ async fn m6b_local_leader_distributes_and_shares_cloud_cache_with_remote_leader(
     let s3_reqs_a = mock_s3.requests_snapshot();
     let transient_puts_a: Vec<&RecordedS3Request> = s3_reqs_a
         .iter()
-        .filter(|r| r.method == "PUT" && r.path.contains("/dtlto-transient/"))
+        .filter(|r| {
+            r.method == "PUT"
+                && r.path.contains("/dtlto-transient/")
+                && (r.path.contains("/pack/") || r.path.contains("/in/"))
+        })
         .collect();
     assert!(
         !transient_puts_a.is_empty(),
@@ -1551,6 +1649,11 @@ async fn m6b_local_leader_distributes_and_shares_cloud_cache_with_remote_leader(
         assert!(
             put.query.contains("X-Amz-SignedHeaders=content-length%3Bhost"),
             "client transient PUT missing signed content-length;host header: {:?}",
+            put
+        );
+        assert!(
+            put.sigv4_verified,
+            "client transient PUT failed SigV4 content-length;host HMAC verification: {:?}",
             put
         );
         assert_eq!(
@@ -1592,7 +1695,10 @@ async fn m6b_local_leader_distributes_and_shares_cloud_cache_with_remote_leader(
     );
 
     let backend_tasks_after_a = wire_a.backend_tasks.len();
-    let transient_put_count_after_a = transient_puts_a.len();
+    let transient_put_count_after_a = s3_reqs_a
+        .iter()
+        .filter(|r| r.method == "PUT" && r.path.contains("/dtlto-transient/"))
+        .count();
 
     // --- Step B: Remove only app_bin and relink with `--thinlto-leader remote` ---
     clean_app_bin_profile(&shared_target, "release");
@@ -1927,6 +2033,165 @@ async fn m6b_auto_mode_skips_local_leader_on_thin_target_stubs_and_local_mode_hy
     assert!(
         dep_rlibs.iter().all(|p| is_stub_file(p)),
         "isolated hydration must leave workspace .rlib stubs intact on disk: {dep_rlibs:?}"
+    );
+
+    env.shutdown_daemon().await;
+    w_leader.shutdown().await;
+    w_peer.shutdown().await;
+    coord.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m6b_auto_mode_uses_local_leader_on_no_thin_target_materialized_rlibs() {
+    let Some(pair) = try_discover_dtlto_host_pair() else {
+        eprintln!(
+            "skipping m6b_auto_mode_uses_local_leader_on_no_thin_target_materialized_rlibs: host lacks bwrap, LLVM >= 22 rustc/rust-lld, or matching clang"
+        );
+        return;
+    };
+
+    let mock_s3 = MockS3Server::start().await;
+    let s3_ep = mock_s3.endpoint_url.clone();
+    let coord = MultiTenantTestCoordinator::start_with_config(move |cfg| {
+        configure_mock_s3(cfg, &s3_ep);
+    })
+    .await;
+
+    let tenant_secret = coord.create_token(
+        AuthRole::Tenant,
+        Some("acme"),
+        None,
+        Some(TenantQuotas::pro()),
+        "m6b-t3-tenant",
+    );
+    let leader_secret = coord.create_token(
+        AuthRole::Worker,
+        None,
+        Some("w-leader"),
+        None,
+        "m6b-t3-leader",
+    );
+    let peer_secret = coord.create_token(
+        AuthRole::Worker,
+        None,
+        Some("w-peer"),
+        None,
+        "m6b-t3-peer",
+    );
+
+    let worker_proxy = WorkerDtltoProxy::start(
+        coord.channel.clone(),
+        HashSet::from(["w-leader".to_string()]),
+        HashSet::from(["w-peer".to_string()]),
+    )
+    .await;
+
+    let w_leader = RealWorkerHandle::spawn(&worker_proxy.proxy_url, "w-leader", leader_secret, 1);
+    let w_peer = RealWorkerHandle::spawn(&worker_proxy.proxy_url, "w-peer", peer_secret, 4);
+    coord.wait_for_worker_registered("w-leader").await;
+    coord.wait_for_worker_registered("w-peer").await;
+
+    let env = ClientTestEnv::new(pair.rustup_name.clone());
+    let ws = TempDir::new().unwrap();
+    let expected_probe = write_three_crate_big_small_workspace(ws.path(), "m6b-t3");
+    env.generate_lockfile(ws.path()).await;
+
+    let shared_target = ws.path().join("shared_target");
+    let scratch = TempDir::new().unwrap();
+    let cfg_path = write_client_config(scratch.path(), &coord.coord_url, &tenant_secret);
+    let rustflags = dtlto_rustflags_nodebug(&pair);
+
+    // `--no-thin-target` materializes .rlib dependencies on disk (`thin_target = false`).
+    // `--thinlto-leader auto` must select `UseLocalLeader { hydrate_stubs: false }`, populate
+    // `precomputed_rlib_digests` for the materialized .rlibs, and execute as `local_dtlto_leader`.
+    let trace_path = scratch.path().join("trace_auto_no_thin_target.jsonl");
+    let out = env
+        .shardc_command(
+            ws.path(),
+            &[
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--no-thin-target",
+                "--thinlto-leader",
+                "auto",
+                "cargo",
+                "build",
+                "--release",
+                "--target-dir",
+                shared_target.to_str().unwrap(),
+            ],
+        )
+        .env("RUSTFLAGS", &rustflags)
+        .env("SHARDC_TRACE_FILE", &trace_path)
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out, "Auto mode with --no-thin-target (materialized .rlibs)");
+
+    let app_bin = shared_target.join("release/app_bin");
+    assert_is_elf64_executable_0755(&app_bin);
+    assert_eq!(
+        run_binary_stdout(&app_bin).await,
+        format!("m6b-t3:40:{expected_probe}")
+    );
+
+    mock_s3.wait_for_no_transient_keys().await;
+    assert_eq!(coord.state.dtlto_transient.live_bytes(), 0);
+
+    let s3_reqs = mock_s3.requests_snapshot();
+    let transient_puts: Vec<&RecordedS3Request> = s3_reqs
+        .iter()
+        .filter(|r| {
+            r.method == "PUT"
+                && r.path.contains("/dtlto-transient/")
+                && (r.path.contains("/pack/") || r.path.contains("/in/"))
+        })
+        .collect();
+    assert!(
+        !transient_puts.is_empty(),
+        "auto mode with --no-thin-target must upload transient client input PUTs to S3"
+    );
+    for put in &transient_puts {
+        assert!(
+            put.sigv4_verified,
+            "client transient PUT failed SigV4 content-length;host HMAC verification: {:?}",
+            put
+        );
+    }
+
+    let dep_rlibs = collect_dep_rlibs(&shared_target.join("release/deps"));
+    assert!(
+        dep_rlibs.iter().all(|p| !is_stub_file(p)),
+        "--no-thin-target must materialize real .rlib files on disk: {dep_rlibs:?}"
+    );
+
+    let recs = read_trace_records(&trace_path);
+    let bin_rec = find_app_bin_trace(&recs);
+    assert_eq!(bin_rec.link_mode.as_deref(), Some("local_dtlto_leader"));
+    assert_eq!(bin_rec.outcome, "remote_miss");
+    let dt = bin_rec
+        .dtlto_telemetry
+        .as_ref()
+        .expect("app_bin trace must contain dtlto_telemetry");
+    assert!(dt.jobs > 0, "expected dtlto jobs > 0, got {dt:?}");
+    assert!(dt.misses > 0, "expected cold misses > 0, got {dt:?}");
+    assert!(dt.fallback_reason.is_empty(), "unexpected fallback: {dt:?}");
+
+    let wire = worker_proxy.snapshot().await;
+    assert!(
+        wire.batch_submits.is_empty(),
+        "auto mode with materialized .rlibs must be client-led, not worker-led: {:?}",
+        wire.batch_submits
+    );
+    assert!(
+        wire.backend_tasks.len() >= 2,
+        "expected peer worker to execute ThinLTO backend jobs, got {}",
+        wire.backend_tasks.len()
+    );
+    assert!(
+        wire.backend_tasks.iter().all(|(wid, _)| wid == "w-peer"),
+        "all backend tasks must execute on w-peer: {:?}",
+        wire.backend_tasks
     );
 
     env.shutdown_daemon().await;

@@ -3097,8 +3097,9 @@ async fn run_wrap_traced(
                                     .filter(|s| !s.is_empty())
                                     .map(PathBuf::from)
                                     .or_else(|| {
-                                        std::env::var("XDG_CACHE_HOME")
-                                            .ok()
+                                        inherit_os_env
+                                            .then(|| std::env::var("XDG_CACHE_HOME").ok())
+                                            .flatten()
                                             .filter(|s| !s.is_empty())
                                             .map(PathBuf::from)
                                     })
