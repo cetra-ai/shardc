@@ -39,6 +39,7 @@ use crate::coordinator::auth::{
     TokenStore, TokenStoreError, TrialLimitViolation, now_unix_secs,
 };
 use crate::coordinator::build_script_service::BuildScriptCacheServiceImpl;
+use crate::coordinator::client_dtlto_service::ClientDtltoServiceImpl;
 use crate::coordinator::dtlto_transient::TransientReserveGuard;
 use crate::coordinator::prewarm::extract_prewarm_spec_from_request;
 use crate::coordinator::singleflight::{
@@ -60,6 +61,7 @@ use crate::proto::build_telemetry_service_server::{
     BuildTelemetryService, BuildTelemetryServiceServer,
 };
 use crate::proto::cas_service_server::{CasService, CasServiceServer};
+use crate::proto::client_dtlto_service_server::ClientDtltoServiceServer;
 use crate::proto::dtlto_service_server::{DtltoService, DtltoServiceServer};
 use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
 use crate::proto::identity_service_server::{IdentityService, IdentityServiceServer};
@@ -12347,6 +12349,15 @@ where
         })
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+        transport.auth_interceptor.clone(),
+    );
+
+    let client_dtlto_svc = tonic::service::interceptor::InterceptedService::new(
+        ClientDtltoServiceServer::new(ClientDtltoServiceImpl {
+            state: Arc::clone(&state),
+        })
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
         transport.auth_interceptor,
     );
 
@@ -12380,6 +12391,7 @@ where
         .add_service(prewarm_svc)
         .add_service(build_script_svc)
         .add_service(dtlto_svc)
+        .add_service(client_dtlto_svc)
         .serve_with_incoming_shutdown(incoming, shutdown_signal)
         .await;
 
