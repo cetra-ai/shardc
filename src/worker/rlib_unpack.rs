@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,9 @@ use crate::worker::sandbox::make_dirs_writable;
 
 pub const DEFAULT_RLIB_UNPACK_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
 pub const RLIB_UNPACK_PIN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
-const MAX_SYSROOT_DIGEST_CACHE_ENTRIES: usize = 4096;
+const MAX_SYSROOT_DIGEST_CACHE_ENTRIES: usize = 8192;
+const RLIB_STAT_CACHE_FILE_NAME: &str = "rlib_unpack_stat_cache_v1.json";
+const MAX_RLIB_STAT_CACHE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 pub const MAX_RLIB_AR_MEMBERS: usize = 65_536;
 pub const MAX_GNU_LONG_NAMES_BYTES: u64 = 16 * 1024 * 1024;
@@ -1186,6 +1188,24 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct HostRlibStatEntry {
+    dev: u64,
+    ino: u64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    len: u64,
+    digest: String,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct PersistedRlibStatCache {
+    version: u32,
+    entries: HashMap<String, HostRlibStatEntry>,
+}
+
 #[derive(Debug)]
 pub struct RlibUnpackCache {
     inner: Mutex<RlibUnpackCacheIndex>,
@@ -1193,10 +1213,12 @@ pub struct RlibUnpackCache {
     tmp_dir: PathBuf,  // <cas_dir>/rlib_unpack_tmp
     max_bytes: u64,
     pin_grace: Duration,
-    /// Memoizes `(canonical_host_path, mtime_nanos, size_bytes) -> blake3_digest`
+    /// Memoizes `(dev, ino, ctime, mtime, len) -> blake3_digest`
     /// for immutable host-mounted .rlib files not directly listed in `input_manifest`
     /// (e.g. Rust toolchain sysroot `libstd-*.rlib` / `libcore-*.rlib` or TreeBundle `.rlib`s).
-    host_file_digests: Mutex<HashMap<PathBuf, (u128, u64, String)>>,
+    host_file_digests: Mutex<HashMap<PathBuf, HostRlibStatEntry>>,
+    host_file_digests_dirty: AtomicBool,
+    stat_cache_path: PathBuf,
 }
 
 /// Allowed host roots for translating in-sandbox paths during LinuxNs host-side DTLTO staging.
@@ -1373,13 +1395,34 @@ impl RlibUnpackCache {
             );
         }
 
+        let stat_cache_path = cas_dir.join(RLIB_STAT_CACHE_FILE_NAME);
+        let mut loaded_host_digests = HashMap::new();
+        if let Ok(meta) = fs::symlink_metadata(&stat_cache_path)
+            && meta.file_type().is_file()
+            && meta.len() <= MAX_RLIB_STAT_CACHE_FILE_BYTES
+            && let Ok(bytes) = fs::read(&stat_cache_path)
+            && let Ok(persisted) = serde_json::from_slice::<PersistedRlibStatCache>(&bytes)
+            && persisted.version == 1
+        {
+            for (path_str, entry) in persisted.entries {
+                if loaded_host_digests.len() >= MAX_SYSROOT_DIGEST_CACHE_ENTRIES {
+                    break;
+                }
+                if !path_str.is_empty() && CasStore::validate_digest(&entry.digest).is_ok() {
+                    loaded_host_digests.insert(PathBuf::from(path_str), entry);
+                }
+            }
+        }
+
         Ok(Arc::new(Self {
             inner: Mutex::new(index),
             root_dir,
             tmp_dir,
             max_bytes,
             pin_grace,
-            host_file_digests: Mutex::new(HashMap::new()),
+            host_file_digests: Mutex::new(loaded_host_digests),
+            host_file_digests_dirty: AtomicBool::new(false),
+            stat_cache_path,
         }))
     }
 
@@ -1535,7 +1578,7 @@ impl RlibUnpackCache {
     /// Computes or returns cached BLAKE3 digest for an immutable host `.rlib` file (opening
     /// with `O_NONBLOCK`, checking `file.metadata().is_file()` via `fstat`, and streaming in
     /// 64 KiB chunks while checking `cancel`). When `memoize` is `true` (persistent
-    /// `rustc_sysroot` files), memoizes `(canonical_path, mtime_nanos, len) -> blake3_digest`
+    /// `rustc_sysroot` / client `.rlib` files), memoizes `(dev, ino, ctime, mtime, len) -> blake3_digest`
     /// (clearing the map if it exceeds `MAX_SYSROOT_DIGEST_CACHE_ENTRIES`); when `false`
     /// (ephemeral per-job `job_dir` TreeBundle files), hashes without polluting the persistent
     /// sysroot map.
@@ -1552,12 +1595,16 @@ impl RlibUnpackCache {
         }
 
         let (mut file, meta) = open_nonblocking_regular_file(host_path)?;
-        let file_len = meta.len();
-        let mtime_nanos = if memoize {
-            meta.modified()
-                .ok()
-                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
+        let stat_snapshot = if memoize {
+            Some((
+                meta.dev(),
+                meta.ino(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.len(),
+            ))
         } else {
             None
         };
@@ -1567,13 +1614,21 @@ impl RlibUnpackCache {
             None
         };
 
-        if let (Some(canon_path), Some(ts)) = (&lookup_path, mtime_nanos)
+        if let (
+            Some(canon_path),
+            Some((dev, ino, ctime_sec, ctime_nsec, mtime_sec, mtime_nsec, len)),
+        ) = (&lookup_path, stat_snapshot)
             && let Ok(map) = self.host_file_digests.lock()
-            && let Some((cached_ts, cached_len, cached_digest)) = map.get(canon_path)
-            && *cached_ts == ts
-            && *cached_len == file_len
+            && let Some(cached) = map.get(canon_path)
+            && cached.dev == dev
+            && cached.ino == ino
+            && cached.ctime_sec == ctime_sec
+            && cached.ctime_nsec == ctime_nsec
+            && cached.mtime_sec == mtime_sec
+            && cached.mtime_nsec == mtime_nsec
+            && cached.len == len
         {
-            return Ok(cached_digest.clone());
+            return Ok(cached.digest.clone());
         }
 
         let mut hasher = blake3::Hasher::new();
@@ -1600,16 +1655,71 @@ impl RlibUnpackCache {
         }
 
         let digest = hasher.finalize().to_hex().to_string();
-        if let (Some(canon_path), Some(ts)) = (lookup_path, mtime_nanos)
+        if let (
+            Some(canon_path),
+            Some((dev, ino, ctime_sec, ctime_nsec, mtime_sec, mtime_nsec, len)),
+        ) = (lookup_path, stat_snapshot)
             && let Ok(mut map) = self.host_file_digests.lock()
         {
             if map.len() >= MAX_SYSROOT_DIGEST_CACHE_ENTRIES && !map.contains_key(&canon_path) {
                 map.clear();
             }
-            map.insert(canon_path, (ts, file_len, digest.clone()));
+            map.insert(
+                canon_path,
+                HostRlibStatEntry {
+                    dev,
+                    ino,
+                    ctime_sec,
+                    ctime_nsec,
+                    mtime_sec,
+                    mtime_nsec,
+                    len,
+                    digest: digest.clone(),
+                },
+            );
+            self.host_file_digests_dirty.store(true, Ordering::Release);
         }
 
         Ok(digest)
+    }
+
+    pub fn flush_host_file_digests(&self) {
+        if !self.host_file_digests_dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let entries: HashMap<String, HostRlibStatEntry> = {
+            let Ok(map) = self.host_file_digests.lock() else {
+                return;
+            };
+            map.iter()
+                .filter_map(|(path, entry)| path.to_str().map(|s| (s.to_string(), entry.clone())))
+                .collect()
+        };
+        let payload = PersistedRlibStatCache {
+            version: 1,
+            entries,
+        };
+        let Ok(bytes) = serde_json::to_vec(&payload) else {
+            return;
+        };
+        let tmp_path = self
+            .tmp_dir
+            .join(format!("stat-cache-{}.tmp", Uuid::new_v4()));
+        let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+        let Ok(mut file) = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        else {
+            return;
+        };
+        if file.write_all(&bytes).is_err() || file.flush().is_err() {
+            return;
+        }
+        drop(file);
+        if fs::rename(&tmp_path, &self.stat_cache_path).is_ok() {
+            tmp_guard.disarm();
+        }
     }
 
     /// Looks up `(rlib_digest, extract_embedded_llvmbc)` in cache (validating `key.rlib_digest`
@@ -2489,6 +2599,8 @@ pub fn stage_dtlto_inputs_with_cache(
         i += 1;
     }
 
+    cache.flush_host_file_digests();
+
     Ok(HostStageOutcome {
         outcome: UnpackRlibsOutcome {
             rewritten_args,
@@ -2787,6 +2899,8 @@ pub fn stage_local_dtlto_inputs_with_cache(
         rewritten_args.push(arg.clone());
         i += 1;
     }
+
+    cache.flush_host_file_digests();
 
     Ok(HostStageOutcome {
         outcome: UnpackRlibsOutcome {
@@ -4045,5 +4159,72 @@ mod tests {
                 expected_digest
             );
         }
+    }
+
+    #[test]
+    fn rlib_unpack_cache_persists_host_stat_digests_and_ignores_corrupt_or_oversized_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas_dir = tmp.path().join("cas");
+        let rlib_path = tmp.path().join("libpersisted.rlib");
+        let cancel = AtomicBool::new(false);
+
+        let initial_bytes = b"!<arch>\ninitial-rlib-bytes";
+        let initial_digest = blake3::hash(initial_bytes).to_hex().to_string();
+        fs::write(&rlib_path, initial_bytes).unwrap();
+        let canon_rlib = fs::canonicalize(&rlib_path).unwrap();
+
+        // 1. Cold resolve + flush persists rlib_unpack_stat_cache_v1.json.
+        {
+            let cache_1 = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+            let d1 = cache_1
+                .resolve_immutable_rlib_digest(&rlib_path, true, &cancel)
+                .unwrap();
+            assert_eq!(d1, initial_digest);
+            assert!(cache_1.host_file_digests_dirty.load(Ordering::Acquire));
+            cache_1.flush_host_file_digests();
+            assert!(!cache_1.host_file_digests_dirty.load(Ordering::Acquire));
+            assert!(cas_dir.join(RLIB_STAT_CACHE_FILE_NAME).is_file());
+        }
+
+        // 2. New RlibUnpackCache::open loads the persisted entry; unchanged file hits without re-hashing,
+        //    and modifying file content/length/mtime invalidates and recomputes the digest.
+        {
+            let cache_2 = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+            {
+                let map = cache_2.host_file_digests.lock().unwrap();
+                let entry = map
+                    .get(&canon_rlib)
+                    .expect("persisted stat cache entry must be loaded on open");
+                assert_eq!(entry.digest, initial_digest);
+                assert_eq!(entry.len, initial_bytes.len() as u64);
+            }
+            let d2 = cache_2
+                .resolve_immutable_rlib_digest(&rlib_path, true, &cancel)
+                .unwrap();
+            assert_eq!(d2, initial_digest);
+            assert!(!cache_2.host_file_digests_dirty.load(Ordering::Acquire));
+
+            let updated_bytes = b"!<arch>\nupdated-rlib-bytes-longer";
+            let updated_digest = blake3::hash(updated_bytes).to_hex().to_string();
+            fs::write(&rlib_path, updated_bytes).unwrap();
+            let d3 = cache_2
+                .resolve_immutable_rlib_digest(&rlib_path, true, &cancel)
+                .unwrap();
+            assert_eq!(d3, updated_digest);
+            assert!(cache_2.host_file_digests_dirty.load(Ordering::Acquire));
+            cache_2.flush_host_file_digests();
+        }
+
+        // 3. Corrupt JSON stat cache file is safely ignored on open.
+        let stat_file = cas_dir.join(RLIB_STAT_CACHE_FILE_NAME);
+        fs::write(&stat_file, b"{corrupt json").unwrap();
+        let cache_corrupt = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+        assert!(cache_corrupt.host_file_digests.lock().unwrap().is_empty());
+
+        // 4. Oversized (> MAX_RLIB_STAT_CACHE_FILE_BYTES) stat cache file is safely ignored on open.
+        let big = vec![b' '; (MAX_RLIB_STAT_CACHE_FILE_BYTES + 1) as usize];
+        fs::write(&stat_file, big).unwrap();
+        let cache_oversized = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+        assert!(cache_oversized.host_file_digests.lock().unwrap().is_empty());
     }
 }
