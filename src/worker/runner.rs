@@ -2827,12 +2827,13 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
             .await
     }
 
-    async fn run_batch_and_collect_results(
+    async fn run_batch_and_stream_job_results(
         &self,
         batch_id: &str,
         parent_job_id: &str,
         job_count: usize,
-    ) -> Result<DtltoBatchExecutionOutcome, String> {
+        result_tx: mpsc::Sender<ThinLtoJobResult>,
+    ) -> Result<(), String> {
         let _mb_guard = DtltoBatchMailboxGuard {
             mailboxes: Arc::clone(&self.batch_mailboxes),
             batch_id: batch_id.to_string(),
@@ -2871,41 +2872,84 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
             return Err("coordinator session closed sending ThinLtoBatchInputsReady".to_string());
         }
 
-        let mut results = Vec::with_capacity(job_count);
-        while results.len() < job_count {
-            match rx.recv().await {
-                Some(DtltoBatchEvent::JobResult(res)) => {
-                    if res.batch_id != batch_id || res.parent_job_id != parent_job_id {
-                        self.cancel_batch_inner(batch_id, parent_job_id, "ThinLtoJobResult mismatch")
-                            .await;
-                        return Err(format!(
-                            "ThinLtoJobResult mismatch: got ({}, {}), expected ({batch_id}, {parent_job_id})",
-                            res.batch_id, res.parent_job_id
-                        ));
-                    }
-                    results.push(res);
-                }
-                Some(DtltoBatchEvent::RequestBlobs(late)) => {
-                    let reason = if late.rejected_reason.is_empty() {
-                        "DTLTO batch rejected at inputs-ready".to_string()
-                    } else {
-                        late.rejected_reason
-                    };
-                    self.cancel_batch_inner(batch_id, parent_job_id, &reason).await;
-                    return Err(reason);
-                }
-                None => {
+        let mut received = 0usize;
+        while received < job_count {
+            tokio::select! {
+                biased;
+                _ = result_tx.closed() => {
                     self.cancel_batch_inner(
                         batch_id,
                         parent_job_id,
-                        "coordinator session closed during DTLTO batch",
+                        "DTLTO result receiver dropped",
                     )
                     .await;
-                    return Err("coordinator session closed during DTLTO batch".to_string());
+                    return Err("DTLTO result receiver dropped".to_string());
+                }
+                ev = rx.recv() => {
+                    match ev {
+                        Some(DtltoBatchEvent::JobResult(res)) => {
+                            if res.batch_id != batch_id || res.parent_job_id != parent_job_id {
+                                self.cancel_batch_inner(
+                                    batch_id,
+                                    parent_job_id,
+                                    "ThinLtoJobResult mismatch",
+                                )
+                                .await;
+                                return Err(format!(
+                                    "ThinLtoJobResult mismatch: got ({}, {}), expected ({batch_id}, {parent_job_id})",
+                                    res.batch_id, res.parent_job_id
+                                ));
+                            }
+                            if result_tx.send(res).await.is_err() {
+                                self.cancel_batch_inner(
+                                    batch_id,
+                                    parent_job_id,
+                                    "DTLTO result receiver dropped",
+                                )
+                                .await;
+                                return Err("DTLTO result receiver dropped".to_string());
+                            }
+                            received += 1;
+                        }
+                        Some(DtltoBatchEvent::RequestBlobs(late)) => {
+                            let reason = if late.rejected_reason.is_empty() {
+                                "DTLTO batch rejected at inputs-ready".to_string()
+                            } else {
+                                late.rejected_reason
+                            };
+                            self.cancel_batch_inner(batch_id, parent_job_id, &reason).await;
+                            return Err(reason);
+                        }
+                        None => {
+                            self.cancel_batch_inner(
+                                batch_id,
+                                parent_job_id,
+                                "coordinator session closed during DTLTO batch",
+                            )
+                            .await;
+                            return Err("coordinator session closed during DTLTO batch".to_string());
+                        }
+                    }
                 }
             }
         }
 
+        Ok(())
+    }
+
+    async fn run_batch_and_collect_results(
+        &self,
+        batch_id: &str,
+        parent_job_id: &str,
+        job_count: usize,
+    ) -> Result<DtltoBatchExecutionOutcome, String> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(job_count.max(1));
+        self.run_batch_and_stream_job_results(batch_id, parent_job_id, job_count, tx)
+            .await?;
+        let mut results = Vec::with_capacity(job_count);
+        while let Some(res) = rx.recv().await {
+            results.push(res);
+        }
         Ok(DtltoBatchExecutionOutcome { results })
     }
 
@@ -2916,6 +2960,88 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
     ) -> Result<Vec<u8>, String> {
         fetch_dtlto_output_object_from_cas(&self.cas_pool, &self.sandbox_mgr, digest, expected_raw_size)
             .await
+    }
+
+    async fn materialize_output_object_to_file(
+        &self,
+        digest: &str,
+        expected_raw_size: u64,
+        emit_dir: &Path,
+        out_rel: &Path,
+        target_triple: &str,
+    ) -> Result<(), String> {
+        if !crate::dtlto_validate::is_valid_blake3_hex(digest) {
+            return Err(format!("invalid DTLTO output digest {digest:?}"));
+        }
+        if expected_raw_size == 0
+            || expected_raw_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+        {
+            return Err(format!(
+                "invalid DTLTO output expected_raw_size {expected_raw_size}"
+            ));
+        }
+        // Streaming 64-byte header validation relies on DTLTO supporting Linux ELF64 targets only,
+        // where `clang::is_valid_object_for_target` inspects bytes `0..64`.
+        if !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&target_triple) {
+            return Err(format!(
+                "unsupported DTLTO target triple for streaming materialization: {target_triple:?}"
+            ));
+        }
+        let pins = pull_digests_into_cas_singleflight(
+            &self.cas_pool,
+            &self.sandbox_mgr,
+            [digest.to_string()],
+        )
+        .await
+        .map_err(|e| format!("failed downloading DTLTO output {digest}: {e:#}"))?;
+        let sandbox_mgr_c = Arc::clone(&self.sandbox_mgr);
+        let digest_owned = digest.to_string();
+        let emit_dir_c = emit_dir.to_path_buf();
+        let out_rel_c = out_rel.to_path_buf();
+        let target_c = target_triple.to_string();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let _keep_pins = pins;
+            let key = CasBlobKey::new(&digest_owned, false);
+            let path = sandbox_mgr_c.cas.blob_path(&key).map_err(|e| {
+                format!("missing CAS blob path for DTLTO output {digest_owned}: {e}")
+            })?;
+            let parent = path
+                .parent()
+                .ok_or_else(|| format!("invalid CAS blob path for {digest_owned}"))?;
+            let file_name = path
+                .file_name()
+                .ok_or_else(|| format!("invalid CAS blob filename for {digest_owned}"))?;
+            let mut file =
+                crate::worker::safe_fs::open_confined_regular_file(parent, Path::new(file_name))
+                    .map_err(|e| {
+                        format!("failed opening confined CAS blob for {digest_owned}: {e}")
+                    })?;
+            crate::worker::safe_fs::write_confined_regular_file_atomic_from_reader(
+                &emit_dir_c,
+                &out_rel_c,
+                &mut file,
+                expected_raw_size,
+                &digest_owned,
+                0o644,
+                |hdr| {
+                    if crate::worker::clang::is_valid_object_for_target(hdr, &target_c) {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "DTLTO output {digest_owned} is not a valid object for target {target_c}"
+                        ))
+                    }
+                },
+            )
+            .map_err(|e| {
+                format!(
+                    "DTLTO failed streaming atomic write to {}: {e}",
+                    out_rel_c.display()
+                )
+            })
+        })
+        .await
+        .map_err(|e| format!("DTLTO streaming materialize task panicked: {e}"))?
     }
 
     async fn cancel_batch(&self, batch_id: &str, parent_job_id: &str, reason: &str) {

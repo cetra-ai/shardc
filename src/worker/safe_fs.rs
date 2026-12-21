@@ -411,14 +411,12 @@ mod imp {
         remove_entry_at(parent_fd.as_raw_fd(), &leaf_c, 0)
     }
 
-    pub(super) fn write_confined_regular_file_atomic(
+    fn prepare_confined_atomic_write(
         root_dir: &Path,
         parts: &[&OsStr],
-        bytes: &[u8],
         mode: u32,
-    ) -> io::Result<()> {
-        use std::io::Write as _;
-
+        enforce_fchmod: bool,
+    ) -> io::Result<(OwnedFd, CString, CString, File)> {
         let (leaf, parents) = parts
             .split_last()
             .expect("validated rel_path has >= 1 component");
@@ -471,8 +469,35 @@ mod imp {
             )
         })?;
 
-        let mut tmp_file = File::from(tmp_fd);
-        let write_res = tmp_file.write_all(bytes);
+        if enforce_fchmod {
+            loop {
+                let rc = unsafe { libc::fchmod(tmp_fd.as_raw_fd(), mode as libc::mode_t) };
+                if rc == 0 {
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                drop(tmp_fd);
+                unsafe {
+                    libc::unlinkat(dir_raw, tmp_c.as_ptr(), 0);
+                }
+                return Err(err);
+            }
+        }
+
+        Ok((dir_fd, leaf_c, tmp_c, File::from(tmp_fd)))
+    }
+
+    fn commit_confined_atomic_write(
+        dir_fd: &OwnedFd,
+        tmp_c: &CStr,
+        leaf_c: &CStr,
+        tmp_file: File,
+        write_res: io::Result<()>,
+    ) -> io::Result<()> {
+        let dir_raw = dir_fd.as_raw_fd();
         drop(tmp_file);
         if let Err(err) = write_res {
             unsafe {
@@ -490,6 +515,100 @@ mod imp {
         }
 
         Ok(())
+    }
+
+    pub(super) fn write_confined_regular_file_atomic(
+        root_dir: &Path,
+        parts: &[&OsStr],
+        bytes: &[u8],
+        mode: u32,
+    ) -> io::Result<()> {
+        use std::io::Write as _;
+
+        let (dir_fd, leaf_c, tmp_c, mut tmp_file) =
+            prepare_confined_atomic_write(root_dir, parts, mode, false)?;
+        let write_res = tmp_file.write_all(bytes);
+        commit_confined_atomic_write(&dir_fd, &tmp_c, &leaf_c, tmp_file, write_res)
+    }
+
+    pub(super) fn write_confined_regular_file_atomic_from_reader<R, F>(
+        root_dir: &Path,
+        parts: &[&OsStr],
+        reader: &mut R,
+        expected_size: u64,
+        expected_digest_hex: &str,
+        mode: u32,
+        validate_header: F,
+    ) -> io::Result<()>
+    where
+        R: std::io::Read,
+        F: FnOnce(&[u8]) -> Result<(), String>,
+    {
+        use std::io::Write as _;
+
+        let (dir_fd, leaf_c, tmp_c, mut tmp_file) =
+            prepare_confined_atomic_write(root_dir, parts, mode, true)?;
+
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut header_prefix = [0u8; 64];
+        let mut header_len = 0usize;
+        let mut hasher = blake3::Hasher::new();
+        let mut written = 0u64;
+
+        let stream_res: io::Result<()> = (|| {
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                };
+                if written
+                    .checked_add(n as u64)
+                    .is_none_or(|next| next > expected_size)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "streamed file exceeds expected size {expected_size} (got at least {})",
+                            written.saturating_add(n as u64)
+                        ),
+                    ));
+                }
+                if header_len < header_prefix.len() {
+                    let take = (header_prefix.len() - header_len).min(n);
+                    header_prefix[header_len..header_len + take].copy_from_slice(&buf[..take]);
+                    header_len += take;
+                }
+                hasher.update(&buf[..n]);
+                tmp_file.write_all(&buf[..n])?;
+                written += n as u64;
+            }
+            if written != expected_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "streamed file size mismatch: expected {expected_size}, got {written}"
+                    ),
+                ));
+            }
+            validate_header(&header_prefix[..header_len])
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
+            let actual_digest = hasher.finalize();
+            if actual_digest.to_hex().as_str() != expected_digest_hex {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "streamed file digest mismatch: expected {expected_digest_hex}, got {}",
+                        actual_digest.to_hex()
+                    ),
+                ));
+            }
+            tmp_file.flush()?;
+            Ok(())
+        })();
+
+        commit_confined_atomic_write(&dir_fd, &tmp_c, &leaf_c, tmp_file, stream_res)
     }
 
     pub(super) fn unlink_confined_file(root_dir: &Path, parts: &[&OsStr]) -> io::Result<()> {
@@ -646,6 +765,25 @@ mod imp {
         ))
     }
 
+    pub(super) fn write_confined_regular_file_atomic_from_reader<R, F>(
+        _root_dir: &Path,
+        _parts: &[&OsStr],
+        _reader: &mut R,
+        _expected_size: u64,
+        _expected_digest_hex: &str,
+        _mode: u32,
+        _validate_header: F,
+    ) -> io::Result<()>
+    where
+        R: std::io::Read,
+        F: FnOnce(&[u8]) -> Result<(), String>,
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "write_confined_regular_file_atomic_from_reader is only supported on Unix",
+        ))
+    }
+
     pub(super) fn unlink_confined_file(_root_dir: &Path, _parts: &[&OsStr]) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -718,6 +856,38 @@ pub fn write_confined_regular_file_atomic(
 ) -> io::Result<()> {
     let parts = validate_rel_components(rel_path)?;
     imp::write_confined_regular_file_atomic(root_dir, &parts, bytes, mode)
+}
+
+/// Streams bytes from `reader` (in 64 KiB chunks) into a unique `O_CREAT | O_EXCL | O_NOFOLLOW`
+/// sibling temp file beneath `root_dir` at `rel_path`, verifying:
+/// 1. Exact byte length == `expected_size` (fails with `InvalidData` BEFORE writing if `written + n > expected_size`),
+/// 2. First `<= 64` bytes satisfy `validate_header(&header_prefix[..header_len])` (fails with `InvalidData`),
+/// 3. Streaming BLAKE3 digest equals `expected_digest_hex` (fails with `InvalidData`).
+/// Only after all three checks pass does it flush, close the temp file, and atomically `renameat`
+/// into `rel_path`. On ANY error, unlinks the temp file before returning `Err`.
+pub fn write_confined_regular_file_atomic_from_reader<R, F>(
+    root_dir: &Path,
+    rel_path: &Path,
+    reader: &mut R,
+    expected_size: u64,
+    expected_digest_hex: &str,
+    mode: u32,
+    validate_header: F,
+) -> io::Result<()>
+where
+    R: std::io::Read,
+    F: FnOnce(&[u8]) -> Result<(), String>,
+{
+    let parts = validate_rel_components(rel_path)?;
+    imp::write_confined_regular_file_atomic_from_reader(
+        root_dir,
+        &parts,
+        reader,
+        expected_size,
+        expected_digest_hex,
+        mode,
+        validate_header,
+    )
 }
 
 /// Symlink-safely unlinks a non-directory entry at `rel_path` strictly beneath `root_dir`,
@@ -1251,5 +1421,204 @@ mod tests {
             "unexpected errno: {unlink_sym_parent:?}"
         );
         assert_eq!(std::fs::read(&outside_canary).unwrap(), b"untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_confined_from_reader_verifies_size_digest_header_and_cleans_tmp() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        struct ChunkedReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            chunk_size: usize,
+        }
+
+        impl std::io::Read for ChunkedReader<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let take = out
+                    .len()
+                    .min(self.chunk_size)
+                    .min(self.data.len() - self.pos);
+                out[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("sfs-stream-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        let root = dir.path();
+        let sub_dir = root.join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        let assert_no_leftovers = |dir_path: &Path, forbidden_target: Option<&str>| {
+            for entry in std::fs::read_dir(dir_path).unwrap() {
+                let name = entry.unwrap().file_name();
+                let name_str = name.to_string_lossy();
+                assert!(
+                    !name_str.starts_with(".tmp.write."),
+                    "unexpected leftover temp file: {name_str}"
+                );
+                if let Some(target) = forbidden_target {
+                    assert_ne!(name_str, target, "target {target} must not exist");
+                }
+            }
+        };
+
+        // Valid 128 KiB ELF64 x86_64 relocatable payload read in 17 KiB chunks.
+        let mut payload = vec![0xABu8; 128 * 1024];
+        payload[0..4].copy_from_slice(b"\x7fELF");
+        payload[4] = 2;
+        payload[5] = 1;
+        payload[6] = 1;
+        payload[16..18].copy_from_slice(&1u16.to_le_bytes());
+        payload[18..20].copy_from_slice(&62u16.to_le_bytes());
+        payload[20..24].copy_from_slice(&1u32.to_le_bytes());
+        let expected_digest = blake3::hash(&payload).to_hex().to_string();
+
+        // 1. Happy path: 128 KiB multi-chunk ELF file written atomically with exact 0o644 mode.
+        let mut ok_reader = ChunkedReader {
+            data: &payload,
+            pos: 0,
+            chunk_size: 17 * 1024,
+        };
+        write_confined_regular_file_atomic_from_reader(
+            root,
+            Path::new("sub/ok.o"),
+            &mut ok_reader,
+            payload.len() as u64,
+            &expected_digest,
+            0o644,
+            |hdr| {
+                if crate::worker::clang::is_valid_object_for_target(
+                    hdr,
+                    "x86_64-unknown-linux-gnu",
+                ) {
+                    Ok(())
+                } else {
+                    Err("invalid ELF header".to_string())
+                }
+            },
+        )
+        .expect("happy path streaming write must succeed");
+        assert_eq!(std::fs::read(sub_dir.join("ok.o")).unwrap(), payload);
+        let mode = std::fs::symlink_metadata(sub_dir.join("ok.o"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644);
+        assert_no_leftovers(&sub_dir, None);
+
+        // 2a. Shorter than expected_size -> InvalidData and zero leftovers.
+        let mut short_reader = ChunkedReader {
+            data: &payload[..payload.len() - 1],
+            pos: 0,
+            chunk_size: 17 * 1024,
+        };
+        let short_err = write_confined_regular_file_atomic_from_reader(
+            root,
+            Path::new("sub/short.o"),
+            &mut short_reader,
+            payload.len() as u64,
+            &expected_digest,
+            0o644,
+            |_| Ok(()),
+        )
+        .expect_err("short stream must fail");
+        assert_eq!(short_err.kind(), io::ErrorKind::InvalidData);
+        assert_no_leftovers(&sub_dir, Some("short.o"));
+
+        // 2b. Longer than expected_size -> InvalidData and zero leftovers.
+        let mut long_payload = payload.clone();
+        long_payload.push(0xFF);
+        let mut long_reader = ChunkedReader {
+            data: &long_payload,
+            pos: 0,
+            chunk_size: 17 * 1024,
+        };
+        let long_err = write_confined_regular_file_atomic_from_reader(
+            root,
+            Path::new("sub/long.o"),
+            &mut long_reader,
+            payload.len() as u64,
+            &expected_digest,
+            0o644,
+            |_| Ok(()),
+        )
+        .expect_err("long stream must fail");
+        assert_eq!(long_err.kind(), io::ErrorKind::InvalidData);
+        assert_no_leftovers(&sub_dir, Some("long.o"));
+
+        // 3. BLAKE3 mismatch -> InvalidData and zero leftovers.
+        let mut bad_digest_reader = ChunkedReader {
+            data: &payload,
+            pos: 0,
+            chunk_size: 32 * 1024,
+        };
+        let bad_digest_err = write_confined_regular_file_atomic_from_reader(
+            root,
+            Path::new("sub/bad_digest.o"),
+            &mut bad_digest_reader,
+            payload.len() as u64,
+            &"0".repeat(64),
+            0o644,
+            |_| Ok(()),
+        )
+        .expect_err("digest mismatch must fail");
+        assert_eq!(bad_digest_err.kind(), io::ErrorKind::InvalidData);
+        assert_no_leftovers(&sub_dir, Some("bad_digest.o"));
+
+        // 4. Header validator failure -> InvalidData and zero leftovers.
+        let mut bad_hdr_reader = ChunkedReader {
+            data: &payload,
+            pos: 0,
+            chunk_size: 32 * 1024,
+        };
+        let bad_hdr_err = write_confined_regular_file_atomic_from_reader(
+            root,
+            Path::new("sub/bad_hdr.o"),
+            &mut bad_hdr_reader,
+            payload.len() as u64,
+            &expected_digest,
+            0o644,
+            |_| Err("bad header".to_string()),
+        )
+        .expect_err("header validator failure must fail");
+        assert_eq!(bad_hdr_err.kind(), io::ErrorKind::InvalidData);
+        assert_no_leftovers(&sub_dir, Some("bad_hdr.o"));
+
+        // 5. Pre-existing symlink target is rejected (InvalidInput) without following symlink.
+        let outside = tempfile::Builder::new()
+            .prefix("sfs-stream-out-")
+            .tempdir_in("/tmp")
+            .expect("outside tempdir");
+        let outside_canary = outside.path().join("canary.o");
+        std::fs::write(&outside_canary, b"untouched").unwrap();
+        symlink(&outside_canary, sub_dir.join("sym.o")).unwrap();
+        let mut sym_reader = ChunkedReader {
+            data: &payload,
+            pos: 0,
+            chunk_size: 32 * 1024,
+        };
+        let sym_err = write_confined_regular_file_atomic_from_reader(
+            root,
+            Path::new("sub/sym.o"),
+            &mut sym_reader,
+            payload.len() as u64,
+            &expected_digest,
+            0o644,
+            |_| Ok(()),
+        )
+        .expect_err("pre-existing symlink target must fail");
+        assert_eq!(sym_err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&outside_canary).unwrap(), b"untouched");
+        assert_no_leftovers(&sub_dir, None);
     }
 }
