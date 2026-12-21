@@ -29087,7 +29087,7 @@ mod tests {
         let (w16_tx, mut w16_rx) = connect_worker(
             "w-16g-slow".to_string(),
             10.0,
-            32 * GIB,
+            64 * GIB,
             true,
             vec![s0_tc],
             glibc,
@@ -29106,9 +29106,9 @@ mod tests {
         let mut stream = client.execute(req).await.unwrap().into_inner();
         let assign0 = recv_assign_job(&mut w16_rx).await;
         assert!(assign0.bitcode_shard_spec.is_some());
-        assert_eq!(assign0.min_memory_bytes, 16 * GIB);
+        assert_eq!(assign0.min_memory_bytes, 32 * GIB);
 
-        // Attempt 0 OOM-kills at 16384 MiB.
+        // Attempt 0 OOM-kills at 32768 MiB.
         w16_tx
             .send(WorkerToCoordinator {
                 msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
@@ -29116,7 +29116,7 @@ mod tests {
                     result: Some(ActionResult {
                         exit_code: 137,
                         stdout: Vec::new(),
-                        stderr: b"shardc: compilation exceeded worker memory limit (16384 MiB)\n"
+                        stderr: b"shardc: compilation exceeded worker memory limit (32768 MiB)\n"
                             .to_vec(),
                         outputs: Vec::new(),
                         linked_glibc: None,
@@ -29134,10 +29134,10 @@ mod tests {
             .await
             .unwrap();
 
-        // Attempt 1 stays bitcode-sharded on w-16g-slow with min_memory_bytes == 32 GiB.
+        // Attempt 1 stays bitcode-sharded on w-16g-slow with min_memory_bytes == 64 GiB.
         let assign1 = recv_assign_job(&mut w16_rx).await;
         assert!(assign1.bitcode_shard_spec.is_some());
-        assert_eq!(assign1.min_memory_bytes, 32 * GIB);
+        assert_eq!(assign1.min_memory_bytes, 64 * GIB);
 
         let bin_bytes = b"\x7fELF-sharded-ok".to_vec();
         let bin_digest = blake3::hash(&bin_bytes).to_hex().to_string();
