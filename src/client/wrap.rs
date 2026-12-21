@@ -824,6 +824,18 @@ fn resolve_thinlto_scope_target_dir(
 
     let out_dir = lexical_normalize(&cwd.join(out_dir_raw?));
 
+    for anc in out_dir.ancestors().skip(1).take(6) {
+        if anc.parent().is_none() || anc.as_os_str().is_empty() {
+            break;
+        }
+        if anc.join(THINLTO_SCOPE_MARKER_FILE).is_file()
+            || anc.join("CACHEDIR.TAG").is_file()
+            || anc.join(".rustc_info.json").is_file()
+        {
+            return Some(anc.to_path_buf());
+        }
+    }
+
     if let Some(env_td) = client_env
         .get("CARGO_TARGET_DIR")
         .filter(|s| !s.is_empty())
@@ -836,18 +848,6 @@ fn resolve_thinlto_scope_target_dir(
         let td = lexical_normalize(&cwd.join(env_td));
         if out_dir.starts_with(&td) {
             return Some(td);
-        }
-    }
-
-    for anc in out_dir.ancestors() {
-        if anc.parent().is_none() || anc.as_os_str().is_empty() {
-            break;
-        }
-        if anc.join(THINLTO_SCOPE_MARKER_FILE).is_file()
-            || anc.join("CACHEDIR.TAG").is_file()
-            || anc.join(".rustc_info.json").is_file()
-        {
-            return Some(anc.to_path_buf());
         }
     }
 
@@ -1852,7 +1852,7 @@ async fn run_wrap_traced(
         if let Some(t) = trace.as_mut() {
             t.set_outcome("error", Some(err.to_string()));
         }
-        return Ok(error_wrap_output(format!("{err}\n"), stream_stdio));
+        return Ok(error_wrap_output(format!("{err:#}\n"), stream_stdio));
     }
 
     let manifest_dir_norm = client_env
@@ -20907,6 +20907,52 @@ exit 0
         assert_eq!(
             resolve_thinlto_scope_target_dir(&args_f, tmp.path(), &env_with_td),
             None
+        );
+
+        // (g) Innermost bounded ancestor marker (e.g. `target/ws/.shardc-thinlto-scope`) takes
+        // precedence over `CARGO_TARGET_DIR` (`target`).
+        let repo_target = tmp.path().join("repo/target");
+        let nested_ws = repo_target.join("ws");
+        let nested_ws_deps = nested_ws.join("release/deps");
+        fs::create_dir_all(&nested_ws_deps).unwrap();
+        fs::write(nested_ws.join(THINLTO_SCOPE_MARKER_FILE), "workspace\n").unwrap();
+        let mut env_repo_td = HashMap::new();
+        env_repo_td.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            repo_target.to_string_lossy().into_owned(),
+        );
+        let args_g = vec_args(&[
+            "--crate-name",
+            "foo",
+            "--out-dir",
+            &nested_ws_deps.to_string_lossy(),
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            resolve_thinlto_scope_target_dir(&args_g, tmp.path(), &env_repo_td),
+            Some(nested_ws)
+        );
+
+        // (h) An unrelated `CACHEDIR.TAG` 8+ directories above `--out-dir` is NOT matched.
+        let deep_cache_root = tmp.path().join("cache_outer");
+        let deep_target = deep_cache_root.join("a/b/c/d/e/f/g/target");
+        let deep_out_dir = deep_target.join("release/deps");
+        fs::create_dir_all(&deep_out_dir).unwrap();
+        fs::write(
+            deep_cache_root.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        let args_h = vec_args(&[
+            "--crate-name",
+            "foo",
+            "--out-dir",
+            &deep_out_dir.to_string_lossy(),
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            resolve_thinlto_scope_target_dir(&args_h, tmp.path(), &env),
+            Some(deep_target)
         );
     }
 

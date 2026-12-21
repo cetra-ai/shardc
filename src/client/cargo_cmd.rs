@@ -1104,6 +1104,16 @@ pub(crate) fn has_existing_cargo_build_artifacts(target_dir: &Path) -> bool {
         if deps_dir_has_rust_lib_artifacts(&p1.join("deps")) {
             return true;
         }
+        if p1.join("CACHEDIR.TAG").is_file()
+            || p1.join(".rustc_info.json").is_file()
+            || p1.join(THINLTO_SCOPE_MARKER_FILE).is_file()
+            || p1
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "shardc" || n.starts_with("shardc-ws"))
+        {
+            continue;
+        }
         let Ok(sub_entries) = std::fs::read_dir(&p1) else {
             continue;
         };
@@ -1141,6 +1151,10 @@ fn is_hard_link_unsupported_error(err: &std::io::Error) -> bool {
         err.raw_os_error(),
         Some(libc::EPERM | libc::ENOTSUP | libc::ENOSYS)
     ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(1) {
         return true;
     }
     false
@@ -4953,6 +4967,22 @@ mod tests {
             std::fs::read_to_string(td.join(THINLTO_SCOPE_MARKER_FILE)).unwrap(),
             "workspace\n"
         );
+
+        // 6. Nested Cargo target roots (`shardc/`, `shardc-ws/`) inside `target/` are skipped by
+        // `has_existing_cargo_build_artifacts` when `target/` itself has no direct `<profile>/deps` artifacts.
+        for nested_dir in ["shardc", "shardc-ws"] {
+            let tmp_nested = tempfile::tempdir().unwrap();
+            let nested_deps = tmp_nested
+                .path()
+                .join(nested_dir)
+                .join("release/deps");
+            std::fs::create_dir_all(&nested_deps).unwrap();
+            std::fs::write(nested_deps.join("libfoo.rlib"), b"rlib").unwrap();
+            assert!(
+                !has_existing_cargo_build_artifacts(tmp_nested.path()),
+                "nested target root `{nested_dir}` should not trigger false positive"
+            );
+        }
     }
 
     #[test]
