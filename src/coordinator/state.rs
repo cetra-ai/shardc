@@ -636,6 +636,35 @@ pub struct DispatchAccess {
     pub max_concurrent_jobs: Option<u32>,
 }
 
+const DTLTO_RECENT_CLUSTERS_CAP: usize = 64;
+const DTLTO_LOCALITY_MAX_LOAD_SKEW: usize = 2;
+
+#[derive(Debug, Default)]
+struct DtltoClusterRing {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl DtltoClusterRing {
+    fn contains(&self, cluster: &str) -> bool {
+        !cluster.is_empty() && self.set.contains(cluster)
+    }
+
+    fn record(&mut self, cluster: &str) {
+        if cluster.is_empty() || self.set.contains(cluster) {
+            return;
+        }
+        if self.order.len() >= DTLTO_RECENT_CLUSTERS_CAP
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.set.remove(&evicted);
+        }
+        let owned = cluster.to_string();
+        self.set.insert(owned.clone());
+        self.order.push_back(owned);
+    }
+}
+
 #[derive(Debug)]
 struct WorkerSessionEntry {
     worker_id: String,
@@ -654,6 +683,7 @@ struct WorkerSessionEntry {
     active_dtlto_tasks: HashSet<String>,
     parked_dtlto_leaders: HashSet<String>,
     reserved_extra_slots: HashMap<String, usize>,
+    dtlto_recent_clusters: DtltoClusterRing,
     last_speed_score: f64,
     last_rtt_ms: f64,
     warm_tenants: HashSet<String>,
@@ -2536,6 +2566,7 @@ impl CoordinatorState {
                 active_dtlto_tasks: HashSet::new(),
                 parked_dtlto_leaders: HashSet::new(),
                 reserved_extra_slots: HashMap::new(),
+                dtlto_recent_clusters: DtltoClusterRing::default(),
                 last_speed_score: initial_speed,
                 last_rtt_ms,
                 warm_tenants: HashSet::new(),
@@ -5904,7 +5935,7 @@ impl CoordinatorState {
                 inner.dtlto_batches.remove(batch_id);
                 return Ok(());
             }
-            let jobs = {
+            let mut jobs = {
                 let batch = inner
                     .dtlto_batches
                     .get_mut(batch_id)
@@ -5912,6 +5943,7 @@ impl CoordinatorState {
                 batch.phase = DtltoBatchPhase::Running;
                 std::mem::take(&mut batch.jobs)
             };
+            jobs.sort_by_key(|(spec, _)| (std::cmp::Reverse(spec.primary_bc_raw_size), spec.job_index));
             for (job_spec, cache_key) in jobs {
                 let seq = inner.next_dtlto_seq;
                 inner.next_dtlto_seq += 1;
@@ -6544,10 +6576,17 @@ impl CoordinatorState {
                         .or_insert(0) += 1;
                 }
             }
+            if free_counts.values().all(|&c| c == 0) {
+                break;
+            }
 
             let chosen = {
                 let mut best: Option<(usize, FairShareCandidateKey<'_>, String)> = None;
+                let mut skipped_batches: HashSet<&str> = HashSet::new();
                 for (idx, task) in inner.dtlto_task_queue.iter().enumerate() {
+                    if skipped_batches.contains(task.batch_id.as_str()) {
+                        continue;
+                    }
                     let Some(batch) = inner.dtlto_batches.get(&task.batch_id) else {
                         continue;
                     };
@@ -6568,6 +6607,20 @@ impl CoordinatorState {
                             .copied()
                             .unwrap_or(0);
                     if tenant_cap.is_some_and(|cap| tenant_active >= cap as usize) {
+                        skipped_batches.insert(task.batch_id.as_str());
+                        continue;
+                    }
+
+                    let key = FairShareCandidateKey {
+                        namespace: batch.namespace.as_str(),
+                        fair_share_weight: batch.fair_share_weight,
+                        clamped_est_ms: task.job_spec.primary_bc_raw_size,
+                        seq: task.seq,
+                    };
+                    if let Some((_, best_key, _)) = best
+                        && cmp_fair_share_candidate(&sim_active, key, best_key)
+                            != std::cmp::Ordering::Less
+                    {
                         continue;
                     }
 
@@ -6601,36 +6654,35 @@ impl CoordinatorState {
                         continue;
                     }
 
-                    let key = FairShareCandidateKey {
-                        namespace: batch.namespace.as_str(),
-                        fair_share_weight: batch.fair_share_weight,
-                        clamped_est_ms: 0,
-                        seq: task.seq,
+                    let min_load = free_candidates
+                        .iter()
+                        .map(|w| worker_active_load(w))
+                        .min()
+                        .unwrap_or(0);
+                    let cluster = task.job_spec.cluster_affinity_digest.as_str();
+                    let is_locality_eligible = |w: &WorkerSessionEntry| -> bool {
+                        !cluster.is_empty()
+                            && w.dtlto_recent_clusters.contains(cluster)
+                            && worker_active_load(w)
+                                <= min_load.saturating_add(DTLTO_LOCALITY_MAX_LOAD_SKEW)
                     };
-                    let is_better = match best {
-                        None => true,
-                        Some((_, best_key, _)) => {
-                            cmp_fair_share_candidate(&sim_active, key, best_key)
-                                == std::cmp::Ordering::Less
-                        }
-                    };
-                    if is_better {
-                        let chosen_peer = free_candidates
-                            .into_iter()
-                            .min_by(|a, b| {
-                                let mem_ord = if task.required_min_memory_bytes > 0 {
-                                    b.max_job_memory_bytes.cmp(&a.max_job_memory_bytes)
-                                } else {
-                                    std::cmp::Ordering::Equal
-                                };
-                                mem_ord.then_with(|| {
+                    let chosen_peer = free_candidates
+                        .into_iter()
+                        .min_by(|a, b| {
+                            let mem_ord = if task.required_min_memory_bytes > 0 {
+                                b.max_job_memory_bytes.cmp(&a.max_job_memory_bytes)
+                            } else {
+                                std::cmp::Ordering::Equal
+                            };
+                            mem_ord
+                                .then_with(|| is_locality_eligible(b).cmp(&is_locality_eligible(a)))
+                                .then_with(|| {
                                     cmp_shard_worker(a, b, 500.0, Some(batch.namespace.as_str()))
                                 })
-                            })
-                            .map(|w| w.worker_id.clone())
-                            .expect("free_candidates non-empty");
-                        best = Some((idx, key, chosen_peer));
-                    }
+                        })
+                        .map(|w| w.worker_id.clone())
+                        .expect("free_candidates non-empty");
+                    best = Some((idx, key, chosen_peer));
                 }
                 best.map(|(idx, _, peer_id)| (idx, peer_id))
             };
@@ -6729,6 +6781,10 @@ impl CoordinatorState {
                     .get_mut(&chosen_peer_id)
                     .expect("chosen peer exists");
                 peer.active_dtlto_tasks.insert(task_id.clone());
+                if !task.job_spec.cluster_affinity_digest.is_empty() {
+                    peer.dtlto_recent_clusters
+                        .record(&task.job_spec.cluster_affinity_digest);
+                }
                 mark_worker_busy_locked(peer);
                 peer.session_id
             };
@@ -13235,6 +13291,7 @@ mod tests {
                 active_dtlto_tasks: HashSet::new(),
                 parked_dtlto_leaders: HashSet::new(),
                 reserved_extra_slots: HashMap::new(),
+                dtlto_recent_clusters: DtltoClusterRing::default(),
                 toolchains,
                 clang: None,
                 glibc_version: None,
@@ -25730,5 +25787,659 @@ mod tests {
                 supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
             }]
         );
+    }
+
+    #[test]
+    fn dtlto_cluster_ring_bounds_at_cap() {
+        let mut ring = DtltoClusterRing::default();
+        ring.record("");
+        assert!(!ring.contains(""));
+        assert!(ring.order.is_empty());
+        assert!(ring.set.is_empty());
+
+        let digests: Vec<String> = (0..(DTLTO_RECENT_CLUSTERS_CAP + 5))
+            .map(|i| format!("{i:064x}"))
+            .collect();
+        for d in &digests[..DTLTO_RECENT_CLUSTERS_CAP] {
+            ring.record(d);
+        }
+        assert_eq!(ring.order.len(), DTLTO_RECENT_CLUSTERS_CAP);
+        assert_eq!(ring.set.len(), DTLTO_RECENT_CLUSTERS_CAP);
+        for d in &digests[..DTLTO_RECENT_CLUSTERS_CAP] {
+            assert!(ring.contains(d));
+        }
+
+        // Duplicate entry must not evict oldest or increase size.
+        ring.record(&digests[0]);
+        assert_eq!(ring.order.len(), DTLTO_RECENT_CLUSTERS_CAP);
+        assert!(ring.contains(&digests[0]));
+
+        // Recording beyond cap evicts oldest entries in FIFO order.
+        for (offset, d) in digests[DTLTO_RECENT_CLUSTERS_CAP..].iter().enumerate() {
+            ring.record(d);
+            assert_eq!(ring.order.len(), DTLTO_RECENT_CLUSTERS_CAP);
+            assert_eq!(ring.set.len(), DTLTO_RECENT_CLUSTERS_CAP);
+            assert!(!ring.contains(&digests[offset]));
+            assert!(ring.contains(&digests[offset + 1]));
+            assert!(ring.contains(d));
+        }
+    }
+
+    #[tokio::test]
+    async fn dtlto_scheduler_dispatches_largest_primary_bc_first_lpt() {
+        use crate::coordinator::auth::AuthRole;
+        use crate::proto::{
+            DtltoClangBackend, ThinLtoBackendDone, ThinLtoBatchSubmit, ThinLtoJobSpec,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                dtlto_transient_cas_max_bytes: 16 * 1024 * 1024,
+                dtlto_max_parked_leaders_per_worker: 2,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let store = state.auth_store.as_ref().unwrap();
+        let issue_worker_token = |label: &str| {
+            store
+                .create_token(crate::coordinator::auth::CreateTokenParams {
+                    role: AuthRole::Worker,
+                    tenant_id: None,
+                    allowed_pools: vec!["pool-a".to_string()],
+                    worker_id_prefix: None,
+                    quotas: None,
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap()
+                .record
+                .token_id
+        };
+        let tok_leader = issue_worker_token("leader-lpt");
+        let tok_peer = issue_worker_token("peer-lpt");
+
+        let reg_ns_worker = |id: &str, tok: &str, has_clang: bool| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(64);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let principal = AuthPrincipal::Worker {
+                token_id: tok.to_string(),
+                allowed_pools: vec!["pool-a".to_string()],
+                worker_id_prefix: None,
+            };
+            let backends = if has_clang {
+                vec![DtltoClangBackend {
+                    llvm_major: 22,
+                    supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut tc = sharding_toolchain(true);
+            tc.supports_bundled_rust_lld = true;
+            tc.supports_sysroot_lld_linking = true;
+            tc.supports_dtlto_leader = true;
+            state
+                .register_worker_for_principal(
+                    &principal,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        tenant_pool: "pool-a".to_string(),
+                        sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                        cpu_cores: 1,
+                        max_concurrent_jobs: 1,
+                        toolchains: vec![tc],
+                        dtlto_clang_backends: backends,
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            (sid, rx)
+        };
+
+        let (sid_leader, _rx_leader) = reg_ns_worker("w-leader", &tok_leader, false);
+        let (sid_peer, mut rx_peer) = reg_ns_worker("w-peer", &tok_peer, true);
+
+        let access = DispatchAccess {
+            allowed_pools: Some(vec!["pool-a".to_string()]),
+            require_sandboxed: true,
+            require_microvm: false,
+            allow_auto_install: false,
+            auto_install_daily_limit: None,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+        let mut req = sharding_request();
+        req.allow_cgu_sharding = false;
+
+        let leader_job = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            Some("w-peer"),
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned leader_job, got {other:?}"),
+        };
+        assert_eq!(leader_job.worker_id, "w-leader");
+        state
+            .park_dtlto_leader_job("w-leader", sid_leader, &leader_job.job_id)
+            .unwrap();
+
+        let bc_bytes = b"lpt-bc";
+        let idx_bytes = b"lpt-idx";
+        let bc_digest = blake3::hash(bc_bytes).to_hex().to_string();
+        let idx_digest = blake3::hash(idx_bytes).to_hex().to_string();
+        let sizes = [100u64, 50_000, 1_000, 200_000];
+        let jobs: Vec<ThinLtoJobSpec> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &sz)| ThinLtoJobSpec {
+                job_index: i as u32,
+                primary_bc_name: format!("{bc_digest}.{i}.bc"),
+                primary_bc_digest: bc_digest.clone(),
+                index_bc_name: format!("{idx_digest}.{i}.thinlto.bc"),
+                index_bc_digest: idx_digest.clone(),
+                imports: Vec::new(),
+                primary_bc_raw_size: sz,
+                cluster_affinity_digest: String::new(),
+            })
+            .collect();
+
+        let (sub, _hits) = state.submit_dtlto_batch(
+            "w-leader",
+            sid_leader,
+            Some(&tok_leader),
+            ThinLtoBatchSubmit {
+                batch_id: "batch-lpt".to_string(),
+                parent_job_id: leader_job.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs,
+            },
+        );
+        assert!(sub.rejected_reason.is_empty());
+
+        for (digest, payload) in [(&bc_digest, bc_bytes.as_slice()), (&idx_digest, idx_bytes.as_slice())] {
+            let reserve = state
+                .dtlto_transient
+                .reserve_upload_bytes(payload.len() as u64)
+                .unwrap();
+            let mut writer = state.dtlto_transient.begin_write(digest).unwrap();
+            writer.write_chunk(payload).unwrap();
+            let pin = state
+                .dtlto_transient
+                .commit_and_pin(writer, reserve, digest, "acme", &tok_leader)
+                .unwrap();
+            state
+                .record_dtlto_transient_blob_pinned("batch-lpt", digest, pin)
+                .unwrap();
+        }
+        state
+            .mark_dtlto_batch_inputs_ready("w-leader", sid_leader, "batch-lpt", &leader_job.job_id)
+            .unwrap();
+
+        let obj_bytes = b"\x7fELF-lpt-obj".to_vec();
+        let obj_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+        let obj_inline = zstd::bulk::compress(&obj_bytes, crate::cas::ZSTD_LEVEL_DEFAULT).unwrap();
+
+        let mut dispatch_order = Vec::new();
+        for _ in 0..sizes.len() {
+            let task = match rx_peer.try_recv().unwrap().unwrap().msg.unwrap() {
+                coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+                other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+            };
+            dispatch_order.push(task.job_index);
+            assert!(rx_peer.try_recv().is_err(), "1-slot peer can only run 1 task at a time");
+            state.complete_dtlto_backend_task(
+                "w-peer",
+                sid_peer,
+                Some(&tok_peer),
+                ThinLtoBackendDone {
+                    task_id: task.task_id,
+                    batch_id: task.batch_id,
+                    parent_job_id: task.parent_job_id,
+                    job_index: task.job_index,
+                    ok: true,
+                    obj_digest: obj_digest.clone(),
+                    obj_raw_size: obj_bytes.len() as u64,
+                    obj_zstd_inline: obj_inline.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(dispatch_order, vec![3, 1, 2, 0]);
+    }
+
+    #[tokio::test]
+    async fn dtlto_scheduler_legacy_zero_size_preserves_fifo() {
+        use crate::coordinator::auth::AuthRole;
+        use crate::proto::{
+            DtltoClangBackend, ThinLtoBackendDone, ThinLtoBatchSubmit, ThinLtoJobSpec,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                dtlto_transient_cas_max_bytes: 16 * 1024 * 1024,
+                dtlto_max_parked_leaders_per_worker: 2,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let store = state.auth_store.as_ref().unwrap();
+        let issue_worker_token = |label: &str| {
+            store
+                .create_token(crate::coordinator::auth::CreateTokenParams {
+                    role: AuthRole::Worker,
+                    tenant_id: None,
+                    allowed_pools: vec!["pool-a".to_string()],
+                    worker_id_prefix: None,
+                    quotas: None,
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap()
+                .record
+                .token_id
+        };
+        let tok_leader = issue_worker_token("leader-fifo");
+        let tok_peer = issue_worker_token("peer-fifo");
+
+        let reg_ns_worker = |id: &str, tok: &str, has_clang: bool| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(64);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let principal = AuthPrincipal::Worker {
+                token_id: tok.to_string(),
+                allowed_pools: vec!["pool-a".to_string()],
+                worker_id_prefix: None,
+            };
+            let backends = if has_clang {
+                vec![DtltoClangBackend {
+                    llvm_major: 22,
+                    supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut tc = sharding_toolchain(true);
+            tc.supports_bundled_rust_lld = true;
+            tc.supports_sysroot_lld_linking = true;
+            tc.supports_dtlto_leader = true;
+            state
+                .register_worker_for_principal(
+                    &principal,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        tenant_pool: "pool-a".to_string(),
+                        sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                        cpu_cores: 1,
+                        max_concurrent_jobs: 1,
+                        toolchains: vec![tc],
+                        dtlto_clang_backends: backends,
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            (sid, rx)
+        };
+
+        let (sid_leader, _rx_leader) = reg_ns_worker("w-leader", &tok_leader, false);
+        let (sid_peer, mut rx_peer) = reg_ns_worker("w-peer", &tok_peer, true);
+
+        let access = DispatchAccess {
+            allowed_pools: Some(vec!["pool-a".to_string()]),
+            require_sandboxed: true,
+            require_microvm: false,
+            allow_auto_install: false,
+            auto_install_daily_limit: None,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+        let mut req = sharding_request();
+        req.allow_cgu_sharding = false;
+
+        let leader_job = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            Some("w-peer"),
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned leader_job, got {other:?}"),
+        };
+        assert_eq!(leader_job.worker_id, "w-leader");
+        state
+            .park_dtlto_leader_job("w-leader", sid_leader, &leader_job.job_id)
+            .unwrap();
+
+        let bc_bytes = b"fifo-bc";
+        let idx_bytes = b"fifo-idx";
+        let bc_digest = blake3::hash(bc_bytes).to_hex().to_string();
+        let idx_digest = blake3::hash(idx_bytes).to_hex().to_string();
+        let jobs: Vec<ThinLtoJobSpec> = (0..4u32)
+            .map(|i| ThinLtoJobSpec {
+                job_index: i,
+                primary_bc_name: format!("{bc_digest}.{i}.bc"),
+                primary_bc_digest: bc_digest.clone(),
+                index_bc_name: format!("{idx_digest}.{i}.thinlto.bc"),
+                index_bc_digest: idx_digest.clone(),
+                imports: Vec::new(),
+                primary_bc_raw_size: 0,
+                cluster_affinity_digest: String::new(),
+            })
+            .collect();
+
+        let (sub, _hits) = state.submit_dtlto_batch(
+            "w-leader",
+            sid_leader,
+            Some(&tok_leader),
+            ThinLtoBatchSubmit {
+                batch_id: "batch-fifo".to_string(),
+                parent_job_id: leader_job.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs,
+            },
+        );
+        assert!(sub.rejected_reason.is_empty());
+
+        for (digest, payload) in [(&bc_digest, bc_bytes.as_slice()), (&idx_digest, idx_bytes.as_slice())] {
+            let reserve = state
+                .dtlto_transient
+                .reserve_upload_bytes(payload.len() as u64)
+                .unwrap();
+            let mut writer = state.dtlto_transient.begin_write(digest).unwrap();
+            writer.write_chunk(payload).unwrap();
+            let pin = state
+                .dtlto_transient
+                .commit_and_pin(writer, reserve, digest, "acme", &tok_leader)
+                .unwrap();
+            state
+                .record_dtlto_transient_blob_pinned("batch-fifo", digest, pin)
+                .unwrap();
+        }
+        state
+            .mark_dtlto_batch_inputs_ready("w-leader", sid_leader, "batch-fifo", &leader_job.job_id)
+            .unwrap();
+
+        let obj_bytes = b"\x7fELF-fifo-obj".to_vec();
+        let obj_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+        let obj_inline = zstd::bulk::compress(&obj_bytes, crate::cas::ZSTD_LEVEL_DEFAULT).unwrap();
+
+        let mut dispatch_order = Vec::new();
+        for _ in 0..4 {
+            let task = match rx_peer.try_recv().unwrap().unwrap().msg.unwrap() {
+                coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+                other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+            };
+            dispatch_order.push(task.job_index);
+            state.complete_dtlto_backend_task(
+                "w-peer",
+                sid_peer,
+                Some(&tok_peer),
+                ThinLtoBackendDone {
+                    task_id: task.task_id,
+                    batch_id: task.batch_id,
+                    parent_job_id: task.parent_job_id,
+                    job_index: task.job_index,
+                    ok: true,
+                    obj_digest: obj_digest.clone(),
+                    obj_raw_size: obj_bytes.len() as u64,
+                    obj_zstd_inline: obj_inline.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(dispatch_order, vec![0, 1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn dtlto_scheduler_prefers_cluster_affinity_peer_within_skew_cap() {
+        use crate::coordinator::auth::AuthRole;
+        use crate::proto::{DtltoClangBackend, ThinLtoBatchSubmit, ThinLtoJobSpec};
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                dtlto_transient_cas_max_bytes: 16 * 1024 * 1024,
+                dtlto_max_parked_leaders_per_worker: 4,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let store = state.auth_store.as_ref().unwrap();
+        let issue_worker_token = |label: &str| {
+            store
+                .create_token(crate::coordinator::auth::CreateTokenParams {
+                    role: AuthRole::Worker,
+                    tenant_id: None,
+                    allowed_pools: vec!["pool-a".to_string()],
+                    worker_id_prefix: None,
+                    quotas: None,
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap()
+                .record
+                .token_id
+        };
+        let tok_leader = issue_worker_token("leader-aff");
+        let tok_peer_a = issue_worker_token("peer-a-aff");
+        let tok_peer_b = issue_worker_token("peer-b-aff");
+
+        let reg_ns_worker = |id: &str, tok: &str, has_clang: bool, cores: u32| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(64);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let principal = AuthPrincipal::Worker {
+                token_id: tok.to_string(),
+                allowed_pools: vec!["pool-a".to_string()],
+                worker_id_prefix: None,
+            };
+            let backends = if has_clang {
+                vec![DtltoClangBackend {
+                    llvm_major: 22,
+                    supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut tc = sharding_toolchain(true);
+            tc.supports_bundled_rust_lld = true;
+            tc.supports_sysroot_lld_linking = true;
+            tc.supports_dtlto_leader = true;
+            state
+                .register_worker_for_principal(
+                    &principal,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        tenant_pool: "pool-a".to_string(),
+                        sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                        cpu_cores: cores,
+                        max_concurrent_jobs: cores,
+                        toolchains: vec![tc],
+                        dtlto_clang_backends: backends,
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            (sid, rx)
+        };
+
+        let (sid_leader, _rx_leader) = reg_ns_worker("w-leader", &tok_leader, false, 1);
+
+        let access = DispatchAccess {
+            allowed_pools: Some(vec!["pool-a".to_string()]),
+            require_sandboxed: true,
+            require_microvm: false,
+            allow_auto_install: false,
+            auto_install_daily_limit: None,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+        let mut req = sharding_request();
+        req.allow_cgu_sharding = false;
+
+        let leader_job = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            None,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned leader_job, got {other:?}"),
+        };
+        assert_eq!(leader_job.worker_id, "w-leader");
+        state
+            .park_dtlto_leader_job("w-leader", sid_leader, &leader_job.job_id)
+            .unwrap();
+
+        let (_sid_a, mut rx_a) = reg_ns_worker("w-peer-a", &tok_peer_a, true, 4);
+        let (_sid_b, mut rx_b) = reg_ns_worker("w-peer-b", &tok_peer_b, true, 4);
+
+        let bc_bytes = b"aff-bc";
+        let idx_bytes = b"aff-idx";
+        let cluster_bytes = b"aff-heavy-import";
+        let bc_digest = blake3::hash(bc_bytes).to_hex().to_string();
+        let idx_digest = blake3::hash(idx_bytes).to_hex().to_string();
+        let cluster_c = blake3::hash(cluster_bytes).to_hex().to_string();
+
+        let stage_batch_blobs = |batch_id: &str, missing: &[String]| {
+            for (digest, payload) in [(&bc_digest, bc_bytes.as_slice()), (&idx_digest, idx_bytes.as_slice())] {
+                if !missing.iter().any(|m| m == digest) {
+                    continue;
+                }
+                let reserve = state
+                    .dtlto_transient
+                    .reserve_upload_bytes(payload.len() as u64)
+                    .unwrap();
+                let mut writer = state.dtlto_transient.begin_write(digest).unwrap();
+                writer.write_chunk(payload).unwrap();
+                let pin = state
+                    .dtlto_transient
+                    .commit_and_pin(writer, reserve, digest, "acme", &tok_leader)
+                    .unwrap();
+                state
+                    .record_dtlto_transient_blob_pinned(batch_id, digest, pin)
+                    .unwrap();
+            }
+        };
+
+        let make_spec = |job_index: u32, size: u64| ThinLtoJobSpec {
+            job_index,
+            primary_bc_name: format!("{bc_digest}.{job_index}.bc"),
+            primary_bc_digest: bc_digest.clone(),
+            index_bc_name: format!("{idx_digest}.{job_index}.thinlto.bc"),
+            index_bc_digest: idx_digest.clone(),
+            imports: Vec::new(),
+            primary_bc_raw_size: size,
+            cluster_affinity_digest: cluster_c.clone(),
+        };
+
+        // 1. Dispatch job 0 with cluster C -> goes to w-peer-a (tiebreak w-peer-a < w-peer-b), recording C.
+        let (sub1, _) = state.submit_dtlto_batch(
+            "w-leader",
+            sid_leader,
+            Some(&tok_leader),
+            ThinLtoBatchSubmit {
+                batch_id: "batch-aff-1".to_string(),
+                parent_job_id: leader_job.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![make_spec(0, 100)],
+            },
+        );
+        assert!(sub1.rejected_reason.is_empty());
+        stage_batch_blobs("batch-aff-1", &sub1.missing_digests);
+        state
+            .mark_dtlto_batch_inputs_ready("w-leader", sid_leader, "batch-aff-1", &leader_job.job_id)
+            .unwrap();
+        assert!(rx_a.try_recv().is_ok(), "job 0 must dispatch to w-peer-a");
+        assert!(rx_b.try_recv().is_err());
+
+        // 2. Submit second job with cluster C while w-peer-a has 1 active job and w-peer-b has 0 (skew = 1 <= 2)
+        //    -> locality bonus must keep it on w-peer-a!
+        let (sub2, _) = state.submit_dtlto_batch(
+            "w-leader",
+            sid_leader,
+            Some(&tok_leader),
+            ThinLtoBatchSubmit {
+                batch_id: "batch-aff-2".to_string(),
+                parent_job_id: leader_job.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![make_spec(0, 100)],
+            },
+        );
+        assert!(sub2.rejected_reason.is_empty());
+        stage_batch_blobs("batch-aff-2", &sub2.missing_digests);
+        state
+            .mark_dtlto_batch_inputs_ready("w-leader", sid_leader, "batch-aff-2", &leader_job.job_id)
+            .unwrap();
+        assert!(rx_a.try_recv().is_ok(), "skew=1<=2 must prefer warm w-peer-a");
+        assert!(rx_b.try_recv().is_err());
+
+        // 3. Dispatch a third job (skew = 2 <= 2 -> still w-peer-a), then a fourth job while w-peer-a
+        //    has 3 active jobs and w-peer-b has 0 (skew = 3 > 2 -> must spill to w-peer-b!).
+        let (sub3, _) = state.submit_dtlto_batch(
+            "w-leader",
+            sid_leader,
+            Some(&tok_leader),
+            ThinLtoBatchSubmit {
+                batch_id: "batch-aff-3".to_string(),
+                parent_job_id: leader_job.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![make_spec(0, 200), make_spec(1, 100)],
+            },
+        );
+        assert!(sub3.rejected_reason.is_empty());
+        stage_batch_blobs("batch-aff-3", &sub3.missing_digests);
+        state
+            .mark_dtlto_batch_inputs_ready("w-leader", sid_leader, "batch-aff-3", &leader_job.job_id)
+            .unwrap();
+        let third = match rx_a.try_recv().expect("skew=2<=2 goes to w-peer-a").unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert_eq!(third.job_index, 0);
+        let fourth = match rx_b.try_recv().expect("skew=3>2 must spill to w-peer-b").unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert_eq!(fourth.job_index, 1);
     }
 }
