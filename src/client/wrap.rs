@@ -582,11 +582,12 @@ fn parse_prefer_dynamic_opt(opt: &str) -> Option<bool> {
 /// Rewrites `rustc` arguments according to `config.thinlto_scope`:
 /// - `Full`: never rewrites.
 /// - `Workspace`: rewrites third-party `lib`/`rlib` crates (not workspace, not allowlisted).
-/// - `WorkspaceLibs`: rewrites third-party `lib`/`rlib` crates, plus non-allowlisted `bin` crates
-///   when `-C linker-plugin-lto` is active (so LLD still runs ThinLTO across workspace `.rlib`
-///   bitcode without importing into the binary's own codegen units).
+/// - `WorkspaceLibs`: rewrites third-party `lib`/`rlib` crates (not allowlisted), plus `bin`
+///   crates when `-C linker-plugin-lto` is active (even if a `lib` with the same `--crate-name`
+///   is allowlisted, so LLD still runs ThinLTO across workspace `.rlib` bitcode without
+///   importing into the binary's own codegen units / `#[global_allocator]`).
 /// - `Allowlist`: rewrites all non-allowlisted `lib`/`rlib` crates (workspace and third-party),
-///   plus non-allowlisted `bin` crates when `-C linker-plugin-lto` is active.
+///   plus `bin` crates when `-C linker-plugin-lto` is active.
 ///
 /// Returns `None` when no rewrite applies (scope is `Full`, standalone rustc without
 /// `CARGO_MANIFEST_DIR`, crate matches `thinlto_crates`, `@response` file present, `--test`,
@@ -693,23 +694,22 @@ pub(crate) fn rewrite_thinlto_scope_args(
     if crate_name.is_some_and(|n| n.starts_with("build_script_")) {
         return None;
     }
-    if crate_matches_hydrate_list(crate_name, &config.thinlto_crates) {
-        return None;
-    }
     let is_rlib_only = crate_types.iter().all(|ct| matches!(*ct, "lib" | "rlib"));
     let is_bin_only = crate_types.iter().all(|ct| *ct == "bin");
     if is_rlib_only && prefer_dynamic && crate_types.contains(&"lib") {
         return None;
     }
+    let is_allowlisted = crate_matches_hydrate_list(crate_name, &config.thinlto_crates);
     let should_rewrite = match config.thinlto_scope {
         ThinLtoScope::Full => false,
-        ThinLtoScope::Workspace => !is_workspace && is_rlib_only,
+        ThinLtoScope::Workspace => !is_workspace && is_rlib_only && !is_allowlisted,
         ThinLtoScope::WorkspaceLibs => {
-            (!is_workspace && is_rlib_only)
+            (!is_workspace && is_rlib_only && !is_allowlisted)
                 || (is_bin_only && crate::action_key::args_have_linker_plugin_lto(args))
         }
         ThinLtoScope::Allowlist => {
-            is_rlib_only || (is_bin_only && crate::action_key::args_have_linker_plugin_lto(args))
+            (is_rlib_only && !is_allowlisted)
+                || (is_bin_only && crate::action_key::args_have_linker_plugin_lto(args))
         }
     };
     if !should_rewrite {
@@ -21368,8 +21368,9 @@ exit 0
             None
         );
 
-        // Rewrites workspace bin with -C linker-plugin-lto to -C embed-bitcode=no,
-        // does NOT rewrite bin with plain -C lto=thin, keeps allowlisted bin.
+        // Rewrites workspace bin with -C linker-plugin-lto to -C embed-bitcode=no (even when a
+        // lib with the same crate name is in thinlto_crates), does NOT rewrite bin with plain
+        // -C lto=thin.
         assert_eq!(
             rewrite_thinlto_scope_args(&bin_linker_plugin, &wsl_cfg, Some(&ws_manifest), &env),
             Some(vec_args(&[
@@ -21394,7 +21395,15 @@ exit 0
                 Some(&ws_manifest),
                 &env
             ),
-            None
+            Some(vec_args(&[
+                "--crate-name",
+                "arrow_arith",
+                "--crate-type",
+                "bin",
+                "src/main.rs",
+                "-C",
+                "embed-bitcode=no",
+            ]))
         );
 
         // Keeps build_script_*, --test, proc-macro, cdylib under WorkspaceLibs.
@@ -21497,8 +21506,9 @@ exit 0
             None
         );
 
-        // Rewrites non-allowlisted bin with -C linker-plugin-lto, does NOT rewrite plain -C lto=thin,
-        // keeps allowlisted bin.
+        // Rewrites bin with -C linker-plugin-lto even when a lib with the same crate name is
+        // allowlisted (e.g., `--bin databend-query` vs `lib databend_query`); does NOT rewrite
+        // plain -C lto=thin.
         assert_eq!(
             rewrite_thinlto_scope_args(&bin_linker_plugin, &al_cfg, Some(&ws_manifest), &env),
             Some(vec_args(&[
@@ -21523,7 +21533,15 @@ exit 0
                 Some(&ws_manifest),
                 &env
             ),
-            None
+            Some(vec_args(&[
+                "--crate-name",
+                "arrow_arith",
+                "--crate-type",
+                "bin",
+                "src/main.rs",
+                "-C",
+                "embed-bitcode=no",
+            ]))
         );
 
         // Keeps proc-macro, cdylib, build_script_*, --test, mixed bin,rlib,
