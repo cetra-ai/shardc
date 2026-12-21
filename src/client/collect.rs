@@ -4577,6 +4577,7 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
             external_framework_search_dirs: Vec::new(),
             requires_external_native_linking: false,
             has_user_src_remap: false,
+            has_any_user_remap_prefix: false,
             debuginfo_enabled: false,
             linker_plugin_lto: false,
             transparent_thinlto_eligible_args: false,

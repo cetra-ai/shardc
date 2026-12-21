@@ -359,6 +359,7 @@ pub(crate) fn classify_rustdoc_test_args(
     let mut split_debuginfo: Option<String> = None;
     let mut debuginfo_enabled = false;
     let mut has_user_src_remap = false;
+    let mut has_any_user_remap_prefix = false;
     let mut input_rs_abs: Option<PathBuf> = None;
     let mut input_rs_arg_idx: Option<usize> = None;
     let mut input_rs_is_relative = false;
@@ -658,6 +659,7 @@ pub(crate) fn classify_rustdoc_test_args(
             let Some((from_raw, to_raw)) = val.rsplit_once('=') else {
                 local_only!("malformed --remap-path-prefix");
             };
+            has_any_user_remap_prefix = true;
             if from_raw.is_empty() {
                 local_only!("empty --remap-path-prefix source");
             }
@@ -1017,6 +1019,7 @@ pub(crate) fn classify_rustdoc_test_args(
         external_framework_search_dirs,
         requires_external_native_linking,
         has_user_src_remap,
+        has_any_user_remap_prefix,
         debuginfo_enabled,
         linker_plugin_lto: false,
         transparent_thinlto_eligible_args: false,

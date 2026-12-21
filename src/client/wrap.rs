@@ -4046,11 +4046,18 @@ async fn run_wrap_traced(
             let attempt_outcome = 'reactive: loop {
                 let reject_manifest_path_env_dep = !preserve_manifest_env_paths
                     && (is_test_crate || daemon_can_mount_real_manifest);
+                let cwd_norm = lexical_normalize(cwd);
+                let src_root_is_strict_ancestor_of_cwd = ws_rel.is_none()
+                    && cwd_norm != mapping.src_root
+                    && cwd_norm.starts_with(&mapping.src_root);
                 let defer_pipelined_metadata = has_blocked_unforwardable_env
                     || preserve_manifest_env_paths
                     || preserve_out_dir_env_path
                     || uses_canonical_path_env_macro
-                    || env_scan_truncated;
+                    || env_scan_truncated
+                    || forced_split_debuginfo.is_some()
+                    || classified.has_any_user_remap_prefix
+                    || src_root_is_strict_ancestor_of_cwd;
                 let (stream_tx, mut stream_rx) =
                     tokio::sync::mpsc::channel::<ExecuteRemoteStreamEvent>(8);
                 let mut stream_closed = false;
@@ -14271,6 +14278,7 @@ mod tests {
             external_framework_search_dirs: Vec::new(),
             requires_external_native_linking: false,
             has_user_src_remap: false,
+            has_any_user_remap_prefix: false,
             debuginfo_enabled: false,
             linker_plugin_lto: false,
             transparent_thinlto_eligible_args: false,
@@ -16996,6 +17004,7 @@ mod tests {
             external_framework_search_dirs: Vec::new(),
             requires_external_native_linking: false,
             has_user_src_remap: false,
+            has_any_user_remap_prefix: false,
             debuginfo_enabled: false,
             linker_plugin_lto: false,
             transparent_thinlto_eligible_args: false,
@@ -17210,6 +17219,7 @@ mod tests {
             external_framework_search_dirs: Vec::new(),
             requires_external_native_linking: false,
             has_user_src_remap: false,
+            has_any_user_remap_prefix: false,
             debuginfo_enabled: false,
             linker_plugin_lto: false,
             transparent_thinlto_eligible_args: false,

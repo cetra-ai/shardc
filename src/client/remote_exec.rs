@@ -359,6 +359,7 @@ pub(crate) fn host_equivalent_remap_args(
     mapping: &PathMapping,
     cwd: &Path,
 ) -> Vec<String> {
+    let cwd_norm = lexical_normalize(cwd);
     let mut main_out = Vec::new();
     let mut out_dir_out = Vec::new();
     let mut seen_main: HashSet<(String, String)> = HashSet::new();
@@ -390,12 +391,12 @@ pub(crate) fn host_equivalent_remap_args(
             && let Some(spec) = remote_remap_args.get(i + 1)
         {
             if let Some(to) = spec.strip_prefix("/__shardc__/ws=") {
-                let host_root = mapping.canonical_ws_root.as_deref().unwrap_or(cwd);
+                let host_root = mapping.canonical_ws_root.as_deref().unwrap_or(&cwd_norm);
                 push_pair(&mut main_out, &mut seen_main, host_root, to);
             } else if let Some(to) = spec.strip_prefix("/__shardc__/src=") {
                 // Remap local cwd to <to> first so working_directory matches remote
                 // `/__shardc__/src=<to>`, then remap src_root=<to> last-match-wins.
-                push_pair(&mut main_out, &mut seen_main, cwd, to);
+                push_pair(&mut main_out, &mut seen_main, &cwd_norm, to);
                 push_pair(&mut main_out, &mut seen_main, &mapping.src_root, to);
             } else if let Some(to) = spec.strip_prefix("/__shardc__/out=")
                 && let Some(out_root) = mapping.out_dir_root.as_deref()
