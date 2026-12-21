@@ -5717,6 +5717,7 @@ impl Executor for LocalProcessExecutor {
             tokio::spawn(async move { read_pipe_bounded(stdout_pipe, MAX_RUSTC_STDIO_BYTES).await });
         let pipelined_tx = if ctx.link_mode == LinkMode::None
             && ctx.shard_execution.is_none()
+            && !is_bitcode_shard
             && ctx.rustdoc_test.is_none()
             && should_pipeline_rmeta(&ctx.normalized_args)
         {

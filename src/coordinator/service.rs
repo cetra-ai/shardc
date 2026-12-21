@@ -6472,14 +6472,10 @@ async fn run_bitcode_sharded_attempt(
     is_tenant: bool,
     tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
     req: &ExecuteRequest,
-    action_key: &str,
     bitcode_key: Option<&str>,
     analysis: &BitcodeShardingAnalysis,
     shard0: AssignedJob,
     min_memory_bytes: u64,
-    pipelined_emitted: &mut bool,
-    pipelined_inlined_digests: &mut HashSet<String>,
-    pipelined_pins: &mut Vec<PinGuard>,
 ) -> ShardedAttemptOutcome {
     let AssignedJob {
         job_id: parent_job_id,
@@ -6519,7 +6515,7 @@ async fn run_bitcode_sharded_attempt(
         msg: Some(coordinator_to_worker::Msg::AssignJob(AssignJob {
             job_id: parent_job_id.clone(),
             request: Some(req.clone()),
-            disable_pipelining: req.driver_kind != DriverKind::Rustc as i32 || *pipelined_emitted,
+            disable_pipelining: true,
             shard_spec: None,
             bitcode_shard_spec: Some(BitcodeShardSpec {
                 parent_job_id: parent_job_id.clone(),
@@ -6896,29 +6892,7 @@ async fn run_bitcode_sharded_attempt(
             }
             ev = shard0_event_rx.recv() => {
                 match ev {
-                    Some(JobEvent::PipelinedMetadata(pm)) => {
-                        if !forward_pipelined_metadata(
-                            state,
-                            caller_namespace,
-                            max_pin_bytes,
-                            tx,
-                            req,
-                            action_key,
-                            &shard0_worker_id,
-                            shard0_owner_token.as_deref(),
-                            pm,
-                            pipelined_emitted,
-                            pipelined_inlined_digests,
-                            pipelined_pins,
-                        )
-                        .await
-                        {
-                            cleanup_guard.reason = "client disconnected";
-                            state.cancel_job(&parent_job_id, "client disconnected").await;
-                            broker_tasks.abort_all();
-                            return ShardedAttemptOutcome::ClientDisconnected;
-                        }
-                    }
+                    Some(JobEvent::PipelinedMetadata(_)) => {}
                     Some(JobEvent::Completed {
                         mut result,
                         inline_outputs,
@@ -7186,8 +7160,7 @@ async fn run_bitcode_sharded_attempt(
                         post_record_visibility_quota_check(state, caller_namespace, committed_skip)
                             .await;
 
-                        let mut inline_skip_digests: HashSet<String> =
-                            pipelined_inlined_digests.clone();
+                        let mut inline_skip_digests: HashSet<String> = HashSet::new();
                         for out in &result.outputs {
                             if !committed_set.contains(out.digest.as_str()) {
                                 inline_skip_digests.insert(out.digest.clone());
@@ -7198,7 +7171,6 @@ async fn run_bitcode_sharded_attempt(
                         let hot_cache = Arc::clone(&state.hot_cache);
                         let outputs_clone = result.outputs.clone();
                         let omit_output_blobs = req.omit_output_blobs;
-                        let mut skip_digests = pipelined_inlined_digests.clone();
                         let out_inline_blobs = tokio::task::spawn_blocking(move || {
                             collect_inline_outputs_blocking(
                                 cas,
@@ -7212,7 +7184,10 @@ async fn run_bitcode_sharded_attempt(
                         .await
                         .unwrap_or_default();
 
-                        skip_digests.extend(out_inline_blobs.iter().map(|b| b.digest.clone()));
+                        let skip_digests: HashSet<String> = out_inline_blobs
+                            .iter()
+                            .map(|b| b.digest.clone())
+                            .collect();
                         let direct_blob_hints = state.mint_direct_blob_hints(
                             &shard0_worker_id,
                             shard0_session_id,
@@ -8480,9 +8455,6 @@ async fn run_execute_dispatch_body(
     let mut disable_parallel_frontend_from_sharded = false;
     let mut oom_min_memory_bytes_from_sharded: u64 = 0;
     let mut saved_oom_result_from_sharded: Option<(ActionResult, u64, u64)> = None;
-    let mut pipelined_pins: Vec<PinGuard> = Vec::new();
-    let mut pipelined_emitted = false;
-    let mut pipelined_inlined_digests: HashSet<String> = HashSet::new();
 
     if state.config.enable_bitcode_sharding
         && bitcode_sharding.eligible
@@ -8502,14 +8474,10 @@ async fn run_execute_dispatch_body(
             is_tenant,
             &tx,
             &req,
-            &action_key,
             bitcode_key.as_deref(),
             &bitcode_sharding,
             shard0,
             shard0_min_memory_bytes,
-            &mut pipelined_emitted,
-            &mut pipelined_inlined_digests,
-            &mut pipelined_pins,
         )
         .await;
         if let ShardedAttemptOutcome::FallbackUnsharded {
@@ -8545,14 +8513,10 @@ async fn run_execute_dispatch_body(
                     is_tenant,
                     &tx,
                     &req,
-                    &action_key,
                     bitcode_key.as_deref(),
                     &bitcode_sharding,
                     retry_shard0,
                     retry_min_memory_bytes,
-                    &mut pipelined_emitted,
-                    &mut pipelined_inlined_digests,
-                    &mut pipelined_pins,
                 )
                 .await
                 {
@@ -8654,6 +8618,9 @@ async fn run_execute_dispatch_body(
     let mut allow_parallel_frontend = !disable_parallel_frontend_from_sharded;
     let mut retried_parallel_frontend_ice = false;
     let mut attempt = start_attempt;
+    let mut _pipelined_pins: Vec<PinGuard> = Vec::new();
+    let mut pipelined_emitted = false;
+    let mut pipelined_inlined_digests: HashSet<String> = HashSet::new();
     let mut oom_min_memory_bytes: u64 = oom_min_memory_bytes_from_sharded;
     let mut retried_oom: bool = oom_min_memory_bytes > 0;
     let mut saved_oom_result: Option<(
@@ -9163,7 +9130,7 @@ async fn run_execute_dispatch_body(
                         pm,
                         &mut pipelined_emitted,
                         &mut pipelined_inlined_digests,
-                        &mut pipelined_pins,
+                        &mut _pipelined_pins,
                     )
                     .await
                     {
@@ -19074,7 +19041,7 @@ mod tests {
             other => panic!("expected AssignJob on Shard 0, got {other:?}"),
         };
         assert_eq!(assign.job_id, parent_job_id);
-        assert!(!assign.disable_pipelining);
+        assert!(assign.disable_pipelining);
         assert!(assign.shard_spec.is_none());
         let bc_spec = assign.bitcode_shard_spec.expect("bitcode_shard_spec");
         assert_eq!(bc_spec.parent_job_id, parent_job_id);
@@ -33665,7 +33632,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coordinator_bitcode_shard0_pipelines_rmeta_and_disables_pipelining_on_fallback() {
+    async fn coordinator_bitcode_shard0_disables_pipelining_even_with_embed_metadata_no() {
         let coord = spawn_test_coordinator_with_config(|cfg| {
             cfg.coordinator.enable_bitcode_sharding = true;
             cfg.coordinator.cgu_shard_min_duration_ms = 0;
@@ -33718,7 +33685,7 @@ mod tests {
 
         let (x86_tx, mut x86_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
-            "w-x86-bc-pipe",
+            "w-x86-bc-no-pipe",
             2,
             5.0,
             false,
@@ -33731,7 +33698,7 @@ mod tests {
         .await;
         let (_arm_tx, _arm_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
-            "w-arm-bc-pipe",
+            "w-arm-bc-no-pipe",
             4,
             20.0,
             false,
@@ -33740,110 +33707,57 @@ mod tests {
         )
         .await;
 
-        // 1. Happy path: shard 0 gets disable_pipelining == false, forwards PipelinedMetadata
-        //    before completion, and does NOT re-inline the .rmeta digest in final Completed.
-        let mut req1 = sample_execute_request(vec![], None);
-        req1.rustc_release = "1.99.0".to_string();
-        req1.rustc_commit_hash = commit;
-        req1.llvm_version = llvm_ver;
-        req1.allow_cgu_sharding = true;
-        req1.estimated_duration_ms = 5000;
-        req1.normalized_args = vec![
+        let mut req = sample_execute_request(vec![], None);
+        req.rustc_release = "1.99.0".to_string();
+        req.rustc_commit_hash = commit;
+        req.llvm_version = llvm_ver;
+        req.allow_cgu_sharding = true;
+        req.estimated_duration_ms = 5000;
+        req.normalized_args = vec![
             "--crate-name".to_string(),
-            "bc_pipe_ok".to_string(),
+            "bc_no_pipe".to_string(),
             "--crate-type".to_string(),
             "rlib".to_string(),
             "-C".to_string(),
             "opt-level=2".to_string(),
+            "-Z".to_string(),
+            "embed-metadata=no".to_string(),
             "--emit=dep-info,metadata,link".to_string(),
             "--json=artifacts".to_string(),
             "/__shardc__/src/lib.rs".to_string(),
         ];
 
-        let mut stream1 = client.execute(req1.clone()).await.unwrap().into_inner();
-        let assign1 = recv_assign_job(&mut x86_rx).await;
-        assert!(assign1.bitcode_shard_spec.is_some());
+        let mut stream = client.execute(req).await.unwrap().into_inner();
+        let assign = recv_assign_job(&mut x86_rx).await;
+        assert!(assign.bitcode_shard_spec.is_some());
         assert!(
-            !assign1.disable_pipelining,
-            "bitcode shard0 must receive disable_pipelining == false"
+            assign.disable_pipelining,
+            "bitcode shard0 must receive disable_pipelining == true even with -Z embed-metadata=no"
         );
 
-        let rmeta_bytes1 = b"bitcode-shard0-pipelined-rmeta-".repeat(32);
-        let rmeta_digest1 = blake3::hash(&rmeta_bytes1).to_hex().to_string();
-        let json_line1 = b"{\"$message_type\":\"artifact\",\"artifact\":\"/__shardc__/emit/libbc_pipe_ok.rmeta\",\"emit\":\"metadata\"}\n".to_vec();
-
-        x86_tx
-            .send(WorkerToCoordinator {
-                msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
-                    JobPipelinedMetadata {
-                        job_id: assign1.job_id.clone(),
-                        metadata: Some(OutputFile {
-                            rel_path: "libbc_pipe_ok.rmeta".to_string(),
-                            digest: rmeta_digest1.clone(),
-                            size_bytes: rmeta_bytes1.len() as u64,
-                            is_executable: false,
-                        }),
-                        json_artifact_line: json_line1.clone(),
-                        inline_blob: Some(encode_inline_blob(
-                            rmeta_digest1.clone(),
-                            rmeta_bytes1.clone(),
-                        )),
-                    },
-                )),
-            })
-            .await
-            .unwrap();
-
-        let mut got_pm1 = None;
-        while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), stream1.message())
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            match ev.event {
-                Some(execute_event::Event::AcceptedJobId(_)) => continue,
-                Some(execute_event::Event::PipelinedMetadata(pm)) => {
-                    got_pm1 = Some((pm, ev.inline_blobs));
-                    break;
-                }
-                other => panic!("expected PipelinedMetadata before shard0 completion, got {other:?}"),
-            }
-        }
-        let (pm1, pm1_blobs) = got_pm1.expect("expected PipelinedMetadata on client stream");
-        assert_eq!(pm1.metadata.unwrap().digest, rmeta_digest1);
-        assert_eq!(pm1_blobs.len(), 1);
-
-        let rlib_bytes1 = b"bitcode-shard0-final-rlib".to_vec();
-        let rlib_digest1 = blake3::hash(&rlib_bytes1).to_hex().to_string();
+        let rlib_bytes = b"bitcode-shard0-final-rlib".to_vec();
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
         x86_tx
             .send(WorkerToCoordinator {
                 msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
-                    job_id: assign1.job_id,
+                    job_id: assign.job_id,
                     result: Some(ActionResult {
                         exit_code: 0,
                         stdout: Vec::new(),
-                        stderr: json_line1,
-                        outputs: vec![
-                            OutputFile {
-                                rel_path: "libbc_pipe_ok.rmeta".to_string(),
-                                digest: rmeta_digest1.clone(),
-                                size_bytes: rmeta_bytes1.len() as u64,
-                                is_executable: false,
-                            },
-                            OutputFile {
-                                rel_path: "libbc_pipe_ok.rlib".to_string(),
-                                digest: rlib_digest1.clone(),
-                                size_bytes: rlib_bytes1.len() as u64,
-                                is_executable: false,
-                            },
-                        ],
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "libbc_no_pipe.rlib".to_string(),
+                            digest: rlib_digest.clone(),
+                            size_bytes: rlib_bytes.len() as u64,
+                            is_executable: false,
+                        }],
                         linked_glibc: None,
                         orig_compile_ms: 0,
                         orig_worker_speed_score: 0.0,
                         embeds_canonical_src_path: false,
                         embeds_canonical_out_path: false,
                     }),
-                    inline_outputs: vec![encode_inline_blob(rlib_digest1.clone(), rlib_bytes1)],
+                    inline_outputs: vec![encode_inline_blob(rlib_digest, rlib_bytes)],
                     duration_ms: 15,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
@@ -33852,124 +33766,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut completed1 = None;
-        while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), stream1.message())
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            if matches!(ev.event, Some(execute_event::Event::Completed(_))) {
-                completed1 = Some(ev);
-                break;
-            }
-        }
-        let completed1 = completed1.expect("expected Completed event");
-        assert!(
-            !completed1
-                .inline_blobs
-                .iter()
-                .any(|b| b.digest == rmeta_digest1),
-            "shard0 Completed must not re-inline already-pipelined .rmeta"
-        );
-        assert_eq!(completed1.inline_blobs.len(), 1);
-        assert_eq!(completed1.inline_blobs[0].digest, rlib_digest1);
-
-        // 2. Fallback path: shard 0 emits PipelinedMetadata, then fails and falls back
-        //    to unsharded; the unsharded AssignJob must have disable_pipelining == true.
-        let mut req2 = req1;
-        req2.normalized_args[1] = "bc_pipe_fb".to_string();
-        let mut stream2 = client.execute(req2).await.unwrap().into_inner();
-        let assign2_s0 = recv_assign_job(&mut x86_rx).await;
-        assert!(assign2_s0.bitcode_shard_spec.is_some());
-        assert!(!assign2_s0.disable_pipelining);
-
-        let rmeta_bytes2 = b"bitcode-shard0-fb-rmeta-".repeat(32);
-        let rmeta_digest2 = blake3::hash(&rmeta_bytes2).to_hex().to_string();
-        let json_line2 = b"{\"$message_type\":\"artifact\",\"artifact\":\"/__shardc__/emit/libbc_pipe_fb.rmeta\",\"emit\":\"metadata\"}\n".to_vec();
-        x86_tx
-            .send(WorkerToCoordinator {
-                msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
-                    JobPipelinedMetadata {
-                        job_id: assign2_s0.job_id.clone(),
-                        metadata: Some(OutputFile {
-                            rel_path: "libbc_pipe_fb.rmeta".to_string(),
-                            digest: rmeta_digest2.clone(),
-                            size_bytes: rmeta_bytes2.len() as u64,
-                            is_executable: false,
-                        }),
-                        json_artifact_line: json_line2,
-                        inline_blob: Some(encode_inline_blob(
-                            rmeta_digest2.clone(),
-                            rmeta_bytes2,
-                        )),
-                    },
-                )),
-            })
-            .await
-            .unwrap();
-
-        loop {
-            let msg = tokio::time::timeout(Duration::from_secs(2), stream2.message())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            if matches!(msg.event, Some(execute_event::Event::PipelinedMetadata(_))) {
-                break;
-            }
-        }
-
-        x86_tx
-            .send(WorkerToCoordinator {
-                msg: Some(worker_to_coordinator::Msg::JobError(JobExecutionError {
-                    job_id: assign2_s0.job_id,
-                    reason: "simulated shard0 failure after pipelined metadata".to_string(),
-                })),
-            })
-            .await
-            .unwrap();
-
-        let assign2_unsharded = recv_assign_job(&mut x86_rx).await;
-        assert!(assign2_unsharded.bitcode_shard_spec.is_none());
-        assert!(
-            assign2_unsharded.disable_pipelining,
-            "unsharded fallback after shard0 pipelined metadata must set disable_pipelining == true"
-        );
-
-        let rlib_bytes2 = b"unsharded-fallback-rlib".to_vec();
-        let rlib_digest2 = blake3::hash(&rlib_bytes2).to_hex().to_string();
-        x86_tx
-            .send(WorkerToCoordinator {
-                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
-                    job_id: assign2_unsharded.job_id,
-                    result: Some(ActionResult {
-                        exit_code: 0,
-                        stdout: Vec::new(),
-                        stderr: Vec::new(),
-                        outputs: vec![
-                            OutputFile {
-                                rel_path: "libbc_pipe_fb.rlib".to_string(),
-                                digest: rlib_digest2.clone(),
-                                size_bytes: rlib_bytes2.len() as u64,
-                                is_executable: false,
-                            },
-                        ],
-                        linked_glibc: None,
-                        orig_compile_ms: 0,
-                        orig_worker_speed_score: 0.0,
-                        embeds_canonical_src_path: false,
-                        embeds_canonical_out_path: false,
-                    }),
-                    inline_outputs: vec![encode_inline_blob(rlib_digest2, rlib_bytes2)],
-                    duration_ms: 10,
-                    dtlto_telemetry: None,
-                    dtlto_fallback: false,
-                })),
-            })
-            .await
-            .unwrap();
-
-        match recv_terminal_event(&mut stream2).await {
+        match recv_terminal_event(&mut stream).await {
             execute_event::Event::Completed(res) => assert_eq!(res.exit_code, 0),
             other => panic!("expected Completed, got {other:?}"),
         }

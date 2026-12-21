@@ -9745,14 +9745,13 @@ async fn run_assigned_job(
     });
 
     let (pipelined_tx, forwarder_task) =
-        if !is_rustc_driver || disable_pipelining || validated_shard.is_some() {
+        if !is_rustc_driver || disable_pipelining || is_sharded {
             (None, None)
         } else {
             let (tx, mut rx) = mpsc::channel::<PipelinedMetadataEmit>(4);
             let out_tx_c = out_tx.clone();
             let job_id_c = job_id.clone();
             let mut extra = if can_pipeline_rmeta
-                && validated_bitcode.is_none()
                 && semaphore_permits > 1
                 && codegen_slot_cap == 1
             {

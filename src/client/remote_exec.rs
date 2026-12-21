@@ -359,37 +359,58 @@ pub(crate) fn host_equivalent_remap_args(
     mapping: &PathMapping,
     cwd: &Path,
 ) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut main_out = Vec::new();
+    let mut out_dir_out = Vec::new();
+    let mut seen_main: HashSet<(String, String)> = HashSet::new();
+    let mut seen_out_dir: HashSet<(String, String)> = HashSet::new();
+
+    let push_pair = |buf: &mut Vec<String>,
+                     seen: &mut HashSet<(String, String)>,
+                     from: &Path,
+                     to: &str| {
+        let from_str = from.display().to_string();
+        if seen.insert((from_str.clone(), to.to_string())) {
+            buf.push("--remap-path-prefix".to_string());
+            buf.push(format!("{from_str}={to}"));
+        }
+        if let Ok(canon) = std::fs::canonicalize(from)
+            && canon != from
+        {
+            let canon_str = canon.display().to_string();
+            if seen.insert((canon_str.clone(), to.to_string())) {
+                buf.push("--remap-path-prefix".to_string());
+                buf.push(format!("{canon_str}={to}"));
+            }
+        }
+    };
+
     let mut i = 0usize;
     while i < remote_remap_args.len() {
         if remote_remap_args[i] == "--remap-path-prefix"
             && let Some(spec) = remote_remap_args.get(i + 1)
         {
-            let matched = if let Some(to) = spec.strip_prefix("/__shardc__/ws=") {
-                Some((mapping.canonical_ws_root.as_deref().unwrap_or(cwd), to))
+            if let Some(to) = spec.strip_prefix("/__shardc__/ws=") {
+                let host_root = mapping.canonical_ws_root.as_deref().unwrap_or(cwd);
+                push_pair(&mut main_out, &mut seen_main, host_root, to);
             } else if let Some(to) = spec.strip_prefix("/__shardc__/src=") {
-                Some((mapping.src_root.as_path(), to))
-            } else if let Some(to) = spec.strip_prefix("/__shardc__/out=") {
-                mapping.out_dir_root.as_deref().map(|root| (root, to))
-            } else {
-                None
-            };
-            if let Some((host_root, to)) = matched {
-                out.push("--remap-path-prefix".to_string());
-                out.push(format!("{}={to}", host_root.display()));
-                if let Ok(canon) = std::fs::canonicalize(host_root)
-                    && canon != host_root
-                {
-                    out.push("--remap-path-prefix".to_string());
-                    out.push(format!("{}={to}", canon.display()));
-                }
+                // Remap local cwd to <to> first so working_directory matches remote
+                // `/__shardc__/src=<to>`, then remap src_root=<to> last-match-wins.
+                push_pair(&mut main_out, &mut seen_main, cwd, to);
+                push_pair(&mut main_out, &mut seen_main, &mapping.src_root, to);
+            } else if let Some(to) = spec.strip_prefix("/__shardc__/out=")
+                && let Some(out_root) = mapping.out_dir_root.as_deref()
+            {
+                // Emit out_dir_root last so OUT_DIR under cwd wins over cwd=<to>.
+                push_pair(&mut out_dir_out, &mut seen_out_dir, out_root, to);
             }
             i += 2;
             continue;
         }
         i += 1;
     }
-    out
+
+    main_out.extend(out_dir_out);
+    main_out
 }
 
 pub(crate) fn strip_emitted_metadata_json_line(
@@ -3955,7 +3976,9 @@ mod tests {
             ]
         );
 
-        // 2. Relative member (`/__shardc__/src=crates/member`).
+        // 2. Relative member (`/__shardc__/src=crates/member`) emits `<cwd>=crates/member` first
+        //    so working_directory matches remote `/__shardc__/src`, then `<src_root>=crates/member`,
+        //    and `<out_dir>=out` last so OUT_DIR under cwd wins.
         let rel_mapping = make_mapping(src_dir.clone(), None, Some(out_dir.clone()));
         assert_eq!(
             host_equivalent_remap_args(
@@ -3970,13 +3993,16 @@ mod tests {
             ),
             vec![
                 "--remap-path-prefix".to_string(),
+                format!("{}=crates/member", ws_real.display()),
+                "--remap-path-prefix".to_string(),
                 format!("{}=crates/member", src_dir.display()),
                 "--remap-path-prefix".to_string(),
                 format!("{}=out", out_dir.display()),
             ]
         );
 
-        // 3. Registry crate (`/__shardc__/src=serde-1.0.0`).
+        // 3. Registry crate (`/__shardc__/src=serde-1.0.0`) emits `<cwd>=serde-1.0.0` before `<reg_dir>=serde-1.0.0`,
+        //    and when `src_root == cwd`, identical `(from, to)` pairs are deduplicated.
         let reg_mapping = make_mapping(reg_dir.clone(), None, None);
         assert_eq!(
             host_equivalent_remap_args(
@@ -3989,7 +4015,24 @@ mod tests {
             ),
             vec![
                 "--remap-path-prefix".to_string(),
+                format!("{}=serde-1.0.0", ws_real.display()),
+                "--remap-path-prefix".to_string(),
                 format!("{}=serde-1.0.0", reg_dir.display()),
+            ]
+        );
+        let same_root_mapping = make_mapping(ws_real.clone(), None, None);
+        assert_eq!(
+            host_equivalent_remap_args(
+                &[
+                    "--remap-path-prefix".to_string(),
+                    "/__shardc__/src=.".to_string(),
+                ],
+                &same_root_mapping,
+                &ws_real,
+            ),
+            vec![
+                "--remap-path-prefix".to_string(),
+                format!("{}=.", ws_real.display()),
             ]
         );
 
