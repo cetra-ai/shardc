@@ -638,6 +638,29 @@ pub fn decode_delta_to_file(
     options: &DeltaDecodeOptions,
     output_target_path: &Path,
 ) -> Result<(), DeltaError> {
+    let base_file = File::open(base_path)?;
+    decode_delta_from_file(
+        &base_file,
+        expected_base_digest_hex,
+        expected_target_digest_hex,
+        expected_target_size,
+        delta_source,
+        options,
+        output_target_path,
+    )
+}
+
+/// Same as `decode_delta_to_file`, but reads the base binary from an already-opened
+/// read-only `File` handle (closing symlink/replacement TOCTOU after `O_NOFOLLOW` + `fstat`).
+pub fn decode_delta_from_file(
+    base_file: &std::fs::File,
+    expected_base_digest_hex: &str,
+    expected_target_digest_hex: &str,
+    expected_target_size: u64,
+    delta_source: DeltaSource<'_>,
+    options: &DeltaDecodeOptions,
+    output_target_path: &std::path::Path,
+) -> Result<(), DeltaError> {
     if options.max_threads == 0 {
         return Err(DeltaError::InvalidOptions(
             "max_threads must be >= 1".to_string(),
@@ -647,7 +670,6 @@ pub fn decode_delta_to_file(
     let expected_base_digest = parse_hex_digest(expected_base_digest_hex)?;
     let expected_target_digest = parse_hex_digest(expected_target_digest_hex)?;
 
-    let base_file = File::open(base_path)?;
     let actual_base_size = base_file.metadata()?.len();
 
     let (delta_file_opt, total_len) = match delta_source {
@@ -863,7 +885,7 @@ pub fn decode_delta_to_file(
                     ref_buf.resize(ref_len, 0);
                     if ref_len > 0
                         && let Err(e) =
-                            crate::platform::file_read_exact_at(&base_file, &mut ref_buf, ref_start)
+                            crate::platform::file_read_exact_at(base_file, &mut ref_buf, ref_start)
                     {
                         record_first_err(&first_err, DeltaError::Io(e));
                         failed.store(true, Ordering::Relaxed);
@@ -1628,5 +1650,76 @@ mod tests {
 
         // base_size == 0
         assert_eq!(stripe_reference_window(0, stripe_size, overlap, 0), (0, 0));
+    }
+
+    #[test]
+    fn decode_delta_from_file_uses_opened_handle() {
+        let tmp = TempDir::new().unwrap();
+        let base_bytes = make_deterministic_bytes(2 * 1024 * 1024 + 4096, 77);
+        let mut target_bytes = base_bytes.clone();
+        target_bytes[1_200_000..1_200_016].copy_from_slice(b"FROM_FILE_012345");
+        let base_digest = hash_bytes(&base_bytes);
+        let target_digest = hash_bytes(&target_bytes);
+
+        let base_path = tmp.path().join("base.bin");
+        let target_path = tmp.path().join("target.bin");
+        let delta_path = tmp.path().join("delta.shdcbd");
+        fs::write(&base_path, &base_bytes).unwrap();
+        fs::write(&target_path, &target_bytes).unwrap();
+
+        let opts = DeltaEncodeOptions {
+            stripe_size: MIN_STRIPE_SIZE,
+            overlap_bytes: 256 * 1024,
+            window_log: DEFAULT_WINDOW_LOG,
+            compression_level: DEFAULT_COMPRESSION_LEVEL,
+            max_threads: 2,
+            max_delta_bytes: MAX_DELTA_PAYLOAD_BYTES,
+        };
+        let dec_opts = DeltaDecodeOptions { max_threads: 2 };
+        assert!(matches!(
+            encode_delta_to_file(
+                &base_path,
+                &base_digest,
+                &target_path,
+                &target_digest,
+                &opts,
+                &delta_path,
+            )
+            .unwrap(),
+            DeltaEncodeOutcome::Encoded(_)
+        ));
+        let delta_bytes = fs::read(&delta_path).unwrap();
+
+        let base_file = File::open(&base_path).unwrap();
+        #[cfg(unix)]
+        {
+            fs::remove_file(&base_path).unwrap();
+        }
+
+        let out_bytes_path = tmp.path().join("out_bytes.bin");
+        decode_delta_from_file(
+            &base_file,
+            &base_digest,
+            &target_digest,
+            target_bytes.len() as u64,
+            DeltaSource::Bytes(&delta_bytes),
+            &dec_opts,
+            &out_bytes_path,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&out_bytes_path).unwrap(), target_bytes);
+
+        let out_file_path = tmp.path().join("out_file.bin");
+        decode_delta_from_file(
+            &base_file,
+            &base_digest,
+            &target_digest,
+            target_bytes.len() as u64,
+            DeltaSource::File(&delta_path),
+            &dec_opts,
+            &out_file_path,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&out_file_path).unwrap(), target_bytes);
     }
 }

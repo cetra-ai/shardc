@@ -2009,6 +2009,12 @@ impl Config {
             .join("crate_times.json")
     }
 
+    pub fn client_binary_base_stat_path(&self) -> PathBuf {
+        self.resolved_data_dir()
+            .join("client")
+            .join("binary_base_stat_v1.json")
+    }
+
     pub fn client_learned_env_path(&self) -> PathBuf {
         self.resolved_data_dir()
             .join("client")

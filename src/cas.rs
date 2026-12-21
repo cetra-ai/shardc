@@ -643,6 +643,43 @@ impl CasStore {
         src_path: &Path,
         grace: Duration,
     ) -> Result<u64, CasError> {
+        let (_, _, size_bytes) =
+            self.put_verified_file_inner(expected_digest, is_executable, src_path, grace, None)?;
+        Ok(size_bytes)
+    }
+
+    /// Atomically ingests a verified file at `src_path` into CAS and pins it under a single
+    /// mutex acquisition (`pin = true` in `commit_temp_file_locked`), eliminating any eviction
+    /// race when `grace == Duration::ZERO` (mirroring `put_bytes_and_pin`).
+    pub fn put_verified_file_and_pin(
+        self: &Arc<Self>,
+        expected_digest: &str,
+        is_executable: bool,
+        src_path: &Path,
+        grace: Duration,
+    ) -> Result<(PinGuard, PathBuf, u64), CasError> {
+        let (guard, path, size_bytes) = self.put_verified_file_inner(
+            expected_digest,
+            is_executable,
+            src_path,
+            grace,
+            Some(self),
+        )?;
+        Ok((
+            guard.expect("put_verified_file_inner(pin_store=Some) must return PinGuard"),
+            path,
+            size_bytes,
+        ))
+    }
+
+    fn put_verified_file_inner(
+        &self,
+        expected_digest: &str,
+        is_executable: bool,
+        src_path: &Path,
+        grace: Duration,
+        pin_store: Option<&Arc<Self>>,
+    ) -> Result<(Option<PinGuard>, PathBuf, u64), CasError> {
         Self::validate_digest(expected_digest)?;
         let key = self.normalize_key(&CasBlobKey::new(
             expected_digest.to_string(),
@@ -658,7 +695,15 @@ impl CasStore {
                 if let Some(entry) = inner.entries.get_mut(&key) {
                     entry.grace_until = entry.grace_until.max(now + grace);
                     entry.last_used_seq = seq;
-                    return Ok(entry.size_bytes);
+                    if pin_store.is_some() {
+                        entry.pin_count += 1;
+                    }
+                    let size_bytes = entry.size_bytes;
+                    let guard = pin_store.map(|store| PinGuard {
+                        store: Arc::clone(store),
+                        key: key.clone(),
+                    });
+                    return Ok((guard, final_path, size_bytes));
                 }
             }
         }
@@ -697,6 +742,7 @@ impl CasStore {
             fs::create_dir_all(parent)?;
         }
 
+        let pin = pin_store.is_some();
         let policy = self.snapshot_protected_policy();
         let mut evicted_digests = Vec::new();
         let commit_res = {
@@ -708,16 +754,22 @@ impl CasStore {
                 &key,
                 size_bytes,
                 grace,
-                false,
+                pin,
                 policy.as_ref(),
                 &mut evicted_digests,
             )
+            .map(|()| {
+                pin_store.map(|store| PinGuard {
+                    store: Arc::clone(store),
+                    key: key.clone(),
+                })
+            })
         };
         self.notify_evicted(&evicted_digests);
-        commit_res?;
+        let guard = commit_res?;
         tmp_guard.disarm();
 
-        Ok(size_bytes)
+        Ok((guard, final_path, size_bytes))
     }
 
     fn create_tmp_file(&self) -> Result<(PathBuf, fs::File), CasError> {
@@ -2715,6 +2767,62 @@ mod tests {
                 .put_verified_file(&missing_digest, false, &link_src, Duration::ZERO)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn put_verified_file_and_pin_protects_under_zero_grace() {
+        let dir = TempDir::new().unwrap();
+        let store = CasStore::open(
+            dir.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            64,
+        )
+        .unwrap();
+
+        let src_dir = TempDir::new().unwrap();
+        let payload_a = vec![0x41u8; 40];
+        let digest_a = blake3::hash(&payload_a).to_hex().to_string();
+        let src_a1 = src_dir.path().join("a1.bin");
+        let src_a2 = src_dir.path().join("a2.bin");
+        fs::write(&src_a1, &payload_a).unwrap();
+        fs::write(&src_a2, &payload_a).unwrap();
+
+        // Initial insert pins atomically under Duration::ZERO.
+        let (pin1, path1, sz1) = store
+            .put_verified_file_and_pin(&digest_a, true, &src_a1, Duration::ZERO)
+            .unwrap();
+        assert_eq!(sz1, 40);
+        assert!(path1.is_file());
+
+        // Second call hits the existing-entry fast path and also returns an active PinGuard.
+        let (pin2, path2, sz2) = store
+            .put_verified_file_and_pin(&digest_a, true, &src_a2, Duration::ZERO)
+            .unwrap();
+        assert_eq!(sz2, 40);
+        assert_eq!(path2, path1);
+
+        // Exceeding max_bytes (40 + 40 = 80 > 64) triggers eviction; pinned blob_a must survive.
+        let payload_b = vec![0x42u8; 40];
+        let digest_b = store
+            .put_bytes(None, false, &payload_b, Duration::ZERO)
+            .unwrap();
+        let key_a = CasBlobKey::new(digest_a, true);
+        let key_b = CasBlobKey::new(digest_b, false);
+        assert!(store.contains_and_touch(&key_a));
+        assert!(path1.is_file());
+
+        // Dropping pin1 leaves pin2 active; evict_to_bytes(0) evicts blob_b but keeps blob_a.
+        drop(pin1);
+        store.evict_to_bytes(0);
+        assert!(store.contains_and_touch(&key_a));
+        assert!(!store.contains_and_touch(&key_b));
+        assert!(path1.is_file());
+
+        // Dropping pin2 allows eviction to reclaim blob_a.
+        drop(pin2);
+        assert_eq!(store.evict_to_bytes(0), 1);
+        assert_eq!(store.stats().blob_count, 0);
+        assert!(!path1.is_file());
     }
 
     #[test]
