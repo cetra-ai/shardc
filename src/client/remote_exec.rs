@@ -54,8 +54,9 @@ use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
     ActionResult, BlobChunk, CANONICAL_PREFIX, DownloadBlobRequest, ExecuteRequest,
     FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest,
-    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, LinkMode,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, execute_event,
+    GetPresignedDownloadUrlsRequest, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES,
+    InlineBlob, InputFile, LinkMode, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
+    MAX_PRESIGNED_RPC_ITEMS, execute_event,
 };
 use crate::stub::{
     ExecStubMetadata, ExecStubTarget, StubArtifactKind, StubMetadata, is_exec_stub_eligible_output,
@@ -988,6 +989,8 @@ fn materialize_remote_outputs_with_cas_pins_inner(
     })
 }
 
+const DIRECT_DOWNLOAD_STAGE_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finalize_remote_success(
     cas_client: &CasServiceClient<CoordinatorChannel>,
@@ -1023,23 +1026,88 @@ pub(crate) async fn finalize_remote_success(
     .into_iter()
     .collect();
 
-    let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut requested: HashSet<&str> = HashSet::new();
+    let mut missing_remote_digests: Vec<String> = Vec::new();
     for output in &result.outputs {
         if omit_stub_eligible && is_stub_eligible_output(&output.rel_path) {
             continue;
         }
-        if let Some(existing) = output_blobs.get(&output.digest) {
-            if existing.len() as u64 != output.size_bytes {
+        if preloaded.contains_key(&output.digest) {
+            continue;
+        }
+        if requested.insert(output.digest.as_str()) {
+            missing_remote_digests.push(output.digest.clone());
+        }
+    }
+
+    let mut presigned_urls: HashMap<String, String> = HashMap::new();
+    if !missing_remote_digests.is_empty() {
+        for chunk in missing_remote_digests.chunks(MAX_PRESIGNED_RPC_ITEMS) {
+            let mut client = cas_client.clone();
+            match client
+                .get_presigned_download_urls(GetPresignedDownloadUrlsRequest {
+                    digests: chunk.to_vec(),
+                })
+                .await
+            {
+                Ok(resp) => {
+                    for entry in resp.into_inner().urls {
+                        if !requested.contains(entry.digest.as_str()) {
+                            continue;
+                        }
+                        if let Err(err) =
+                            crate::client::daemon::validate_presigned_download_url(&entry.url)
+                        {
+                            tracing::debug!(
+                                digest = %entry.digest,
+                                error = %err,
+                                "ignoring invalid presigned download URL"
+                            );
+                            continue;
+                        }
+                        presigned_urls.insert(entry.digest, entry.url);
+                    }
+                }
+                Err(status) if status.code() == Code::Unimplemented => {
+                    tracing::debug!(
+                        "GetPresignedDownloadUrls unimplemented; falling back to gRPC CAS"
+                    );
+                    break;
+                }
+                Err(status) => {
+                    tracing::debug!(
+                        code = ?status.code(),
+                        message = %status.message(),
+                        "GetPresignedDownloadUrls failed; falling back to gRPC CAS"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut staged_output_files: HashMap<String, PathBuf> = HashMap::new();
+    let mut seen_sizes: HashMap<String, u64> = HashMap::new();
+    let mut staging_dir: Option<tempfile::TempDir> = None;
+    let mut http_client: Option<reqwest::Client> = None;
+
+    for output in &result.outputs {
+        if omit_stub_eligible && is_stub_eligible_output(&output.rel_path) {
+            continue;
+        }
+        if let Some(&existing_size) = seen_sizes.get(&output.digest) {
+            if existing_size != output.size_bytes {
                 return Err(MaterializeError::Other(anyhow::anyhow!(
                     "duplicate output digest {} size mismatch: cached {} vs {}",
                     output.digest,
-                    existing.len(),
+                    existing_size,
                     output.size_bytes
                 )));
             }
             continue;
         }
-        let data = if let Some(inlined) = preloaded.remove(&output.digest) {
+        if let Some(inlined) = preloaded.remove(&output.digest) {
             if inlined.len() as u64 != output.size_bytes {
                 return Err(MaterializeError::Other(anyhow::anyhow!(
                     "inline output digest {} size mismatch: expected {}, got {}",
@@ -1048,18 +1116,98 @@ pub(crate) async fn finalize_remote_success(
                     inlined.len()
                 )));
             }
-            inlined
+            seen_sizes.insert(output.digest.clone(), output.size_bytes);
+            output_blobs.insert(output.digest.clone(), inlined);
+            continue;
+        }
+
+        let presigned_url: Option<&str> = presigned_urls.get(&output.digest).map(String::as_str);
+        let use_staged =
+            presigned_url.is_some() || output.size_bytes > DIRECT_DOWNLOAD_STAGE_THRESHOLD_BYTES;
+
+        if use_staged {
+            let stage_dir_path = match staging_dir.as_ref() {
+                Some(dir) => dir.path(),
+                None => {
+                    fs::create_dir_all(&mapping.emit_root)
+                        .map_err(|e| MaterializeError::Other(e.into()))?;
+                    let dir = tempfile::Builder::new()
+                        .prefix(".mr-direct-stage-")
+                        .tempdir_in(&mapping.emit_root)
+                        .map_err(|e| MaterializeError::Other(e.into()))?;
+                    staging_dir.insert(dir).path()
+                }
+            };
+
+            let mut staged_path: Option<PathBuf> = None;
+            if let Some(url) = presigned_url {
+                let http = http_client
+                    .get_or_insert_with(crate::client::daemon::build_presigned_http_client);
+                match crate::client::daemon::download_verified_blob_from_presigned_url_to_staging(
+                    http,
+                    url,
+                    &output.digest,
+                    output.size_bytes,
+                    stage_dir_path,
+                    None,
+                )
+                .await
+                {
+                    Ok(path) => {
+                        staged_path = Some(path);
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            digest = %output.digest,
+                            error = %err,
+                            "presigned download failed; falling back to gRPC CAS"
+                        );
+                    }
+                }
+            }
+
+            let staged_path = match staged_path {
+                Some(path) => path,
+                None => {
+                    crate::client::daemon::download_verified_blob_to_file_with_options(
+                        cas_client,
+                        &output.digest,
+                        output.size_bytes,
+                        stage_dir_path,
+                        None,
+                        None,
+                        None,
+                        0,
+                    )
+                    .await
+                    .map_err(|err| match err {
+                        crate::client::daemon::OutputDownloadError::NotFound(d) => {
+                            MaterializeError::NotFound(d)
+                        }
+                        crate::client::daemon::OutputDownloadError::Transport(s) => {
+                            MaterializeError::Other(s.into())
+                        }
+                        crate::client::daemon::OutputDownloadError::Other(e) => {
+                            MaterializeError::Other(e)
+                        }
+                    })?
+                }
+            };
+
+            seen_sizes.insert(output.digest.clone(), output.size_bytes);
+            staged_output_files.insert(output.digest.clone(), staged_path);
         } else {
-            download_verified_blob(cas_client, &output.digest, output.size_bytes).await?
-        };
-        output_blobs.insert(output.digest.clone(), data);
+            let data =
+                download_verified_blob(cas_client, &output.digest, output.size_bytes).await?;
+            seen_sizes.insert(output.digest.clone(), output.size_bytes);
+            output_blobs.insert(output.digest.clone(), data);
+        }
     }
 
-    let empty_staged = HashMap::new();
-    materialize_remote_outputs(
+    let out = materialize_remote_outputs(
         result,
         &output_blobs,
-        &empty_staged,
+        &staged_output_files,
         mapping,
         client_env,
         dag_store,
@@ -1074,7 +1222,9 @@ pub(crate) async fn finalize_remote_success(
         dag_native_libs,
         host_build_recipe,
         shadow_taint_record,
-    )
+    );
+    drop(staging_dir);
+    out
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -2982,5 +3132,705 @@ pub(crate) async fn try_remote_execute(
                 || preserve_out_dir_env_path,
             reason: Some("direct_remote_fallback".to_string()),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::ReceiverStream;
+    use tonic::transport::Endpoint;
+    use tonic::transport::server::TcpIncoming;
+
+    use crate::proto::cas_service_server::{CasService, CasServiceServer};
+    use crate::proto::{
+        BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+        ConfirmPresignedUploadsRequest, ConfirmPresignedUploadsResponse, FindMissingBlobsResponse,
+        GetPresignedDownloadUrlsResponse, OutputFile, PresignedBlobUrl,
+        ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse, RenewSessionLeaseRequest,
+        RenewSessionLeaseResponse, RequestPresignedUploadUrlsRequest,
+        RequestPresignedUploadUrlsResponse, UploadBlobResponse,
+    };
+
+    #[derive(Clone)]
+    enum MockHttpRoute {
+        Ok(Vec<u8>),
+        Status(u16),
+    }
+
+    async fn spawn_mock_http_server(
+        routes: HashMap<String, MockHttpRoute>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let routes = Arc::new(routes);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let routes = Arc::clone(&routes);
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&tmp[..n]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                                    || req_buf.len() > 16 * 1024
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let req_line = String::from_utf8_lossy(&req_buf);
+                    let raw_target = req_line
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let path = raw_target.split('?').next().unwrap_or(raw_target);
+                    match routes.get(path) {
+                        Some(MockHttpRoute::Ok(body)) => {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(body).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        Some(MockHttpRoute::Status(code)) => {
+                            let header = format!(
+                                "HTTP/1.1 {code} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        None => {
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                });
+            }
+        });
+        (base_url, task)
+    }
+
+    struct DirectMockCas {
+        blobs: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+        presigned_urls: Arc<std::sync::Mutex<HashMap<String, String>>>,
+        presigned_unimplemented: Arc<AtomicBool>,
+        download_calls: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl CasService for DirectMockCas {
+        async fn find_missing_blobs(
+            &self,
+            _request: tonic::Request<FindMissingBlobsRequest>,
+        ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn upload_blob(
+            &self,
+            _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+        ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        type UploadBlobLiveStream = ReceiverStream<Result<crate::proto::UploadBlobLiveAck, tonic::Status>>;
+
+        async fn upload_blob_live(
+            &self,
+            _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+        ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        type DownloadBlobStream = ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+        async fn download_blob(
+            &self,
+            request: tonic::Request<DownloadBlobRequest>,
+        ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+            self.download_calls.fetch_add(1, Ordering::SeqCst);
+            let digest = request.into_inner().digest;
+            let bytes = {
+                let guard = self.blobs.lock().unwrap();
+                guard.get(&digest).cloned()
+            };
+            let Some(bytes) = bytes else {
+                return Err(tonic::Status::not_found(digest));
+            };
+            let chunks = encode_blob_chunks(&digest, &bytes)
+                .map_err(|e| tonic::Status::internal(e.to_string()))?;
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            tokio::spawn(async move {
+                for c in chunks {
+                    let _ = tx.send(Ok(c)).await;
+                }
+            });
+            Ok(tonic::Response::new(ReceiverStream::new(rx)))
+        }
+
+        async fn batch_upload_blobs(
+            &self,
+            _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+        ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        type BatchDownloadBlobsStream =
+            ReceiverStream<Result<BatchDownloadBlobEvent, tonic::Status>>;
+
+        async fn batch_download_blobs(
+            &self,
+            _request: tonic::Request<BatchDownloadBlobsRequest>,
+        ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn renew_session_lease(
+            &self,
+            _request: tonic::Request<RenewSessionLeaseRequest>,
+        ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn release_session_lease(
+            &self,
+            _request: tonic::Request<ReleaseSessionLeaseRequest>,
+        ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn get_presigned_download_urls(
+            &self,
+            request: tonic::Request<GetPresignedDownloadUrlsRequest>,
+        ) -> Result<tonic::Response<GetPresignedDownloadUrlsResponse>, tonic::Status> {
+            if self.presigned_unimplemented.load(Ordering::SeqCst) {
+                return Err(tonic::Status::unimplemented("presigned disabled"));
+            }
+            let urls_map = self.presigned_urls.lock().unwrap();
+            let blobs_map = self.blobs.lock().unwrap();
+            let mut urls = Vec::new();
+            for digest in request.into_inner().digests {
+                if let Some(url) = urls_map.get(&digest) {
+                    let raw_size_bytes = blobs_map.get(&digest).map_or(0, |b| b.len() as u64);
+                    urls.push(PresignedBlobUrl {
+                        digest,
+                        url: url.clone(),
+                        raw_size_bytes,
+                        expires_at_unix_secs: 0,
+                    });
+                }
+            }
+            Ok(tonic::Response::new(GetPresignedDownloadUrlsResponse { urls }))
+        }
+
+        async fn request_presigned_upload_urls(
+            &self,
+            _request: tonic::Request<RequestPresignedUploadUrlsRequest>,
+        ) -> Result<tonic::Response<RequestPresignedUploadUrlsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn confirm_presigned_uploads(
+            &self,
+            _request: tonic::Request<ConfirmPresignedUploadsRequest>,
+        ) -> Result<tonic::Response<ConfirmPresignedUploadsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+    }
+
+    fn assert_no_direct_stage_dirs(emit_root: &Path) {
+        if !emit_root.exists() {
+            return;
+        }
+        let leftovers: Vec<_> = fs::read_dir(emit_root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".mr-direct-stage-"))
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "expected zero .mr-direct-stage-* dirs in {}, found {:?}",
+            emit_root.display(),
+            leftovers
+        );
+    }
+
+    fn make_action_result(outputs: Vec<OutputFile>) -> ActionResult {
+        ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs,
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        }
+    }
+
+    fn describe_materialize_err(err: &MaterializeError) -> String {
+        match err {
+            MaterializeError::NotFound(d) => format!("NotFound({d})"),
+            MaterializeError::EnvDepMismatch(e) => format!("EnvDepMismatch({})", e.key),
+            MaterializeError::ManifestEnvDep(k) => format!("ManifestEnvDep({k})"),
+            MaterializeError::CanonicalOutPathLeak => "CanonicalOutPathLeak".to_string(),
+            MaterializeError::CanonicalSrcPathLeak => "CanonicalSrcPathLeak".to_string(),
+            MaterializeError::Other(e) => format!("Other({e:#})"),
+        }
+    }
+
+    fn unwrap_materialize(res: Result<WrapOutput, MaterializeError>) -> WrapOutput {
+        match res {
+            Ok(out) => out,
+            Err(err) => panic!("unexpected MaterializeError: {}", describe_materialize_err(&err)),
+        }
+    }
+
+    fn unwrap_materialize_err(res: Result<WrapOutput, MaterializeError>) -> MaterializeError {
+        match res {
+            Ok(out) => panic!("expected MaterializeError, got Ok(exit={})", out.exit_code),
+            Err(err) => err,
+        }
+    }
+
+    #[tokio::test]
+    async fn finalize_remote_success_streams_presigned_download_and_falls_back_to_grpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_root = dir.path().join("src");
+        fs::create_dir_all(&src_root).unwrap();
+        let dag_store = DagStore::new(dir.path().join("dag"));
+        let env = HashMap::new();
+
+        // Prepare payloads for all sub-cases.
+        let ok_bin = b"#!/bin/sh\necho hello-presigned\n".to_vec();
+        let ok_bin_digest = blake3::hash(&ok_bin).to_hex().to_string();
+        let ok_bin_zstd = zstd::encode_all(ok_bin.as_slice(), 0).unwrap();
+
+        let fallback_bytes = b"fallback-grpc-rlib-payload".to_vec();
+        let fallback_digest = blake3::hash(&fallback_bytes).to_hex().to_string();
+
+        let large_len = DIRECT_DOWNLOAD_STAGE_THRESHOLD_BYTES as usize + 4096;
+        let large_bytes: Vec<u8> = (0..large_len).map(|i| (i % 251) as u8).collect();
+        let large_digest = blake3::hash(&large_bytes).to_hex().to_string();
+
+        let dup_bytes = b"duplicate-staged-payload".to_vec();
+        let dup_digest = blake3::hash(&dup_bytes).to_hex().to_string();
+        let dup_zstd = zstd::encode_all(dup_bytes.as_slice(), 0).unwrap();
+
+        let env_dep_rlib = b"staged-rlib-for-env-dep".to_vec();
+        let env_dep_rlib_digest = blake3::hash(&env_dep_rlib).to_hex().to_string();
+        let env_dep_rlib_zstd = zstd::encode_all(env_dep_rlib.as_slice(), 0).unwrap();
+
+        let env_dep_d =
+            b"/__shardc__/emit/libenvdep.rlib: /__shardc__/src/lib.rs\n# env-dep:MISSING_UNIT_TEST_ENV_VAR=remote_val\n"
+                .to_vec();
+        let env_dep_d_digest = blake3::hash(&env_dep_d).to_hex().to_string();
+        let env_dep_d_zstd = zstd::encode_all(env_dep_d.as_slice(), 0).unwrap();
+
+        let not_found_digest = blake3::hash(b"missing-blob").to_hex().to_string();
+
+        let mut routes = HashMap::new();
+        routes.insert("/ok-bin".to_string(), MockHttpRoute::Ok(ok_bin_zstd));
+        routes.insert("/err500".to_string(), MockHttpRoute::Status(500));
+        routes.insert("/dup".to_string(), MockHttpRoute::Ok(dup_zstd));
+        routes.insert(
+            "/envdep-rlib".to_string(),
+            MockHttpRoute::Ok(env_dep_rlib_zstd),
+        );
+        routes.insert("/envdep-d".to_string(), MockHttpRoute::Ok(env_dep_d_zstd));
+        let (http_base, http_task) = spawn_mock_http_server(routes).await;
+
+        let blobs = Arc::new(std::sync::Mutex::new(HashMap::from([
+            (ok_bin_digest.clone(), ok_bin.clone()),
+            (fallback_digest.clone(), fallback_bytes.clone()),
+            (large_digest.clone(), large_bytes.clone()),
+            (dup_digest.clone(), dup_bytes.clone()),
+            (env_dep_rlib_digest.clone(), env_dep_rlib.clone()),
+            (env_dep_d_digest.clone(), env_dep_d.clone()),
+        ])));
+        let presigned_urls = Arc::new(std::sync::Mutex::new(HashMap::from([
+            (
+                ok_bin_digest.clone(),
+                format!("{http_base}/ok-bin?X-Amz-Signature=secret123"),
+            ),
+            (fallback_digest.clone(), format!("{http_base}/err500")),
+            (dup_digest.clone(), format!("{http_base}/dup")),
+            (
+                env_dep_rlib_digest.clone(),
+                format!("{http_base}/envdep-rlib"),
+            ),
+            (env_dep_d_digest.clone(), format!("{http_base}/envdep-d")),
+            (not_found_digest.clone(), format!("{http_base}/err500")),
+        ])));
+        let presigned_unimplemented = Arc::new(AtomicBool::new(false));
+        let download_calls = Arc::new(AtomicUsize::new(0));
+
+        let mock_cas = DirectMockCas {
+            blobs: Arc::clone(&blobs),
+            presigned_urls: Arc::clone(&presigned_urls),
+            presigned_unimplemented: Arc::clone(&presigned_unimplemented),
+            download_calls: Arc::clone(&download_calls),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let grpc_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(
+                    CasServiceServer::new(mock_cas)
+                        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+                )
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let channel = Endpoint::from_shared(coord_url)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_client =
+            CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(channel))
+                .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        let make_mapping = |name: &str| PathMapping {
+            src_root: src_root.clone(),
+            out_dir_root: None,
+            emit_root: dir.path().join(name),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+
+        // 1. Presigned HTTP download succeeds with 0 gRPC DownloadBlob calls, preserves exec mode,
+        //    and leaves zero staging directories.
+        let mapping_1 = make_mapping("emit_1");
+        let res_1 = make_action_result(vec![OutputFile {
+            rel_path: "my_bin".to_string(),
+            digest: ok_bin_digest.clone(),
+            size_bytes: ok_bin.len() as u64,
+            is_executable: true,
+        }]);
+        unwrap_materialize(
+            finalize_remote_success(
+                &cas_client,
+                &res_1,
+                &[],
+                &mapping_1,
+                &env,
+                &dag_store,
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                None,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(download_calls.load(Ordering::SeqCst), 0);
+        let bin_path = mapping_1.emit_root.join("my_bin");
+        assert_eq!(fs::read(&bin_path).unwrap(), ok_bin);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&bin_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        assert_no_direct_stage_dirs(&mapping_1.emit_root);
+
+        // 2. SigV4 redaction check on closed port + HTTP 500 presigned fallback to streaming gRPC.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let http = crate::client::daemon::build_presigned_http_client();
+        let stage_check_dir = tempfile::tempdir_in(dir.path()).unwrap();
+        let closed_err = crate::client::daemon::download_verified_blob_from_presigned_url_to_staging(
+            &http,
+            &format!("http://{closed_addr}/blob?X-Amz-Signature=secret123"),
+            &fallback_digest,
+            fallback_bytes.len() as u64,
+            stage_check_dir.path(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        let closed_err_msg = format!("{closed_err:#}");
+        assert!(
+            !closed_err_msg.contains("X-Amz-Signature") && !closed_err_msg.contains("secret123"),
+            "presigned download error leaked query credentials: {closed_err_msg}"
+        );
+
+        let mapping_2 = make_mapping("emit_2");
+        let res_2 = make_action_result(vec![OutputFile {
+            rel_path: "fallback.rlib".to_string(),
+            digest: fallback_digest.clone(),
+            size_bytes: fallback_bytes.len() as u64,
+            is_executable: false,
+        }]);
+        unwrap_materialize(
+            finalize_remote_success(
+                &cas_client,
+                &res_2,
+                &[],
+                &mapping_2,
+                &env,
+                &dag_store,
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                None,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(download_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fs::read(mapping_2.emit_root.join("fallback.rlib")).unwrap(),
+            fallback_bytes
+        );
+        assert_no_direct_stage_dirs(&mapping_2.emit_root);
+
+        // 3. Large output (> DIRECT_DOWNLOAD_STAGE_THRESHOLD_BYTES) with Unimplemented presigned RPC
+        //    streams via gRPC staging and cleans up staging dirs.
+        presigned_unimplemented.store(true, Ordering::SeqCst);
+        let calls_before_3 = download_calls.load(Ordering::SeqCst);
+        let mapping_3 = make_mapping("emit_3");
+        let res_3 = make_action_result(vec![OutputFile {
+            rel_path: "large.bin".to_string(),
+            digest: large_digest.clone(),
+            size_bytes: large_bytes.len() as u64,
+            is_executable: false,
+        }]);
+        unwrap_materialize(
+            finalize_remote_success(
+                &cas_client,
+                &res_3,
+                &[],
+                &mapping_3,
+                &env,
+                &dag_store,
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                None,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(download_calls.load(Ordering::SeqCst), calls_before_3 + 1);
+        assert_eq!(
+            fs::read(mapping_3.emit_root.join("large.bin")).unwrap(),
+            large_bytes
+        );
+        assert_no_direct_stage_dirs(&mapping_3.emit_root);
+        presigned_unimplemented.store(false, Ordering::SeqCst);
+
+        // 4. Duplicate digest across two outputs via staged path: matching sizes succeed,
+        //    mismatched sizes error.
+        let mapping_4_ok = make_mapping("emit_4_ok");
+        let res_4_ok = make_action_result(vec![
+            OutputFile {
+                rel_path: "dup_a.bin".to_string(),
+                digest: dup_digest.clone(),
+                size_bytes: dup_bytes.len() as u64,
+                is_executable: false,
+            },
+            OutputFile {
+                rel_path: "dup_b.bin".to_string(),
+                digest: dup_digest.clone(),
+                size_bytes: dup_bytes.len() as u64,
+                is_executable: true,
+            },
+        ]);
+        unwrap_materialize(
+            finalize_remote_success(
+                &cas_client,
+                &res_4_ok,
+                &[],
+                &mapping_4_ok,
+                &env,
+                &dag_store,
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                None,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(
+            fs::read(mapping_4_ok.emit_root.join("dup_a.bin")).unwrap(),
+            dup_bytes
+        );
+        assert_eq!(
+            fs::read(mapping_4_ok.emit_root.join("dup_b.bin")).unwrap(),
+            dup_bytes
+        );
+        assert_no_direct_stage_dirs(&mapping_4_ok.emit_root);
+
+        let mapping_4_bad = make_mapping("emit_4_bad");
+        let res_4_bad = make_action_result(vec![
+            OutputFile {
+                rel_path: "dup_a.bin".to_string(),
+                digest: dup_digest.clone(),
+                size_bytes: dup_bytes.len() as u64,
+                is_executable: false,
+            },
+            OutputFile {
+                rel_path: "dup_b.bin".to_string(),
+                digest: dup_digest.clone(),
+                size_bytes: dup_bytes.len() as u64 + 1,
+                is_executable: false,
+            },
+        ]);
+        let err_4 = unwrap_materialize_err(
+            finalize_remote_success(
+                &cas_client,
+                &res_4_bad,
+                &[],
+                &mapping_4_bad,
+                &env,
+                &dag_store,
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                None,
+                None,
+            )
+            .await,
+        );
+        assert!(matches!(err_4, MaterializeError::Other(_)));
+        assert_no_direct_stage_dirs(&mapping_4_bad.emit_root);
+
+        // 5. Staged output paired with a `.d` file failing `# env-dep:` returns EnvDepMismatch
+        //    with zero outputs written and zero leftover staging dirs.
+        let mapping_5 = make_mapping("emit_5");
+        let res_5 = make_action_result(vec![
+            OutputFile {
+                rel_path: "libenvdep.rlib".to_string(),
+                digest: env_dep_rlib_digest.clone(),
+                size_bytes: env_dep_rlib.len() as u64,
+                is_executable: false,
+            },
+            OutputFile {
+                rel_path: "libenvdep.d".to_string(),
+                digest: env_dep_d_digest.clone(),
+                size_bytes: env_dep_d.len() as u64,
+                is_executable: false,
+            },
+        ]);
+        let err_5 = unwrap_materialize_err(
+            finalize_remote_success(
+                &cas_client,
+                &res_5,
+                &[],
+                &mapping_5,
+                &env,
+                &dag_store,
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                None,
+                None,
+            )
+            .await,
+        );
+        assert!(matches!(err_5, MaterializeError::EnvDepMismatch(_)));
+        assert!(!mapping_5.emit_root.join("libenvdep.rlib").exists());
+        assert!(!mapping_5.emit_root.join("libenvdep.d").exists());
+        assert_no_direct_stage_dirs(&mapping_5.emit_root);
+
+        // 6. DownloadBlob returning Code::NotFound on the staged fallback path maps to NotFound.
+        let mapping_6 = make_mapping("emit_6");
+        let res_6 = make_action_result(vec![OutputFile {
+            rel_path: "missing.bin".to_string(),
+            digest: not_found_digest.clone(),
+            size_bytes: 12,
+            is_executable: false,
+        }]);
+        let err_6 = unwrap_materialize_err(
+            finalize_remote_success(
+                &cas_client,
+                &res_6,
+                &[],
+                &mapping_6,
+                &env,
+                &dag_store,
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                None,
+                None,
+            )
+            .await,
+        );
+        assert!(
+            matches!(err_6, MaterializeError::NotFound(ref d) if d == &not_found_digest),
+            "expected MaterializeError::NotFound({not_found_digest}), got {}",
+            describe_materialize_err(&err_6)
+        );
+        assert_no_direct_stage_dirs(&mapping_6.emit_root);
+
+        http_task.abort();
+        grpc_task.abort();
     }
 }
