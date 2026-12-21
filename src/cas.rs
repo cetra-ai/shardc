@@ -590,10 +590,9 @@ impl CasStore {
         });
         let final_path = Self::blob_path_in(&self.root, self.mode, &key)?;
 
-        let tmp_path = self.root.join("tmp").join(Uuid::new_v4().to_string());
+        let (tmp_path, mut file) = self.create_tmp_file()?;
         let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
         {
-            let mut file = fs::File::create(&tmp_path)?;
             file.write_all(data)?;
             file.flush()?;
         }
@@ -685,10 +684,10 @@ impl CasStore {
         {
             if fs::hard_link(src_path, &tmp_path).is_err() {
                 let _ = fs::remove_file(&tmp_path);
-                fs::copy(src_path, &tmp_path)?;
+                self.copy_into_tmp_healing(src_path, &tmp_path)?;
             }
         } else {
-            fs::copy(src_path, &tmp_path)?;
+            self.copy_into_tmp_healing(src_path, &tmp_path)?;
         }
 
         let mode_bits = self.file_mode_bits(key.is_executable);
@@ -721,6 +720,34 @@ impl CasStore {
         Ok(size_bytes)
     }
 
+    fn create_tmp_file(&self) -> Result<(PathBuf, fs::File), CasError> {
+        let tmp_dir = self.root.join("tmp");
+        let tmp_path = tmp_dir.join(Uuid::new_v4().to_string());
+        let file = match fs::File::create(&tmp_path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&tmp_dir)?;
+                fs::File::create(&tmp_path)?
+            }
+            Err(err) => return Err(CasError::Io(err)),
+        };
+        Ok((tmp_path, file))
+    }
+
+    fn copy_into_tmp_healing(&self, src_path: &Path, tmp_path: &Path) -> Result<(), CasError> {
+        match fs::copy(src_path, tmp_path) {
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && src_path.is_file() => {
+                if let Some(parent) = tmp_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(src_path, tmp_path)?;
+                Ok(())
+            }
+            Err(err) => Err(CasError::Io(err)),
+        }
+    }
+
     pub fn begin_write(
         self: &Arc<Self>,
         expected_digest: String,
@@ -731,8 +758,7 @@ impl CasStore {
             digest: expected_digest,
             is_executable,
         });
-        let tmp_path = self.root.join("tmp").join(Uuid::new_v4().to_string());
-        let file = fs::File::create(&tmp_path)?;
+        let (tmp_path, file) = self.create_tmp_file()?;
         Ok(CasWriter {
             store: Arc::clone(self),
             key,
@@ -949,11 +975,21 @@ impl CasStore {
             }
         }
 
-        if let Err(err) = fs::rename(tmp_path, final_path) {
+        let rename_res = match fs::rename(tmp_path, final_path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && tmp_path.is_file() => {
+                if let Some(parent) = final_path.parent() {
+                    fs::create_dir_all(parent).map_err(CasError::Io)?;
+                }
+                fs::rename(tmp_path, final_path).map_err(CasError::Io)
+            }
+            Err(err) => Err(CasError::Io(err)),
+        };
+        if let Err(err) = rename_res {
             if removed_stale {
                 evicted_digests.push(key.digest.clone());
             }
-            return Err(CasError::Io(err));
+            return Err(err);
         }
         let seq = inner.alloc_seq();
         inner.entries.insert(
@@ -3010,5 +3046,52 @@ mod tests {
                 expected_digest
             );
         }
+    }
+
+    #[test]
+    fn cas_store_self_heals_after_external_dir_deletion() {
+        let dir = TempDir::new().unwrap();
+        let cas_root = dir.path().join("cas");
+        let cas = CasStore::open(cas_root.clone(), CasKeyMode::DigestOnly, 1024 * 1024).unwrap();
+
+        let payload_a = b"self-heal put_bytes payload";
+        let digest_a = blake3::hash(payload_a).to_hex().to_string();
+        let payload_b = b"self-heal begin_write payload";
+        let digest_b = blake3::hash(payload_b).to_hex().to_string();
+        let payload_c = b"self-heal put_verified_file payload";
+        let digest_c = blake3::hash(payload_c).to_hex().to_string();
+
+        // Wipe entire CAS directory while CasStore is still open (simulating rm -rf ~/.cache/shardc).
+        fs::remove_dir_all(&cas_root).unwrap();
+        assert!(!cas_root.exists());
+
+        // 1. put_bytes_and_pin heals tmp/ and blobs/<ab>/<cd>/.
+        let (d_a, guard_a) = cas
+            .put_bytes_and_pin(Some(&digest_a), false, payload_a, Duration::ZERO)
+            .unwrap();
+        drop(guard_a);
+        assert_eq!(d_a, digest_a);
+        assert_eq!(cas.read_bytes(&CasBlobKey::new(&digest_a, false)).unwrap(), payload_a);
+
+        // 2. Delete tmp/ and blobs/ again, then test begin_write + commit_and_pin.
+        fs::remove_dir_all(&cas_root).unwrap();
+        let mut writer = cas.begin_write(digest_b.clone(), false).unwrap();
+        writer.write_chunk(payload_b).unwrap();
+        // Also delete blobs/ between begin_write and commit_and_pin to test rename healing.
+        let _ = fs::remove_dir_all(cas_root.join("blobs"));
+        let (written, guard_b) = writer.commit_and_pin(Duration::from_secs(60)).unwrap();
+        assert_eq!(written, payload_b.len() as u64);
+        assert_eq!(fs::read(guard_b.path().unwrap()).unwrap(), payload_b);
+        drop(guard_b);
+
+        // 3. Delete CAS root again, then test put_verified_file.
+        fs::remove_dir_all(&cas_root).unwrap();
+        let src = dir.path().join("verified_src.bin");
+        fs::write(&src, payload_c).unwrap();
+        let sz = cas
+            .put_verified_file(&digest_c, false, &src, Duration::ZERO)
+            .unwrap();
+        assert_eq!(sz, payload_c.len() as u64);
+        assert_eq!(cas.read_bytes(&CasBlobKey::new(&digest_c, false)).unwrap(), payload_c);
     }
 }
