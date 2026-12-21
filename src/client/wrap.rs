@@ -62,7 +62,7 @@ use crate::client::rewrite::{
     rewrite_stderr_with_rules,
 };
 use crate::client::trace::TraceSession;
-use crate::config::Config;
+use crate::config::{ClientConfig, Config, ThinLtoScope};
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::identity_service_client::IdentityServiceClient;
 #[cfg(unix)]
@@ -533,6 +533,225 @@ fn should_omit_output_blobs(
         return false;
     }
     !crate_matches_hydrate_list(crate_name, thin_target_hydrate_crates)
+}
+
+fn is_codegen_off_value(v: &str) -> bool {
+    matches!(v.to_ascii_lowercase().as_str(), "no" | "off" | "false" | "n")
+}
+
+/// Returns `(strip_this_opt, is_embed_bitcode_no)` for the value after `-C` / `--codegen`.
+fn classify_thinlto_codegen_opt(opt: &str) -> (bool, bool) {
+    let (raw_key, rhs) = match opt.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (opt, None),
+    };
+    let norm_key = raw_key.replace('_', "-");
+    match norm_key.as_str() {
+        "lto" => {
+            let strip = rhs.is_none_or(|v| !is_codegen_off_value(v));
+            (strip, false)
+        }
+        "linker-plugin-lto" => {
+            let strip = rhs.is_none_or(|v| !is_codegen_off_value(v));
+            (strip, false)
+        }
+        "embed-bitcode" => match rhs {
+            Some(v) if is_codegen_off_value(v) => (false, true),
+            _ => (true, false),
+        },
+        _ => (false, false),
+    }
+}
+
+fn parse_prefer_dynamic_opt(opt: &str) -> Option<bool> {
+    let (raw_key, rhs) = match opt.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (opt, None),
+    };
+    (raw_key.replace('_', "-") == "prefer-dynamic")
+        .then(|| rhs.is_none_or(|v| !is_codegen_off_value(v)))
+}
+
+/// Rewrites `rustc` arguments for `ThinLtoScope::Workspace` on third-party library crates.
+/// Returns `None` when no rewrite applies (scope is `Full`, standalone rustc without
+/// `CARGO_MANIFEST_DIR`, workspace crate, allowlisted crate, `@response` file present, `--test`,
+/// `-C prefer-dynamic` with `lib`, proc-macro, build script, or invocation emitting any linkable
+/// crate type such as `bin`/`cdylib`/`dylib`/`staticlib`/`sdylib`).
+pub(crate) fn rewrite_thinlto_scope_args(
+    args: &[String],
+    config: &ClientConfig,
+    manifest_dir: Option<&Path>,
+    client_env: &HashMap<String, String>,
+) -> Option<Vec<String>> {
+    if config.thinlto_scope != ThinLtoScope::Workspace {
+        return None;
+    }
+    if manifest_dir.is_none() || detect_is_workspace_crate(manifest_dir, client_env) {
+        return None;
+    }
+
+    let mut double_dash_idx: Option<usize> = None;
+    let mut crate_name: Option<&str> = None;
+    let mut crate_types: Vec<&str> = Vec::new();
+    let mut prefer_dynamic = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            double_dash_idx = Some(i);
+            break;
+        }
+        if arg.starts_with('@') || arg == "--test" {
+            return None;
+        }
+        if arg == "--crate-name" {
+            if let Some(val) = args.get(i + 1) {
+                if val == "--" {
+                    double_dash_idx = Some(i + 1);
+                    break;
+                }
+                crate_name = Some(val.as_str());
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(val) = arg.strip_prefix("--crate-name=") {
+            crate_name = Some(val);
+            i += 1;
+            continue;
+        }
+        if arg == "--crate-type" {
+            if let Some(val) = args.get(i + 1) {
+                if val == "--" {
+                    double_dash_idx = Some(i + 1);
+                    break;
+                }
+                crate_types.extend(val.split(','));
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(val) = arg.strip_prefix("--crate-type=") {
+            crate_types.extend(val.split(','));
+            i += 1;
+            continue;
+        }
+        if arg == "-C" || arg == "--codegen" {
+            if let Some(opt) = args.get(i + 1) {
+                if opt == "--" {
+                    double_dash_idx = Some(i + 1);
+                    break;
+                }
+                if let Some(val) = parse_prefer_dynamic_opt(opt) {
+                    prefer_dynamic = val;
+                }
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(opt) = arg
+            .strip_prefix("-C")
+            .filter(|s| !s.is_empty())
+            .or_else(|| arg.strip_prefix("--codegen="))
+        {
+            if let Some(val) = parse_prefer_dynamic_opt(opt) {
+                prefer_dynamic = val;
+            }
+            i += 1;
+            continue;
+        }
+        if is_known_two_arg_flag(arg) {
+            if args.get(i + 1).is_some_and(|v| v == "--") {
+                double_dash_idx = Some(i + 1);
+                break;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    if crate_types.is_empty() || crate_types.iter().any(|ct| !matches!(*ct, "lib" | "rlib")) {
+        return None;
+    }
+    if prefer_dynamic && crate_types.contains(&"lib") {
+        return None;
+    }
+    if crate_name.is_some_and(|n| n.starts_with("build_script_")) {
+        return None;
+    }
+    if crate_matches_hydrate_list(crate_name, &config.thinlto_crates) {
+        return None;
+    }
+
+    let scan_end = double_dash_idx.unwrap_or(args.len());
+    let mut rewritten = Vec::with_capacity(args.len() + 2);
+    let mut stripped_any = false;
+    let mut already_has_embed_bitcode_no = false;
+    let mut j = 0;
+    while j < scan_end {
+        let arg = args[j].as_str();
+        if arg == "-C" || arg == "--codegen" {
+            if j + 1 < scan_end {
+                let opt = args[j + 1].as_str();
+                let (strip, is_eb_no) = classify_thinlto_codegen_opt(opt);
+                if strip {
+                    stripped_any = true;
+                } else {
+                    rewritten.push(args[j].clone());
+                    rewritten.push(args[j + 1].clone());
+                    already_has_embed_bitcode_no |= is_eb_no;
+                }
+                j += 2;
+                continue;
+            }
+            rewritten.push(args[j].clone());
+            j += 1;
+            continue;
+        }
+        if let Some(opt) = arg
+            .strip_prefix("-C")
+            .filter(|s| !s.is_empty())
+            .or_else(|| arg.strip_prefix("--codegen="))
+        {
+            let (strip, is_eb_no) = classify_thinlto_codegen_opt(opt);
+            if strip {
+                stripped_any = true;
+            } else {
+                rewritten.push(args[j].clone());
+                already_has_embed_bitcode_no |= is_eb_no;
+            }
+            j += 1;
+            continue;
+        }
+        if is_known_two_arg_flag(arg) {
+            rewritten.push(args[j].clone());
+            if j + 1 < scan_end {
+                rewritten.push(args[j + 1].clone());
+                j += 2;
+            } else {
+                j += 1;
+            }
+            continue;
+        }
+        rewritten.push(args[j].clone());
+        j += 1;
+    }
+
+    if !already_has_embed_bitcode_no {
+        rewritten.push("-C".to_string());
+        rewritten.push("embed-bitcode=no".to_string());
+    }
+    if let Some(dd_idx) = double_dash_idx {
+        rewritten.extend_from_slice(&args[dd_idx..]);
+    }
+    if !stripped_any && already_has_embed_bitcode_no {
+        return None;
+    }
+    Some(rewritten)
 }
 
 /// Returns whether a daemon-executed remote-linked binary should emit a lazy
@@ -1524,6 +1743,17 @@ async fn run_wrap_traced(
     let manifest_dir = manifest_dir_norm.as_deref();
     let out_dir_env = out_dir_env_norm.as_deref();
     let cargo_target_dir_env = cargo_target_dir_norm.as_deref();
+
+    let scoped_args: Cow<'_, [String]> = match rewrite_thinlto_scope_args(
+        args,
+        &config.client,
+        manifest_dir,
+        client_env,
+    ) {
+        Some(rewritten) => Cow::Owned(rewritten),
+        None => Cow::Borrowed(args),
+    };
+    let args: &[String] = &scoped_args;
 
     let thin_target_enabled = config.resolved_thin_target(false);
 
@@ -20184,5 +20414,271 @@ exit 0
         let _ = shutdown_tx.send(());
         let _ = daemon_task.await;
         server_task.abort();
+    }
+
+    #[test]
+    fn rewrite_thinlto_scope_strips_all_codegen_forms_and_inserts_before_double_dash() {
+        let tmp = TempDir::new().unwrap();
+        let cargo_home = tmp.path().join("cargo-home");
+        let reg_manifest = cargo_home.join("registry/src/index.crates.io-123/foo-1.0.0");
+        let mut env = HashMap::new();
+        env.insert(
+            "CARGO_HOME".to_string(),
+            cargo_home.to_string_lossy().into_owned(),
+        );
+
+        let mut cfg = ClientConfig::default();
+        cfg.thinlto_scope = ThinLtoScope::Workspace;
+
+        let args = vec_args(&[
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib",
+            "-C",
+            "linker-plugin-lto",
+            "-Clto=thin",
+            "--codegen",
+            "embed_bitcode=yes",
+            "--codegen=linker_plugin_lto=true",
+            "-C",
+            "opt-level=3",
+            "--",
+            "src/lib.rs",
+        ]);
+        let rewritten =
+            rewrite_thinlto_scope_args(&args, &cfg, Some(&reg_manifest), &env).unwrap();
+        assert_eq!(
+            rewritten,
+            vec_args(&[
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=3",
+                "-C",
+                "embed-bitcode=no",
+                "--",
+                "src/lib.rs",
+            ])
+        );
+    }
+
+    #[test]
+    fn rewrite_thinlto_scope_preserves_existing_embed_bitcode_no_without_duplicating() {
+        let tmp = TempDir::new().unwrap();
+        let cargo_home = tmp.path().join("cargo-home");
+        let reg_manifest = cargo_home.join("registry/src/index.crates.io-123/bar-1.0.0");
+        let mut env = HashMap::new();
+        env.insert(
+            "CARGO_HOME".to_string(),
+            cargo_home.to_string_lossy().into_owned(),
+        );
+
+        let mut cfg = ClientConfig::default();
+        cfg.thinlto_scope = ThinLtoScope::Workspace;
+
+        let args = vec_args(&[
+            "--crate-name=bar",
+            "--crate-type=rlib",
+            "-C",
+            "embed-bitcode=no",
+            "-C",
+            "lto=off",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_thinlto_scope_args(&args, &cfg, Some(&reg_manifest), &env),
+            None
+        );
+
+        // If an LTO flag IS also present alongside `-C embed-bitcode=no`, strip LTO without
+        // duplicating `-C embed-bitcode=no`.
+        let mixed = vec_args(&[
+            "--crate-name=bar",
+            "--crate-type=rlib",
+            "-C",
+            "lto=thin",
+            "--codegen=embed-bitcode=no",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_thinlto_scope_args(&mixed, &cfg, Some(&reg_manifest), &env),
+            Some(vec_args(&[
+                "--crate-name=bar",
+                "--crate-type=rlib",
+                "--codegen=embed-bitcode=no",
+                "src/lib.rs",
+            ]))
+        );
+    }
+
+    #[test]
+    fn rewrite_thinlto_scope_keeps_workspace_standalone_allowlisted_rsp_test_and_linkable() {
+        let tmp = TempDir::new().unwrap();
+        let cargo_home = tmp.path().join("cargo-home");
+        let reg_manifest = cargo_home.join("registry/src/index.crates.io-123/arrow-arith-54.0.0");
+        let ws_manifest = tmp.path().join("workspace/crates/my_crate");
+        let sibling_manifest = tmp.path().join("workspace/crates/../other");
+        let mut env = HashMap::new();
+        env.insert(
+            "CARGO_HOME".to_string(),
+            cargo_home.to_string_lossy().into_owned(),
+        );
+
+        let mut cfg = ClientConfig::default();
+        cfg.thinlto_scope = ThinLtoScope::Workspace;
+        cfg.thinlto_crates = vec!["arrow-arith".to_string()];
+
+        let base_lib = vec_args(&[
+            "--crate-name",
+            "some_dep",
+            "--crate-type",
+            "lib",
+            "-C",
+            "lto=thin",
+            "src/lib.rs",
+        ]);
+
+        // (a) Standalone rustc without CARGO_MANIFEST_DIR
+        assert_eq!(
+            rewrite_thinlto_scope_args(&base_lib, &cfg, None, &env),
+            None
+        );
+
+        // (b) Workspace crate and sibling `path = "../other"`
+        assert_eq!(
+            rewrite_thinlto_scope_args(&base_lib, &cfg, Some(&ws_manifest), &env),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(&base_lib, &cfg, Some(&sibling_manifest), &env),
+            None
+        );
+
+        // (c) Allowlisted crate (un-normalized `arrow-arith` matches `--crate-name arrow_arith`)
+        let allowlisted = vec_args(&[
+            "--crate-name",
+            "arrow_arith",
+            "--crate-type",
+            "lib",
+            "-C",
+            "lto=thin",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_thinlto_scope_args(&allowlisted, &cfg, Some(&reg_manifest), &env),
+            None
+        );
+
+        // (d) @args.rsp
+        let rsp = vec_args(&[
+            "--crate-name",
+            "some_dep",
+            "--crate-type",
+            "lib",
+            "@args.rsp",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_thinlto_scope_args(&rsp, &cfg, Some(&reg_manifest), &env),
+            None
+        );
+
+        // (e) --test
+        let test_args = vec_args(&[
+            "--crate-name",
+            "some_dep",
+            "--crate-type",
+            "lib",
+            "--test",
+            "-C",
+            "lto=thin",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_thinlto_scope_args(&test_args, &cfg, Some(&reg_manifest), &env),
+            None
+        );
+
+        // (f) -C prefer-dynamic with --crate-type lib (kept), vs rlib (rewritten), vs prefer-dynamic=no (rewritten)
+        let prefer_dyn_lib = vec_args(&[
+            "--crate-name",
+            "some_dep",
+            "--crate-type",
+            "lib",
+            "-C",
+            "prefer-dynamic",
+            "-C",
+            "lto=thin",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_thinlto_scope_args(&prefer_dyn_lib, &cfg, Some(&reg_manifest), &env),
+            None
+        );
+        let prefer_dyn_rlib = vec_args(&[
+            "--crate-name",
+            "some_dep",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "prefer-dynamic",
+            "-C",
+            "lto=thin",
+            "src/lib.rs",
+        ]);
+        assert!(
+            rewrite_thinlto_scope_args(&prefer_dyn_rlib, &cfg, Some(&reg_manifest), &env).is_some()
+        );
+        let prefer_dyn_no = vec_args(&[
+            "--crate-name",
+            "some_dep",
+            "--crate-type",
+            "lib",
+            "-C",
+            "prefer-dynamic",
+            "--codegen=prefer_dynamic=no",
+            "-C",
+            "lto=thin",
+            "src/lib.rs",
+        ]);
+        assert!(
+            rewrite_thinlto_scope_args(&prefer_dyn_no, &cfg, Some(&reg_manifest), &env).is_some()
+        );
+
+        // (g) proc-macro, bin, rlib+cdylib, build_script_custom, and ThinLtoScope::Full
+        for extra in [
+            vec_args(&["--crate-name", "pm", "--crate-type", "proc-macro", "src/lib.rs"]),
+            vec_args(&["--crate-name", "app", "--crate-type", "bin", "src/main.rs"]),
+            vec_args(&[
+                "--crate-name",
+                "combo",
+                "--crate-type",
+                "rlib,cdylib",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "build_script_custom",
+                "--crate-type",
+                "lib",
+                "build.rs",
+            ]),
+        ] {
+            assert_eq!(
+                rewrite_thinlto_scope_args(&extra, &cfg, Some(&reg_manifest), &env),
+                None,
+                "expected None for {extra:?}"
+            );
+        }
+
+        let mut full_cfg = cfg.clone();
+        full_cfg.thinlto_scope = ThinLtoScope::Full;
+        assert_eq!(
+            rewrite_thinlto_scope_args(&base_lib, &full_cfg, Some(&reg_manifest), &env),
+            None
+        );
     }
 }
