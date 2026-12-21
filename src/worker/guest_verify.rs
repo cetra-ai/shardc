@@ -1029,6 +1029,8 @@ impl HostOutputBlobReceiver {
                 let mut saw_valid_pe_image = false;
                 let mut saw_dsym_dwarf = false;
                 let mut elf_glibc_tracker = ElfGlibcTracker::default();
+                let mut output_delta_tags: HashMap<String, (bool, String)> =
+                    HashMap::with_capacity(done.outputs.len());
 
                 for output in &done.outputs {
                     let rel_path = &output.rel_path;
@@ -1077,6 +1079,7 @@ impl HostOutputBlobReceiver {
                         }
                     }
 
+                    let mut is_linked_binary = false;
                     if let Some(early_outcome) = inspect_output_binary_and_leaks(
                         rel_path,
                         blob,
@@ -1091,6 +1094,7 @@ impl HostOutputBlobReceiver {
                         &mut saw_valid_macho_exe,
                         &mut saw_valid_pe_image,
                         &mut elf_glibc_tracker,
+                        &mut is_linked_binary,
                     )? {
                         return Ok(VerifiedRustcOutputs {
                             outcome: early_outcome,
@@ -1098,6 +1102,15 @@ impl HostOutputBlobReceiver {
                             _staging_guard: None,
                         });
                     }
+                    output_delta_tags
+                        .entry(output.digest.clone())
+                        .and_modify(|(existing_linked, existing_rel)| {
+                            if !*existing_linked && is_linked_binary {
+                                *existing_linked = true;
+                                *existing_rel = rel_path.clone();
+                            }
+                        })
+                        .or_insert_with(|| (is_linked_binary, rel_path.clone()));
                 }
 
                 if is_darwin_sysroot && !saw_valid_macho_exe {
@@ -1163,15 +1176,22 @@ impl HostOutputBlobReceiver {
                                 blobs_to_upload.push(OutputUploadEntry {
                                     digest: output.digest.clone(),
                                     is_executable: blob.is_executable,
+                                    is_linked_binary: false,
+                                    rel_path: String::new(),
                                     payload: OutputUploadPayload::Bytes(data),
                                 });
                             }
                         }
                         ReceivedBlobPayload::File { path, size_bytes } => {
                             needs_staging_guard = true;
+                            let (is_linked_binary, rel_path) = output_delta_tags
+                                .remove(&output.digest)
+                                .unwrap_or((false, output.rel_path.clone()));
                             blobs_to_upload.push(OutputUploadEntry {
                                 digest: output.digest.clone(),
                                 is_executable: blob.is_executable,
+                                is_linked_binary,
+                                rel_path,
                                 payload: OutputUploadPayload::File { path, size_bytes },
                             });
                         }
@@ -1361,7 +1381,9 @@ fn inspect_output_binary_and_leaks(
     saw_valid_macho_exe: &mut bool,
     saw_valid_pe_image: &mut bool,
     elf_glibc_tracker: &mut ElfGlibcTracker,
+    is_linked_binary_out: &mut bool,
 ) -> Result<Option<ExecutionOutcome>, GuestProtocolViolation> {
+    *is_linked_binary_out = false;
     let check_elf = !is_darwin_sysroot
         && !is_msvc_sysroot
         && matches!(
@@ -1424,9 +1446,12 @@ fn inspect_output_binary_and_leaks(
             }
         }
         ReceivedBlobPayload::File { path, size_bytes } => {
+            let check_linked_binary_file = spec.link_mode != LinkMode::None
+                && !crate::worker::executor::is_excluded_delta_artifact_path(rel_path);
             if !is_macho_exe_candidate
                 && !is_pe_image_candidate
                 && !check_elf
+                && !check_linked_binary_file
                 && !should_scan_leak
             {
                 return Ok(None);
@@ -1438,6 +1463,9 @@ fn inspect_output_binary_and_leaks(
                 ))
             })?;
 
+            let mut this_is_valid_macho_exe = false;
+            let mut this_is_valid_pe_image = false;
+            let mut this_is_elf_linked_image = false;
             if is_macho_exe_candidate {
                 let mut header = [0u8; MACHO_HEADER_64_BYTES];
                 let mut read = 0usize;
@@ -1463,6 +1491,7 @@ fn inspect_output_binary_and_leaks(
                     }));
                 }
                 *saw_valid_macho_exe = true;
+                this_is_valid_macho_exe = true;
             } else if is_pe_image_candidate {
                 if let Err(reason) = validate_pe32plus_amd64_image_file(&file, *size_bytes) {
                     return Ok(Some(ExecutionOutcome::LinkFallback {
@@ -1471,12 +1500,21 @@ fn inspect_output_binary_and_leaks(
                     }));
                 }
                 *saw_valid_pe_image = true;
-            } else if check_elf {
-                match inspect_opened_elf(&file, rel_path, path, spec.enforce_os_dt_needed) {
-                    Ok(tracker) => elf_glibc_tracker.merge(tracker),
-                    Err(outcome) => return Ok(Some(outcome)),
+                this_is_valid_pe_image = true;
+            } else {
+                if check_elf {
+                    match inspect_opened_elf(&file, rel_path, path, spec.enforce_os_dt_needed) {
+                        Ok(tracker) => elf_glibc_tracker.merge(tracker),
+                        Err(outcome) => return Ok(Some(outcome)),
+                    }
+                }
+                if !is_darwin_sysroot && !is_msvc_sysroot && check_linked_binary_file {
+                    this_is_elf_linked_image =
+                        crate::elf::is_elf_linked_image_from_file(&file).unwrap_or(false);
                 }
             }
+            *is_linked_binary_out = check_linked_binary_file
+                && (this_is_valid_macho_exe || this_is_valid_pe_image || this_is_elf_linked_image);
 
             if should_scan_leak {
                 path_leaks.merge(scan_file_for_canonical_path_leaks(
@@ -3522,5 +3560,90 @@ mod tests {
             }
             other => panic!("expected Completed (not LinkFallback) for large GLIBC_PRIVATE ELF, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn finish_and_verify_rustc_tags_linked_binary_outputs() {
+        let staging_dir = tempfile::tempdir().unwrap();
+        let spec = HostRustcVerifySpec {
+            link_mode: LinkMode::SelfContained,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            guest_glibc: None,
+            client_sysroot_glibc: None,
+            expects_darwin_dsym: false,
+            enforce_os_dt_needed: false,
+        };
+
+        let make_elf = |e_type: u16, fill: u8| -> Vec<u8> {
+            let mut buf = vec![fill; MAX_INLINE_OUTPUT_FILE_BYTES + 4096];
+            buf[0..4].copy_from_slice(b"\x7fELF");
+            buf[4] = 2; // ELFCLASS64
+            buf[5] = 1; // ELFDATA2LSB
+            buf[16..18].copy_from_slice(&e_type.to_le_bytes());
+            buf
+        };
+
+        let exec_bytes = make_elf(2, 0x11);
+        let dyn_bytes = make_elf(3, 0x22);
+        let rel_obj_bytes = make_elf(1, 0x33);
+        let dwp_bytes = make_elf(1, 0x44);
+        let mut rlib_bytes = vec![0x55u8; MAX_INLINE_OUTPUT_FILE_BYTES + 4096];
+        rlib_bytes[0..8].copy_from_slice(b"!<arch>\n");
+
+        let mut r = HostOutputBlobReceiver::new(Some(staging_dir.path().to_path_buf()));
+        let mut outputs = Vec::new();
+        for (rel_path, bytes, is_exec) in [
+            ("deps/app_bin", &exec_bytes, true),
+            ("deps/libfoo.so", &dyn_bytes, true),
+            ("deps/foo.o", &rel_obj_bytes, false),
+            ("deps/app_bin.dwp", &dwp_bytes, false),
+            ("deps/libfoo.rlib", &rlib_bytes, false),
+        ] {
+            let digest = blake3::hash(bytes).to_hex().to_string();
+            r.begin_blob(digest.clone(), is_exec, bytes.len() as u64)
+                .unwrap();
+            for chunk in bytes.chunks(DEFAULT_GUEST_BLOB_CHUNK_BYTES) {
+                let is_last = std::ptr::eq(
+                    chunk.as_ptr().wrapping_add(chunk.len()),
+                    bytes.as_ptr().wrapping_add(bytes.len()),
+                );
+                r.push_chunk(chunk, is_last).unwrap();
+            }
+            outputs.push(OutputFile {
+                rel_path: rel_path.to_string(),
+                digest,
+                size_bytes: bytes.len() as u64,
+                is_executable: is_exec,
+            });
+        }
+
+        let verified = r
+            .finish_and_verify_rustc(
+                RustcJobDone {
+                    outcome_kind: RustcOutcomeKind::Completed as i32,
+                    exit_code: 0,
+                    outputs,
+                    error_or_fallback_reason: String::new(),
+                    missing_native_libs: Vec::new(),
+                    duration_ms: 5,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
+                },
+                &spec,
+            )
+            .unwrap();
+        assert!(matches!(verified.outcome, ExecutionOutcome::Completed { .. }));
+        assert_eq!(verified.blobs_to_upload.len(), 5);
+
+        let by_rel: HashMap<&str, &OutputUploadEntry> = verified
+            .blobs_to_upload
+            .iter()
+            .map(|e| (e.rel_path.as_str(), e))
+            .collect();
+        assert!(by_rel["deps/app_bin"].is_linked_binary);
+        assert!(by_rel["deps/libfoo.so"].is_linked_binary);
+        assert!(!by_rel["deps/foo.o"].is_linked_binary);
+        assert!(!by_rel["deps/app_bin.dwp"].is_linked_binary);
+        assert!(!by_rel["deps/libfoo.rlib"].is_linked_binary);
     }
 }
