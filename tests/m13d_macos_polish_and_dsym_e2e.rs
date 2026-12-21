@@ -936,6 +936,7 @@ fn darwin_execute_request(
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -2062,6 +2063,7 @@ async fn m13d_prewarmer_darwin_target_demand_queue_e2e() {
                 supports_darwin_llvm_ar: false,
                 max_job_memory_bytes: 0,
                 dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             })),
         })
         .await
@@ -2178,6 +2180,7 @@ async fn m13d_prewarmer_darwin_target_demand_queue_e2e() {
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -2230,6 +2233,7 @@ async fn m13d_prewarmer_darwin_target_demand_queue_e2e() {
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await

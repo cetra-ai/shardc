@@ -815,6 +815,7 @@ async fn m15a_worker_oom_sandbox_and_cancelled_job_classification() {
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await

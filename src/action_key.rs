@@ -1909,6 +1909,7 @@ mod tests {
             rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
+            delta_base_digest: String::new(),
         }
     }
 
@@ -4577,5 +4578,59 @@ mod tests {
             "-Z",
             "embed-metadata=no"
         ])));
+    }
+
+    #[test]
+    fn compute_action_key_ignores_delta_base_digest() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // 1. compute_action_key on a linked binary request ignores delta_base_digest.
+        let mut req_bin = sample_request();
+        req_bin.normalized_args = s(&[
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "bin",
+            "/__shardc__/src/main.rs",
+        ]);
+        let k_empty = compute_action_key(&req_bin);
+        let mut req_bin_with_base = req_bin.clone();
+        req_bin_with_base.delta_base_digest = "b".repeat(64);
+        assert_eq!(k_empty, compute_action_key(&req_bin_with_base));
+
+        // 2. compute_sharded_action_key on an eligible nightly rlib ignores delta_base_digest.
+        let mut req_cgu = sample_request();
+        req_cgu.rustc_release = "1.101.0-nightly".to_string();
+        req_cgu.allow_cgu_sharding = true;
+        req_cgu.normalized_args = s(&["--crate-type", "rlib", "-O", "/__shardc__/src/lib.rs"]);
+        let k_cgu = compute_sharded_action_key(&req_cgu).expect("cgu sharding eligible");
+        let mut req_cgu_with_base = req_cgu.clone();
+        req_cgu_with_base.delta_base_digest = "c".repeat(64);
+        assert_eq!(
+            Some(k_cgu),
+            compute_sharded_action_key(&req_cgu_with_base)
+        );
+
+        // 3. compute_bitcode_sharded_action_key on an eligible thin-target bin ignores delta_base_digest.
+        let mut req_bc = sample_request();
+        req_bc.rustc_release = "1.101.0-nightly".to_string();
+        req_bc.allow_cgu_sharding = true;
+        req_bc.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        req_bc.normalized_args = s(&[
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "bin",
+            "-C",
+            "opt-level=2",
+            "/__shardc__/src/main.rs",
+        ]);
+        let k_bc = compute_bitcode_sharded_action_key(&req_bc).expect("bitcode sharding eligible");
+        let mut req_bc_with_base = req_bc.clone();
+        req_bc_with_base.delta_base_digest = "d".repeat(64);
+        assert_eq!(
+            Some(k_bc),
+            compute_bitcode_sharded_action_key(&req_bc_with_base)
+        );
     }
 }

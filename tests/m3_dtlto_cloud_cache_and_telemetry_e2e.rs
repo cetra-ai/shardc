@@ -498,6 +498,7 @@ async fn finish_parent_job(
                     fallback_reason: String::new(),
                 }),
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await

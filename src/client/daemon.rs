@@ -20552,6 +20552,7 @@ esac
                                 inline_outputs: Vec::new(),
                                 dtlto_telemetry: None,
                                 dtlto_fallback: false,
+                                binary_delta: None,
                             })),
                         })
                         .await
@@ -20620,6 +20621,7 @@ esac
             rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
+            delta_base_digest: String::new(),
         };
 
         // Run 1: dep_digest is unknown -> inlined and marked known on completion.
@@ -20803,6 +20805,7 @@ esac
                 supports_darwin_llvm_ar: false,
                 sandbox_mode: String::new(),
                 dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             }],
             cluster_cores: 16,
             total_active_jobs: 0,
@@ -20856,6 +20859,7 @@ esac
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         });
         let snap2 = ClusterHostSnapshot::from_status(&with_unprobed);
         assert!(snap2.matches("aarch64-apple-darwin"));
@@ -20962,6 +20966,7 @@ esac
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
                 WorkerSummary {
                     worker_id: "x86".to_string(),
@@ -20991,6 +20996,7 @@ esac
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
             ],
             cluster_cores: 16,
@@ -21129,6 +21135,7 @@ esac
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         };
 
         let status_both = ClusterStatus {
@@ -21289,6 +21296,7 @@ esac
                         direct_blob_hints: Vec::new(),
                         matched_action_key: None,
                         dtlto_telemetry: None,
+                        binary_delta: None,
                     }))
                     .await;
                 if let Some(gate) = complete_gate
@@ -21318,6 +21326,7 @@ esac
                         direct_blob_hints: Vec::new(),
                         matched_action_key: None,
                         dtlto_telemetry: None,
+                        binary_delta: None,
                     }))
                     .await;
             });
@@ -21606,6 +21615,7 @@ esac
             rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
+            delta_base_digest: String::new(),
         }
     }
 
@@ -23423,6 +23433,7 @@ esac
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                 });
@@ -23573,6 +23584,7 @@ esac
                         supports_darwin_llvm_ar: false,
                         sandbox_mode: String::new(),
                         dtlto_clang_backends: Vec::new(),
+                        supports_binary_delta: false,
                     }],
                     cluster_cores: 8,
                     total_active_jobs: 0,
@@ -24030,6 +24042,7 @@ esac
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                 });
@@ -24466,6 +24479,7 @@ esac
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                     let _ = tx
@@ -24493,6 +24507,7 @@ esac
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                 });
@@ -25426,6 +25441,7 @@ esac
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                 });
@@ -25852,6 +25868,7 @@ esac
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                 });
@@ -26104,6 +26121,7 @@ esac
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                 });
@@ -26278,6 +26296,7 @@ esac
                         supports_darwin_llvm_ar: false,
                         sandbox_mode: String::new(),
                         dtlto_clang_backends: Vec::new(),
+                        supports_binary_delta: false,
                     }],
                     cluster_cores: 8,
                     total_active_jobs: 0,
@@ -26422,6 +26441,7 @@ esac
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                 });
@@ -26797,6 +26817,7 @@ esac
                 supports_darwin_llvm_ar: false,
                 sandbox_mode: String::new(),
                 dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             }],
             cluster_cores: 8,
             total_active_jobs: 0,
@@ -26877,6 +26898,7 @@ esac
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
                 WorkerSummary {
                     worker_id: "w-native-new".to_string(),
@@ -26906,6 +26928,7 @@ esac
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
                 WorkerSummary {
                     worker_id: "w-native-mid-lld".to_string(),
@@ -26935,6 +26958,7 @@ esac
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
             ],
             cluster_cores: 20,
@@ -27228,6 +27252,7 @@ esac
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         };
 
         let no_clippy_status = ClusterStatus {
@@ -27308,6 +27333,7 @@ esac
             rustdoc_merge_mode: RustdocMergeMode::RustdocMergeDefault as i32,
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
+            delta_base_digest: String::new(),
         };
         assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(4.0));
         req.driver_kind = DriverKind::Clippy as i32;
@@ -27371,6 +27397,7 @@ esac
                 supports_darwin_llvm_ar: false,
                 sandbox_mode: String::new(),
                 dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             }
         };
 
@@ -27450,6 +27477,7 @@ esac
             rustdoc_merge_mode: RustdocMergeMode::RustdocMergeDefault as i32,
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
+            delta_base_digest: String::new(),
         };
         assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(4.0));
         req.driver_kind = DriverKind::RustdocTest as i32;
@@ -27521,6 +27549,7 @@ esac
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
             dtlto_clang_backends,
+            supports_binary_delta: false,
         };
 
         let base_status = ClusterStatus {
@@ -27692,6 +27721,7 @@ esac
             rustdoc_merge_mode: RustdocMergeMode::RustdocMergeDefault as i32,
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
+            delta_base_digest: String::new(),
         };
         assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(6.0));
         req.normalized_args = vec!["-C".to_string(), "linker-plugin-lto".to_string()];
@@ -27758,6 +27788,7 @@ esac
             supports_darwin_llvm_ar: false,
             sandbox_mode: sandbox_mode.to_string(),
             dtlto_clang_backends,
+            supports_binary_delta: false,
         };
 
         let base_status = ClusterStatus {
@@ -28065,6 +28096,7 @@ esac
             supports_darwin_llvm_ar: false,
             sandbox_mode: sandbox_mode.to_string(),
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         };
 
         let status = ClusterStatus {
@@ -28130,6 +28162,7 @@ esac
             rustdoc_merge_mode: RustdocMergeMode::RustdocMergeDefault as i32,
             real_ws_manifest_root: String::new(),
             thinlto_mode: ThinLtoMode::TransparentDtlto as i32,
+            delta_base_digest: String::new(),
         };
 
         assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(3.5));
@@ -29451,6 +29484,7 @@ esac
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                 });
@@ -29830,6 +29864,7 @@ esac
                         supports_darwin_llvm_ar: false,
                         sandbox_mode: String::new(),
                         dtlto_clang_backends: Vec::new(),
+                        supports_binary_delta: false,
                     }],
                     cluster_cores: 16,
                     total_active_jobs: 0,
@@ -30129,6 +30164,7 @@ esac
                         supports_darwin_llvm_ar: false,
                         sandbox_mode: String::new(),
                         dtlto_clang_backends: Vec::new(),
+                        supports_binary_delta: false,
                     }],
                     cluster_cores: 16,
                     total_active_jobs: 0,
@@ -30441,6 +30477,7 @@ esac
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 };
                 Ok(tonic::Response::new(ClusterStatus {
                     workers: vec![
@@ -31064,6 +31101,7 @@ esac
                                     direct_blob_hints: Vec::new(),
                                     matched_action_key: None,
                                     dtlto_telemetry: None,
+                                    binary_delta: None,
                                 }))
                                 .await;
                             let _ = tx
@@ -31078,6 +31116,7 @@ esac
                                     direct_blob_hints: Vec::new(),
                                     matched_action_key: None,
                                     dtlto_telemetry: None,
+                                    binary_delta: None,
                                 }))
                                 .await;
                         }
@@ -31094,6 +31133,7 @@ esac
                                     direct_blob_hints: Vec::new(),
                                     matched_action_key: None,
                                     dtlto_telemetry: None,
+                                    binary_delta: None,
                                 }))
                                 .await;
                         }
@@ -32309,6 +32349,7 @@ esac
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                 });
@@ -33104,6 +33145,7 @@ esac
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                     let _ = tx
@@ -33118,6 +33160,7 @@ esac
                             direct_blob_hints: hints,
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                 });
@@ -33600,6 +33643,7 @@ esac
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                 });
@@ -34137,6 +34181,7 @@ esac
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                     let _ = tx
@@ -34151,6 +34196,7 @@ esac
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                 });
@@ -37256,6 +37302,7 @@ esac
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         };
 
         let no_mount_status = ClusterStatus {
@@ -37351,6 +37398,7 @@ esac
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         };
 
         let no_mount_status = ClusterStatus {
@@ -37446,6 +37494,7 @@ esac
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         };
 
         let no_ws_status = ClusterStatus {
@@ -37543,6 +37592,7 @@ esac
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 }
             };
 
@@ -37651,6 +37701,7 @@ esac
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 }
             };
 
@@ -37766,6 +37817,7 @@ esac
                 supports_darwin_llvm_ar: false,
                 sandbox_mode: String::new(),
                 dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             }
         };
 
@@ -37884,6 +37936,7 @@ esac
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 }
             };
 
@@ -38163,6 +38216,7 @@ esac
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 }
             };
 
@@ -38466,6 +38520,7 @@ esac
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 };
                 Ok(tonic::Response::new(ClusterStatus {
                     workers: vec![
@@ -40799,6 +40854,7 @@ esac
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                 });
@@ -41377,6 +41433,7 @@ esac
                                     direct_blob_hints: Vec::new(),
                                     matched_action_key: None,
                                     dtlto_telemetry: None,
+                                    binary_delta: None,
                                 }))
                                 .await;
                         }
@@ -41395,6 +41452,7 @@ esac
                                     direct_blob_hints: Vec::new(),
                                     matched_action_key: None,
                                     dtlto_telemetry: None,
+                                    binary_delta: None,
                                 }))
                                 .await;
                             let _ = tx
@@ -41409,6 +41467,7 @@ esac
                                     direct_blob_hints: Vec::new(),
                                     matched_action_key: None,
                                     dtlto_telemetry: None,
+                                    binary_delta: None,
                                 }))
                                 .await;
                         }
@@ -41427,6 +41486,7 @@ esac
                                     direct_blob_hints: Vec::new(),
                                     matched_action_key: None,
                                     dtlto_telemetry: None,
+                                    binary_delta: None,
                                 }))
                                 .await;
                         }
@@ -42050,6 +42110,7 @@ esac
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                     if let Some((entered, release)) = step.gate {
@@ -42068,6 +42129,7 @@ esac
                             direct_blob_hints: Vec::new(),
                             matched_action_key: step.matched_action_key,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                 });
@@ -44404,6 +44466,7 @@ esac
                 supports_darwin_llvm_ar: false,
                 sandbox_mode: String::new(),
                 dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             }
         };
 

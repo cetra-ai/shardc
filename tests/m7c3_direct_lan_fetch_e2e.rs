@@ -1064,6 +1064,7 @@ fn make_rlib_execute_request(
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -1722,6 +1723,7 @@ async fn m7c3_e2e_ssrf_invalid_advertise_url_rejected_across_layers() {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await

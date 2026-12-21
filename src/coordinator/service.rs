@@ -1025,6 +1025,7 @@ async fn send_execute_event_with_blobs(
         direct_blob_hints: Vec::new(),
         matched_action_key: None,
         dtlto_telemetry: None,
+        binary_delta: None,
     }))
     .await
     .is_ok()
@@ -1053,6 +1054,7 @@ async fn send_completed_event(
         direct_blob_hints,
         matched_action_key,
         dtlto_telemetry,
+        binary_delta: None,
     }))
     .await
     .is_ok()
@@ -1075,6 +1077,7 @@ async fn send_accepted_event(
         direct_blob_hints: Vec::new(),
         matched_action_key: None,
         dtlto_telemetry: None,
+        binary_delta: None,
     }))
     .await
     .is_ok()
@@ -10398,6 +10401,14 @@ impl WorkerService for WorkerServiceImpl {
 
         Ok(Response::new(ReceiverStream::new(rx)))
     }
+    async fn request_binary_delta_upload_url(
+        &self,
+        _request: Request<crate::proto::RequestBinaryDeltaUploadUrlRequest>,
+    ) -> Result<Response<crate::proto::RequestBinaryDeltaUploadUrlResponse>, Status> {
+        Err(Status::unimplemented(
+            "binary delta upload url not yet wired",
+        ))
+    }
 }
 
 #[tonic::async_trait]
@@ -12584,6 +12595,7 @@ mod tests {
             rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
+            delta_base_digest: String::new(),
         }
     }
 
@@ -13042,6 +13054,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -13245,6 +13258,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -13556,6 +13570,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -14095,6 +14110,7 @@ mod tests {
                 inline_outputs: vec![encode_inline_blob(out_digest.clone(), out_bytes.clone())],
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -14261,6 +14277,7 @@ mod tests {
                 )],
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -14440,6 +14457,7 @@ mod tests {
                 ],
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -14667,6 +14685,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -17434,6 +17453,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -17526,6 +17546,7 @@ mod tests {
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -17898,6 +17919,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -17973,6 +17995,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -19242,6 +19265,7 @@ mod tests {
                     duration_ms: 42,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -19469,6 +19493,7 @@ mod tests {
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -19911,6 +19936,7 @@ mod tests {
                     duration_ms: 25,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -20148,6 +20174,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -20211,6 +20238,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -20299,6 +20327,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -20380,6 +20409,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -20667,6 +20697,7 @@ mod tests {
                 duration_ms: 10,
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -20700,6 +20731,7 @@ mod tests {
                 duration_ms: 20,
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -20792,6 +20824,7 @@ mod tests {
                 duration_ms: 15,
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -20904,6 +20937,7 @@ mod tests {
                     duration_ms: 20,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -20952,6 +20986,7 @@ mod tests {
                     duration_ms: 30,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -22081,6 +22116,7 @@ mod tests {
                 supports_darwin_llvm_ar: false,
                 max_job_memory_bytes: 0,
                 dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             })),
         })
         .await
@@ -22826,6 +22862,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 })),
             })
             .await
@@ -22956,6 +22993,7 @@ mod tests {
                     duration_ms: 10,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -23034,6 +23072,7 @@ mod tests {
                     duration_ms: 10,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -23117,6 +23156,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 })),
             })
             .await
@@ -23213,6 +23253,7 @@ mod tests {
                     duration_ms: 10,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -23272,6 +23313,7 @@ mod tests {
                     duration_ms: 10,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -23956,6 +23998,7 @@ mod tests {
                 duration_ms: 250,
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -24011,6 +24054,7 @@ mod tests {
                 duration_ms: 100,
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -25202,6 +25246,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 })),
             })
             .await
@@ -25326,6 +25371,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -25367,6 +25413,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -26081,6 +26128,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
             )),
         })
@@ -26367,6 +26415,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
             )),
         })
@@ -26795,6 +26844,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
             )),
         })
@@ -28555,6 +28605,7 @@ mod tests {
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -28591,6 +28642,7 @@ mod tests {
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -28630,6 +28682,7 @@ mod tests {
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -28723,6 +28776,7 @@ mod tests {
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -28842,6 +28896,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -28942,6 +28997,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -29155,6 +29211,7 @@ mod tests {
                     duration_ms: 20,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -29191,6 +29248,7 @@ mod tests {
                     duration_ms: 30,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -29319,6 +29377,7 @@ mod tests {
                     duration_ms: 20,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -29591,6 +29650,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -29622,6 +29682,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -30595,6 +30656,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -31308,6 +31370,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -31402,6 +31465,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -31532,6 +31596,7 @@ mod tests {
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: true,
+                binary_delta: None,
             })),
         })
         .await
@@ -32081,6 +32146,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -32349,6 +32415,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -33603,6 +33670,7 @@ mod tests {
                 inline_outputs: vec![encode_inline_blob(rlib_digest.clone(), rlib_bytes)],
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -33761,6 +33829,7 @@ mod tests {
                     duration_ms: 15,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await

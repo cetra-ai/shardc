@@ -684,6 +684,14 @@ impl WorkerService for ProxyWorkerService {
         });
         Ok(Response::new(ReceiverStream::new(to_worker_rx)))
     }
+    async fn request_binary_delta_upload_url(
+        &self,
+        _request: tonic::Request<shardc::proto::RequestBinaryDeltaUploadUrlRequest>,
+    ) -> Result<tonic::Response<shardc::proto::RequestBinaryDeltaUploadUrlResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "binary delta upload url not yet wired",
+        ))
+    }
 }
 
 fn make_incompressible_non_zero_bytes(len: usize, seed: u64) -> Vec<u8> {
@@ -827,6 +835,7 @@ fn make_execute_request_from_toolchain(
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -1262,6 +1271,7 @@ async fn m7c2_e2e_mid_stream_live_upload_abort_returns_data_loss_and_preserves_c
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -1318,6 +1328,7 @@ async fn m7c2_e2e_mid_stream_live_upload_abort_returns_data_loss_and_preserves_c
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -1551,6 +1562,7 @@ async fn m7c2_e2e_cached_and_thin_target_actions_do_not_overlap_before_commit() 
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -1620,6 +1632,7 @@ async fn m7c2_e2e_cached_and_thin_target_actions_do_not_overlap_before_commit() 
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -1725,6 +1738,7 @@ async fn m7c2_e2e_cached_and_thin_target_actions_do_not_overlap_before_commit() 
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -1791,6 +1805,7 @@ async fn m7c2_e2e_cached_and_thin_target_actions_do_not_overlap_before_commit() 
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await

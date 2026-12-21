@@ -1272,6 +1272,7 @@ mod tests {
                 supports_darwin_llvm_ar: true,
                 sandbox_mode: String::new(),
                 dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             }],
             ..Default::default()
         };

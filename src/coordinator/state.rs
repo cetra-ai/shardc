@@ -8845,6 +8845,7 @@ impl CoordinatorState {
                     supports_darwin_llvm_ar: w.supports_darwin_llvm_ar,
                     sandbox_mode: w.sandbox_mode.clone(),
                     dtlto_clang_backends: w.dtlto_clang_backends.clone(),
+                    supports_binary_delta: false,
                 });
             }
             workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -9209,6 +9210,7 @@ impl CoordinatorState {
                                 }
                             })
                             .collect(),
+                                supports_binary_delta: false,
                     });
                 }
 
@@ -13645,6 +13647,7 @@ mod tests {
             rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
+            delta_base_digest: String::new(),
         }
     }
 
@@ -15664,6 +15667,7 @@ mod tests {
                 supports_self_contained_linking: false,
                 supports_ws_extra_files: false,
                 dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             }
         };
 
@@ -17412,6 +17416,7 @@ mod tests {
                 supports_self_contained_linking: false,
                 supports_ws_extra_files: false,
                 dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             }
         };
 
@@ -18743,6 +18748,7 @@ mod tests {
                         supports_self_contained_linking: false,
                         supports_ws_extra_files: false,
                         dtlto_clang_backends: Vec::new(),
+                        supports_binary_delta: false,
                     },
                     tx,
                     sd_tx,
@@ -18983,6 +18989,7 @@ mod tests {
                     supports_self_contained_linking: false,
                     supports_ws_extra_files: false,
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
                 tx,
                 sd_tx,
@@ -19102,6 +19109,7 @@ mod tests {
                         supports_self_contained_linking: false,
                         supports_ws_extra_files: false,
                         dtlto_clang_backends: Vec::new(),
+                        supports_binary_delta: false,
                     },
                     tx,
                     sd_tx,
@@ -24725,6 +24733,7 @@ mod tests {
                         supports_self_contained_linking: false,
                         supports_ws_extra_files: false,
                         dtlto_clang_backends: Vec::new(),
+                        supports_binary_delta: false,
                     },
                     tx,
                     sd_tx,

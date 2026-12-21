@@ -377,6 +377,7 @@ impl MockWorker {
                 supports_darwin_llvm_ar: false,
                 max_job_memory_bytes: 0,
                 dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             })),
         })
         .await
@@ -465,6 +466,7 @@ impl MockWorker {
                     inline_outputs,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -638,6 +640,7 @@ fn make_rust_exec_request(
         rustdoc_merge_mode: RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 

@@ -200,6 +200,46 @@ pub fn dtlto_transient_s3_key(
     }
 }
 
+/// Builds `{norm_prefix}/binary-delta-transient/{ns_seg}/{job_id}/{object_id}.shdcbd`
+/// (or `binary-delta-transient/{ns_seg}/{job_id}/{object_id}.shdcbd` when `prefix` is empty),
+/// strictly disjoint from `{norm_prefix}/blobs/...` and `{norm_prefix}/dtlto-transient/...`.
+/// Maps empty `""` to reserved `LEGACY_NAMESPACE` (`"legacy"`), NEVER `"__legacy__"`, and
+/// validates `is_valid_warm_tenant_namespace(ns_seg)` plus safe ASCII segments for `job_id`
+/// and `object_id`.
+///
+/// Recommended S3 bucket lifecycle policy: configure a 1-day expiration rule on
+/// `{s3_prefix}/binary-delta-transient/` (or `binary-delta-transient/` when prefix is empty)
+/// to reap coordinator crash orphans.
+pub fn binary_delta_transient_s3_key(
+    prefix: &str,
+    namespace: &str,
+    job_id: &str,
+    object_id: &str,
+) -> anyhow::Result<String> {
+    let ns_seg = if namespace.is_empty() {
+        crate::coordinator::auth::LEGACY_NAMESPACE
+    } else {
+        namespace
+    };
+    anyhow::ensure!(
+        crate::coordinator::auth::is_valid_warm_tenant_namespace(ns_seg),
+        "binary delta S3 namespace segment {ns_seg:?} is not valid"
+    );
+    validate_dtlto_s3_segment("job_id", job_id)?;
+    validate_dtlto_s3_segment("object_id", object_id)?;
+
+    let norm_prefix = prefix.trim_matches('/');
+    if norm_prefix.is_empty() {
+        Ok(format!(
+            "binary-delta-transient/{ns_seg}/{job_id}/{object_id}.shdcbd"
+        ))
+    } else {
+        Ok(format!(
+            "{norm_prefix}/binary-delta-transient/{ns_seg}/{job_id}/{object_id}.shdcbd"
+        ))
+    }
+}
+
 /// Converts a Unix timestamp to `(amz_date: "YYYYMMDDTHHMMSSZ", date_stamp: "YYYYMMDD")` in UTC
 /// using Howard Hinnant's `civil_from_days` algorithm.
 pub fn format_sigv4_timestamps(unix_secs: u64) -> (String, String) {
@@ -1488,5 +1528,78 @@ mod tests {
             derive_sigv4_signing_key(cfg.secret_access_key.as_str(), "20261213", "us-east-1");
         let expected_sig = hex_encode_32(&hmac_sha256(&signing_key, sts.as_bytes()));
         assert_eq!(sig_part, expected_sig);
+    }
+
+    #[test]
+    fn binary_delta_transient_s3_key_formats_and_validates() {
+        let k_empty_prefix_legacy =
+            binary_delta_transient_s3_key("", "", "job-1", "obj_1").unwrap();
+        assert_eq!(
+            k_empty_prefix_legacy,
+            "binary-delta-transient/legacy/job-1/obj_1.shdcbd"
+        );
+        assert!(!k_empty_prefix_legacy.starts_with('/'));
+
+        let k_explicit_legacy =
+            binary_delta_transient_s3_key("", "legacy", "job-1", "obj_1").unwrap();
+        assert_eq!(k_explicit_legacy, k_empty_prefix_legacy);
+
+        let k_dunder_legacy =
+            binary_delta_transient_s3_key("", "__legacy__", "job-1", "obj_1").unwrap();
+        assert_eq!(
+            k_dunder_legacy,
+            "binary-delta-transient/__legacy__/job-1/obj_1.shdcbd"
+        );
+        assert_ne!(k_dunder_legacy, k_empty_prefix_legacy);
+
+        let k_default_tenant =
+            binary_delta_transient_s3_key("", "default", "job-1", "obj_1").unwrap();
+        assert_eq!(
+            k_default_tenant,
+            "binary-delta-transient/default/job-1/obj_1.shdcbd"
+        );
+        assert_ne!(k_default_tenant, k_empty_prefix_legacy);
+
+        let k_public = binary_delta_transient_s3_key("", "public", "job-1", "obj_1").unwrap();
+        assert_eq!(k_public, "binary-delta-transient/public/job-1/obj_1.shdcbd");
+
+        let k_prefixed =
+            binary_delta_transient_s3_key("/cas//", "ten_abc", "job-2", "uuid-123").unwrap();
+        assert_eq!(
+            k_prefixed,
+            "cas/binary-delta-transient/ten_abc/job-2/uuid-123.shdcbd"
+        );
+        assert!(!k_prefixed.starts_with("cas/blobs/"));
+        assert!(!k_prefixed.starts_with("cas/dtlto-transient/"));
+        assert!(!k_prefixed.contains("//"));
+
+        for bad_ns in ["LEGACY", "PUBLIC", "../escape", "a/b", "a.b", "a b"] {
+            assert!(
+                binary_delta_transient_s3_key("cas", bad_ns, "job-1", "obj-1").is_err(),
+                "expected rejection for namespace {bad_ns:?}"
+            );
+        }
+
+        for bad_seg in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a b",
+            "a\0b",
+            &"x".repeat(129),
+        ] {
+            assert!(
+                binary_delta_transient_s3_key("cas", "ten_abc", bad_seg, "obj-1").is_err(),
+                "expected rejection for job_id {bad_seg:?}"
+            );
+            assert!(
+                binary_delta_transient_s3_key("cas", "ten_abc", "job-1", bad_seg).is_err(),
+                "expected rejection for object_id {bad_seg:?}"
+            );
+        }
     }
 }

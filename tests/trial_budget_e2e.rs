@@ -571,6 +571,7 @@ fn make_mock_exec_request(commit_hash: &str, tag_cfg: &str) -> ExecuteRequest {
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -642,6 +643,7 @@ fn completed_job_msg(job_id: String, duration_ms: u64) -> WorkerToCoordinator {
             duration_ms,
             dtlto_telemetry: None,
             dtlto_fallback: false,
+            binary_delta: None,
         })),
     }
 }

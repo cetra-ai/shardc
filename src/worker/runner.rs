@@ -5597,6 +5597,7 @@ async fn run_worker_inner(
                 supports_darwin_llvm_ar: advertised_darwin_llvm_ar,
                 max_job_memory_bytes: advertised_max_job_memory_bytes,
                 dtlto_clang_backends: advertised_dtlto_clang_backends,
+                supports_binary_delta: false,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -10289,6 +10290,7 @@ async fn run_assigned_job(
                             dtlto_telemetry,
                             dtlto_fallback: dtlto_fallback
                                 || (is_transparent_dtlto && dtlto_disabled),
+                            binary_delta: None,
                         })),
                     })
                     .await;
@@ -17772,6 +17774,14 @@ mod tests {
             let _ = self.session_tx.send((reg, out_tx, obs_rx));
             Ok(tonic::Response::new(ReceiverStream::new(out_rx)))
         }
+            async fn request_binary_delta_upload_url(
+                &self,
+                _request: tonic::Request<crate::proto::RequestBinaryDeltaUploadUrlRequest>,
+            ) -> Result<tonic::Response<crate::proto::RequestBinaryDeltaUploadUrlResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "binary delta upload url not yet wired",
+                ))
+            }
     }
 
     #[tokio::test]

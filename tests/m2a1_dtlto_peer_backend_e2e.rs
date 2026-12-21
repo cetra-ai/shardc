@@ -83,6 +83,14 @@ impl WorkerService for MockWorkerService {
         let _ = self.session_tx.send((reg, out_tx, obs_rx));
         Ok(Response::new(ReceiverStream::new(out_rx)))
     }
+    async fn request_binary_delta_upload_url(
+        &self,
+        _request: tonic::Request<shardc::proto::RequestBinaryDeltaUploadUrlRequest>,
+    ) -> Result<tonic::Response<shardc::proto::RequestBinaryDeltaUploadUrlResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "binary delta upload url not yet wired",
+        ))
+    }
 }
 
 #[derive(Clone)]

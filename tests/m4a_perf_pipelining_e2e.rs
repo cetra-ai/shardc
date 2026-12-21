@@ -578,6 +578,7 @@ fn make_rs_request(coord: &TestCoordinator, src: &[u8], no_cache: bool) -> Execu
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -637,6 +638,7 @@ async fn send_success_completion_with_duration(
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -989,6 +991,7 @@ async fn e2e_m4a_pipelined_metadata_arrives_before_completed_and_cancels_hedge()
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -1467,6 +1470,7 @@ async fn e2e_m4a_low_speed_worker_is_not_flagged_slow_spillover_and_keeps_pipeli
                     inline_outputs: vec![encode_inline_blob(rlib_digest, rlib_bytes)],
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await

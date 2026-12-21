@@ -23,3 +23,6 @@ pub const MAX_INLINE_OUTPUT_TOTAL_BYTES: usize = 1024 * 1024;
 pub const MAX_INLINE_OUTPUT_BLOBS: usize = 256;
 pub const MAX_VERIFY_AND_PIN_DIGESTS: usize = 4_096;
 pub const MAX_PRESIGNED_RPC_ITEMS: usize = 256;
+pub const MIN_BINARY_DELTA_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
+pub const MAX_INLINE_DELTA_BYTES: usize = 4 * 1024 * 1024; // 4 MiB (matches HTTP2_STREAM_WINDOW_BYTES)
+pub const MAX_DELTA_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB

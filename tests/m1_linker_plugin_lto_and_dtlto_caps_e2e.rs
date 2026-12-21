@@ -728,6 +728,14 @@ impl WorkerService for ProxyWorkerControlService {
 
         Ok(Response::new(ReceiverStream::new(to_worker_rx)))
     }
+    async fn request_binary_delta_upload_url(
+        &self,
+        _request: tonic::Request<shardc::proto::RequestBinaryDeltaUploadUrlRequest>,
+    ) -> Result<tonic::Response<shardc::proto::RequestBinaryDeltaUploadUrlResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "binary delta upload url not yet wired",
+        ))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1692,6 +1700,7 @@ async fn m1_linker_plugin_lto_rejects_worker_without_bundled_rust_lld() {
             supports_darwin_llvm_ar: false,
             max_job_memory_bytes: 0,
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         })),
     })
     .await
@@ -1988,6 +1997,7 @@ async fn m1_multitenant_cluster_status_propagates_and_clamps_dtlto_capabilities(
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends,
+                    supports_binary_delta: false,
                 })),
             })
             .await
