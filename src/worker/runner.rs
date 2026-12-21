@@ -2260,6 +2260,23 @@ fn spawn_slot_control_task(
     (tx, handle)
 }
 
+struct CancellableReader<R> {
+    inner: R,
+    cancel: crate::worker::executor::DtltoCancelToken,
+}
+
+impl<R: std::io::Read> std::io::Read for CancellableReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "DTLTO materialization cancelled",
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
+
 struct GrpcDtltoHostBridge {
     out_tx: mpsc::Sender<WorkerToCoordinator>,
     dtlto_client: DtltoServiceClient<CoordinatorChannel>,
@@ -2969,7 +2986,11 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
         emit_dir: &Path,
         out_rel: &Path,
         target_triple: &str,
+        cancel: crate::worker::executor::DtltoCancelToken,
     ) -> Result<(), String> {
+        if cancel.is_cancelled() {
+            return Err("DTLTO materialization cancelled".to_string());
+        }
         if !crate::dtlto_validate::is_valid_blake3_hex(digest) {
             return Err(format!("invalid DTLTO output digest {digest:?}"));
         }
@@ -2987,13 +3008,22 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
                 "unsupported DTLTO target triple for streaming materialization: {target_triple:?}"
             ));
         }
-        let pins = pull_digests_into_cas_singleflight(
-            &self.cas_pool,
-            &self.sandbox_mgr,
-            [digest.to_string()],
-        )
-        .await
-        .map_err(|e| format!("failed downloading DTLTO output {digest}: {e:#}"))?;
+        let pins = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err("DTLTO materialization cancelled".to_string());
+            }
+            res = pull_digests_into_cas_singleflight(
+                &self.cas_pool,
+                &self.sandbox_mgr,
+                [digest.to_string()],
+            ) => {
+                res.map_err(|e| format!("failed downloading DTLTO output {digest}: {e:#}"))?
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err("DTLTO materialization cancelled".to_string());
+        }
         let sandbox_mgr_c = Arc::clone(&self.sandbox_mgr);
         let digest_owned = digest.to_string();
         let emit_dir_c = emit_dir.to_path_buf();
@@ -3001,6 +3031,9 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
         let target_c = target_triple.to_string();
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             let _keep_pins = pins;
+            if cancel.is_cancelled() {
+                return Err("DTLTO materialization cancelled".to_string());
+            }
             let key = CasBlobKey::new(&digest_owned, false);
             let path = sandbox_mgr_c.cas.blob_path(&key).map_err(|e| {
                 format!("missing CAS blob path for DTLTO output {digest_owned}: {e}")
@@ -3011,15 +3044,19 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
             let file_name = path
                 .file_name()
                 .ok_or_else(|| format!("invalid CAS blob filename for {digest_owned}"))?;
-            let mut file =
+            let file =
                 crate::worker::safe_fs::open_confined_regular_file(parent, Path::new(file_name))
                     .map_err(|e| {
                         format!("failed opening confined CAS blob for {digest_owned}: {e}")
                     })?;
+            let mut reader = CancellableReader {
+                inner: file,
+                cancel,
+            };
             crate::worker::safe_fs::write_confined_regular_file_atomic_from_reader(
                 &emit_dir_c,
                 &out_rel_c,
-                &mut file,
+                &mut reader,
                 expected_raw_size,
                 &digest_owned,
                 0o644,
@@ -19840,4 +19877,212 @@ mod tests {
                 "resident permit must be released after run_assigned_job finishes"
             );
         }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn grpc_dtlto_host_bridge_materialize_output_object_to_file_streams_and_validates() {
+        use crate::worker::executor::{DtltoCancelToken, DtltoHostBridge as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let emit_dir = dir.path().join("emit");
+        std::fs::create_dir_all(&emit_dir).unwrap();
+        let sandbox_mgr = Arc::new(
+            SandboxManager::new(
+                dir.path().join("cas"),
+                dir.path().join("work"),
+                16 * 1024 * 1024,
+                true,
+            )
+            .unwrap(),
+        );
+        let lazy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let cas_client =
+            CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(lazy_ch.clone()));
+        let dtlto_client =
+            DtltoServiceClient::new(crate::transport::wrap_unauthenticated_channel(lazy_ch));
+        let cas_pool = Arc::new(WorkerCasPool::from_single(cas_client));
+        let (out_tx, _out_rx) = mpsc::channel::<WorkerToCoordinator>(4);
+        let bridge = GrpcDtltoHostBridge {
+            out_tx,
+            dtlto_client,
+            cas_pool,
+            sandbox_mgr: Arc::clone(&sandbox_mgr),
+            batch_mailboxes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            active_rxs: Mutex::new(HashMap::new()),
+        };
+
+        // 192 KiB valid x86_64 ELF64 object (exercises multi-chunk 64 KiB streaming).
+        let mut valid_obj = vec![0x5Au8; 192 * 1024];
+        valid_obj[0..4].copy_from_slice(b"\x7fELF");
+        valid_obj[4] = 2; // ELFCLASS64
+        valid_obj[5] = 1; // ELFDATA2LSB
+        valid_obj[6] = 1; // EV_CURRENT
+        valid_obj[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        valid_obj[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        valid_obj[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        let digest = sandbox_mgr
+            .cas
+            .put_bytes(None, false, &valid_obj, Duration::from_secs(60))
+            .unwrap();
+
+        // 1. Valid ELF64 streaming copy from local CAS into emit_dir.
+        bridge
+            .materialize_output_object_to_file(
+                &digest,
+                valid_obj.len() as u64,
+                &emit_dir,
+                Path::new("m0.native.o"),
+                "x86_64-unknown-linux-gnu",
+                DtltoCancelToken::new(),
+            )
+            .await
+            .expect("valid ELF64 streaming copy must succeed");
+        assert_eq!(std::fs::read(emit_dir.join("m0.native.o")).unwrap(), valid_obj);
+        let leftover_tmp: Vec<_> = std::fs::read_dir(&emit_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp.write."))
+            .collect();
+        assert!(leftover_tmp.is_empty(), "no .tmp.write.* may remain");
+
+        // 2. Rejects unsupported target triple.
+        let target_err = bridge
+            .materialize_output_object_to_file(
+                &digest,
+                valid_obj.len() as u64,
+                &emit_dir,
+                Path::new("bad_target.native.o"),
+                "x86_64-apple-darwin",
+                DtltoCancelToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            target_err.contains("unsupported DTLTO target triple"),
+            "unexpected error: {target_err}"
+        );
+        assert!(!emit_dir.join("bad_target.native.o").exists());
+
+        // 3. Rejects pre-cancelled DtltoCancelToken.
+        let cancelled = DtltoCancelToken::new();
+        cancelled.cancel();
+        let cancel_err = bridge
+            .materialize_output_object_to_file(
+                &digest,
+                valid_obj.len() as u64,
+                &emit_dir,
+                Path::new("cancelled.native.o"),
+                "x86_64-unknown-linux-gnu",
+                cancelled,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            cancel_err.contains("cancelled"),
+            "unexpected error: {cancel_err}"
+        );
+        assert!(!emit_dir.join("cancelled.native.o").exists());
+
+        // 4. Rejects digest mismatch (both invalid hex and corrupted CAS blob on disk), leaving no temp files.
+        let invalid_digest_err = bridge
+            .materialize_output_object_to_file(
+                "not-a-valid-blake3-digest",
+                valid_obj.len() as u64,
+                &emit_dir,
+                Path::new("bad_hex.native.o"),
+                "x86_64-unknown-linux-gnu",
+                DtltoCancelToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            invalid_digest_err.contains("invalid DTLTO output digest"),
+            "unexpected error: {invalid_digest_err}"
+        );
+
+        let cas_path = sandbox_mgr
+            .cas
+            .blob_path(&CasBlobKey::new(&digest, false))
+            .unwrap();
+        let mut corrupt_obj = valid_obj.clone();
+        corrupt_obj[128] ^= 0xFF;
+        std::fs::remove_file(&cas_path).unwrap();
+        std::fs::write(&cas_path, &corrupt_obj).unwrap();
+        let mismatch_err = bridge
+            .materialize_output_object_to_file(
+                &digest,
+                valid_obj.len() as u64,
+                &emit_dir,
+                Path::new("corrupt.native.o"),
+                "x86_64-unknown-linux-gnu",
+                DtltoCancelToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            mismatch_err.contains("digest mismatch"),
+            "unexpected error: {mismatch_err}"
+        );
+        assert!(!emit_dir.join("corrupt.native.o").exists());
+        let leftover_tmp: Vec<_> = std::fs::read_dir(&emit_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp.write."))
+            .collect();
+        assert!(
+            leftover_tmp.is_empty(),
+            "failed streaming write must unlink .tmp.write.* temp file"
+        );
+
+        // 5. Mid-stream CancellableReader cancellation aborts on the next 64 KiB read and unlinks temp file.
+        struct CancelAfterOneChunkReader {
+            data: std::io::Cursor<Vec<u8>>,
+            cancel: DtltoCancelToken,
+            reads: usize,
+        }
+        impl std::io::Read for CancelAfterOneChunkReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.data.read(buf)?;
+                self.reads += 1;
+                if self.reads == 1 {
+                    self.cancel.cancel();
+                }
+                Ok(n)
+            }
+        }
+        let mid_cancel = DtltoCancelToken::new();
+        let mut reader = CancellableReader {
+            inner: CancelAfterOneChunkReader {
+                data: std::io::Cursor::new(valid_obj.clone()),
+                cancel: mid_cancel.clone(),
+                reads: 0,
+            },
+            cancel: mid_cancel,
+        };
+        let mid_err = crate::worker::safe_fs::write_confined_regular_file_atomic_from_reader(
+            &emit_dir,
+            Path::new("mid_cancel.native.o"),
+            &mut reader,
+            valid_obj.len() as u64,
+            &digest,
+            0o644,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(mid_err.kind(), std::io::ErrorKind::Other);
+        assert!(
+            mid_err.to_string().contains("cancelled"),
+            "unexpected mid-stream error: {mid_err}"
+        );
+        assert!(!emit_dir.join("mid_cancel.native.o").exists());
+        let leftover_tmp: Vec<_> = std::fs::read_dir(&emit_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp.write."))
+            .collect();
+        assert!(
+            leftover_tmp.is_empty(),
+            "mid-stream cancelled write must unlink .tmp.write.* temp file"
+        );
+    }
 }

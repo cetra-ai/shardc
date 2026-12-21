@@ -250,6 +250,39 @@ fn verify_and_write_dtlto_object_atomic(
     })
 }
 
+#[derive(Clone, Default)]
+pub struct DtltoCancelToken {
+    flag: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl DtltoCancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 #[async_trait::async_trait]
 pub trait DtltoHostBridge: Send + Sync {
     /// Two-phase Coordinator batch submit -> upload missing transient blobs via `safe_fs` -> Ok(()).
@@ -305,15 +338,29 @@ pub trait DtltoHostBridge: Send + Sync {
         emit_dir: &Path,
         out_rel: &Path,
         target_triple: &str,
+        cancel: DtltoCancelToken,
     ) -> Result<(), String> {
-        let bytes = self
-            .download_output_object(digest, expected_raw_size)
-            .await?;
+        if cancel.is_cancelled() {
+            return Err("DTLTO materialization cancelled".to_string());
+        }
+        let bytes = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err("DTLTO materialization cancelled".to_string());
+            }
+            res = self.download_output_object(digest, expected_raw_size) => res?,
+        };
+        if cancel.is_cancelled() {
+            return Err("DTLTO materialization cancelled".to_string());
+        }
         let expected_digest = digest.to_string();
         let emit_dir_c = emit_dir.to_path_buf();
         let out_rel_c = out_rel.to_path_buf();
         let target_c = target_triple.to_string();
         tokio::task::spawn_blocking(move || -> Result<(), String> {
+            if cancel.is_cancelled() {
+                return Err("DTLTO materialization cancelled".to_string());
+            }
             verify_and_write_dtlto_object_atomic(
                 &bytes,
                 expected_raw_size,
@@ -787,7 +834,9 @@ pub(crate) fn format_virtual_sysroot_link_fallback_reason(
                 end += next_ch.len_utf8();
             }
             let seg = &cleaned[start..end];
-            if seg.len() > 1 && !seg.starts_with("/__shardc__/") {
+            let keep_virtual_shardc_path =
+                seg.starts_with("/__shardc__/") && !seg.contains("/../") && !seg.ends_with("/..");
+            if seg.len() > 1 && !keep_virtual_shardc_path {
                 redacted.push_str("<path>");
             } else {
                 redacted.push_str(seg);
@@ -2057,6 +2106,7 @@ fn cleanup_dtlto_intermediates(
                     || n.ends_with(".thinlto.bc")
                     || n.ends_with(".imports")
                     || n.ends_with(".native.o")
+                    || (entry.depth() == 1 && n.starts_with(".tmp.write."))
             })
         {
             let rel = entry
@@ -2447,6 +2497,7 @@ async fn handle_dtlto_ipc_connection(
     let mut received_count: usize = 0;
     let mut local_jobs: Vec<usize> = Vec::new();
     let mut remote_tasks: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
+    let mat_cancel = DtltoCancelToken::new();
     let mut rx_closed = false;
     let mut first_err: Option<String> = None;
 
@@ -2535,19 +2586,33 @@ async fn handle_dtlto_ipc_connection(
                             let target_c = dtlto_cfg.target_triple.clone();
                             let emit_dir_c = emit_dir.clone();
                             let out_rel_c = parsed.job_out_rels[idx].clone();
+                            let cancel_c = mat_cancel.clone();
                             remote_tasks.spawn(async move {
                                 if !res.obj_zstd_inline.is_empty() {
+                                    if cancel_c.is_cancelled() {
+                                        return Err("DTLTO materialization cancelled".to_string());
+                                    }
                                     let zstd = res.obj_zstd_inline;
                                     let raw_len = res.obj_raw_size as usize;
                                     let expected_digest = res.obj_digest;
                                     let expected_size = res.obj_raw_size;
                                     tokio::task::spawn_blocking(move || -> Result<(), String> {
+                                        if cancel_c.is_cancelled() {
+                                            return Err(
+                                                "DTLTO materialization cancelled".to_string()
+                                            );
+                                        }
                                         let bytes = crate::worker::bitcode::decompress_bitcode_inline(
                                             &zstd, raw_len,
                                         )
                                         .map_err(|e| {
                                             format!("DTLTO inline .o decompress failed: {e:#}")
                                         })?;
+                                        if cancel_c.is_cancelled() {
+                                            return Err(
+                                                "DTLTO materialization cancelled".to_string()
+                                            );
+                                        }
                                         verify_and_write_dtlto_object_atomic(
                                             &bytes,
                                             expected_size,
@@ -2570,6 +2635,7 @@ async fn handle_dtlto_ipc_connection(
                                             &emit_dir_c,
                                             &out_rel_c,
                                             &target_c,
+                                            cancel_c,
                                         )
                                         .await
                                 }
@@ -2586,7 +2652,7 @@ async fn handle_dtlto_ipc_connection(
     drop(result_rx);
 
     if first_err.is_some() {
-        remote_tasks.abort_all();
+        mat_cancel.cancel();
         while remote_tasks.join_next().await.is_some() {}
     } else if received_count != job_count {
         first_err = Some(format!(
@@ -15132,6 +15198,7 @@ with open(out_dir + "/output.o", "wb") as f:
         ));
 
         // 8. cleanup_dtlto_intermediates removes <job_dir>/dtlto/native/ + emit_dir intermediates while keeping <job_dir>/dtlto intact.
+        std::fs::write(emit_dir.join(".tmp.write.99999.0"), b"stale").unwrap();
         cleanup_dtlto_intermediates(&dtlto_dir, &emit_dir, &tracked_arc2)
             .expect("cleanup_dtlto_intermediates must succeed");
         assert!(dtlto_dir.is_dir(), "dtlto mountpoint must stay intact");
@@ -15140,6 +15207,7 @@ with open(out_dir + "/output.o", "wb") as f:
         assert!(!emit_dir.join("bin.0.thinlto.bc").exists());
         assert!(!emit_dir.join("bin.0.thinlto.bc.imports").exists());
         assert!(!emit_dir.join("bin.0.native.o").exists());
+        assert!(!emit_dir.join(".tmp.write.99999.0").exists());
         assert!(emit_dir.join("final_bin").is_file());
     }
 
@@ -15286,11 +15354,11 @@ with open(out_dir + "/output.o", "wb") as f:
         );
 
         // (d) + (e) Strips ANSI/control chars and redacts host paths while preserving /__shardc__/dtlto/...
-        let path_err = "  = note: \x1b[31merror:\x1b[0m\x07 bad input /home/ubuntu/work/a.o (/home/ubuntu/src/main.rs:10) \"/home/ubuntu/a.o\" --sysroot=/home/ubuntu/sys with /__shardc__/dtlto/abc.bc and /\n";
+        let path_err = "  = note: \x1b[31merror:\x1b[0m\x07 bad input /home/ubuntu/work/a.o (/home/ubuntu/src/main.rs:10) \"/home/ubuntu/a.o\" --sysroot=/home/ubuntu/sys with /__shardc__/dtlto/abc.bc /__shardc__/../etc/passwd /__shardc__/.. and /\n";
         let reason_e = format_virtual_sysroot_link_fallback_reason(path_err, None);
         assert_eq!(
             reason_e,
-            "virtual sysroot lld linking failed: error: bad input <path> (<path>:10) \"<path>\" --sysroot=<path> with /__shardc__/dtlto/abc.bc and /"
+            "virtual sysroot lld linking failed: error: bad input <path> (<path>:10) \"<path>\" --sysroot=<path> with /__shardc__/dtlto/abc.bc <path> <path> and /"
         );
         assert!(!reason_e.contains('\x1b'));
         assert!(!reason_e.contains('\x07'));
@@ -16150,5 +16218,174 @@ with open(out_dir + "/output.o", "wb") as f:
             &local_o,
             "x86_64-unknown-linux-gnu"
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dtlto_pipelined_abort_awaits_cancelled_materialization_before_cleanup() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as TokioBufReader};
+
+        struct BlockingCancelBridge {
+            job0_entered: Arc<tokio::sync::Notify>,
+            job0_exited: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl DtltoHostBridge for BlockingCancelBridge {
+            async fn submit_and_upload_missing(
+                &self,
+                _submit: crate::proto::ThinLtoBatchSubmit,
+                _digest_to_host_file: HashMap<String, ConfinedHostFile>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+
+            async fn run_batch_and_collect_results(
+                &self,
+                _batch_id: &str,
+                _parent_job_id: &str,
+                _job_count: usize,
+            ) -> Result<DtltoBatchExecutionOutcome, String> {
+                Err("expected run_batch_and_stream_job_results".to_string())
+            }
+
+            async fn run_batch_and_stream_job_results(
+                &self,
+                batch_id: &str,
+                parent_job_id: &str,
+                _job_count: usize,
+                result_tx: tokio::sync::mpsc::Sender<crate::proto::ThinLtoJobResult>,
+            ) -> Result<(), String> {
+                let dummy_digest = blake3::hash(b"dummy").to_hex().to_string();
+                result_tx
+                    .send(crate::proto::ThinLtoJobResult {
+                        batch_id: batch_id.to_string(),
+                        parent_job_id: parent_job_id.to_string(),
+                        job_index: 0,
+                        compile_locally: false,
+                        obj_digest: dummy_digest,
+                        obj_raw_size: 128,
+                        obj_zstd_inline: Vec::new(),
+                        error: String::new(),
+                        from_cache: false,
+                    })
+                    .await
+                    .map_err(|_| "receiver dropped".to_string())?;
+                self.job0_entered.notified().await;
+                Err("simulated coordinator batch error".to_string())
+            }
+
+            async fn download_output_object(
+                &self,
+                _digest: &str,
+                _expected_raw_size: u64,
+            ) -> Result<Vec<u8>, String> {
+                unreachable!("materialize_output_object_to_file is overridden")
+            }
+
+            async fn materialize_output_object_to_file(
+                &self,
+                _digest: &str,
+                _expected_raw_size: u64,
+                _emit_dir: &Path,
+                _out_rel: &Path,
+                _target_triple: &str,
+                cancel: DtltoCancelToken,
+            ) -> Result<(), String> {
+                self.job0_entered.notify_one();
+                cancel.cancelled().await;
+                // Yield briefly on blocking pool to verify handle_dtlto_ipc_connection awaits completion
+                // instead of detaching/aborting the task before cleanup runs.
+                let exited = Arc::clone(&self.job0_exited);
+                tokio::task::spawn_blocking(move || {
+                    std::thread::sleep(Duration::from_millis(20));
+                    exited.store(true, Ordering::SeqCst);
+                })
+                .await
+                .unwrap();
+                Err("DTLTO materialization cancelled".to_string())
+            }
+
+            async fn cancel_batch(&self, _batch_id: &str, _parent_job_id: &str, _reason: &str) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (dtlto_dir, emit_dir, work_dir) = write_two_job_dist_fixture(dir.path());
+        let job0_entered = Arc::new(tokio::sync::Notify::new());
+        let job0_exited = Arc::new(AtomicBool::new(false));
+        let bridge = Arc::new(BlockingCancelBridge {
+            job0_entered,
+            job0_exited: Arc::clone(&job0_exited),
+        });
+
+        let (slot_tx, mut slot_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(msg) = slot_rx.recv().await {
+                match msg {
+                    SlotControlMsg::ParkDtlto { reply_tx } => {
+                        let _ = reply_tx.send(true);
+                    }
+                    SlotControlMsg::ResumeDtlto { reply_tx, .. } => {
+                        let _ = reply_tx.send(2);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (mut client_stream, server_stream) = tokio::net::UnixStream::pair().unwrap();
+        let tracked_arc = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let abort_state = Arc::new(DtltoAbortState::default());
+        let leader_cfg = DtltoLinkLeaderConfig {
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            bridge,
+            local_clang_bin: None,
+            work_dir,
+            transparent_dtlto: false,
+        };
+        let srv_fut = handle_dtlto_ipc_connection(
+            server_stream,
+            "job-cancel-await".to_string(),
+            emit_dir.clone(),
+            dtlto_dir.clone(),
+            leader_cfg,
+            WorkerSandboxMode::None,
+            0,
+            Duration::from_secs(10),
+            Some(slot_tx),
+            None,
+            tracked_arc,
+            abort_state,
+            false,
+        );
+        let cli_fut = async move {
+            let req = serde_json::to_string(&crate::worker::lld_driver::LldDtltoIpcRequest::Distribute {
+                dist_file_path: "/__shardc__/emit/out.dist-file.json".to_string(),
+            })
+            .unwrap();
+            client_stream
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .unwrap();
+            client_stream.flush().await.unwrap();
+            let mut reader = TokioBufReader::new(client_stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            serde_json::from_str::<crate::worker::lld_driver::LldDtltoIpcResponse>(line.trim()).unwrap()
+        };
+
+        let (_, resp) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(srv_fut, cli_fut)
+        })
+        .await
+        .expect("cancel await test must complete");
+
+        assert!(!resp.ok);
+        assert!(resp.fallback_whole_link);
+        assert!(
+            job0_exited.load(Ordering::SeqCst),
+            "in-flight materialization must finish cleanly before IPC response/cleanup"
+        );
     }
 }
