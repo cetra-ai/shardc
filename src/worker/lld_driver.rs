@@ -21,6 +21,7 @@ pub const ENV_LLD_DTLTO_DIR: &str = "SHARDC_LLD_DTLTO_DIR";
 pub const ENV_LLD_DTLTO_HELPER: &str = "SHARDC_LLD_DTLTO_HELPER";
 pub const ENV_LLD_DTLTO_FALLBACK_SENTINEL: &str = "SHARDC_LLD_DTLTO_FALLBACK_SENTINEL";
 pub const ENV_LLD_DTLTO_TRANSPARENT: &str = "SHARDC_LLD_DTLTO_TRANSPARENT";
+pub const ENV_LLD_DTLTO_HOST_STAGE: &str = "SHARDC_LLD_DTLTO_HOST_STAGE";
 pub const DTLTO_REMOTE_COMPILER_MARKER: &str = "/__shardc__/dtlto-clang";
 pub const DEFAULT_LINK_BOOST_SLOTS: u32 = 8;
 pub const LLD_DRIVER_BIN_NAME: &str = "shardc-lld-driver";
@@ -30,11 +31,16 @@ const MAX_RSP_EXPANDED_BYTES: usize = 16 * 1024 * 1024;
 const DRIVER_RSP_THRESHOLD_BYTES: usize = 64 * 1024;
 const MAX_BITCODE_IPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LLD_BOOST_IPC_RESPONSE_BYTES: usize = 4096;
-pub const MAX_DTLTO_IPC_RESPONSE_BYTES: usize = 64 * 1024;
+pub const MAX_DTLTO_IPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LldDtltoIpcRequest {
+    StageInputs {
+        lld_args: Vec<String>,
+        cwd: String,
+        extract_embedded_llvmbc: bool,
+    },
     Distribute { dist_file_path: String },
     CleanupForFallback { reason: String },
 }
@@ -46,6 +52,40 @@ pub struct LldDtltoIpcResponse {
     pub fallback_whole_link: bool,
     #[serde(default)]
     pub error: String,
+    #[serde(default)]
+    pub rewritten_args: Vec<String>,
+    #[serde(default)]
+    pub staged_bitcode_count: usize,
+    #[serde(default)]
+    pub staged_native_count: usize,
+    #[serde(default)]
+    pub staged_total_bytes: u64,
+}
+
+impl LldDtltoIpcResponse {
+    pub fn ok_empty() -> Self {
+        Self {
+            ok: true,
+            fallback_whole_link: false,
+            error: String::new(),
+            rewritten_args: Vec::new(),
+            staged_bitcode_count: 0,
+            staged_native_count: 0,
+            staged_total_bytes: 0,
+        }
+    }
+
+    pub fn err(fallback_whole_link: bool, error: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            fallback_whole_link,
+            error: error.into(),
+            rewritten_args: Vec::new(),
+            staged_bitcode_count: 0,
+            staged_native_count: 0,
+            staged_total_bytes: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -55,6 +95,7 @@ struct DtltoDriverConfig<'a> {
     helper: &'a Path,
     fallback_sentinel: Option<&'a Path>,
     transparent_dtlto: bool,
+    host_stage: bool,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -2279,7 +2320,9 @@ fn run_dtlto_distributor_inner(
             return Err("DTLTO IPC socket closed before response".to_string());
         }
         if line.len() > MAX_DTLTO_IPC_RESPONSE_BYTES {
-            return Err("DTLTO distribute response exceeded 64 KiB limit".to_string());
+            return Err(format!(
+                "DTLTO distribute response exceeded {MAX_DTLTO_IPC_RESPONSE_BYTES} byte limit"
+            ));
         }
         serde_json::from_str::<LldDtltoIpcResponse>(line.trim_end_matches(['\r', '\n']))
             .map_err(|e| format!("invalid DTLTO distribute response JSON: {e}"))
@@ -2366,7 +2409,9 @@ fn send_cleanup_for_fallback_and_wait(sock_path: &Path, reason: &str) {
             return Err("DTLTO IPC socket closed before cleanup response".to_string());
         }
         if line.len() > MAX_DTLTO_IPC_RESPONSE_BYTES {
-            return Err("DTLTO cleanup response exceeded 64 KiB limit".to_string());
+            return Err(format!(
+                "DTLTO cleanup response exceeded {MAX_DTLTO_IPC_RESPONSE_BYTES} byte limit"
+            ));
         }
         let resp: LldDtltoIpcResponse =
             serde_json::from_str(line.trim_end_matches(['\r', '\n']))
@@ -2379,6 +2424,81 @@ fn send_cleanup_for_fallback_and_wait(sock_path: &Path, reason: &str) {
     if let Err(err) = res {
         eprintln!("{LLD_DRIVER_BIN_NAME} (dtlto): cleanup warning: {err}");
     }
+}
+
+fn stage_inputs_over_uds(
+    sock_path: &Path,
+    lld_args: &[String],
+    cwd: &Path,
+    extract_embedded_llvmbc: bool,
+) -> Result<crate::worker::rlib_unpack::UnpackRlibsOutcome, crate::worker::rlib_unpack::UnpackRlibsError>
+{
+    use crate::worker::rlib_unpack::{UnpackRlibsError, UnpackRlibsOutcome};
+
+    let mut stream = UnixStream::connect(sock_path).map_err(|e| {
+        UnpackRlibsError::Fallback(format!(
+            "failed connecting to DTLTO IPC socket {} for StageInputs: {e}",
+            sock_path.display()
+        ))
+    })?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .map_err(|e| {
+            UnpackRlibsError::Fallback(format!("failed setting DTLTO StageInputs write timeout: {e}"))
+        })?;
+    stream.set_read_timeout(None).map_err(|e| {
+        UnpackRlibsError::Fallback(format!("failed clearing DTLTO StageInputs read timeout: {e}"))
+    })?;
+
+    let req = LldDtltoIpcRequest::StageInputs {
+        lld_args: lld_args.to_vec(),
+        cwd: cwd.to_string_lossy().into_owned(),
+        extract_embedded_llvmbc,
+    };
+    let mut payload = serde_json::to_string(&req).map_err(|e| {
+        UnpackRlibsError::Fallback(format!("failed serializing DTLTO StageInputs request: {e}"))
+    })?;
+    payload.push('\n');
+    stream
+        .write_all(payload.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| {
+            UnpackRlibsError::Fallback(format!("failed sending DTLTO StageInputs request: {e}"))
+        })?;
+
+    let mut reader = BufReader::new(stream.take(MAX_DTLTO_IPC_RESPONSE_BYTES as u64 + 1));
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).map_err(|e| {
+        UnpackRlibsError::Fallback(format!("failed reading DTLTO StageInputs response: {e}"))
+    })?;
+    if n == 0 {
+        return Err(UnpackRlibsError::Fallback(
+            "DTLTO IPC socket closed before StageInputs response".to_string(),
+        ));
+    }
+    if line.len() > MAX_DTLTO_IPC_RESPONSE_BYTES {
+        return Err(UnpackRlibsError::Fallback(format!(
+            "DTLTO StageInputs response exceeded {MAX_DTLTO_IPC_RESPONSE_BYTES} byte limit"
+        )));
+    }
+    let resp: LldDtltoIpcResponse = serde_json::from_str(line.trim_end_matches(['\r', '\n']))
+        .map_err(|e| {
+            UnpackRlibsError::Fallback(format!("invalid DTLTO StageInputs response JSON: {e}"))
+        })?;
+    if !resp.ok {
+        let msg = if resp.error.is_empty() {
+            "DTLTO host staging failed".to_string()
+        } else {
+            resp.error
+        };
+        return Err(UnpackRlibsError::Fallback(msg));
+    }
+    Ok(UnpackRlibsOutcome {
+        rewritten_args: resp.rewritten_args,
+        staged_bitcode_count: resp.staged_bitcode_count,
+        staged_native_count: resp.staged_native_count,
+        staged_total_bytes: resp.staged_total_bytes,
+    })
 }
 
 fn spawn_lld_with_optional_rsp(
@@ -2657,14 +2777,24 @@ fn run_lld_driver_inner(
     }
     if let Some(dtlto_cfg) = dtlto_armed {
         let mut original_lld_args = lld_args.clone();
-        match crate::worker::rlib_unpack::unpack_rlibs_for_dtlto(
-            &original_lld_args,
-            dtlto_cfg.dtlto_dir,
-            crate::dtlto_validate::DTLTO_CANONICAL_DIR,
-            crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
-            &orig_cwd,
-            dtlto_cfg.transparent_dtlto,
-        ) {
+        let stage_res = if dtlto_cfg.host_stage {
+            stage_inputs_over_uds(
+                dtlto_cfg.ipc_sock,
+                &original_lld_args,
+                &orig_cwd,
+                dtlto_cfg.transparent_dtlto,
+            )
+        } else {
+            crate::worker::rlib_unpack::unpack_rlibs_for_dtlto(
+                &original_lld_args,
+                dtlto_cfg.dtlto_dir,
+                crate::dtlto_validate::DTLTO_CANONICAL_DIR,
+                crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                &orig_cwd,
+                dtlto_cfg.transparent_dtlto,
+            )
+        };
+        match stage_res {
             Ok(outcome) if outcome.staged_bitcode_count > 0 => {
                 let mut dtlto_args = outcome.rewritten_args;
                 dtlto_args.push(format!(
@@ -2923,6 +3053,7 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let dtlto_transparent = std::env::var_os(ENV_LLD_DTLTO_TRANSPARENT).is_some_and(|v| v == "1");
+    let dtlto_host_stage = std::env::var_os(ENV_LLD_DTLTO_HOST_STAGE).is_some_and(|v| v == "1");
     let dtlto_cfg = match (dtlto_ipc_sock.as_deref(), dtlto_dir.as_deref(), dtlto_helper.as_deref())
     {
         (Some(ipc_sock), Some(dtlto_dir), Some(helper)) => Some(DtltoDriverConfig {
@@ -2931,6 +3062,7 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
             helper,
             fallback_sentinel: dtlto_fallback_sentinel.as_deref(),
             transparent_dtlto: dtlto_transparent,
+            host_stage: dtlto_host_stage,
         }),
         _ => None,
     };
@@ -5024,12 +5156,7 @@ mod tests {
                 }
                 other => panic!("expected Distribute, got {other:?}"),
             }
-            let mut resp1 = serde_json::to_string(&LldDtltoIpcResponse {
-                ok: true,
-                fallback_whole_link: false,
-                error: String::new(),
-            })
-            .unwrap();
+            let mut resp1 = serde_json::to_string(&LldDtltoIpcResponse::ok_empty()).unwrap();
             resp1.push('\n');
             s1.write_all(resp1.as_bytes()).unwrap();
             s1.flush().unwrap();
@@ -5039,12 +5166,9 @@ mod tests {
             let mut r2 = BufReader::new(&mut s2);
             let mut l2 = String::new();
             r2.read_line(&mut l2).unwrap();
-            let mut resp2 = serde_json::to_string(&LldDtltoIpcResponse {
-                ok: false,
-                fallback_whole_link: true,
-                error: "transient cap reached".to_string(),
-            })
-            .unwrap();
+            let mut resp2 =
+                serde_json::to_string(&LldDtltoIpcResponse::err(true, "transient cap reached"))
+                    .unwrap();
             resp2.push('\n');
             s2.write_all(resp2.as_bytes()).unwrap();
             s2.flush().unwrap();
@@ -5058,12 +5182,9 @@ mod tests {
             let mut r4 = BufReader::new(&mut s4);
             let mut l4 = String::new();
             r4.read_line(&mut l4).unwrap();
-            let mut resp4 = serde_json::to_string(&LldDtltoIpcResponse {
-                ok: false,
-                fallback_whole_link: false,
-                error: "fatal user error".to_string(),
-            })
-            .unwrap();
+            let mut resp4 =
+                serde_json::to_string(&LldDtltoIpcResponse::err(false, "fatal user error"))
+                    .unwrap();
             resp4.push('\n');
             s4.write_all(resp4.as_bytes()).unwrap();
             s4.flush().unwrap();
@@ -5255,12 +5376,7 @@ exit 0
                 assert!(matches!(req, LldDtltoIpcRequest::CleanupForFallback { .. }));
                 std::thread::sleep(Duration::from_millis(25));
                 std::fs::write(&cleanup_marker_c, b"acked").unwrap();
-                let mut resp = serde_json::to_string(&LldDtltoIpcResponse {
-                    ok: true,
-                    fallback_whole_link: false,
-                    error: String::new(),
-                })
-                .unwrap();
+                let mut resp = serde_json::to_string(&LldDtltoIpcResponse::ok_empty()).unwrap();
                 resp.push('\n');
                 stream.write_all(resp.as_bytes()).unwrap();
                 stream.flush().unwrap();
@@ -5301,6 +5417,7 @@ exit 0
                 helper: &fake_helper,
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: false,
+                host_stage: false,
             }),
         );
         assert_eq!(code_a, 0);
@@ -5361,6 +5478,7 @@ exit 0
                 helper: &fake_helper,
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: false,
+                host_stage: false,
             }),
         );
         assert_eq!(code_b, 0);
@@ -5453,12 +5571,7 @@ exit 1
                     }
                     other => panic!("expected CleanupForFallback, got {other:?}"),
                 }
-                let mut resp = serde_json::to_string(&LldDtltoIpcResponse {
-                    ok: true,
-                    fallback_whole_link: false,
-                    error: String::new(),
-                })
-                .unwrap();
+                let mut resp = serde_json::to_string(&LldDtltoIpcResponse::ok_empty()).unwrap();
                 resp.push('\n');
                 stream.write_all(resp.as_bytes()).unwrap();
                 stream.flush().unwrap();
@@ -5489,6 +5602,7 @@ exit 1
                 helper: &fake_helper,
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: true,
+                host_stage: false,
             }),
         );
         assert_eq!(code1, 1);
@@ -5522,6 +5636,7 @@ exit 1
                 helper: &fake_helper,
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: true,
+                host_stage: false,
             }),
         );
         assert_eq!(code2, 1);
@@ -5552,6 +5667,7 @@ exit 1
                 helper: &fake_helper,
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: true,
+                host_stage: false,
             }),
         );
         assert_eq!(code3, 1);
@@ -5565,5 +5681,175 @@ exit 1
         ipc_server.join().unwrap();
         assert_eq!(reasons.lock().unwrap().len(), 3);
         let _ = std::fs::remove_file(&ipc_sock);
+    }
+
+    #[test]
+    fn lld_driver_host_stage_sends_stage_inputs_ipc_and_runs_dtlto() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sysroot_dir = dir.path().join("sysroot");
+        let rustc_sysroot = dir.path().join("rustc_sysroot");
+        let dtlto_dir = dir.path().join("dtlto");
+        std::fs::create_dir_all(sysroot_dir.join("crt")).unwrap();
+        for crt in ["Scrt1.o", "crti.o", "crtbeginS.o", "crtendS.o", "crtn.o"] {
+            std::fs::write(sysroot_dir.join("crt").join(crt), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        }
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+        // Make dtlto_dir read-only to prove host_stage never writes into dtlto_dir directly.
+        std::fs::set_permissions(&dtlto_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let meta = sample_meta(true);
+        std::fs::write(
+            sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let main_o = dir.path().join("main.o");
+        let dep_rlib = dir.path().join("libdep.rlib");
+        std::fs::write(&main_o, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        std::fs::write(&dep_rlib, b"not-even-ar-because-host-handles-it").unwrap();
+
+        let ipc_sock = std::env::temp_dir().join(format!(
+            "mr-test-host-stage-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let _ = std::fs::remove_file(&ipc_sock);
+        let listener = UnixListener::bind(&ipc_sock).unwrap();
+
+        let lld_args_out = dir.path().join("lld_args.txt");
+        let fake_rust_lld = dir.path().join("rust-lld");
+        let fake_helper = dir.path().join("shardc-helper");
+        std::fs::write(&fake_helper, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(
+            &fake_rust_lld,
+            format!(
+                r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > '{out}'
+/usr/bin/python3 -c '
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+s.sendall((json.dumps({{"kind": "distribute", "dist_file_path": "/__shardc__/emit/out.dist-file.json"}}) + "\n").encode())
+resp = json.loads(s.recv(4096).decode().strip())
+assert resp["ok"], resp
+' '{sock}'
+exit 0
+"#,
+                out = lld_args_out.display(),
+                sock = ipc_sock.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rust_lld, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let expected_cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let dep_rlib_str = dep_rlib.to_string_lossy().into_owned();
+        let server = std::thread::spawn(move || {
+            // 1. StageInputs
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: LldDtltoIpcRequest = serde_json::from_str(line.trim()).unwrap();
+            let resp = match req {
+                LldDtltoIpcRequest::StageInputs {
+                    lld_args,
+                    cwd,
+                    extract_embedded_llvmbc,
+                } => {
+                    assert_eq!(cwd, expected_cwd);
+                    assert!(extract_embedded_llvmbc);
+                    assert!(lld_args.contains(&dep_rlib_str));
+                    let rewritten: Vec<String> = lld_args
+                        .into_iter()
+                        .map(|a| {
+                            if a == dep_rlib_str {
+                                "/__shardc__/dtlto/deadbeef.bc".to_string()
+                            } else {
+                                a
+                            }
+                        })
+                        .collect();
+                    LldDtltoIpcResponse {
+                        ok: true,
+                        fallback_whole_link: false,
+                        error: String::new(),
+                        rewritten_args: rewritten,
+                        staged_bitcode_count: 1,
+                        staged_native_count: 0,
+                        staged_total_bytes: 64,
+                    }
+                }
+                other => panic!("expected StageInputs, got {other:?}"),
+            };
+            let mut payload = serde_json::to_string(&resp).unwrap();
+            payload.push('\n');
+            stream.write_all(payload.as_bytes()).unwrap();
+            stream.flush().unwrap();
+
+            // 2. Distribute
+            let (mut stream2, _) = listener.accept().unwrap();
+            let mut reader2 = BufReader::new(&mut stream2);
+            let mut line2 = String::new();
+            reader2.read_line(&mut line2).unwrap();
+            let req2: LldDtltoIpcRequest = serde_json::from_str(line2.trim()).unwrap();
+            assert!(
+                matches!(req2, LldDtltoIpcRequest::Distribute { ref dist_file_path } if dist_file_path == "/__shardc__/emit/out.dist-file.json"),
+                "expected Distribute, got {req2:?}"
+            );
+            let mut payload2 = serde_json::to_string(&LldDtltoIpcResponse::ok_empty()).unwrap();
+            payload2.push('\n');
+            stream2.write_all(payload2.as_bytes()).unwrap();
+            stream2.flush().unwrap();
+        });
+
+        let sentinel = dir.path().join("dtlto_fallback");
+        let fallback_file = dir.path().join("lld_fallback.txt");
+        let code = run_lld_driver_inner(
+            &[
+                "-pie".to_string(),
+                main_o.to_string_lossy().into_owned(),
+                dep_rlib.to_string_lossy().into_owned(),
+            ],
+            &fake_rust_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            None,
+            None,
+            None,
+            None,
+            Some(DtltoDriverConfig {
+                ipc_sock: &ipc_sock,
+                dtlto_dir: &dtlto_dir,
+                helper: &fake_helper,
+                fallback_sentinel: Some(&sentinel),
+                transparent_dtlto: true,
+                host_stage: true,
+            }),
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&ipc_sock);
+        std::fs::set_permissions(&dtlto_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(code, 0);
+        assert!(std::fs::read_dir(&dtlto_dir).unwrap().next().is_none());
+        let lld_args: Vec<String> = std::fs::read_to_string(&lld_args_out)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(lld_args.contains(&"/__shardc__/dtlto/deadbeef.bc".to_string()));
+        assert!(!lld_args.contains(&dep_rlib.to_string_lossy().into_owned()));
+        assert!(lld_args.iter().any(|a| a.starts_with("--thinlto-distributor=")));
     }
 }

@@ -2550,6 +2550,8 @@ fn main() {
                     local_clang_bin: None,
                     work_dir: sandbox_root.path().join("work"),
                     transparent_dtlto: false,
+                    rlib_unpack_cache: None,
+                    input_rlib_digests: Arc::new(HashMap::new()),
                 }),
                 real_ws_manifest_root: None,
             },
