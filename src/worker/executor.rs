@@ -587,6 +587,154 @@ fn strip_ansi_csi(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+const VIRTUAL_SYSROOT_LINK_FALLBACK_PREFIX: &str = "virtual sysroot lld linking failed";
+const MAX_LINK_FALLBACK_EXCERPT_BYTES: usize = 384;
+const MAX_LINK_FALLBACK_WARN_STDERR_BYTES: usize = 4096;
+
+fn truncate_utf8_with_ellipsis(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    if max_bytes <= 3 {
+        let end = s.floor_char_boundary(max_bytes);
+        return s[..end].to_string();
+    }
+    let end = s.floor_char_boundary(max_bytes - 3);
+    format!("{}...", &s[..end])
+}
+
+pub(crate) fn format_virtual_sysroot_link_fallback_reason(
+    stderr: &str,
+    stdout: Option<&str>,
+) -> String {
+    const ACTIONABLE_TOKENS: &[&str] = &[
+        "ld.lld",
+        "rust-lld",
+        "shardc-lld-driver",
+        "dtlto",
+        "undefined symbol",
+        "cannot find",
+        "unable to find",
+        "relocation",
+        "out of memory",
+        "no space left",
+        "file too large",
+        "permission denied",
+        "error:",
+        "failed",
+    ];
+
+    let mut actionable_line: Option<String> = None;
+    let mut fallback_line: Option<String> = None;
+
+    for raw_line in stderr.lines().chain(stdout.into_iter().flat_map(str::lines)) {
+        let stripped = strip_ansi_csi(raw_line);
+        let trimmed = stripped.trim();
+        let normalized = trimmed
+            .strip_prefix("= note:")
+            .or_else(|| trimmed.strip_prefix("note:"))
+            .unwrap_or(trimmed)
+            .trim();
+
+        if normalized.is_empty()
+            || normalized.chars().all(|c| c == '|' || c.is_whitespace())
+            || normalized.starts_with('"')
+            || normalized.starts_with("LC_ALL=")
+        {
+            continue;
+        }
+
+        let lower = normalized.to_ascii_lowercase();
+        if (lower.contains("linking with ") && lower.contains("failed"))
+            || lower.contains("aborting due to")
+            || lower.contains("some arguments are omitted")
+            || lower.contains("for more information")
+            || lower.contains("use --verbose")
+        {
+            continue;
+        }
+
+        if ACTIONABLE_TOKENS.iter().any(|tok| lower.contains(tok)) {
+            actionable_line = Some(normalized.to_string());
+            break;
+        }
+        if fallback_line.is_none() {
+            fallback_line = Some(normalized.to_string());
+        }
+    }
+
+    let Some(selected) = actionable_line.or(fallback_line) else {
+        return VIRTUAL_SYSROOT_LINK_FALLBACK_PREFIX.to_string();
+    };
+
+    let mut cleaned = String::with_capacity(selected.len());
+    for c in selected.chars() {
+        if matches!(c, '\t' | '\r' | '\n') {
+            cleaned.push(' ');
+        } else if !c.is_control() {
+            cleaned.push(c);
+        }
+    }
+
+    let mut redacted = String::with_capacity(cleaned.len());
+    let mut i = 0;
+    let mut prev_char: Option<char> = None;
+    while i < cleaned.len() {
+        let ch = cleaned[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        let trigger_ok = match prev_char {
+            None => true,
+            Some(p) => p.is_whitespace() || matches!(p, '(' | '"' | '\'' | '`' | '='),
+        };
+        if ch == '/' && trigger_ok {
+            let start = i;
+            let mut end = i + ch_len;
+            while end < cleaned.len() {
+                let next_ch = cleaned[end..].chars().next().unwrap();
+                if next_ch.is_whitespace()
+                    || matches!(next_ch, ')' | '"' | '\'' | '`' | ',' | ';' | ':')
+                {
+                    break;
+                }
+                end += next_ch.len_utf8();
+            }
+            let seg = &cleaned[start..end];
+            if seg.len() > 1 && !seg.starts_with("/__shardc__/") {
+                redacted.push_str("<path>");
+            } else {
+                redacted.push_str(seg);
+            }
+            prev_char = cleaned[..end].chars().next_back();
+            i = end;
+        } else {
+            redacted.push(ch);
+            prev_char = Some(ch);
+            i += ch_len;
+        }
+    }
+
+    let mut collapsed = String::with_capacity(redacted.len());
+    let mut prev_space = false;
+    for c in redacted.trim().chars() {
+        if c == ' ' {
+            if !prev_space {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            collapsed.push(c);
+            prev_space = false;
+        }
+    }
+    let excerpt_trimmed = collapsed.trim();
+    if excerpt_trimmed.is_empty() {
+        return VIRTUAL_SYSROOT_LINK_FALLBACK_PREFIX.to_string();
+    }
+
+    let excerpt = truncate_utf8_with_ellipsis(excerpt_trimmed, MAX_LINK_FALLBACK_EXCERPT_BYTES);
+    format!("{VIRTUAL_SYSROOT_LINK_FALLBACK_PREFIX}: {excerpt}")
+}
+
 fn collect_diagnostic_texts_from_json(val: &serde_json::Value, out: &mut Vec<String>) {
     let Some(obj) = val.as_object() else {
         return;
@@ -1596,10 +1744,10 @@ fn parse_and_validate_dist_file(
     let mut job_specs = Vec::with_capacity(dist.jobs.len());
     let mut job_out_rels = Vec::with_capacity(dist.jobs.len());
 
-    let mut hash_or_cached = |root_dir: &Path, rel_path: &Path| -> Result<String, String> {
+    let mut hash_or_cached = |root_dir: &Path, rel_path: &Path| -> Result<(String, u64), String> {
         let cache_key = (root_dir.to_path_buf(), rel_path.to_path_buf());
-        if let Some((digest, _)) = hashed_cache.get(&cache_key) {
-            return Ok(digest.clone());
+        if let Some((digest, size_bytes)) = hashed_cache.get(&cache_key) {
+            return Ok((digest.clone(), *size_bytes));
         }
         let (digest, size_bytes) = hash_confined_dtlto_input_bounded(root_dir, rel_path)?;
         if !digest_to_host_file.contains_key(&digest) {
@@ -1619,7 +1767,7 @@ fn parse_and_validate_dist_file(
             );
         }
         hashed_cache.insert(cache_key, (digest.clone(), size_bytes));
-        Ok(digest)
+        Ok((digest, size_bytes))
     };
 
     for (idx, job) in dist.jobs.iter().enumerate() {
@@ -1671,7 +1819,7 @@ fn parse_and_validate_dist_file(
             .to_str()
             .ok_or_else(|| format!("DTLTO job {idx} primary filename is not UTF-8"))?
             .to_string();
-        let primary_bc_digest = hash_or_cached(dtlto_dir, &primary_rel)?;
+        let (primary_bc_digest, primary_bc_raw_size) = hash_or_cached(dtlto_dir, &primary_rel)?;
 
         let (idx_root, idx_rel) = if let Some(rel) =
             safe_fs::resolve_rel_under_root(emit_dir, "/__shardc__/emit", Path::new(idx_path))
@@ -1697,10 +1845,11 @@ fn parse_and_validate_dist_file(
                 "DTLTO job {idx} index {idx_path:?} escapes emit/dtlto roots"
             ));
         };
-        let index_bc_digest = hash_or_cached(idx_root, &idx_rel)?;
+        let (index_bc_digest, _index_bc_raw_size) = hash_or_cached(idx_root, &idx_rel)?;
         let index_bc_name = format!("{index_bc_digest}.thinlto.bc");
 
         let mut imports = Vec::with_capacity(job.inputs.len() - 2);
+        let mut heaviest_import: Option<(u64, String)> = None;
         for imp_path in &job.inputs[2..] {
             let imp_rel = safe_fs::resolve_rel_under_root(
                 dtlto_dir,
@@ -1719,12 +1868,22 @@ fn parse_and_validate_dist_file(
                 .to_str()
                 .ok_or_else(|| format!("DTLTO job {idx} import filename is not UTF-8"))?
                 .to_string();
-            let imp_digest = hash_or_cached(dtlto_dir, &imp_rel)?;
+            let (imp_digest, imp_size) = hash_or_cached(dtlto_dir, &imp_rel)?;
+            let replace_heaviest = match &heaviest_import {
+                None => true,
+                Some((best_size, best_digest)) => {
+                    imp_size > *best_size || (imp_size == *best_size && imp_digest < *best_digest)
+                }
+            };
+            if replace_heaviest {
+                heaviest_import = Some((imp_size, imp_digest.clone()));
+            }
             imports.push(crate::proto::ThinLtoImportInput {
                 name: imp_name,
                 digest: imp_digest,
             });
         }
+        let cluster_affinity_digest = heaviest_import.map(|(_, d)| d).unwrap_or_default();
 
         job_specs.push(crate::proto::ThinLtoJobSpec {
             job_index: idx as u32,
@@ -1733,6 +1892,8 @@ fn parse_and_validate_dist_file(
             index_bc_name,
             index_bc_digest,
             imports,
+            primary_bc_raw_size,
+            cluster_affinity_digest,
         });
     }
 
@@ -6270,14 +6431,29 @@ impl Executor for LocalProcessExecutor {
                             }
                         }
                     }
-                    tracing::debug!(
+                    let rustdoc_stdout = ctx.rustdoc_test.as_ref().map(|_| stdout_lossy.as_ref());
+                    let reason =
+                        format_virtual_sysroot_link_fallback_reason(&stderr_lossy, rustdoc_stdout);
+                    let warn_stderr = truncate_utf8_with_ellipsis(
+                        stderr_lossy.trim(),
+                        MAX_LINK_FALLBACK_WARN_STDERR_BYTES,
+                    );
+                    let warn_stdout = rustdoc_stdout.map(|s| {
+                        truncate_utf8_with_ellipsis(
+                            s.trim(),
+                            MAX_LINK_FALLBACK_WARN_STDERR_BYTES,
+                        )
+                    });
+                    tracing::warn!(
                         job_id = %ctx.job_id,
                         missing_native_libs = ?missing_native_libs,
-                        stderr = %stderr_lossy.trim(),
+                        reason = %reason,
+                        stderr = %warn_stderr,
+                        stdout = ?warn_stdout,
                         "virtual sysroot lld linking failed; advising local fallback"
                     );
                     return ExecutionOutcome::LinkFallback {
-                        reason: "virtual sysroot lld linking failed".to_string(),
+                        reason,
                         missing_native_libs,
                     };
                 }
@@ -14968,5 +15144,195 @@ with open(out_dir + "/output.o", "wb") as f:
         assert_eq!(t1.resolve(None), None);
         assert_eq!(t3.resolve(None), None);
         assert_eq!(ElfGlibcTracker::default().resolve(None), None);
+    }
+
+    #[test]
+    fn format_virtual_sysroot_link_fallback_reason_extracts_sanitizes_and_bounds() {
+        // (a) + (b) Realistic multi-line rustc stderr skips gutter, cmdline echo, and boilerplate.
+        let realistic = concat!(
+            "\x1b[1;31merror\x1b[0m: linking with `/__shardc__/bin/shardc-lld-driver` failed: exit status: 1\n",
+            "  |\n",
+            "  = note:  \"/__shardc__/bin/shardc-lld-driver\" \"-m64\" \"-flavor\" \"gnu\"\n",
+            "  = note: some arguments are omitted. use `--verbose` to show all linker arguments\n",
+            "  = note: rust-lld: error: undefined symbol: foo\n",
+            "  = note: referenced by main.rs\n",
+        );
+        let reason_b = format_virtual_sysroot_link_fallback_reason(realistic, None);
+        assert!(
+            reason_b.starts_with(VIRTUAL_SYSROOT_LINK_FALLBACK_PREFIX),
+            "got {reason_b}"
+        );
+        assert_eq!(
+            reason_b,
+            "virtual sysroot lld linking failed: rust-lld: error: undefined symbol: foo"
+        );
+        assert!(reason_b.len() <= 512);
+
+        // (c) Extracts shardc-lld-driver (dtlto) messages.
+        let dtlto_err = concat!(
+            "error: linking with `/__shardc__/bin/shardc-lld-driver` failed: exit status: 1\n",
+            "  = note: shardc-lld-driver (dtlto): failed uploading transient blob\n",
+        );
+        let reason_c = format_virtual_sysroot_link_fallback_reason(dtlto_err, None);
+        assert_eq!(
+            reason_c,
+            "virtual sysroot lld linking failed: shardc-lld-driver (dtlto): failed uploading transient blob"
+        );
+
+        // (d) + (e) Strips ANSI/control chars and redacts host paths while preserving /__shardc__/dtlto/...
+        let path_err = "  = note: \x1b[31merror:\x1b[0m\x07 bad input /home/ubuntu/work/a.o (/home/ubuntu/src/main.rs:10) \"/home/ubuntu/a.o\" --sysroot=/home/ubuntu/sys with /__shardc__/dtlto/abc.bc and /\n";
+        let reason_e = format_virtual_sysroot_link_fallback_reason(path_err, None);
+        assert_eq!(
+            reason_e,
+            "virtual sysroot lld linking failed: error: bad input <path> (<path>:10) \"<path>\" --sysroot=<path> with /__shardc__/dtlto/abc.bc and /"
+        );
+        assert!(!reason_e.contains('\x1b'));
+        assert!(!reason_e.contains('\x07'));
+
+        // (f) Enforces <= 512 B UTF-8-safe truncation on multi-byte input.
+        let multibyte = format!("rust-lld: error: {}", "é".repeat(300));
+        let reason_f = format_virtual_sysroot_link_fallback_reason(&multibyte, None);
+        assert!(reason_f.len() <= 512, "len = {}", reason_f.len());
+        assert!(reason_f.ends_with("..."), "got {reason_f}");
+        assert!(
+            reason_f.len()
+                <= VIRTUAL_SYSROOT_LINK_FALLBACK_PREFIX.len() + 2 + MAX_LINK_FALLBACK_EXCERPT_BYTES
+        );
+
+        // (g) Falls back to exact prefix when stderr has only boilerplate or control-only lines.
+        let boilerplate = concat!(
+            "error: linking with `/__shardc__/bin/shardc-lld-driver` failed: exit status: 1\n",
+            "  |\n",
+            "  = note: \"/__shardc__/bin/shardc-lld-driver\" \"-m64\"\n",
+            "  = note: some arguments are omitted\n",
+            "note: for more information, run with --verbose\n",
+            "error: aborting due to 1 previous error\n",
+        );
+        assert_eq!(
+            format_virtual_sysroot_link_fallback_reason(boilerplate, None),
+            VIRTUAL_SYSROOT_LINK_FALLBACK_PREFIX
+        );
+        assert_eq!(
+            format_virtual_sysroot_link_fallback_reason("\x01\x02\x07\n", None),
+            VIRTUAL_SYSROOT_LINK_FALLBACK_PREFIX
+        );
+
+        // Also checks rustdoc stdout when provided.
+        let reason_stdout = format_virtual_sysroot_link_fallback_reason(
+            "",
+            Some("note: ld.lld: error: cannot find -lfoo\n"),
+        );
+        assert_eq!(
+            reason_stdout,
+            "virtual sysroot lld linking failed: ld.lld: error: cannot find -lfoo"
+        );
+    }
+
+    #[test]
+    fn parse_dist_file_populates_primary_size_and_heaviest_import_cluster() {
+        let dir = tempfile::tempdir().unwrap();
+        let dtlto_dir = dir.path().join("dtlto");
+        let emit_dir = dir.path().join("emit");
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+        std::fs::create_dir_all(&emit_dir).unwrap();
+
+        let primary_bytes = b"BC\xc0\xdeprimary-module-payload";
+        let small_imp_bytes = b"small-imp";
+        let eq_imp_1_bytes = b"equal-imp-1-payload";
+        let eq_imp_2_bytes = b"equal-imp-2-payload";
+        let idx_bytes = b"thinlto-idx";
+
+        let primary_digest = blake3::hash(primary_bytes).to_hex().to_string();
+        let small_digest = blake3::hash(small_imp_bytes).to_hex().to_string();
+        let eq_1_digest = blake3::hash(eq_imp_1_bytes).to_hex().to_string();
+        let eq_2_digest = blake3::hash(eq_imp_2_bytes).to_hex().to_string();
+        let expected_tie_digest = std::cmp::min(eq_1_digest.clone(), eq_2_digest.clone());
+
+        let primary_name = format!("{primary_digest}.bc");
+        let small_name = format!("{small_digest}.bc");
+        let eq_1_name = format!("{eq_1_digest}.bc");
+        let eq_2_name = format!("{eq_2_digest}.bc");
+
+        std::fs::write(dtlto_dir.join(&primary_name), primary_bytes).unwrap();
+        std::fs::write(dtlto_dir.join(&small_name), small_imp_bytes).unwrap();
+        std::fs::write(dtlto_dir.join(&eq_1_name), eq_imp_1_bytes).unwrap();
+        std::fs::write(dtlto_dir.join(&eq_2_name), eq_imp_2_bytes).unwrap();
+        std::fs::write(emit_dir.join("m0.thinlto.bc"), idx_bytes).unwrap();
+        std::fs::write(emit_dir.join("m1.thinlto.bc"), idx_bytes).unwrap();
+
+        let dist_json = serde_json::json!({
+            "common": {
+                "args": [
+                    crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER,
+                    "-c",
+                    "--target=x86_64-unknown-linux-gnu",
+                    "-O2"
+                ],
+                "inputs": []
+            },
+            "jobs": [
+                {
+                    "args": [
+                        format!("/__shardc__/dtlto/{primary_name}"),
+                        "-fthinlto-index=/__shardc__/emit/m0.thinlto.bc",
+                        "-o",
+                        "/__shardc__/emit/m0.native.o"
+                    ],
+                    "inputs": [
+                        format!("/__shardc__/dtlto/{primary_name}"),
+                        "/__shardc__/emit/m0.thinlto.bc",
+                        format!("/__shardc__/dtlto/{small_name}"),
+                        format!("/__shardc__/dtlto/{eq_1_name}"),
+                        format!("/__shardc__/dtlto/{eq_2_name}")
+                    ],
+                    "outputs": ["/__shardc__/emit/m0.native.o"]
+                },
+                {
+                    "args": [
+                        format!("/__shardc__/dtlto/{primary_name}"),
+                        "-fthinlto-index=/__shardc__/emit/m1.thinlto.bc",
+                        "-o",
+                        "/__shardc__/emit/m1.native.o"
+                    ],
+                    "inputs": [
+                        format!("/__shardc__/dtlto/{primary_name}"),
+                        "/__shardc__/emit/m1.thinlto.bc"
+                    ],
+                    "outputs": ["/__shardc__/emit/m1.native.o"]
+                }
+            ]
+        });
+        std::fs::write(
+            emit_dir.join("out.dist-file.json"),
+            serde_json::to_vec(&dist_json).unwrap(),
+        )
+        .unwrap();
+
+        let tracked = std::sync::Mutex::new(HashSet::new());
+        let parsed = parse_and_validate_dist_file(
+            "/__shardc__/emit/out.dist-file.json",
+            &emit_dir,
+            &dtlto_dir,
+            "x86_64-unknown-linux-gnu",
+            22,
+            "job-dist-hints",
+            &tracked,
+        )
+        .expect("dist-file.json must parse");
+
+        assert_eq!(parsed.submit.jobs.len(), 2);
+        assert_eq!(
+            parsed.submit.jobs[0].primary_bc_raw_size,
+            primary_bytes.len() as u64
+        );
+        assert_eq!(
+            parsed.submit.jobs[0].cluster_affinity_digest,
+            expected_tie_digest
+        );
+        assert_eq!(
+            parsed.submit.jobs[1].primary_bc_raw_size,
+            primary_bytes.len() as u64
+        );
+        assert_eq!(parsed.submit.jobs[1].cluster_affinity_digest, "");
     }
 }

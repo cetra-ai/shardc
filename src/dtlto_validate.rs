@@ -295,6 +295,20 @@ pub fn validate_dtlto_batch_submit(
             &job.index_bc_digest,
             &job.imports,
         )?;
+        if job.primary_bc_raw_size > MAX_DTLTO_SINGLE_INPUT_BYTES {
+            return Err(format!(
+                "DTLTO job {} primary_bc_raw_size ({}) exceeds max ({MAX_DTLTO_SINGLE_INPUT_BYTES})",
+                job.job_index, job.primary_bc_raw_size
+            ));
+        }
+        if !job.cluster_affinity_digest.is_empty()
+            && !is_valid_blake3_hex(&job.cluster_affinity_digest)
+        {
+            return Err(format!(
+                "DTLTO job {} has invalid cluster_affinity_digest",
+                job.job_index
+            ));
+        }
         unique_digests.insert(job.primary_bc_digest.clone());
         unique_digests.insert(job.index_bc_digest.clone());
         for imp in &job.imports {
@@ -406,6 +420,8 @@ mod tests {
                 name: format!("imp{d_suffix}.bc"),
                 digest: digest(d_suffix),
             }],
+            primary_bc_raw_size: 0,
+            cluster_affinity_digest: String::new(),
         }
     }
 
@@ -612,6 +628,8 @@ mod tests {
                     digest: digest('c'),
                 },
             ],
+            primary_bc_raw_size: 0,
+            cluster_affinity_digest: String::new(),
         };
         let args = vec![
             "--target=x86_64-unknown-linux-gnu".to_string(),
@@ -730,5 +748,97 @@ mod tests {
         )
         .unwrap();
         assert_ne!(k_base, k_diff_index);
+    }
+
+    #[test]
+    fn rejects_oversize_primary_bc_raw_size_and_invalid_cluster_affinity_digest() {
+        let valid_submit = |primary_bc_raw_size: u64, cluster_affinity_digest: String| {
+            let mut job = sample_job(0, 'c');
+            job.primary_bc_raw_size = primary_bc_raw_size;
+            job.cluster_affinity_digest = cluster_affinity_digest;
+            ThinLtoBatchSubmit {
+                batch_id: "batch-hints".to_string(),
+                parent_job_id: "job-hints".to_string(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![job],
+            }
+        };
+
+        // 0 size + empty cluster_affinity_digest accepted.
+        assert!(validate_dtlto_batch_submit(&valid_submit(0, String::new())).is_ok());
+        // Exact max size + valid 64-hex digest accepted.
+        assert!(
+            validate_dtlto_batch_submit(&valid_submit(MAX_DTLTO_SINGLE_INPUT_BYTES, digest('d')))
+                .is_ok()
+        );
+
+        // Oversize primary_bc_raw_size rejected.
+        let err_size =
+            validate_dtlto_batch_submit(&valid_submit(MAX_DTLTO_SINGLE_INPUT_BYTES + 1, String::new()))
+                .unwrap_err();
+        assert!(
+            err_size.contains("primary_bc_raw_size"),
+            "unexpected error: {err_size}"
+        );
+
+        // Invalid cluster_affinity_digest (non-hex, uppercase, wrong length) rejected.
+        for bad_digest in [
+            "not-hex".to_string(),
+            "A".repeat(64),
+            "a".repeat(63),
+            "a".repeat(65),
+            format!("{}g", "a".repeat(63)),
+        ] {
+            let err_cluster =
+                validate_dtlto_batch_submit(&valid_submit(1024, bad_digest.clone())).unwrap_err();
+            assert!(
+                err_cluster.contains("cluster_affinity_digest"),
+                "expected cluster_affinity_digest error for {bad_digest:?}, got {err_cluster}"
+            );
+        }
+    }
+
+    #[test]
+    fn object_cache_key_ignores_scheduling_hints() {
+        let base = ThinLtoJobSpec {
+            job_index: 0,
+            primary_bc_name: "mod0.bc".to_string(),
+            primary_bc_digest: digest('a'),
+            index_bc_name: "mod0.thinlto.bc".to_string(),
+            index_bc_digest: digest('b'),
+            imports: vec![ThinLtoImportInput {
+                name: "imp_c.bc".to_string(),
+                digest: digest('c'),
+            }],
+            primary_bc_raw_size: 0,
+            cluster_affinity_digest: String::new(),
+        };
+        let mut hinted = base.clone();
+        hinted.primary_bc_raw_size = 123_456_789;
+        hinted.cluster_affinity_digest = digest('f');
+
+        let args = vec![
+            "--target=x86_64-unknown-linux-gnu".to_string(),
+            "-O2".to_string(),
+        ];
+        let k_base = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &base,
+        )
+        .unwrap();
+        let k_hinted = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &hinted,
+        )
+        .unwrap();
+        assert_eq!(k_base, k_hinted);
     }
 }

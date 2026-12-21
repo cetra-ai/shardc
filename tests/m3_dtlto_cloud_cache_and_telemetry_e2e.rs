@@ -599,6 +599,8 @@ async fn m3_cloud_thinlto_cache_cold_miss_then_full_hit_zero_upload_and_pr_edit_
         index_bc_name: "a.bc.thinlto.bc".to_string(),
         index_bc_digest: a_idx_d.clone(),
         imports: Vec::new(),
+        primary_bc_raw_size: 0,
+        cluster_affinity_digest: String::new(),
     };
     let spec_b = ThinLtoJobSpec {
         job_index: 1,
@@ -607,6 +609,8 @@ async fn m3_cloud_thinlto_cache_cold_miss_then_full_hit_zero_upload_and_pr_edit_
         index_bc_name: "b.bc.thinlto.bc".to_string(),
         index_bc_digest: b_idx_d.clone(),
         imports: Vec::new(),
+        primary_bc_raw_size: 0,
+        cluster_affinity_digest: String::new(),
     };
 
     // --- Batch 1: Cold miss (2 modules -> 0 hits, 2 misses, both compiled by mock peer) ---
@@ -808,6 +812,8 @@ async fn m3_cloud_thinlto_cache_cold_miss_then_full_hit_zero_upload_and_pr_edit_
         index_bc_name: "a.bc.thinlto.bc".to_string(),
         index_bc_digest: a_idx_v2_d.clone(),
         imports: Vec::new(),
+        primary_bc_raw_size: 0,
+        cluster_affinity_digest: String::new(),
     };
 
     let (mut exec_s3, job3_id) =
@@ -1060,6 +1066,8 @@ async fn m3_tenant_isolation_quota_isolation_and_purge_tenant_cache() {
                             index_bc_name: format!("{tag}.bc.thinlto.bc"),
                             index_bc_digest: idx_d.clone(),
                             imports: Vec::new(),
+                            primary_bc_raw_size: 0,
+                            cluster_affinity_digest: String::new(),
                         }],
                     },
                 )),
@@ -1361,6 +1369,8 @@ async fn m3_stale_evicted_row_self_heals_as_miss() {
         index_bc_name: "heal.bc.thinlto.bc".to_string(),
         index_bc_digest: idx_d.clone(),
         imports: Vec::new(),
+        primary_bc_raw_size: 0,
+        cluster_affinity_digest: String::new(),
     };
 
     // 1. Batch 1 populates the cache and completes its parent job to release `.o` pins.

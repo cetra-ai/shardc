@@ -923,6 +923,11 @@ message ThinLtoJobSpec {
   string index_bc_name = 4;
   string index_bc_digest = 5;
   repeated ThinLtoImportInput imports = 6;
+  // Optional raw byte size of primary_bc (0 = unspecified, backwards compatible).
+  uint64 primary_bc_raw_size = 7;
+  // Optional 64-hex BLAKE3 digest of the job's heaviest imported .bc module
+  // (empty = no imports or unspecified). Pure scheduling hint; NEVER hashed into cache keys.
+  string cluster_affinity_digest = 8;
 }
 
 message ThinLtoBatchSubmit {

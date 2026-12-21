@@ -5864,6 +5864,8 @@ mod tests {
                         index_bc_name: "hit.thinlto.bc".to_string(),
                         index_bc_digest: hit_digest.clone(),
                         imports: vec![],
+                        primary_bc_raw_size: 0,
+                        cluster_affinity_digest: String::new(),
                     },
                     crate::proto::ThinLtoJobSpec {
                         job_index: 1,
@@ -5872,6 +5874,8 @@ mod tests {
                         index_bc_name: "miss.thinlto.bc".to_string(),
                         index_bc_digest: miss_digest.clone(),
                         imports: vec![],
+                        primary_bc_raw_size: 0,
+                        cluster_affinity_digest: String::new(),
                     },
                     crate::proto::ThinLtoJobSpec {
                         job_index: 2,
@@ -5880,6 +5884,8 @@ mod tests {
                         index_bc_name: "miss2.thinlto.bc".to_string(),
                         index_bc_digest: miss_digest.clone(),
                         imports: vec![],
+                        primary_bc_raw_size: 0,
+                        cluster_affinity_digest: String::new(),
                     },
                 ],
             };

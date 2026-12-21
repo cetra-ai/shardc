@@ -23952,6 +23952,8 @@ mod tests {
                 index_bc_name: format!("{idx_digest}.{i}.thinlto.bc"),
                 index_bc_digest: idx_digest.clone(),
                 imports: Vec::new(),
+                primary_bc_raw_size: 0,
+                cluster_affinity_digest: String::new(),
             })
             .collect();
         let (req_blobs, _hits) = state.submit_dtlto_batch(
@@ -24281,6 +24283,8 @@ mod tests {
                         index_bc_name: format!("{idx_digest}.0.thinlto.bc"),
                         index_bc_digest: idx_digest.clone(),
                         imports: Vec::new(),
+                        primary_bc_raw_size: 0,
+                        cluster_affinity_digest: String::new(),
                     },
                     ThinLtoJobSpec {
                         job_index: 1,
@@ -24289,6 +24293,8 @@ mod tests {
                         index_bc_name: format!("{idx_digest}.1.thinlto.bc"),
                         index_bc_digest: idx_digest.clone(),
                         imports: Vec::new(),
+                        primary_bc_raw_size: 0,
+                        cluster_affinity_digest: String::new(),
                     },
                 ],
             },
@@ -24322,6 +24328,8 @@ mod tests {
                     index_bc_name: format!("{idx_digest}.0.thinlto.bc"),
                     index_bc_digest: idx_digest.clone(),
                     imports: Vec::new(),
+                    primary_bc_raw_size: 0,
+                    cluster_affinity_digest: String::new(),
                 }],
             },
         );
@@ -24606,6 +24614,8 @@ mod tests {
                         index_bc_name: format!("{idx_digest}.0.thinlto.bc"),
                         index_bc_digest: idx_digest.clone(),
                         imports: Vec::new(),
+                        primary_bc_raw_size: 0,
+                        cluster_affinity_digest: String::new(),
                     },
                     ThinLtoJobSpec {
                         job_index: 1,
@@ -24614,6 +24624,8 @@ mod tests {
                         index_bc_name: format!("{idx_digest}.1.thinlto.bc"),
                         index_bc_digest: idx_digest.clone(),
                         imports: Vec::new(),
+                        primary_bc_raw_size: 0,
+                        cluster_affinity_digest: String::new(),
                     },
                 ],
             },
@@ -24902,6 +24914,8 @@ mod tests {
             index_bc_name: format!("mod{job_index}.thinlto.bc"),
             index_bc_digest: idx_d.to_string(),
             imports: Vec::new(),
+            primary_bc_raw_size: 0,
+            cluster_affinity_digest: String::new(),
         };
 
         // Keep an unrelated `.rlib` in `cas_visibility` for `acme` to prove DTLTO LRU reclamation

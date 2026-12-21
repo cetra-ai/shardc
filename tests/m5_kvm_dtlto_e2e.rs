@@ -2502,6 +2502,8 @@ async fn m5_kvm_link_leader_vsock_bridge_enforces_trust_boundary_parks_zero_slot
                 index_bc_name: "m0.bc.thinlto.bc".to_string(),
                 index_bc_digest: EMPTY_BLAKE3_HEX.to_string(),
                 imports: Vec::new(),
+                primary_bc_raw_size: 0,
+                cluster_affinity_digest: String::new(),
             }],
         };
         let encoded = tampered_submit.encode_to_vec();
@@ -2599,6 +2601,8 @@ async fn m5_kvm_link_leader_vsock_bridge_enforces_trust_boundary_parks_zero_slot
                 index_bc_name: "m0.bc.thinlto.bc".to_string(),
                 index_bc_digest: EMPTY_BLAKE3_HEX.to_string(),
                 imports: Vec::new(),
+                primary_bc_raw_size: 0,
+                cluster_affinity_digest: String::new(),
             }],
         };
         let encoded = bad_flags_submit.encode_to_vec();
