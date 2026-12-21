@@ -504,19 +504,28 @@ pub fn effective_max_cargo_jobs(configured: Option<u32>, local_cores: u32) -> u3
     }
 }
 
-/// Returns `Some(local_cores.max(1))` when `shardc` amplified `CARGO_BUILD_JOBS`
-/// above `local_cores` and the user did not already set `CMAKE_BUILD_PARALLEL_LEVEL`,
-/// preventing CMake-based `build.rs` scripts from inheriting the amplified job count.
+/// Returns `CMAKE_BUILD_PARALLEL_LEVEL` when `shardc` amplified `CARGO_BUILD_JOBS`
+/// above `local_cores` and the user did not already set `CMAKE_BUILD_PARALLEL_LEVEL`:
+/// - When `remote_cc_active` is `true` (both C and C++ remote wrappers injected for a
+///   non-cross build with remote clang workers supporting the target), returns
+///   `Some(amplified_jobs)` so CMake builds fan out across the cluster.
+/// - When `remote_cc_active` is `false`, returns `Some(local_cores.max(1))` so local CMake builds
+///   do not fork-bomb thin clients.
 pub fn default_cmake_build_parallel_level(
     amplified_jobs: u32,
     local_cores: u32,
     client_env: &HashMap<String, String>,
+    remote_cc_active: bool,
 ) -> Option<u32> {
     if amplified_jobs > local_cores
         && crate::client::env::get_env_for_platform(client_env, "CMAKE_BUILD_PARALLEL_LEVEL")
             .is_none()
     {
-        Some(local_cores.max(1))
+        if remote_cc_active {
+            Some(amplified_jobs)
+        } else {
+            Some(local_cores.max(1))
+        }
     } else {
         None
     }
@@ -2341,6 +2350,8 @@ pub async fn run_cargo(
 
     let mut latest_client_version: Option<String> = None;
     let mut cluster_cas_marker: Option<(String, u64)> = None;
+    let mut amplified_cargo_jobs: Option<(u32, u32)> = None;
+    let mut cluster_has_remote_clang_for_host = false;
     let mut host_triple = if let Some(ref dc) = daemon {
         let mut probe_env = client_env.clone();
         if let Some(plus_tc) = extract_cargo_plus_toolchain(cargo_args) {
@@ -2388,6 +2399,25 @@ pub async fn run_cargo(
             {
                 eprintln!("{notice}");
             }
+            cluster_has_remote_clang_for_host = effective_target == tc.host_triple
+                && status.workers.iter().any(|w| {
+                    w.clang.as_ref().is_some_and(|c| {
+                        crate::coordinator::validate::clang_supports_target_lang(
+                            c,
+                            &tc.host_triple,
+                            "c",
+                        )
+                    })
+                })
+                && status.workers.iter().any(|w| {
+                    w.clang.as_ref().is_some_and(|c| {
+                        crate::coordinator::validate::clang_supports_target_lang(
+                            c,
+                            &tc.host_triple,
+                            "c++",
+                        )
+                    })
+                });
             if should_amplify_jobs {
                 let cluster_cores = effective_cluster_cores_for_build(&status, &effective_target);
                 let local_cores = u32::try_from(
@@ -2407,11 +2437,7 @@ pub async fn run_cargo(
                     thin_client,
                 ) {
                     cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
-                    if let Some(cmake_jobs) =
-                        default_cmake_build_parallel_level(jobs, local_cores, &client_env)
-                    {
-                        cmd.env("CMAKE_BUILD_PARALLEL_LEVEL", cmake_jobs.to_string());
-                    }
+                    amplified_cargo_jobs = Some((jobs, local_cores));
                 }
             }
         }
@@ -2438,6 +2464,8 @@ pub async fn run_cargo(
         host_triple = probe_host_triple_via_rustc(&rustc_bin, cwd).await;
     }
 
+    let mut cc_injected = false;
+    let mut cxx_injected = false;
     if cc_wrapper_eligible
         && let Some(ref triple) = host_triple
         && (!cfg!(windows)
@@ -2464,10 +2492,12 @@ pub async fn run_cargo(
                 if should_inject_cc_wrapper_for_family(false, triple, &env_lookup) {
                     cmd.env("HOST_CC", &cc_link);
                     cmd.env(format!("CC_{triple_underscores}"), &cc_link);
+                    cc_injected = true;
                 }
                 if should_inject_cc_wrapper_for_family(true, triple, &env_lookup) {
                     cmd.env("HOST_CXX", &cxx_link);
                     cmd.env(format!("CXX_{triple_underscores}"), &cxx_link);
+                    cxx_injected = true;
                 }
             }
             Err(err) => {
@@ -2477,6 +2507,16 @@ pub async fn run_cargo(
                 );
             }
         }
+    }
+    let remote_cc_active = cc_injected
+        && cxx_injected
+        && config.client.remote_c_compiles
+        && cluster_has_remote_clang_for_host;
+    if let Some((jobs, local_cores)) = amplified_cargo_jobs
+        && let Some(cmake_jobs) =
+            default_cmake_build_parallel_level(jobs, local_cores, &client_env, remote_cc_active)
+    {
+        cmd.env("CMAKE_BUILD_PARALLEL_LEVEL", cmake_jobs.to_string());
     }
 
     if thin_target_enabled
@@ -2770,13 +2810,41 @@ mod tests {
     #[test]
     fn default_cmake_build_parallel_level_bounds_amplified_jobs_and_respects_user_env() {
         let empty = HashMap::new();
-        assert_eq!(default_cmake_build_parallel_level(64, 8, &empty), Some(8));
-        assert_eq!(default_cmake_build_parallel_level(8, 8, &empty), None);
-        assert_eq!(default_cmake_build_parallel_level(4, 8, &empty), None);
+        assert_eq!(
+            default_cmake_build_parallel_level(64, 8, &empty, false),
+            Some(8)
+        );
+        assert_eq!(
+            default_cmake_build_parallel_level(8, 8, &empty, false),
+            None
+        );
+        assert_eq!(
+            default_cmake_build_parallel_level(4, 8, &empty, false),
+            None
+        );
+        assert_eq!(
+            default_cmake_build_parallel_level(64, 8, &empty, true),
+            Some(64)
+        );
+        assert_eq!(
+            default_cmake_build_parallel_level(8, 8, &empty, true),
+            None
+        );
+        assert_eq!(
+            default_cmake_build_parallel_level(4, 8, &empty, true),
+            None
+        );
 
         let mut with_cmake = HashMap::new();
         with_cmake.insert("CMAKE_BUILD_PARALLEL_LEVEL".to_string(), "2".to_string());
-        assert_eq!(default_cmake_build_parallel_level(64, 8, &with_cmake), None);
+        assert_eq!(
+            default_cmake_build_parallel_level(64, 8, &with_cmake, false),
+            None
+        );
+        assert_eq!(
+            default_cmake_build_parallel_level(64, 8, &with_cmake, true),
+            None
+        );
     }
 
     #[test]
