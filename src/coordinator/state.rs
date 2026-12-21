@@ -6367,6 +6367,8 @@ impl CoordinatorState {
             for (job_spec, cache_key) in jobs {
                 let seq = inner.next_dtlto_seq;
                 inner.next_dtlto_seq += 1;
+                let target_min_memory_bytes =
+                    proactive_dtlto_target_memory_bytes(job_spec.primary_bc_raw_size);
                 inner.dtlto_task_queue.push_back(QueuedDtltoTask {
                     batch_id: batch_id.to_string(),
                     parent_job_id: parent_job_id.to_string(),
@@ -6374,7 +6376,7 @@ impl CoordinatorState {
                     cache_key,
                     attempts: 0,
                     required_min_memory_bytes: 0,
-                    target_min_memory_bytes: 0,
+                    target_min_memory_bytes,
                     excluded_workers: HashSet::new(),
                     seq,
                 });
@@ -6755,6 +6757,8 @@ impl CoordinatorState {
             for (job_spec, cache_key) in jobs {
                 let seq = inner.next_dtlto_seq;
                 inner.next_dtlto_seq += 1;
+                let target_min_memory_bytes =
+                    proactive_dtlto_target_memory_bytes(job_spec.primary_bc_raw_size);
                 inner.dtlto_task_queue.push_back(QueuedDtltoTask {
                     batch_id: batch_id.to_string(),
                     parent_job_id: parent_job_id.to_string(),
@@ -6762,7 +6766,7 @@ impl CoordinatorState {
                     cache_key,
                     attempts: 0,
                     required_min_memory_bytes: 0,
-                    target_min_memory_bytes: 0,
+                    target_min_memory_bytes,
                     excluded_workers: HashSet::new(),
                     seq,
                 });
@@ -7576,6 +7580,8 @@ impl CoordinatorState {
             for (job_spec, cache_key) in jobs {
                 let seq = inner.next_dtlto_seq;
                 inner.next_dtlto_seq += 1;
+                let target_min_memory_bytes =
+                    proactive_dtlto_target_memory_bytes(job_spec.primary_bc_raw_size);
                 inner.dtlto_task_queue.push_back(QueuedDtltoTask {
                     batch_id: batch_id.to_string(),
                     parent_job_id: client_session_id.to_string(),
@@ -7583,7 +7589,7 @@ impl CoordinatorState {
                     cache_key,
                     attempts: 0,
                     required_min_memory_bytes: 0,
-                    target_min_memory_bytes: 0,
+                    target_min_memory_bytes,
                     excluded_workers: HashSet::new(),
                     seq,
                 });
@@ -8158,17 +8164,28 @@ impl CoordinatorState {
                 let mut required_min_memory_bytes = task.required_min_memory_bytes;
                 let mut target_min_memory_bytes = task.target_min_memory_bytes;
                 let mut excluded_workers = task.excluded_workers;
-                if !done.ok && done.oom_killed {
+                let is_oom_retry = !done.ok && done.oom_killed;
+                if is_oom_retry {
                     let failed_limit = done
                         .oom_limit_bytes
                         .max(crate::config::DEFAULT_DTLTO_JOB_MEMORY_BYTES)
                         .max(task.min_memory_bytes);
                     required_min_memory_bytes = failed_limit.saturating_add(1);
                     target_min_memory_bytes = failed_limit.saturating_mul(2);
+                    tracing::warn!(
+                        batch_id = %task.batch_id,
+                        job_index = task.job_spec.job_index,
+                        %worker_id,
+                        attempts = task.attempts,
+                        primary_bc_mib = task.job_spec.primary_bc_raw_size / (1024 * 1024),
+                        failed_limit_mib = failed_limit / (1024 * 1024),
+                        next_target_mib = target_min_memory_bytes / (1024 * 1024),
+                        "DTLTO task killed by cgroup OOM; re-queuing at front with higher memory limit"
+                    );
                 } else {
                     excluded_workers.insert(worker_id.to_string());
                 }
-                inner.dtlto_task_queue.push_back(QueuedDtltoTask {
+                let requeued = QueuedDtltoTask {
                     batch_id: task.batch_id,
                     parent_job_id: task.parent_job_id,
                     job_spec: task.job_spec,
@@ -8178,7 +8195,12 @@ impl CoordinatorState {
                     target_min_memory_bytes,
                     excluded_workers,
                     seq: task.seq,
-                });
+                };
+                if is_oom_retry {
+                    inner.dtlto_task_queue.push_front(requeued);
+                } else {
+                    inner.dtlto_task_queue.push_back(requeued);
+                }
             } else {
                 if let Some(k) = transient_s3_key {
                     cleanup.s3_delete_keys.push(k);
@@ -8411,6 +8433,18 @@ impl CoordinatorState {
                         .min_by(|a, b| {
                             let mem_ord = if task.required_min_memory_bytes > 0 {
                                 b.max_job_memory_bytes.cmp(&a.max_job_memory_bytes)
+                            } else if task.target_min_memory_bytes > 0 {
+                                let a_meets = a.max_job_memory_bytes == 0
+                                    || a.max_job_memory_bytes >= task.target_min_memory_bytes;
+                                let b_meets = b.max_job_memory_bytes == 0
+                                    || b.max_job_memory_bytes >= task.target_min_memory_bytes;
+                                b_meets.cmp(&a_meets).then_with(|| {
+                                    if a_meets {
+                                        std::cmp::Ordering::Equal
+                                    } else {
+                                        b.max_job_memory_bytes.cmp(&a.max_job_memory_bytes)
+                                    }
+                                })
                             } else {
                                 std::cmp::Ordering::Equal
                             };
@@ -12447,6 +12481,27 @@ fn mark_dtlto_job_finished_locked(
         for (_, (_, s3_key, _, _, _)) in batch.s3_transient_output_keys {
             cleanup.s3_delete_keys.push(s3_key);
         }
+    }
+}
+
+/// Proactively sizes the initial DTLTO cgroup memory target from the primary bitcode size so
+/// giant monomorphized CGUs (e.g., 100–600 MiB raw bitcode) avoid burning 1–2 failed ~100s
+/// attempts against the 4 GiB default cgroup limit (which also accounts for file page cache).
+///
+/// Returns `0` for normal-sized modules (< 32 MiB) so workers apply `DEFAULT_DTLTO_JOB_MEMORY_BYTES`.
+/// `pump_dtlto_scheduler` clamps any non-zero target to the chosen peer's `max_job_memory_bytes`,
+/// so smaller workers remain eligible when no larger peer is available.
+fn proactive_dtlto_target_memory_bytes(primary_bc_raw_size: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if primary_bc_raw_size >= 384 * MIB {
+        24 * GIB
+    } else if primary_bc_raw_size >= 128 * MIB {
+        16 * GIB
+    } else if primary_bc_raw_size >= 32 * MIB {
+        8 * GIB
+    } else {
+        0
     }
 }
 
@@ -30568,5 +30623,19 @@ mod tests {
         state.close_client_dtlto_session(&csess);
         assert!(!state.cas.is_pinned(&obj0_digest));
         assert!(!state.cas.is_pinned(&obj1_digest));
+    }
+
+    #[test]
+    fn proactive_dtlto_target_memory_bytes_tiers() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(proactive_dtlto_target_memory_bytes(0), 0);
+        assert_eq!(proactive_dtlto_target_memory_bytes(32 * MIB - 1), 0);
+        assert_eq!(proactive_dtlto_target_memory_bytes(32 * MIB), 8 * GIB);
+        assert_eq!(proactive_dtlto_target_memory_bytes(128 * MIB - 1), 8 * GIB);
+        assert_eq!(proactive_dtlto_target_memory_bytes(128 * MIB), 16 * GIB);
+        assert_eq!(proactive_dtlto_target_memory_bytes(384 * MIB - 1), 16 * GIB);
+        assert_eq!(proactive_dtlto_target_memory_bytes(384 * MIB), 24 * GIB);
+        assert_eq!(proactive_dtlto_target_memory_bytes(589 * MIB), 24 * GIB);
     }
 }
