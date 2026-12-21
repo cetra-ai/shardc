@@ -56,6 +56,7 @@ pub const DEFAULT_COORDINATOR_DTLTO_TRANSIENT_CAS_MAX_BYTES: u64 = 16 * 1024 * 1
 pub const DEFAULT_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER: usize = 4;
 pub const DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_ENTRIES_PER_TENANT: u64 = 20_000;
 pub const DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+pub const DEFAULT_MAX_CLIENT_DTLTO_STREAMS_PER_TENANT: usize = 4;
 pub const MIN_JOB_MEMORY_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
 pub const DEFAULT_JOBS_MEMORY_MAX_FRACTION: f64 = 0.85;
 pub const MIN_JOBS_MEMORY_MAX_FRACTION: f64 = 0.10;
@@ -162,6 +163,50 @@ impl std::str::FromStr for ThinLtoScope {
     }
 }
 
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinLtoLeaderMode {
+    #[default]
+    Remote,
+    Local,
+    Auto,
+}
+
+impl ThinLtoLeaderMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Remote => "remote",
+            Self::Local => "local",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+impl std::str::FromStr for ThinLtoLeaderMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "remote" => Ok(Self::Remote),
+            "local" => Ok(Self::Local),
+            "auto" => Ok(Self::Auto),
+            other => Err(format!(
+                "invalid thinlto_leader {other:?}: expected \"remote\", \"local\", or \"auto\""
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct ClientConfig {
@@ -218,6 +263,7 @@ pub struct ClientConfig {
     pub transparent_thinlto: bool,
     pub thinlto_scope: ThinLtoScope,
     pub thinlto_crates: Vec<String>,
+    pub thinlto_leader: ThinLtoLeaderMode,
 }
 
 impl Default for ClientConfig {
@@ -276,6 +322,7 @@ impl Default for ClientConfig {
             transparent_thinlto: true,
             thinlto_scope: ThinLtoScope::default(),
             thinlto_crates: Vec::new(),
+            thinlto_leader: ThinLtoLeaderMode::default(),
         }
     }
 }
@@ -403,6 +450,7 @@ pub struct CoordinatorConfig {
     pub dtlto_max_parked_leaders_per_worker: usize,
     pub dtlto_cache_max_entries_per_tenant: u64,
     pub dtlto_cache_max_bytes_per_tenant: u64,
+    pub max_client_dtlto_streams_per_tenant: usize,
 }
 
 impl Default for CoordinatorConfig {
@@ -475,6 +523,7 @@ impl Default for CoordinatorConfig {
             dtlto_cache_max_entries_per_tenant:
                 DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_ENTRIES_PER_TENANT,
             dtlto_cache_max_bytes_per_tenant: DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT,
+            max_client_dtlto_streams_per_tenant: DEFAULT_MAX_CLIENT_DTLTO_STREAMS_PER_TENANT,
         }
     }
 }
@@ -881,6 +930,13 @@ impl Config {
             config.client.thinlto_scope = val
                 .parse::<ThinLtoScope>()
                 .map_err(|e| anyhow::anyhow!("invalid SHARDC_THINLTO_SCOPE={val:?}: {e}"))?;
+        }
+        if let Some(val) = env("SHARDC_THINLTO_LEADER")
+            && !val.trim().is_empty()
+        {
+            config.client.thinlto_leader = val
+                .parse::<ThinLtoLeaderMode>()
+                .map_err(|e| anyhow::anyhow!("invalid SHARDC_THINLTO_LEADER={val:?}: {e}"))?;
         }
         if let Some(val) = env("SHARDC_THINLTO_CRATES") {
             config.client.thinlto_crates = normalize_crate_name_list(val.split(','));
@@ -6723,6 +6779,62 @@ thinlto_crates = ["arrow-arith", "databend_common", "arrow_arith", " "]
         assert!(
             err.to_string().contains("SHARDC_THINLTO_SCOPE"),
             "expected error to mention SHARDC_THINLTO_SCOPE, got: {err}"
+        );
+    }
+
+    #[test]
+    fn thinlto_leader_defaults_toml_and_env() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(default_cfg.client.thinlto_leader, ThinLtoLeaderMode::Remote);
+        assert_eq!(
+            default_cfg.coordinator.max_client_dtlto_streams_per_tenant,
+            4
+        );
+
+        for (raw, expected) in [
+            ("local", ThinLtoLeaderMode::Local),
+            ("auto", ThinLtoLeaderMode::Auto),
+            ("remote", ThinLtoLeaderMode::Remote),
+        ] {
+            let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+            writeln!(
+                toml_file,
+                "[client]\nthinlto_leader = \"{raw}\"\n"
+            )
+            .unwrap();
+            let toml_cfg = Config::load_with_env(Some(toml_file.path()), &|_| None).unwrap();
+            assert_eq!(toml_cfg.client.thinlto_leader, expected);
+        }
+
+        let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            toml_file,
+            "[client]\nthinlto_leader = \"local\"\n"
+        )
+        .unwrap();
+
+        let env_auto = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_THINLTO_LEADER" => Some("auto".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_auto.client.thinlto_leader, ThinLtoLeaderMode::Auto);
+
+        let empty_ignored = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_THINLTO_LEADER" => Some("   ".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(empty_ignored.client.thinlto_leader, ThinLtoLeaderMode::Local);
+
+        let err = Config::load_with_env(None, &|k| match k {
+            "SHARDC_THINLTO_LEADER" => Some("bogus".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SHARDC_THINLTO_LEADER"),
+            "expected error to mention SHARDC_THINLTO_LEADER, got: {err}"
         );
     }
 }

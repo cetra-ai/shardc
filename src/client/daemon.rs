@@ -1111,6 +1111,8 @@ pub enum DaemonResponse {
         #[serde(default)]
         dtlto_peer_targets: Vec<(u32, String)>,
         #[serde(default)]
+        supports_client_dtlto: bool,
+        #[serde(default)]
         probe_unavailable: bool,
     },
     ClusterStatusInvalidated,
@@ -1777,6 +1779,8 @@ pub struct ClusterCapabilities {
     pub has_dtlto_clang_backend_worker: bool,
     pub dtlto_leader_targets: Vec<(u32, String)>,
     pub dtlto_peer_targets: Vec<(u32, String)>,
+    #[serde(default)]
+    pub supports_client_dtlto: bool,
 }
 
 impl ClusterCapabilities {
@@ -1930,6 +1934,7 @@ impl ClusterCapabilities {
             has_dtlto_clang_backend_worker,
             dtlto_leader_targets: leader_targets.into_iter().collect(),
             dtlto_peer_targets: peer_targets.into_iter().collect(),
+            supports_client_dtlto: status.supports_client_dtlto,
         }
     }
 
@@ -7650,6 +7655,7 @@ async fn handle_connection_with_guard(
                     has_dtlto_clang_backend_worker: caps.has_dtlto_clang_backend_worker,
                     dtlto_leader_targets: caps.dtlto_leader_targets,
                     dtlto_peer_targets: caps.dtlto_peer_targets,
+                    supports_client_dtlto: caps.supports_client_dtlto,
                     probe_unavailable,
                 },
             )
@@ -18385,6 +18391,7 @@ impl DaemonClient {
                 has_dtlto_clang_backend_worker,
                 dtlto_leader_targets,
                 dtlto_peer_targets,
+                supports_client_dtlto,
                 probe_unavailable,
             } => Ok(if probe_unavailable {
                 None
@@ -18413,6 +18420,7 @@ impl DaemonClient {
                     has_dtlto_clang_backend_worker,
                     dtlto_leader_targets,
                     dtlto_peer_targets,
+                    supports_client_dtlto,
                 })
             }),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
@@ -20813,6 +20821,7 @@ esac
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
 
         let snap = ClusterHostSnapshot::from_status(&linux_only);
@@ -21001,6 +21010,7 @@ esac
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
         let snap = ClusterHostSnapshot::from_status(&status);
 
@@ -23581,6 +23591,7 @@ esac
                     max_inline_input_total_bytes: 0,
                     cas_eviction_seq: 0,
                     cas_epoch: String::new(),
+                    supports_client_dtlto: false,
                 }))
             }
 
@@ -23719,6 +23730,7 @@ esac
                 has_dtlto_clang_backend_worker: false,
                 dtlto_leader_targets: Vec::new(),
                 dtlto_peer_targets: Vec::new(),
+                supports_client_dtlto: false,
             }
         );
         assert!(client.has_tree_bundle_worker(&coord_url).await.unwrap());
@@ -23758,6 +23770,7 @@ esac
                 has_dtlto_clang_backend_worker: false,
                 dtlto_leader_targets: Vec::new(),
                 dtlto_peer_targets: Vec::new(),
+                supports_client_dtlto: false,
             }
         );
         assert!(!client.has_tree_bundle_worker(&coord_url).await.unwrap());
@@ -26283,6 +26296,7 @@ esac
                     max_inline_input_total_bytes: 0,
                     cas_eviction_seq: 0,
                     cas_epoch: String::new(),
+                    supports_client_dtlto: false,
                 }))
             }
 
@@ -26744,6 +26758,7 @@ esac
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&empty),
@@ -26800,6 +26815,7 @@ esac
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&gated_status),
@@ -26827,6 +26843,7 @@ esac
                 has_dtlto_clang_backend_worker: false,
                 dtlto_leader_targets: Vec::new(),
                 dtlto_peer_targets: Vec::new(),
+                supports_client_dtlto: false,
             }
         );
 
@@ -26937,6 +26954,7 @@ esac
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
         assert_eq!(
             ClusterCapabilities::from_status(&mixed_status),
@@ -26964,6 +26982,7 @@ esac
                 has_dtlto_clang_backend_worker: false,
                 dtlto_leader_targets: Vec::new(),
                 dtlto_peer_targets: Vec::new(),
+                supports_client_dtlto: false,
             }
         );
 
@@ -27114,6 +27133,7 @@ esac
                 has_dtlto_clang_backend_worker: false,
                 dtlto_leader_targets: Vec::new(),
                 dtlto_peer_targets: Vec::new(),
+                supports_client_dtlto: false,
             }
         );
 
@@ -27150,6 +27170,7 @@ esac
                 has_dtlto_clang_backend_worker: false,
                 dtlto_leader_targets: Vec::new(),
                 dtlto_peer_targets: Vec::new(),
+                supports_client_dtlto: false,
             }
         );
 
@@ -27228,6 +27249,7 @@ esac
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
         let caps_none = ClusterCapabilities::from_status(&no_clippy_status);
         assert!(!caps_none.has_clippy_worker);
@@ -27371,6 +27393,7 @@ esac
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
         let caps_none = ClusterCapabilities::from_status(&no_rustdoc_status);
         assert!(!caps_none.has_rustdoc_worker);
@@ -27519,6 +27542,7 @@ esac
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
 
         // Gated by supports_tree_bundles, llvm_major >= 22, and non-empty supported_targets.
@@ -27605,6 +27629,7 @@ esac
             has_dtlto_clang_backend_worker: active_caps.has_dtlto_clang_backend_worker,
             dtlto_leader_targets: active_caps.dtlto_leader_targets.clone(),
             dtlto_peer_targets: active_caps.dtlto_peer_targets.clone(),
+            supports_client_dtlto: active_caps.supports_client_dtlto,
             probe_unavailable: false,
         };
         let encoded = serde_json::to_vec(&resp).unwrap();
@@ -27754,6 +27779,7 @@ esac
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
 
         // Leader has LLVM 22 + x86_64-unknown-linux-gnu; peers have:
@@ -27887,6 +27913,7 @@ esac
             has_dtlto_clang_backend_worker: matched_caps.has_dtlto_clang_backend_worker,
             dtlto_leader_targets: matched_caps.dtlto_leader_targets.clone(),
             dtlto_peer_targets: matched_caps.dtlto_peer_targets.clone(),
+            supports_client_dtlto: matched_caps.supports_client_dtlto,
             probe_unavailable: false,
         };
         let encoded = serde_json::to_vec(&wire).unwrap();
@@ -27920,6 +27947,66 @@ esac
                 assert!(supported);
                 assert!(dtlto_leader_targets.is_empty());
                 assert!(dtlto_peer_targets.is_empty());
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cluster_capabilities_tracks_supports_client_dtlto() {
+        let mut status = crate::proto::ClusterStatus::default();
+        assert!(!ClusterCapabilities::from_status(&status).supports_client_dtlto);
+
+        status.supports_client_dtlto = true;
+        let caps = ClusterCapabilities::from_status(&status);
+        assert!(caps.supports_client_dtlto);
+
+        let resp = DaemonResponse::TreeBundleWorker {
+            supported: caps.has_tree_bundle_worker,
+            supports_crates_io_fetch: caps.supports_crates_io_fetch,
+            has_native_linking_worker: caps.has_native_linking_worker,
+            has_sysroot_lld_worker: caps.has_sysroot_lld_worker,
+            has_darwin_lld_worker: caps.has_darwin_lld_worker,
+            has_msvc_lld_worker: caps.has_msvc_lld_worker,
+            has_darwin_dsymutil_worker: caps.has_darwin_dsymutil_worker,
+            min_native_linking_glibc: caps.min_native_linking_glibc,
+            has_manifest_dir_mount_worker: caps.has_manifest_dir_mount_worker,
+            has_out_dir_mount_worker: caps.has_out_dir_mount_worker,
+            has_workspace_layout_worker: caps.has_workspace_layout_worker,
+            has_ws_manifest_worker: caps.has_ws_manifest_worker,
+            has_ws_extra_files_worker: caps.has_ws_extra_files_worker,
+            has_real_ws_manifest_worker: caps.has_real_ws_manifest_worker,
+            has_self_contained_linking_worker: caps.has_self_contained_linking_worker,
+            has_clippy_worker: caps.has_clippy_worker,
+            has_rustdoc_worker: caps.has_rustdoc_worker,
+            has_auto_install_worker: caps.has_auto_install_worker,
+            has_bundled_rust_lld_worker: caps.has_bundled_rust_lld_worker,
+            has_dtlto_leader_worker: caps.has_dtlto_leader_worker,
+            has_dtlto_clang_backend_worker: caps.has_dtlto_clang_backend_worker,
+            dtlto_leader_targets: caps.dtlto_leader_targets.clone(),
+            dtlto_peer_targets: caps.dtlto_peer_targets.clone(),
+            supports_client_dtlto: caps.supports_client_dtlto,
+            probe_unavailable: false,
+        };
+        let encoded = serde_json::to_vec(&resp).unwrap();
+        match serde_json::from_slice::<DaemonResponse>(&encoded).unwrap() {
+            DaemonResponse::TreeBundleWorker {
+                supports_client_dtlto,
+                ..
+            } => {
+                assert!(supports_client_dtlto);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // Legacy JSON without supports_client_dtlto defaults to false.
+        let legacy_json = br#"{"TreeBundleWorker":{"supported":true}}"#;
+        match serde_json::from_slice::<DaemonResponse>(legacy_json).unwrap() {
+            DaemonResponse::TreeBundleWorker {
+                supports_client_dtlto,
+                ..
+            } => {
+                assert!(!supports_client_dtlto);
             }
             other => panic!("unexpected response: {other:?}"),
         }
@@ -28006,6 +28093,7 @@ esac
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
         let snap = ClusterHostSnapshot::from_status(&status);
 
@@ -29760,6 +29848,7 @@ esac
                     max_inline_input_total_bytes: 0,
                     cas_eviction_seq: 0,
                     cas_epoch: String::new(),
+                    supports_client_dtlto: false,
                 }))
             }
 
@@ -30058,6 +30147,7 @@ esac
                     max_inline_input_total_bytes: 0,
                     cas_eviction_seq: 0,
                     cas_epoch: String::new(),
+                    supports_client_dtlto: false,
                 }))
             }
 
@@ -30375,6 +30465,7 @@ esac
                     max_inline_input_total_bytes: 0,
                     cas_eviction_seq: 0,
                     cas_epoch: String::new(),
+                    supports_client_dtlto: false,
                 }))
             }
 
@@ -38398,6 +38489,7 @@ esac
                     max_inline_input_total_bytes: 0,
                     cas_eviction_seq: 0,
                     cas_epoch: String::new(),
+                    supports_client_dtlto: false,
                 }))
             }
 

@@ -2020,6 +2020,7 @@ pub async fn run_cargo(
     let thin_target_enabled = thin_target_configured && !is_fix_mode;
     cmd.env("SHARDC_THIN_TARGET", if thin_target_enabled { "1" } else { "0" });
     cmd.env("SHARDC_THINLTO_SCOPE", config.client.thinlto_scope.as_str());
+    cmd.env("SHARDC_THINLTO_LEADER", config.client.thinlto_leader.as_str());
     cmd.env("SHARDC_THINLTO_CRATES", config.client.thinlto_crates.join(","));
 
     let mut effective_target_dir: Option<PathBuf> = None;
@@ -2831,6 +2832,7 @@ mod tests {
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
 
         assert_eq!(
@@ -3085,6 +3087,7 @@ mod tests {
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
 
         assert_eq!(

@@ -8,6 +8,8 @@ pub mod builds;
 #[cfg(unix)]
 pub mod cas_visibility;
 #[cfg(unix)]
+pub(crate) mod client_dtlto_service;
+#[cfg(unix)]
 pub mod crates_io;
 #[cfg(unix)]
 pub mod dtlto_transient;

@@ -236,6 +236,28 @@ fn run() -> anyhow::Result<i32> {
     }
 
     #[cfg(unix)]
+    if let Invocation::LocalDtltoCc { args } = invocation {
+        return Ok(shardc::client::local_dtlto::run_local_dtlto_cc_from_env(
+            &args,
+        ));
+    }
+    #[cfg(not(unix))]
+    if let Invocation::LocalDtltoCc { .. } = invocation {
+        anyhow::bail!("shardc-local-dtlto-cc is only supported on Unix/Linux");
+    }
+
+    #[cfg(unix)]
+    if let Invocation::LocalDtltoLd { args } = invocation {
+        return Ok(shardc::client::local_dtlto::run_local_dtlto_ld_from_env(
+            &args,
+        ));
+    }
+    #[cfg(not(unix))]
+    if let Invocation::LocalDtltoLd { .. } = invocation {
+        anyhow::bail!("local-dtlto ld.lld shim is only supported on Unix/Linux");
+    }
+
+    #[cfg(unix)]
     if let Invocation::GuestInit { args } = invocation {
         return match shardc::guest::run_guest_init_cli(&args) {
             Ok(()) => Ok(0),
@@ -452,6 +474,9 @@ fn run() -> anyhow::Result<i32> {
             unreachable!("handled synchronously before Tokio runtime")
         }
         Invocation::InternalDtltoDistributor { .. } => {
+            unreachable!("handled synchronously before Tokio runtime")
+        }
+        Invocation::LocalDtltoCc { .. } | Invocation::LocalDtltoLd { .. } => {
             unreachable!("handled synchronously before Tokio runtime")
         }
         Invocation::GuestInit { .. } => {
@@ -693,6 +718,9 @@ fn run() -> anyhow::Result<i32> {
             }
             if let Some(scope) = cli.thinlto_scope {
                 config.client.thinlto_scope = scope;
+            }
+            if let Some(leader) = cli.thinlto_leader {
+                config.client.thinlto_leader = leader;
             }
             if !cli.thinlto_crates.is_empty() {
                 let mut crates = normalize_crate_name_list(

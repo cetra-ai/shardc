@@ -4,6 +4,8 @@ use clap::Parser;
 
 pub const CARGO_LOCATE_BIN_NAME: &str = "shardc-cargo-locate";
 pub const GUEST_INIT_BIN_NAME: &str = "shardc-guest-init";
+pub const LOCAL_DTLTO_CC_BIN_NAME: &str = "shardc-local-dtlto-cc";
+pub const LOCAL_DTLTO_LD_BIN_NAME: &str = "ld.lld";
 pub const INTERNAL_BITCODE_COMPILE_SUBCOMMAND: &str = "__internal-bitcode-compile";
 pub const INTERNAL_DTLTO_DISTRIBUTOR_SUBCOMMAND: &str = "__internal-dtlto-distributor";
 pub const INTERNAL_GUEST_INIT_SUBCOMMAND: &str = "__internal-guest-init";
@@ -33,6 +35,12 @@ pub enum Invocation {
         args: Vec<String>,
     },
     InternalDtltoDistributor {
+        args: Vec<String>,
+    },
+    LocalDtltoCc {
+        args: Vec<String>,
+    },
+    LocalDtltoLd {
         args: Vec<String>,
     },
     GuestInit {
@@ -67,6 +75,9 @@ pub struct Cli {
     /// Control which crates emit ThinLTO bitcode (`full` = all crates, `workspace` = workspace + allowlisted crates only).
     #[arg(long, value_enum, global = false)]
     pub thinlto_scope: Option<crate::config::ThinLtoScope>,
+    /// Control where the ThinLTO DTLTO leader runs (`remote` = remote worker, `local` = local Linux workstation, `auto` = local when eligible).
+    #[arg(long, value_enum, global = false)]
+    pub thinlto_leader: Option<crate::config::ThinLtoLeaderMode>,
     /// Additional non-workspace crate name to keep ThinLTO enabled on when `--thinlto-scope workspace` is active (repeatable or comma-separated).
     #[arg(long = "thinlto-crate", global = false)]
     pub thinlto_crates: Vec<String>,
@@ -744,6 +755,16 @@ pub fn parse_invocation(
             args: raw_args[1..].to_vec(),
         });
     }
+    if argv0_name.as_deref() == Some(LOCAL_DTLTO_CC_BIN_NAME) {
+        return Ok(Invocation::LocalDtltoCc {
+            args: raw_args[1..].to_vec(),
+        });
+    }
+    if argv0_name.as_deref() == Some(LOCAL_DTLTO_LD_BIN_NAME) {
+        return Ok(Invocation::LocalDtltoLd {
+            args: raw_args[1..].to_vec(),
+        });
+    }
     if argv0_name.as_deref() == Some(crate::doctest::DOCTEST_CAPTURE_BIN_NAME) {
         return Ok(Invocation::DoctestCapture {
             args: raw_args[1..].to_vec(),
@@ -857,6 +878,8 @@ mod tests {
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -882,6 +905,8 @@ mod tests {
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -917,6 +942,8 @@ mod tests {
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -965,6 +992,8 @@ mod tests {
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -990,6 +1019,8 @@ mod tests {
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -1010,6 +1041,8 @@ mod tests {
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -1032,6 +1065,8 @@ mod tests {
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -1075,6 +1110,8 @@ mod tests {
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -1316,6 +1353,8 @@ mod tests {
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -1347,6 +1386,8 @@ mod tests {
             | Invocation::CargoLocate { .. }
             | Invocation::InternalBitcodeCompile { .. }
             | Invocation::InternalDtltoDistributor { .. }
+            | Invocation::LocalDtltoCc { .. }
+            | Invocation::LocalDtltoLd { .. }
             | Invocation::GuestInit { .. }
             | Invocation::InternalGuestWorker { .. }
             | Invocation::CcWrapper { .. }
@@ -3643,6 +3684,88 @@ mod tests {
                 }
             }
             other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_thinlto_leader_before_cargo_preserving_passthrough() {
+        let inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "--thinlto-leader",
+                "auto",
+                "cargo",
+                "build",
+                "--",
+                "--release",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv {
+            Invocation::Command(cli) => {
+                assert_eq!(
+                    cli.thinlto_leader,
+                    Some(crate::config::ThinLtoLeaderMode::Auto)
+                );
+                match cli.command {
+                    Command::Cargo { args } => {
+                        assert_eq!(args, vec!["build", "--", "--release"]);
+                    }
+                    other => panic!("expected Command::Cargo, got {other:?}"),
+                }
+            }
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_invocation_recognizes_local_dtlto_cc_and_ld_shims() {
+        let inv_cc = parse_invocation(
+            &args(&[
+                "/tmp/s-dtlto/shim/shardc-local-dtlto-cc",
+                "-m64",
+                "main.o",
+                "-o",
+                "app",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv_cc {
+            Invocation::LocalDtltoCc { args } => {
+                assert_eq!(args, vec!["-m64", "main.o", "-o", "app"]);
+            }
+            other => panic!("expected LocalDtltoCc, got {other:?}"),
+        }
+
+        let inv_ld = parse_invocation(
+            &args(&["/tmp/s-dtlto/shim/ld.lld", "-flavor", "gnu", "main.o"]),
+            true,
+        )
+        .unwrap();
+        match inv_ld {
+            Invocation::LocalDtltoLd { args } => {
+                assert_eq!(args, vec!["-flavor", "gnu", "main.o"]);
+            }
+            other => panic!("expected LocalDtltoLd, got {other:?}"),
+        }
+
+        // `__internal-dtlto-distributor` subcommand still takes precedence over `ld.lld` argv[0].
+        let inv_dist = parse_invocation(
+            &args(&[
+                "/tmp/s-dtlto/shim/ld.lld",
+                INTERNAL_DTLTO_DISTRIBUTOR_SUBCOMMAND,
+                "dist-file.json",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv_dist {
+            Invocation::InternalDtltoDistributor { args } => {
+                assert_eq!(args, vec!["dist-file.json"]);
+            }
+            other => panic!("expected InternalDtltoDistributor, got {other:?}"),
         }
     }
 }

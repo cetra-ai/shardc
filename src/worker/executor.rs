@@ -1764,7 +1764,7 @@ enum DtltoConnOutcome {
     Fatal(ExecutionOutcome),
 }
 
-fn parse_single_dtlto_job_args<'a>(args: &'a [String]) -> Result<(&'a str, &'a str, &'a str), String> {
+pub(crate) fn parse_single_dtlto_job_args<'a>(args: &'a [String]) -> Result<(&'a str, &'a str, &'a str), String> {
     let mut primary: Option<&'a str> = None;
     let mut index: Option<&'a str> = None;
     let mut out: Option<&'a str> = None;

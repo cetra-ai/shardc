@@ -338,22 +338,44 @@ pub fn presign_s3_url(
     ttl_secs: u64,
     now_unix_secs: u64,
 ) -> anyhow::Result<PresignedUrl> {
+    presign_s3_url_with_content_length(cfg, method, object_key, ttl_secs, now_unix_secs, None)
+}
+
+pub fn presign_s3_url_with_content_length(
+    cfg: &S3CasConfig,
+    method: &str,
+    object_key: &str,
+    ttl_secs: u64,
+    now_unix_secs: u64,
+    content_length: Option<u64>,
+) -> anyhow::Result<PresignedUrl> {
     anyhow::ensure!(
         (1..=MAX_PRESIGN_TTL_AWS_SECS).contains(&ttl_secs),
         "S3 pre-sign TTL must be in 1..={MAX_PRESIGN_TTL_AWS_SECS}, got {ttl_secs}"
     );
+    if content_length == Some(0) {
+        anyhow::bail!("S3 pre-sign content_length must be > 0");
+    }
 
     let (amz_date, date_stamp) = format_sigv4_timestamps(now_unix_secs);
     let (target_url, host_header, canonical_uri) = resolve_s3_target(cfg, object_key)?;
     let scope = format!("{date_stamp}/{}/s3/aws4_request", cfg.region);
     let credential = format!("{}/{scope}", cfg.access_key_id);
 
+    let (signed_headers, canonical_headers) = match content_length {
+        Some(len) => (
+            "content-length;host",
+            format!("content-length:{len}\nhost:{host_header}\n"),
+        ),
+        None => ("host", format!("host:{host_header}\n")),
+    };
+
     let mut params: Vec<(&str, String)> = vec![
         ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_string()),
         ("X-Amz-Credential", uri_encode(&credential, true)),
         ("X-Amz-Date", amz_date.clone()),
         ("X-Amz-Expires", ttl_secs.to_string()),
-        ("X-Amz-SignedHeaders", "host".to_string()),
+        ("X-Amz-SignedHeaders", uri_encode(signed_headers, true)),
     ];
     if let Some(ref tok) = cfg.session_token {
         params.push(("X-Amz-Security-Token", uri_encode(tok.as_str(), true)));
@@ -366,8 +388,6 @@ pub fn presign_s3_url(
         .collect::<Vec<_>>()
         .join("&");
 
-    let canonical_headers = format!("host:{host_header}\n");
-    let signed_headers = "host";
     let canonical_request = format!(
         "{method}\n{canonical_uri}\n{canonical_querystring}\n{canonical_headers}\n{signed_headers}\nUNSIGNED-PAYLOAD"
     );
@@ -692,6 +712,25 @@ impl S3CasStore {
             key,
             self.config.presign_ttl_secs,
             current_unix_secs(),
+        )
+    }
+
+    pub fn presign_put_key_with_content_length(
+        &self,
+        key: &str,
+        content_length: u64,
+    ) -> anyhow::Result<PresignedUrl> {
+        anyhow::ensure!(
+            !key.trim_matches('/').is_empty(),
+            "S3 object key must not be empty"
+        );
+        presign_s3_url_with_content_length(
+            &self.config,
+            "PUT",
+            key,
+            self.config.presign_ttl_secs,
+            current_unix_secs(),
+            Some(content_length),
         )
     }
 
@@ -1399,5 +1438,55 @@ mod tests {
                 "expected rejection for item_name {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn presign_put_with_content_length_signs_sorted_headers() {
+        let cfg = test_s3_config(Some("http://127.0.0.1:9000".to_string()), None);
+        let key = "dtlto-transient/acme/batch-1/pack/p0.dtpack.zst";
+
+        let err = presign_s3_url_with_content_length(&cfg, "PUT", key, 300, 1_797_120_000, Some(0))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("content_length must be > 0"),
+            "unexpected error: {err}"
+        );
+
+        let unsigned_len =
+            presign_s3_url_with_content_length(&cfg, "PUT", key, 300, 1_797_120_000, None).unwrap();
+        assert_eq!(
+            unsigned_len,
+            presign_s3_url(&cfg, "PUT", key, 300, 1_797_120_000).unwrap()
+        );
+
+        let signed_100 =
+            presign_s3_url_with_content_length(&cfg, "PUT", key, 300, 1_797_120_000, Some(100))
+                .unwrap();
+        let signed_100_again =
+            presign_s3_url_with_content_length(&cfg, "PUT", key, 300, 1_797_120_000, Some(100))
+                .unwrap();
+        let signed_101 =
+            presign_s3_url_with_content_length(&cfg, "PUT", key, 300, 1_797_120_000, Some(101))
+                .unwrap();
+
+        assert_eq!(signed_100, signed_100_again);
+        assert!(signed_100.url.contains("X-Amz-SignedHeaders=content-length%3Bhost"));
+        assert_ne!(signed_100.url, unsigned_len.url);
+        assert_ne!(signed_100.url, signed_101.url);
+
+        // Also check deterministic signature against canonical request calculation.
+        let (_, query) = signed_100.url.split_once('?').unwrap();
+        let (query_without_sig, sig_part) = query.rsplit_once("&X-Amz-Signature=").unwrap();
+        let canon = format!(
+            "PUT\n/test-bucket/{key}\n{query_without_sig}\ncontent-length:100\nhost:127.0.0.1:9000\n\ncontent-length;host\nUNSIGNED-PAYLOAD"
+        );
+        let canon_hash = hex_encode_32(&Sha256::digest(canon.as_bytes()).into());
+        let sts = format!(
+            "AWS4-HMAC-SHA256\n20261213T000000Z\n20261213/us-east-1/s3/aws4_request\n{canon_hash}"
+        );
+        let signing_key =
+            derive_sigv4_signing_key(cfg.secret_access_key.as_str(), "20261213", "us-east-1");
+        let expected_sig = hex_encode_32(&hmac_sha256(&signing_key, sts.as_bytes()));
+        assert_eq!(sig_part, expected_sig);
     }
 }

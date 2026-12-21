@@ -807,6 +807,7 @@ struct DtltoResumeWaiter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DtltoBatchPhase {
+    AwaitingUploadSizes, // Client-led S3 batches before RequestUploadUrls
     AwaitingBlobs,
     VerifyingS3Inputs,
     Running,
@@ -821,6 +822,7 @@ struct BatchS3TransientItem {
     pack_manifest_digest: String,
     member_digests: Vec<String>,
     cached_get_url: Option<(String, u64)>,
+    expected_compressed_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -831,12 +833,16 @@ pub(crate) enum DtltoLeaderKind {
         session_id: u64,
         token_id: Option<String>,
     },
+    Client {
+        client_session_id: String,
+    },
 }
 
 impl DtltoLeaderKind {
     fn token_id(&self) -> Option<&str> {
         match self {
             Self::Worker { token_id, .. } => token_id.as_deref(),
+            Self::Client { .. } => None,
         }
     }
 
@@ -853,12 +859,21 @@ impl DtltoLeaderKind {
                 session_id: s,
                 ..
             } => w == worker_id && *s == session_id && p == parent_job_id,
+            Self::Client { .. } => false,
         }
     }
 
     fn matches_parent_job(&self, job_id: &str) -> bool {
         match self {
             Self::Worker { parent_job_id, .. } => parent_job_id == job_id,
+            Self::Client { .. } => false,
+        }
+    }
+
+    fn matches_client_session(&self, session_id: &str) -> bool {
+        match self {
+            Self::Worker { .. } => false,
+            Self::Client { client_session_id } => client_session_id == session_id,
         }
     }
 }
@@ -869,6 +884,38 @@ pub(crate) enum DtltoLeaderSink {
         worker_id: String,
         session_id: u64,
     },
+    Client {
+        tx: tokio::sync::mpsc::UnboundedSender<ThinLtoJobResult>,
+    },
+}
+
+#[derive(Debug)]
+struct ClientDtltoSession {
+    namespace: String,
+    active_batch_id: Option<String>,
+    reserved_transient_bytes: u64,
+    dtlto_lease: DtltoLeaderOutputLease,
+}
+
+pub(crate) const MAX_CLIENT_DTLTO_BATCH_RAW_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+pub(crate) const MAX_CLIENT_DTLTO_BATCH_COMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+pub(crate) const MAX_CLIENT_DTLTO_TENANT_INFLIGHT_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+
+/// Safe upper bound on Zstd-1 compressed bytes for a planned DTLTO item.
+pub(crate) fn max_client_dtlto_zstd_bound(
+    planned_raw_bytes: u64,
+    is_pack: bool,
+    member_count: usize,
+) -> u64 {
+    let header_overhead = if is_pack {
+        12u64.saturating_add((member_count as u64).saturating_mul(40))
+    } else {
+        0
+    };
+    let uncompressed = planned_raw_bytes.saturating_add(header_overhead);
+    uncompressed
+        .saturating_add(uncompressed >> 8)
+        .saturating_add(64 * 1024)
 }
 
 #[derive(Debug, Default)]
@@ -963,6 +1010,9 @@ fn leader_is_active_locked(inner: &RegistryInner, leader: &DtltoLeaderKind) -> b
                     .get(worker_id)
                     .is_some_and(|w| w.session_id == *session_id)
         }
+        DtltoLeaderKind::Client { client_session_id } => {
+            inner.client_dtlto_sessions.contains_key(client_session_id)
+        }
     }
 }
 
@@ -981,6 +1031,10 @@ fn leader_lease_mut_locked<'a>(
             .get_mut(parent_job_id)
             .filter(|j| j.worker_id == *worker_id && j.session_id == *session_id)
             .map(|j| &mut j.dtlto_lease),
+        DtltoLeaderKind::Client { client_session_id } => inner
+            .client_dtlto_sessions
+            .get_mut(client_session_id)
+            .map(|s| &mut s.dtlto_lease),
     }
 }
 
@@ -1002,6 +1056,9 @@ fn send_dtlto_result_to_leader_locked(
                 };
                 let _ = send_reliable_to_worker(leader, msg);
             }
+        }
+        DtltoLeaderSink::Client { tx } => {
+            let _ = tx.send(result);
         }
     }
 }
@@ -1501,6 +1558,7 @@ struct RegistryInner {
     wait_queue: BTreeMap<u64, QueuedWaiter>,
     dtlto_resume_waiters: VecDeque<DtltoResumeWaiter>,
     dtlto_batches: HashMap<String, DtltoBatchState>,
+    client_dtlto_sessions: HashMap<String, ClientDtltoSession>,
     dtlto_task_queue: VecDeque<QueuedDtltoTask>,
     in_flight_dtlto_tasks: HashMap<String, InFlightDtltoTask>,
     next_dtlto_seq: u64,
@@ -5864,139 +5922,21 @@ impl CoordinatorState {
         } else {
             ns.as_str()
         };
-        let cache_active = cache_ns != PUBLIC_NAMESPACE
-            && self.config.dtlto_cache_max_entries_per_tenant > 0
-            && self.config.dtlto_cache_max_bytes_per_tenant > 0;
-
-        let mut hit_results: Vec<ThinLtoJobResult> = Vec::new();
-        let mut hit_local_pins: Vec<PinGuard> = Vec::new();
-        let mut hit_s3_pins: Vec<String> = Vec::new();
-        let mut hit_authed_digests: Vec<String> = Vec::new();
-        let mut miss_jobs: Vec<(ThinLtoJobSpec, Option<String>)> = Vec::new();
-
-        if cache_active {
-            let mut job_cache_keys: Vec<Option<String>> = Vec::with_capacity(submit.jobs.len());
-            let mut lookup_keys: Vec<String> = Vec::with_capacity(submit.jobs.len());
-            for job in &submit.jobs {
-                match crate::dtlto_validate::compute_dtlto_object_cache_key(
-                    cache_ns,
-                    submit.llvm_major,
-                    &submit.target_triple,
-                    &validated.common_backend_args,
-                    job,
-                ) {
-                    Ok(key) => {
-                        lookup_keys.push(key.clone());
-                        job_cache_keys.push(Some(key));
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            namespace = cache_ns,
-                            job_index = job.job_index,
-                            error = %err,
-                            "failed to compute DTLTO object cache key"
-                        );
-                        job_cache_keys.push(None);
-                    }
-                }
-            }
-
-            let mut stale_keys: Vec<String> = Vec::new();
-            let mut hit_digests: Vec<String> = Vec::new();
-            if !lookup_keys.is_empty() {
-                let gate = self
-                    .pin_evict_gate
-                    .read()
-                    .expect("pin_evict_gate poisoned");
-                let cached_map = match self
-                    .action_cache
-                    .get_dtlto_objects_batch(cache_ns, &lookup_keys)
-                {
-                    Ok(map) => map,
-                    Err(err) => {
-                        tracing::warn!(
-                            namespace = cache_ns,
-                            error = %err,
-                            "failed to query dtlto_object_cache; treating batch as cache miss"
-                        );
-                        HashMap::new()
-                    }
-                };
-                for (job, key_opt) in submit.jobs.into_iter().zip(job_cache_keys) {
-                    let hit_obj = key_opt
-                        .as_ref()
-                        .and_then(|k| cached_map.get(k).map(|obj| (k, obj)));
-                    if let Some((key, cached_obj)) = hit_obj {
-                        let vis_ok = self
-                            .cas_visibility
-                            .as_ref()
-                            .is_none_or(|vis| vis.has_dtlto_blob(cache_ns, &cached_obj.obj_digest));
-                        if vis_ok
-                            && let Ok((maybe_local_pin, raw_size)) = self
-                                .pin_or_verify_blob_any_tier(&cached_obj.obj_digest, Duration::ZERO)
-                            && raw_size == cached_obj.obj_raw_size
-                        {
-                            if let Some(pin) = maybe_local_pin {
-                                hit_local_pins.push(pin);
-                            } else {
-                                self.add_dtlto_s3_pins(std::slice::from_ref(&cached_obj.obj_digest));
-                                hit_s3_pins.push(cached_obj.obj_digest.clone());
-                            }
-                            hit_digests.push(cached_obj.obj_digest.clone());
-                            if leader_tok_owned.is_some() {
-                                hit_authed_digests.push(cached_obj.obj_digest.clone());
-                            }
-                            hit_results.push(ThinLtoJobResult {
-                                batch_id: submit.batch_id.clone(),
-                                parent_job_id: submit.parent_job_id.clone(),
-                                job_index: job.job_index,
-                                compile_locally: false,
-                                obj_digest: cached_obj.obj_digest.clone(),
-                                obj_raw_size: cached_obj.obj_raw_size,
-                                obj_zstd_inline: Vec::new(),
-                                error: String::new(),
-                                from_cache: true,
-                                transient_obj_presigned_get_url: String::new(),
-                            });
-                            continue;
-                        }
-                        stale_keys.push(key.clone());
-                    }
-                    miss_jobs.push((job, key_opt));
-                }
-                drop(gate);
-            } else {
-                miss_jobs = submit.jobs.into_iter().map(|j| (j, None)).collect();
-            }
-
-            if !stale_keys.is_empty()
-                && let Err(err) = self
-                    .action_cache
-                    .delete_dtlto_objects_batch(cache_ns, &stale_keys)
-            {
-                tracing::warn!(
-                    namespace = cache_ns,
-                    error = %err,
-                    "failed to self-heal stale dtlto_object_cache rows"
-                );
-            }
-            if !hit_digests.is_empty() {
-                if let Some(ref vis) = self.cas_visibility
-                    && let Err(err) = vis.touch_dtlto_blobs(cache_ns, &hit_digests)
-                {
-                    tracing::warn!(
-                        namespace = cache_ns,
-                        error = %err,
-                        "failed to touch dtlto_cas_visibility hit blobs"
-                    );
-                }
-                if let Some(ref tok) = leader_tok_owned {
-                    self.add_worker_digest_auth(tok, &hit_authed_digests);
-                }
-            }
-        } else {
-            miss_jobs = submit.jobs.into_iter().map(|j| (j, None)).collect();
-        }
+        let lookup = self.lookup_dtlto_batch_cache_hits(
+            cache_ns,
+            &submit.batch_id,
+            &submit.parent_job_id,
+            submit.llvm_major,
+            &submit.target_triple,
+            &validated.common_backend_args,
+            submit.jobs,
+            leader_tok_owned.as_deref(),
+        );
+        let hit_results = lookup.hit_results;
+        let hit_local_pins = lookup.hit_local_pins;
+        let hit_s3_pins = lookup.hit_s3_pins;
+        let hit_authed_digests = lookup.hit_authed_digests;
+        let miss_jobs = lookup.miss_jobs;
 
         let leader_supports_s3_dtlto = !submit.input_sizes.is_empty();
         let s3_transient_mode =
@@ -6153,6 +6093,7 @@ impl CoordinatorState {
                         pack_manifest_digest: item.pack_manifest_digest,
                         member_digests: item.member_digests,
                         cached_get_url: None,
+                        expected_compressed_bytes: None,
                     },
                 );
             }
@@ -6856,6 +6797,864 @@ impl CoordinatorState {
                 &mut cleanup,
                 &mut credits,
             );
+            for (ns, ms) in credits {
+                self.credit_active_compile_ms(&ns, ms);
+            }
+            drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
+            wake_eligible_waiters_locked(&mut inner);
+            let should_pump_dtlto = !inner.dtlto_task_queue.is_empty();
+            (cleanup, should_pump_dtlto)
+        };
+        self.execute_dtlto_cleanup(cleanup);
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
+    }
+
+    fn lookup_dtlto_batch_cache_hits(
+        &self,
+        cache_ns: &str,
+        batch_id: &str,
+        parent_job_id: &str,
+        llvm_major: u32,
+        target_triple: &str,
+        common_backend_args: &[String],
+        jobs: Vec<ThinLtoJobSpec>,
+        leader_token_id: Option<&str>,
+    ) -> DtltoCacheLookupOutcome {
+        let cache_active = cache_ns != PUBLIC_NAMESPACE
+            && self.config.dtlto_cache_max_entries_per_tenant > 0
+            && self.config.dtlto_cache_max_bytes_per_tenant > 0;
+
+        let mut hit_results: Vec<ThinLtoJobResult> = Vec::new();
+        let mut hit_local_pins: Vec<PinGuard> = Vec::new();
+        let mut hit_s3_pins: Vec<String> = Vec::new();
+        let mut hit_authed_digests: Vec<String> = Vec::new();
+        let mut miss_jobs: Vec<(ThinLtoJobSpec, Option<String>)> = Vec::new();
+
+        if !cache_active {
+            miss_jobs = jobs.into_iter().map(|j| (j, None)).collect();
+            return DtltoCacheLookupOutcome {
+                hit_results,
+                hit_local_pins,
+                hit_s3_pins,
+                hit_authed_digests,
+                miss_jobs,
+            };
+        }
+
+        let mut job_cache_keys: Vec<Option<String>> = Vec::with_capacity(jobs.len());
+        let mut lookup_keys: Vec<String> = Vec::with_capacity(jobs.len());
+        for job in &jobs {
+            match crate::dtlto_validate::compute_dtlto_object_cache_key(
+                cache_ns,
+                llvm_major,
+                target_triple,
+                common_backend_args,
+                job,
+            ) {
+                Ok(key) => {
+                    lookup_keys.push(key.clone());
+                    job_cache_keys.push(Some(key));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        namespace = cache_ns,
+                        job_index = job.job_index,
+                        error = %err,
+                        "failed to compute DTLTO object cache key"
+                    );
+                    job_cache_keys.push(None);
+                }
+            }
+        }
+
+        let mut stale_keys: Vec<String> = Vec::new();
+        let mut hit_digests: Vec<String> = Vec::new();
+        if !lookup_keys.is_empty() {
+            let gate = self
+                .pin_evict_gate
+                .read()
+                .expect("pin_evict_gate poisoned");
+            let cached_map = match self
+                .action_cache
+                .get_dtlto_objects_batch(cache_ns, &lookup_keys)
+            {
+                Ok(map) => map,
+                Err(err) => {
+                    tracing::warn!(
+                        namespace = cache_ns,
+                        error = %err,
+                        "failed to query dtlto_object_cache; treating batch as cache miss"
+                    );
+                    HashMap::new()
+                }
+            };
+            for (job, key_opt) in jobs.into_iter().zip(job_cache_keys) {
+                let hit_obj = key_opt
+                    .as_ref()
+                    .and_then(|k| cached_map.get(k).map(|obj| (k, obj)));
+                if let Some((key, cached_obj)) = hit_obj {
+                    let vis_ok = self
+                        .cas_visibility
+                        .as_ref()
+                        .is_none_or(|vis| vis.has_dtlto_blob(cache_ns, &cached_obj.obj_digest));
+                    if vis_ok
+                        && let Ok((maybe_local_pin, raw_size)) = self
+                            .pin_or_verify_blob_any_tier(&cached_obj.obj_digest, Duration::ZERO)
+                        && raw_size == cached_obj.obj_raw_size
+                    {
+                        if let Some(pin) = maybe_local_pin {
+                            hit_local_pins.push(pin);
+                        } else {
+                            self.add_dtlto_s3_pins(std::slice::from_ref(&cached_obj.obj_digest));
+                            hit_s3_pins.push(cached_obj.obj_digest.clone());
+                        }
+                        hit_digests.push(cached_obj.obj_digest.clone());
+                        if leader_token_id.is_some() {
+                            hit_authed_digests.push(cached_obj.obj_digest.clone());
+                        }
+                        hit_results.push(ThinLtoJobResult {
+                            batch_id: batch_id.to_string(),
+                            parent_job_id: parent_job_id.to_string(),
+                            job_index: job.job_index,
+                            compile_locally: false,
+                            obj_digest: cached_obj.obj_digest.clone(),
+                            obj_raw_size: cached_obj.obj_raw_size,
+                            obj_zstd_inline: Vec::new(),
+                            error: String::new(),
+                            from_cache: true,
+                            transient_obj_presigned_get_url: String::new(),
+                        });
+                        continue;
+                    }
+                    stale_keys.push(key.clone());
+                }
+                miss_jobs.push((job, key_opt));
+            }
+            drop(gate);
+        } else {
+            miss_jobs = jobs.into_iter().map(|j| (j, None)).collect();
+        }
+
+        if !stale_keys.is_empty()
+            && let Err(err) = self
+                .action_cache
+                .delete_dtlto_objects_batch(cache_ns, &stale_keys)
+        {
+            tracing::warn!(
+                namespace = cache_ns,
+                error = %err,
+                "failed to self-heal stale dtlto_object_cache rows"
+            );
+        }
+        if !hit_digests.is_empty() {
+            if let Some(ref vis) = self.cas_visibility
+                && let Err(err) = vis.touch_dtlto_blobs(cache_ns, &hit_digests)
+            {
+                tracing::warn!(
+                    namespace = cache_ns,
+                    error = %err,
+                    "failed to touch dtlto_cas_visibility hit blobs"
+                );
+            }
+            if let Some(tok) = leader_token_id {
+                self.add_worker_digest_auth(tok, &hit_authed_digests);
+            }
+        }
+
+        DtltoCacheLookupOutcome {
+            hit_results,
+            hit_local_pins,
+            hit_s3_pins,
+            hit_authed_digests,
+            miss_jobs,
+        }
+    }
+
+    fn rollback_dtlto_hit_pins(&self, hit_local_pins: Vec<PinGuard>, hit_s3_pins: Vec<String>) {
+        drop(hit_local_pins);
+        if !hit_s3_pins.is_empty() {
+            self.remove_dtlto_s3_pins(&hit_s3_pins);
+        }
+    }
+
+    /// Fails fast if `self.s3_cas.is_none()` or `self.config.max_client_dtlto_streams_per_tenant == 0`.
+    /// Registers a client DTLTO stream session if active `client_dtlto_sessions` for `namespace`
+    /// < `self.config.max_client_dtlto_streams_per_tenant`.
+    /// Returns generated `client_session_id` (`"csess-<uuid>"`) or error reason.
+    pub(crate) fn open_client_dtlto_session(&self, namespace: &str) -> Result<String, String> {
+        if self.s3_cas.is_none() {
+            return Err("client-led DTLTO requires S3 CAS to be configured".to_string());
+        }
+        let max_streams = self.config.max_client_dtlto_streams_per_tenant;
+        if max_streams == 0 {
+            return Err("client-led DTLTO is disabled on this coordinator".to_string());
+        }
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let active_for_ns = inner
+            .client_dtlto_sessions
+            .values()
+            .filter(|s| s.namespace == namespace)
+            .count();
+        if active_for_ns >= max_streams {
+            return Err(format!(
+                "client DTLTO stream limit reached ({active_for_ns}/{max_streams}) for tenant"
+            ));
+        }
+        let client_session_id = format!("csess-{}", Uuid::new_v4());
+        inner.client_dtlto_sessions.insert(
+            client_session_id.clone(),
+            ClientDtltoSession {
+                namespace: namespace.to_string(),
+                active_batch_id: None,
+                reserved_transient_bytes: 0,
+                dtlto_lease: DtltoLeaderOutputLease::default(),
+            },
+        );
+        Ok(client_session_id)
+    }
+
+    /// Cancels any active batch owned by `client_session_id`, drains its `DtltoLeaderOutputLease`
+    /// into `DtltoCleanupWork` (dropping local CAS pins, releasing S3 pins, eagerly deleting
+    /// transient S3 output keys), removes the session, credits any active compile ms, and pumps
+    /// the DTLTO scheduler if work remains.
+    pub(crate) fn close_client_dtlto_session(&self, client_session_id: &str) {
+        let (cleanup, should_pump_dtlto) = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let Some(mut session) = inner.client_dtlto_sessions.remove(client_session_id) else {
+                return;
+            };
+            let mut cleanup = DtltoCleanupWork::default();
+            let mut credits = Vec::new();
+            let batch_ids: Vec<String> = inner
+                .dtlto_batches
+                .iter()
+                .filter(|(_, b)| b.leader.matches_client_session(client_session_id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for batch_id in batch_ids {
+                cancel_dtlto_batch_locked(
+                    &mut inner,
+                    &batch_id,
+                    "client DTLTO session closed",
+                    &mut cleanup,
+                    &mut credits,
+                );
+            }
+            session.dtlto_lease.drain_into_cleanup(None, &mut cleanup);
+            for (ns, ms) in credits {
+                self.credit_active_compile_ms(&ns, ms);
+            }
+            drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
+            wake_eligible_waiters_locked(&mut inner);
+            let should_pump_dtlto = !inner.dtlto_task_queue.is_empty();
+            (cleanup, should_pump_dtlto)
+        };
+        self.execute_dtlto_cleanup(cleanup);
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
+    }
+
+    /// Validates `ClientDtltoSubmit` and executes cache lookup + S3 planning.
+    pub(crate) fn submit_client_dtlto_batch(
+        &self,
+        client_session_id: &str,
+        access: DispatchAccess,
+        result_tx: tokio::sync::mpsc::UnboundedSender<ThinLtoJobResult>,
+        submit: crate::proto::ClientDtltoSubmit,
+    ) -> (crate::proto::ClientDtltoBatchPlan, Vec<ThinLtoJobResult>) {
+        let reject = |batch_id: String, reason: String| {
+            (
+                crate::proto::ClientDtltoBatchPlan {
+                    batch_id,
+                    rejected_reason: reason,
+                    upload_items: Vec::new(),
+                    cache_hit_count: 0,
+                    miss_job_count: 0,
+                },
+                Vec::new(),
+            )
+        };
+
+        let Some(ref s3) = self.s3_cas else {
+            return reject(
+                String::new(),
+                "S3 CAS not configured for client DTLTO".to_string(),
+            );
+        };
+        if self.is_tenant_suspended(&access.namespace) {
+            return reject(String::new(), "tenant is suspended".to_string());
+        }
+        if submit.input_sizes.is_empty() {
+            return reject(
+                String::new(),
+                "client DTLTO submit requires non-empty input_sizes".to_string(),
+            );
+        }
+
+        let batch_id = format!("cdtlto-{}", Uuid::new_v4());
+        let thinlto_submit = ThinLtoBatchSubmit {
+            batch_id: batch_id.clone(),
+            parent_job_id: client_session_id.to_string(),
+            llvm_major: submit.llvm_major,
+            target_triple: submit.target_triple,
+            common_backend_args: submit.common_backend_args,
+            jobs: submit.jobs,
+            input_sizes: submit.input_sizes,
+        };
+        let validated = match crate::dtlto_validate::validate_dtlto_batch_submit(&thinlto_submit) {
+            Ok(v) => v,
+            Err(err) => return reject(batch_id, err),
+        };
+
+        {
+            let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let Some(session) = inner.client_dtlto_sessions.get(client_session_id) else {
+                return reject(batch_id, "client DTLTO session not found".to_string());
+            };
+            if session.active_batch_id.is_some() {
+                return reject(
+                    batch_id,
+                    "client DTLTO session already has an active batch".to_string(),
+                );
+            }
+            if inner.dtlto_batches.contains_key(&batch_id) {
+                return reject(batch_id, "duplicate DTLTO batch_id".to_string());
+            }
+        }
+
+        let cache_ns = if access.namespace.is_empty() {
+            LEGACY_NAMESPACE
+        } else {
+            access.namespace.as_str()
+        };
+        let lookup = self.lookup_dtlto_batch_cache_hits(
+            cache_ns,
+            &batch_id,
+            client_session_id,
+            thinlto_submit.llvm_major,
+            &thinlto_submit.target_triple,
+            &validated.common_backend_args,
+            thinlto_submit.jobs,
+            None,
+        );
+        let hit_results = lookup.hit_results;
+        let hit_local_pins = lookup.hit_local_pins;
+        let hit_s3_pins = lookup.hit_s3_pins;
+        let miss_jobs = lookup.miss_jobs;
+
+        let mut miss_unique_set = BTreeSet::new();
+        for (job, _) in &miss_jobs {
+            miss_unique_set.insert(job.primary_bc_digest.clone());
+            miss_unique_set.insert(job.index_bc_digest.clone());
+            for imp in &job.imports {
+                miss_unique_set.insert(imp.digest.clone());
+            }
+        }
+        let miss_unique_digests: Vec<String> = miss_unique_set.into_iter().collect();
+
+        let mut upload_items = Vec::new();
+        let mut s3_transient_items = HashMap::new();
+        let mut digest_to_s3_item_id = HashMap::new();
+        let mut s3_input_cleanup_keys = Vec::new();
+
+        if !miss_jobs.is_empty() {
+            let size_by_digest: HashMap<&str, u64> = thinlto_submit
+                .input_sizes
+                .iter()
+                .map(|entry| (entry.digest.as_str(), entry.raw_size))
+                .collect();
+            let mut miss_sizes = Vec::with_capacity(miss_unique_digests.len());
+            let mut total_miss_raw_bytes = 0u64;
+            for d in &miss_unique_digests {
+                let Some(&raw_size) = size_by_digest.get(d.as_str()) else {
+                    self.rollback_dtlto_hit_pins(hit_local_pins, hit_s3_pins);
+                    return reject(batch_id, format!("missing input_size for digest {d}"));
+                };
+                total_miss_raw_bytes = total_miss_raw_bytes.saturating_add(raw_size);
+                if total_miss_raw_bytes > MAX_CLIENT_DTLTO_BATCH_RAW_BYTES {
+                    self.rollback_dtlto_hit_pins(hit_local_pins, hit_s3_pins);
+                    return reject(
+                        batch_id,
+                        format!(
+                            "client DTLTO miss raw bytes ({total_miss_raw_bytes}) exceeds max ({MAX_CLIENT_DTLTO_BATCH_RAW_BYTES})"
+                        ),
+                    );
+                }
+                miss_sizes.push((d.clone(), raw_size));
+            }
+            let planned = match crate::dtlto_pack::plan_dtlto_s3_items(&miss_sizes) {
+                Ok(p) => p,
+                Err(err) => {
+                    self.rollback_dtlto_hit_pins(hit_local_pins, hit_s3_pins);
+                    return reject(batch_id, format!("failed to plan DTLTO S3 items: {err}"));
+                }
+            };
+            for item in planned {
+                let item_name = if item.is_pack {
+                    format!("{}.dtpack.zst", item.item_id)
+                } else {
+                    format!("{}.zst", item.item_id)
+                };
+                let kind = if item.is_pack { "pack" } else { "in" };
+                let s3_key = match crate::s3_cas::dtlto_transient_s3_key(
+                    s3.prefix(),
+                    &access.namespace,
+                    &batch_id,
+                    kind,
+                    &item_name,
+                ) {
+                    Ok(k) => k,
+                    Err(err) => {
+                        self.rollback_dtlto_hit_pins(hit_local_pins, hit_s3_pins);
+                        return reject(batch_id, format!("invalid DTLTO S3 transient key: {err}"));
+                    }
+                };
+                for d in &item.member_digests {
+                    digest_to_s3_item_id.insert(d.clone(), item.item_id.clone());
+                }
+                s3_input_cleanup_keys.push(s3_key.clone());
+                upload_items.push(crate::proto::ClientDtltoPlannedUploadItem {
+                    item_id: item.item_id.clone(),
+                    is_pack: item.is_pack,
+                    member_digests: item.member_digests.clone(),
+                    total_raw_bytes: item.total_raw_bytes,
+                });
+                s3_transient_items.insert(
+                    item.item_id.clone(),
+                    BatchS3TransientItem {
+                        item_id: item.item_id,
+                        s3_key,
+                        is_pack: item.is_pack,
+                        raw_size: item.total_raw_bytes,
+                        pack_manifest_digest: item.pack_manifest_digest,
+                        member_digests: item.member_digests,
+                        cached_get_url: None,
+                        expected_compressed_bytes: None,
+                    },
+                );
+            }
+        }
+
+        let hit_count = hit_results.len() as u64;
+        let miss_count = miss_jobs.len() as u64;
+        let total_jobs = hit_count.saturating_add(miss_count);
+        let leader = DtltoLeaderKind::Client {
+            client_session_id: client_session_id.to_string(),
+        };
+        let leader_sink = DtltoLeaderSink::Client { tx: result_tx };
+
+        let race_rejected = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let session_ok = inner
+                .client_dtlto_sessions
+                .get(client_session_id)
+                .is_some_and(|s| s.active_batch_id.is_none());
+            if !session_ok {
+                Some((
+                    "client DTLTO session no longer active or already has a batch".to_string(),
+                    hit_local_pins,
+                    hit_s3_pins,
+                ))
+            } else if inner.dtlto_batches.contains_key(&batch_id) {
+                Some((
+                    "duplicate DTLTO batch_id".to_string(),
+                    hit_local_pins,
+                    hit_s3_pins,
+                ))
+            } else {
+                let session = inner
+                    .client_dtlto_sessions
+                    .get_mut(client_session_id)
+                    .expect("checked above");
+                session.dtlto_lease.attach_batch_hits(
+                    total_jobs,
+                    hit_count,
+                    miss_count,
+                    hit_local_pins,
+                    hit_s3_pins,
+                    Vec::new(),
+                );
+                if hit_count > 0 {
+                    self.dtlto_cache_hits_total
+                        .fetch_add(hit_count, Ordering::Relaxed);
+                }
+                if miss_count > 0 {
+                    self.dtlto_cache_misses_total
+                        .fetch_add(miss_count, Ordering::Relaxed);
+                    session.active_batch_id = Some(batch_id.clone());
+                    let remaining_jobs = miss_jobs.len();
+                    inner.dtlto_batches.insert(
+                        batch_id.clone(),
+                        DtltoBatchState {
+                            leader,
+                            leader_sink,
+                            tenant_max_concurrent_jobs: access.max_concurrent_jobs,
+                            namespace: access.namespace,
+                            allowed_pools: access.allowed_pools,
+                            fair_share_weight: access.fair_share_weight,
+                            require_microvm: access.require_microvm,
+                            llvm_major: thinlto_submit.llvm_major,
+                            target_triple: thinlto_submit.target_triple,
+                            common_backend_args: validated.common_backend_args,
+                            unique_digests: miss_unique_digests,
+                            jobs: miss_jobs,
+                            phase: DtltoBatchPhase::AwaitingUploadSizes,
+                            batch_pins: HashMap::new(),
+                            remaining_missing_digests: HashSet::new(),
+                            authorized_peer_tokens: HashSet::new(),
+                            remaining_jobs,
+                            leader_supports_s3_dtlto: true,
+                            s3_transient_mode: true,
+                            s3_transient_items,
+                            digest_to_s3_item_id,
+                            s3_input_cleanup_keys,
+                            s3_transient_output_keys: HashMap::new(),
+                            s3_persistent_output_tickets: HashMap::new(),
+                        },
+                    );
+                }
+                None
+            }
+        };
+
+        if let Some((reason, local_pins, s3_pins)) = race_rejected {
+            self.rollback_dtlto_hit_pins(local_pins, s3_pins);
+            return reject(batch_id, reason);
+        }
+
+        (
+            crate::proto::ClientDtltoBatchPlan {
+                batch_id,
+                rejected_reason: String::new(),
+                upload_items,
+                cache_hit_count: hit_count as u32,
+                miss_job_count: miss_count as u32,
+            },
+            hit_results,
+        )
+    }
+
+    /// Validates `ClientDtltoRequestUploadUrls`, signs exact-`Content-Length` PUT URLs,
+    /// and transitions the client batch from `AwaitingUploadSizes` to `AwaitingBlobs`.
+    pub(crate) fn request_client_dtlto_upload_urls(
+        &self,
+        client_session_id: &str,
+        req: crate::proto::ClientDtltoRequestUploadUrls,
+    ) -> crate::proto::ClientDtltoUploadUrls {
+        let reject = |reason: String| crate::proto::ClientDtltoUploadUrls {
+            batch_id: req.batch_id.clone(),
+            urls: Vec::new(),
+            rejected_reason: reason,
+        };
+        let Some(ref s3) = self.s3_cas else {
+            return reject("S3 CAS not configured for client DTLTO".to_string());
+        };
+        if req.batch_id.is_empty() {
+            return reject("batch_id must not be empty".to_string());
+        }
+
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let Some(session_ns) = inner
+            .client_dtlto_sessions
+            .get(client_session_id)
+            .and_then(|s| {
+                (s.active_batch_id.as_deref() == Some(req.batch_id.as_str()))
+                    .then(|| s.namespace.clone())
+            })
+        else {
+            return reject("client DTLTO batch not active for session".to_string());
+        };
+
+        let Some(batch) = inner.dtlto_batches.get(&req.batch_id) else {
+            return reject("DTLTO batch not found".to_string());
+        };
+        if !batch.leader.matches_client_session(client_session_id) {
+            return reject("DTLTO batch not owned by client session".to_string());
+        }
+        if batch.phase != DtltoBatchPhase::AwaitingUploadSizes {
+            return reject("DTLTO batch is not awaiting upload sizes".to_string());
+        }
+        if !batch.s3_transient_mode {
+            return reject("DTLTO batch is not in S3 transient mode".to_string());
+        }
+
+        let mut seen_items: HashSet<&str> = HashSet::with_capacity(req.items.len());
+        let mut batch_compressed_sum: u64 = 0;
+        let mut signed_urls = Vec::with_capacity(req.items.len());
+        let mut validated_sizes: Vec<(String, u64)> = Vec::with_capacity(req.items.len());
+
+        for entry in &req.items {
+            if !seen_items.insert(entry.item_id.as_str()) {
+                return reject(format!("duplicate upload item_id {:?}", entry.item_id));
+            }
+            let Some(item) = batch.s3_transient_items.get(&entry.item_id) else {
+                return reject(format!("unknown upload item_id {:?}", entry.item_id));
+            };
+            if entry.compressed_bytes == 0 {
+                return reject(format!(
+                    "upload item {:?} compressed_bytes must be > 0",
+                    entry.item_id
+                ));
+            }
+            let max_bound = max_client_dtlto_zstd_bound(
+                item.raw_size,
+                item.is_pack,
+                item.member_digests.len(),
+            );
+            if entry.compressed_bytes > max_bound {
+                return reject(format!(
+                    "upload item {:?} compressed_bytes ({}) exceeds max bound ({max_bound})",
+                    entry.item_id, entry.compressed_bytes
+                ));
+            }
+            batch_compressed_sum = batch_compressed_sum.saturating_add(entry.compressed_bytes);
+            if batch_compressed_sum > MAX_CLIENT_DTLTO_BATCH_COMPRESSED_BYTES {
+                return reject(format!(
+                    "client DTLTO batch compressed bytes ({batch_compressed_sum}) exceeds max ({MAX_CLIENT_DTLTO_BATCH_COMPRESSED_BYTES})"
+                ));
+            }
+            validated_sizes.push((entry.item_id.clone(), entry.compressed_bytes));
+        }
+        if seen_items.len() != batch.s3_transient_items.len() {
+            return reject(format!(
+                "upload item count mismatch: got {}, expected {}",
+                seen_items.len(),
+                batch.s3_transient_items.len()
+            ));
+        }
+
+        let other_inflight_bytes: u64 = inner
+            .client_dtlto_sessions
+            .iter()
+            .filter(|(sid, s)| sid.as_str() != client_session_id && s.namespace == session_ns)
+            .fold(0u64, |acc, (_, s)| {
+                acc.saturating_add(s.reserved_transient_bytes)
+            });
+        let total_tenant_inflight = other_inflight_bytes.saturating_add(batch_compressed_sum);
+        if total_tenant_inflight > MAX_CLIENT_DTLTO_TENANT_INFLIGHT_BYTES {
+            return reject(format!(
+                "tenant in-flight DTLTO S3 bytes ({total_tenant_inflight}) exceeds max ({MAX_CLIENT_DTLTO_TENANT_INFLIGHT_BYTES})"
+            ));
+        }
+
+        for (item_id, compressed_bytes) in &validated_sizes {
+            let item = &batch.s3_transient_items[item_id];
+            match s3.presign_put_key_with_content_length(&item.s3_key, *compressed_bytes) {
+                Ok(presigned) => signed_urls.push(crate::proto::ClientDtltoSignedUploadUrl {
+                    item_id: item_id.clone(),
+                    presigned_put_url: presigned.url,
+                    compressed_bytes: *compressed_bytes,
+                    expires_at_unix_secs: presigned.expires_at_unix_secs,
+                }),
+                Err(err) => {
+                    return reject(format!(
+                        "failed to presign DTLTO S3 PUT for {item_id}: {err}"
+                    ));
+                }
+            }
+        }
+
+        let batch_mut = inner
+            .dtlto_batches
+            .get_mut(&req.batch_id)
+            .expect("checked above");
+        for (item_id, compressed_bytes) in validated_sizes {
+            if let Some(item) = batch_mut.s3_transient_items.get_mut(&item_id) {
+                item.expected_compressed_bytes = Some(compressed_bytes);
+            }
+        }
+        batch_mut.phase = DtltoBatchPhase::AwaitingBlobs;
+
+        if let Some(session) = inner.client_dtlto_sessions.get_mut(client_session_id) {
+            session.reserved_transient_bytes = batch_compressed_sum;
+        }
+
+        crate::proto::ClientDtltoUploadUrls {
+            batch_id: req.batch_id,
+            urls: signed_urls,
+            rejected_reason: String::new(),
+        }
+    }
+
+    /// Transitions client batch from `AwaitingBlobs` -> `VerifyingS3Inputs` and returns
+    /// `Vec<(item_id, s3_key, expected_compressed_bytes)>` for concurrent S3 `HEAD` verification.
+    pub(crate) fn begin_verify_client_dtlto_s3_inputs(
+        &self,
+        client_session_id: &str,
+        batch_id: &str,
+    ) -> Result<Vec<(String, String, u64)>, String> {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        if !inner.client_dtlto_sessions.contains_key(client_session_id) {
+            return Err("client DTLTO session not found".to_string());
+        }
+        let Some(batch) = inner.dtlto_batches.get(batch_id) else {
+            return Err("DTLTO batch not found".to_string());
+        };
+        if !batch.leader.matches_client_session(client_session_id) {
+            return Err("DTLTO batch not owned by client session".to_string());
+        }
+        if batch.phase != DtltoBatchPhase::AwaitingBlobs {
+            return Err("DTLTO batch is not in AwaitingBlobs state".to_string());
+        }
+        if !batch.s3_transient_mode {
+            return Err("DTLTO batch is not in S3 transient mode".to_string());
+        }
+        let mut items = Vec::with_capacity(batch.s3_transient_items.len());
+        for item in batch.s3_transient_items.values() {
+            let Some(expected_len) = item.expected_compressed_bytes else {
+                return Err(format!(
+                    "DTLTO S3 item {} missing expected_compressed_bytes",
+                    item.item_id
+                ));
+            };
+            items.push((item.item_id.clone(), item.s3_key.clone(), expected_len));
+        }
+        let batch_mut = inner
+            .dtlto_batches
+            .get_mut(batch_id)
+            .expect("checked above");
+        batch_mut.phase = DtltoBatchPhase::VerifyingS3Inputs;
+        Ok(items)
+    }
+
+    /// Transitions client batch from `VerifyingS3Inputs` -> `Running`, installs `presigned_gets`,
+    /// LPT-sorts `jobs` by `(Reverse(primary_bc_raw_size), job_index)`, enqueues onto
+    /// `dtlto_task_queue` (with `parent_job_id = client_session_id`), and calls `pump_dtlto_scheduler()`.
+    pub(crate) fn finish_verify_client_dtlto_s3_inputs_and_start(
+        &self,
+        client_session_id: &str,
+        batch_id: &str,
+        presigned_gets: Vec<(String, String, u64)>,
+    ) -> Result<(), String> {
+        {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            if !inner.client_dtlto_sessions.contains_key(client_session_id) {
+                return Err("client DTLTO session is no longer active".to_string());
+            }
+            let Some(batch) = inner.dtlto_batches.get(batch_id) else {
+                return Err("DTLTO batch not found".to_string());
+            };
+            if !batch.leader.matches_client_session(client_session_id) {
+                return Err("DTLTO batch not owned by client session".to_string());
+            }
+            if batch.phase != DtltoBatchPhase::VerifyingS3Inputs {
+                return Err("DTLTO batch is not in VerifyingS3Inputs state".to_string());
+            }
+            if batch.remaining_jobs == 0 {
+                let mut cleanup = DtltoCleanupWork::default();
+                if let Some(batch) = inner.dtlto_batches.remove(batch_id) {
+                    clear_client_session_active_batch_locked(
+                        &mut inner,
+                        &batch.leader,
+                        batch_id,
+                    );
+                    cleanup.s3_delete_keys.extend(batch.s3_input_cleanup_keys);
+                }
+                drop(inner);
+                self.execute_dtlto_cleanup(cleanup);
+                return Ok(());
+            }
+            let mut jobs = {
+                let batch_mut = inner
+                    .dtlto_batches
+                    .get_mut(batch_id)
+                    .expect("checked above");
+                for (item_id, url, expires_at) in presigned_gets {
+                    if let Some(item) = batch_mut.s3_transient_items.get_mut(&item_id) {
+                        item.cached_get_url = Some((url, expires_at));
+                    }
+                }
+                batch_mut.phase = DtltoBatchPhase::Running;
+                std::mem::take(&mut batch_mut.jobs)
+            };
+            jobs.sort_by_key(|(spec, _)| {
+                (std::cmp::Reverse(spec.primary_bc_raw_size), spec.job_index)
+            });
+            for (job_spec, cache_key) in jobs {
+                let seq = inner.next_dtlto_seq;
+                inner.next_dtlto_seq += 1;
+                inner.dtlto_task_queue.push_back(QueuedDtltoTask {
+                    batch_id: batch_id.to_string(),
+                    parent_job_id: client_session_id.to_string(),
+                    job_spec,
+                    cache_key,
+                    attempts: 0,
+                    required_min_memory_bytes: 0,
+                    target_min_memory_bytes: 0,
+                    excluded_workers: HashSet::new(),
+                    seq,
+                });
+            }
+        }
+        self.pump_dtlto_scheduler();
+        Ok(())
+    }
+
+    /// Cancels a client-owned batch (used by `ClientDtltoCancel` or S3 `HEAD` verification failure).
+    pub(crate) fn cancel_client_dtlto_batch(
+        &self,
+        client_session_id: &str,
+        batch_id: &str,
+        reason: &str,
+    ) {
+        let (cleanup, should_pump_dtlto) = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let owned = inner
+                .dtlto_batches
+                .get(batch_id)
+                .is_some_and(|b| b.leader.matches_client_session(client_session_id));
+            if !owned {
+                return;
+            }
+            let mut cleanup = DtltoCleanupWork::default();
+            let mut credits = Vec::new();
+            cancel_dtlto_batch_locked(&mut inner, batch_id, reason, &mut cleanup, &mut credits);
+            for (ns, ms) in credits {
+                self.credit_active_compile_ms(&ns, ms);
+            }
+            drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
+            wake_eligible_waiters_locked(&mut inner);
+            let should_pump_dtlto = !inner.dtlto_task_queue.is_empty();
+            (cleanup, should_pump_dtlto)
+        };
+        self.execute_dtlto_cleanup(cleanup);
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
+    }
+
+    /// Cancels a client-owned batch if it is still unstarted (`AwaitingUploadSizes` or
+    /// `AwaitingBlobs`), leaving `Running` batches and 100%-hit sessions untouched.
+    pub(crate) fn cancel_client_dtlto_batch_if_unstarted(
+        &self,
+        client_session_id: &str,
+        reason: &str,
+    ) {
+        let (cleanup, should_pump_dtlto) = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let Some(batch_id) = inner
+                .client_dtlto_sessions
+                .get(client_session_id)
+                .and_then(|s| s.active_batch_id.clone())
+            else {
+                return;
+            };
+            let is_unstarted = inner.dtlto_batches.get(&batch_id).is_some_and(|b| {
+                b.leader.matches_client_session(client_session_id)
+                    && matches!(
+                        b.phase,
+                        DtltoBatchPhase::AwaitingUploadSizes | DtltoBatchPhase::AwaitingBlobs
+                    )
+            });
+            if !is_unstarted {
+                return;
+            }
+            let mut cleanup = DtltoCleanupWork::default();
+            let mut credits = Vec::new();
+            cancel_dtlto_batch_locked(&mut inner, &batch_id, reason, &mut cleanup, &mut credits);
             for (ns, ms) in credits {
                 self.credit_active_compile_ms(&ns, ms);
             }
@@ -8050,6 +8849,9 @@ impl CoordinatorState {
                 as u64,
             cas_eviction_seq: self.cas_eviction_seq(),
             cas_epoch: self.cas_epoch.clone(),
+            supports_client_dtlto: cfg!(unix)
+                && self.s3_cas.is_some()
+                && self.config.max_client_dtlto_streams_per_tenant > 0,
         })
     }
 
@@ -8559,6 +9361,9 @@ impl CoordinatorState {
                         crate::proto::MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES as u64,
                     cas_eviction_seq: self.cas_eviction_seq(),
                     cas_epoch: self.cas_epoch.clone(),
+                    supports_client_dtlto: cfg!(unix)
+                        && self.s3_cas.is_some()
+                        && self.config.max_client_dtlto_streams_per_tenant > 0,
                 })
             }
         }
@@ -11512,6 +12317,28 @@ fn drain_worker_orphans_locked(
     dtlto_orphan_count
 }
 
+struct DtltoCacheLookupOutcome {
+    hit_results: Vec<ThinLtoJobResult>,
+    hit_local_pins: Vec<PinGuard>,
+    hit_s3_pins: Vec<String>,
+    hit_authed_digests: Vec<String>,
+    miss_jobs: Vec<(ThinLtoJobSpec, Option<String>)>,
+}
+
+fn clear_client_session_active_batch_locked(
+    inner: &mut RegistryInner,
+    leader: &DtltoLeaderKind,
+    batch_id: &str,
+) {
+    if let DtltoLeaderKind::Client { client_session_id } = leader
+        && let Some(session) = inner.client_dtlto_sessions.get_mut(client_session_id)
+        && session.active_batch_id.as_deref() == Some(batch_id)
+    {
+        session.active_batch_id = None;
+        session.reserved_transient_bytes = 0;
+    }
+}
+
 fn cancel_dtlto_batch_locked(
     inner: &mut RegistryInner,
     batch_id: &str,
@@ -11522,6 +12349,7 @@ fn cancel_dtlto_batch_locked(
     let Some(batch) = inner.dtlto_batches.remove(batch_id) else {
         return;
     };
+    clear_client_session_active_batch_locked(inner, &batch.leader, batch_id);
     inner.dtlto_task_queue.retain(|t| t.batch_id != batch_id);
     let in_flight_ids: Vec<String> = inner
         .in_flight_dtlto_tasks
@@ -11605,6 +12433,7 @@ fn mark_dtlto_job_finished_locked(
         false
     };
     if finished && let Some(batch) = inner.dtlto_batches.remove(batch_id) {
+        clear_client_session_active_batch_locked(inner, &batch.leader, batch_id);
         for peer_token_id in batch.authorized_peer_tokens {
             cleanup
                 .remove_worker_auths
@@ -12657,7 +13486,8 @@ fn remove_waiter_and_maybe_wake(
 mod tests {
     use super::*;
     use crate::config::SANDBOX_MODE_LINUX_NS;
-    use crate::proto::PROTOCOL_VERSION;
+    use crate::coordinator::auth::AuthRole;
+    use crate::proto::{PROTOCOL_VERSION, ThinLtoImportInput};
     use tempfile::TempDir;
 
     fn test_state() -> (TempDir, Arc<CoordinatorState>) {
@@ -28975,5 +29805,768 @@ mod tests {
             vec!["cas/acme/batch/out/1.zst".to_string()]
         );
         assert!(cleanup_none.remove_worker_auths.is_empty());
+    }
+
+    #[tokio::test]
+    async fn client_dtlto_two_step_handshake_and_bounds() {
+        use crate::dtlto_pack::DTLTO_S3_PACK_MAX_MEMBER_BYTES;
+        use crate::proto::{
+            ClientDtltoRequestUploadUrls, ClientDtltoSubmit, ClientDtltoUploadSize,
+            DtltoClangBackend, DtltoInputSize, ThinLtoBackendDone,
+        };
+        use crate::transport::AuthTokenSecret;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let deleted_keys: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let deleted_keys_srv = Arc::clone(&deleted_keys);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let s3_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let deleted_keys_conn = Arc::clone(&deleted_keys_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req_line = String::from_utf8_lossy(&buf);
+                    let first_line = req_line.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let target = parts.next().unwrap_or("");
+                    let path = target.split('?').next().unwrap_or("");
+                    if method == "DELETE" {
+                        deleted_keys_conn
+                            .lock()
+                            .unwrap()
+                            .push(path.trim_start_matches('/').to_string());
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.multi_tenant = true;
+        cfg.coordinator.require_sandboxed_workers = Some(false);
+        cfg.coordinator.max_client_dtlto_streams_per_tenant = 2;
+        cfg.coordinator.dtlto_transient_cas_max_bytes = 16 * 1024 * 1024;
+        cfg.coordinator.dtlto_cache_max_entries_per_tenant = 16;
+        cfg.coordinator.dtlto_cache_max_bytes_per_tenant = 16 * 1024 * 1024;
+        cfg.coordinator.s3_bucket = Some("test-bucket".to_string());
+        cfg.coordinator.s3_region = "us-east-1".to_string();
+        cfg.coordinator.s3_endpoint_url = Some(format!("http://{addr}"));
+        cfg.coordinator.s3_access_key_id = Some("AKIAIOSFODNN7EXAMPLE".to_string());
+        cfg.coordinator.s3_secret_access_key = Some(
+            AuthTokenSecret::new("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string()).unwrap(),
+        );
+
+        let cas = CasStore::open(
+            cfg.coordinator_cas_dir(),
+            CasKeyMode::DigestOnly,
+            cfg.coordinator.cas_max_bytes,
+        )
+        .unwrap();
+        let ac = Arc::new(
+            ActionCache::open(
+                &cfg.coordinator_action_cache_path(),
+                cfg.coordinator.action_cache_max_entries,
+                cfg.coordinator.action_cache_max_bytes,
+            )
+            .unwrap(),
+        );
+        let auth_store = Some(TokenStore::open(&cfg.coordinator_auth_db_path()).unwrap());
+        let vis = CasVisibilityStore::open(&cfg.coordinator_cas_visibility_path()).unwrap();
+        let s3 = S3CasStore::open(
+            &dir.path().join("s3_cas_index.db"),
+            S3CasConfig {
+                bucket: "test-bucket".to_string(),
+                region: "us-east-1".to_string(),
+                endpoint_url: Some(format!("http://{addr}")),
+                prefix: "cas".to_string(),
+                tier_threshold_bytes: 100,
+                presign_ttl_secs: 300,
+                access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+                secret_access_key: AuthTokenSecret::new(
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                )
+                .unwrap(),
+                session_token: None,
+            },
+        )
+        .unwrap();
+        let dtlto_transient = DtltoTransientStore::open_wiped(
+            &cfg.coordinator_dtlto_transient_cas_dir(),
+            cfg.coordinator.dtlto_transient_cas_max_bytes,
+        )
+        .unwrap();
+        let state = CoordinatorState::with_auth_visibility_usage_builds_prewarm_s3_and_dtlto(
+            cas,
+            dtlto_transient,
+            ac,
+            cfg.coordinator.clone(),
+            None,
+            auth_store.clone(),
+            Some(Arc::clone(&vis)),
+            UsageStore::in_memory(),
+            BuildStore::in_memory(),
+            PrewarmQueueStore::in_memory(16, 3),
+            Some(Arc::clone(&s3)),
+        );
+
+        let tok_peer = auth_store
+            .as_ref()
+            .unwrap()
+            .create_token(crate::coordinator::auth::CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["pool-a".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "peer".to_string(),
+            })
+            .unwrap()
+            .record
+            .token_id;
+        let sid_peer = state.alloc_session_id();
+        let (tx_peer, mut rx_peer) = mpsc::channel(64);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        let mut tc = sharding_toolchain(true);
+        tc.supports_bundled_rust_lld = true;
+        tc.supports_sysroot_lld_linking = true;
+        state
+            .register_worker_for_principal(
+                &AuthPrincipal::Worker {
+                    token_id: tok_peer.clone(),
+                    allowed_pools: vec!["pool-a".to_string()],
+                    worker_id_prefix: None,
+                },
+                sid_peer,
+                WorkerRegister {
+                    worker_id: "w-client-peer".to_string(),
+                    tenant_pool: "pool-a".to_string(),
+                    sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![tc],
+                    dtlto_clang_backends: vec![DtltoClangBackend {
+                        llvm_major: 22,
+                        supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                    }],
+                    ..Default::default()
+                },
+                tx_peer,
+                sd_tx,
+            )
+            .unwrap();
+
+        // Enforce max_client_dtlto_streams_per_tenant = 2.
+        let csess1 = state.open_client_dtlto_session("acme").unwrap();
+        assert!(csess1.starts_with("csess-"));
+        let csess2 = state.open_client_dtlto_session("acme").unwrap();
+        assert!(state.open_client_dtlto_session("acme").is_err());
+        let csess_beta = state.open_client_dtlto_session("beta").unwrap();
+        state.close_client_dtlto_session(&csess_beta);
+        state.close_client_dtlto_session(&csess2);
+
+        let acme_access = DispatchAccess {
+            allowed_pools: Some(vec!["pool-a".to_string()]),
+            require_sandboxed: true,
+            require_microvm: false,
+            allow_auto_install: false,
+            auto_install_daily_limit: None,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+        let small_bc = blake3::hash(b"client-small-bc").to_hex().to_string();
+        let small_idx = blake3::hash(b"client-small-idx").to_hex().to_string();
+        let large_imp = blake3::hash(b"client-large-imp").to_hex().to_string();
+        let large_size = DTLTO_S3_PACK_MAX_MEMBER_BYTES + 256;
+
+        let jobs = vec![
+            ThinLtoJobSpec {
+                job_index: 0,
+                primary_bc_name: format!("{small_bc}.0.bc"),
+                primary_bc_digest: small_bc.clone(),
+                index_bc_name: format!("{small_idx}.0.thinlto.bc"),
+                index_bc_digest: small_idx.clone(),
+                imports: vec![ThinLtoImportInput {
+                    name: format!("{large_imp}.1.bc"),
+                    digest: large_imp.clone(),
+                }],
+                primary_bc_raw_size: 1024,
+                cluster_affinity_digest: String::new(),
+            },
+            ThinLtoJobSpec {
+                job_index: 1,
+                primary_bc_name: format!("{small_bc}.1.bc"),
+                primary_bc_digest: small_bc.clone(),
+                index_bc_name: format!("{small_idx}.1.thinlto.bc"),
+                index_bc_digest: small_idx.clone(),
+                imports: Vec::new(),
+                primary_bc_raw_size: 1024,
+                cluster_affinity_digest: String::new(),
+            },
+        ];
+
+        // Empty input_sizes must be rejected explicitly.
+        let (res_tx_rej, _res_rx_rej) = mpsc::unbounded_channel();
+        let (rej_plan, rej_hits) = state.submit_client_dtlto_batch(
+            &csess1,
+            acme_access.clone(),
+            res_tx_rej,
+            ClientDtltoSubmit {
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: jobs.clone(),
+                input_sizes: Vec::new(),
+            },
+        );
+        assert!(!rej_plan.rejected_reason.is_empty());
+        assert!(rej_hits.is_empty());
+
+        let (res_tx, mut res_rx) = mpsc::unbounded_channel();
+        let (plan, hits) = state.submit_client_dtlto_batch(
+            &csess1,
+            acme_access,
+            res_tx,
+            ClientDtltoSubmit {
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs,
+                input_sizes: vec![
+                    DtltoInputSize {
+                        digest: small_bc,
+                        raw_size: 1024,
+                    },
+                    DtltoInputSize {
+                        digest: small_idx,
+                        raw_size: 256,
+                    },
+                    DtltoInputSize {
+                        digest: large_imp,
+                        raw_size: large_size,
+                    },
+                ],
+            },
+        );
+        assert!(plan.rejected_reason.is_empty(), "unexpected reject: {}", plan.rejected_reason);
+        assert!(plan.batch_id.starts_with("cdtlto-"));
+        assert!(hits.is_empty());
+        assert_eq!(plan.cache_hit_count, 0);
+        assert_eq!(plan.miss_job_count, 2);
+        assert_eq!(plan.upload_items.len(), 2);
+
+        {
+            let inner = state.inner.lock().unwrap();
+            let b = inner.dtlto_batches.get(&plan.batch_id).unwrap();
+            assert_eq!(b.phase, DtltoBatchPhase::AwaitingUploadSizes);
+            assert!(b.leader_supports_s3_dtlto);
+            assert!(b.s3_transient_mode);
+        }
+
+        let item0 = &plan.upload_items[0];
+        let item1 = &plan.upload_items[1];
+
+        // Reject unknown item_id.
+        let bad_unknown = state.request_client_dtlto_upload_urls(
+            &csess1,
+            ClientDtltoRequestUploadUrls {
+                batch_id: plan.batch_id.clone(),
+                items: vec![
+                    ClientDtltoUploadSize {
+                        item_id: item0.item_id.clone(),
+                        compressed_bytes: 100,
+                    },
+                    ClientDtltoUploadSize {
+                        item_id: "unknown-item".to_string(),
+                        compressed_bytes: 100,
+                    },
+                ],
+            },
+        );
+        assert!(!bad_unknown.rejected_reason.is_empty());
+
+        // Reject missing item_id.
+        let bad_missing = state.request_client_dtlto_upload_urls(
+            &csess1,
+            ClientDtltoRequestUploadUrls {
+                batch_id: plan.batch_id.clone(),
+                items: vec![ClientDtltoUploadSize {
+                    item_id: item0.item_id.clone(),
+                    compressed_bytes: 100,
+                }],
+            },
+        );
+        assert!(!bad_missing.rejected_reason.is_empty());
+
+        // Reject duplicate item_id.
+        let bad_dup = state.request_client_dtlto_upload_urls(
+            &csess1,
+            ClientDtltoRequestUploadUrls {
+                batch_id: plan.batch_id.clone(),
+                items: vec![
+                    ClientDtltoUploadSize {
+                        item_id: item0.item_id.clone(),
+                        compressed_bytes: 100,
+                    },
+                    ClientDtltoUploadSize {
+                        item_id: item0.item_id.clone(),
+                        compressed_bytes: 100,
+                    },
+                ],
+            },
+        );
+        assert!(!bad_dup.rejected_reason.is_empty());
+
+        // Reject compressed_bytes == 0.
+        let bad_zero = state.request_client_dtlto_upload_urls(
+            &csess1,
+            ClientDtltoRequestUploadUrls {
+                batch_id: plan.batch_id.clone(),
+                items: vec![
+                    ClientDtltoUploadSize {
+                        item_id: item0.item_id.clone(),
+                        compressed_bytes: 0,
+                    },
+                    ClientDtltoUploadSize {
+                        item_id: item1.item_id.clone(),
+                        compressed_bytes: 100,
+                    },
+                ],
+            },
+        );
+        assert!(!bad_zero.rejected_reason.is_empty());
+
+        // Reject compressed_bytes > max_client_dtlto_zstd_bound.
+        let over_bound = max_client_dtlto_zstd_bound(
+            item0.total_raw_bytes,
+            item0.is_pack,
+            item0.member_digests.len(),
+        ) + 1;
+        let bad_over = state.request_client_dtlto_upload_urls(
+            &csess1,
+            ClientDtltoRequestUploadUrls {
+                batch_id: plan.batch_id.clone(),
+                items: vec![
+                    ClientDtltoUploadSize {
+                        item_id: item0.item_id.clone(),
+                        compressed_bytes: over_bound,
+                    },
+                    ClientDtltoUploadSize {
+                        item_id: item1.item_id.clone(),
+                        compressed_bytes: 100,
+                    },
+                ],
+            },
+        );
+        assert!(!bad_over.rejected_reason.is_empty());
+
+        // Valid upload sizes transition AwaitingUploadSizes -> AwaitingBlobs.
+        let urls_resp = state.request_client_dtlto_upload_urls(
+            &csess1,
+            ClientDtltoRequestUploadUrls {
+                batch_id: plan.batch_id.clone(),
+                items: vec![
+                    ClientDtltoUploadSize {
+                        item_id: item0.item_id.clone(),
+                        compressed_bytes: 512,
+                    },
+                    ClientDtltoUploadSize {
+                        item_id: item1.item_id.clone(),
+                        compressed_bytes: 4096,
+                    },
+                ],
+            },
+        );
+        assert!(urls_resp.rejected_reason.is_empty());
+        assert_eq!(urls_resp.urls.len(), 2);
+        assert!(
+            urls_resp
+                .urls
+                .iter()
+                .all(|u| u.presigned_put_url.contains("content-length%3Bhost"))
+        );
+
+        {
+            let inner = state.inner.lock().unwrap();
+            assert_eq!(
+                inner.dtlto_batches[&plan.batch_id].phase,
+                DtltoBatchPhase::AwaitingBlobs
+            );
+            assert_eq!(
+                inner.client_dtlto_sessions[&csess1].reserved_transient_bytes,
+                512 + 4096
+            );
+        }
+
+        // Transition AwaitingBlobs -> VerifyingS3Inputs.
+        let verify_items = state
+            .begin_verify_client_dtlto_s3_inputs(&csess1, &plan.batch_id)
+            .unwrap();
+        assert_eq!(verify_items.len(), 2);
+        {
+            let inner = state.inner.lock().unwrap();
+            assert_eq!(
+                inner.dtlto_batches[&plan.batch_id].phase,
+                DtltoBatchPhase::VerifyingS3Inputs
+            );
+        }
+
+        // Transition VerifyingS3Inputs -> Running.
+        let presigned_gets: Vec<(String, String, u64)> = verify_items
+            .iter()
+            .map(|(item_id, key, _)| {
+                let p = s3.presign_get_key(key).unwrap();
+                (item_id.clone(), p.url, p.expires_at_unix_secs)
+            })
+            .collect();
+        state
+            .finish_verify_client_dtlto_s3_inputs_and_start(&csess1, &plan.batch_id, presigned_gets)
+            .unwrap();
+        {
+            let inner = state.inner.lock().unwrap();
+            assert_eq!(
+                inner.dtlto_batches[&plan.batch_id].phase,
+                DtltoBatchPhase::Running
+            );
+        }
+
+        let task0 = match rx_peer.try_recv().unwrap().unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask 0, got {other:?}"),
+        };
+        let task1 = match rx_peer.try_recv().unwrap().unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask 1, got {other:?}"),
+        };
+
+        // Complete task0 with transient S3 output so session output lease holds a transient key.
+        let obj0_digest = blake3::hash(b"client-obj0").to_hex().to_string();
+        let out_key0 = crate::s3_cas::dtlto_transient_s3_key(
+            s3.prefix(),
+            "acme",
+            &plan.batch_id,
+            "out",
+            &format!("0-{}.zst", task0.task_id),
+        )
+        .unwrap();
+        state
+            .register_dtlto_transient_output_key(
+                &task0.task_id,
+                &plan.batch_id,
+                &csess1,
+                task0.job_index,
+                Some(&tok_peer),
+                out_key0.clone(),
+                obj0_digest.clone(),
+                4096,
+            )
+            .unwrap();
+        state
+            .confirm_dtlto_transient_output_key(
+                &task0.task_id,
+                &plan.batch_id,
+                &csess1,
+                task0.job_index,
+                Some(&tok_peer),
+                &obj0_digest,
+                4096,
+            )
+            .unwrap();
+        state.complete_dtlto_backend_task(
+            "w-client-peer",
+            sid_peer,
+            Some(&tok_peer),
+            ThinLtoBackendDone {
+                task_id: task0.task_id.clone(),
+                batch_id: plan.batch_id.clone(),
+                parent_job_id: csess1.clone(),
+                job_index: task0.job_index,
+                ok: true,
+                obj_digest: obj0_digest,
+                obj_raw_size: 4096,
+                obj_zstd_inline: Vec::new(),
+                error: String::new(),
+                duration_ms: 5,
+                oom_killed: false,
+                oom_limit_bytes: 0,
+                obj_is_transient_s3: true,
+            },
+        );
+        let res0 = res_rx.recv().await.unwrap();
+        assert!(!res0.compile_locally);
+        assert!(res0.transient_obj_presigned_get_url.contains(&out_key0));
+
+        // Closing the client session while task1 is in flight cancels task1 and deletes transient S3 keys.
+        state.close_client_dtlto_session(&csess1);
+
+        let cancel_msg = tokio::time::timeout(Duration::from_secs(2), rx_peer.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match cancel_msg.msg.unwrap() {
+            coordinator_to_worker::Msg::CancelJob(cj) => {
+                assert_eq!(cj.job_id, task1.task_id);
+            }
+            other => panic!("expected CancelJob for task1, got {other:?}"),
+        }
+
+        {
+            let inner = state.inner.lock().unwrap();
+            assert!(!inner.client_dtlto_sessions.contains_key(&csess1));
+            assert!(!inner.dtlto_batches.contains_key(&plan.batch_id));
+            assert!(inner.in_flight_dtlto_tasks.is_empty());
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if deleted_keys
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|k| k.ends_with(&out_key0))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("close_client_dtlto_session must delete transient S3 output key");
+
+        s3_srv.abort();
+    }
+
+    #[test]
+    fn client_dtlto_all_cache_hits_delivers_immediately() {
+        use crate::proto::{ClientDtltoSubmit, DtltoInputSize};
+        use crate::transport::AuthTokenSecret;
+
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.dtlto_transient_cas_max_bytes = 16 * 1024 * 1024;
+        cfg.coordinator.dtlto_cache_max_entries_per_tenant = 16;
+        cfg.coordinator.dtlto_cache_max_bytes_per_tenant = 16 * 1024 * 1024;
+        cfg.coordinator.s3_bucket = Some("test-bucket".to_string());
+        cfg.coordinator.s3_region = "us-east-1".to_string();
+        cfg.coordinator.s3_endpoint_url = Some("http://127.0.0.1:1".to_string());
+        cfg.coordinator.s3_access_key_id = Some("AKIAIOSFODNN7EXAMPLE".to_string());
+        cfg.coordinator.s3_secret_access_key = Some(
+            AuthTokenSecret::new("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string()).unwrap(),
+        );
+
+        let cas = CasStore::open(
+            cfg.coordinator_cas_dir(),
+            CasKeyMode::DigestOnly,
+            cfg.coordinator.cas_max_bytes,
+        )
+        .unwrap();
+        let ac = Arc::new(
+            ActionCache::open(
+                &cfg.coordinator_action_cache_path(),
+                cfg.coordinator.action_cache_max_entries,
+                cfg.coordinator.action_cache_max_bytes,
+            )
+            .unwrap(),
+        );
+        let vis = CasVisibilityStore::open(&cfg.coordinator_cas_visibility_path()).unwrap();
+        let s3 = S3CasStore::open(
+            &dir.path().join("s3_cas_index.db"),
+            S3CasConfig {
+                bucket: "test-bucket".to_string(),
+                region: "us-east-1".to_string(),
+                endpoint_url: Some("http://127.0.0.1:1".to_string()),
+                prefix: "cas".to_string(),
+                tier_threshold_bytes: 100,
+                presign_ttl_secs: 300,
+                access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+                secret_access_key: AuthTokenSecret::new(
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                )
+                .unwrap(),
+                session_token: None,
+            },
+        )
+        .unwrap();
+        let dtlto_transient = DtltoTransientStore::open_wiped(
+            &cfg.coordinator_dtlto_transient_cas_dir(),
+            cfg.coordinator.dtlto_transient_cas_max_bytes,
+        )
+        .unwrap();
+        let state = CoordinatorState::with_auth_visibility_usage_builds_prewarm_s3_and_dtlto(
+            cas,
+            dtlto_transient,
+            ac,
+            cfg.coordinator.clone(),
+            None,
+            None,
+            Some(Arc::clone(&vis)),
+            UsageStore::in_memory(),
+            BuildStore::in_memory(),
+            PrewarmQueueStore::in_memory(16, 3),
+            Some(s3),
+        );
+
+        let obj0 = b"\x7fELF-hit-0".to_vec();
+        let (obj0_digest, temp_pin0) = state
+            .cas
+            .put_bytes_and_pin(None, false, &obj0, Duration::ZERO)
+            .unwrap();
+        drop(temp_pin0);
+        vis.record_dtlto_blob("acme", &obj0_digest, obj0.len() as u64)
+            .unwrap();
+
+        let obj1 = b"\x7fELF-hit-1".to_vec();
+        let (obj1_digest, temp_pin1) = state
+            .cas
+            .put_bytes_and_pin(None, false, &obj1, Duration::ZERO)
+            .unwrap();
+        drop(temp_pin1);
+        vis.record_dtlto_blob("acme", &obj1_digest, obj1.len() as u64)
+            .unwrap();
+
+        let bc0 = blake3::hash(b"hit-bc-0").to_hex().to_string();
+        let idx0 = blake3::hash(b"hit-idx-0").to_hex().to_string();
+        let bc1 = blake3::hash(b"hit-bc-1").to_hex().to_string();
+        let idx1 = blake3::hash(b"hit-idx-1").to_hex().to_string();
+
+        let job0 = ThinLtoJobSpec {
+            job_index: 0,
+            primary_bc_name: "hit0.bc".to_string(),
+            primary_bc_digest: bc0.clone(),
+            index_bc_name: "hit0.thinlto.bc".to_string(),
+            index_bc_digest: idx0.clone(),
+            imports: Vec::new(),
+            primary_bc_raw_size: 256,
+            cluster_affinity_digest: String::new(),
+        };
+        let job1 = ThinLtoJobSpec {
+            job_index: 1,
+            primary_bc_name: "hit1.bc".to_string(),
+            primary_bc_digest: bc1.clone(),
+            index_bc_name: "hit1.thinlto.bc".to_string(),
+            index_bc_digest: idx1.clone(),
+            imports: Vec::new(),
+            primary_bc_raw_size: 256,
+            cluster_affinity_digest: String::new(),
+        };
+        let args = vec!["-O2".to_string()];
+        let k0 = crate::dtlto_validate::compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &job0,
+        )
+        .unwrap();
+        let k1 = crate::dtlto_validate::compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &job1,
+        )
+        .unwrap();
+        state
+            .action_cache
+            .put_dtlto_object("acme", &k0, &obj0_digest, obj0.len() as u64, 100, 10_000_000)
+            .unwrap();
+        state
+            .action_cache
+            .put_dtlto_object("acme", &k1, &obj1_digest, obj1.len() as u64, 100, 10_000_000)
+            .unwrap();
+
+        let csess = state.open_client_dtlto_session("acme").unwrap();
+        let acme_access = DispatchAccess {
+            allowed_pools: None,
+            require_sandboxed: false,
+            require_microvm: false,
+            allow_auto_install: false,
+            auto_install_daily_limit: None,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+        let (res_tx, _res_rx) = mpsc::unbounded_channel();
+        let (plan, hits) = state.submit_client_dtlto_batch(
+            &csess,
+            acme_access,
+            res_tx,
+            ClientDtltoSubmit {
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: args,
+                jobs: vec![job0, job1],
+                input_sizes: vec![
+                    DtltoInputSize {
+                        digest: bc0,
+                        raw_size: 256,
+                    },
+                    DtltoInputSize {
+                        digest: idx0,
+                        raw_size: 64,
+                    },
+                    DtltoInputSize {
+                        digest: bc1,
+                        raw_size: 256,
+                    },
+                    DtltoInputSize {
+                        digest: idx1,
+                        raw_size: 64,
+                    },
+                ],
+            },
+        );
+        assert!(plan.rejected_reason.is_empty());
+        assert!(plan.upload_items.is_empty());
+        assert_eq!(plan.cache_hit_count, 2);
+        assert_eq!(plan.miss_job_count, 0);
+        assert_eq!(hits.len(), 2);
+        assert!(hits[0].from_cache && hits[1].from_cache);
+        assert_eq!(hits[0].obj_digest, obj0_digest);
+        assert_eq!(hits[1].obj_digest, obj1_digest);
+
+        {
+            let inner = state.inner.lock().unwrap();
+            assert!(inner.dtlto_batches.is_empty());
+            assert!(inner.client_dtlto_sessions[&csess].active_batch_id.is_none());
+        }
+        assert!(state.cas.is_pinned(&obj0_digest));
+        assert!(state.cas.is_pinned(&obj1_digest));
+
+        state.close_client_dtlto_session(&csess);
+        assert!(!state.cas.is_pinned(&obj0_digest));
+        assert!(!state.cas.is_pinned(&obj1_digest));
     }
 }

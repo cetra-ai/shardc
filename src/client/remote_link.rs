@@ -709,6 +709,78 @@ pub(crate) fn select_request_thinlto_mode(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalDtltoDecision {
+    UseLocalLeader { hydrate_stubs: bool },
+    UseRemoteLeader(&'static str),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_local_dtlto_leader(
+    mode: crate::config::ThinLtoLeaderMode,
+    is_linux_host: bool,
+    is_remote_link: bool,
+    is_proc_macro: bool,
+    linker_plugin_lto: bool,
+    host_triple: &str,
+    target_triple: &str,
+    llvm_version: &str,
+    has_stub_inputs: bool,
+    caps: Option<&ClusterCapabilities>,
+) -> LocalDtltoDecision {
+    use crate::config::ThinLtoLeaderMode;
+
+    if mode == ThinLtoLeaderMode::Remote {
+        return LocalDtltoDecision::UseRemoteLeader("mode_remote");
+    }
+    if !is_linux_host {
+        return LocalDtltoDecision::UseRemoteLeader("non_linux_host");
+    }
+    if !is_remote_link || is_proc_macro {
+        return LocalDtltoDecision::UseRemoteLeader("not_eligible_link");
+    }
+    if !linker_plugin_lto {
+        return LocalDtltoDecision::UseRemoteLeader("no_linker_plugin_lto");
+    }
+    if target_triple != host_triple
+        || !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&target_triple)
+    {
+        return LocalDtltoDecision::UseRemoteLeader("unsupported_target");
+    }
+    let llvm_major = crate::dtlto_validate::parse_llvm_major(llvm_version);
+    if llvm_major < 22 {
+        return LocalDtltoDecision::UseRemoteLeader("llvm_too_old");
+    }
+    let Some(c) = caps else {
+        return LocalDtltoDecision::UseRemoteLeader("coordinator_no_client_dtlto");
+    };
+    if !c.supports_client_dtlto {
+        return LocalDtltoDecision::UseRemoteLeader("coordinator_no_client_dtlto");
+    }
+    if !c
+        .dtlto_peer_targets
+        .iter()
+        .any(|(m, t)| *m == llvm_major && t == target_triple)
+    {
+        return LocalDtltoDecision::UseRemoteLeader("no_matching_dtlto_peers");
+    }
+    if has_stub_inputs {
+        match mode {
+            ThinLtoLeaderMode::Auto => {
+                LocalDtltoDecision::UseRemoteLeader("thin_target_stubs_auto")
+            }
+            ThinLtoLeaderMode::Local => LocalDtltoDecision::UseLocalLeader {
+                hydrate_stubs: true,
+            },
+            ThinLtoLeaderMode::Remote => LocalDtltoDecision::UseRemoteLeader("mode_remote"),
+        }
+    } else {
+        LocalDtltoDecision::UseLocalLeader {
+            hydrate_stubs: false,
+        }
+    }
+}
+
 /// Parameter bundle for daemon-assisted remote-link sysroot preparation and reactive upgrade
 /// (keeps helper arity <= 5 under `clippy::too_many_arguments`).
 pub(crate) struct DaemonSysrootRequest<'a> {
@@ -1160,6 +1232,286 @@ mod tests {
                 true,
             ),
             Err("ineligible_remote_link_target")
+        );
+    }
+
+    #[test]
+    fn decide_local_dtlto_leader_matrix() {
+        use crate::config::ThinLtoLeaderMode;
+
+        let linux_target = "x86_64-unknown-linux-gnu";
+        let ready_caps = ClusterCapabilities {
+            supports_client_dtlto: true,
+            dtlto_peer_targets: vec![(22, linux_target.to_string())],
+            ..ClusterCapabilities::default()
+        };
+
+        // 1. Remote mode always chooses remote leader.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Remote,
+                true,
+                true,
+                false,
+                true,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("mode_remote")
+        );
+
+        // 2. Non-Linux host chooses remote leader.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                false,
+                true,
+                false,
+                true,
+                "aarch64-apple-darwin",
+                "aarch64-apple-darwin",
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("non_linux_host")
+        );
+
+        // 3. Not remote link or proc-macro -> not_eligible_link.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                false,
+                false,
+                true,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("not_eligible_link")
+        );
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                true,
+                true,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("not_eligible_link")
+        );
+
+        // 4. Missing linker-plugin-lto.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                false,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("no_linker_plugin_lto")
+        );
+
+        // 5. Unsupported target (mismatch or non-DTLTO target).
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                true,
+                linux_target,
+                "aarch64-unknown-linux-gnu",
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("unsupported_target")
+        );
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                true,
+                "x86_64-unknown-linux-musl",
+                "x86_64-unknown-linux-musl",
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("unsupported_target")
+        );
+
+        // 6. LLVM < 22.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                true,
+                linux_target,
+                linux_target,
+                "21.1.8",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("llvm_too_old")
+        );
+
+        // 7a. None caps or !supports_client_dtlto -> coordinator_no_client_dtlto.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                true,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                None,
+            ),
+            LocalDtltoDecision::UseRemoteLeader("coordinator_no_client_dtlto")
+        );
+        let no_client_dtlto_caps = ClusterCapabilities {
+            supports_client_dtlto: false,
+            dtlto_peer_targets: vec![(22, linux_target.to_string())],
+            ..ClusterCapabilities::default()
+        };
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                true,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&no_client_dtlto_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("coordinator_no_client_dtlto")
+        );
+
+        // 7b. No matching DTLTO peer targets (wrong major or wrong arch).
+        let wrong_peer_caps = ClusterCapabilities {
+            supports_client_dtlto: true,
+            dtlto_peer_targets: vec![
+                (21, linux_target.to_string()),
+                (22, "aarch64-unknown-linux-gnu".to_string()),
+            ],
+            ..ClusterCapabilities::default()
+        };
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                true,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&wrong_peer_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("no_matching_dtlto_peers")
+        );
+
+        // 8a. Auto + stubs -> remote leader.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Auto,
+                true,
+                true,
+                false,
+                true,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                true,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("thin_target_stubs_auto")
+        );
+
+        // 8b. Local + stubs -> UseLocalLeader { hydrate_stubs: true }.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                true,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                true,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseLocalLeader {
+                hydrate_stubs: true
+            }
+        );
+
+        // 8c. Auto + materialized -> UseLocalLeader { hydrate_stubs: false }.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Auto,
+                true,
+                true,
+                false,
+                true,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseLocalLeader {
+                hydrate_stubs: false
+            }
+        );
+
+        // 8d. Local + materialized -> UseLocalLeader { hydrate_stubs: false }.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                true,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseLocalLeader {
+                hydrate_stubs: false
+            }
         );
     }
 }

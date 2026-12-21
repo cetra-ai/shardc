@@ -63,8 +63,12 @@ use crate::client::rewrite::{
     PathMapping, build_extra_filename_emit_renames, rewrite_dep_info_paths,
     rewrite_stderr_with_rules,
 };
+#[cfg(target_os = "linux")]
+use crate::client::local_dtlto::{
+    ActiveLocalDtltoBridge, LocalDtltoSessionConfig, probe_local_dtlto_prereqs,
+};
 use crate::client::trace::TraceSession;
-use crate::config::{ClientConfig, Config, ThinLtoScope};
+use crate::config::{ClientConfig, Config, ThinLtoLeaderMode, ThinLtoScope};
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::identity_service_client::IdentityServiceClient;
 #[cfg(unix)]
@@ -96,9 +100,9 @@ use crate::client::remote_exec::{
     workspace_relative_subdir,
 };
 use crate::client::remote_link::{
-    DaemonSysrootRequest, SysrootManifestDigests, build_extra_dep_args,
+    DaemonSysrootRequest, LocalDtltoDecision, SysrootManifestDigests, build_extra_dep_args,
     build_proactive_external_lib_requests, collect_crates_io_hints, collect_mapping_dep_dirs,
-    compute_needs_external_sysroot, forced_remote_split_debuginfo_mode,
+    compute_needs_external_sysroot, decide_local_dtlto_leader, forced_remote_split_debuginfo_mode,
     has_non_portable_local_so_dep, is_remote_link_target_eligible,
     is_split_debuginfo_remote_supported, prepare_daemon_remote_link_sysroot,
     resolve_transitive_deps, rewrite_direct_extern_args, should_allow_cgu_sharding,
@@ -349,6 +353,7 @@ async fn run_local_early_traced(
         None,
         None,
         Some(reason),
+        None,
         None,
     )
     .await
@@ -1507,6 +1512,7 @@ async fn run_local_fallback_traced(
         trace.as_ref().map(|_| &mut captured_telemetry_stderr),
         local_reason,
         host_build_recipe,
+        None,
     )
     .await;
     if let Some(t) = trace {
@@ -1833,6 +1839,7 @@ async fn run_wrap_traced(
             None,
             Some(local_reason),
             None,
+            None,
         )
         .await;
         if let (Some(t), Some(started)) = (trace.as_mut(), exec_started) {
@@ -1971,64 +1978,72 @@ async fn run_wrap_traced(
         t.set_classify_ms(started.elapsed().as_millis() as u64);
     }
 
-    let (classified, mut shardable_fallback, fallback_dag_ctx, is_remote_link) = match classification {
-        Classification::RemoteEligible(c) => {
-            let dag_ctx = dag_context_from_classified(&c);
-            (c, None, dag_ctx, false)
-        }
-        Classification::RemoteLinkable {
-            remote,
-            shardable_fallback,
-            dag_ctx,
-        } => {
-            let want_remote_link = match remote.remote_link_kind {
-                RemoteLinkKind::ProcMacro => true,
-                RemoteLinkKind::Bin | RemoteLinkKind::Test | RemoteLinkKind::Cdylib => {
-                    thin_target_enabled
-                }
-                RemoteLinkKind::None => false,
-            };
-            if !want_remote_link {
-                let (fallback_arg, reason) = if remote.crate_time_kind == CrateTimeKind::Test
-                    && let Some(key) =
-                        detect_direct_manifest_env_macro_key(manifest_dir, &remote.input_rs_abs)
-                {
-                    tracing::debug!(
-                        key,
-                        "test crate uses compile-time manifest path env macro with remote linking disabled; falling back to unsharded local rustc"
-                    );
-                    (None, format!("test_manifest_env_dep:{key}"))
-                } else {
-                    (shardable_fallback, "remote_link_disabled".to_string())
-                };
-                if let Some(t) = trace.as_mut() {
-                    t.set_outcome("local_only", Some(reason.clone()));
-                }
-                return run_shardable_or_local_fallback(
-                    fallback_arg,
-                    dag_ctx,
-                    daemon,
-                    config,
-                    rustc_path,
-                    args,
-                    cwd,
-                    client_env,
-                    inherit_os_env,
-                    stream_stdio,
-                    &dag_store,
-                    manifest_dir,
-                    out_dir_env,
-                    None,
-                    false,
-                    None,
-                    Some(&reason),
-                    None,
-                    trace.as_mut(),
-                )
-                .await;
+    let (classified, mut shardable_fallback, fallback_dag_ctx, is_remote_link, allow_remote_link_fallback) =
+        match classification {
+            Classification::RemoteEligible(c) => {
+                let dag_ctx = dag_context_from_classified(&c);
+                (c, None, dag_ctx, false, true)
             }
-            (remote, shardable_fallback, dag_ctx, true)
-        }
+            Classification::RemoteLinkable {
+                remote,
+                shardable_fallback,
+                dag_ctx,
+            } => {
+                let want_remote_link = match remote.remote_link_kind {
+                    RemoteLinkKind::ProcMacro => true,
+                    RemoteLinkKind::Bin | RemoteLinkKind::Test | RemoteLinkKind::Cdylib => {
+                        thin_target_enabled
+                    }
+                    RemoteLinkKind::None => false,
+                };
+                let want_local_dtlto_candidate = cfg!(target_os = "linux")
+                    && config.client.thinlto_leader != ThinLtoLeaderMode::Remote
+                    && remote.linker_plugin_lto
+                    && matches!(
+                        remote.remote_link_kind,
+                        RemoteLinkKind::Bin | RemoteLinkKind::Test | RemoteLinkKind::Cdylib
+                    );
+                if !want_remote_link && !want_local_dtlto_candidate {
+                    let (fallback_arg, reason) = if remote.crate_time_kind == CrateTimeKind::Test
+                        && let Some(key) =
+                            detect_direct_manifest_env_macro_key(manifest_dir, &remote.input_rs_abs)
+                    {
+                        tracing::debug!(
+                            key,
+                            "test crate uses compile-time manifest path env macro with remote linking disabled; falling back to unsharded local rustc"
+                        );
+                        (None, format!("test_manifest_env_dep:{key}"))
+                    } else {
+                        (shardable_fallback, "remote_link_disabled".to_string())
+                    };
+                    if let Some(t) = trace.as_mut() {
+                        t.set_outcome("local_only", Some(reason.clone()));
+                    }
+                    return run_shardable_or_local_fallback(
+                        fallback_arg,
+                        dag_ctx,
+                        daemon,
+                        config,
+                        rustc_path,
+                        args,
+                        cwd,
+                        client_env,
+                        inherit_os_env,
+                        stream_stdio,
+                        &dag_store,
+                        manifest_dir,
+                        out_dir_env,
+                        None,
+                        false,
+                        None,
+                        Some(&reason),
+                        None,
+                        trace.as_mut(),
+                    )
+                    .await;
+                }
+                (remote, shardable_fallback, dag_ctx, true, want_remote_link)
+            }
         Classification::ShardableLocalLink(local_link) => {
             let fallback_dag_ctx = local_link.dag_ctx.clone();
             if local_link.is_test_crate
@@ -2939,6 +2954,301 @@ async fn run_wrap_traced(
             trace.as_mut(),
         )
         .await;
+    }
+
+    if is_remote_link && config.client.thinlto_leader != ThinLtoLeaderMode::Remote {
+        let effective_caps: Option<ClusterCapabilities> = if daemon.is_some() {
+            daemon_caps.clone()
+        } else if !classified.is_proc_macro_crate && classified.linker_plugin_lto {
+            match connect_coordinator_channel(config, Duration::from_secs(5)).await {
+                Ok(channel) => {
+                    let mut exec_client = ExecutionServiceClient::new(channel)
+                        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+                    match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        exec_client.get_cluster_status(GetClusterStatusRequest { host_triple: None }),
+                    )
+                    .await
+                    {
+                        Ok(Ok(resp)) => Some(ClusterCapabilities::from_status(&resp.into_inner())),
+                        Ok(Err(err)) => {
+                            tracing::debug!(
+                                error = %err,
+                                "non-daemon GetClusterStatus failed for local-leader DTLTO check"
+                            );
+                            None
+                        }
+                        Err(_) => {
+                            tracing::debug!(
+                                "non-daemon GetClusterStatus timed out for local-leader DTLTO check"
+                            );
+                            None
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "failed connecting coordinator channel for non-daemon local-leader DTLTO check"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        match decide_local_dtlto_leader(
+            config.client.thinlto_leader,
+            cfg!(target_os = "linux"),
+            is_remote_link,
+            classified.is_proc_macro_crate,
+            classified.linker_plugin_lto,
+            &toolchain.host_triple,
+            &target_triple,
+            &toolchain.llvm_version,
+            resolved_deps.has_stub_inputs(),
+            effective_caps.as_ref(),
+        ) {
+            LocalDtltoDecision::UseRemoteLeader(reason) => {
+                if !allow_remote_link_fallback {
+                    if let Some(t) = trace.as_mut() {
+                        t.set_outcome("local_only", Some(reason.to_string()));
+                    }
+                    return run_shardable_or_local_fallback(
+                        shardable_fallback,
+                        fallback_dag_ctx,
+                        daemon,
+                        config,
+                        rustc_path,
+                        args,
+                        cwd,
+                        client_env,
+                        inherit_os_env,
+                        stream_stdio,
+                        &dag_store,
+                        manifest_dir,
+                        out_dir_env,
+                        None,
+                        false,
+                        None,
+                        Some(reason),
+                        host_build_recipe.as_ref(),
+                        trace.as_mut(),
+                    )
+                    .await;
+                }
+                tracing::debug!(reason, "declined local-leader DTLTO; using remote leader");
+            }
+            LocalDtltoDecision::UseLocalLeader { hydrate_stubs } => {
+                tracing::debug!(hydrate_stubs, "selected local-leader DTLTO");
+                let local_reason = if hydrate_stubs {
+                    "local_dtlto_leader_hydrate"
+                } else {
+                    "local_dtlto_leader"
+                };
+
+                #[cfg(target_os = "linux")]
+                {
+                    let mut fallback_reason: Option<&'static str> = None;
+                    let host_sysroot = if let Some(s) = rustc_sysroot.clone() {
+                        Some(s)
+                    } else {
+                        resolve_rustc_sysroot_from_probed_or_local(
+                            &toolchain,
+                            rustc_path,
+                            cwd,
+                            client_env,
+                            inherit_os_env,
+                        )
+                        .await
+                    };
+                    let prereqs_res = match host_sysroot {
+                        Some(ref sysroot) => {
+                            let llvm_major =
+                                crate::dtlto_validate::parse_llvm_major(&toolchain.llvm_version);
+                            probe_local_dtlto_prereqs(sysroot, &toolchain.host_triple, llvm_major)
+                        }
+                        None => Err("local_dtlto_missing_sysroot"),
+                    };
+                    let bridge_opt = match prereqs_res {
+                        Ok(prereqs) => {
+                            let mut precomputed_rlib_digests: HashMap<PathBuf, String> =
+                                HashMap::new();
+                            for dep in &resolved_deps.files {
+                                if !dep.is_stub
+                                    && dep
+                                        .local_path
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .is_some_and(|e| e.eq_ignore_ascii_case("rlib"))
+                                {
+                                    let canon = fs::canonicalize(&dep.local_path)
+                                        .unwrap_or_else(|_| dep.local_path.clone());
+                                    precomputed_rlib_digests.insert(canon, dep.digest.clone());
+                                }
+                            }
+                            let rlib_cache_dir = if config.data_dir.is_some() {
+                                config.resolved_data_dir().join("client")
+                            } else {
+                                client_env
+                                    .get("XDG_CACHE_HOME")
+                                    .filter(|s| !s.is_empty())
+                                    .map(PathBuf::from)
+                                    .or_else(|| {
+                                        inherit_os_env
+                                            .then(|| std::env::var("XDG_CACHE_HOME").ok())
+                                            .flatten()
+                                            .filter(|s| !s.is_empty())
+                                            .map(PathBuf::from)
+                                    })
+                                    .or_else(dirs::cache_dir)
+                                    .map(|c| c.join("shardc").join("client"))
+                                    .unwrap_or_else(|| {
+                                        std::env::temp_dir().join("shardc-client-cache")
+                                    })
+                            };
+                            let session_cfg = LocalDtltoSessionConfig {
+                                config: config.clone(),
+                                prereqs,
+                                target_triple: target_triple.clone(),
+                                llvm_major: crate::dtlto_validate::parse_llvm_major(
+                                    &toolchain.llvm_version,
+                                ),
+                                precomputed_rlib_digests,
+                                rlib_cache_dir,
+                            };
+                            match ActiveLocalDtltoBridge::start(session_cfg).await {
+                                Ok(bridge) => Some(bridge),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "failed starting local-leader DTLTO bridge; falling back"
+                                    );
+                                    fallback_reason = Some("local_dtlto_bridge_error");
+                                    None
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            if config.client.thinlto_leader == ThinLtoLeaderMode::Local {
+                                tracing::warn!(
+                                    reason,
+                                    "local-leader DTLTO prerequisites unavailable; falling back"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    reason,
+                                    "local-leader DTLTO prerequisites unavailable; falling back"
+                                );
+                            }
+                            fallback_reason = Some(reason);
+                            None
+                        }
+                    };
+
+                    if let Some(bridge) = bridge_opt {
+                        let dag_ctx_opt = if fallback_dag_ctx.has_untracked_externs
+                            && !fallback_dag_ctx.is_proc_macro_crate
+                        {
+                            None
+                        } else {
+                            Some(&fallback_dag_ctx)
+                        };
+                        let exec_started = trace.is_some().then(Instant::now);
+                        let mut captured_telemetry_stderr = Vec::new();
+                        let local_res = run_local_with_dag(
+                            config,
+                            rustc_path,
+                            args,
+                            cwd,
+                            client_env,
+                            inherit_os_env,
+                            stream_stdio,
+                            &dag_store,
+                            dag_ctx_opt,
+                            daemon,
+                            None,
+                            false,
+                            None,
+                            trace.as_ref().map(|_| &mut captured_telemetry_stderr),
+                            Some(local_reason),
+                            host_build_recipe.as_ref(),
+                            Some(&bridge),
+                        )
+                        .await;
+                        let dtlto_telemetry = bridge.shutdown().await;
+                        if let Some(t) = trace.as_mut() {
+                            if let Some(started) = exec_started {
+                                t.add_local_exec_ms(started.elapsed().as_millis() as u64);
+                            }
+                            t.set_link_mode(Some("local_dtlto_leader"));
+                            if let Some(dt) = dtlto_telemetry.clone() {
+                                t.merge_remote_stats(&crate::client::trace::RemoteTraceStats {
+                                    dtlto_telemetry: Some(dt),
+                                    ..Default::default()
+                                });
+                            }
+                            if dtlto_telemetry
+                                .as_ref()
+                                .is_some_and(|dt| dt.jobs > 0 && dt.fallback_reason.is_empty())
+                            {
+                                t.set_outcome("remote_miss", None);
+                            } else {
+                                t.set_outcome(
+                                    "local_only",
+                                    dtlto_telemetry.and_then(|dt| {
+                                        (!dt.fallback_reason.is_empty())
+                                            .then_some(dt.fallback_reason)
+                                    }),
+                                );
+                            }
+                            if matches!(&local_res, Ok(out) if out.exit_code != 0)
+                                && !captured_telemetry_stderr.is_empty()
+                            {
+                                t.set_telemetry_stderr(captured_telemetry_stderr);
+                            }
+                        }
+                        return local_res;
+                    }
+
+                    if !allow_remote_link_fallback {
+                        let reason = fallback_reason.unwrap_or("local_dtlto_unavailable");
+                        if let Some(t) = trace.as_mut() {
+                            t.set_outcome("local_only", Some(reason.to_string()));
+                        }
+                        return run_shardable_or_local_fallback(
+                            shardable_fallback,
+                            fallback_dag_ctx,
+                            daemon,
+                            config,
+                            rustc_path,
+                            args,
+                            cwd,
+                            client_env,
+                            inherit_os_env,
+                            stream_stdio,
+                            &dag_store,
+                            manifest_dir,
+                            out_dir_env,
+                            None,
+                            false,
+                            None,
+                            Some(reason),
+                            host_build_recipe.as_ref(),
+                            trace.as_mut(),
+                        )
+                        .await;
+                    }
+                }
+
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = local_reason;
+                }
+            }
+        }
     }
 
     let (base_sysroot_meta, selected_link_mode) = if is_remote_link
@@ -7250,6 +7560,8 @@ async fn run_local_with_dag(
     telemetry_stderr_out: Option<&mut Vec<u8>>,
     local_reason: Option<&str>,
     host_build_recipe: Option<&BuildRecipe>,
+    #[cfg(target_os = "linux")] local_dtlto_hook: Option<&ActiveLocalDtltoBridge>,
+    #[cfg(not(target_os = "linux"))] local_dtlto_hook: Option<()>,
 ) -> anyhow::Result<WrapOutput> {
     const MAX_LOCAL_TELEMETRY_STDERR_BYTES: usize = 16 * 1024;
     let kind = if crate::toolchain::driver_basename_matches(rustc_path, "clippy-driver") {
@@ -7305,6 +7617,21 @@ async fn run_local_with_dag(
         .as_ref()
         .map(|o| o.rewritten_args.as_slice())
         .unwrap_or(args);
+    #[cfg(target_os = "linux")]
+    let (prepared_dtlto_args, local_dtlto_extra_env): (Option<Vec<String>>, Vec<(String, String)>) =
+        if let Some(bridge) = local_dtlto_hook {
+            let (rewritten, extra_env) = bridge.prepare_rustc_invocation(base_args, cwd);
+            (Some(rewritten), extra_env)
+        } else {
+            (None, Vec::new())
+        };
+    #[cfg(not(target_os = "linux"))]
+    let (prepared_dtlto_args, local_dtlto_extra_env): (Option<Vec<String>>, Vec<(String, String)>) =
+    {
+        let _ = local_dtlto_hook;
+        (None, Vec::new())
+    };
+    let base_args: &[String] = prepared_dtlto_args.as_deref().unwrap_or(base_args);
     let published_rmeta_norm = emitted_pipelined_metadata
         .map(|em| lexical_normalize(&cwd.join(&em.rewritten_artifact_path)));
     let suppressed_norm = if suppress_metadata_artifact_line {
@@ -7445,6 +7772,9 @@ async fn run_local_with_dag(
         .kill_on_drop(true);
     if !inherit_os_env {
         cmd.env_clear().envs(client_env);
+    }
+    for (k, v) in local_dtlto_extra_env {
+        cmd.env(k, v);
     }
     cmd.env_remove("SHARDC_AUTH_TOKEN");
     if let Some(ref p) = permit {
@@ -10044,6 +10374,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("run_local_with_dag should succeed");
@@ -10569,6 +10900,7 @@ mod tests {
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
         let empty_text = format_cluster_status("http://127.0.0.1:9876", &empty_status);
         assert!(empty_text.contains("Coordinator: http://127.0.0.1:9876\n"));
@@ -10673,6 +11005,7 @@ mod tests {
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
         let text = format_cluster_status("http://10.0.0.1:9876", &populated_status);
         assert!(text.contains("Coordinator: http://10.0.0.1:9876\n"));
@@ -10730,6 +11063,7 @@ mod tests {
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
         let rtt_text = format_cluster_status("http://10.0.0.1:9876", &rtt_status);
         assert!(rtt_text.contains("w-wan: 0/16 jobs, 16 cores, speed=3.62, rtt=191.0ms, glibc=n/a"));
@@ -10783,6 +11117,7 @@ mod tests {
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
         let whoami = WhoAmIResponse {
             role: crate::proto::TokenRole::Tenant as i32,
@@ -10907,6 +11242,7 @@ mod tests {
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
         let plain = crate::client::onboard::CliStyle::for_tty(false);
 
@@ -11014,6 +11350,7 @@ mod tests {
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
         let anon_line = rendered
@@ -11525,6 +11862,7 @@ mod tests {
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
         assert!(rendered.contains("1.90.0 (x86_64-unknown-linux-gnu [+aarch64-apple-darwin])"));
@@ -11739,6 +12077,7 @@ mod tests {
             max_inline_input_total_bytes: 0,
             cas_eviction_seq: 0,
             cas_epoch: String::new(),
+            supports_client_dtlto: false,
         };
 
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
@@ -12044,6 +12383,7 @@ mod tests {
                     max_inline_input_total_bytes: 0,
                     cas_eviction_seq: 0,
                     cas_epoch: String::new(),
+                    supports_client_dtlto: false,
                 }))
             }
 
@@ -13069,6 +13409,7 @@ mod tests {
             has_dtlto_clang_backend_worker: false,
             dtlto_leader_targets: Vec::new(),
             dtlto_peer_targets: Vec::new(),
+            supports_client_dtlto: false,
         };
         let newer_worker_caps = ClusterCapabilities {
             min_native_linking_glibc: Some((2, 39)),
@@ -15439,6 +15780,7 @@ mod tests {
             Some(&mut captured_err),
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -15480,6 +15822,7 @@ mod tests {
             false,
             None,
             Some(&mut captured_ok),
+            None,
             None,
             None,
         )
@@ -15527,6 +15870,7 @@ mod tests {
             Some(&mut captured_json),
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -15560,6 +15904,7 @@ mod tests {
             false,
             None,
             Some(&mut captured_big),
+            None,
             None,
             None,
         )
@@ -18797,6 +19142,7 @@ mod tests {
             None,
             Some("pipelined_fallback_test"),
             None,
+            None,
         )
         .await
         .expect("run_local_with_dag should succeed");
@@ -18916,6 +19262,7 @@ mod tests {
             None,
             Some("pipelined_fallback_test"),
             None,
+            None,
         )
         .await
         .expect("run_local_with_dag (unsuppressed) should succeed");
@@ -18957,6 +19304,7 @@ mod tests {
             None,
             None,
             Some("pipelined_fallback_test"),
+            None,
             None,
         )
         .await
@@ -19044,6 +19392,7 @@ mod tests {
             None,
             Some(&mut captured_telemetry),
             Some("pipelined_fallback_err_test"),
+            None,
             None,
         )
         .await
@@ -19580,6 +19929,7 @@ mod tests {
                     max_inline_input_total_bytes: 0,
                     cas_eviction_seq: 0,
                     cas_epoch: String::new(),
+                    supports_client_dtlto: false,
                 }))
             }
 
@@ -20123,6 +20473,7 @@ exit 0
                     max_inline_input_total_bytes: 0,
                     cas_eviction_seq: 0,
                     cas_epoch: String::new(),
+                    supports_client_dtlto: false,
                 }))
             }
 
