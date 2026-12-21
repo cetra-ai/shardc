@@ -14,7 +14,7 @@ use shardc::client::onboard::{
     EnableOptions, InitOptions, LoginOptions, run_disable, run_enable, run_init, run_login,
 };
 use shardc::client::wrap::{StatusOptions, run_status_with_options, run_wrap};
-use shardc::config::Config;
+use shardc::config::{Config, normalize_crate_name_list};
 #[cfg(unix)]
 use shardc::coordinator::run_coordinator;
 #[cfg(unix)]
@@ -690,6 +690,17 @@ fn run() -> anyhow::Result<i32> {
                 config.client.thin_target = Some(true);
             } else if cli.no_thin_target {
                 config.client.thin_target = Some(false);
+            }
+            if let Some(scope) = cli.thinlto_scope {
+                config.client.thinlto_scope = scope;
+            }
+            if !cli.thinlto_crates.is_empty() {
+                let mut crates = normalize_crate_name_list(
+                    cli.thinlto_crates.iter().flat_map(|s| s.split(',')),
+                );
+                crates.sort();
+                crates.dedup();
+                config.client.thinlto_crates = crates;
             }
             if let Some(ca_cert) = cli.tls_ca_cert {
                 config.client.tls_ca_cert = Some(ca_cert.clone());
