@@ -24,6 +24,7 @@ use crate::transport::extract_principal;
 
 const CLIENT_DTLTO_MAX_CONCURRENT_S3_HEADS: usize = 32;
 const CLIENT_DTLTO_INLINE_OBJ_MAX_WIRE_BYTES: usize = MAX_GRPC_MESSAGE_BYTES - 1024 * 1024;
+const CLIENT_DTLTO_MAX_PENDING_CONTROL: usize = 8;
 
 #[derive(Clone)]
 pub(crate) struct ClientDtltoServiceImpl {
@@ -172,7 +173,7 @@ async fn convert_dtlto_result_for_client(
             obj_zstd_inline: Vec::new(),
             obj_presigned_get_url: String::new(),
             error: err,
-            from_cache: res.from_cache,
+            from_cache: false,
         },
         Err(err) => ClientDtltoJobResult {
             batch_id: res.batch_id,
@@ -183,7 +184,7 @@ async fn convert_dtlto_result_for_client(
             obj_zstd_inline: Vec::new(),
             obj_presigned_get_url: String::new(),
             error: format!("CAS DTLTO object inline read task failed: {err}"),
-            from_cache: res.from_cache,
+            from_cache: false,
         },
     }
 }
@@ -220,12 +221,13 @@ impl ClientDtltoService for ClientDtltoServiceImpl {
             }
         };
 
+        let mut guard =
+            ClientDtltoSessionGuard::new(Arc::clone(&self.state), client_session_id.clone());
         let mut inbound = request.into_inner();
         let (out_tx, out_rx) = mpsc::channel::<Result<CoordinatorToClientDtlto, Status>>(256);
         let state = Arc::clone(&self.state);
 
         tokio::spawn(async move {
-            let mut guard = ClientDtltoSessionGuard::new(Arc::clone(&state), client_session_id.clone());
             let (tx, mut result_rx) = mpsc::unbounded_channel::<ThinLtoJobResult>();
             let mut result_tx = Some(tx);
             let mut pending_control: VecDeque<CoordinatorToClientDtlto> = VecDeque::new();
@@ -245,7 +247,16 @@ impl ClientDtltoService for ClientDtltoServiceImpl {
 
                 tokio::select! {
                     biased;
-                    inbound_msg = inbound.next(), if !inbound_closed => {
+                    _ = out_tx.closed() => break,
+                    reserve_res = out_tx.reserve(), if !pending_control.is_empty() => {
+                        match reserve_res {
+                            Ok(permit) => {
+                                permit.send(Ok(pending_control.pop_front().expect("checked non-empty")));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    inbound_msg = inbound.next(), if !inbound_closed && pending_control.len() < CLIENT_DTLTO_MAX_PENDING_CONTROL => {
                         match inbound_msg {
                             Some(Ok(ClientDtltoToCoordinator { msg: Some(client_dtlto_to_coordinator::Msg::Submit(submit)) })) => {
                                 if submitted {
@@ -275,6 +286,7 @@ impl ClientDtltoService for ClientDtltoServiceImpl {
                                 })
                                 .await;
                                 let Ok((plan, hit_results)) = res else {
+                                    guard.close_async().await;
                                     let _ = out_tx.send(Err(Status::internal("client DTLTO submit task failed"))).await;
                                     break;
                                 };
@@ -294,6 +306,7 @@ impl ClientDtltoService for ClientDtltoServiceImpl {
                                 })
                                 .await;
                                 let Ok(urls_resp) = res else {
+                                    guard.close_async().await;
                                     let _ = out_tx.send(Err(Status::internal("client DTLTO upload URL task failed"))).await;
                                     break;
                                 };
@@ -313,10 +326,12 @@ impl ClientDtltoService for ClientDtltoServiceImpl {
                                 let items = match begin_res {
                                     Ok(Ok(items)) => items,
                                     Ok(Err(reason)) => {
+                                        guard.close_async().await;
                                         let _ = out_tx.send(Err(Status::failed_precondition(reason))).await;
                                         break;
                                     }
                                     Err(err) => {
+                                        guard.close_async().await;
                                         let _ = out_tx.send(Err(Status::internal(format!("client DTLTO begin verify failed: {err}")))).await;
                                         break;
                                     }
@@ -332,6 +347,7 @@ impl ClientDtltoService for ClientDtltoServiceImpl {
                                         st.cancel_client_dtlto_batch(&sid, &bid, &r);
                                     })
                                     .await;
+                                    guard.close_async().await;
                                     let _ = out_tx.send(Err(Status::failed_precondition(reason))).await;
                                     break;
                                 };
@@ -443,6 +459,7 @@ impl ClientDtltoService for ClientDtltoServiceImpl {
                                         st.cancel_client_dtlto_batch(&sid, &bid, &r);
                                     })
                                     .await;
+                                    guard.close_async().await;
                                     let _ = out_tx.send(Err(Status::failed_precondition(reason))).await;
                                     break;
                                 }
@@ -473,6 +490,7 @@ impl ClientDtltoService for ClientDtltoServiceImpl {
                                         st.cancel_client_dtlto_batch(&sid, &bid, &r);
                                     })
                                     .await;
+                                    guard.close_async().await;
                                     let _ = out_tx.send(Err(Status::failed_precondition(reason))).await;
                                     break;
                                 }
@@ -503,6 +521,7 @@ impl ClientDtltoService for ClientDtltoServiceImpl {
                                         st.cancel_client_dtlto_batch(&sid, &bid, &r);
                                     })
                                     .await;
+                                    guard.close_async().await;
                                     let _ = out_tx.send(Err(Status::failed_precondition(reason))).await;
                                     break;
                                 }
@@ -526,18 +545,16 @@ impl ClientDtltoService for ClientDtltoServiceImpl {
                             None => {
                                 drop(result_tx.take());
                                 inbound_closed = true;
+                                let st = Arc::clone(&state);
+                                let sid = client_session_id.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    st.cancel_client_dtlto_batch_if_unstarted(
+                                        &sid,
+                                        "client closed stream before inputs ready",
+                                    );
+                                })
+                                .await;
                             }
-                        }
-                    }
-                    _ = out_tx.closed() => {
-                        break;
-                    }
-                    reserve_res = out_tx.reserve(), if !pending_control.is_empty() => {
-                        match reserve_res {
-                            Ok(permit) => {
-                                permit.send(Ok(pending_control.pop_front().expect("checked non-empty")));
-                            }
-                            Err(_) => break,
                         }
                     }
                     reserve_res = out_tx.reserve(), if pending_result.is_some() => {
@@ -1295,5 +1312,148 @@ mod tests {
         drop(w_tx);
         coord_handle.abort();
         s3_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn half_closing_inbound_after_submit_with_misses_frees_session_and_exits() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.multi_tenant = true;
+        cfg.coordinator.require_sandboxed_workers = Some(false);
+        cfg.coordinator.max_client_dtlto_streams_per_tenant = 1;
+        cfg.coordinator.s3_bucket = Some("test-bucket".to_string());
+        cfg.coordinator.s3_region = "us-east-1".to_string();
+        cfg.coordinator.s3_endpoint_url = Some("http://127.0.0.1:1".to_string());
+        cfg.coordinator.s3_access_key_id = Some("AKIAIOSFODNN7EXAMPLE".to_string());
+        cfg.coordinator.s3_secret_access_key = Some(
+            AuthTokenSecret::new("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string()).unwrap(),
+        );
+
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let coord_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_addr = coord_listener.local_addr().unwrap();
+        let srv_state = Arc::clone(&state);
+        let coord_handle = tokio::spawn(async move {
+            let _ = serve_coordinator_on_listener(coord_listener, srv_state).await;
+        });
+        let channel = Endpoint::from_shared(format!("http://{coord_addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+
+        let tenant_tok = state
+            .auth_store
+            .as_ref()
+            .unwrap()
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("tenant-eof".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "tenant-eof".to_string(),
+            })
+            .unwrap();
+
+        let mut client = ClientDtltoServiceClient::new(InterceptedService::new(
+            channel,
+            BearerAuthInterceptor::from_optional_token(Some(&tenant_tok.plaintext_token)).unwrap(),
+        ));
+
+        let bc_bytes = b"eof-miss-bc".to_vec();
+        let idx_bytes = b"eof-miss-idx".to_vec();
+        let bc_d = blake3::hash(&bc_bytes).to_hex().to_string();
+        let idx_d = blake3::hash(&idx_bytes).to_hex().to_string();
+        let submit_msg = ClientDtltoToCoordinator {
+            msg: Some(client_dtlto_to_coordinator::Msg::Submit(ClientDtltoSubmit {
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![ThinLtoJobSpec {
+                    job_index: 0,
+                    primary_bc_name: format!("{bc_d}.0.bc"),
+                    primary_bc_digest: bc_d.clone(),
+                    index_bc_name: format!("{idx_d}.0.thinlto.bc"),
+                    index_bc_digest: idx_d.clone(),
+                    imports: Vec::new(),
+                    primary_bc_raw_size: bc_bytes.len() as u64,
+                    cluster_affinity_digest: String::new(),
+                }],
+                input_sizes: vec![
+                    DtltoInputSize {
+                        digest: bc_d,
+                        raw_size: bc_bytes.len() as u64,
+                    },
+                    DtltoInputSize {
+                        digest: idx_d,
+                        raw_size: idx_bytes.len() as u64,
+                    },
+                ],
+            })),
+        };
+
+        let (tx1, rx1) = mpsc::channel::<ClientDtltoToCoordinator>(4);
+        let mut resp_rx1 = client
+            .run_client_dtlto_batch(ReceiverStream::new(rx1))
+            .await
+            .unwrap()
+            .into_inner();
+        tx1.send(submit_msg.clone()).await.unwrap();
+        let plan1 = match tokio::time::timeout(Duration::from_secs(5), resp_rx1.message())
+            .await
+            .expect("first BatchPlan timed out")
+            .unwrap()
+            .unwrap()
+            .msg
+            .unwrap()
+        {
+            coordinator_to_client_dtlto::Msg::BatchPlan(p) => p,
+            other => panic!("expected BatchPlan, got {other:?}"),
+        };
+        assert!(plan1.rejected_reason.is_empty());
+        assert_eq!(plan1.miss_job_count, 1);
+
+        // Half-close inbound right after Submit (with misses): server must cancel the unstarted
+        // batch, close the response stream with EOF, and immediately free the session slot.
+        drop(tx1);
+        let eof = tokio::time::timeout(Duration::from_secs(5), resp_rx1.message())
+            .await
+            .expect("response stream did not reach EOF after inbound half-close")
+            .unwrap();
+        assert!(eof.is_none());
+
+        // With max_client_dtlto_streams_per_tenant = 1, opening a second stream immediately succeeds.
+        let (tx2, rx2) = mpsc::channel::<ClientDtltoToCoordinator>(4);
+        let mut resp_rx2 = client
+            .run_client_dtlto_batch(ReceiverStream::new(rx2))
+            .await
+            .expect("second stream must succeed because first ClientDtltoSession slot was freed")
+            .into_inner();
+        tx2.send(submit_msg).await.unwrap();
+        let plan2 = match tokio::time::timeout(Duration::from_secs(5), resp_rx2.message())
+            .await
+            .expect("second BatchPlan timed out")
+            .unwrap()
+            .unwrap()
+            .msg
+            .unwrap()
+        {
+            coordinator_to_client_dtlto::Msg::BatchPlan(p) => p,
+            other => panic!("expected BatchPlan, got {other:?}"),
+        };
+        assert!(plan2.rejected_reason.is_empty());
+        drop(tx2);
+        let eof2 = tokio::time::timeout(Duration::from_secs(5), resp_rx2.message())
+            .await
+            .expect("second stream did not reach EOF")
+            .unwrap();
+        assert!(eof2.is_none());
+
+        coord_handle.abort();
     }
 }

@@ -7626,6 +7626,49 @@ impl CoordinatorState {
         }
     }
 
+    /// Cancels a client-owned batch if it is still unstarted (`AwaitingUploadSizes` or
+    /// `AwaitingBlobs`), leaving `Running` batches and 100%-hit sessions untouched.
+    pub(crate) fn cancel_client_dtlto_batch_if_unstarted(
+        &self,
+        client_session_id: &str,
+        reason: &str,
+    ) {
+        let (cleanup, should_pump_dtlto) = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let Some(batch_id) = inner
+                .client_dtlto_sessions
+                .get(client_session_id)
+                .and_then(|s| s.active_batch_id.clone())
+            else {
+                return;
+            };
+            let is_unstarted = inner.dtlto_batches.get(&batch_id).is_some_and(|b| {
+                b.leader.matches_client_session(client_session_id)
+                    && matches!(
+                        b.phase,
+                        DtltoBatchPhase::AwaitingUploadSizes | DtltoBatchPhase::AwaitingBlobs
+                    )
+            });
+            if !is_unstarted {
+                return;
+            }
+            let mut cleanup = DtltoCleanupWork::default();
+            let mut credits = Vec::new();
+            cancel_dtlto_batch_locked(&mut inner, &batch_id, reason, &mut cleanup, &mut credits);
+            for (ns, ms) in credits {
+                self.credit_active_compile_ms(&ns, ms);
+            }
+            drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
+            wake_eligible_waiters_locked(&mut inner);
+            let should_pump_dtlto = !inner.dtlto_task_queue.is_empty();
+            (cleanup, should_pump_dtlto)
+        };
+        self.execute_dtlto_cleanup(cleanup);
+        if should_pump_dtlto {
+            self.pump_dtlto_scheduler();
+        }
+    }
+
     pub fn complete_dtlto_backend_task(
         &self,
         worker_id: &str,

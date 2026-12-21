@@ -707,7 +707,7 @@ pub struct LocalDtltoSessionConfig {
 #[derive(Debug)]
 struct SharedBridgeState {
     host_cwd: Mutex<Option<PathBuf>>,
-    emit_dir_canon: Mutex<Option<PathBuf>>,
+    emit_dir_canon: Arc<Mutex<Option<PathBuf>>>,
     tracked_emit_intermediates: Arc<Mutex<HashSet<PathBuf>>>,
     telemetry: Mutex<Option<DtltoTelemetry>>,
     stage_handled: Mutex<bool>,
@@ -718,7 +718,7 @@ impl SharedBridgeState {
     fn new() -> Self {
         Self {
             host_cwd: Mutex::new(None),
-            emit_dir_canon: Mutex::new(None),
+            emit_dir_canon: Arc::new(Mutex::new(None)),
             tracked_emit_intermediates: Arc::new(Mutex::new(HashSet::new())),
             telemetry: Mutex::new(None),
             stage_handled: Mutex::new(false),
@@ -1253,7 +1253,12 @@ async fn handle_bridge_ipc_connection(
             .await;
 
             let resp = match stage_res {
-                Ok(Ok(resp)) => resp,
+                Ok(Ok(resp)) => {
+                    if resp.staged_bitcode_count == 0 {
+                        *shared.stage_handled.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                    }
+                    resp
+                }
                 Ok(Err(err)) => {
                     record_fallback_reason(&shared, &err);
                     LldDtltoIpcResponse::err(true, err)
@@ -1441,6 +1446,7 @@ fn parse_local_dist_file(
     stage_dir: &Path,
     target_triple: &str,
     llvm_major: u32,
+    emit_dir_canon_slot: &Mutex<Option<PathBuf>>,
     tracked_emit_intermediates: &Mutex<HashSet<PathBuf>>,
 ) -> Result<ParsedLocalDistFile, String> {
     let dist_file_abs = resolve_against(host_cwd, Path::new(dist_file_path))?;
@@ -1454,6 +1460,9 @@ fn parse_local_dist_file(
             emit_dir_raw_norm.display()
         )
     })?;
+    *emit_dir_canon_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(emit_dir_canon.clone());
     let dist_rel = confine_path_under_emit_dir(
         dist_file_path,
         host_cwd,
@@ -2297,6 +2306,25 @@ async fn compile_dtlto_job_locally_in_bwrap(
     .map_err(|e| format!("local clang output write task panicked: {e}"))?
 }
 
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    async fn abort_and_await(mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+            let _ = h.await;
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
 async fn run_local_dtlto_distribute_inner(
     dist_file_path: &str,
     cfg: &LocalDtltoSessionConfig,
@@ -2318,6 +2346,7 @@ async fn run_local_dtlto_distribute_inner(
     let stage_dir_c = stage_dir.to_path_buf();
     let target_c = cfg.target_triple.clone();
     let llvm_major = cfg.llvm_major;
+    let emit_dir_slot_c = Arc::clone(&shared.emit_dir_canon);
     let tracked_c = Arc::clone(&shared.tracked_emit_intermediates);
     let parsed = tokio::task::spawn_blocking(move || {
         parse_local_dist_file(
@@ -2326,16 +2355,12 @@ async fn run_local_dtlto_distribute_inner(
             &stage_dir_c,
             &target_c,
             llvm_major,
+            &emit_dir_slot_c,
             &tracked_c,
         )
     })
     .await
     .map_err(|e| format!("local dist-file.json parse task panicked: {e}"))??;
-
-    *shared
-        .emit_dir_canon
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(parsed.emit_dir_canon.clone());
 
     let transport = CoordinatorClientTransport::from_client_config(&cfg.config.client)
         .map_err(|e| format!("failed building coordinator transport: {e:#}"))?;
@@ -2377,8 +2402,14 @@ async fn run_local_dtlto_distribute_inner(
     let plan = match first_msg.msg {
         Some(coordinator_to_client_dtlto::Msg::BatchPlan(p)) => p,
         other => {
+            let tag = match other {
+                Some(coordinator_to_client_dtlto::Msg::UploadUrls(_)) => "UploadUrls",
+                Some(coordinator_to_client_dtlto::Msg::JobResult(_)) => "JobResult",
+                Some(coordinator_to_client_dtlto::Msg::BatchPlan(_)) => "BatchPlan",
+                None => "None",
+            };
             return Err(format!(
-                "expected ClientDtltoBatchPlan as first stream message, got {other:?}"
+                "expected ClientDtltoBatchPlan as first stream message, got {tag}"
             ));
         }
     };
@@ -2397,7 +2428,7 @@ async fn run_local_dtlto_distribute_inner(
         mpsc::channel::<Result<ClientDtltoJobResult, String>>(64);
 
     // Single inbound gRPC demuxer task: routes UploadUrls via oneshot and JobResults via mpsc.
-    let demux_handle = tokio::spawn(async move {
+    let demux_handle = AbortOnDrop(Some(tokio::spawn(async move {
         let mut urls_tx = Some(upload_urls_tx);
         loop {
             match inbound.message().await {
@@ -2429,7 +2460,7 @@ async fn run_local_dtlto_distribute_inner(
                 }
             }
         }
-    });
+    })));
 
     let upload_items = plan.upload_items;
     let upload_fut = {
@@ -2731,8 +2762,7 @@ async fn run_local_dtlto_distribute_inner(
     }
     drop(out_tx);
     drop(job_result_rx);
-    demux_handle.abort();
-    let _ = demux_handle.await;
+    demux_handle.abort_and_await().await;
 
     if let Some(err) = first_err {
         return Err(err);
@@ -3218,6 +3248,7 @@ mod tests {
         )
         .unwrap();
 
+        let emit_dir_slot = Mutex::new(None);
         let tracked = Mutex::new(HashSet::new());
         let parsed = parse_local_dist_file(
             dist_rel_to_cwd,
@@ -3225,9 +3256,15 @@ mod tests {
             &stage_dir,
             "x86_64-unknown-linux-gnu",
             22,
+            &emit_dir_slot,
             &tracked,
         )
         .expect("relative paths against host_cwd must resolve into emit_dir");
+
+        assert_eq!(
+            emit_dir_slot.lock().unwrap().as_ref(),
+            Some(&parsed.emit_dir_canon)
+        );
 
         assert_eq!(parsed.job_out_rels, vec![PathBuf::from("app.0.rcgu.o")]);
         assert_eq!(parsed.submit.jobs.len(), 1);
@@ -3269,16 +3306,27 @@ mod tests {
             serde_json::to_vec(&escape_json).unwrap(),
         )
         .unwrap();
+        let err_emit_dir_slot = Mutex::new(None);
+        let err_tracked = Mutex::new(HashSet::new());
         let err = parse_local_dist_file(
             dist_rel_to_cwd,
             &host_cwd,
             &stage_dir,
             "x86_64-unknown-linux-gnu",
             22,
-            &Mutex::new(HashSet::new()),
+            &err_emit_dir_slot,
+            &err_tracked,
         )
         .unwrap_err();
         assert!(err.contains("disallowed") || err.contains("escapes"), "{err}");
+        assert!(
+            err_emit_dir_slot.lock().unwrap().is_some(),
+            "emit_dir_canon_slot must be populated before later validation errors"
+        );
+        assert!(
+            err_tracked.lock().unwrap().contains(Path::new("app.dist-file.json")),
+            "dist_rel must be tracked so cleanup can unlink it on early parse error"
+        );
 
         // Reject primary outside `/__shardc__/dtlto`.
         let bad_primary_json = serde_json::json!({
@@ -3311,6 +3359,7 @@ mod tests {
             &stage_dir,
             "x86_64-unknown-linux-gnu",
             22,
+            &Mutex::new(None),
             &Mutex::new(HashSet::new()),
         )
         .unwrap_err();
