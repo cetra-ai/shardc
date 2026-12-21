@@ -1251,6 +1251,10 @@ async fn handle_bridge_ipc_connection(
                         DEFAULT_CLIENT_RLIB_UNPACK_CACHE_MAX_BYTES,
                     )
                     .map_err(|e| format!("failed opening client RlibUnpackCache: {e:#}"))?;
+                    let split_tools = crate::worker::clang::discover_llvm_split_tools(
+                        cfg_c.llvm_major,
+                        cfg_c.prereqs.local_clang_bin.as_deref(),
+                    );
                     let staged = stage_local_dtlto_inputs_with_cache(
                         &lld_args,
                         &host_cwd,
@@ -1260,6 +1264,7 @@ async fn handle_bridge_ipc_connection(
                         &cfg_c.precomputed_rlib_digests,
                         &cache,
                         &cancel,
+                        split_tools.as_ref(),
                     )
                     .map_err(|e| e.to_string())?;
                     // Drop pins and cache before releasing flock; hardlinks in stage_dir keep inodes alive.

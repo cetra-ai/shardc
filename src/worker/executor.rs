@@ -1736,6 +1736,7 @@ struct DtltoHostStageContext {
     roots: crate::worker::rlib_unpack::HostStagePathRoots,
     input_rlib_digests: Arc<HashMap<String, String>>,
     cache: Arc<crate::worker::rlib_unpack::RlibUnpackCache>,
+    split_tools: Option<crate::worker::clang::LlvmSplitTools>,
 }
 
 #[derive(Default)]
@@ -2455,6 +2456,7 @@ async fn handle_dtlto_ipc_connection(
                     &ctx.input_rlib_digests,
                     &ctx.cache,
                     &cancel_c,
+                    ctx.split_tools.as_ref(),
                 )
             });
 
@@ -5425,6 +5427,10 @@ impl Executor for LocalProcessExecutor {
                             },
                             input_rlib_digests: Arc::clone(&dtlto_cfg.input_rlib_digests),
                             cache: Arc::clone(cache),
+                            split_tools: crate::worker::clang::discover_llvm_split_tools(
+                                dtlto_cfg.llvm_major,
+                                dtlto_cfg.local_clang_bin.as_deref(),
+                            ),
                         });
                     }
                 }
@@ -16866,6 +16872,7 @@ with open(out_dir + "/output.o", "wb") as f:
                     },
                     input_rlib_digests: digests_c,
                     cache: cache_c,
+                    split_tools: None,
                 });
                 let srv_fut = handle_dtlto_ipc_connection(
                     server_stream,
@@ -17104,6 +17111,7 @@ with open(out_dir + "/output.o", "wb") as f:
             },
             input_rlib_digests: Arc::new(HashMap::new()),
             cache,
+            split_tools: None,
         });
         let srv_fut = handle_dtlto_ipc_connection(
             server_stream,

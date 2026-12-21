@@ -502,6 +502,201 @@ pub fn discover_dtlto_clang_backends() -> Vec<DiscoveredDtltoClang> {
     discover_dtlto_clang_backends_in_dirs(&dirs, DEFAULT_DTLTO_CLANG_NAMES)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlvmSplitTools {
+    pub llvm_major: u32,
+    pub llvm_split_bin: PathBuf,
+    pub opt_bin: PathBuf,
+}
+
+/// Parses an LLVM tool `--version` banner (e.g. `LLVM version 23.1.4`, multi-line
+/// `LLVM (http://llvm.org/):\n  LLVM version 23.1.4`, or `Ubuntu LLVM version 23.1.0`),
+/// rejecting `"apple llvm"` case-insensitively across the full output and scanning all
+/// non-empty lines for `"llvm version "` to return the integer major version.
+pub(crate) fn parse_llvm_tool_major_version(stdout: &str) -> Option<u32> {
+    let lower_all = stdout.to_ascii_lowercase();
+    if lower_all.contains("apple llvm") {
+        return None;
+    }
+
+    let marker = "llvm version ";
+    for raw_line in stdout.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let banner = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        let lower = banner.to_ascii_lowercase();
+        let Some(idx) = lower.find(marker) else {
+            continue;
+        };
+        let Some(after) = banner.get(idx + marker.len()..).map(str::trim_start) else {
+            continue;
+        };
+        let Some(token) = after.split_whitespace().next() else {
+            continue;
+        };
+        let mut end = 0usize;
+        let bytes = token.as_bytes();
+        while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+            end += 1;
+        }
+        let version_str = token[..end].trim_end_matches('.');
+        if version_str.is_empty() || version_str.starts_with('.') || version_str.contains("..") {
+            continue;
+        }
+        if let Some(Ok(major)) = version_str.split('.').next().map(str::parse::<u32>) {
+            return Some(major);
+        }
+    }
+    None
+}
+
+fn probe_llvm_tool_major_version(bin: &Path) -> Option<u32> {
+    let out = std::process::Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_llvm_tool_major_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn dir_has_llvm_major_segment(dir: &Path, llvm_major: u32) -> bool {
+    let target_seg = format!("llvm-{llvm_major}");
+    dir.components()
+        .any(|c| c.as_os_str() == target_seg.as_str())
+}
+
+fn check_split_tools_dir(
+    dir: &Path,
+    llvm_major: u32,
+    allow_unversioned_probe: bool,
+) -> Option<LlvmSplitTools> {
+    let split_versioned = dir.join(format!("llvm-split-{llvm_major}"));
+    let opt_versioned = dir.join(format!("opt-{llvm_major}"));
+    if is_executable_file(&split_versioned) && is_executable_file(&opt_versioned) {
+        return Some(LlvmSplitTools {
+            llvm_major,
+            llvm_split_bin: split_versioned,
+            opt_bin: opt_versioned,
+        });
+    }
+
+    let inside_llvm_dir = dir_has_llvm_major_segment(dir, llvm_major);
+    if inside_llvm_dir || allow_unversioned_probe {
+        let split_unversioned = dir.join("llvm-split");
+        let opt_unversioned = dir.join("opt");
+        if is_executable_file(&split_unversioned)
+            && is_executable_file(&opt_unversioned)
+            && (inside_llvm_dir
+                || (probe_llvm_tool_major_version(&split_unversioned) == Some(llvm_major)
+                    && probe_llvm_tool_major_version(&opt_unversioned) == Some(llvm_major)))
+        {
+            return Some(LlvmSplitTools {
+                llvm_major,
+                llvm_split_bin: split_unversioned,
+                opt_bin: opt_unversioned,
+            });
+        }
+    }
+
+    None
+}
+
+/// Hermetic discovery helper (tested directly with `system_dirs = &[]` and `path_env = None`
+/// so unit tests never touch host `/usr/bin` or `PATH`).
+/// Returns `None` immediately if `llvm_major < MIN_DTLTO_CLANG_MAJOR`.
+/// Search order:
+/// 1. Sibling dir of `clang_bin` AND `fs::canonicalize(clang_bin)` (checks `llvm-split-{major}`/`opt-{major}`,
+///    and unversioned `llvm-split`/`opt` when inside a directory path containing `/llvm-{major}/` or
+///    when `--version` passes `parse_llvm_tool_major_version == Some(llvm_major)`).
+/// 2. Each directory in `system_dirs` (checking `llvm-split-{major}` + `opt-{major}`, plus unversioned
+///    `llvm-split` + `opt` inside `/llvm-{major}/`).
+/// 3. `path_env` entries (`std::env::split_paths`) for `llvm-split-{major}` + `opt-{major}`.
+/// Returns `None` if either binary is missing or unexecutable (caller fails open cleanly).
+pub(crate) fn discover_llvm_split_tools_in_dirs(
+    llvm_major: u32,
+    clang_bin: Option<&Path>,
+    system_dirs: &[&Path],
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<LlvmSplitTools> {
+    if llvm_major < MIN_DTLTO_CLANG_MAJOR {
+        return None;
+    }
+
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+
+    if let Some(clang) = clang_bin {
+        let mut sibling_dirs: Vec<PathBuf> = Vec::with_capacity(2);
+        if let Some(parent) = clang.parent().filter(|p| !p.as_os_str().is_empty()) {
+            sibling_dirs.push(parent.to_path_buf());
+        }
+        if let Ok(canon) = std::fs::canonicalize(clang)
+            && let Some(parent) = canon.parent().filter(|p| !p.as_os_str().is_empty())
+        {
+            sibling_dirs.push(parent.to_path_buf());
+        }
+        for dir in sibling_dirs {
+            if !seen_dirs.insert(dir.clone()) {
+                continue;
+            }
+            if let Some(tools) = check_split_tools_dir(&dir, llvm_major, true) {
+                return Some(tools);
+            }
+        }
+    }
+
+    for &dir in system_dirs {
+        if !seen_dirs.insert(dir.to_path_buf()) {
+            continue;
+        }
+        if let Some(tools) = check_split_tools_dir(dir, llvm_major, false) {
+            return Some(tools);
+        }
+    }
+
+    if let Some(path_os) = path_env {
+        let split_name = format!("llvm-split-{llvm_major}");
+        let opt_name = format!("opt-{llvm_major}");
+        for dir in std::env::split_paths(path_os) {
+            if !seen_dirs.insert(dir.clone()) {
+                continue;
+            }
+            let split_bin = dir.join(&split_name);
+            let opt_bin = dir.join(&opt_name);
+            if is_executable_file(&split_bin) && is_executable_file(&opt_bin) {
+                return Some(LlvmSplitTools {
+                    llvm_major,
+                    llvm_split_bin: split_bin,
+                    opt_bin,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Production wrapper passing `/usr/lib/llvm-{major}/bin` + `DEFAULT_CLANG_DIRS` and `std::env::var_os("PATH")`.
+pub fn discover_llvm_split_tools(
+    llvm_major: u32,
+    clang_bin: Option<&Path>,
+) -> Option<LlvmSplitTools> {
+    let llvm_dir = PathBuf::from(format!("/usr/lib/llvm-{llvm_major}/bin"));
+    let mut system_dirs: Vec<&Path> = Vec::with_capacity(1 + DEFAULT_CLANG_DIRS.len());
+    system_dirs.push(llvm_dir.as_path());
+    for &d in DEFAULT_CLANG_DIRS {
+        system_dirs.push(Path::new(d));
+    }
+    let path_env = std::env::var_os("PATH");
+    discover_llvm_split_tools_in_dirs(llvm_major, clang_bin, &system_dirs, path_env.as_deref())
+}
+
 /// Builds the exact `clang` argv for compiling `input_path` to `output_path`.
 pub fn build_remote_clang_args(
     req: &ExecuteCRequest,
@@ -1652,6 +1847,177 @@ exit 0
                 "x86_64-unknown-linux-gnu".to_string(),
                 "aarch64-unknown-linux-gnu".to_string(),
             ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_llvm_split_tools_finds_sibling_and_rejects_missing() {
+        assert_eq!(parse_llvm_tool_major_version("LLVM version 23.1.4"), Some(23));
+        assert_eq!(
+            parse_llvm_tool_major_version(
+                "LLVM (http://llvm.org/):\n  LLVM version 23.1.4\n  Optimized build."
+            ),
+            Some(23)
+        );
+        assert_eq!(
+            parse_llvm_tool_major_version("Ubuntu LLVM version 23.1.0"),
+            Some(23)
+        );
+        assert_eq!(
+            parse_llvm_tool_major_version("Apple LLVM version 23.0.0"),
+            None
+        );
+        assert_eq!(
+            parse_llvm_tool_major_version("Header\nApple LLVM 15.0\nLLVM version 23.1.0"),
+            None
+        );
+        assert_eq!(parse_llvm_tool_major_version("clang version 23.1.0"), None);
+        assert_eq!(parse_llvm_tool_major_version(""), None);
+
+        let write_exec_script = |path: &Path, body: &str| {
+            let status = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "cat > \"$1\" && chmod 0755 \"$1\"",
+                    "sh",
+                    &path.to_string_lossy(),
+                ])
+                .stdin(Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    use std::io::Write as _;
+                    if let Some(mut stdin) = child.stdin.take() {
+                        stdin.write_all(body.as_bytes())?;
+                    }
+                    child.wait()
+                })
+                .expect("write exec script via sh");
+            assert!(status.success());
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let sibling_dir = dir.path().join("sibling");
+        let missing_dir = dir.path().join("missing_opt");
+        let unversioned_dir = dir.path().join("unversioned");
+        let llvm23_bin_dir = dir.path().join("usr/lib/llvm-23/bin");
+        let symlink_dir = dir.path().join("usr_bin");
+        let sys_dir = dir.path().join("sys_bin");
+        let path_dir = dir.path().join("path_bin");
+        for d in [
+            &sibling_dir,
+            &missing_dir,
+            &unversioned_dir,
+            &llvm23_bin_dir,
+            &symlink_dir,
+            &sys_dir,
+            &path_dir,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let clang_in_sibling = sibling_dir.join("clang-23");
+        write_exec_script(&clang_in_sibling, "#!/bin/sh\nexit 0\n");
+        let split_23 = sibling_dir.join("llvm-split-23");
+        let opt_23 = sibling_dir.join("opt-23");
+        write_exec_script(&split_23, "#!/bin/sh\nexit 0\n");
+        write_exec_script(&opt_23, "#!/bin/sh\nexit 0\n");
+
+        // Major < MIN_DTLTO_CLANG_MAJOR (22) must return None immediately.
+        assert_eq!(
+            discover_llvm_split_tools_in_dirs(21, Some(&clang_in_sibling), &[], None),
+            None
+        );
+
+        // 1. Versioned sibling binaries found hermetically.
+        assert_eq!(
+            discover_llvm_split_tools_in_dirs(23, Some(&clang_in_sibling), &[], None),
+            Some(LlvmSplitTools {
+                llvm_major: 23,
+                llvm_split_bin: split_23.clone(),
+                opt_bin: opt_23.clone(),
+            })
+        );
+
+        // 2. Missing or non-executable opt-23 returns None.
+        let clang_in_missing = missing_dir.join("clang-23");
+        write_exec_script(&clang_in_missing, "#!/bin/sh\nexit 0\n");
+        write_exec_script(&missing_dir.join("llvm-split-23"), "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            discover_llvm_split_tools_in_dirs(23, Some(&clang_in_missing), &[], None),
+            None
+        );
+        std::fs::write(missing_dir.join("opt-23"), b"#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(
+            discover_llvm_split_tools_in_dirs(23, Some(&clang_in_missing), &[], None),
+            None
+        );
+
+        // 3. Unversioned sibling outside `/llvm-23/` requires matching `--version` and rejects mismatch/Apple.
+        let clang_in_unver = unversioned_dir.join("clang");
+        write_exec_script(&clang_in_unver, "#!/bin/sh\nexit 0\n");
+        write_exec_script(
+            &unversioned_dir.join("llvm-split"),
+            "#!/bin/sh\nprintf 'LLVM version 22.1.0\\n'\n",
+        );
+        write_exec_script(
+            &unversioned_dir.join("opt"),
+            "#!/bin/sh\nprintf 'LLVM version 23.1.0\\n'\n",
+        );
+        assert_eq!(
+            discover_llvm_split_tools_in_dirs(23, Some(&clang_in_unver), &[], None),
+            None
+        );
+        write_exec_script(
+            &unversioned_dir.join("llvm-split"),
+            "#!/bin/sh\nprintf 'LLVM (http://llvm.org/):\\n  LLVM version 23.1.4\\n'\n",
+        );
+        assert_eq!(
+            discover_llvm_split_tools_in_dirs(23, Some(&clang_in_unver), &[], None),
+            Some(LlvmSplitTools {
+                llvm_major: 23,
+                llvm_split_bin: unversioned_dir.join("llvm-split"),
+                opt_bin: unversioned_dir.join("opt"),
+            })
+        );
+
+        // 4. Symlinked clang resolves canonical sibling `/llvm-23/bin` with unversioned tools.
+        let real_clang = llvm23_bin_dir.join("clang");
+        write_exec_script(&real_clang, "#!/bin/sh\nexit 0\n");
+        write_exec_script(&llvm23_bin_dir.join("llvm-split"), "#!/bin/sh\nexit 0\n");
+        write_exec_script(&llvm23_bin_dir.join("opt"), "#!/bin/sh\nexit 0\n");
+        let symlink_clang = symlink_dir.join("clang-23");
+        std::os::unix::fs::symlink(&real_clang, &symlink_clang).unwrap();
+        assert_eq!(
+            discover_llvm_split_tools_in_dirs(23, Some(&symlink_clang), &[], None),
+            Some(LlvmSplitTools {
+                llvm_major: 23,
+                llvm_split_bin: llvm23_bin_dir.join("llvm-split"),
+                opt_bin: llvm23_bin_dir.join("opt"),
+            })
+        );
+
+        // 5. Fallback to `system_dirs` and `path_env`.
+        write_exec_script(&sys_dir.join("llvm-split-23"), "#!/bin/sh\nexit 0\n");
+        write_exec_script(&sys_dir.join("opt-23"), "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            discover_llvm_split_tools_in_dirs(23, None, &[sys_dir.as_path()], None),
+            Some(LlvmSplitTools {
+                llvm_major: 23,
+                llvm_split_bin: sys_dir.join("llvm-split-23"),
+                opt_bin: sys_dir.join("opt-23"),
+            })
+        );
+
+        write_exec_script(&path_dir.join("llvm-split-23"), "#!/bin/sh\nexit 0\n");
+        write_exec_script(&path_dir.join("opt-23"), "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            discover_llvm_split_tools_in_dirs(23, None, &[], Some(path_dir.as_os_str())),
+            Some(LlvmSplitTools {
+                llvm_major: 23,
+                llvm_split_bin: path_dir.join("llvm-split-23"),
+                opt_bin: path_dir.join("opt-23"),
+            })
         );
     }
 }
