@@ -1015,10 +1015,20 @@ pub(crate) async fn resolve_cargo_metadata_target_dir(
         .filter(|p| !p.as_os_str().is_empty())
 }
 
+fn is_managed_target_subdir(name: &str) -> bool {
+    matches!(name, "shardc" | "shardc-ws" | "shardc-wsl" | "shardc-al")
+        || name.starts_with("shardc-ws-")
+        || name.starts_with("shardc-wsl-")
+        || name.starts_with("shardc-al-")
+}
+
 fn apply_target_dir_subdir(target_dir: PathBuf, subdir: &str) -> PathBuf {
     if target_dir.components().next_back() == Some(Component::Normal(OsStr::new(subdir))) {
         target_dir
-    } else if target_dir.components().next_back() == Some(Component::Normal(OsStr::new("shardc"))) {
+    } else if matches!(
+        target_dir.components().next_back(),
+        Some(Component::Normal(n)) if n.to_str().is_some_and(is_managed_target_subdir)
+    ) {
         target_dir.with_file_name(subdir)
     } else {
         target_dir.join(subdir)
@@ -1026,8 +1036,8 @@ fn apply_target_dir_subdir(target_dir: PathBuf, subdir: &str) -> PathBuf {
 }
 
 /// Resolves `<target_directory>/<subdir>` (or sibling `<target_directory>/../<subdir>` when
-/// `target_directory` already ends in `"shardc"`), returning `target_directory` as-is if it
-/// already ends with `subdir`.
+/// `target_directory` already ends in a managed `shardc*` subdir), returning `target_directory`
+/// as-is if it already ends with `subdir`.
 pub(crate) async fn resolve_cargo_target_dir_with_subdir(
     cwd: &Path,
     manifest_path: Option<&Path>,
@@ -1125,9 +1135,7 @@ pub(crate) fn has_existing_cargo_build_artifacts(target_dir: &Path) -> bool {
             || p1
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| {
-                    n == "shardc" || n.starts_with("shardc-ws") || n.starts_with("shardc-al")
-                })
+                .is_some_and(is_managed_target_subdir)
         {
             continue;
         }
@@ -4988,10 +4996,18 @@ mod tests {
             "workspace\n"
         );
 
-        // 6. Nested Cargo target roots (`shardc/`, `shardc-ws/`, `shardc-wsl/`, `shardc-al/`)
-        // inside `target/` are skipped by `has_existing_cargo_build_artifacts` when `target/`
-        // itself has no direct `<profile>/deps` artifacts.
-        for nested_dir in ["shardc", "shardc-ws", "shardc-wsl", "shardc-al"] {
+        // 6. Nested Cargo target roots (`shardc/`, `shardc-ws/`, `shardc-wsl/`, `shardc-al/`,
+        // and `-<8hex>` variants) inside `target/` are skipped by `has_existing_cargo_build_artifacts`
+        // when `target/` itself has no direct `<profile>/deps` artifacts, while unrelated custom
+        // profiles like `shardc-alpha` or `shardc-wsfoo` are NOT skipped.
+        for nested_dir in [
+            "shardc",
+            "shardc-ws",
+            "shardc-wsl",
+            "shardc-al",
+            "shardc-wsl-deadbeef",
+            "shardc-al-12345678",
+        ] {
             let tmp_nested = tempfile::tempdir().unwrap();
             let nested_deps = tmp_nested
                 .path()
@@ -5002,6 +5018,19 @@ mod tests {
             assert!(
                 !has_existing_cargo_build_artifacts(tmp_nested.path()),
                 "nested target root `{nested_dir}` should not trigger false positive"
+            );
+        }
+        for custom_profile in ["shardc-alpha", "shardc-wsfoo"] {
+            let tmp_custom_name = tempfile::tempdir().unwrap();
+            let custom_name_deps = tmp_custom_name
+                .path()
+                .join(custom_profile)
+                .join("release/deps");
+            std::fs::create_dir_all(&custom_name_deps).unwrap();
+            std::fs::write(custom_name_deps.join("libfoo.rlib"), b"rlib").unwrap();
+            assert!(
+                has_existing_cargo_build_artifacts(tmp_custom_name.path()),
+                "unrelated custom dir `{custom_profile}` should trigger existing artifacts check"
             );
         }
     }
@@ -5048,6 +5077,23 @@ mod tests {
             apply_target_dir_subdir(PathBuf::from("/repo/target"), "shardc-ws"),
             PathBuf::from("/repo/target/shardc-ws")
         );
+
+        let managed = [
+            "shardc",
+            "shardc-ws",
+            "shardc-ws-deadbeef",
+            "shardc-wsl",
+            "shardc-al-12345678",
+        ];
+        for from in managed {
+            for to in managed {
+                assert_eq!(
+                    apply_target_dir_subdir(PathBuf::from(format!("/repo/target/{from}")), to),
+                    PathBuf::from(format!("/repo/target/{to}")),
+                    "switching {from} -> {to} should produce a sibling subdir"
+                );
+            }
+        }
 
         assert!(should_skip_thinlto_scope_marker(Some("clean")));
         assert!(should_skip_thinlto_scope_marker(Some("metadata")));

@@ -3688,6 +3688,7 @@ mod tests {
 
         for (flag, expected_scope) in [
             ("workspace-libs", crate::config::ThinLtoScope::WorkspaceLibs),
+            ("workspace_libs", crate::config::ThinLtoScope::WorkspaceLibs),
             ("allowlist", crate::config::ThinLtoScope::Allowlist),
         ] {
             let inv = parse_invocation(

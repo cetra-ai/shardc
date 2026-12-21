@@ -139,6 +139,7 @@ pub enum ThinLtoScope {
     Full,
     Workspace,
     #[serde(alias = "workspace_libs")]
+    #[value(alias = "workspace_libs")]
     WorkspaceLibs,
     Allowlist,
 }
@@ -6829,6 +6830,29 @@ thinlto_crates = ["arrow-arith", "databend_common", "arrow_arith", " "]
         assert_eq!(
             env_wsl_alias.client.thinlto_scope,
             ThinLtoScope::WorkspaceLibs
+        );
+
+        let env_wsl = Config::load_with_env(None, &|k| match k {
+            "SHARDC_THINLTO_SCOPE" => Some("workspace-libs".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_wsl.client.thinlto_scope, ThinLtoScope::WorkspaceLibs);
+
+        let env_al = Config::load_with_env(None, &|k| match k {
+            "SHARDC_THINLTO_SCOPE" => Some("allowlist".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_al.client.thinlto_scope, ThinLtoScope::Allowlist);
+
+        assert_eq!(
+            serde_json::to_string(&ThinLtoScope::WorkspaceLibs).unwrap(),
+            "\"workspace-libs\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ThinLtoScope::Allowlist).unwrap(),
+            "\"allowlist\""
         );
 
         let mut al_toml = tempfile::NamedTempFile::new().unwrap();
