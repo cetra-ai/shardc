@@ -784,42 +784,58 @@ pub(crate) fn format_virtual_sysroot_link_fallback_reason(
         "failed",
     ];
 
+    let mut texts: Vec<String> = Vec::new();
+    for raw_line in stderr.lines().chain(stdout.into_iter().flat_map(str::lines)) {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            collect_diagnostic_texts_from_json(&val, &mut texts);
+            continue;
+        }
+        texts.push(strip_ansi_csi(raw_line));
+    }
+
     let mut actionable_line: Option<String> = None;
     let mut fallback_line: Option<String> = None;
 
-    for raw_line in stderr.lines().chain(stdout.into_iter().flat_map(str::lines)) {
-        let stripped = strip_ansi_csi(raw_line);
-        let trimmed = stripped.trim();
-        let normalized = trimmed
-            .strip_prefix("= note:")
-            .or_else(|| trimmed.strip_prefix("note:"))
-            .unwrap_or(trimmed)
-            .trim();
+    for text in &texts {
+        for raw_line in text.lines() {
+            let trimmed = raw_line.trim();
+            let normalized = trimmed
+                .strip_prefix("= note:")
+                .or_else(|| trimmed.strip_prefix("note:"))
+                .unwrap_or(trimmed)
+                .trim();
 
-        if normalized.is_empty()
-            || normalized.chars().all(|c| c == '|' || c.is_whitespace())
-            || normalized.starts_with('"')
-            || normalized.starts_with("LC_ALL=")
-        {
-            continue;
+            if normalized.is_empty()
+                || normalized.chars().all(|c| c == '|' || c.is_whitespace())
+                || normalized.starts_with('"')
+                || normalized.starts_with("LC_ALL=")
+            {
+                continue;
+            }
+
+            let lower = normalized.to_ascii_lowercase();
+            if (lower.contains("linking with ") && lower.contains("failed"))
+                || lower.contains("aborting due to")
+                || lower.contains("some arguments are omitted")
+                || lower.contains("for more information")
+                || lower.contains("use --verbose")
+            {
+                continue;
+            }
+
+            if ACTIONABLE_TOKENS.iter().any(|tok| lower.contains(tok)) {
+                actionable_line = Some(normalized.to_string());
+                break;
+            }
+            if fallback_line.is_none() {
+                fallback_line = Some(normalized.to_string());
+            }
         }
-
-        let lower = normalized.to_ascii_lowercase();
-        if (lower.contains("linking with ") && lower.contains("failed"))
-            || lower.contains("aborting due to")
-            || lower.contains("some arguments are omitted")
-            || lower.contains("for more information")
-            || lower.contains("use --verbose")
-        {
-            continue;
-        }
-
-        if ACTIONABLE_TOKENS.iter().any(|tok| lower.contains(tok)) {
-            actionable_line = Some(normalized.to_string());
+        if actionable_line.is_some() {
             break;
-        }
-        if fallback_line.is_none() {
-            fallback_line = Some(normalized.to_string());
         }
     }
 
@@ -15446,6 +15462,18 @@ with open(out_dir + "/output.o", "wb") as f:
         assert_eq!(
             reason_stdout,
             "virtual sysroot lld linking failed: ld.lld: error: cannot find -lfoo"
+        );
+
+        // (h) Unpacks Cargo --error-format=json --json=artifacts stderr, skipping artifact JSON
+        //     lines and extracting the actionable linker line from rendered diagnostics.
+        let cargo_json = concat!(
+            "{\"$message_type\":\"artifact\",\"artifact\":\"/__shardc__/emit/databend_query.d\",\"emit\":\"dep-info\"}\n",
+            "{\"$message_type\":\"diagnostic\",\"message\":\"linking with `/__shardc__/bin/shardc-lld-driver` failed: exit status: 1\",\"rendered\":\"error: linking with `/__shardc__/bin/shardc-lld-driver` failed: exit status: 1\\n  |\\n  = note: \\\"/__shardc__/bin/shardc-lld-driver\\\" \\\"-m64\\\"\\n  = note: rust-lld: error: failed to write output '/__shardc__/emit/databend_query': File too large\\n\"}\n",
+        );
+        let reason_json = format_virtual_sysroot_link_fallback_reason(cargo_json, None);
+        assert_eq!(
+            reason_json,
+            "virtual sysroot lld linking failed: rust-lld: error: failed to write output '/__shardc__/emit/databend_query': File too large"
         );
     }
 
