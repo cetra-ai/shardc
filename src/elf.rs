@@ -138,6 +138,36 @@ pub fn is_elf_file(path: &Path) -> Result<bool, ElfError> {
     is_elf_from_file(&file)
 }
 
+/// Returns `Ok(true)` iff `file` starts with a valid ELF header whose `e_type` is
+/// `ET_EXEC` (2) or `ET_DYN` (3), respecting the ELF header's `EI_DATA` endianness
+/// (1 = little-endian, 2 = big-endian). Returns `Ok(false)` for relocatable `.o`/`.dwo`
+/// (`ET_REL = 1`), `.dwp` files, core dumps, truncated files (< 18 bytes), or non-ELF files.
+pub fn is_elf_linked_image_from_file(file: &std::fs::File) -> Result<bool, ElfError> {
+    let mut hdr = [0u8; 18];
+    let mut read_total = 0usize;
+    while read_total < hdr.len() {
+        match crate::platform::file_read_at(file, &mut hdr[read_total..], read_total as u64) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ElfError::Io(e)),
+        }
+    }
+    if read_total < hdr.len() || &hdr[0..4] != ELF_MAGIC {
+        return Ok(false);
+    }
+    if !matches!(hdr[EI_CLASS], ELFCLASS32 | ELFCLASS64) {
+        return Ok(false);
+    }
+    let e_type_bytes = [hdr[16], hdr[17]];
+    let e_type = match hdr[EI_DATA] {
+        ELFDATA2LSB => u16::from_le_bytes(e_type_bytes),
+        ELFDATA2MSB => u16::from_be_bytes(e_type_bytes),
+        _ => return Ok(false),
+    };
+    Ok(e_type == 2 || e_type == 3)
+}
+
 struct ElfHeaderInfo {
     is_64: bool,
     endian: Endian,
@@ -1749,5 +1779,68 @@ mod tests {
             ) if a == b && a.starts_with("GLIBC_ABI_") => {}
             other => panic!("unexpected current_exe verneed parity result: {other:?}"),
         }
+    }
+
+    #[test]
+    fn is_elf_linked_image_distinguishes_exec_dyn_from_rel_and_non_elf() {
+        use std::io::Write as _;
+
+        let write_temp = |bytes: &[u8]| -> tempfile::NamedTempFile {
+            let mut f = tempfile::NamedTempFile::new().unwrap();
+            f.write_all(bytes).unwrap();
+            f.flush().unwrap();
+            f
+        };
+
+        // Little-endian ET_EXEC (64-bit) -> true
+        let mut le_exec = [0u8; 64];
+        le_exec[0..4].copy_from_slice(ELF_MAGIC);
+        le_exec[EI_CLASS] = ELFCLASS64;
+        le_exec[EI_DATA] = ELFDATA2LSB;
+        le_exec[16..18].copy_from_slice(&2u16.to_le_bytes());
+        assert!(is_elf_linked_image_from_file(write_temp(&le_exec).as_file()).unwrap());
+
+        // Little-endian ET_DYN (32-bit) -> true
+        let mut le_dyn = [0u8; 52];
+        le_dyn[0..4].copy_from_slice(ELF_MAGIC);
+        le_dyn[EI_CLASS] = ELFCLASS32;
+        le_dyn[EI_DATA] = ELFDATA2LSB;
+        le_dyn[16..18].copy_from_slice(&3u16.to_le_bytes());
+        assert!(is_elf_linked_image_from_file(write_temp(&le_dyn).as_file()).unwrap());
+
+        // Big-endian ET_DYN (64-bit) -> true (LE u16 would read 0x0300 == 768 != 3)
+        let mut be_dyn = [0u8; 64];
+        be_dyn[0..4].copy_from_slice(ELF_MAGIC);
+        be_dyn[EI_CLASS] = ELFCLASS64;
+        be_dyn[EI_DATA] = ELFDATA2MSB;
+        be_dyn[16..18].copy_from_slice(&3u16.to_be_bytes());
+        assert!(is_elf_linked_image_from_file(write_temp(&be_dyn).as_file()).unwrap());
+
+        // ET_REL (.o / .dwp) -> false
+        let mut et_rel = le_exec;
+        et_rel[16..18].copy_from_slice(&1u16.to_le_bytes());
+        assert!(!is_elf_linked_image_from_file(write_temp(&et_rel).as_file()).unwrap());
+
+        // ET_CORE -> false
+        let mut et_core = le_exec;
+        et_core[16..18].copy_from_slice(&4u16.to_le_bytes());
+        assert!(!is_elf_linked_image_from_file(write_temp(&et_core).as_file()).unwrap());
+
+        // Invalid EI_CLASS -> false
+        let mut bad_class = le_exec;
+        bad_class[EI_CLASS] = 0;
+        assert!(!is_elf_linked_image_from_file(write_temp(&bad_class).as_file()).unwrap());
+
+        // Invalid EI_DATA -> false
+        let mut bad_data = le_exec;
+        bad_data[EI_DATA] = 9;
+        assert!(!is_elf_linked_image_from_file(write_temp(&bad_data).as_file()).unwrap());
+
+        // Truncated (< 18 bytes) -> false
+        assert!(!is_elf_linked_image_from_file(write_temp(&le_exec[..17]).as_file()).unwrap());
+        assert!(!is_elf_linked_image_from_file(write_temp(&[]).as_file()).unwrap());
+
+        // Non-ELF -> false
+        assert!(!is_elf_linked_image_from_file(write_temp(b"MZnotanelf12345678").as_file()).unwrap());
     }
 }

@@ -60,6 +60,8 @@ pub enum OutputUploadPayload {
 pub struct OutputUploadEntry {
     pub digest: String,
     pub is_executable: bool,
+    pub is_linked_binary: bool,
+    pub rel_path: String,
     pub payload: OutputUploadPayload,
 }
 
@@ -110,6 +112,8 @@ pub trait OutputUploader: Send + Sync {
         self.upload_blob_entries(vec![OutputUploadEntry {
             digest: digest.to_string(),
             is_executable: false,
+            is_linked_binary: false,
+            rel_path: String::new(),
             payload: OutputUploadPayload::Bytes(data),
         }])
         .await
@@ -1155,6 +1159,29 @@ pub(crate) fn is_msvc_skip_leak_scan_ext(rel_path: &str) -> bool {
     lower.ends_with(".pdb") || lower.ends_with(".exp")
 }
 
+/// Shared non-binary artifact path exclusion used by both `executor.rs` and `guest_verify.rs`.
+/// Matches case-insensitively (`let lower = rel_path.to_ascii_lowercase();`, mirroring
+/// `is_msvc_pe_image_candidate`) and returns `true` if `rel_path` has a non-linked-binary
+/// extension/path component (`.d`, `.rlib`, `.rmeta`, `.rcgu.bc`, `.bc`, `.dwp`, `.dwo`, `.o`,
+/// `.a`, `.pdb`, `.lib`, `.exp`, or `.dsym/` / ends with `.dsym`).
+pub(crate) fn is_excluded_delta_artifact_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.ends_with(".d")
+        || lower.ends_with(".rlib")
+        || lower.ends_with(".rmeta")
+        || lower.ends_with(".rcgu.bc")
+        || lower.ends_with(".bc")
+        || lower.ends_with(".dwp")
+        || lower.ends_with(".dwo")
+        || lower.ends_with(".o")
+        || lower.ends_with(".a")
+        || lower.ends_with(".pdb")
+        || lower.ends_with(".lib")
+        || lower.ends_with(".exp")
+        || lower.contains(".dsym/")
+        || lower.ends_with(".dsym")
+}
+
 pub(crate) fn parse_lld_missing_native_libs(stderr: &[u8]) -> Vec<String> {
     const GNU_NEEDLE: &str = "unable to find library -l";
     const DARWIN_LIB_NEEDLE: &str = "library not found for -l";
@@ -1388,6 +1415,8 @@ async fn collect_shard_blob(
                 to_upload.push(OutputUploadEntry {
                     digest: digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::Bytes(data),
                 });
             }
@@ -1395,6 +1424,8 @@ async fn collect_shard_blob(
             to_upload.push(OutputUploadEntry {
                 digest: digest.clone(),
                 is_executable: false,
+                is_linked_binary: false,
+                rel_path: String::new(),
                 payload: OutputUploadPayload::File {
                     path: full_path,
                     size_bytes: actual_size,
@@ -4476,6 +4507,7 @@ enum CollectedEmitFile {
     },
     Large {
         is_executable: bool,
+        is_linked_binary: bool,
         digest: String,
         size_bytes: u64,
         leaks: crate::path_leak::CanonicalPathLeaks,
@@ -7386,10 +7418,11 @@ impl Executor for LocalProcessExecutor {
         let mut seen_digests = HashSet::new();
         let mut inline_outputs: Vec<InlineBlob> = Vec::new();
         let mut inline_total_bytes = 0usize;
+        let is_proc_macro = crate::action_key::args_are_proc_macro(&ctx.normalized_args);
         let enforce_os_dt_needed = ctx.link_mode == LinkMode::WorkerNativeLibc
             || (ctx.link_mode == LinkMode::ClientVirtualSysroot
                 && ctx.rustdoc_test.is_none()
-                && crate::action_key::args_are_proc_macro(&ctx.normalized_args));
+                && is_proc_macro);
         let leak_needles = Arc::new(if is_linux_ns {
             crate::path_leak::PathLeakNeedles::canonical_bwrap()
         } else {
@@ -7550,6 +7583,13 @@ impl Executor for LocalProcessExecutor {
                             };
                             (false, false, elf_glibc)
                         };
+                        let is_linked_binary = !is_excluded_delta_artifact_path(&rel_c)
+                            && link_mode != LinkMode::None
+                            && !is_proc_macro
+                            && (is_valid_macho_exe
+                                || is_valid_pe_image
+                                || crate::elf::is_elf_linked_image_from_file(&file)
+                                    .unwrap_or(false));
                         let (digest, actual_size) = safe_fs::hash_opened_file_streaming(&mut file)
                             .map_err(|e| {
                                 ExecutionOutcome::ExecutionError(format!(
@@ -7568,6 +7608,7 @@ impl Executor for LocalProcessExecutor {
                         };
                         Ok(CollectedEmitFile::Large {
                             is_executable,
+                            is_linked_binary,
                             digest,
                             size_bytes: actual_size,
                             leaks,
@@ -7697,6 +7738,8 @@ impl Executor for LocalProcessExecutor {
                             to_upload.push(OutputUploadEntry {
                                 digest: digest.clone(),
                                 is_executable,
+                                is_linked_binary: false,
+                                rel_path: String::new(),
                                 payload: OutputUploadPayload::Bytes(data),
                             });
                         }
@@ -7711,6 +7754,7 @@ impl Executor for LocalProcessExecutor {
                 }
                 CollectedEmitFile::Large {
                     is_executable,
+                    is_linked_binary,
                     digest,
                     size_bytes,
                     leaks,
@@ -7731,6 +7775,8 @@ impl Executor for LocalProcessExecutor {
                         to_upload.push(OutputUploadEntry {
                             digest: digest.clone(),
                             is_executable,
+                            is_linked_binary,
+                            rel_path: rel_path.clone(),
                             payload: OutputUploadPayload::File {
                                 path: full_path,
                                 size_bytes,
@@ -13450,6 +13496,45 @@ rust-lld: error: framework not found for -framework ../Evil\n\
         assert!(validate_pe32plus_amd64_image_bytes(&no_exec).is_err());
         let bad_lfanew = make_test_pe32plus_amd64_image(32, 0x8664, 0x0022, 1, 240, 0x020b);
         assert!(validate_pe32plus_amd64_image_bytes(&bad_lfanew).is_err());
+    }
+
+    #[test]
+    fn excluded_delta_artifact_path_filters_non_binaries() {
+        for excluded in [
+            "deps/libfoo.rlib",
+            "deps/libfoo.rmeta",
+            "deps/foo.rcgu.bc",
+            "deps/foo.bc",
+            "deps/foo.d",
+            "deps/foo.dwp",
+            "deps/foo.dwo",
+            "deps/foo.o",
+            "deps/libfoo.a",
+            "deps/foo.pdb",
+            "deps/foo.lib",
+            "deps/foo.exp",
+            "foo.dSYM",
+            "foo.dSYM/Contents/DWARF/foo",
+            "FOO.RLIB",
+        ] {
+            assert!(
+                is_excluded_delta_artifact_path(excluded),
+                "expected excluded path: {excluded}"
+            );
+        }
+
+        for kept in [
+            "deps/databend_query-abc",
+            "deps/libfoo.so",
+            "deps/libfoo.dylib",
+            "deps/foo.exe",
+            "deps/foo.dll",
+        ] {
+            assert!(
+                !is_excluded_delta_artifact_path(kept),
+                "expected non-excluded path: {kept}"
+            );
+        }
     }
 
     #[test]

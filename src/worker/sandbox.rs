@@ -21,6 +21,7 @@ pub struct SandboxManager {
     pub cas: Arc<CasStore>,
     pub tree_cache: Arc<WorkerTreeCache>,
     pub rlib_unpack_cache: Arc<crate::worker::rlib_unpack::RlibUnpackCache>,
+    pub delta_base_cache: Arc<crate::worker::delta_base_cache::DeltaBaseCache>,
     pub cas_dir: PathBuf,
     pub work_dir: PathBuf,
     pub copy_mode: bool,
@@ -79,11 +80,23 @@ pub(crate) fn make_dirs_writable(root: &Path) {
 }
 
 impl SandboxManager {
+    /// Existing signature preserved (opens `DeltaBaseCache` disabled with `0` bytes so
+    /// guest microVMs and unrelated tests do not allocate host delta base caches).
     pub fn new(
         cas_dir: PathBuf,
         work_dir: PathBuf,
         cas_max_bytes: u64,
         allow_root: bool,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_delta_base_cache_max(cas_dir, work_dir, cas_max_bytes, allow_root, 0)
+    }
+
+    pub fn new_with_delta_base_cache_max(
+        cas_dir: PathBuf,
+        work_dir: PathBuf,
+        cas_max_bytes: u64,
+        allow_root: bool,
+        delta_base_cache_max_bytes: u64,
     ) -> anyhow::Result<Self> {
         let copy_mode = if unsafe { libc::geteuid() } == 0 {
             if !allow_root {
@@ -126,6 +139,16 @@ impl SandboxManager {
                         cas_dir.display()
                     )
                 })?;
+        let delta_base_cache = crate::worker::delta_base_cache::DeltaBaseCache::open(
+            &cas_dir,
+            delta_base_cache_max_bytes,
+        )
+        .with_context(|| {
+            format!(
+                "failed to open worker delta base cache at {}",
+                cas_dir.display()
+            )
+        })?;
 
         // Clean stale entries in work_dir left by prior crashes.
         for entry in fs::read_dir(&work_dir)
@@ -181,6 +204,7 @@ impl SandboxManager {
             cas,
             tree_cache,
             rlib_unpack_cache,
+            delta_base_cache,
             cas_dir,
             work_dir,
             copy_mode,

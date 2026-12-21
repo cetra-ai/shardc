@@ -631,6 +631,8 @@ fn staged_to_upload_entries(
         .map(|(digest, is_executable, size_bytes, sf)| OutputUploadEntry {
             digest: digest.clone(),
             is_executable: *is_executable,
+            is_linked_binary: false,
+            rel_path: String::new(),
             payload: OutputUploadPayload::File {
                 path: sf.path.clone(),
                 size_bytes: *size_bytes,
@@ -1052,6 +1054,8 @@ impl GrpcOutputUploader {
                 join_set.spawn(async move {
                     let digest = entry.digest;
                     let is_executable = entry.is_executable;
+                    let is_linked_binary = entry.is_linked_binary;
+                    let rel_path = entry.rel_path;
                     match entry.payload {
                         OutputUploadPayload::Bytes(data) => {
                             let (data, zst_res) = tokio::task::spawn_blocking(move || {
@@ -1077,6 +1081,8 @@ impl GrpcOutputUploader {
                                         OutputUploadEntry {
                                             digest,
                                             is_executable,
+                                            is_linked_binary,
+                                            rel_path,
                                             payload: OutputUploadPayload::Bytes(data),
                                         },
                                         false,
@@ -1115,6 +1121,8 @@ impl GrpcOutputUploader {
                                 OutputUploadEntry {
                                     digest,
                                     is_executable,
+                                    is_linked_binary,
+                                    rel_path,
                                     payload: OutputUploadPayload::Bytes(data),
                                 },
                                 put_ok,
@@ -1176,6 +1184,8 @@ impl GrpcOutputUploader {
                                         OutputUploadEntry {
                                             digest,
                                             is_executable,
+                                            is_linked_binary,
+                                            rel_path,
                                             payload: OutputUploadPayload::File { path, size_bytes },
                                         },
                                         false,
@@ -1230,6 +1240,8 @@ impl GrpcOutputUploader {
                                 OutputUploadEntry {
                                     digest,
                                     is_executable,
+                                    is_linked_binary,
+                                    rel_path,
                                     payload: OutputUploadPayload::File { path, size_bytes },
                                 },
                                 put_ok,
@@ -1508,6 +1520,8 @@ impl OutputUploader for GrpcOutputUploader {
             .map(|(digest, data)| OutputUploadEntry {
                 digest,
                 is_executable: false,
+                is_linked_binary: false,
+                rel_path: String::new(),
                 payload: OutputUploadPayload::Bytes(data),
             })
             .collect();
@@ -1580,6 +1594,8 @@ impl OutputUploader for GrpcOutputUploader {
                     sync_entries.push(OutputUploadEntry {
                         digest: entry.digest,
                         is_executable: entry.is_executable,
+                        is_linked_binary: false,
+                        rel_path: String::new(),
                         payload,
                     });
                 }
@@ -1604,6 +1620,8 @@ impl OutputUploader for GrpcOutputUploader {
                 .map(|(digest, is_executable, path, size_bytes)| OutputUploadEntry {
                     digest,
                     is_executable,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::File { path, size_bytes },
                 })
                 .collect();
@@ -1658,6 +1676,8 @@ impl OutputUploader for GrpcOutputUploader {
                     fallback_entries.push(OutputUploadEntry {
                         digest,
                         is_executable,
+                        is_linked_binary: false,
+                        rel_path: String::new(),
                         payload: OutputUploadPayload::File {
                             path: src_path,
                             size_bytes,
@@ -1667,6 +1687,8 @@ impl OutputUploader for GrpcOutputUploader {
                         fallback_entries.push(OutputUploadEntry {
                             digest: d,
                             is_executable: is_exec,
+                            is_linked_binary: false,
+                            rel_path: String::new(),
                             payload: OutputUploadPayload::File {
                                 path: src,
                                 size_bytes: sz,
@@ -5252,11 +5274,12 @@ async fn run_worker_inner(
         .unwrap_or(1.0);
     let speed_score = Arc::new(AtomicU64::new(base_score.to_bits()));
 
-    let sandbox_mgr = Arc::new(SandboxManager::new(
+    let sandbox_mgr = Arc::new(SandboxManager::new_with_delta_base_cache_max(
         config.worker_cas_dir(),
         config.worker_work_dir(),
         config.worker.cas_max_bytes,
         config.worker.allow_root,
+        config.worker.resolved_delta_base_cache_max_bytes(),
     )?);
 
     let jobserver_budget = (max_concurrent_jobs.min(cpu_cores)).max(1) as usize;
@@ -15659,6 +15682,8 @@ mod tests {
             .upload_blob_entries(vec![OutputUploadEntry {
                 digest: expected_digest.clone(),
                 is_executable: false,
+                is_linked_binary: false,
+                rel_path: String::new(),
                 payload: OutputUploadPayload::File {
                     path: file_path.clone(),
                     size_bytes: expected_size,
@@ -15698,6 +15723,8 @@ mod tests {
             .upload_blob_entries(vec![OutputUploadEntry {
                 digest: expected_digest.clone(),
                 is_executable: false,
+                is_linked_binary: false,
+                rel_path: String::new(),
                 payload: OutputUploadPayload::File {
                     path: dir.path().join("does-not-exist.rlib"),
                     size_bytes: 128,
@@ -15716,6 +15743,8 @@ mod tests {
             .upload_blob_entries(vec![OutputUploadEntry {
                 digest: expected_digest,
                 is_executable: false,
+                is_linked_binary: false,
+                rel_path: String::new(),
                 payload: OutputUploadPayload::File {
                     path: file_path,
                     size_bytes: expected_size + 1,
@@ -16062,11 +16091,15 @@ mod tests {
                 OutputUploadEntry {
                     digest: small_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::Bytes(small_bytes.clone()),
                 },
                 OutputUploadEntry {
                     digest: digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::File {
                         path: sandbox_file.clone(),
                         size_bytes: total_size as u64,
@@ -16152,6 +16185,8 @@ mod tests {
         up_1.upload_blob_entries_live(vec![OutputUploadEntry {
             digest: digest_1.clone(),
             is_executable: false,
+            is_linked_binary: false,
+            rel_path: String::new(),
             payload: OutputUploadPayload::File {
                 path: file_1.clone(),
                 size_bytes: payload_1.len() as u64,
@@ -16209,6 +16244,8 @@ mod tests {
         up_2.upload_blob_entries_live(vec![OutputUploadEntry {
             digest: digest_2.clone(),
             is_executable: false,
+            is_linked_binary: false,
+            rel_path: String::new(),
             payload: OutputUploadPayload::File {
                 path: file_2.clone(),
                 size_bytes: payload_2.len() as u64,
@@ -16268,6 +16305,8 @@ mod tests {
         up_3.upload_blob_entries_live(vec![OutputUploadEntry {
             digest: digest_3.clone(),
             is_executable: false,
+            is_linked_binary: false,
+            rel_path: String::new(),
             payload: OutputUploadPayload::File {
                 path: file_3,
                 size_bytes: payload_3.len() as u64,
@@ -17177,11 +17216,15 @@ mod tests {
                 OutputUploadEntry {
                     digest: bytes_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::Bytes(bytes_payload.clone()),
                 },
                 OutputUploadEntry {
                     digest: live_digest.clone(),
                     is_executable: true,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::File {
                         path: live_src.clone(),
                         size_bytes: live_size as u64,
@@ -17219,6 +17262,8 @@ mod tests {
             .upload_blob_entries(vec![OutputUploadEntry {
                 digest: sync_digest.clone(),
                 is_executable: false,
+                is_linked_binary: false,
+                rel_path: String::new(),
                 payload: OutputUploadPayload::File {
                     path: sync_src,
                     size_bytes: sync_size as u64,
@@ -17443,6 +17488,8 @@ mod tests {
         cond.upload_blob_entries_live(vec![OutputUploadEntry {
             digest: digest.clone(),
             is_executable: true,
+            is_linked_binary: false,
+            rel_path: String::new(),
             payload: OutputUploadPayload::File {
                 path: out_path,
                 size_bytes: file_size as u64,
@@ -19288,16 +19335,22 @@ mod tests {
                 OutputUploadEntry {
                     digest: already_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::Bytes(already_bytes.clone()),
                 },
                 OutputUploadEntry {
                     digest: put_bytes_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::Bytes(put_bytes.clone()),
                 },
                 OutputUploadEntry {
                     digest: put_file_digest.clone(),
                     is_executable: true,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::File {
                         path: put_file_path,
                         size_bytes: put_file_bytes.len() as u64,
@@ -19306,6 +19359,8 @@ mod tests {
                 OutputUploadEntry {
                     digest: f503_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::File {
                         path: f503_path,
                         size_bytes: f503_bytes.len() as u64,
@@ -19314,6 +19369,8 @@ mod tests {
                 OutputUploadEntry {
                     digest: small_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::Bytes(small_bytes.clone()),
                 },
             ])
@@ -19408,6 +19465,8 @@ mod tests {
                 OutputUploadEntry {
                     digest: live_already_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::File {
                         path: live_already_path,
                         size_bytes: live_already_bytes.len() as u64,
@@ -19416,11 +19475,15 @@ mod tests {
                 OutputUploadEntry {
                     digest: live_put_bytes_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::Bytes(live_put_bytes.clone()),
                 },
                 OutputUploadEntry {
                     digest: live_put_file_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::File {
                         path: live_put_file_path,
                         size_bytes: live_put_file_bytes.len() as u64,
@@ -19429,6 +19492,8 @@ mod tests {
                 OutputUploadEntry {
                     digest: live_f503_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::File {
                         path: live_f503_path,
                         size_bytes: live_f503_bytes.len() as u64,
@@ -19437,6 +19502,8 @@ mod tests {
                 OutputUploadEntry {
                     digest: live_small_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::Bytes(live_small_bytes.clone()),
                 },
             ])
@@ -19498,6 +19565,8 @@ mod tests {
             .upload_blob_entries(vec![OutputUploadEntry {
                 digest: u1_d.clone(),
                 is_executable: false,
+                is_linked_binary: false,
+                rel_path: String::new(),
                 payload: OutputUploadPayload::Bytes(u1.clone()),
             }])
             .await
@@ -19511,6 +19580,8 @@ mod tests {
             .upload_blob_entries(vec![OutputUploadEntry {
                 digest: u2_d.clone(),
                 is_executable: false,
+                is_linked_binary: false,
+                rel_path: String::new(),
                 payload: OutputUploadPayload::Bytes(u2.clone()),
             }])
             .await

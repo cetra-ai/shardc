@@ -613,6 +613,8 @@ fn spawn_pipelined_metadata_task(
             let entry = OutputUploadEntry {
                 digest: digest.clone(),
                 is_executable: false,
+                is_linked_binary: false,
+                rel_path: String::new(),
                 payload: OutputUploadPayload::Bytes(raw),
             };
             match uploader.upload_blob_entries(vec![entry]).await {
@@ -715,6 +717,8 @@ fn spawn_bitcode_emit_upload_task(
                 let entry = OutputUploadEntry {
                     digest: bc_digest.clone(),
                     is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: String::new(),
                     payload: OutputUploadPayload::File {
                         path: file.path().to_path_buf(),
                         size_bytes,
@@ -734,6 +738,8 @@ fn spawn_bitcode_emit_upload_task(
             let entry = OutputUploadEntry {
                 digest: bc_digest.clone(),
                 is_executable: false,
+                is_linked_binary: false,
+                rel_path: String::new(),
                 payload,
             };
             if uploader.upload_blob_entries(vec![entry]).await.is_err() {
