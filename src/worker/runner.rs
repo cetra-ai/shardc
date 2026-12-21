@@ -9624,7 +9624,8 @@ async fn run_assigned_job(
     } else {
         None
     };
-    let linux_ns_input_rlib_digests: HashMap<String, String> = if kvm_ctx.is_none() {
+    let linux_ns_input_rlib_digests: HashMap<String, String> =
+        if kvm_ctx.is_none() && link_mode == LinkMode::ClientVirtualSysroot {
         req.input_manifest
             .iter()
             .filter(|f| {

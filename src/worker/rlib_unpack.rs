@@ -1426,6 +1426,14 @@ impl RlibUnpackCache {
         if manifest.pure_native && !manifest.members.is_empty() {
             return None;
         }
+        if !manifest.pure_native
+            && !manifest
+                .members
+                .iter()
+                .any(|m| matches!(m, CachedRlibMember::Bitcode { .. }))
+        {
+            return None;
+        }
 
         let mut total_bytes = manifest_bytes.len() as u64;
         let mut seen_files: HashSet<&str> = HashSet::with_capacity(manifest.members.len());
