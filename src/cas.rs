@@ -395,6 +395,10 @@ impl CasStore {
         }
     }
 
+    pub fn temp_dir(&self) -> PathBuf {
+        self.root.join("tmp")
+    }
+
     pub fn blob_path(&self, key: &CasBlobKey) -> Result<PathBuf, CasError> {
         let norm = self.normalize_key(key);
         Self::blob_path_in(&self.root, self.mode, &norm)
@@ -1065,10 +1069,41 @@ impl CasStore {
 }
 
 pub const ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+pub const ZSTD_MT_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
+pub const ZSTD_MT_MAX_THREADS: u32 = 16;
+pub const LARGE_IO_BUF_BYTES: usize = 256 * 1024;
 pub const ZSTD_LEVEL_DEFAULT: i32 = 3;
 pub const ZSTD_LEVEL_FAST: i32 = 1;
 pub const MAX_PREFERRED_ZSTD_LEVEL: i32 = 9;
 pub const STREAM_ENCODE_MAX_PARALLEL: usize = 4;
+
+/// Returns the number of Zstd multithread worker threads for compressing a blob of
+/// `raw_size_bytes`, or `None` for single-threaded compression (blobs `< 100 MiB` or
+/// single-core hosts).
+pub fn zstd_mt_threads_for_size(raw_size_bytes: u64) -> Option<u32> {
+    if raw_size_bytes < ZSTD_MT_THRESHOLD_BYTES {
+        return None;
+    }
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let threads = avail.min(ZSTD_MT_MAX_THREADS as usize) as u32;
+    (threads >= 2).then_some(threads)
+}
+
+/// Configures multi-threaded Zstd compression on `encoder` when `raw_size_bytes >= 100 MiB`.
+/// Unix-only because `zstd/zstdmt` is enabled under `[target.'cfg(unix)'.dependencies]`
+/// (all callers live in Unix-only `s3_cas` and `worker` modules).
+#[cfg(unix)]
+pub fn configure_zstd_encoder_for_size<W: std::io::Write>(
+    encoder: &mut zstd::stream::write::Encoder<'_, W>,
+    raw_size_bytes: u64,
+) -> std::io::Result<()> {
+    if let Some(threads) = zstd_mt_threads_for_size(raw_size_bytes) {
+        encoder.multithread(threads)?;
+    }
+    Ok(())
+}
 
 pub fn adaptive_zstd_level(total_size: u64) -> i32 {
     if total_size <= ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES {
@@ -2906,5 +2941,74 @@ mod tests {
             store.blob_path(&expected_key).unwrap()
         );
         assert!(pin.path().unwrap().exists());
+    }
+
+    #[test]
+    fn zstd_mt_threads_threshold_and_roundtrip() {
+        assert_eq!(zstd_mt_threads_for_size(0), None);
+        assert_eq!(zstd_mt_threads_for_size(ZSTD_MT_THRESHOLD_BYTES - 1), None);
+
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let expected = (cpus >= 2).then_some(cpus.min(ZSTD_MT_MAX_THREADS as usize) as u32);
+        assert_eq!(
+            zstd_mt_threads_for_size(ZSTD_MT_THRESHOLD_BYTES),
+            expected
+        );
+        assert_eq!(
+            zstd_mt_threads_for_size(ZSTD_MT_THRESHOLD_BYTES * 2),
+            expected
+        );
+        if cpus >= 2 {
+            let threads = zstd_mt_threads_for_size(ZSTD_MT_THRESHOLD_BYTES).unwrap();
+            assert!((2..=ZSTD_MT_MAX_THREADS).contains(&threads));
+        }
+
+        #[cfg(unix)]
+        {
+            let raw: Vec<u8> = (0..(256 * 1024))
+                .map(|i| ((i * 31 + 7) % 251) as u8)
+                .collect();
+            let expected_digest = blake3::hash(&raw).to_hex().to_string();
+
+            let mut compressed = Vec::new();
+            let mut encoder = zstd::stream::write::Encoder::new(&mut compressed, ZSTD_LEVEL_FAST)
+                .unwrap();
+            encoder.multithread(2).unwrap();
+            encoder.write_all(&raw).unwrap();
+            encoder.finish().unwrap();
+
+            let decoded = zstd::stream::decode_all(compressed.as_slice()).unwrap();
+            assert_eq!(decoded, raw);
+            assert_eq!(
+                blake3::hash(&decoded).to_hex().to_string(),
+                expected_digest
+            );
+
+            // Also verify configure_zstd_encoder_for_size roundtrips cleanly for < 100 MiB.
+            let mut st_compressed = Vec::new();
+            let mut st_encoder =
+                zstd::stream::write::Encoder::new(&mut st_compressed, ZSTD_LEVEL_FAST).unwrap();
+            configure_zstd_encoder_for_size(&mut st_encoder, raw.len() as u64).unwrap();
+            st_encoder.write_all(&raw).unwrap();
+            st_encoder.finish().unwrap();
+            let st_decoded = zstd::stream::decode_all(st_compressed.as_slice()).unwrap();
+            assert_eq!(st_decoded, raw);
+
+            // And verify configure_zstd_encoder_for_size roundtrips cleanly at >= 100 MiB threshold.
+            let mut mt_cfg_compressed = Vec::new();
+            let mut mt_cfg_encoder =
+                zstd::stream::write::Encoder::new(&mut mt_cfg_compressed, ZSTD_LEVEL_FAST).unwrap();
+            configure_zstd_encoder_for_size(&mut mt_cfg_encoder, ZSTD_MT_THRESHOLD_BYTES).unwrap();
+            mt_cfg_encoder.write_all(&raw).unwrap();
+            mt_cfg_encoder.finish().unwrap();
+            let mt_cfg_decoded = zstd::stream::decode_all(mt_cfg_compressed.as_slice()).unwrap();
+            assert_eq!(mt_cfg_decoded, raw);
+            assert_eq!(
+                blake3::hash(&mt_cfg_decoded).to_hex().to_string(),
+                expected_digest
+            );
+        }
     }
 }

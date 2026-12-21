@@ -2679,13 +2679,7 @@ struct CasChannelPool {
 
 impl CasChannelPool {
     fn new(channel_gen: u64, channels: Vec<CoordinatorChannel>) -> Self {
-        let http_client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .read_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(120))
-            .build()
-            .expect("failed to build presigned HTTP client");
+        let http_client = build_presigned_http_client();
         Self {
             channel_gen,
             channels,
@@ -2986,7 +2980,7 @@ struct SharedStagedInner {
 }
 
 #[derive(Clone, Default)]
-struct SharedStagedTracker(Arc<std::sync::Mutex<SharedStagedInner>>);
+pub(crate) struct SharedStagedTracker(Arc<std::sync::Mutex<SharedStagedInner>>);
 
 impl SharedStagedTracker {
     fn new() -> Self {
@@ -11029,7 +11023,7 @@ enum RemotePipelineOutcome {
 }
 
 #[derive(Debug)]
-enum OutputDownloadError {
+pub(crate) enum OutputDownloadError {
     NotFound(String),
     Transport(tonic::Status),
     Other(anyhow::Error),
@@ -14831,7 +14825,7 @@ fn spawn_cas_blob_writer(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn download_verified_blob_to_file_with_options<T>(
+pub(crate) async fn download_verified_blob_to_file_with_options<T>(
     cas_client: &CasServiceClient<T>,
     digest: &str,
     expected_size: u64,
@@ -14847,12 +14841,6 @@ where
     T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
     <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
 {
-    let (msg_tx, writer_handle) = spawn_staging_file_writer(
-        staging_dir.to_path_buf(),
-        digest.to_string(),
-        expected_size,
-        tracker.cloned(),
-    );
     stream_download_blob_to_writer(
         cas_client,
         digest,
@@ -14860,8 +14848,14 @@ where
         bearer_token,
         header_timeout,
         preferred_zstd_level,
-        msg_tx,
-        writer_handle,
+        || {
+            spawn_staging_file_writer(
+                staging_dir.to_path_buf(),
+                digest.to_string(),
+                expected_size,
+                tracker.cloned(),
+            )
+        },
     )
     .await
 }
@@ -14883,12 +14877,6 @@ where
     T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
     <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
 {
-    let (msg_tx, writer_handle) = spawn_cas_blob_writer(
-        Arc::clone(cas),
-        digest.to_string(),
-        expected_size,
-        is_executable,
-    );
     stream_download_blob_to_writer(
         cas_client,
         digest,
@@ -14896,28 +14884,37 @@ where
         bearer_token,
         header_timeout,
         preferred_zstd_level,
-        msg_tx,
-        writer_handle,
+        || {
+            spawn_cas_blob_writer(
+                Arc::clone(cas),
+                digest.to_string(),
+                expected_size,
+                is_executable,
+            )
+        },
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn stream_download_blob_to_writer<T, R>(
+async fn stream_download_blob_to_writer<T, R, F>(
     cas_client: &CasServiceClient<T>,
     digest: &str,
     expected_size: u64,
     bearer_token: Option<&str>,
     header_timeout: Option<Duration>,
     preferred_zstd_level: u32,
-    msg_tx: mpsc::Sender<DownloadWriterMsg>,
-    writer_handle: tokio::task::JoinHandle<anyhow::Result<R>>,
+    spawn_writer: F,
 ) -> Result<R, OutputDownloadError>
 where
     T: tonic::client::GrpcService<tonic::body::Body> + Clone,
     T::Error: Into<tonic::codegen::StdError>,
     T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
     <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
+    F: FnOnce() -> (
+        mpsc::Sender<DownloadWriterMsg>,
+        tokio::task::JoinHandle<anyhow::Result<R>>,
+    ),
 {
     let mut stream = open_download_blob_stream(
         cas_client,
@@ -14927,6 +14924,8 @@ where
         preferred_zstd_level,
     )
     .await?;
+
+    let (msg_tx, writer_handle) = spawn_writer();
 
     let recv_res: Result<bool, OutputDownloadError> = async move {
         let mut chunk_idx = 0usize;
@@ -15077,9 +15076,18 @@ where
     }
 }
 
-fn validate_presigned_download_url(raw: &str) -> anyhow::Result<reqwest::Url> {
-    let url = reqwest::Url::parse(raw)
-        .with_context(|| format!("invalid presigned download URL {raw:?}"))?;
+pub(crate) fn build_presigned_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(120))
+        .build()
+        .expect("failed to build presigned HTTP client")
+}
+
+pub(crate) fn validate_presigned_download_url(raw: &str) -> anyhow::Result<reqwest::Url> {
+    let url = reqwest::Url::parse(raw).context("invalid presigned download URL")?;
     anyhow::ensure!(
         matches!(url.scheme(), "http" | "https"),
         "presigned download URL scheme must be http or https, got {:?}",
@@ -15087,7 +15095,7 @@ fn validate_presigned_download_url(raw: &str) -> anyhow::Result<reqwest::Url> {
     );
     anyhow::ensure!(
         url.has_host(),
-        "presigned download URL {raw:?} must include a host"
+        "presigned download URL must include a host"
     );
     anyhow::ensure!(
         url.username().is_empty() && url.password().is_none(),
@@ -15209,6 +15217,7 @@ where
         .get(parsed_url)
         .send()
         .await
+        .map_err(|e| e.without_url())
         .context("presigned HTTP GET request failed")?;
     anyhow::ensure!(
         resp.status() == reqwest::StatusCode::OK,
@@ -15232,7 +15241,8 @@ where
                     return Ok(true);
                 }
                 Err(e) => {
-                    return Err(anyhow::Error::from(e).context("presigned HTTP stream read failed"));
+                    return Err(anyhow::Error::from(e.without_url())
+                        .context("presigned HTTP stream read failed"));
                 }
             }
         }
@@ -15256,7 +15266,7 @@ where
     }
 }
 
-async fn download_verified_blob_from_presigned_url_to_staging(
+pub(crate) async fn download_verified_blob_from_presigned_url_to_staging(
     http: &reqwest::Client,
     url: &str,
     expected_digest: &str,
