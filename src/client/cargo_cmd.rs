@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -14,7 +14,7 @@ use crate::client::daemon::DaemonClient;
 use crate::client::hydrate::{
     HYDRATION_RUN_ID_ENV, format_cargo_hydration_summary_line, load_hydration_why_report,
 };
-use crate::config::Config;
+use crate::config::{ClientConfig, Config, ThinLtoScope};
 use crate::proto::ClusterStatus;
 
 const CLUSTER_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -25,6 +25,7 @@ pub const CARGO_SHIM_ACTIVE_ENV: &str = "SHARDC_CARGO_SHIM_ACTIVE";
 pub(crate) const CLIENT_DESIRED_NOFILE_LIMIT: u64 = 65_536;
 pub(crate) const DISABLE_STUB_SWEEP_ENV: &str = "SHARDC_DISABLE_STUB_SWEEP";
 pub(crate) const DISABLE_STUB_RETRY_ENV: &str = "SHARDC_DISABLE_STUB_RETRY";
+pub(crate) const THINLTO_SCOPE_MARKER_FILE: &str = ".shardc-thinlto-scope";
 
 fn parse_env_flag(name: &str, val: Option<&str>) -> bool {
     val.and_then(|v| crate::config::parse_env_bool(name, v.trim()).ok())
@@ -964,15 +965,14 @@ struct CargoMetadataTargetDir {
     target_directory: Option<PathBuf>,
 }
 
-/// Resolves `<target_directory>/shardc` by running `cargo [+toolchain] metadata --no-deps
+/// Resolves Cargo's `target_directory` by running `cargo [+toolchain] metadata --no-deps
 /// --format-version 1 [--manifest-path <p>]` with a 5-second timeout.
 /// MUST explicitly neutralize `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`,
 /// `CARGO_BUILD_RUSTC_WRAPPER`, and `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` (setting to `""`)
 /// and set `.stdin(Stdio::null()).kill_on_drop(true)` so inherited parent wrapper env vars or
 /// global Cargo config cannot interfere with metadata probing.
 /// Returns `None` outside a Cargo project or on error.
-/// If `target_directory` already ends with component `"shardc"`, returns it as-is.
-pub async fn resolve_cargo_thin_target_dir(
+pub(crate) async fn resolve_cargo_metadata_target_dir(
     cwd: &Path,
     manifest_path: Option<&Path>,
     plus_toolchain: Option<&str>,
@@ -1011,14 +1011,258 @@ pub async fn resolve_cargo_thin_target_dir(
     }
 
     let meta: CargoMetadataTargetDir = serde_json::from_slice(&output.stdout).ok()?;
-    let target_dir = meta
-        .target_directory
-        .filter(|p| !p.as_os_str().is_empty())?;
-    if target_dir.components().next_back() == Some(Component::Normal(OsStr::new("shardc"))) {
-        Some(target_dir)
+    meta.target_directory
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+fn apply_target_dir_subdir(target_dir: PathBuf, subdir: &str) -> PathBuf {
+    if target_dir.components().next_back() == Some(Component::Normal(OsStr::new(subdir))) {
+        target_dir
+    } else if target_dir.components().next_back() == Some(Component::Normal(OsStr::new("shardc"))) {
+        target_dir.with_file_name(subdir)
     } else {
-        Some(target_dir.join("shardc"))
+        target_dir.join(subdir)
     }
+}
+
+/// Resolves `<target_directory>/<subdir>` (or sibling `<target_directory>/../<subdir>` when
+/// `target_directory` already ends in `"shardc"`), returning `target_directory` as-is if it
+/// already ends with `subdir`.
+pub(crate) async fn resolve_cargo_target_dir_with_subdir(
+    cwd: &Path,
+    manifest_path: Option<&Path>,
+    plus_toolchain: Option<&str>,
+    subdir: &str,
+) -> Option<PathBuf> {
+    let target_dir =
+        resolve_cargo_metadata_target_dir(cwd, manifest_path, plus_toolchain).await?;
+    Some(apply_target_dir_subdir(target_dir, subdir))
+}
+
+/// Resolves `<target_directory>/shardc` by running `cargo [+toolchain] metadata --no-deps
+/// --format-version 1 [--manifest-path <p>]` with a 5-second timeout.
+/// Returns `None` outside a Cargo project or on error.
+/// If `target_directory` already ends with component `"shardc"`, returns it as-is.
+pub async fn resolve_cargo_thin_target_dir(
+    cwd: &Path,
+    manifest_path: Option<&Path>,
+    plus_toolchain: Option<&str>,
+) -> Option<PathBuf> {
+    resolve_cargo_target_dir_with_subdir(cwd, manifest_path, plus_toolchain, "shardc").await
+}
+
+/// Returns the managed default target subdirectory name for `client`:
+/// - `ThinLtoScope::Full` -> `"shardc"`
+/// - `ThinLtoScope::Workspace` with empty allowlist -> `"shardc-ws"`
+/// - `ThinLtoScope::Workspace` with allowlist `"workspace:<8hex>"` -> `"shardc-ws-<8hex>"`
+pub(crate) fn thinlto_scope_target_subdir(client: &ClientConfig) -> String {
+    match client.thinlto_scope {
+        ThinLtoScope::Full => "shardc".to_string(),
+        ThinLtoScope::Workspace => {
+            let fp = client.thinlto_scope_fingerprint();
+            if let Some(hex) = fp.strip_prefix("workspace:") {
+                format!("shardc-ws-{hex}")
+            } else {
+                "shardc-ws".to_string()
+            }
+        }
+    }
+}
+
+fn deps_dir_has_rust_lib_artifacts(deps_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(deps_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && matches!(
+                path.extension().and_then(OsStr::to_str),
+                Some("rlib" | "rmeta")
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `target_dir` already contains compiled Rust library artifacts (`.rlib` or
+/// `.rmeta` files) inside any `<target_dir>/<profile>/deps/` or
+/// `<target_dir>/<triple>/<profile>/deps/` directory (handles arbitrary custom Cargo profiles
+/// and does NOT false-positive on empty `<profile>/deps/` dirs created by Cargo before spawning
+/// the first `RUSTC_WRAPPER` process).
+pub(crate) fn has_existing_cargo_build_artifacts(target_dir: &Path) -> bool {
+    let Ok(top_entries) = std::fs::read_dir(target_dir) else {
+        return false;
+    };
+    for entry1 in top_entries.flatten() {
+        let p1 = entry1.path();
+        if !p1.is_dir() {
+            continue;
+        }
+        if deps_dir_has_rust_lib_artifacts(&p1.join("deps")) {
+            return true;
+        }
+        let Ok(sub_entries) = std::fs::read_dir(&p1) else {
+            continue;
+        };
+        for entry2 in sub_entries.flatten() {
+            let p2 = entry2.path();
+            if p2.is_dir() && deps_dir_has_rust_lib_artifacts(&p2.join("deps")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn thinlto_scope_mismatch_error(
+    target_dir: &Path,
+    existing_fp: &str,
+    expected_fp: &str,
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "target directory `{}` was previously built with thinlto scope {:?}, \
+         cannot build with scope {:?} without risking stale LTO/non-LTO `.rlib` artifacts; \
+         use a distinct `--target-dir` (or `CARGO_TARGET_DIR`) or run `cargo clean`",
+        target_dir.display(),
+        existing_fp,
+        expected_fp,
+    )
+}
+
+fn is_hard_link_unsupported_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::EPERM | libc::ENOTSUP | libc::ENOSYS)
+    ) {
+        return true;
+    }
+    false
+}
+
+/// Race-safely validates or initializes `<target_dir>/.shardc-thinlto-scope` for `expected_fp`.
+pub(crate) fn check_or_write_thinlto_scope_marker(
+    target_dir: &Path,
+    expected_fp: &str,
+) -> anyhow::Result<()> {
+    let marker = target_dir.join(THINLTO_SCOPE_MARKER_FILE);
+    match std::fs::read_to_string(&marker) {
+        Ok(existing) => {
+            let existing_fp = existing.trim();
+            if existing_fp == expected_fp {
+                return Ok(());
+            }
+            return Err(thinlto_scope_mismatch_error(
+                target_dir,
+                existing_fp,
+                expected_fp,
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed to read thinlto-scope marker `{}`", marker.display())
+            });
+        }
+    }
+
+    if expected_fp != "full" && has_existing_cargo_build_artifacts(target_dir) {
+        return Err(thinlto_scope_mismatch_error(target_dir, "full", expected_fp));
+    }
+
+    std::fs::create_dir_all(target_dir).with_context(|| {
+        format!(
+            "failed to create target directory `{}` for thinlto-scope marker",
+            target_dir.display()
+        )
+    })?;
+    let tmp = target_dir.join(format!(
+        "{THINLTO_SCOPE_MARKER_FILE}.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let payload = format!("{expected_fp}\n");
+    {
+        let mut file = std::fs::File::create(&tmp).with_context(|| {
+            format!("failed to create temp thinlto-scope marker `{}`", tmp.display())
+        })?;
+        if let Err(err) = file
+            .write_all(payload.as_bytes())
+            .and_then(|()| file.flush())
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| {
+                format!("failed to write temp thinlto-scope marker `{}`", tmp.display())
+            });
+        }
+    }
+
+    match std::fs::hard_link(&tmp, &marker) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            let existing = std::fs::read_to_string(&marker).with_context(|| {
+                format!(
+                    "failed to re-read existing thinlto-scope marker `{}`",
+                    marker.display()
+                )
+            })?;
+            let existing_fp = existing.trim();
+            if existing_fp == expected_fp {
+                Ok(())
+            } else {
+                Err(thinlto_scope_mismatch_error(
+                    target_dir,
+                    existing_fp,
+                    expected_fp,
+                ))
+            }
+        }
+        Err(err) if is_hard_link_unsupported_error(&err) => {
+            let rename_res = std::fs::rename(&tmp, &marker);
+            let _ = std::fs::remove_file(&tmp);
+            rename_res.with_context(|| {
+                format!(
+                    "failed to publish thinlto-scope marker `{}` via rename fallback",
+                    marker.display()
+                )
+            })
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(err).with_context(|| {
+                format!(
+                    "failed to publish thinlto-scope marker `{}`",
+                    marker.display()
+                )
+            })
+        }
+    }
+}
+
+pub(crate) fn should_skip_thinlto_scope_marker(subcommand: Option<&str>) -> bool {
+    matches!(
+        subcommand,
+        Some(
+            "clean"
+                | "metadata"
+                | "tree"
+                | "fetch"
+                | "update"
+                | "verify-project"
+                | "locate-project"
+                | "pkgid"
+        )
+    )
 }
 
 pub(crate) fn install_wrapper_symlink(
@@ -1761,8 +2005,10 @@ pub async fn run_cargo(
     let thin_target_configured = config.resolved_thin_target(true);
     let thin_target_enabled = thin_target_configured && !is_fix_mode;
     cmd.env("SHARDC_THIN_TARGET", if thin_target_enabled { "1" } else { "0" });
+    cmd.env("SHARDC_THINLTO_SCOPE", config.client.thinlto_scope.as_str());
+    cmd.env("SHARDC_THINLTO_CRATES", config.client.thinlto_crates.join(","));
 
-    let mut effective_thin_target_dir: Option<PathBuf> = None;
+    let mut effective_target_dir: Option<PathBuf> = None;
     let mut hydration_run_id: Option<String> = None;
 
     if is_fix_mode
@@ -1777,36 +2023,58 @@ pub async fn run_cargo(
         }
     }
 
-    if thin_target_enabled && !is_non_project_cargo_invocation(cargo_args) {
-        let run_id = uuid::Uuid::new_v4().to_string();
-        cmd.env(HYDRATION_RUN_ID_ENV, &run_id);
-        hydration_run_id = Some(run_id);
+    if !is_non_project_cargo_invocation(cargo_args) {
+        if thin_target_enabled {
+            let run_id = uuid::Uuid::new_v4().to_string();
+            cmd.env(HYDRATION_RUN_ID_ENV, &run_id);
+            hydration_run_id = Some(run_id);
+        }
 
-        if let Some(explicit_td) = resolve_explicit_cargo_target_dir(cargo_args, cwd) {
-            effective_thin_target_dir = Some(explicit_td);
-        } else if !cargo_args_specify_target_dir(cargo_args)
-            && let Some(thin_target_dir) = resolve_cargo_thin_target_dir(
+        let explicit_td = resolve_explicit_cargo_target_dir(cargo_args, cwd);
+        let needs_managed_td =
+            thin_target_enabled || config.client.thinlto_scope == ThinLtoScope::Workspace;
+        if let Some(explicit_td) = explicit_td {
+            effective_target_dir = Some(explicit_td);
+        } else if needs_managed_td && !cargo_args_specify_target_dir(cargo_args) {
+            let managed_subdir = thinlto_scope_target_subdir(&config.client);
+            if let Some(managed_target_dir) = resolve_cargo_target_dir_with_subdir(
                 cwd,
                 extract_cargo_manifest_path(cargo_args).as_deref(),
                 extract_cargo_plus_toolchain(cargo_args).as_deref(),
+                &managed_subdir,
             )
             .await
-        {
-            if parsed.is_builtin_subcommand
-                && let Some(td_str) = thin_target_dir.to_str()
             {
-                default_injected_configs.push("--config".to_string());
-                default_injected_configs.push(format_cargo_config_string_override(
-                    "build",
-                    "target-dir",
-                    td_str,
-                ));
-            } else {
-                cmd.env("CARGO_TARGET_DIR", &thin_target_dir);
+                if parsed.is_builtin_subcommand
+                    && let Some(td_str) = managed_target_dir.to_str()
+                {
+                    default_injected_configs.push("--config".to_string());
+                    default_injected_configs.push(format_cargo_config_string_override(
+                        "build",
+                        "target-dir",
+                        td_str,
+                    ));
+                } else {
+                    cmd.env("CARGO_TARGET_DIR", &managed_target_dir);
+                }
+                effective_target_dir = Some(managed_target_dir);
             }
-            effective_thin_target_dir = Some(thin_target_dir);
+        }
+
+        if !should_skip_thinlto_scope_marker(parsed.subcommand)
+            && let Some(ref td) = effective_target_dir
+            && (config.client.thinlto_scope != ThinLtoScope::Full
+                || td.join(THINLTO_SCOPE_MARKER_FILE).exists())
+        {
+            check_or_write_thinlto_scope_marker(td, &config.client.thinlto_scope_fingerprint())?;
         }
     }
+
+    let effective_thin_target_dir = if thin_target_enabled {
+        effective_target_dir
+    } else {
+        None
+    };
 
     if should_install_rustdoc_wrapper(
         thin_target_enabled,
@@ -4582,5 +4850,140 @@ mod tests {
         assert!(!parse_env_flag(DISABLE_STUB_SWEEP_ENV, Some("false")));
         assert!(!parse_env_flag(DISABLE_STUB_SWEEP_ENV, Some("invalid")));
         assert!(!parse_env_flag(DISABLE_STUB_SWEEP_ENV, None));
+    }
+
+    #[test]
+    fn thinlto_scope_marker_handles_fresh_empty_profile_custom_profile_mismatch_and_concurrency() {
+        // 1. Fresh dir with empty `release/deps/` + workspace succeeds and writes `"workspace\n"`.
+        let tmp_fresh = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp_fresh.path().join("release/deps")).unwrap();
+        check_or_write_thinlto_scope_marker(tmp_fresh.path(), "workspace").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tmp_fresh.path().join(THINLTO_SCOPE_MARKER_FILE)).unwrap(),
+            "workspace\n"
+        );
+        // Re-running with identical scope succeeds.
+        check_or_write_thinlto_scope_marker(tmp_fresh.path(), "workspace").unwrap();
+
+        // 2. Existing `"workspace\n"` marker + `"full"` or `"workspace:deadbeef"` fails with remediation.
+        for bad in ["full", "workspace:deadbeef"] {
+            let err = check_or_write_thinlto_scope_marker(tmp_fresh.path(), bad).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("workspace"), "missing old scope in: {msg}");
+            assert!(msg.contains(bad), "missing new scope in: {msg}");
+            assert!(
+                msg.contains("--target-dir") && msg.contains("cargo clean"),
+                "missing remediation hint in: {msg}"
+            );
+        }
+
+        // 3. Unmarked dir containing `.rlib` inside custom profile or `<triple>/<profile>/deps` fails for workspace.
+        let tmp_custom = tempfile::tempdir().unwrap();
+        let custom_deps = tmp_custom.path().join("custom-release/deps");
+        std::fs::create_dir_all(&custom_deps).unwrap();
+        std::fs::write(custom_deps.join("libfoo.rlib"), b"rlib").unwrap();
+        let err_custom =
+            check_or_write_thinlto_scope_marker(tmp_custom.path(), "workspace").unwrap_err();
+        let msg_custom = format!("{err_custom:#}");
+        assert!(msg_custom.contains("full") && msg_custom.contains("workspace"));
+
+        let tmp_triple = tempfile::tempdir().unwrap();
+        let triple_deps = tmp_triple.path().join("x86_64-unknown-linux-gnu/release/deps");
+        std::fs::create_dir_all(&triple_deps).unwrap();
+        std::fs::write(triple_deps.join("libfoo.rlib"), b"rlib").unwrap();
+        let err_triple =
+            check_or_write_thinlto_scope_marker(tmp_triple.path(), "workspace").unwrap_err();
+        let msg_triple = format!("{err_triple:#}");
+        assert!(msg_triple.contains("full") && msg_triple.contains("workspace"));
+
+        // 4. Unmarked dir with `.rlib` + `"full"` succeeds and writes `"full\n"`.
+        check_or_write_thinlto_scope_marker(tmp_custom.path(), "full").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tmp_custom.path().join(THINLTO_SCOPE_MARKER_FILE)).unwrap(),
+            "full\n"
+        );
+
+        // 5. Concurrent 8-thread check_or_write with matching `"workspace"` succeeds with zero temp leftovers.
+        let tmp_conc = tempfile::tempdir().unwrap();
+        let td = tmp_conc.path().to_path_buf();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let td = td.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                check_or_write_thinlto_scope_marker(&td, "workspace")
+            }));
+        }
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let entries: Vec<String> = std::fs::read_dir(&td)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![THINLTO_SCOPE_MARKER_FILE.to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(td.join(THINLTO_SCOPE_MARKER_FILE)).unwrap(),
+            "workspace\n"
+        );
+
+        // Concurrent mismatched scope fails closed without clobbering existing marker.
+        let barrier_mix = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut mix_handles = Vec::new();
+        for i in 0..8 {
+            let td = td.clone();
+            let barrier_mix = barrier_mix.clone();
+            let fp = if i % 2 == 0 { "workspace" } else { "full" };
+            mix_handles.push(std::thread::spawn(move || {
+                barrier_mix.wait();
+                (fp, check_or_write_thinlto_scope_marker(&td, fp))
+            }));
+        }
+        for h in mix_handles {
+            let (fp, res) = h.join().unwrap();
+            if fp == "workspace" {
+                assert!(res.is_ok());
+            } else {
+                assert!(res.is_err());
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(td.join(THINLTO_SCOPE_MARKER_FILE)).unwrap(),
+            "workspace\n"
+        );
+    }
+
+    #[test]
+    fn thinlto_scope_target_subdir_and_no_nesting() {
+        let mut cfg = ClientConfig::default();
+        assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc");
+
+        cfg.thinlto_scope = ThinLtoScope::Workspace;
+        assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc-ws");
+
+        cfg.thinlto_crates = vec!["arrow-arith".to_string()];
+        let subdir = thinlto_scope_target_subdir(&cfg);
+        assert!(subdir.starts_with("shardc-ws-"), "got {subdir}");
+        assert_eq!(subdir.len(), "shardc-ws-".len() + 8);
+
+        let existing_shardc = PathBuf::from("/repo/target/shardc");
+        assert_eq!(
+            apply_target_dir_subdir(existing_shardc.clone(), "shardc-ws"),
+            PathBuf::from("/repo/target/shardc-ws")
+        );
+        assert_eq!(
+            apply_target_dir_subdir(existing_shardc, "shardc"),
+            PathBuf::from("/repo/target/shardc")
+        );
+        assert_eq!(
+            apply_target_dir_subdir(PathBuf::from("/repo/target"), "shardc-ws"),
+            PathBuf::from("/repo/target/shardc-ws")
+        );
+
+        assert!(should_skip_thinlto_scope_marker(Some("clean")));
+        assert!(should_skip_thinlto_scope_marker(Some("metadata")));
+        assert!(!should_skip_thinlto_scope_marker(Some("build")));
     }
 }

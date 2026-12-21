@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{IsTerminal, Write};
 #[cfg(unix)]
@@ -14,12 +15,13 @@ use anyhow::Context;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use crate::action_key::{validate_clippy_args, validate_clippy_disable_docs_links};
+use crate::client::cargo_cmd::{THINLTO_SCOPE_MARKER_FILE, check_or_write_thinlto_scope_marker};
 use crate::client::classify::{
     Classification, ClassifiedLocalLink, ClassifiedRemote, CrateTimeKind, DagLocalContext,
     RemoteLinkKind, args_contain_link_arg_b, args_contain_target_cpu_native,
     classify_driver_args_for_host, classify_driver_args_for_host_with_sysroot, crate_time_key,
-    expand_response_files, lexical_normalize, rewrite_target_cpu_native_args,
-    strip_incremental_codegen_args,
+    derive_target_root_from_out_dir, expand_response_files, lexical_normalize,
+    rewrite_target_cpu_native_args, strip_incremental_codegen_args,
 };
 use crate::client::collect::{
     ClippyConfigSource, CollectOptions, WorkspaceExtraFile, WorkspaceRootManifest,
@@ -752,6 +754,118 @@ pub(crate) fn rewrite_thinlto_scope_args(
         return None;
     }
     Some(rewritten)
+}
+
+/// Derives Cargo's `<target_dir>` root (NOT `<target_dir>/<profile>`) for `.shardc-thinlto-scope`
+/// marker validation in direct `RUSTC_WRAPPER` mode.
+/// Returns `None` if no target root can be derived (standalone `rustc` skips marker check).
+fn resolve_thinlto_scope_target_dir(
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+) -> Option<PathBuf> {
+    let mut out_dir_raw: Option<&str> = None;
+    let mut target_raw: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--out-dir" {
+            if let Some(val) = args.get(i + 1).map(String::as_str) {
+                if val == "--" {
+                    break;
+                }
+                if !val.is_empty() {
+                    out_dir_raw = Some(val);
+                }
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(val) = arg.strip_prefix("--out-dir=") {
+            if !val.is_empty() {
+                out_dir_raw = Some(val);
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--target" {
+            if let Some(val) = args.get(i + 1).map(String::as_str) {
+                if val == "--" {
+                    break;
+                }
+                if !val.is_empty() {
+                    target_raw = Some(val);
+                }
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(val) = arg.strip_prefix("--target=") {
+            if !val.is_empty() {
+                target_raw = Some(val);
+            }
+            i += 1;
+            continue;
+        }
+        if is_known_two_arg_flag(arg) {
+            if args.get(i + 1).is_some_and(|v| v != "--") {
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+
+    let out_dir = lexical_normalize(&cwd.join(out_dir_raw?));
+
+    if let Some(env_td) = client_env
+        .get("CARGO_TARGET_DIR")
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            client_env
+                .get("CARGO_BUILD_TARGET_DIR")
+                .filter(|s| !s.is_empty())
+        })
+    {
+        let td = lexical_normalize(&cwd.join(env_td));
+        if out_dir.starts_with(&td) {
+            return Some(td);
+        }
+    }
+
+    for anc in out_dir.ancestors() {
+        if anc.parent().is_none() || anc.as_os_str().is_empty() {
+            break;
+        }
+        if anc.join(THINLTO_SCOPE_MARKER_FILE).is_file()
+            || anc.join("CACHEDIR.TAG").is_file()
+            || anc.join(".rustc_info.json").is_file()
+        {
+            return Some(anc.to_path_buf());
+        }
+    }
+
+    let profile_root = derive_target_root_from_out_dir(&out_dir)?;
+    let parent = profile_root.parent().filter(|p| p.parent().is_some())?;
+    if let Some(target) = target_raw {
+        let target_path = Path::new(target);
+        let matches_target = parent.file_name() == Some(OsStr::new(target))
+            || (target_path.extension() == Some(OsStr::new("json"))
+                && parent.file_name().is_some()
+                && parent.file_name() == target_path.file_stem());
+        if matches_target
+            && let Some(grandparent) = parent.parent().filter(|gp| gp.parent().is_some())
+        {
+            return Some(grandparent.to_path_buf());
+        }
+    }
+    Some(parent.to_path_buf())
 }
 
 /// Returns whether a daemon-executed remote-linked binary should emit a lazy
@@ -1725,6 +1839,20 @@ async fn run_wrap_traced(
             t.add_local_exec_ms(started.elapsed().as_millis() as u64);
         }
         return res;
+    }
+
+    if let Some(target_dir) = resolve_thinlto_scope_target_dir(args, cwd, client_env)
+        && (config.client.thinlto_scope != ThinLtoScope::Full
+            || target_dir.join(THINLTO_SCOPE_MARKER_FILE).exists())
+        && let Err(err) = check_or_write_thinlto_scope_marker(
+            &target_dir,
+            &config.client.thinlto_scope_fingerprint(),
+        )
+    {
+        if let Some(t) = trace.as_mut() {
+            t.set_outcome("error", Some(err.to_string()));
+        }
+        return Ok(error_wrap_output(format!("{err}\n"), stream_stdio));
     }
 
     let manifest_dir_norm = client_env
@@ -20679,6 +20807,162 @@ exit 0
         assert_eq!(
             rewrite_thinlto_scope_args(&base_lib, &full_cfg, Some(&reg_manifest), &env),
             None
+        );
+    }
+
+    #[test]
+    fn resolve_thinlto_scope_target_dir_matches_cargo_target_root_not_profile() {
+        let tmp = TempDir::new().unwrap();
+        let env = HashMap::new();
+
+        // (a) `<td>/CACHEDIR.TAG` + `<td>/release/.cargo-lock` with `--out-dir <td>/release/deps`
+        // resolves `<td>` (ignoring `<profile>/.cargo-lock`).
+        let td = tmp.path().join("target_a");
+        let release_deps = td.join("release/deps");
+        fs::create_dir_all(&release_deps).unwrap();
+        fs::write(td.join("CACHEDIR.TAG"), b"Signature: 8a477f597d28d172789f06886806bc55\n")
+            .unwrap();
+        fs::write(td.join("release/.cargo-lock"), b"").unwrap();
+        let args_a = vec_args(&[
+            "--crate-name",
+            "foo",
+            "--out-dir",
+            &release_deps.to_string_lossy(),
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            resolve_thinlto_scope_target_dir(&args_a, tmp.path(), &env),
+            Some(td.clone())
+        );
+
+        // (b) Fallback without markers with `--out-dir /tmp/td/release/deps` resolves `/tmp/td`.
+        let args_b = vec_args(&[
+            "--crate-name",
+            "foo",
+            "--out-dir",
+            "/tmp/td/release/deps",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            resolve_thinlto_scope_target_dir(&args_b, tmp.path(), &env),
+            Some(PathBuf::from("/tmp/td"))
+        );
+
+        // (c) Fallback with `--target x86_64-unknown-linux-gnu --out-dir /tmp/td/x86_64-unknown-linux-gnu/release/deps` resolves `/tmp/td`.
+        let args_c = vec_args(&[
+            "--crate-name",
+            "foo",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--out-dir",
+            "/tmp/td/x86_64-unknown-linux-gnu/release/deps",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            resolve_thinlto_scope_target_dir(&args_c, tmp.path(), &env),
+            Some(PathBuf::from("/tmp/td"))
+        );
+
+        // Custom `.json` target spec also steps up cleanly.
+        let args_c_json = vec_args(&[
+            "--crate-name",
+            "foo",
+            "--target=/specs/my-custom.json",
+            "--out-dir=/tmp/td/my-custom/release/deps",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            resolve_thinlto_scope_target_dir(&args_c_json, tmp.path(), &env),
+            Some(PathBuf::from("/tmp/td"))
+        );
+
+        // (d) Fallback with 2-hyphen dir `/tmp/target/shardc-ws-deadbeef/release/deps` (no `--target`)
+        // resolves `/tmp/target/shardc-ws-deadbeef`.
+        let args_d = vec_args(&[
+            "--crate-name",
+            "foo",
+            "--out-dir",
+            "/tmp/target/shardc-ws-deadbeef/release/deps",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            resolve_thinlto_scope_target_dir(&args_d, tmp.path(), &env),
+            Some(PathBuf::from("/tmp/target/shardc-ws-deadbeef"))
+        );
+
+        // (e) Shallow `--out-dir /tmp/my-out` returns `None` (never `/`).
+        let args_e = vec_args(&["--crate-name", "foo", "--out-dir", "/tmp/my-out", "src/lib.rs"]);
+        assert_eq!(
+            resolve_thinlto_scope_target_dir(&args_e, tmp.path(), &env),
+            None
+        );
+
+        // (f) Standalone `rustc` without `--out-dir` returns `None` even if `CARGO_TARGET_DIR` is set.
+        let mut env_with_td = HashMap::new();
+        env_with_td.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            td.to_string_lossy().into_owned(),
+        );
+        let args_f = vec_args(&["--crate-name", "foo", "src/lib.rs"]);
+        assert_eq!(
+            resolve_thinlto_scope_target_dir(&args_f, tmp.path(), &env_with_td),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_wrapper_rejects_mismatched_thinlto_scope_marker() {
+        let tmp = TempDir::new().unwrap();
+        let proj = tmp.path().join("proj");
+        let td = proj.join("target/shardc-ws");
+        let out_dir = td.join("release/deps");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(proj.join("lib.rs"), "pub fn ok() -> u32 { 7 }\n").unwrap();
+        fs::write(td.join(THINLTO_SCOPE_MARKER_FILE), "full\n").unwrap();
+
+        let mut cfg = Config {
+            data_dir: Some(tmp.path().join("data")),
+            ..Config::default()
+        };
+        cfg.client.coordinator_url = String::new();
+        cfg.client.local_ac_enabled = false;
+        cfg.client.thinlto_scope = ThinLtoScope::Workspace;
+
+        let env = HashMap::new();
+        let args = vec_args(&[
+            "--crate-name",
+            "oklib",
+            "--crate-type",
+            "rlib",
+            "--edition",
+            "2021",
+            "--out-dir",
+            &out_dir.to_string_lossy(),
+            "lib.rs",
+        ]);
+
+        let out_mismatch = run_wrap_with_env(&cfg, Path::new("rustc"), &args, &proj, &env)
+            .await
+            .unwrap();
+        assert_eq!(out_mismatch.exit_code, 1);
+        let stderr = String::from_utf8_lossy(&out_mismatch.stderr);
+        assert!(stderr.contains("full"), "unexpected stderr: {stderr}");
+        assert!(stderr.contains("workspace"), "unexpected stderr: {stderr}");
+        assert!(
+            stderr.contains("--target-dir") && stderr.contains("cargo clean"),
+            "missing remediation in stderr: {stderr}"
+        );
+
+        // Matching marker succeeds.
+        fs::write(td.join(THINLTO_SCOPE_MARKER_FILE), "workspace\n").unwrap();
+        let out_match = run_wrap_with_env(&cfg, Path::new("rustc"), &args, &proj, &env)
+            .await
+            .unwrap();
+        assert_eq!(
+            out_match.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&out_match.stderr)
         );
     }
 }
