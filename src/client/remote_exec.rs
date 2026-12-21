@@ -347,6 +347,49 @@ pub(crate) struct EmittedPipelinedMetadata {
     pub(crate) rel_path: PathBuf,
     pub(crate) digest: String,
     pub(crate) rewritten_artifact_path: String,
+    pub(crate) local_fallback_remap_args: Vec<String>,
+}
+
+/// Translates canonical remote `--remap-path-prefix` flags (`/__shardc__/ws=...`,
+/// `/__shardc__/src=...`, `/__shardc__/out=...`) into host-equivalent `--remap-path-prefix`
+/// flags so a local `staged_fallback` build produces the exact same SVH as the pipelined
+/// remote `.rmeta`.
+pub(crate) fn host_equivalent_remap_args(
+    remote_remap_args: &[String],
+    mapping: &PathMapping,
+    cwd: &Path,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < remote_remap_args.len() {
+        if remote_remap_args[i] == "--remap-path-prefix"
+            && let Some(spec) = remote_remap_args.get(i + 1)
+        {
+            let matched = if let Some(to) = spec.strip_prefix("/__shardc__/ws=") {
+                Some((mapping.canonical_ws_root.as_deref().unwrap_or(cwd), to))
+            } else if let Some(to) = spec.strip_prefix("/__shardc__/src=") {
+                Some((mapping.src_root.as_path(), to))
+            } else if let Some(to) = spec.strip_prefix("/__shardc__/out=") {
+                mapping.out_dir_root.as_deref().map(|root| (root, to))
+            } else {
+                None
+            };
+            if let Some((host_root, to)) = matched {
+                out.push("--remap-path-prefix".to_string());
+                out.push(format!("{}={to}", host_root.display()));
+                if let Ok(canon) = std::fs::canonicalize(host_root)
+                    && canon != host_root
+                {
+                    out.push("--remap-path-prefix".to_string());
+                    out.push(format!("{}={to}", canon.display()));
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
 }
 
 pub(crate) fn strip_emitted_metadata_json_line(
@@ -379,6 +422,7 @@ pub(crate) fn handle_pipelined_metadata(
     host_build_recipe: Option<&BuildRecipe>,
     shadow_taint_record: Option<&ShadowTaintRecord>,
     stream_stdio: bool,
+    local_fallback_remap_args: Vec<String>,
 ) -> Option<EmittedPipelinedMetadata> {
     let rel_path = mapping.remap_emit_rel_path(&validate_output_rel_path(&delivery.rel_path).ok()?);
     let rewritten_line = rewrite_stderr(&delivery.json_artifact_line, mapping);
@@ -465,6 +509,7 @@ pub(crate) fn handle_pipelined_metadata(
         rel_path,
         digest: delivery.digest,
         rewritten_artifact_path,
+        local_fallback_remap_args,
     })
 }
 
@@ -3838,5 +3883,152 @@ mod tests {
 
         http_task.abort();
         grpc_task.abort();
+    }
+
+    #[test]
+    fn host_equivalent_remap_args_maps_ws_src_and_out_dir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws_real = tmp.path().join("ws_real");
+        let src_dir = ws_real.join("crates/member");
+        let reg_dir = tmp.path().join("cargo_home/registry/src/serde-1.0.0");
+        let out_dir = tmp.path().join("target/debug/build/pkg-123/out");
+        let emit_dir = tmp.path().join("target/debug/deps");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&reg_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&emit_dir).unwrap();
+
+        let make_mapping = |src_root: PathBuf,
+                            canonical_ws_root: Option<PathBuf>,
+                            out_dir_root: Option<PathBuf>| PathMapping {
+            src_root,
+            out_dir_root,
+            emit_root: emit_dir.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+
+        // 1. Workspace layout (`/__shardc__/ws=`) uses canonical_ws_root (or cwd fallback).
+        let ws_mapping = make_mapping(src_dir.clone(), Some(ws_real.clone()), Some(out_dir.clone()));
+        let ws_remote = vec![
+            "--crate-name".to_string(),
+            "member".to_string(),
+            "--remap-path-prefix".to_string(),
+            "/__shardc__/ws=".to_string(),
+            "--remap-path-prefix".to_string(),
+            "/__shardc__/out=out".to_string(),
+            "--remap-path-prefix".to_string(),
+            "/unrelated/prefix=/keep".to_string(),
+        ];
+        assert_eq!(
+            host_equivalent_remap_args(&ws_remote, &ws_mapping, tmp.path()),
+            vec![
+                "--remap-path-prefix".to_string(),
+                format!("{}=", ws_real.display()),
+                "--remap-path-prefix".to_string(),
+                format!("{}=out", out_dir.display()),
+            ]
+        );
+
+        // When canonical_ws_root is None, `/__shardc__/ws=` falls back to cwd.
+        let ws_fallback_mapping = make_mapping(src_dir.clone(), None, None);
+        assert_eq!(
+            host_equivalent_remap_args(
+                &[
+                    "--remap-path-prefix".to_string(),
+                    "/__shardc__/ws=".to_string(),
+                    "--remap-path-prefix".to_string(),
+                    "/__shardc__/out=out".to_string(),
+                ],
+                &ws_fallback_mapping,
+                &ws_real,
+            ),
+            vec![
+                "--remap-path-prefix".to_string(),
+                format!("{}=", ws_real.display()),
+            ]
+        );
+
+        // 2. Relative member (`/__shardc__/src=crates/member`).
+        let rel_mapping = make_mapping(src_dir.clone(), None, Some(out_dir.clone()));
+        assert_eq!(
+            host_equivalent_remap_args(
+                &[
+                    "--remap-path-prefix".to_string(),
+                    "/__shardc__/src=crates/member".to_string(),
+                    "--remap-path-prefix".to_string(),
+                    "/__shardc__/out=out".to_string(),
+                ],
+                &rel_mapping,
+                &ws_real,
+            ),
+            vec![
+                "--remap-path-prefix".to_string(),
+                format!("{}=crates/member", src_dir.display()),
+                "--remap-path-prefix".to_string(),
+                format!("{}=out", out_dir.display()),
+            ]
+        );
+
+        // 3. Registry crate (`/__shardc__/src=serde-1.0.0`).
+        let reg_mapping = make_mapping(reg_dir.clone(), None, None);
+        assert_eq!(
+            host_equivalent_remap_args(
+                &[
+                    "--remap-path-prefix".to_string(),
+                    "/__shardc__/src=serde-1.0.0".to_string(),
+                ],
+                &reg_mapping,
+                &ws_real,
+            ),
+            vec![
+                "--remap-path-prefix".to_string(),
+                format!("{}=serde-1.0.0", reg_dir.display()),
+            ]
+        );
+
+        // 4. Unrelated args (including trailing `--remap-path-prefix`) are ignored cleanly.
+        assert!(
+            host_equivalent_remap_args(
+                &[
+                    "--edition=2021".to_string(),
+                    "--remap-path-prefix".to_string(),
+                ],
+                &reg_mapping,
+                &ws_real,
+            )
+            .is_empty()
+        );
+
+        // 5. Symlinked host root emits both lexical and canonicalized `--remap-path-prefix` pairs.
+        #[cfg(unix)]
+        {
+            let ws_link = tmp.path().join("ws_link");
+            std::os::unix::fs::symlink(&ws_real, &ws_link).unwrap();
+            let sym_mapping = make_mapping(src_dir, Some(ws_link.clone()), None);
+            let canon_ws = std::fs::canonicalize(&ws_link).unwrap();
+            assert_eq!(
+                host_equivalent_remap_args(
+                    &[
+                        "--remap-path-prefix".to_string(),
+                        "/__shardc__/ws=".to_string(),
+                    ],
+                    &sym_mapping,
+                    tmp.path(),
+                ),
+                vec![
+                    "--remap-path-prefix".to_string(),
+                    format!("{}=", ws_link.display()),
+                    "--remap-path-prefix".to_string(),
+                    format!("{}=", canon_ws.display()),
+                ]
+            );
+        }
     }
 }

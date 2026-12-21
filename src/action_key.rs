@@ -1166,9 +1166,9 @@ pub fn args_have_effective_thin_lto_only(args: &[String]) -> bool {
 /// Returns `true` iff `args` effectively disable embedded `.rmeta` inside `.rlib` via
 /// `-Z embed-metadata=no` (or `=false`/`=off`/`=n`, last-flag-wins, stopping at `--`).
 ///
-/// When embedded metadata is disabled, remote `.rmeta` pipelining must be disabled so that a
-/// remote failure + local fallback never pairs a remote pipelined `.rmeta` (with canonical
-/// `/__shardc__/ws` remaps) against a locally-compiled `.rlib` lacking embedded metadata.
+/// Used when validating or classifying `-Z embed-metadata` flags; `.rmeta` pipelining
+/// supports both embedded and `-Z embed-metadata=no` crates by preserving matching
+/// `--remap-path-prefix` flags on local fallback so SVH matches.
 pub fn args_disable_embed_metadata(args: &[String]) -> bool {
     let mut disabled = false;
     let mut i = 0usize;

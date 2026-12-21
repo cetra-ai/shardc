@@ -95,9 +95,9 @@ pub(crate) use crate::client::wrap_common::resolve_local_program;
 use crate::client::remote_exec::{
     DirectManifestEnvCtx, EmittedPipelinedMetadata, FinalizeRemoteOutcome, PipelinedLearnedHints,
     RemoteExecuteOutcome, canonical_manifest_dir_for_ws_rel, connect_coordinator_channel,
-    finalize_remote_normalized_args, handle_pipelined_metadata, portable_canonical_remap_args,
-    record_emitted_rmeta_pairs, try_finalize_remote, try_remote_execute,
-    workspace_relative_subdir,
+    finalize_remote_normalized_args, handle_pipelined_metadata, host_equivalent_remap_args,
+    portable_canonical_remap_args, record_emitted_rmeta_pairs, try_finalize_remote,
+    try_remote_execute, workspace_relative_subdir,
 };
 use crate::client::remote_link::{
     DaemonSysrootRequest, LocalDtltoDecision, SysrootManifestDigests, build_extra_dep_args,
@@ -3953,7 +3953,7 @@ async fn run_wrap_traced(
                 }
             }
 
-            let remap_args = portable_canonical_remap_args(
+            let mut current_remap_args = portable_canonical_remap_args(
                 manifest_dir,
                 classified.input_rs_is_relative,
                 is_workspace_crate,
@@ -3967,7 +3967,7 @@ async fn run_wrap_traced(
                 classified.input_rs_arg_idx,
                 &collected.rel_rs_canonical,
                 ws_rel.as_deref(),
-                &remap_args,
+                &current_remap_args,
                 &extra_dep_args,
                 forced_split_debuginfo,
             );
@@ -4131,6 +4131,11 @@ async fn run_wrap_traced(
                                                 host_build_recipe.as_ref(),
                                                 shadow_taint_record.as_ref(),
                                                 stream_stdio,
+                                                host_equivalent_remap_args(
+                                                    &current_remap_args,
+                                                    &mapping,
+                                                    cwd,
+                                                ),
                                             )
                                         {
                                             pipelined_emitted = Some(emitted);
@@ -4529,6 +4534,11 @@ async fn run_wrap_traced(
                                                 host_build_recipe.as_ref(),
                                                 shadow_taint_record.as_ref(),
                                                 stream_stdio,
+                                                host_equivalent_remap_args(
+                                                    &current_remap_args,
+                                                    &mapping,
+                                                    cwd,
+                                                ),
                                             )
                                         {
                                             pipelined_emitted = Some(emitted);
@@ -4737,7 +4747,7 @@ async fn run_wrap_traced(
                             has_blocked_unforwardable_env =
                                 !updated.blocked_unforwardable_env_keys.is_empty();
                             req.normalized_env = normalized_env.clone();
-                            let remap_args = portable_canonical_remap_args(
+                            current_remap_args = portable_canonical_remap_args(
                                 manifest_dir,
                                 classified.input_rs_is_relative,
                                 is_workspace_crate,
@@ -4751,7 +4761,7 @@ async fn run_wrap_traced(
                                 classified.input_rs_arg_idx,
                                 &collected.rel_rs_canonical,
                                 None,
-                                &remap_args,
+                                &current_remap_args,
                                 &extra_dep_args,
                                 forced_split_debuginfo,
                             );
@@ -4847,7 +4857,7 @@ async fn run_wrap_traced(
                             has_blocked_unforwardable_env =
                                 !updated.blocked_unforwardable_env_keys.is_empty();
                             req.normalized_env = normalized_env.clone();
-                            let remap_args = portable_canonical_remap_args(
+                            current_remap_args = portable_canonical_remap_args(
                                 manifest_dir,
                                 classified.input_rs_is_relative,
                                 is_workspace_crate,
@@ -4861,7 +4871,7 @@ async fn run_wrap_traced(
                                 classified.input_rs_arg_idx,
                                 &collected.rel_rs_canonical,
                                 ws_rel.as_deref(),
-                                &remap_args,
+                                &current_remap_args,
                                 &extra_dep_args,
                                 forced_split_debuginfo,
                             );
@@ -4952,7 +4962,7 @@ async fn run_wrap_traced(
                             has_blocked_unforwardable_env =
                                 !updated.blocked_unforwardable_env_keys.is_empty();
                             req.normalized_env = normalized_env.clone();
-                            let remap_args = portable_canonical_remap_args(
+                            current_remap_args = portable_canonical_remap_args(
                                 manifest_dir,
                                 classified.input_rs_is_relative,
                                 is_workspace_crate,
@@ -4966,7 +4976,7 @@ async fn run_wrap_traced(
                                 classified.input_rs_arg_idx,
                                 &collected.rel_rs_canonical,
                                 None,
-                                &remap_args,
+                                &current_remap_args,
                                 &extra_dep_args,
                                 forced_split_debuginfo,
                             );
@@ -7795,6 +7805,12 @@ async fn run_local_with_dag(
                 if let Some(mut staged_args) =
                     rewrite_args_for_staging_out_dir(base_args, cwd, staging_dir.path())
                 {
+                    if !emitted_pm.local_fallback_remap_args.is_empty() {
+                        staged_args.splice(
+                            0..0,
+                            emitted_pm.local_fallback_remap_args.iter().cloned(),
+                        );
+                    }
                     if let Some(ref ov) = overlay_guard {
                         staged_args = ov.compact_args_for_overlay(
                             kind,
@@ -18417,6 +18433,7 @@ mod tests {
             rel_path: PathBuf::from("libbig.rmeta"),
             digest: rmeta_digest.clone(),
             rewritten_artifact_path: rmeta_emit_path.display().to_string(),
+            local_fallback_remap_args: Vec::new(),
         };
 
         // Put .rlib in output_blobs and .d in staged_output_files (and also verify output_blobs .d).
@@ -18651,6 +18668,7 @@ mod tests {
             rel_path: PathBuf::from("libutil.rmeta"),
             digest: rmeta_digest.clone(),
             rewritten_artifact_path: rmeta_emit_path.display().to_string(),
+            local_fallback_remap_args: Vec::new(),
         };
 
         let mut output_blobs = HashMap::new();
@@ -18979,6 +18997,7 @@ mod tests {
             rel_path: PathBuf::from("liba.rmeta"),
             digest: stale_rmeta_digest.clone(),
             rewritten_artifact_path: emit_root.join("liba.rmeta").display().to_string(),
+            local_fallback_remap_args: Vec::new(),
         };
         let taint = ShadowTaintRecord {
             version: SHADOW_TAINT_RECORD_VERSION,
@@ -19194,6 +19213,7 @@ mod tests {
             rel_path: PathBuf::from("libfoo-abc.rmeta"),
             digest: blake3::hash(sentinel).to_hex().to_string(),
             rewritten_artifact_path: published_rmeta.to_string_lossy().into_owned(),
+            local_fallback_remap_args: Vec::new(),
         };
 
         let mut cfg = Config {
@@ -19444,6 +19464,7 @@ mod tests {
             rel_path: PathBuf::from("libfoo-abc.rmeta"),
             digest: blake3::hash(sentinel).to_hex().to_string(),
             rewritten_artifact_path: published_rmeta.to_string_lossy().into_owned(),
+            local_fallback_remap_args: Vec::new(),
         };
 
         let mut cfg = Config {
@@ -21990,6 +22011,196 @@ exit 0
             0,
             "stderr: {}",
             String::from_utf8_lossy(&out_match.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn staged_fallback_with_embed_metadata_no_and_matching_remap_links_downstream() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let remote_ws = tmp.path().join("remote_ws");
+        let remote_emit = tmp.path().join("remote_emit");
+        let host_ws = tmp.path().join("host_ws");
+        let emit_root = tmp.path().join("emit");
+        fs::create_dir_all(remote_ws.join("pkg/src")).unwrap();
+        fs::create_dir_all(&remote_emit).unwrap();
+        fs::create_dir_all(host_ws.join("pkg/src")).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let lib_src = "pub fn answer() -> i32 { 42 }\n";
+        fs::write(remote_ws.join("pkg/src/lib.rs"), lib_src).unwrap();
+        fs::write(host_ws.join("pkg/src/lib.rs"), lib_src).unwrap();
+
+        // 1. Produce the "remote pipelined" `.rmeta` in `remote_ws` with `--remap-path-prefix=<remote_ws>=`,
+        //    `--emit=dep-info,metadata,link`, and `-Z embed-metadata=no` (matching the local fallback flags).
+        let remote_rmeta = std::process::Command::new("rustc")
+            .current_dir(&remote_ws)
+            .env("RUSTC_BOOTSTRAP", "1")
+            .args([
+                "--remap-path-prefix",
+                &format!("{}=", remote_ws.display()),
+                "--crate-name",
+                "up_pipe",
+                "--crate-type",
+                "lib",
+                "--edition",
+                "2021",
+                "-Z",
+                "embed-metadata=no",
+                "--emit=dep-info,metadata,link",
+                "-C",
+                "extra-filename=-abc",
+                "--error-format=json",
+                "--json=artifacts",
+                "--out-dir",
+                remote_emit.to_str().unwrap(),
+                "pkg/src/lib.rs",
+            ])
+            .output()
+            .expect("rustc must run");
+        assert!(
+            remote_rmeta.status.success(),
+            "remote metadata compile failed: {}",
+            String::from_utf8_lossy(&remote_rmeta.stderr)
+        );
+        let published_rmeta = emit_root.join("libup_pipe-abc.rmeta");
+        fs::copy(remote_emit.join("libup_pipe-abc.rmeta"), &published_rmeta).unwrap();
+        let rmeta_bytes = fs::read(&published_rmeta).unwrap();
+        let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
+
+        // 2. Compute `local_fallback_remap_args` via `host_equivalent_remap_args` for `host_ws`.
+        let mapping = PathMapping {
+            src_root: host_ws.join("pkg"),
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: Some("/__shardc__/ws/pkg".to_string()),
+            canonical_ws_root: Some(host_ws.clone()),
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+        let remote_remap = vec![
+            "--remap-path-prefix".to_string(),
+            "/__shardc__/ws=".to_string(),
+        ];
+        let local_fallback_remap_args =
+            host_equivalent_remap_args(&remote_remap, &mapping, &host_ws);
+        assert!(
+            local_fallback_remap_args
+                .windows(2)
+                .any(|w| w[0] == "--remap-path-prefix"
+                    && w[1] == format!("{}=", host_ws.display())),
+            "expected host_ws remap in {local_fallback_remap_args:?}"
+        );
+
+        let emitted_pm = EmittedPipelinedMetadata {
+            rel_path: PathBuf::from("libup_pipe-abc.rmeta"),
+            digest: rmeta_digest.clone(),
+            rewritten_artifact_path: published_rmeta.to_string_lossy().into_owned(),
+            local_fallback_remap_args,
+        };
+
+        // 3. Run `staged_fallback` local compilation in `host_ws` with `-Z embed-metadata=no`.
+        let mut cfg = Config {
+            data_dir: Some(data_dir),
+            ..Config::default()
+        };
+        cfg.client.disable = false;
+        let dag_store = DagStore::new(cfg.client_dag_dir());
+        let mut client_env = base_test_env();
+        client_env.insert("RUSTC_BOOTSTRAP".to_string(), "1".to_string());
+
+        let args = vec![
+            "--crate-name".to_string(),
+            "up_pipe".to_string(),
+            "--crate-type".to_string(),
+            "lib".to_string(),
+            "--edition".to_string(),
+            "2021".to_string(),
+            "-Z".to_string(),
+            "embed-metadata=no".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "-C".to_string(),
+            "extra-filename=-abc".to_string(),
+            "--error-format=json".to_string(),
+            "--json=artifacts".to_string(),
+            "--out-dir".to_string(),
+            emit_root.to_string_lossy().into_owned(),
+            "pkg/src/lib.rs".to_string(),
+        ];
+
+        let Classification::RemoteEligible(classified) =
+            classify_rustc_args(&args, &host_ws, None, None, None, &[])
+        else {
+            panic!("expected RemoteEligible classification");
+        };
+        let dag_ctx = dag_context_from_classified(&classified);
+
+        let out = run_local_with_dag(
+            &cfg,
+            Path::new("rustc"),
+            &args,
+            &host_ws,
+            &client_env,
+            false,
+            false,
+            &dag_store,
+            Some(&dag_ctx),
+            None,
+            Some(&emitted_pm),
+            true,
+            None,
+            None,
+            Some("staged_fallback_embed_metadata_no_test"),
+            None,
+            None,
+        )
+        .await
+        .expect("run_local_with_dag should succeed");
+        assert_eq!(
+            out.exit_code,
+            0,
+            "staged local fallback failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Remote pipelined `.rmeta` is preserved untouched, local `.rlib` is promoted.
+        assert_eq!(fs::read(&published_rmeta).unwrap(), rmeta_bytes);
+        let rlib_path = emit_root.join("libup_pipe-abc.rlib");
+        assert!(rlib_path.is_file());
+
+        // 4. Downstream crate links against the preserved remote `.rmeta` + local `.rlib`,
+        //    proving matching SVH despite `-Z embed-metadata=no` and different workspace paths.
+        let down_rs = tmp.path().join("down.rs");
+        fs::write(&down_rs, "fn main() { assert_eq!(up_pipe::answer(), 42); }\n").unwrap();
+        let down_out = std::process::Command::new("rustc")
+            .current_dir(tmp.path())
+            .env("RUSTC_BOOTSTRAP", "1")
+            .args([
+                "--crate-name",
+                "down_bin",
+                "--crate-type",
+                "bin",
+                "--edition",
+                "2021",
+                "--extern",
+                &format!("up_pipe={}", published_rmeta.display()),
+                "--extern",
+                &format!("up_pipe={}", rlib_path.display()),
+                "-L",
+                &format!("dependency={}", emit_root.display()),
+                "--out-dir",
+                emit_root.to_str().unwrap(),
+                down_rs.to_str().unwrap(),
+            ])
+            .output()
+            .expect("downstream rustc must run");
+        assert!(
+            down_out.status.success(),
+            "downstream link against pipelined .rmeta + local fallback .rlib failed: {}",
+            String::from_utf8_lossy(&down_out.stderr)
         );
     }
 }
