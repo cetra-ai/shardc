@@ -1071,6 +1071,7 @@ impl DtltoHostBridge for VsockDtltoHostBridge {
                     obj_zstd_inline: Vec::new(),
                     error: hdr.error,
                     from_cache: hdr.from_cache,
+                    transient_obj_presigned_get_url: String::new(),
                 });
                 continue;
             }
@@ -1234,6 +1235,7 @@ impl DtltoHostBridge for VsockDtltoHostBridge {
                 obj_zstd_inline: Vec::new(),
                 error: hdr.error,
                 from_cache: hdr.from_cache,
+                transient_obj_presigned_get_url: String::new(),
             });
         }
 
@@ -3697,6 +3699,7 @@ async fn execute_dtlto_backend_job(task: DtltoBackendJobTask) {
         imports: req.imports.clone(),
         tenant_id: String::new(),
         min_memory_bytes: req.min_memory_bytes,
+        s3_download_plans: Vec::new(),
     };
     let validated_common_args =
         match crate::dtlto_validate::validate_dtlto_backend_task(&proto_task) {
@@ -5888,6 +5891,7 @@ mod tests {
                         cluster_affinity_digest: String::new(),
                     },
                 ],
+                input_sizes: Vec::new(),
             };
 
             let submit_fut = bridge.submit_and_upload_missing(submit.clone(), digest_to_host_file);
@@ -5926,6 +5930,7 @@ mod tests {
                         parent_job_id: "leader-job-1".to_string(),
                         missing_digests: vec![miss_digest.clone()],
                         rejected_reason: String::new(),
+                        s3_upload_plans: Vec::new(),
                     },
                 ))
                 .unwrap();

@@ -46,6 +46,9 @@ pub fn validate_dtlto_id(label: &str, id: &str) -> Result<(), String> {
     if id.is_empty() {
         return Err(format!("{label} must not be empty"));
     }
+    if id == "." || id == ".." {
+        return Err(format!("{label} {id:?} is not allowed"));
+    }
     if id.len() > MAX_DTLTO_ID_BYTES {
         return Err(format!(
             "{label} length ({}) exceeds max ({MAX_DTLTO_ID_BYTES})",
@@ -322,6 +325,43 @@ pub fn validate_dtlto_batch_submit(
         }
     }
 
+    if !submit.input_sizes.is_empty() {
+        if submit.input_sizes.len() != unique_digests.len() {
+            return Err(format!(
+                "DTLTO input_sizes count ({}) must match unique_digests count ({})",
+                submit.input_sizes.len(),
+                unique_digests.len()
+            ));
+        }
+        let mut seen_input_sizes = BTreeSet::new();
+        for entry in &submit.input_sizes {
+            if !is_valid_blake3_hex(&entry.digest) {
+                return Err(format!(
+                    "DTLTO input_sizes contains invalid digest {:?}",
+                    entry.digest
+                ));
+            }
+            if !unique_digests.contains(&entry.digest) {
+                return Err(format!(
+                    "DTLTO input_sizes digest {} is not present in batch jobs",
+                    entry.digest
+                ));
+            }
+            if !seen_input_sizes.insert(entry.digest.as_str()) {
+                return Err(format!(
+                    "DTLTO input_sizes contains duplicate digest {}",
+                    entry.digest
+                ));
+            }
+            if entry.raw_size > MAX_DTLTO_SINGLE_INPUT_BYTES {
+                return Err(format!(
+                    "DTLTO input_sizes digest {} raw_size ({}) exceeds max ({MAX_DTLTO_SINGLE_INPUT_BYTES})",
+                    entry.digest, entry.raw_size
+                ));
+            }
+        }
+    }
+
     Ok(ValidatedDtltoBatch {
         common_backend_args,
         unique_digests: unique_digests.into_iter().collect(),
@@ -342,6 +382,68 @@ pub fn validate_dtlto_backend_task(task: &ThinLtoBackendTask) -> Result<Vec<Stri
         &task.index_bc_digest,
         &task.imports,
     )?;
+    if task.s3_download_plans.len() > MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH {
+        return Err(format!(
+            "DTLTO task s3_download_plans count ({}) exceeds max ({MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH})",
+            task.s3_download_plans.len()
+        ));
+    }
+    for plan in &task.s3_download_plans {
+        validate_dtlto_id("s3_download_plan.item_id", &plan.item_id)?;
+        if !plan.presigned_get_url.starts_with("http://")
+            && !plan.presigned_get_url.starts_with("https://")
+        {
+            return Err(format!(
+                "DTLTO s3_download_plan {} has invalid presigned_get_url scheme",
+                plan.item_id
+            ));
+        }
+        if plan.is_pack {
+            if !is_valid_blake3_hex(&plan.pack_manifest_digest) {
+                return Err(format!(
+                    "DTLTO pack s3_download_plan {} has invalid pack_manifest_digest",
+                    plan.item_id
+                ));
+            }
+            if !plan.member_digests.is_empty() {
+                return Err(format!(
+                    "DTLTO pack s3_download_plan {} must leave member_digests empty",
+                    plan.item_id
+                ));
+            }
+            if plan.raw_size != 0 {
+                return Err(format!(
+                    "DTLTO pack s3_download_plan {} must have raw_size == 0",
+                    plan.item_id
+                ));
+            }
+        } else {
+            if plan.member_digests.len() != 1 {
+                return Err(format!(
+                    "DTLTO standalone s3_download_plan {} must have exactly 1 member_digest",
+                    plan.item_id
+                ));
+            }
+            if !is_valid_blake3_hex(&plan.member_digests[0]) {
+                return Err(format!(
+                    "DTLTO standalone s3_download_plan {} has invalid member_digest",
+                    plan.item_id
+                ));
+            }
+            if !plan.pack_manifest_digest.is_empty() {
+                return Err(format!(
+                    "DTLTO standalone s3_download_plan {} must have empty pack_manifest_digest",
+                    plan.item_id
+                ));
+            }
+            if plan.raw_size > MAX_DTLTO_SINGLE_INPUT_BYTES {
+                return Err(format!(
+                    "DTLTO standalone s3_download_plan {} raw_size ({}) exceeds max ({MAX_DTLTO_SINGLE_INPUT_BYTES})",
+                    plan.item_id, plan.raw_size
+                ));
+            }
+        }
+    }
     Ok(common_backend_args)
 }
 
@@ -531,6 +633,7 @@ mod tests {
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
             common_backend_args: vec!["-O2".to_string()],
             jobs: vec![sample_job(0, 'c'), sample_job(1, 'c')],
+            input_sizes: Vec::new(),
         };
 
         // Valid batch with deduplicated unique_digests
@@ -606,6 +709,7 @@ mod tests {
             imports: vec![],
             tenant_id: "legacy".to_string(),
             min_memory_bytes: 0,
+            s3_download_plans: Vec::new(),
         };
         assert!(validate_dtlto_backend_task(&task).is_ok());
     }
@@ -763,6 +867,7 @@ mod tests {
                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 common_backend_args: vec!["-O2".to_string()],
                 jobs: vec![job],
+                input_sizes: Vec::new(),
             }
         };
 
@@ -840,5 +945,208 @@ mod tests {
         )
         .unwrap();
         assert_eq!(k_base, k_hinted);
+    }
+
+    #[test]
+    fn validates_exact_input_sizes_and_s3_download_plans() {
+        use crate::proto::{DtltoInputSize, DtltoS3DownloadPlan};
+
+        assert!(validate_dtlto_id("batch_id", ".").is_err());
+        assert!(validate_dtlto_id("batch_id", "..").is_err());
+
+        let make_submit = |input_sizes: Vec<DtltoInputSize>| ThinLtoBatchSubmit {
+            batch_id: "batch-s3".to_string(),
+            parent_job_id: "job-s3".to_string(),
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            common_backend_args: vec!["-O2".to_string()],
+            jobs: vec![sample_job(0, 'c')],
+            input_sizes,
+        };
+
+        // Exact 1-to-1 coverage passes.
+        assert!(
+            validate_dtlto_batch_submit(&make_submit(vec![
+                DtltoInputSize {
+                    digest: digest('a'),
+                    raw_size: 100,
+                },
+                DtltoInputSize {
+                    digest: digest('b'),
+                    raw_size: 200,
+                },
+                DtltoInputSize {
+                    digest: digest('c'),
+                    raw_size: 300,
+                },
+            ]))
+            .is_ok()
+        );
+
+        // Missing entry rejected.
+        assert!(
+            validate_dtlto_batch_submit(&make_submit(vec![
+                DtltoInputSize {
+                    digest: digest('a'),
+                    raw_size: 100,
+                },
+                DtltoInputSize {
+                    digest: digest('b'),
+                    raw_size: 200,
+                },
+            ]))
+            .is_err()
+        );
+
+        // Duplicate entry rejected.
+        assert!(
+            validate_dtlto_batch_submit(&make_submit(vec![
+                DtltoInputSize {
+                    digest: digest('a'),
+                    raw_size: 100,
+                },
+                DtltoInputSize {
+                    digest: digest('a'),
+                    raw_size: 100,
+                },
+                DtltoInputSize {
+                    digest: digest('b'),
+                    raw_size: 200,
+                },
+            ]))
+            .is_err()
+        );
+
+        // Extra unknown digest rejected.
+        assert!(
+            validate_dtlto_batch_submit(&make_submit(vec![
+                DtltoInputSize {
+                    digest: digest('a'),
+                    raw_size: 100,
+                },
+                DtltoInputSize {
+                    digest: digest('b'),
+                    raw_size: 200,
+                },
+                DtltoInputSize {
+                    digest: digest('d'),
+                    raw_size: 300,
+                },
+            ]))
+            .is_err()
+        );
+
+        // Oversize raw_size rejected.
+        assert!(
+            validate_dtlto_batch_submit(&make_submit(vec![
+                DtltoInputSize {
+                    digest: digest('a'),
+                    raw_size: MAX_DTLTO_SINGLE_INPUT_BYTES + 1,
+                },
+                DtltoInputSize {
+                    digest: digest('b'),
+                    raw_size: 200,
+                },
+                DtltoInputSize {
+                    digest: digest('c'),
+                    raw_size: 300,
+                },
+            ]))
+            .is_err()
+        );
+
+        let make_task = |s3_download_plans: Vec<DtltoS3DownloadPlan>| ThinLtoBackendTask {
+            task_id: "task-1".to_string(),
+            batch_id: "batch-s3".to_string(),
+            parent_job_id: "job-s3".to_string(),
+            job_index: 0,
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            common_backend_args: vec!["-O2".to_string()],
+            primary_bc_name: "mod0.bc".to_string(),
+            primary_bc_digest: digest('a'),
+            index_bc_name: "mod0.thinlto.bc".to_string(),
+            index_bc_digest: digest('b'),
+            imports: vec![],
+            tenant_id: "acme".to_string(),
+            min_memory_bytes: 0,
+            s3_download_plans,
+        };
+
+        // Valid pack + standalone plans pass.
+        assert!(
+            validate_dtlto_backend_task(&make_task(vec![
+                DtltoS3DownloadPlan {
+                    item_id: "p0".to_string(),
+                    is_pack: true,
+                    member_digests: Vec::new(),
+                    presigned_get_url: "https://s3.example/p0".to_string(),
+                    expires_at_unix_secs: 1000,
+                    raw_size: 0,
+                    pack_manifest_digest: digest('e'),
+                },
+                DtltoS3DownloadPlan {
+                    item_id: digest('a'),
+                    is_pack: false,
+                    member_digests: vec![digest('a')],
+                    presigned_get_url: "http://127.0.0.1:9000/a".to_string(),
+                    expires_at_unix_secs: 1000,
+                    raw_size: 2 * 1024 * 1024,
+                    pack_manifest_digest: String::new(),
+                },
+            ]))
+            .is_ok()
+        );
+
+        // Invalid pack (non-empty member_digests, non-zero raw_size, bad manifest, bad scheme) rejected.
+        assert!(
+            validate_dtlto_backend_task(&make_task(vec![DtltoS3DownloadPlan {
+                item_id: "p0".to_string(),
+                is_pack: true,
+                member_digests: vec![digest('a')],
+                presigned_get_url: "https://s3.example/p0".to_string(),
+                expires_at_unix_secs: 1000,
+                raw_size: 0,
+                pack_manifest_digest: digest('e'),
+            }]))
+            .is_err()
+        );
+        assert!(
+            validate_dtlto_backend_task(&make_task(vec![DtltoS3DownloadPlan {
+                item_id: "p0".to_string(),
+                is_pack: true,
+                member_digests: Vec::new(),
+                presigned_get_url: "https://s3.example/p0".to_string(),
+                expires_at_unix_secs: 1000,
+                raw_size: 123,
+                pack_manifest_digest: digest('e'),
+            }]))
+            .is_err()
+        );
+        assert!(
+            validate_dtlto_backend_task(&make_task(vec![DtltoS3DownloadPlan {
+                item_id: "p0".to_string(),
+                is_pack: true,
+                member_digests: Vec::new(),
+                presigned_get_url: "ftp://s3.example/p0".to_string(),
+                expires_at_unix_secs: 1000,
+                raw_size: 0,
+                pack_manifest_digest: digest('e'),
+            }]))
+            .is_err()
+        );
+        // Invalid standalone (non-empty pack_manifest_digest, wrong member count) rejected.
+        assert!(
+            validate_dtlto_backend_task(&make_task(vec![DtltoS3DownloadPlan {
+                item_id: digest('a'),
+                is_pack: false,
+                member_digests: vec![digest('a')],
+                presigned_get_url: "https://s3.example/a".to_string(),
+                expires_at_unix_secs: 1000,
+                raw_size: 2048,
+                pack_manifest_digest: digest('e'),
+            }]))
+            .is_err()
+        );
     }
 }

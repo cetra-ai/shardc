@@ -29,7 +29,8 @@ use shardc::proto::worker_service_client::WorkerServiceClient;
 use shardc::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use shardc::proto::{
     ActionResult, BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
-    BlobChunk, ClusterStatus, ConfirmPresignedUploadsRequest, ConfirmPresignedUploadsResponse,
+    BlobChunk, ClusterStatus, ConfirmDtltoOutputUploadRequest, ConfirmDtltoOutputUploadResponse,
+    ConfirmPresignedUploadsRequest, ConfirmPresignedUploadsResponse,
     CoordinatorToWorker, DownloadBlobRequest, DtltoLeaderParkAck,
     DtltoLeaderParkRequest, DtltoLeaderResumeGrant, DtltoLeaderResumeRequest, DtltoTransientChunk,
     DtltoTransientUploadResponse, ExecuteCRequest, ExecuteCResponse, ExecuteEvent, ExecuteRequest,
@@ -40,6 +41,7 @@ use shardc::proto::{
     MAX_GRPC_MESSAGE_BYTES, PROTOCOL_VERSION, PrepareActionRequest, PrepareActionResponse,
     PutCObjectResultRequest, PutCObjectResultResponse, ReleaseSessionLeaseRequest,
     ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
+    RequestDtltoOutputUploadUrlRequest, RequestDtltoOutputUploadUrlResponse,
     RequestPresignedUploadUrlsRequest, RequestPresignedUploadUrlsResponse, ThinLtoBackendDone,
     ThinLtoBackendTask, ThinLtoBatchCancel, ThinLtoBatchInputsReady, ThinLtoBatchSubmit,
     ThinLtoJobResult, ThinLtoRequestBlobs, UploadBlobLiveAck, UploadBlobResponse,
@@ -1031,6 +1033,36 @@ impl DtltoService for ProxyDtltoService {
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         client.upload_transient_blobs(out).await
+    }
+
+    async fn request_dtlto_output_upload_url(
+        &self,
+        request: Request<RequestDtltoOutputUploadUrlRequest>,
+    ) -> Result<Response<RequestDtltoOutputUploadUrlResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.request_dtlto_output_upload_url(out).await
+    }
+
+    async fn confirm_dtlto_output_upload(
+        &self,
+        request: Request<ConfirmDtltoOutputUploadRequest>,
+    ) -> Result<Response<ConfirmDtltoOutputUploadResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.confirm_dtlto_output_upload(out).await
     }
 }
 

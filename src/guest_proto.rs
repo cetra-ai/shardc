@@ -2180,6 +2180,7 @@ mod tests {
                         parent_job_id: "job-dtlto".to_string(),
                         missing_digests: vec!["a".repeat(64)],
                         rejected_reason: String::new(),
+                        s3_upload_plans: Vec::new(),
                     },
                 )),
             },

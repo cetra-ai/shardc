@@ -148,6 +148,58 @@ pub fn s3_object_key(prefix: &str, digest: &str) -> anyhow::Result<String> {
     }
 }
 
+fn validate_dtlto_s3_segment(label: &str, seg: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(!seg.is_empty(), "dtlto S3 {label} segment must not be empty");
+    anyhow::ensure!(
+        seg.len() <= 128,
+        "dtlto S3 {label} segment length ({}) exceeds max (128)",
+        seg.len()
+    );
+    anyhow::ensure!(
+        seg != "." && seg != "..",
+        "dtlto S3 {label} segment {seg:?} is not allowed"
+    );
+    anyhow::ensure!(
+        seg.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+        "dtlto S3 {label} segment {seg:?} contains disallowed characters"
+    );
+    Ok(())
+}
+
+/// Builds `{norm_prefix}/dtlto-transient/{ns_seg}/{batch_id}/{kind}/{item_name}` (or
+/// `dtlto-transient/...` when `prefix` is empty), strictly disjoint from `{norm_prefix}/blobs/...`.
+/// Maps empty legacy `namespace` to `"__legacy__"`. Validates every segment is non-empty,
+/// length <= 128, not `"."` or `".."`, and contains only ASCII `[A-Za-z0-9._-]`.
+pub fn dtlto_transient_s3_key(
+    prefix: &str,
+    namespace: &str,
+    batch_id: &str,
+    kind: &str,
+    item_name: &str,
+) -> anyhow::Result<String> {
+    let ns_seg = if namespace.is_empty() {
+        "__legacy__"
+    } else {
+        namespace
+    };
+    validate_dtlto_s3_segment("namespace", ns_seg)?;
+    validate_dtlto_s3_segment("batch_id", batch_id)?;
+    validate_dtlto_s3_segment("kind", kind)?;
+    validate_dtlto_s3_segment("item_name", item_name)?;
+
+    let norm_prefix = prefix.trim_matches('/');
+    if norm_prefix.is_empty() {
+        Ok(format!(
+            "dtlto-transient/{ns_seg}/{batch_id}/{kind}/{item_name}"
+        ))
+    } else {
+        Ok(format!(
+            "{norm_prefix}/dtlto-transient/{ns_seg}/{batch_id}/{kind}/{item_name}"
+        ))
+    }
+}
+
 /// Converts a Unix timestamp to `(amz_date: "YYYYMMDDTHHMMSSZ", date_stamp: "YYYYMMDD")` in UTC
 /// using Howard Hinnant's `civil_from_days` algorithm.
 pub fn format_sigv4_timestamps(unix_secs: u64) -> (String, String) {
@@ -484,6 +536,10 @@ impl S3CasStore {
         }))
     }
 
+    pub fn prefix(&self) -> &str {
+        &self.config.prefix
+    }
+
     pub fn tier_threshold_bytes(&self) -> u64 {
         self.config.tier_threshold_bytes
     }
@@ -578,21 +634,37 @@ impl S3CasStore {
 
     pub fn presign_get(&self, digest: &str) -> anyhow::Result<PresignedUrl> {
         let key = s3_object_key(&self.config.prefix, digest)?;
+        self.presign_get_key(&key)
+    }
+
+    pub fn presign_put(&self, digest: &str) -> anyhow::Result<PresignedUrl> {
+        let key = s3_object_key(&self.config.prefix, digest)?;
+        self.presign_put_key(&key)
+    }
+
+    pub fn presign_get_key(&self, key: &str) -> anyhow::Result<PresignedUrl> {
+        anyhow::ensure!(
+            !key.trim_matches('/').is_empty(),
+            "S3 object key must not be empty"
+        );
         presign_s3_url(
             &self.config,
             "GET",
-            &key,
+            key,
             self.config.presign_ttl_secs,
             current_unix_secs(),
         )
     }
 
-    pub fn presign_put(&self, digest: &str) -> anyhow::Result<PresignedUrl> {
-        let key = s3_object_key(&self.config.prefix, digest)?;
+    pub fn presign_put_key(&self, key: &str) -> anyhow::Result<PresignedUrl> {
+        anyhow::ensure!(
+            !key.trim_matches('/').is_empty(),
+            "S3 object key must not be empty"
+        );
         presign_s3_url(
             &self.config,
             "PUT",
-            &key,
+            key,
             self.config.presign_ttl_secs,
             current_unix_secs(),
         )
@@ -600,10 +672,18 @@ impl S3CasStore {
 
     pub async fn head_object(&self, digest: &str) -> anyhow::Result<Option<u64>> {
         let key = s3_object_key(&self.config.prefix, digest)?;
+        self.head_key(&key).await
+    }
+
+    pub async fn head_key(&self, key: &str) -> anyhow::Result<Option<u64>> {
+        anyhow::ensure!(
+            !key.trim_matches('/').is_empty(),
+            "S3 object key must not be empty"
+        );
         let (url, headers) = sign_s3_headers(
             &self.config,
             "HEAD",
-            &key,
+            key,
             EMPTY_SHA256,
             current_unix_secs(),
         )?;
@@ -744,10 +824,20 @@ impl S3CasStore {
 
     pub async fn delete_object(&self, digest: &str) -> anyhow::Result<()> {
         let key = s3_object_key(&self.config.prefix, digest)?;
+        self.delete_key(&key).await?;
+        self.remove_digest(digest)?;
+        Ok(())
+    }
+
+    pub async fn delete_key(&self, key: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !key.trim_matches('/').is_empty(),
+            "S3 object key must not be empty"
+        );
         let (url, headers) = sign_s3_headers(
             &self.config,
             "DELETE",
-            &key,
+            key,
             EMPTY_SHA256,
             current_unix_secs(),
         )?;
@@ -766,7 +856,6 @@ impl S3CasStore {
             "S3 DELETE {url} failed with status {}",
             resp.status()
         );
-        self.remove_digest(digest)?;
         Ok(())
     }
 }
@@ -1167,5 +1256,55 @@ mod tests {
         assert_eq!(reloaded.stats(), (0, 0));
 
         srv_handle.abort();
+    }
+
+    #[test]
+    fn dtlto_transient_key_is_disjoint_from_blobs_and_rejects_traversal() {
+        let k_legacy = dtlto_transient_s3_key("", "", "batch-1", "pack", "p0.dtpack.zst").unwrap();
+        assert_eq!(k_legacy, "dtlto-transient/__legacy__/batch-1/pack/p0.dtpack.zst");
+        assert!(!k_legacy.starts_with("blobs/"));
+
+        let k_prefixed =
+            dtlto_transient_s3_key("/cas//", "acme_1", "batch-2", "out", "0-task_1.zst").unwrap();
+        assert_eq!(
+            k_prefixed,
+            "cas/dtlto-transient/acme_1/batch-2/out/0-task_1.zst"
+        );
+        assert!(!k_prefixed.starts_with("cas/blobs/"));
+        assert!(!k_prefixed.contains("//"));
+
+        let digest = blake3::hash(b"x").to_hex().to_string();
+        assert_ne!(k_prefixed, s3_object_key("/cas//", &digest).unwrap());
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a b",
+            "a\0b",
+            &"x".repeat(129),
+        ] {
+            assert!(
+                dtlto_transient_s3_key("cas", "acme", bad, "pack", "p0.dtpack.zst").is_err(),
+                "expected rejection for batch_id {bad:?}"
+            );
+            if !bad.is_empty() {
+                assert!(
+                    dtlto_transient_s3_key("cas", bad, "batch-1", "pack", "p0.dtpack.zst").is_err(),
+                    "expected rejection for namespace {bad:?}"
+                );
+            }
+            assert!(
+                dtlto_transient_s3_key("cas", "acme", "batch-1", bad, "p0.dtpack.zst").is_err(),
+                "expected rejection for kind {bad:?}"
+            );
+            assert!(
+                dtlto_transient_s3_key("cas", "acme", "batch-1", "pack", bad).is_err(),
+                "expected rejection for item_name {bad:?}"
+            );
+        }
     }
 }

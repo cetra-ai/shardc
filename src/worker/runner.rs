@@ -7369,6 +7369,7 @@ async fn send_thin_lto_backend_done_err(
                     duration_ms: start.elapsed().as_millis() as u64,
                     oom_killed,
                     oom_limit_bytes,
+                    obj_is_transient_s3: false,
                 },
             )),
         })
@@ -7865,6 +7866,7 @@ async fn run_dtlto_backend_task(
                     duration_ms: start.elapsed().as_millis() as u64,
                     oom_killed: false,
                     oom_limit_bytes: 0,
+                    obj_is_transient_s3: false,
                 },
             )),
         })
@@ -19235,6 +19237,7 @@ mod tests {
             imports: Vec::new(),
             tenant_id: String::new(),
             min_memory_bytes: 0,
+            s3_download_plans: Vec::new(),
         };
 
         // 1. Disallowed backend flag (-Xclang) fails closed with ok = false.

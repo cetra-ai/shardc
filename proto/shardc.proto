@@ -930,6 +930,33 @@ message ThinLtoJobSpec {
   string cluster_affinity_digest = 8;
 }
 
+message DtltoInputSize {
+  string digest = 1;
+  uint64 raw_size = 2;
+}
+
+message DtltoS3UploadPlan {
+  string item_id = 1;                // "p0", "p1", ... for packs; "<digest>" for standalone >= 1 MiB blob
+  bool is_pack = 2;
+  repeated string member_digests = 3; // exact ordered member digests (len 1 if !is_pack)
+  string presigned_put_url = 4;
+  uint64 expires_at_unix_secs = 5;
+}
+
+message DtltoS3DownloadPlan {
+  string item_id = 1;
+  bool is_pack = 2;
+  // For !is_pack: single digest ([digest]). For is_pack: empty (verified via pack_manifest_digest
+  // to avoid cloning ~160 member digests onto every ThinLtoBackendTask!).
+  repeated string member_digests = 3;
+  string presigned_get_url = 4;
+  uint64 expires_at_unix_secs = 5;
+  // For !is_pack: exact raw size of the single blob (0 for packs).
+  uint64 raw_size = 6;
+  // For is_pack: 64-hex BLAKE3 digest of ordered pack member list (empty for !is_pack).
+  string pack_manifest_digest = 7;
+}
+
 message ThinLtoBatchSubmit {
   string batch_id = 1;
   string parent_job_id = 2;
@@ -938,6 +965,7 @@ message ThinLtoBatchSubmit {
   // Validated backend flags only (NO compiler binary, NO -c, NO input/index/output paths).
   repeated string common_backend_args = 5;
   repeated ThinLtoJobSpec jobs = 6;
+  repeated DtltoInputSize input_sizes = 7;
 }
 
 message ThinLtoRequestBlobs {
@@ -948,6 +976,7 @@ message ThinLtoRequestBlobs {
   repeated string missing_digests = 3;
   // Non-empty iff Coordinator rejected the batch (fail-closed -> leader whole-link fallback).
   string rejected_reason = 4;
+  repeated DtltoS3UploadPlan s3_upload_plans = 5;
 }
 
 message ThinLtoBatchInputsReady {
@@ -976,6 +1005,7 @@ message ThinLtoBackendTask {
   repeated ThinLtoImportInput imports = 12;
   string tenant_id = 13;
   uint64 min_memory_bytes = 14;
+  repeated DtltoS3DownloadPlan s3_download_plans = 15;
 }
 
 message ThinLtoBackendDone {
@@ -991,6 +1021,7 @@ message ThinLtoBackendDone {
   uint64 duration_ms = 10;
   bool oom_killed = 11;
   uint64 oom_limit_bytes = 12;
+  bool obj_is_transient_s3 = 13;
 }
 
 message ThinLtoJobResult {
@@ -1003,6 +1034,7 @@ message ThinLtoJobResult {
   bytes obj_zstd_inline = 7;
   string error = 8;
   bool from_cache = 9;
+  string transient_obj_presigned_get_url = 10;
 }
 
 message DtltoLeaderParkRequest {
@@ -1040,8 +1072,41 @@ message DtltoTransientUploadResponse {
   uint64 bytes_uploaded = 2;
 }
 
+message RequestDtltoOutputUploadUrlRequest {
+  string batch_id = 1;
+  string parent_job_id = 2;
+  uint32 job_index = 3;
+  string obj_digest = 4;
+  uint64 obj_raw_size = 5;
+  string task_id = 6;
+}
+
+message RequestDtltoOutputUploadUrlResponse {
+  bool already_present = 1;
+  bool is_transient_fallback = 2;
+  string presigned_put_url = 3;
+  uint64 expires_at_unix_secs = 4;
+}
+
+message ConfirmDtltoOutputUploadRequest {
+  string batch_id = 1;
+  string parent_job_id = 2;
+  uint32 job_index = 3;
+  string obj_digest = 4;
+  uint64 obj_raw_size = 5;
+  bool is_transient_fallback = 6;
+  string task_id = 7;
+}
+
+message ConfirmDtltoOutputUploadResponse {
+  bool confirmed = 1;
+  string error = 2;
+}
+
 service DtltoService {
   rpc UploadTransientBlobs(stream DtltoTransientChunk) returns (DtltoTransientUploadResponse);
+  rpc RequestDtltoOutputUploadUrl(RequestDtltoOutputUploadUrlRequest) returns (RequestDtltoOutputUploadUrlResponse);
+  rpc ConfirmDtltoOutputUpload(ConfirmDtltoOutputUploadRequest) returns (ConfirmDtltoOutputUploadResponse);
 }
 
 // --- Identity & Admin Services (M9a-1) ---

@@ -881,6 +881,7 @@ async fn m2a2_end_to_end_two_phase_dtlto_compiles_real_thinlto_objects_across_pe
                             cluster_affinity_digest: String::new(),
                         },
                     ],
+                    input_sizes: Vec::new(),
                 },
             )),
         })
@@ -1058,6 +1059,7 @@ async fn m2a2_end_to_end_two_phase_dtlto_compiles_real_thinlto_objects_across_pe
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
                     }],
+                    input_sizes: Vec::new(),
                 },
             )),
         })
@@ -1303,6 +1305,7 @@ async fn m2a2_zero_slot_parking_avoids_deadlock_with_cap_one_and_oom_retries_on_
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
                     }],
+                    input_sizes: Vec::new(),
                 },
             )),
         })
@@ -1642,6 +1645,7 @@ async fn m2a2_transient_cap_and_tenant_isolation_fail_closed() {
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
                     }],
+                    input_sizes: Vec::new(),
                 },
             )),
         })
@@ -1705,6 +1709,7 @@ async fn m2a2_transient_cap_and_tenant_isolation_fail_closed() {
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
                     }],
+                    input_sizes: Vec::new(),
                 },
             )),
         })
@@ -1769,6 +1774,7 @@ async fn m2a2_transient_cap_and_tenant_isolation_fail_closed() {
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
                     }],
+                    input_sizes: Vec::new(),
                 },
             )),
         })
@@ -1922,5 +1928,6 @@ fn proto_done_ok(
         duration_ms: 5,
         oom_killed: false,
         oom_limit_bytes: 0,
+        obj_is_transient_s3: false,
     })
 }

@@ -1913,6 +1913,7 @@ impl GuestDataClient {
                                     parent_job_id: job_id.clone(),
                                     missing_digests: Vec::new(),
                                     rejected_reason: mismatch_reason,
+                                    s3_upload_plans: Vec::new(),
                                 }
                             } else {
                                 if r.rejected_reason.is_empty() {
@@ -1943,12 +1944,14 @@ impl GuestDataClient {
                             parent_job_id: job_id.clone(),
                             missing_digests: Vec::new(),
                             rejected_reason: cap_error_reason(&reason),
+                            s3_upload_plans: Vec::new(),
                         },
                         Err(_) => crate::proto::ThinLtoRequestBlobs {
                             batch_id: expected_batch_id,
                             parent_job_id: job_id.clone(),
                             missing_digests: Vec::new(),
                             rejected_reason: "host DTLTO batch submit task panicked".to_string(),
+                            s3_upload_plans: Vec::new(),
                         },
                     };
                     send_data_request_nonblocking(
@@ -1989,6 +1992,7 @@ impl GuestDataClient {
                                             rejected_reason: cap_error_reason(
                                                 "host DTLTO phase2 task panicked",
                                             ),
+                                            s3_upload_plans: Vec::new(),
                                         },
                                     ),
                                 );
@@ -2436,6 +2440,7 @@ impl GuestDataClient {
                                         parent_job_id: job_id.clone(),
                                         missing_digests: Vec::new(),
                                         rejected_reason: cap_error_reason(&reason),
+                                        s3_upload_plans: Vec::new(),
                                     },
                                 ),
                             );
@@ -2449,6 +2454,7 @@ impl GuestDataClient {
                                         parent_job_id: job_id.clone(),
                                         missing_digests: Vec::new(),
                                         rejected_reason: "host cancelled rustc job".to_string(),
+                                        s3_upload_plans: Vec::new(),
                                     },
                                 ),
                             );
@@ -2789,6 +2795,7 @@ impl GuestDataClient {
                                             parent_job_id: jid,
                                             missing_digests: Vec::new(),
                                             rejected_reason: cap_error_reason(&err),
+                                            s3_upload_plans: Vec::new(),
                                         },
                                     )),
                                 })
@@ -2829,6 +2836,7 @@ impl GuestDataClient {
                                             parent_job_id: jid,
                                             missing_digests: Vec::new(),
                                             rejected_reason: cap_error_reason(&err),
+                                            s3_upload_plans: Vec::new(),
                                         },
                                     )),
                                 })

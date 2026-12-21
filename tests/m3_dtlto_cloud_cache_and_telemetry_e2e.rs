@@ -412,6 +412,7 @@ fn proto_done_ok(
         duration_ms: 5,
         oom_killed: false,
         oom_limit_bytes: 0,
+        obj_is_transient_s3: false,
     })
 }
 
@@ -627,6 +628,7 @@ async fn m3_cloud_thinlto_cache_cold_miss_then_full_hit_zero_upload_and_pr_edit_
                     target_triple: target_triple.to_string(),
                     common_backend_args: common_args.clone(),
                     jobs: vec![spec_a_v1.clone(), spec_b.clone()],
+                    input_sizes: Vec::new(),
                 },
             )),
         })
@@ -724,6 +726,7 @@ async fn m3_cloud_thinlto_cache_cold_miss_then_full_hit_zero_upload_and_pr_edit_
                     target_triple: target_triple.to_string(),
                     common_backend_args: common_args.clone(),
                     jobs: vec![spec_a_v1.clone(), spec_b.clone()],
+                    input_sizes: Vec::new(),
                 },
             )),
         })
@@ -829,6 +832,7 @@ async fn m3_cloud_thinlto_cache_cold_miss_then_full_hit_zero_upload_and_pr_edit_
                     target_triple: target_triple.to_string(),
                     common_backend_args: common_args,
                     jobs: vec![spec_a_v2, spec_b],
+                    input_sizes: Vec::new(),
                 },
             )),
         })
@@ -1069,6 +1073,7 @@ async fn m3_tenant_isolation_quota_isolation_and_purge_tenant_cache() {
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
                         }],
+                        input_sizes: Vec::new(),
                     },
                 )),
             })
@@ -1387,6 +1392,7 @@ async fn m3_stale_evicted_row_self_heals_as_miss() {
                     target_triple: target_triple.to_string(),
                     common_backend_args: vec!["-O2".to_string()],
                     jobs: vec![spec.clone()],
+                    input_sizes: Vec::new(),
                 },
             )),
         })
@@ -1460,6 +1466,7 @@ async fn m3_stale_evicted_row_self_heals_as_miss() {
                     target_triple: target_triple.to_string(),
                     common_backend_args: vec!["-O2".to_string()],
                     jobs: vec![spec.clone()],
+                    input_sizes: Vec::new(),
                 },
             )),
         })
@@ -1531,6 +1538,7 @@ async fn m3_stale_evicted_row_self_heals_as_miss() {
                     target_triple: target_triple.to_string(),
                     common_backend_args: vec!["-O2".to_string()],
                     jobs: vec![spec],
+                    input_sizes: Vec::new(),
                 },
             )),
         })

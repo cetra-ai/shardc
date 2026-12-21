@@ -5493,6 +5493,7 @@ impl CoordinatorState {
                     parent_job_id: submit.parent_job_id.clone(),
                     missing_digests: Vec::new(),
                     rejected_reason: reason,
+                    s3_upload_plans: Vec::new(),
                 },
                 Vec::new(),
             )
@@ -5633,6 +5634,7 @@ impl CoordinatorState {
                                 obj_zstd_inline: Vec::new(),
                                 error: String::new(),
                                 from_cache: true,
+                                transient_obj_presigned_get_url: String::new(),
                             });
                             continue;
                         }
@@ -5817,6 +5819,7 @@ impl CoordinatorState {
                 parent_job_id: submit.parent_job_id,
                 missing_digests,
                 rejected_reason: String::new(),
+                s3_upload_plans: Vec::new(),
             },
             hit_results,
         )
@@ -6409,6 +6412,7 @@ impl CoordinatorState {
                                 obj_zstd_inline: done.obj_zstd_inline,
                                 error: String::new(),
                                 from_cache: false,
+                                transient_obj_presigned_get_url: String::new(),
                             },
                         )),
                     };
@@ -6457,6 +6461,7 @@ impl CoordinatorState {
                                 obj_zstd_inline: Vec::new(),
                                 error: failure_reason,
                                 from_cache: false,
+                                transient_obj_presigned_get_url: String::new(),
                             },
                         )),
                     };
@@ -6526,6 +6531,7 @@ impl CoordinatorState {
                                 obj_zstd_inline: Vec::new(),
                                 error: "no compatible DTLTO peer worker".to_string(),
                                 from_cache: false,
+                                transient_obj_presigned_get_url: String::new(),
                             },
                         )),
                     };
@@ -6755,6 +6761,7 @@ impl CoordinatorState {
                             imports: task.job_spec.imports.clone(),
                             tenant_id: batch.namespace.clone(),
                             min_memory_bytes: task_min_memory,
+                            s3_download_plans: Vec::new(),
                         },
                     )),
                 };
@@ -10378,6 +10385,7 @@ fn drain_worker_orphans_locked(
                                     obj_zstd_inline: Vec::new(),
                                     error: "peer worker disconnected".to_string(),
                                     from_cache: false,
+                                    transient_obj_presigned_get_url: String::new(),
                                 },
                             )),
                         };
@@ -24024,6 +24032,7 @@ mod tests {
                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 common_backend_args: vec!["-O2".to_string()],
                 jobs: jobs10,
+                input_sizes: Vec::new(),
             },
         );
         assert!(req_blobs.rejected_reason.is_empty());
@@ -24354,6 +24363,7 @@ mod tests {
                         cluster_affinity_digest: String::new(),
                     },
                 ],
+                input_sizes: Vec::new(),
             },
         );
         assert!(req2.rejected_reason.is_empty());
@@ -24388,6 +24398,7 @@ mod tests {
                     primary_bc_raw_size: 0,
                     cluster_affinity_digest: String::new(),
                 }],
+                input_sizes: Vec::new(),
             },
         );
         assert!(req_beta.rejected_reason.is_empty());
@@ -24685,6 +24696,7 @@ mod tests {
                         cluster_affinity_digest: String::new(),
                     },
                 ],
+                input_sizes: Vec::new(),
             },
         );
         assert!(sub.rejected_reason.is_empty());
@@ -25004,6 +25016,7 @@ mod tests {
                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 common_backend_args: vec!["-O2".to_string()],
                 jobs: vec![spec0.clone()],
+                input_sizes: Vec::new(),
             },
         );
         assert!(req1.rejected_reason.is_empty());
@@ -25057,6 +25070,7 @@ mod tests {
                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 common_backend_args: vec!["-O2".to_string()],
                 jobs: vec![spec0.clone()],
+                input_sizes: Vec::new(),
             },
         );
         assert!(req2.rejected_reason.is_empty());
@@ -25095,6 +25109,7 @@ mod tests {
                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 common_backend_args: vec!["-O2".to_string()],
                 jobs: vec![spec0.clone()],
+                input_sizes: Vec::new(),
             },
         );
         assert!(req_b.rejected_reason.is_empty());
@@ -25114,6 +25129,7 @@ mod tests {
                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 common_backend_args: vec!["-O2".to_string()],
                 jobs: vec![spec0.clone()],
+                input_sizes: Vec::new(),
             },
         );
         assert!(req_p.rejected_reason.is_empty());
@@ -25134,6 +25150,7 @@ mod tests {
                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 common_backend_args: vec!["-O2".to_string()],
                 jobs: vec![spec0.clone()],
+                input_sizes: Vec::new(),
             },
         );
         assert!(req_heal.rejected_reason.is_empty());
@@ -25175,6 +25192,7 @@ mod tests {
                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 common_backend_args: vec!["-O2".to_string()],
                 jobs: vec![spec0.clone()],
+                input_sizes: Vec::new(),
             },
         );
         assert!(req_s3_put.rejected_reason.is_empty());
@@ -25221,6 +25239,7 @@ mod tests {
                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 common_backend_args: vec!["-O2".to_string()],
                 jobs: vec![spec0.clone()],
+                input_sizes: Vec::new(),
             },
         );
         assert!(req_s3_hit.rejected_reason.is_empty());
@@ -25241,6 +25260,7 @@ mod tests {
                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 common_backend_args: vec!["-O2".to_string()],
                 jobs: vec![spec0.clone()],
+                input_sizes: Vec::new(),
             },
         );
         assert!(req_dup.rejected_reason.contains("duplicate"));
@@ -25274,6 +25294,7 @@ mod tests {
                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 common_backend_args: vec!["-O2".to_string()],
                 jobs: vec![spec_big],
+                input_sizes: Vec::new(),
             },
         );
         assert!(req_big.rejected_reason.is_empty());
@@ -25330,6 +25351,7 @@ mod tests {
                     target_triple: "x86_64-unknown-linux-gnu".to_string(),
                     common_backend_args: vec!["-O2".to_string()],
                     jobs: vec![mk_spec(0, &bc_d, &ix_d)],
+                    input_sizes: Vec::new(),
                 },
             );
             assert!(req_l.rejected_reason.is_empty());
@@ -25967,6 +25989,7 @@ mod tests {
                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 common_backend_args: vec!["-O2".to_string()],
                 jobs,
+                input_sizes: Vec::new(),
             },
         );
         assert!(sub.rejected_reason.is_empty());
@@ -26161,6 +26184,7 @@ mod tests {
                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 common_backend_args: vec!["-O2".to_string()],
                 jobs,
+                input_sizes: Vec::new(),
             },
         );
         assert!(sub.rejected_reason.is_empty());
@@ -26378,6 +26402,7 @@ mod tests {
                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 common_backend_args: vec!["-O2".to_string()],
                 jobs: vec![make_spec(0, 100)],
+                input_sizes: Vec::new(),
             },
         );
         assert!(sub1.rejected_reason.is_empty());
@@ -26401,6 +26426,7 @@ mod tests {
                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 common_backend_args: vec!["-O2".to_string()],
                 jobs: vec![make_spec(0, 100)],
+                input_sizes: Vec::new(),
             },
         );
         assert!(sub2.rejected_reason.is_empty());
@@ -26424,6 +26450,7 @@ mod tests {
                 target_triple: "x86_64-unknown-linux-gnu".to_string(),
                 common_backend_args: vec!["-O2".to_string()],
                 jobs: vec![make_spec(0, 200), make_spec(1, 100)],
+                input_sizes: Vec::new(),
             },
         );
         assert!(sub3.rejected_reason.is_empty());

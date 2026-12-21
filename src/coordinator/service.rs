@@ -96,8 +96,10 @@ use crate::proto::{
     PutCObjectResultResponse, ReleaseSessionLeaseRequest,
     ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
     ReportBuildRequest, ReportBuildResponse, ReportPrewarmResultRequest,
-    ReportPrewarmResultResponse, RequestPresignedUploadUrlsRequest,
-    RequestPresignedUploadUrlsResponse, RevokeTokenRequest, RevokeTokenResponse,
+    ReportPrewarmResultResponse, RequestDtltoOutputUploadUrlRequest,
+    RequestDtltoOutputUploadUrlResponse, RequestPresignedUploadUrlsRequest,
+    RequestPresignedUploadUrlsResponse, ConfirmDtltoOutputUploadRequest,
+    ConfirmDtltoOutputUploadResponse, RevokeTokenRequest, RevokeTokenResponse,
     RotateTokenRequest, RotateTokenResponse, SetTenantSuspendedRequest, SetTenantSuspendedResponse,
     ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec, ShardsAccepted,
     TenantAdminSummary, TokenRole, ThinLtoRequestBlobs, UpdateTenantQuotasRequest, UpdateTenantQuotasResponse,
@@ -9743,6 +9745,7 @@ impl WorkerService for WorkerServiceImpl {
                                             parent_job_id,
                                             missing_digests: Vec::new(),
                                             rejected_reason: reason,
+                                            s3_upload_plans: Vec::new(),
                                         },
                                     )),
                                 }));
@@ -11461,6 +11464,24 @@ impl DtltoService for DtltoServiceImpl {
             .await
             .map_err(|e| Status::internal(format!("upload_transient_blobs task failed: {e}")))??;
         Ok(Response::new(resp))
+    }
+
+    async fn request_dtlto_output_upload_url(
+        &self,
+        _request: Request<RequestDtltoOutputUploadUrlRequest>,
+    ) -> Result<Response<RequestDtltoOutputUploadUrlResponse>, Status> {
+        Err(Status::unimplemented(
+            "RequestDtltoOutputUploadUrl is not implemented yet",
+        ))
+    }
+
+    async fn confirm_dtlto_output_upload(
+        &self,
+        _request: Request<ConfirmDtltoOutputUploadRequest>,
+    ) -> Result<Response<ConfirmDtltoOutputUploadResponse>, Status> {
+        Err(Status::unimplemented(
+            "ConfirmDtltoOutputUpload is not implemented yet",
+        ))
     }
 }
 
@@ -29182,6 +29203,7 @@ mod tests {
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
                         }],
+                        input_sizes: Vec::new(),
                     },
                 )),
             })
@@ -29414,6 +29436,7 @@ mod tests {
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
                         }],
+                        input_sizes: Vec::new(),
                     },
                 )),
             })
@@ -29525,6 +29548,7 @@ mod tests {
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
                         }],
+                        input_sizes: Vec::new(),
                     },
                 )),
             })
@@ -29716,6 +29740,7 @@ mod tests {
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
                         }],
+                        input_sizes: Vec::new(),
                     },
                 )),
             })
@@ -29861,6 +29886,7 @@ mod tests {
                         duration_ms: 5,
                         oom_killed: false,
                         oom_limit_bytes: 0,
+                        obj_is_transient_s3: false,
                     },
                 )),
             })
@@ -30091,6 +30117,7 @@ mod tests {
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
                         }],
+                        input_sizes: Vec::new(),
                     },
                 )),
             })
@@ -30274,6 +30301,7 @@ mod tests {
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
                     }],
+                    input_sizes: Vec::new(),
                 },
             )),
         })
@@ -30520,6 +30548,7 @@ mod tests {
                         target_triple: "x86_64-unknown-linux-gnu".to_string(),
                         common_backend_args: vec!["-O2".to_string()],
                         jobs: vec![job_spec.clone()],
+                        input_sizes: Vec::new(),
                     },
                 )),
             })
@@ -30663,6 +30692,7 @@ mod tests {
                         target_triple: "x86_64-unknown-linux-gnu".to_string(),
                         common_backend_args: vec!["-O2".to_string()],
                         jobs: vec![job_spec],
+                        input_sizes: Vec::new(),
                     },
                 )),
             })

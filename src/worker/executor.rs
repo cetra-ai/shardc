@@ -2042,6 +2042,7 @@ fn parse_and_validate_dist_file(
         target_triple: target_triple.to_string(),
         common_backend_args: validated_common_args.clone(),
         jobs: job_specs,
+        input_sizes: Vec::new(),
     };
     crate::dtlto_validate::validate_dtlto_batch_submit(&submit)?;
 
@@ -14781,6 +14782,7 @@ done
                         obj_zstd_inline: Vec::new(),
                         error: String::new(),
                         from_cache: false,
+                        transient_obj_presigned_get_url: String::new(),
                     });
                 }
                 Ok(DtltoBatchExecutionOutcome { results })
@@ -15639,6 +15641,7 @@ with open(out_dir + "/output.o", "wb") as f:
                         obj_zstd_inline: Vec::new(),
                         error: String::new(),
                         from_cache: false,
+                        transient_obj_presigned_get_url: String::new(),
                     })
                     .await
                     .map_err(|_| "receiver dropped before job 0".to_string())?;
@@ -15659,6 +15662,7 @@ with open(out_dir + "/output.o", "wb") as f:
                         obj_zstd_inline: Vec::new(),
                         error: String::new(),
                         from_cache: false,
+                        transient_obj_presigned_get_url: String::new(),
                     })
                     .await
                     .map_err(|_| "receiver dropped before job 1".to_string())?;
@@ -15859,6 +15863,7 @@ with open(out_dir + "/output.o", "wb") as f:
                         obj_zstd_inline: Vec::new(),
                         error: String::new(),
                         from_cache: false,
+                        transient_obj_presigned_get_url: String::new(),
                     })
                     .await
                     .map_err(|_| "receiver dropped".to_string())?;
@@ -16039,6 +16044,7 @@ with open(out_dir + "/output.o", "wb") as f:
                         obj_zstd_inline: Vec::new(),
                         error: String::new(),
                         from_cache: false,
+                        transient_obj_presigned_get_url: String::new(),
                     })
                     .await
                     .map_err(|_| "receiver dropped".to_string())?;
@@ -16054,6 +16060,7 @@ with open(out_dir + "/output.o", "wb") as f:
                         obj_zstd_inline: Vec::new(),
                         error: String::new(),
                         from_cache: false,
+                        transient_obj_presigned_get_url: String::new(),
                     })
                     .await
                     .map_err(|_| "receiver dropped".to_string())?;
@@ -16268,6 +16275,7 @@ with open(out_dir + "/output.o", "wb") as f:
                         obj_zstd_inline: Vec::new(),
                         error: String::new(),
                         from_cache: false,
+                        transient_obj_presigned_get_url: String::new(),
                     })
                     .await
                     .map_err(|_| "receiver dropped".to_string())?;
