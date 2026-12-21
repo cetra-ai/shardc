@@ -4,6 +4,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Per-invocation Distributed ThinLTO (DTLTO) telemetry counters and fallback reason.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DtltoTelemetry {
@@ -42,6 +50,16 @@ pub struct RemoteTraceStats {
     pub local_ac_hit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dtlto_telemetry: Option<DtltoTelemetry>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub delta_applied: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub delta_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub delta_encode_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub delta_apply_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_fallback_reason: Option<String>,
 }
 
 impl RemoteTraceStats {
@@ -70,6 +88,15 @@ impl RemoteTraceStats {
         }
         if let Some(ref dtlto) = other.dtlto_telemetry {
             self.dtlto_telemetry = Some(dtlto.clone());
+        }
+        if other.delta_applied {
+            self.delta_applied = true;
+            self.delta_bytes = other.delta_bytes;
+            self.delta_encode_ms = other.delta_encode_ms;
+            self.delta_apply_ms = other.delta_apply_ms;
+            self.delta_fallback_reason = None;
+        } else if other.delta_fallback_reason.is_some() && !self.delta_applied {
+            self.delta_fallback_reason = other.delta_fallback_reason.clone();
         }
     }
 }
@@ -125,6 +152,16 @@ pub struct TraceRecord {
     pub local_ac_hit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dtlto_telemetry: Option<DtltoTelemetry>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub delta_applied: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub delta_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub delta_encode_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub delta_apply_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_fallback_reason: Option<String>,
 }
 
 fn take_flag_value<'a>(args: &'a [String], i: usize, flag: &str) -> Option<(&'a str, usize)> {
@@ -434,6 +471,11 @@ impl TraceSession {
                 link_mode: None,
                 local_ac_hit: false,
                 dtlto_telemetry: None,
+                delta_applied: false,
+                delta_bytes: 0,
+                delta_encode_ms: 0,
+                delta_apply_ms: 0,
+                delta_fallback_reason: None,
             },
         }
     }
@@ -627,6 +669,15 @@ impl TraceSession {
         }
         if let Some(ref dtlto) = stats.dtlto_telemetry {
             self.record.dtlto_telemetry = Some(dtlto.clone());
+        }
+        if stats.delta_applied {
+            self.record.delta_applied = true;
+            self.record.delta_bytes = stats.delta_bytes;
+            self.record.delta_encode_ms = stats.delta_encode_ms;
+            self.record.delta_apply_ms = stats.delta_apply_ms;
+            self.record.delta_fallback_reason = None;
+        } else if stats.delta_fallback_reason.is_some() && !self.record.delta_applied {
+            self.record.delta_fallback_reason = stats.delta_fallback_reason.clone();
         }
     }
 
@@ -837,6 +888,11 @@ mod tests {
                         link_mode: None,
                         local_ac_hit: false,
                         dtlto_telemetry: None,
+                        delta_applied: false,
+                        delta_bytes: 0,
+                        delta_encode_ms: 0,
+                        delta_apply_ms: 0,
+                        delta_fallback_reason: None,
                     };
                     write_trace_record(&path, &rec).unwrap();
                 }
@@ -881,6 +937,11 @@ mod tests {
             orig_worker_speed_score: 2.5,
             local_ac_hit: true,
             dtlto_telemetry: None,
+            delta_applied: false,
+            delta_bytes: 0,
+            delta_encode_ms: 0,
+            delta_apply_ms: 0,
+            delta_fallback_reason: None,
         };
         let next = RemoteTraceStats {
             ac_lookup_ms: 2,
@@ -899,6 +960,11 @@ mod tests {
             orig_worker_speed_score: 1.75,
             local_ac_hit: false,
             dtlto_telemetry: None,
+            delta_applied: false,
+            delta_bytes: 0,
+            delta_encode_ms: 0,
+            delta_apply_ms: 0,
+            delta_fallback_reason: None,
         };
         acc.merge_from(&next);
         assert_eq!(
@@ -920,6 +986,11 @@ mod tests {
                 orig_worker_speed_score: 1.75,
                 local_ac_hit: false,
                 dtlto_telemetry: None,
+                delta_applied: false,
+                delta_bytes: 0,
+                delta_encode_ms: 0,
+                delta_apply_ms: 0,
+                delta_fallback_reason: None,
             }
         );
 
@@ -1213,5 +1284,79 @@ mod tests {
 
         // Zero jobs and empty reason -> None.
         assert_eq!(format_dtlto_summary_line(&DtltoTelemetry::default()), None);
+    }
+
+    #[test]
+    fn delta_telemetry_merges_and_serializes() {
+        // 1. Default delta fields are omitted from serialized JSONL.
+        let session_default = TraceSession::start(None, &vec_args(&["--crate-name", "plain"]));
+        let rec_default = session_default.into_record(0);
+        let json_default = serde_json::to_string(&rec_default).unwrap();
+        assert!(!json_default.contains("delta_applied"), "{json_default}");
+        assert!(!json_default.contains("delta_bytes"), "{json_default}");
+        assert!(!json_default.contains("delta_encode_ms"), "{json_default}");
+        assert!(!json_default.contains("delta_apply_ms"), "{json_default}");
+        assert!(!json_default.contains("delta_fallback_reason"), "{json_default}");
+
+        // 2. RemoteTraceStats::merge_from: fallback on attempt 1, then retry success clears fallback reason.
+        let mut stats = RemoteTraceStats {
+            delta_fallback_reason: Some("transient_http_500".to_string()),
+            ..Default::default()
+        };
+        stats.merge_from(&RemoteTraceStats {
+            delta_applied: true,
+            delta_bytes: 123_456,
+            delta_encode_ms: 45,
+            delta_apply_ms: 12,
+            ..Default::default()
+        });
+        assert!(stats.delta_applied);
+        assert_eq!(stats.delta_bytes, 123_456);
+        assert_eq!(stats.delta_encode_ms, 45);
+        assert_eq!(stats.delta_apply_ms, 12);
+        assert_eq!(stats.delta_fallback_reason, None);
+
+        // Subsequent merge with default or fallback stats must not clobber delta_applied = true.
+        stats.merge_from(&RemoteTraceStats {
+            delta_fallback_reason: Some("should_not_clobber".to_string()),
+            ..Default::default()
+        });
+        assert!(stats.delta_applied);
+        assert_eq!(stats.delta_bytes, 123_456);
+        assert_eq!(stats.delta_fallback_reason, None);
+
+        // 3. TraceSession::merge_remote_stats retry-safe merge + JSONL serialization.
+        let mut session = TraceSession::start(None, &vec_args(&["--crate-name", "app"]));
+        session.merge_remote_stats(&RemoteTraceStats {
+            delta_fallback_reason: Some("base_file_mutated".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            session.record.delta_fallback_reason.as_deref(),
+            Some("base_file_mutated")
+        );
+        session.merge_remote_stats(&RemoteTraceStats {
+            delta_applied: true,
+            delta_bytes: 65_536,
+            delta_encode_ms: 30,
+            delta_apply_ms: 9,
+            ..Default::default()
+        });
+        // Second merge with default fields must not clobber prior delta_applied = true.
+        session.merge_remote_stats(&RemoteTraceStats::default());
+        session.set_outcome("remote_miss", None);
+        let rec = session.into_record(0);
+        assert!(rec.delta_applied);
+        assert_eq!(rec.delta_bytes, 65_536);
+        assert_eq!(rec.delta_encode_ms, 30);
+        assert_eq!(rec.delta_apply_ms, 9);
+        assert_eq!(rec.delta_fallback_reason, None);
+
+        let json = serde_json::to_string(&rec).unwrap();
+        assert!(json.contains("\"delta_applied\":true"), "{json}");
+        assert!(json.contains("\"delta_bytes\":65536"), "{json}");
+        assert!(json.contains("\"delta_encode_ms\":30"), "{json}");
+        assert!(json.contains("\"delta_apply_ms\":9"), "{json}");
+        assert!(!json.contains("delta_fallback_reason"), "{json}");
     }
 }
