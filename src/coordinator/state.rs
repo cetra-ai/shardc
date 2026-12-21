@@ -849,6 +849,7 @@ struct DtltoBatchState {
     digest_to_s3_item_id: HashMap<String, String>,
     s3_input_cleanup_keys: Vec<String>,
     s3_transient_output_keys: HashMap<String, (u32, String, String, u64, bool)>,
+    s3_persistent_output_tickets: HashMap<String, (String, u64, Instant)>,
 }
 
 #[derive(Debug, Clone)]
@@ -5979,6 +5980,7 @@ impl CoordinatorState {
                         digest_to_s3_item_id,
                         s3_input_cleanup_keys,
                         s3_transient_output_keys: HashMap::new(),
+                        s3_persistent_output_tickets: HashMap::new(),
                     },
                 );
                 None
@@ -6406,6 +6408,113 @@ impl CoordinatorState {
         Ok(())
     }
 
+    pub(crate) fn register_dtlto_persistent_output_ticket(
+        &self,
+        task_id: &str,
+        batch_id: &str,
+        parent_job_id: &str,
+        job_index: u32,
+        caller_worker_token_id: Option<&str>,
+        obj_digest: &str,
+        obj_raw_size: u64,
+        ttl: Duration,
+    ) -> Result<(), Status> {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let Some(task) = inner.in_flight_dtlto_tasks.get(task_id) else {
+            return Err(Status::not_found("DTLTO task not found"));
+        };
+        if task.batch_id != batch_id
+            || task.parent_job_id != parent_job_id
+            || task.job_spec.job_index != job_index
+        {
+            return Err(Status::permission_denied("DTLTO task metadata mismatch"));
+        }
+        if self.is_multi_tenant()
+            && (caller_worker_token_id.is_none()
+                || task.peer_token_id.as_deref() != caller_worker_token_id)
+        {
+            return Err(Status::permission_denied(
+                "caller token does not own DTLTO task",
+            ));
+        }
+        let Some(batch) = inner.dtlto_batches.get_mut(batch_id) else {
+            return Err(Status::not_found("DTLTO batch not found"));
+        };
+        let now = Instant::now();
+        batch
+            .s3_persistent_output_tickets
+            .retain(|_, (_, _, exp)| *exp > now);
+        if batch.s3_persistent_output_tickets.len() >= crate::dtlto_validate::MAX_DTLTO_JOBS_PER_LINK
+            && !batch.s3_persistent_output_tickets.contains_key(task_id)
+        {
+            return Err(Status::resource_exhausted(
+                "DTLTO persistent output upload ticket limit reached",
+            ));
+        }
+        batch.s3_persistent_output_tickets.insert(
+            task_id.to_string(),
+            (obj_digest.to_string(), obj_raw_size, now + ttl),
+        );
+        Ok(())
+    }
+
+    pub(crate) fn remove_dtlto_persistent_output_ticket(&self, batch_id: &str, task_id: &str) {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        if let Some(batch) = inner.dtlto_batches.get_mut(batch_id) {
+            batch.s3_persistent_output_tickets.remove(task_id);
+        }
+    }
+
+    pub(crate) fn take_dtlto_persistent_output_ticket(
+        &self,
+        task_id: &str,
+        batch_id: &str,
+        parent_job_id: &str,
+        job_index: u32,
+        caller_worker_token_id: Option<&str>,
+        obj_digest: &str,
+        obj_raw_size: u64,
+    ) -> Result<(), String> {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let Some(task) = inner.in_flight_dtlto_tasks.get(task_id) else {
+            return Err("DTLTO task no longer active".to_string());
+        };
+        if task.batch_id != batch_id
+            || task.parent_job_id != parent_job_id
+            || task.job_spec.job_index != job_index
+        {
+            return Err("DTLTO task metadata mismatch".to_string());
+        }
+        if self.is_multi_tenant()
+            && (caller_worker_token_id.is_none()
+                || task.peer_token_id.as_deref() != caller_worker_token_id)
+        {
+            return Err("caller token does not own DTLTO task".to_string());
+        }
+        let Some(batch) = inner.dtlto_batches.get_mut(batch_id) else {
+            return Err("DTLTO batch no longer active".to_string());
+        };
+        let Some((exp_digest, exp_raw_size, expires_at)) =
+            batch.s3_persistent_output_tickets.remove(task_id)
+        else {
+            return Err("missing or expired DTLTO persistent output upload ticket".to_string());
+        };
+        if Instant::now() > expires_at {
+            return Err("missing or expired DTLTO persistent output upload ticket".to_string());
+        }
+        if exp_digest != obj_digest {
+            return Err(format!(
+                "obj_digest {obj_digest} does not match ticket {exp_digest}"
+            ));
+        }
+        if exp_raw_size != obj_raw_size {
+            return Err(format!(
+                "obj_raw_size {obj_raw_size} does not match ticket {exp_raw_size}"
+            ));
+        }
+        Ok(())
+    }
+
     pub fn mark_dtlto_batch_inputs_ready(
         &self,
         worker_id: &str,
@@ -6430,6 +6539,12 @@ impl CoordinatorState {
                 || batch.parent_job_id != parent_job_id
             {
                 return Err("DTLTO batch not owned by worker session/parent job".to_string());
+            }
+            if batch.s3_transient_mode {
+                return Err(
+                    "S3 transient DTLTO batch must verify inputs via begin_verify_dtlto_s3_inputs"
+                        .to_string(),
+                );
             }
             if batch.phase != DtltoBatchPhase::AwaitingBlobs {
                 return Err("DTLTO batch is not in AwaitingBlobs state".to_string());
@@ -6556,8 +6671,11 @@ impl CoordinatorState {
 
             if let Some((leader_tok, batch_ns)) = inner
                 .dtlto_batches
-                .get(&task.batch_id)
-                .map(|b| (b.leader_token_id.clone(), b.namespace.clone()))
+                .get_mut(&task.batch_id)
+                .map(|b| {
+                    b.s3_persistent_output_tickets.remove(&done.task_id);
+                    (b.leader_token_id.clone(), b.namespace.clone())
+                })
             {
                 (task, leader_tok, batch_ns, true, false)
             } else {
@@ -6802,6 +6920,10 @@ impl CoordinatorState {
                         &task.namespace,
                         &done.obj_digest,
                     )
+                    && !self
+                        .cas_visibility
+                        .as_ref()
+                        .is_some_and(|v| v.has_dtlto_blob(cache_ns, &done.obj_digest))
                 {
                     effective_ok = false;
                     coord_error = format!(
@@ -11035,6 +11157,13 @@ fn drain_worker_orphans_locked(
             dtlto_orphan_count += 1;
             if let Some(credit) = dec_tenant_active(inner, &task.namespace, 1) {
                 credits.push(credit);
+            }
+            if let Some(batch) = inner.dtlto_batches.get_mut(&task.batch_id) {
+                batch.s3_persistent_output_tickets.remove(&task_id);
+                if let Some((_, s3_key, _, _, _)) = batch.s3_transient_output_keys.remove(&task_id)
+                {
+                    dtlto_cleanup.s3_delete_keys.push(s3_key);
+                }
             }
             if inner.dtlto_batches.contains_key(&task.batch_id) {
                 if task.attempts < crate::dtlto_validate::DTLTO_MAX_PEER_ATTEMPTS {
@@ -27462,6 +27591,15 @@ mod tests {
         assert_eq!(standalone_plan.member_digests, vec![large_imp.clone()]);
         assert!(standalone_plan.presigned_put_url.contains(&format!("/cas/dtlto-transient/acme/batch-s3-1/in/{large_imp}.zst")));
 
+        // mark_dtlto_batch_inputs_ready must reject s3_transient_mode batches.
+        let ready_err = state
+            .mark_dtlto_batch_inputs_ready("w-s3-leader", sid_leader, "batch-s3-1", &leader_job.job_id)
+            .unwrap_err();
+        assert_eq!(
+            ready_err,
+            "S3 transient DTLTO batch must verify inputs via begin_verify_dtlto_s3_inputs"
+        );
+
         // Transition AwaitingBlobs -> VerifyingS3Inputs.
         let verify_items = state
             .begin_verify_dtlto_s3_inputs("w-s3-leader", sid_leader, "batch-s3-1", &leader_job.job_id)
@@ -27651,5 +27789,464 @@ mod tests {
         })
         .await
         .expect("winning transient .o S3 key must be deleted when parent job finishes");
+    }
+
+    #[tokio::test]
+    async fn dtlto_persistent_output_ticket_lifecycle_and_orphan_cleanup() {
+        use crate::proto::{
+            DtltoClangBackend, DtltoInputSize, ThinLtoBatchSubmit, ThinLtoJobSpec,
+        };
+        use crate::s3_cas::{S3CasConfig, S3CasStore};
+        use crate::transport::AuthTokenSecret;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let deleted_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let deleted_paths_srv = Arc::clone(&deleted_paths);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let deleted_paths_conn = Arc::clone(&deleted_paths_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req_line = String::from_utf8_lossy(&buf);
+                    let mut parts = req_line.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    if method == "DELETE" {
+                        deleted_paths_conn
+                            .lock()
+                            .unwrap()
+                            .push(path.split('?').next().unwrap_or(path).to_string());
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 512\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                dtlto_transient_cas_max_bytes: 16 * 1024 * 1024,
+                dtlto_max_parked_leaders_per_worker: 4,
+                dtlto_cache_max_entries_per_tenant: 16,
+                dtlto_cache_max_bytes_per_tenant: 16 * 1024 * 1024,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let cas = CasStore::open(
+            cfg.coordinator_cas_dir(),
+            CasKeyMode::DigestOnly,
+            cfg.coordinator.cas_max_bytes,
+        )
+        .unwrap();
+        let ac = Arc::new(
+            ActionCache::open(
+                &cfg.coordinator_action_cache_path(),
+                cfg.coordinator.action_cache_max_entries,
+                cfg.coordinator.action_cache_max_bytes,
+            )
+            .unwrap(),
+        );
+        let auth_store = Some(TokenStore::open(&cfg.coordinator_auth_db_path()).unwrap());
+        let vis = CasVisibilityStore::open(&cfg.coordinator_cas_visibility_path()).unwrap();
+        let s3_cfg = S3CasConfig {
+            bucket: "test-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint_url: Some(format!("http://{addr}")),
+            prefix: "cas/".to_string(),
+            tier_threshold_bytes: 100,
+            presign_ttl_secs: 300,
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+            secret_access_key: AuthTokenSecret::new(
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            )
+            .unwrap(),
+            session_token: None,
+        };
+        let s3 = S3CasStore::open(&dir.path().join("s3_cas_index.db"), s3_cfg).unwrap();
+        let dtlto_transient = DtltoTransientStore::open_wiped(
+            &cfg.coordinator_dtlto_transient_cas_dir(),
+            cfg.coordinator.dtlto_transient_cas_max_bytes,
+        )
+        .unwrap();
+
+        let state = CoordinatorState::with_auth_visibility_usage_builds_prewarm_s3_and_dtlto(
+            cas,
+            dtlto_transient,
+            ac,
+            cfg.coordinator.clone(),
+            None,
+            auth_store.clone(),
+            Some(Arc::clone(&vis)),
+            UsageStore::in_memory(),
+            BuildStore::in_memory(),
+            PrewarmQueueStore::in_memory(16, 3),
+            Some(Arc::clone(&s3)),
+        );
+
+        let auth_store_ref = auth_store.as_ref().unwrap();
+        let issue_worker_token = |label: &str| {
+            auth_store_ref
+                .create_token(crate::coordinator::auth::CreateTokenParams {
+                    role: crate::coordinator::auth::AuthRole::Worker,
+                    tenant_id: None,
+                    allowed_pools: vec!["pool-a".to_string()],
+                    worker_id_prefix: None,
+                    quotas: None,
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap()
+                .record
+                .token_id
+        };
+        let tok_leader = issue_worker_token("leader");
+        let tok_peer = issue_worker_token("peer");
+
+        let reg_worker = |id: &str, tok: &str, has_clang: bool| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(64);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let principal = AuthPrincipal::Worker {
+                token_id: tok.to_string(),
+                allowed_pools: vec!["pool-a".to_string()],
+                worker_id_prefix: None,
+            };
+            let backends = if has_clang {
+                vec![DtltoClangBackend {
+                    llvm_major: 22,
+                    supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut tc = sharding_toolchain(true);
+            tc.supports_bundled_rust_lld = true;
+            tc.supports_sysroot_lld_linking = true;
+            tc.supports_dtlto_leader = true;
+            state
+                .register_worker_for_principal(
+                    &principal,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        tenant_pool: "pool-a".to_string(),
+                        sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![tc],
+                        dtlto_clang_backends: backends,
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            (sid, rx)
+        };
+        let (sid_leader, _rx_leader) = reg_worker("w-tkt-leader", &tok_leader, false);
+        let (sid_peer, mut rx_peer) = reg_worker("w-tkt-peer", &tok_peer, true);
+
+        let acme_access = DispatchAccess {
+            allowed_pools: Some(vec!["pool-a".to_string()]),
+            require_sandboxed: true,
+            require_microvm: false,
+            allow_auto_install: false,
+            auto_install_daily_limit: None,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+        let mut req = sharding_request();
+        req.allow_cgu_sharding = false;
+        req.estimated_duration_ms = 500;
+        let leader_job = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            Some("w-tkt-peer"),
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned leader job, got {other:?}"),
+        };
+        state
+            .park_dtlto_leader_job("w-tkt-leader", sid_leader, &leader_job.job_id)
+            .unwrap();
+
+        let small_bc = blake3::hash(b"tkt-bc").to_hex().to_string();
+        let small_idx = blake3::hash(b"tkt-idx").to_hex().to_string();
+        let (req_blobs, _) = state.submit_dtlto_batch(
+            "w-tkt-leader",
+            sid_leader,
+            Some(&tok_leader),
+            ThinLtoBatchSubmit {
+                batch_id: "batch-tkt-1".to_string(),
+                parent_job_id: leader_job.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![
+                    ThinLtoJobSpec {
+                        job_index: 0,
+                        primary_bc_name: format!("{small_bc}.0.bc"),
+                        primary_bc_digest: small_bc.clone(),
+                        index_bc_name: format!("{small_idx}.0.thinlto.bc"),
+                        index_bc_digest: small_idx.clone(),
+                        imports: Vec::new(),
+                        primary_bc_raw_size: 2048,
+                        cluster_affinity_digest: String::new(),
+                    },
+                    ThinLtoJobSpec {
+                        job_index: 1,
+                        primary_bc_name: format!("{small_bc}.1.bc"),
+                        primary_bc_digest: small_bc.clone(),
+                        index_bc_name: format!("{small_idx}.1.thinlto.bc"),
+                        index_bc_digest: small_idx.clone(),
+                        imports: Vec::new(),
+                        primary_bc_raw_size: 2048,
+                        cluster_affinity_digest: String::new(),
+                    },
+                ],
+                input_sizes: vec![
+                    DtltoInputSize {
+                        digest: small_bc,
+                        raw_size: 2048,
+                    },
+                    DtltoInputSize {
+                        digest: small_idx,
+                        raw_size: 512,
+                    },
+                ],
+            },
+        );
+        assert!(req_blobs.rejected_reason.is_empty());
+        let verify_items = state
+            .begin_verify_dtlto_s3_inputs(
+                "w-tkt-leader",
+                sid_leader,
+                "batch-tkt-1",
+                &leader_job.job_id,
+            )
+            .unwrap()
+            .unwrap();
+        let presigned_gets: Vec<(String, String, u64)> = verify_items
+            .iter()
+            .map(|(item_id, key)| {
+                let p = s3.presign_get_key(key).unwrap();
+                (item_id.clone(), p.url, p.expires_at_unix_secs)
+            })
+            .collect();
+        state
+            .finish_verify_dtlto_s3_inputs_and_start(
+                "w-tkt-leader",
+                sid_leader,
+                "batch-tkt-1",
+                &leader_job.job_id,
+                presigned_gets,
+            )
+            .unwrap();
+
+        let task0 = match rx_peer.try_recv().unwrap().unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask 0, got {other:?}"),
+        };
+        let task1 = match rx_peer.try_recv().unwrap().unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask 1, got {other:?}"),
+        };
+
+        let same_digest = blake3::hash(b"same-obj-payload").to_hex().to_string();
+        // Register persistent tickets for task0 and task1 with the exact same digest.
+        state
+            .register_dtlto_persistent_output_ticket(
+                &task0.task_id,
+                "batch-tkt-1",
+                &leader_job.job_id,
+                task0.job_index,
+                Some(&tok_peer),
+                &same_digest,
+                4096,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        state
+            .register_dtlto_persistent_output_ticket(
+                &task1.task_id,
+                "batch-tkt-1",
+                &leader_job.job_id,
+                task1.job_index,
+                Some(&tok_peer),
+                &same_digest,
+                4096,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        // Digest/size mismatch consumes & rejects; expired ticket rejects.
+        let bad_size_err = state
+            .take_dtlto_persistent_output_ticket(
+                &task0.task_id,
+                "batch-tkt-1",
+                &leader_job.job_id,
+                task0.job_index,
+                Some(&tok_peer),
+                &same_digest,
+                9999,
+            )
+            .unwrap_err();
+        assert!(bad_size_err.contains("does not match ticket"));
+        state
+            .register_dtlto_persistent_output_ticket(
+                &task0.task_id,
+                "batch-tkt-1",
+                &leader_job.job_id,
+                task0.job_index,
+                Some(&tok_peer),
+                &same_digest,
+                4096,
+                Duration::ZERO,
+            )
+            .unwrap();
+        let exp_err = state
+            .take_dtlto_persistent_output_ticket(
+                &task0.task_id,
+                "batch-tkt-1",
+                &leader_job.job_id,
+                task0.job_index,
+                Some(&tok_peer),
+                &same_digest,
+                4096,
+            )
+            .unwrap_err();
+        assert!(exp_err.contains("expired"));
+
+        // Re-register task0 and verify remove + task1 clean take.
+        state
+            .register_dtlto_persistent_output_ticket(
+                &task0.task_id,
+                "batch-tkt-1",
+                &leader_job.job_id,
+                task0.job_index,
+                Some(&tok_peer),
+                &same_digest,
+                4096,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        state.remove_dtlto_persistent_output_ticket("batch-tkt-1", &task0.task_id);
+        assert!(
+            state
+                .take_dtlto_persistent_output_ticket(
+                    &task0.task_id,
+                    "batch-tkt-1",
+                    &leader_job.job_id,
+                    task0.job_index,
+                    Some(&tok_peer),
+                    &same_digest,
+                    4096,
+                )
+                .is_err()
+        );
+        // task1's ticket is untouched!
+        state
+            .take_dtlto_persistent_output_ticket(
+                &task1.task_id,
+                "batch-tkt-1",
+                &leader_job.job_id,
+                task1.job_index,
+                Some(&tok_peer),
+                &same_digest,
+                4096,
+            )
+            .unwrap();
+
+        // Register persistent ticket for task0 and unconfirmed transient S3 key for task1,
+        // then disconnect w-tkt-peer so drain_worker_orphans_locked cleans both up.
+        state
+            .register_dtlto_persistent_output_ticket(
+                &task0.task_id,
+                "batch-tkt-1",
+                &leader_job.job_id,
+                task0.job_index,
+                Some(&tok_peer),
+                &same_digest,
+                4096,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let orphan_out_key = crate::s3_cas::dtlto_transient_s3_key(
+            s3.prefix(),
+            "acme",
+            "batch-tkt-1",
+            "out",
+            &format!("1-{}.zst", task1.task_id),
+        )
+        .unwrap();
+        state
+            .register_dtlto_transient_output_key(
+                &task1.task_id,
+                "batch-tkt-1",
+                &leader_job.job_id,
+                task1.job_index,
+                Some(&tok_peer),
+                orphan_out_key.clone(),
+                same_digest.clone(),
+                4096,
+            )
+            .unwrap();
+
+        // Register a second compatible peer before disconnecting w-tkt-peer so the batch
+        // stays alive (not fast-failed) and we verify drain_worker_orphans_locked itself
+        // cleans up both s3_persistent_output_tickets and s3_transient_output_keys.
+        let tok_peer2 = issue_worker_token("peer2");
+        let (_sid_peer2, _rx_peer2) = reg_worker("w-tkt-peer2", &tok_peer2, true);
+
+        state.unregister_worker_session("w-tkt-peer", sid_peer);
+        {
+            let inner = state.inner.lock().unwrap();
+            let batch = inner.dtlto_batches.get("batch-tkt-1").unwrap();
+            assert!(!batch.s3_persistent_output_tickets.contains_key(&task0.task_id));
+            assert!(!batch.s3_transient_output_keys.contains_key(&task1.task_id));
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !deleted_paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.ends_with(&orphan_out_key))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("orphaned unconfirmed transient .o S3 key must be deleted on worker disconnect");
     }
 }

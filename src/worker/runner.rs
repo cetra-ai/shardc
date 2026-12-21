@@ -2384,6 +2384,7 @@ struct ChannelReader {
     rx: mpsc::Receiver<Option<Vec<u8>>>,
     cur: Vec<u8>,
     pos: usize,
+    eof: bool,
 }
 
 impl ChannelReader {
@@ -2392,13 +2393,14 @@ impl ChannelReader {
             rx,
             cur: Vec::new(),
             pos: 0,
+            eof: false,
         }
     }
 }
 
 impl std::io::Read for ChannelReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if buf.is_empty() {
+        if buf.is_empty() || self.eof {
             return Ok(0);
         }
         while self.pos >= self.cur.len() {
@@ -2409,7 +2411,10 @@ impl std::io::Read for ChannelReader {
                         self.pos = 0;
                     }
                 }
-                Some(None) => return Ok(0),
+                Some(None) => {
+                    self.eof = true;
+                    return Ok(0);
+                }
                 None => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
@@ -2508,7 +2513,7 @@ where
         _ = wait_dtlto_cancel(cancel) => anyhow::bail!("DTLTO materialization cancelled"),
         _ = shutdown_rx.wait_for(|v| *v) => anyhow::bail!("worker CAS pool shutting down"),
         res = http.get(parsed_url).send() => {
-            res.map_err(|e| anyhow::anyhow!("S3 pre-signed GET request failed: {e}"))?
+            res.map_err(|e| anyhow::anyhow!("S3 pre-signed GET request failed: {}", e.without_url()))?
         }
     };
     anyhow::ensure!(
@@ -2564,7 +2569,10 @@ where
             StreamEv::Chunk(Err(err)) => {
                 drop(tx);
                 let _ = blocking_handle.await;
-                return Err(anyhow::anyhow!("S3 pre-signed GET stream error: {err}"));
+                return Err(anyhow::anyhow!(
+                    "S3 pre-signed GET stream error: {}",
+                    err.without_url()
+                ));
             }
         }
     }
@@ -2576,7 +2584,7 @@ where
 }
 
 enum PresignedPutSource<'a> {
-    Bytes(&'a [u8]),
+    Bytes(tonic::codegen::Bytes),
     TempFile { path: &'a Path, size_bytes: u64 },
 }
 
@@ -2594,15 +2602,15 @@ async fn put_presigned_with_retry(
 ) -> Result<(), String> {
     let mut last_err = String::new();
     for attempt in 0..DTLTO_S3_PUT_MAX_ATTEMPTS {
-        let (content_len, body) = match source {
+        let (content_len, body) = match &source {
             PresignedPutSource::Bytes(bytes) => {
-                (bytes.len() as u64, reqwest::Body::from(bytes.to_vec()))
+                (bytes.len() as u64, reqwest::Body::from(bytes.clone()))
             }
             PresignedPutSource::TempFile { path, size_bytes } => {
-                let file = tokio::fs::File::open(path).await.map_err(|e| {
+                let file = tokio::fs::File::open(*path).await.map_err(|e| {
                     format!("{label} failed opening staged S3 PUT temp file: {e}")
                 })?;
-                (size_bytes, reqwest::Body::from(file))
+                (*size_bytes, reqwest::Body::from(file))
             }
         };
         match http
@@ -2623,7 +2631,7 @@ async fn put_presigned_with_retry(
                 }
             }
             Err(err) => {
-                last_err = format!("{label} S3 PUT request failed: {err}");
+                last_err = format!("{label} S3 PUT request failed: {}", err.without_url());
             }
         }
         if attempt + 1 < DTLTO_S3_PUT_MAX_ATTEMPTS {
@@ -2847,7 +2855,7 @@ async fn upload_dtlto_s3_plans(
                 put_presigned_with_retry(
                     &http,
                     &parsed_url,
-                    PresignedPutSource::Bytes(&zstd_pack),
+                    PresignedPutSource::Bytes(zstd_pack.into()),
                     &format!("DTLTO pack {pack_item_id}"),
                 )
                 .await
@@ -2869,7 +2877,7 @@ async fn upload_dtlto_s3_plans(
                         put_presigned_with_retry(
                             &http,
                             &parsed_url,
-                            PresignedPutSource::Bytes(&zstd_bytes),
+                            PresignedPutSource::Bytes(zstd_bytes.into()),
                             &format!("DTLTO blob {digest}"),
                         )
                         .await
@@ -8230,6 +8238,7 @@ async fn upload_dtlto_output_object(
             .await
         {
             Ok(resp) => {
+                drop(obj_bytes);
                 let inner = resp.into_inner();
                 if inner.already_present {
                     return Ok((obj_digest, obj_raw_size, Vec::new(), false));
@@ -8238,7 +8247,7 @@ async fn upload_dtlto_output_object(
                 put_presigned_with_retry(
                     &cas_pool.http_client,
                     &parsed_url,
-                    PresignedPutSource::Bytes(&zstd_bytes),
+                    PresignedPutSource::Bytes(zstd_bytes.into()),
                     &format!("DTLTO .o {obj_digest}"),
                 )
                 .await
@@ -11835,7 +11844,7 @@ async fn download_target_from_presigned_url(
             anyhow::bail!("worker CAS pool shutting down");
         }
         res = http.get(parsed_url).send() => {
-            res.map_err(|e| anyhow::anyhow!("S3 pre-signed GET request failed: {e}"))?
+            res.map_err(|e| anyhow::anyhow!("S3 pre-signed GET request failed: {}", e.without_url()))?
         }
     };
     anyhow::ensure!(
@@ -21941,5 +21950,110 @@ mod tests {
         assert_eq!(resolved.obj_bytes, valid_obj);
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dtlto_channel_reader_fuses_eof_and_reqwest_errors_omit_presigned_url() {
+        use std::io::Read as _;
+
+        // 1. ChannelReader fuses EOF on Some(None) so repeated reads return Ok(0), not UnexpectedEof.
+        let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>(4);
+        tx.send(Some(b"hello".to_vec())).await.unwrap();
+        tx.send(None).await.unwrap();
+        drop(tx);
+
+        let eof_res = tokio::task::spawn_blocking(move || {
+            let mut reader = ChannelReader::new(rx);
+            let mut buf = [0u8; 16];
+            let n1 = reader.read(&mut buf).unwrap();
+            let n2 = reader.read(&mut buf).unwrap();
+            let n3 = reader.read(&mut buf).unwrap();
+            (n1, buf[..n1].to_vec(), n2, n3)
+        })
+        .await
+        .unwrap();
+        assert_eq!(eof_res.0, 5);
+        assert_eq!(eof_res.1, b"hello");
+        assert_eq!(eof_res.2, 0);
+        assert_eq!(eof_res.3, 0);
+
+        // 2. stream_presigned_get_to_blocking and put_presigned_with_retry strip SigV4 query creds.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let secret_url_str = format!(
+            "http://{closed_addr}/cas/obj.zst?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=super-secret-sig-12345"
+        );
+        let secret_url = validate_presigned_url(&secret_url_str).unwrap();
+        let http = reqwest::Client::new();
+        let (_sd_tx, sd_rx) = watch::channel(false);
+
+        let get_err = stream_presigned_get_to_blocking(
+            &http,
+            &secret_url_str,
+            sd_rx,
+            None,
+            |_r| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        let get_err_str = format!("{get_err:#}");
+        assert!(
+            !get_err_str.contains("super-secret-sig-12345")
+                && !get_err_str.contains("X-Amz-Signature"),
+            "GET error leaked presigned URL credentials: {get_err_str}"
+        );
+
+        let put_err = put_presigned_with_retry(
+            &http,
+            &secret_url,
+            PresignedPutSource::Bytes(tonic::codegen::Bytes::from_static(b"payload")),
+            "test PUT",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !put_err.contains("super-secret-sig-12345") && !put_err.contains("X-Amz-Signature"),
+            "PUT error leaked presigned URL credentials: {put_err}"
+        );
+
+        // 3. stream_presigned_get_to_blocking stream error (truncated body) also strips SigV4 creds.
+        use tokio::io::AsyncWriteExt as _;
+        let trunc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trunc_addr = trunc_listener.local_addr().unwrap();
+        let trunc_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = trunc_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npartial")
+                    .await;
+            }
+        });
+        let trunc_url_str = format!(
+            "http://{trunc_addr}/cas/obj.zst?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=super-secret-sig-12345"
+        );
+        let (_sd_tx2, sd_rx2) = watch::channel(false);
+        let stream_err = stream_presigned_get_to_blocking(
+            &http,
+            &trunc_url_str,
+            sd_rx2,
+            None,
+            |mut r| {
+                let mut v = Vec::new();
+                r.read_to_end(&mut v)?;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        let stream_err_str = format!("{stream_err:#}");
+        assert!(
+            !stream_err_str.contains("super-secret-sig-12345")
+                && !stream_err_str.contains("X-Amz-Signature"),
+            "GET stream error leaked presigned URL credentials: {stream_err_str}"
+        );
+        trunc_srv.abort();
     }
 }

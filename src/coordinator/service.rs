@@ -11734,7 +11734,6 @@ impl DtltoService for DtltoServiceImpl {
             AuthPrincipal::Legacy => None,
             _ => return Err(Status::permission_denied("unauthorized caller")),
         };
-        let caller_key = caller_worker_token_id.unwrap_or("__legacy__");
         let req = request.into_inner();
         if !crate::dtlto_validate::is_valid_blake3_hex(&req.obj_digest) {
             return Err(Status::invalid_argument(format!(
@@ -11781,10 +11780,6 @@ impl DtltoService for DtltoServiceImpl {
                         || vis.is_visible(cache_ns, &req.obj_digest)
                 });
             if meta.raw_size_bytes == req.obj_raw_size && same_tenant_visible {
-                if let Some(ref peer_tok) = ctx.peer_token_id {
-                    self.state
-                        .record_worker_uploaded_digest(peer_tok, &req.obj_digest);
-                }
                 return Ok(Response::new(RequestDtltoOutputUploadUrlResponse {
                     already_present: true,
                     is_transient_fallback: false,
@@ -11841,17 +11836,19 @@ impl DtltoService for DtltoServiceImpl {
         }
 
         let ticket_ttl = Duration::from_secs(s3.presign_ttl_secs().saturating_add(60));
-        if !self.state.record_pending_presigned_upload(
-            caller_key,
+        self.state.register_dtlto_persistent_output_ticket(
+            &req.task_id,
+            &req.batch_id,
+            &req.parent_job_id,
+            req.job_index,
+            caller_worker_token_id,
             &req.obj_digest,
             req.obj_raw_size,
             ticket_ttl,
-        ) {
-            return Err(Status::resource_exhausted(
-                "pending presigned upload limit reached",
-            ));
-        }
+        )?;
         let presigned = s3.presign_put(&req.obj_digest).map_err(|e| {
+            self.state
+                .remove_dtlto_persistent_output_ticket(&req.batch_id, &req.task_id);
             let msg = format!(
                 "failed to presign DTLTO S3 PUT for {}: {e}",
                 req.obj_digest
@@ -11892,7 +11889,6 @@ impl DtltoService for DtltoServiceImpl {
             AuthPrincipal::Legacy => None,
             _ => return Err(Status::permission_denied("unauthorized caller")),
         };
-        let caller_key = caller_worker_token_id.unwrap_or("__legacy__");
         let req = request.into_inner();
         if !crate::dtlto_validate::is_valid_blake3_hex(&req.obj_digest) {
             return Err(Status::invalid_argument(format!(
@@ -11978,22 +11974,18 @@ impl DtltoService for DtltoServiceImpl {
             };
         }
 
-        let Some(expected_raw_size) = self
-            .state
-            .take_pending_presigned_upload(caller_key, &req.obj_digest)
-        else {
+        if let Err(err) = self.state.take_dtlto_persistent_output_ticket(
+            &req.task_id,
+            &req.batch_id,
+            &req.parent_job_id,
+            req.job_index,
+            caller_worker_token_id,
+            &req.obj_digest,
+            req.obj_raw_size,
+        ) {
             return Ok(Response::new(ConfirmDtltoOutputUploadResponse {
                 confirmed: false,
-                error: "missing or expired pending presigned upload ticket".to_string(),
-            }));
-        };
-        if expected_raw_size != req.obj_raw_size {
-            return Ok(Response::new(ConfirmDtltoOutputUploadResponse {
-                confirmed: false,
-                error: format!(
-                    "obj_raw_size {} does not match ticket {expected_raw_size}",
-                    req.obj_raw_size
-                ),
+                error: err,
             }));
         }
         if self.state.is_s3_spill_in_flight(&req.obj_digest) {
@@ -12002,12 +11994,38 @@ impl DtltoService for DtltoServiceImpl {
                 error: "S3 operation in flight for digest".to_string(),
             }));
         }
+        let cache_ns = if ctx.batch_ns.is_empty() {
+            LEGACY_NAMESPACE
+        } else {
+            ctx.batch_ns.as_str()
+        };
+        let is_privately_owned_by_other_tenant = || {
+            self.state.is_multi_tenant()
+                && s3.get_meta(&req.obj_digest).is_some()
+                && !self.state.cas_visibility.as_ref().is_some_and(|vis| {
+                    vis.is_public(&req.obj_digest)
+                        || vis.has_dtlto_blob(cache_ns, &req.obj_digest)
+                        || vis.is_visible(cache_ns, &req.obj_digest)
+                })
+        };
+        if is_privately_owned_by_other_tenant() {
+            return Ok(Response::new(ConfirmDtltoOutputUploadResponse {
+                confirmed: false,
+                error: "digest owned privately by another tenant".to_string(),
+            }));
+        }
         match s3.head_object(&req.obj_digest).await {
             Ok(Some(s3_size)) if s3_size > 0 => {
                 if self.state.is_s3_spill_in_flight(&req.obj_digest) {
                     return Ok(Response::new(ConfirmDtltoOutputUploadResponse {
                         confirmed: false,
                         error: "S3 operation in flight for digest".to_string(),
+                    }));
+                }
+                if is_privately_owned_by_other_tenant() {
+                    return Ok(Response::new(ConfirmDtltoOutputUploadResponse {
+                        confirmed: false,
+                        error: "digest owned privately by another tenant".to_string(),
                     }));
                 }
                 if let Some(meta) = s3.get_meta(&req.obj_digest)
@@ -31656,8 +31674,8 @@ mod tests {
         .await;
 
         let store = coord.state.auth_store.as_ref().unwrap();
-        let make_token = |role: AuthRole, tenant_id: Option<&str>, label: &str| {
-            store
+        let make_token_with_id = |role: AuthRole, tenant_id: Option<&str>, label: &str| {
+            let created = store
                 .create_token(CreateTokenParams {
                     role,
                     tenant_id: tenant_id.map(str::to_string),
@@ -31667,14 +31685,15 @@ mod tests {
                     expires_at_unix_secs: None,
                     label: label.to_string(),
                 })
-                .unwrap()
-                .plaintext_token
+                .unwrap();
+            (created.record.token_id, created.plaintext_token)
         };
-        let tenant_a = make_token(AuthRole::Tenant, Some("tenant-a"), "a");
-        let tenant_b = make_token(AuthRole::Tenant, Some("tenant-b"), "b");
-        let leader_secret = make_token(AuthRole::Worker, None, "leader");
-        let peer_secret = make_token(AuthRole::Worker, None, "peer");
-        let other_peer_secret = make_token(AuthRole::Worker, None, "other-peer");
+        let (_, tenant_a) = make_token_with_id(AuthRole::Tenant, Some("tenant-a"), "a");
+        let (_, tenant_b) = make_token_with_id(AuthRole::Tenant, Some("tenant-b"), "b");
+        let (_, leader_secret) = make_token_with_id(AuthRole::Worker, None, "leader");
+        let (_, peer_secret) = make_token_with_id(AuthRole::Worker, None, "peer");
+        let (other_peer_token_id, other_peer_secret) =
+            make_token_with_id(AuthRole::Worker, None, "other-peer");
 
         let ic_for = |secret: &crate::transport::AuthTokenSecret| {
             BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
@@ -32287,6 +32306,1037 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .is_visible("tenant-b", &obj_digest)
+        );
+
+        // (e) Same-tenant already_present hit on a fresh peer must NOT mint
+        // verify_worker_output_provenance for Tenant B, while Tenant A still succeeds
+        // via cas_visibility.has_dtlto_blob.
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: parent_b.clone(),
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        ..Default::default()
+                    }),
+                    duration_ms: 10,
+                    inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                })),
+            })
+            .await
+            .unwrap();
+        drop(peer_tx);
+        drop(peer_rx);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while coord
+                .state
+                .admin_overview_snapshot()
+                .workers
+                .iter()
+                .any(|w| w.worker_id == "w-rpc-peer")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("w-rpc-peer must unregister before connecting w-rpc-peer2");
+        let (peer2_tx, mut peer2_rx) = connect_worker(
+            "w-rpc-peer2",
+            &other_peer_secret,
+            1.0,
+            sample_toolchain(),
+            vec![DtltoClangBackend {
+                llvm_major: 22,
+                supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            }],
+        )
+        .await;
+        let mut req_exec_a2 = sample_execute_request(Vec::new(), None);
+        req_exec_a2.normalized_args.push("--crate-name".to_string());
+        req_exec_a2.normalized_args.push("crate_a2".to_string());
+        let _stream_a2 = exec_a
+            .execute(req_exec_a2)
+            .await
+            .unwrap()
+            .into_inner();
+        let parent_a2 = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob a2, got {other:?}"),
+        };
+        let bc2 = vec![b'C'; 512];
+        let idx2 = vec![b'D'; 256];
+        let bc2_d = blake3::hash(&bc2).to_hex().to_string();
+        let idx2_d = blake3::hash(&idx2).to_hex().to_string();
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(
+                    ThinLtoBatchSubmit {
+                        batch_id: "batch-a2".to_string(),
+                        parent_job_id: parent_a2.clone(),
+                        llvm_major: 22,
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        common_backend_args: vec!["-O2".to_string()],
+                        jobs: vec![ThinLtoJobSpec {
+                            job_index: 0,
+                            primary_bc_name: format!("{bc2_d}.0.bc"),
+                            primary_bc_digest: bc2_d.clone(),
+                            index_bc_name: format!("{idx2_d}.0.thinlto.bc"),
+                            index_bc_digest: idx2_d.clone(),
+                            imports: Vec::new(),
+                            primary_bc_raw_size: 512,
+                            cluster_affinity_digest: String::new(),
+                        }],
+                        input_sizes: vec![
+                            DtltoInputSize {
+                                digest: bc2_d,
+                                raw_size: 512,
+                            },
+                            DtltoInputSize {
+                                digest: idx2_d,
+                                raw_size: 256,
+                            },
+                        ],
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let req_a2 = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(r)) => r,
+            other => panic!("expected ThinLtoRequestBlobs a2, got {other:?}"),
+        };
+        put_url_and_upload(&req_a2.s3_upload_plans[0].presigned_put_url, b"pack".to_vec()).await;
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(
+                    ThinLtoBatchInputsReady {
+                        batch_id: "batch-a2".to_string(),
+                        parent_job_id: parent_a2.clone(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let task_a2 = match tokio::time::timeout(Duration::from_secs(3), peer2_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoBackendTask(t)) => t,
+            other => panic!("expected ThinLtoBackendTask a2, got {other:?}"),
+        };
+        let url_resp_a2 = other_peer_dtlto
+            .request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
+                batch_id: "batch-a2".to_string(),
+                parent_job_id: parent_a2.clone(),
+                job_index: 0,
+                obj_digest: obj_digest.clone(),
+                obj_raw_size: obj_raw.len() as u64,
+                task_id: task_a2.task_id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(url_resp_a2.already_present);
+        assert!(
+            !coord
+                .state
+                .verify_worker_output_provenance(&[&other_peer_token_id], "tenant-b", &obj_digest),
+            "same-tenant already_present hit must NOT grant cross-tenant provenance"
+        );
+        peer2_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBackendDone(
+                    ThinLtoBackendDone {
+                        task_id: task_a2.task_id.clone(),
+                        batch_id: "batch-a2".to_string(),
+                        parent_job_id: parent_a2.clone(),
+                        job_index: 0,
+                        ok: true,
+                        obj_digest: obj_digest.clone(),
+                        obj_raw_size: obj_raw.len() as u64,
+                        obj_zstd_inline: Vec::new(),
+                        error: String::new(),
+                        duration_ms: 5,
+                        oom_killed: false,
+                        oom_limit_bytes: 0,
+                        obj_is_transient_s3: false,
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let res_a2 = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoJobResult(r)) => r,
+            other => panic!("expected ThinLtoJobResult a2, got {other:?}"),
+        };
+        assert!(!res_a2.compile_locally);
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn dtlto_output_upload_rpc_concurrent_same_digest_tasks_confirm_without_clobbering() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::proto::{
+            ConfirmDtltoOutputUploadRequest, DtltoClangBackend, DtltoInputSize,
+            RequestDtltoOutputUploadUrlRequest, ThinLtoBackendDone, ThinLtoBatchInputsReady,
+            ThinLtoBatchSubmit, ThinLtoJobSpec,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let objects: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let objects_srv = Arc::clone(&objects);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let objects_conn = Arc::clone(&objects_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut parts = header_str.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let raw_path = parts.next().unwrap_or("");
+                    let key_path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
+                    let content_length = header_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if method == "PUT" {
+                        while buf.len() < header_end + content_length {
+                            let n = sock.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        let body = buf[header_end..header_end + content_length].to_vec();
+                        objects_conn.lock().unwrap().insert(key_path, body);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if method == "HEAD" {
+                        let len_opt = objects_conn.lock().unwrap().get(&key_path).map(Vec::len);
+                        if let Some(len) = len_opt {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                        }
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = false;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+            cfg.coordinator.dtlto_transient_cas_max_bytes = 64 * 1024 * 1024;
+            cfg.coordinator.dtlto_cache_max_entries_per_tenant = 32;
+            cfg.coordinator.dtlto_cache_max_bytes_per_tenant = 16 * 1024 * 1024;
+            cfg.coordinator.s3_bucket = Some("test-bucket".to_string());
+            cfg.coordinator.s3_region = "us-east-1".to_string();
+            cfg.coordinator.s3_endpoint_url = Some(format!("http://{addr}"));
+            cfg.coordinator.s3_prefix = "cas".to_string();
+            cfg.coordinator.s3_tier_threshold_bytes = 1024 * 1024;
+            cfg.coordinator.s3_access_key_id = Some("AKIAIOSFODNN7EXAMPLE".to_string());
+            cfg.coordinator.s3_secret_access_key = Some(
+                crate::transport::AuthTokenSecret::new(
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                )
+                .unwrap(),
+            );
+        })
+        .await;
+
+        let connect_worker = |id: &str,
+                              speed_score: f64,
+                              tc: ToolchainInfo,
+                              backends: Vec<DtltoClangBackend>| {
+            let ch = coord.channel.clone();
+            let id = id.to_string();
+            async move {
+                let mut wc = WorkerServiceClient::new(ch);
+                let (tx, rx) = mpsc::channel(32);
+                tx.send(WorkerToCoordinator {
+                    msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                        worker_id: id,
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![tc],
+                        speed_score,
+                        sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                        tenant_pool: "default".to_string(),
+                        dtlto_clang_backends: backends,
+                        ..Default::default()
+                    })),
+                })
+                .await
+                .unwrap();
+                let mut stream = wc
+                    .worker_session(ReceiverStream::new(rx))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert!(matches!(
+                    stream.message().await.unwrap().unwrap().msg,
+                    Some(coordinator_to_worker::Msg::Registered(_))
+                ));
+                (tx, stream)
+            }
+        };
+
+        let mut tc_leader = sample_toolchain();
+        tc_leader.supports_dtlto_leader = true;
+        let (leader_tx, mut leader_rx) =
+            connect_worker("w-conc-leader", 100.0, tc_leader, Vec::new()).await;
+        let (peer_tx, mut peer_rx) = connect_worker(
+            "w-conc-peer",
+            1.0,
+            sample_toolchain(),
+            vec![DtltoClangBackend {
+                llvm_major: 22,
+                supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            }],
+        )
+        .await;
+
+        let mut exec = ExecutionServiceClient::new(coord.channel.clone());
+        let _stream = exec
+            .execute(sample_execute_request(Vec::new(), None))
+            .await
+            .unwrap()
+            .into_inner();
+        let parent_job_id = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+
+        let bc = vec![b'B'; 512];
+        let idx = vec![b'I'; 256];
+        let bc_d = blake3::hash(&bc).to_hex().to_string();
+        let idx_d = blake3::hash(&idx).to_hex().to_string();
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(
+                    ThinLtoBatchSubmit {
+                        batch_id: "batch-conc".to_string(),
+                        parent_job_id: parent_job_id.clone(),
+                        llvm_major: 22,
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        common_backend_args: vec!["-O2".to_string()],
+                        jobs: vec![
+                            ThinLtoJobSpec {
+                                job_index: 0,
+                                primary_bc_name: format!("{bc_d}.0.bc"),
+                                primary_bc_digest: bc_d.clone(),
+                                index_bc_name: format!("{idx_d}.0.thinlto.bc"),
+                                index_bc_digest: idx_d.clone(),
+                                imports: Vec::new(),
+                                primary_bc_raw_size: 512,
+                                cluster_affinity_digest: String::new(),
+                            },
+                            ThinLtoJobSpec {
+                                job_index: 1,
+                                primary_bc_name: format!("{bc_d}.1.bc"),
+                                primary_bc_digest: bc_d.clone(),
+                                index_bc_name: format!("{idx_d}.1.thinlto.bc"),
+                                index_bc_digest: idx_d.clone(),
+                                imports: Vec::new(),
+                                primary_bc_raw_size: 512,
+                                cluster_affinity_digest: String::new(),
+                            },
+                        ],
+                        input_sizes: vec![
+                            DtltoInputSize {
+                                digest: bc_d,
+                                raw_size: 512,
+                            },
+                            DtltoInputSize {
+                                digest: idx_d,
+                                raw_size: 256,
+                            },
+                        ],
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let req_blobs = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(r)) => r,
+            other => panic!("expected ThinLtoRequestBlobs, got {other:?}"),
+        };
+        reqwest::Client::new()
+            .put(&req_blobs.s3_upload_plans[0].presigned_put_url)
+            .body(b"pack".to_vec())
+            .send()
+            .await
+            .unwrap();
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(
+                    ThinLtoBatchInputsReady {
+                        batch_id: "batch-conc".to_string(),
+                        parent_job_id: parent_job_id.clone(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+
+        let task0 = match tokio::time::timeout(Duration::from_secs(3), peer_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoBackendTask(t)) => t,
+            other => panic!("expected ThinLtoBackendTask 0, got {other:?}"),
+        };
+        let task1 = match tokio::time::timeout(Duration::from_secs(3), peer_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoBackendTask(t)) => t,
+            other => panic!("expected ThinLtoBackendTask 1, got {other:?}"),
+        };
+
+        let obj_raw = vec![0x5a; 64 * 1024];
+        let obj_digest = blake3::hash(&obj_raw).to_hex().to_string();
+        let obj_zst = zstd::bulk::compress(&obj_raw, crate::cas::ZSTD_LEVEL_DEFAULT).unwrap();
+
+        let mut peer_dtlto = DtltoServiceClient::new(coord.channel.clone());
+        let mut peer_dtlto_0 = peer_dtlto.clone();
+        let mut peer_dtlto_1 = peer_dtlto.clone();
+        // Both tasks request upload URLs concurrently before either confirms.
+        let (resp0, resp1) = tokio::join!(
+            peer_dtlto_0.request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
+                batch_id: "batch-conc".to_string(),
+                parent_job_id: parent_job_id.clone(),
+                job_index: task0.job_index,
+                obj_digest: obj_digest.clone(),
+                obj_raw_size: obj_raw.len() as u64,
+                task_id: task0.task_id.clone(),
+            }),
+            peer_dtlto_1.request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
+                batch_id: "batch-conc".to_string(),
+                parent_job_id: parent_job_id.clone(),
+                job_index: task1.job_index,
+                obj_digest: obj_digest.clone(),
+                obj_raw_size: obj_raw.len() as u64,
+                task_id: task1.task_id.clone(),
+            })
+        );
+        let url0 = resp0.unwrap().into_inner();
+        let url1 = resp1.unwrap().into_inner();
+        assert!(!url0.already_present && !url0.is_transient_fallback);
+        assert!(!url1.already_present && !url1.is_transient_fallback);
+
+        for url in [&url0.presigned_put_url, &url1.presigned_put_url] {
+            let put_resp = reqwest::Client::new()
+                .put(url)
+                .body(obj_zst.clone())
+                .send()
+                .await
+                .unwrap();
+            assert!(put_resp.status().is_success());
+        }
+
+        // Both tasks confirm cleanly without clobbering each other's ticket!
+        let conf0 = peer_dtlto
+            .confirm_dtlto_output_upload(ConfirmDtltoOutputUploadRequest {
+                batch_id: "batch-conc".to_string(),
+                parent_job_id: parent_job_id.clone(),
+                job_index: task0.job_index,
+                obj_digest: obj_digest.clone(),
+                obj_raw_size: obj_raw.len() as u64,
+                is_transient_fallback: false,
+                task_id: task0.task_id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(conf0.confirmed, "conf0 failed: {}", conf0.error);
+
+        let conf1 = peer_dtlto
+            .confirm_dtlto_output_upload(ConfirmDtltoOutputUploadRequest {
+                batch_id: "batch-conc".to_string(),
+                parent_job_id: parent_job_id.clone(),
+                job_index: task1.job_index,
+                obj_digest: obj_digest.clone(),
+                obj_raw_size: obj_raw.len() as u64,
+                is_transient_fallback: false,
+                task_id: task1.task_id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(conf1.confirmed, "conf1 failed: {}", conf1.error);
+
+        for t in [&task0, &task1] {
+            peer_tx
+                .send(WorkerToCoordinator {
+                    msg: Some(worker_to_coordinator::Msg::ThinLtoBackendDone(
+                        ThinLtoBackendDone {
+                            task_id: t.task_id.clone(),
+                            batch_id: "batch-conc".to_string(),
+                            parent_job_id: parent_job_id.clone(),
+                            job_index: t.job_index,
+                            ok: true,
+                            obj_digest: obj_digest.clone(),
+                            obj_raw_size: obj_raw.len() as u64,
+                            obj_zstd_inline: Vec::new(),
+                            error: String::new(),
+                            duration_ms: 5,
+                            oom_killed: false,
+                            oom_limit_bytes: 0,
+                            obj_is_transient_s3: false,
+                        },
+                    )),
+                })
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let res = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .msg
+            {
+                Some(coordinator_to_worker::Msg::ThinLtoJobResult(r)) => r,
+                other => panic!("expected ThinLtoJobResult, got {other:?}"),
+            };
+            assert!(!res.compile_locally);
+        }
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn dtlto_output_upload_rpc_confirm_rejects_private_other_tenant_toctou() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::proto::{
+            ConfirmDtltoOutputUploadRequest, DtltoClangBackend, DtltoInputSize,
+            RequestDtltoOutputUploadUrlRequest, ThinLtoBatchInputsReady, ThinLtoBatchSubmit,
+            ThinLtoJobSpec,
+        };
+        use crate::transport::BearerAuthInterceptor;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Notify;
+        use tonic::service::interceptor::InterceptedService;
+
+        let head_entered = Arc::new(Notify::new());
+        let head_release = Arc::new(Notify::new());
+        let hold_head = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let head_entered_srv = Arc::clone(&head_entered);
+        let head_release_srv = Arc::clone(&head_release);
+        let hold_head_srv = Arc::clone(&hold_head);
+
+        let objects: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let objects_srv = Arc::clone(&objects);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let objects_conn = Arc::clone(&objects_srv);
+                let head_entered_c = Arc::clone(&head_entered_srv);
+                let head_release_c = Arc::clone(&head_release_srv);
+                let hold_head_c = Arc::clone(&hold_head_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut parts = header_str.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let raw_path = parts.next().unwrap_or("");
+                    let key_path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
+                    let content_length = header_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if method == "PUT" {
+                        while buf.len() < header_end + content_length {
+                            let n = sock.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        let body = buf[header_end..header_end + content_length].to_vec();
+                        objects_conn.lock().unwrap().insert(key_path, body);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if method == "HEAD" {
+                        if hold_head_c.load(std::sync::atomic::Ordering::SeqCst) {
+                            head_entered_c.notify_one();
+                            head_release_c.notified().await;
+                        }
+                        let len_opt = objects_conn.lock().unwrap().get(&key_path).map(Vec::len);
+                        if let Some(len) = len_opt {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                        }
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+            cfg.coordinator.dtlto_transient_cas_max_bytes = 64 * 1024 * 1024;
+            cfg.coordinator.s3_bucket = Some("test-bucket".to_string());
+            cfg.coordinator.s3_region = "us-east-1".to_string();
+            cfg.coordinator.s3_endpoint_url = Some(format!("http://{addr}"));
+            cfg.coordinator.s3_prefix = "cas".to_string();
+            cfg.coordinator.s3_tier_threshold_bytes = 1024 * 1024;
+            cfg.coordinator.s3_access_key_id = Some("AKIAIOSFODNN7EXAMPLE".to_string());
+            cfg.coordinator.s3_secret_access_key = Some(
+                crate::transport::AuthTokenSecret::new(
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                )
+                .unwrap(),
+            );
+        })
+        .await;
+
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let make_token = |role: AuthRole, tenant_id: Option<&str>, label: &str| {
+            let c = store
+                .create_token(CreateTokenParams {
+                    role,
+                    tenant_id: tenant_id.map(str::to_string),
+                    allowed_pools: vec!["default".to_string()],
+                    worker_id_prefix: None,
+                    quotas: tenant_id.map(|_| TenantQuotas::pro()),
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap();
+            (c.record.token_id, c.plaintext_token)
+        };
+        let (_, tenant_b) = make_token(AuthRole::Tenant, Some("tenant-b"), "b");
+        let (_, leader_secret) = make_token(AuthRole::Worker, None, "leader");
+        let (peer_tok_id, peer_secret) = make_token(AuthRole::Worker, None, "peer");
+        let ic_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let mut tc_leader = sample_toolchain();
+        tc_leader.supports_dtlto_leader = true;
+        let connect_worker = |id: &str,
+                              secret: &crate::transport::AuthTokenSecret,
+                              speed_score: f64,
+                              tc: ToolchainInfo,
+                              backends: Vec<DtltoClangBackend>| {
+            let ch = coord.channel.clone();
+            let ic = ic_for(secret);
+            let id = id.to_string();
+            async move {
+                let mut wc = WorkerServiceClient::new(InterceptedService::new(ch, ic));
+                let (tx, rx) = mpsc::channel(32);
+                tx.send(WorkerToCoordinator {
+                    msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                        worker_id: id,
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![tc],
+                        speed_score,
+                        sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                        tenant_pool: "default".to_string(),
+                        dtlto_clang_backends: backends,
+                        ..Default::default()
+                    })),
+                })
+                .await
+                .unwrap();
+                let mut stream = wc
+                    .worker_session(ReceiverStream::new(rx))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert!(matches!(
+                    stream.message().await.unwrap().unwrap().msg,
+                    Some(coordinator_to_worker::Msg::Registered(_))
+                ));
+                (tx, stream)
+            }
+        };
+
+        let (leader_tx, mut leader_rx) =
+            connect_worker("w-toctou-leader", &leader_secret, 100.0, tc_leader, Vec::new()).await;
+        let (_peer_tx, mut peer_rx) = connect_worker(
+            "w-toctou-peer",
+            &peer_secret,
+            1.0,
+            sample_toolchain(),
+            vec![DtltoClangBackend {
+                llvm_major: 22,
+                supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            }],
+        )
+        .await;
+
+        let mut exec_b = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_b),
+        ));
+        let _stream_b = exec_b
+            .execute(sample_execute_request(Vec::new(), None))
+            .await
+            .unwrap()
+            .into_inner();
+        let parent_b = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob b, got {other:?}"),
+        };
+
+        let bc = vec![b'B'; 512];
+        let idx = vec![b'I'; 256];
+        let bc_d = blake3::hash(&bc).to_hex().to_string();
+        let idx_d = blake3::hash(&idx).to_hex().to_string();
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(
+                    ThinLtoBatchSubmit {
+                        batch_id: "batch-toctou".to_string(),
+                        parent_job_id: parent_b.clone(),
+                        llvm_major: 22,
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        common_backend_args: vec!["-O2".to_string()],
+                        jobs: vec![
+                            ThinLtoJobSpec {
+                                job_index: 0,
+                                primary_bc_name: format!("{bc_d}.0.bc"),
+                                primary_bc_digest: bc_d.clone(),
+                                index_bc_name: format!("{idx_d}.0.thinlto.bc"),
+                                index_bc_digest: idx_d.clone(),
+                                imports: Vec::new(),
+                                primary_bc_raw_size: 512,
+                                cluster_affinity_digest: String::new(),
+                            },
+                            ThinLtoJobSpec {
+                                job_index: 1,
+                                primary_bc_name: format!("{bc_d}.1.bc"),
+                                primary_bc_digest: bc_d.clone(),
+                                index_bc_name: format!("{idx_d}.1.thinlto.bc"),
+                                index_bc_digest: idx_d.clone(),
+                                imports: Vec::new(),
+                                primary_bc_raw_size: 512,
+                                cluster_affinity_digest: String::new(),
+                            },
+                        ],
+                        input_sizes: vec![
+                            DtltoInputSize {
+                                digest: bc_d,
+                                raw_size: 512,
+                            },
+                            DtltoInputSize {
+                                digest: idx_d,
+                                raw_size: 256,
+                            },
+                        ],
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let req_blobs = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(r)) => r,
+            other => panic!("expected ThinLtoRequestBlobs, got {other:?}"),
+        };
+        reqwest::Client::new()
+            .put(&req_blobs.s3_upload_plans[0].presigned_put_url)
+            .body(b"pack".to_vec())
+            .send()
+            .await
+            .unwrap();
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(
+                    ThinLtoBatchInputsReady {
+                        batch_id: "batch-toctou".to_string(),
+                        parent_job_id: parent_b.clone(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+
+        let task0 = match tokio::time::timeout(Duration::from_secs(3), peer_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoBackendTask(t)) => t,
+            other => panic!("expected ThinLtoBackendTask 0, got {other:?}"),
+        };
+        let task1 = match tokio::time::timeout(Duration::from_secs(3), peer_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoBackendTask(t)) => t,
+            other => panic!("expected ThinLtoBackendTask 1, got {other:?}"),
+        };
+
+        let mut peer_dtlto = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&peer_secret),
+        ));
+
+        // 1. Post-HEAD TOCTOU: meta is None before HEAD, then tenant-a records meta while HEAD is in flight.
+        let obj_toctou = vec![0x33; 64 * 1024];
+        let digest_toctou = blake3::hash(&obj_toctou).to_hex().to_string();
+        let zst_toctou =
+            zstd::bulk::compress(&obj_toctou, crate::cas::ZSTD_LEVEL_DEFAULT).unwrap();
+        let url_resp_0 = peer_dtlto
+            .request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
+                batch_id: "batch-toctou".to_string(),
+                parent_job_id: parent_b.clone(),
+                job_index: task0.job_index,
+                obj_digest: digest_toctou.clone(),
+                obj_raw_size: obj_toctou.len() as u64,
+                task_id: task0.task_id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!url_resp_0.already_present && !url_resp_0.is_transient_fallback);
+        reqwest::Client::new()
+            .put(&url_resp_0.presigned_put_url)
+            .body(zst_toctou.clone())
+            .send()
+            .await
+            .unwrap();
+
+        hold_head.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut peer_dtlto_c = peer_dtlto.clone();
+        let parent_b_c = parent_b.clone();
+        let digest_c = digest_toctou.clone();
+        let task0_id = task0.task_id.clone();
+        let task0_idx = task0.job_index;
+        let obj_len = obj_toctou.len() as u64;
+        let conf_fut = tokio::spawn(async move {
+            peer_dtlto_c
+                .confirm_dtlto_output_upload(ConfirmDtltoOutputUploadRequest {
+                    batch_id: "batch-toctou".to_string(),
+                    parent_job_id: parent_b_c,
+                    job_index: task0_idx,
+                    obj_digest: digest_c,
+                    obj_raw_size: obj_len,
+                    is_transient_fallback: false,
+                    task_id: task0_id,
+                })
+                .await
+                .unwrap()
+                .into_inner()
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), head_entered.notified())
+            .await
+            .expect("confirm_dtlto_output_upload must reach S3 HEAD");
+        coord
+            .state
+            .s3_cas
+            .as_ref()
+            .unwrap()
+            .record_uploaded(&digest_toctou, obj_len, zst_toctou.len() as u64)
+            .unwrap();
+        coord
+            .state
+            .cas_visibility
+            .as_ref()
+            .unwrap()
+            .record_dtlto_blob("tenant-a", &digest_toctou, obj_len)
+            .unwrap();
+        hold_head.store(false, std::sync::atomic::Ordering::SeqCst);
+        head_release.notify_one();
+
+        let conf_0 = conf_fut.await.unwrap();
+        assert!(!conf_0.confirmed);
+        assert_eq!(conf_0.error, "digest owned privately by another tenant");
+        assert!(
+            !coord
+                .state
+                .verify_worker_output_provenance(&[&peer_tok_id], "tenant-b", &digest_toctou)
+        );
+
+        // 2. Pre-HEAD check: meta already exists privately for tenant-a before HEAD starts.
+        let obj_pre = vec![0x44; 64 * 1024];
+        let digest_pre = blake3::hash(&obj_pre).to_hex().to_string();
+        let zst_pre = zstd::bulk::compress(&obj_pre, crate::cas::ZSTD_LEVEL_DEFAULT).unwrap();
+        let url_resp_1 = peer_dtlto
+            .request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
+                batch_id: "batch-toctou".to_string(),
+                parent_job_id: parent_b.clone(),
+                job_index: task1.job_index,
+                obj_digest: digest_pre.clone(),
+                obj_raw_size: obj_pre.len() as u64,
+                task_id: task1.task_id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!url_resp_1.already_present && !url_resp_1.is_transient_fallback);
+        coord
+            .state
+            .s3_cas
+            .as_ref()
+            .unwrap()
+            .record_uploaded(&digest_pre, obj_pre.len() as u64, zst_pre.len() as u64)
+            .unwrap();
+        coord
+            .state
+            .cas_visibility
+            .as_ref()
+            .unwrap()
+            .record_dtlto_blob("tenant-a", &digest_pre, obj_pre.len() as u64)
+            .unwrap();
+        let conf_1 = peer_dtlto
+            .confirm_dtlto_output_upload(ConfirmDtltoOutputUploadRequest {
+                batch_id: "batch-toctou".to_string(),
+                parent_job_id: parent_b,
+                job_index: task1.job_index,
+                obj_digest: digest_pre.clone(),
+                obj_raw_size: obj_pre.len() as u64,
+                is_transient_fallback: false,
+                task_id: task1.task_id,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!conf_1.confirmed);
+        assert_eq!(conf_1.error, "digest owned privately by another tenant");
+        assert!(
+            !coord
+                .state
+                .verify_worker_output_provenance(&[&peer_tok_id], "tenant-b", &digest_pre)
         );
 
         srv_handle.abort();
