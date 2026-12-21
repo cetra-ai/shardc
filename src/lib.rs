@@ -1,6 +1,7 @@
 #[cfg(unix)]
 pub mod action_cache;
 pub mod action_key;
+pub mod binary_delta;
 pub mod cas;
 pub mod cli;
 pub mod client;
