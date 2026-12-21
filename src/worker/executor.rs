@@ -47,6 +47,8 @@ pub(crate) const DTLTO_IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MAX_DTLTO_IPC_REQUEST_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_DTLTO_IPC_ACCEPTS_PER_JOB: usize = 4;
 pub(crate) const MAX_DIST_FILE_JSON_BYTES: usize = 64 * 1024 * 1024;
+const DTLTO_MATERIALIZE_CONCURRENCY: usize = 8;
+const DTLTO_RESULT_CHANNEL_CAP: usize = 64;
 
 #[derive(Debug)]
 pub enum OutputUploadPayload {
@@ -214,6 +216,40 @@ pub struct DtltoBatchExecutionOutcome {
     pub results: Vec<crate::proto::ThinLtoJobResult>,
 }
 
+fn verify_and_write_dtlto_object_atomic(
+    bytes: &[u8],
+    expected_size: u64,
+    expected_digest: &str,
+    target_triple: &str,
+    emit_dir: &Path,
+    out_rel: &Path,
+    label: &str,
+) -> Result<(), String> {
+    if bytes.len() as u64 != expected_size {
+        return Err(format!(
+            "{label} output size mismatch: expected {expected_size}, got {}",
+            bytes.len()
+        ));
+    }
+    let actual_digest = blake3::hash(bytes).to_hex().to_string();
+    if actual_digest != expected_digest {
+        return Err(format!(
+            "{label} output digest mismatch: expected {expected_digest}, got {actual_digest}"
+        ));
+    }
+    if !crate::worker::clang::is_valid_object_for_target(bytes, target_triple) {
+        return Err(format!(
+            "{label} output is not a valid object for target {target_triple}"
+        ));
+    }
+    safe_fs::write_confined_regular_file_atomic(emit_dir, out_rel, bytes, 0o644).map_err(|e| {
+        format!(
+            "{label} failed atomic write to {}: {e}",
+            out_rel.display()
+        )
+    })
+}
+
 #[async_trait::async_trait]
 pub trait DtltoHostBridge: Send + Sync {
     /// Two-phase Coordinator batch submit -> upload missing transient blobs via `safe_fs` -> Ok(()).
@@ -233,12 +269,64 @@ pub trait DtltoHostBridge: Send + Sync {
         job_count: usize,
     ) -> Result<DtltoBatchExecutionOutcome, String>;
 
+    /// Signal inputs ready and stream each `ThinLtoJobResult` into `result_tx` as it arrives.
+    /// Default implementation delegates to `run_batch_and_collect_results` and forwards results.
+    async fn run_batch_and_stream_job_results(
+        &self,
+        batch_id: &str,
+        parent_job_id: &str,
+        job_count: usize,
+        result_tx: tokio::sync::mpsc::Sender<crate::proto::ThinLtoJobResult>,
+    ) -> Result<(), String> {
+        let outcome = self
+            .run_batch_and_collect_results(batch_id, parent_job_id, job_count)
+            .await?;
+        for res in outcome.results {
+            if result_tx.send(res).await.is_err() {
+                return Err("DTLTO result receiver dropped".to_string());
+            }
+        }
+        Ok(())
+    }
+
     /// Download a CAS-backed `.o` output (when `obj_zstd_inline` is empty) into raw bytes.
     async fn download_output_object(
         &self,
         digest: &str,
         expected_raw_size: u64,
     ) -> Result<Vec<u8>, String>;
+
+    /// Materializes a CAS-backed `.o` directly to `emit_dir/out_rel`, verifying exact size,
+    /// BLAKE3 digest, and target object header before atomic rename.
+    async fn materialize_output_object_to_file(
+        &self,
+        digest: &str,
+        expected_raw_size: u64,
+        emit_dir: &Path,
+        out_rel: &Path,
+        target_triple: &str,
+    ) -> Result<(), String> {
+        let bytes = self
+            .download_output_object(digest, expected_raw_size)
+            .await?;
+        let expected_digest = digest.to_string();
+        let emit_dir_c = emit_dir.to_path_buf();
+        let out_rel_c = out_rel.to_path_buf();
+        let target_c = target_triple.to_string();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            verify_and_write_dtlto_object_atomic(
+                &bytes,
+                expected_raw_size,
+                &expected_digest,
+                &target_c,
+                &emit_dir_c,
+                &out_rel_c,
+                "DTLTO",
+            )
+        })
+        .await
+        .map_err(|e| format!("DTLTO materialize task panicked: {e}"))?
+    }
 
     /// Best-effort cancel of an active batch and mailbox cleanup on timeout/error/fallback.
     async fn cancel_batch(&self, batch_id: &str, parent_job_id: &str, reason: &str);
@@ -2354,50 +2442,199 @@ async fn handle_dtlto_ipc_connection(
         };
     }
 
-    let collect_res = dtlto_cfg
-        .bridge
-        .run_batch_and_collect_results(&batch_id, &job_id, job_count)
+    let (result_tx, mut result_rx) = tokio::sync::mpsc::channel(DTLTO_RESULT_CHANNEL_CAP);
+    let mut seen: Vec<bool> = vec![false; job_count];
+    let mut received_count: usize = 0;
+    let mut local_jobs: Vec<usize> = Vec::new();
+    let mut remote_tasks: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
+    let mut rx_closed = false;
+    let mut first_err: Option<String> = None;
+
+    {
+        let mut producer_fut = Box::pin(dtlto_cfg.bridge.run_batch_and_stream_job_results(
+            &batch_id,
+            &job_id,
+            job_count,
+            result_tx,
+        ));
+        let mut producer_res: Option<Result<(), String>> = None;
+
+        while first_err.is_none()
+            && (producer_res.is_none() || !rx_closed || !remote_tasks.is_empty())
+        {
+            tokio::select! {
+                biased;
+                Some(joined) = remote_tasks.join_next(), if !remote_tasks.is_empty() => {
+                    match joined {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            first_err = Some(e);
+                        }
+                        Err(e) => {
+                            first_err = Some(format!("DTLTO remote materialize task panicked: {e}"));
+                        }
+                    }
+                }
+                res = &mut producer_fut, if producer_res.is_none() => {
+                    match res {
+                        Ok(()) => {
+                            producer_res = Some(Ok(()));
+                        }
+                        Err(e) => {
+                            producer_res = Some(Err(e.clone()));
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                maybe_res = result_rx.recv(), if !rx_closed && remote_tasks.len() < DTLTO_MATERIALIZE_CONCURRENCY => {
+                    match maybe_res {
+                        Some(res) => {
+                            if res.batch_id != batch_id || res.parent_job_id != job_id {
+                                first_err = Some(format!(
+                                    "DTLTO result batch/job mismatch: got ({}, {}), expected ({batch_id}, {job_id})",
+                                    res.batch_id, res.parent_job_id
+                                ));
+                                continue;
+                            }
+                            let idx = res.job_index as usize;
+                            if idx >= job_count {
+                                first_err = Some(format!(
+                                    "DTLTO result job_index {idx} out of range (job_count={job_count})"
+                                ));
+                                continue;
+                            }
+                            if seen[idx] {
+                                first_err = Some(format!("duplicate DTLTO result for job_index {idx}"));
+                                continue;
+                            }
+                            seen[idx] = true;
+                            received_count += 1;
+
+                            if res.compile_locally {
+                                local_jobs.push(idx);
+                                continue;
+                            }
+                            if res.obj_raw_size == 0
+                                || res.obj_raw_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+                            {
+                                first_err = Some(format!(
+                                    "DTLTO job {idx} returned invalid obj_raw_size {}",
+                                    res.obj_raw_size
+                                ));
+                                continue;
+                            }
+                            if !crate::dtlto_validate::is_valid_blake3_hex(&res.obj_digest) {
+                                first_err = Some(format!(
+                                    "DTLTO job {idx} returned invalid obj_digest {:?}",
+                                    res.obj_digest
+                                ));
+                                continue;
+                            }
+
+                            let bridge_c = Arc::clone(&dtlto_cfg.bridge);
+                            let target_c = dtlto_cfg.target_triple.clone();
+                            let emit_dir_c = emit_dir.clone();
+                            let out_rel_c = parsed.job_out_rels[idx].clone();
+                            remote_tasks.spawn(async move {
+                                if !res.obj_zstd_inline.is_empty() {
+                                    let zstd = res.obj_zstd_inline;
+                                    let raw_len = res.obj_raw_size as usize;
+                                    let expected_digest = res.obj_digest;
+                                    let expected_size = res.obj_raw_size;
+                                    tokio::task::spawn_blocking(move || -> Result<(), String> {
+                                        let bytes = crate::worker::bitcode::decompress_bitcode_inline(
+                                            &zstd, raw_len,
+                                        )
+                                        .map_err(|e| {
+                                            format!("DTLTO inline .o decompress failed: {e:#}")
+                                        })?;
+                                        verify_and_write_dtlto_object_atomic(
+                                            &bytes,
+                                            expected_size,
+                                            &expected_digest,
+                                            &target_c,
+                                            &emit_dir_c,
+                                            &out_rel_c,
+                                            &format!("DTLTO job {idx}"),
+                                        )
+                                    })
+                                    .await
+                                    .map_err(|e| {
+                                        format!("DTLTO remote materialize task panicked: {e}")
+                                    })?
+                                } else {
+                                    bridge_c
+                                        .materialize_output_object_to_file(
+                                            &res.obj_digest,
+                                            res.obj_raw_size,
+                                            &emit_dir_c,
+                                            &out_rel_c,
+                                            &target_c,
+                                        )
+                                        .await
+                                }
+                            });
+                        }
+                        None => {
+                            rx_closed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    drop(result_rx);
+
+    if first_err.is_some() {
+        remote_tasks.abort_all();
+        while remote_tasks.join_next().await.is_some() {}
+    } else if received_count != job_count {
+        first_err = Some(format!(
+            "DTLTO batch {batch_id} returned {received_count} results, expected {job_count}"
+        ));
+    }
+
+    if let Some(err) = first_err {
+        dtlto_cfg.bridge.cancel_batch(&batch_id, &job_id, &err).await;
+        *abort_state
+            .active_batch_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        let Some((granted_slots, cgroup_updated)) =
+            resume_dtlto_slots(slot_control_tx.as_ref(), cgroup_guard).await
+        else {
+            return DtltoConnOutcome::Fatal(ExecutionOutcome::ExecutionError(format!(
+                "DTLTO leader resume failed after batch error for job {job_id}: {err}"
+            )));
+        };
+        let _ = cleanup_dtlto_intermediates_async(
+            &dtlto_dir,
+            &emit_dir,
+            &tracked_emit_intermediates,
+        )
         .await;
+        send_dtlto_ipc_response(
+            &mut stream,
+            &crate::worker::lld_driver::LldDtltoIpcResponse {
+                ok: false,
+                fallback_whole_link: true,
+                error: err.clone(),
+            },
+        )
+        .await;
+        return DtltoConnOutcome::Done {
+            resumed_slots: Some((granted_slots, cgroup_updated)),
+            distribute_handled: true,
+            wall_ms: u64::try_from(distribute_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            local_fallback_jobs: 0,
+            fallback_reason: Some(err),
+        };
+    }
+
     *abort_state
         .active_batch_id
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
-
-    let outcome = match collect_res {
-        Ok(o) => o,
-        Err(err) => {
-            dtlto_cfg.bridge.cancel_batch(&batch_id, &job_id, &err).await;
-            let Some((granted_slots, cgroup_updated)) =
-                resume_dtlto_slots(slot_control_tx.as_ref(), cgroup_guard).await
-            else {
-                return DtltoConnOutcome::Fatal(ExecutionOutcome::ExecutionError(format!(
-                    "DTLTO leader resume failed after batch error for job {job_id}: {err}"
-                )));
-            };
-            let _ = cleanup_dtlto_intermediates_async(
-                &dtlto_dir,
-                &emit_dir,
-                &tracked_emit_intermediates,
-            )
-            .await;
-            send_dtlto_ipc_response(
-                &mut stream,
-                &crate::worker::lld_driver::LldDtltoIpcResponse {
-                    ok: false,
-                    fallback_whole_link: true,
-                    error: err.clone(),
-                },
-            )
-            .await;
-            return DtltoConnOutcome::Done {
-                resumed_slots: Some((granted_slots, cgroup_updated)),
-                distribute_handled: true,
-                wall_ms: u64::try_from(distribute_start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                local_fallback_jobs: 0,
-                fallback_reason: Some(err),
-            };
-        }
-    };
 
     let Some((granted_slots, cgroup_updated)) =
         resume_dtlto_slots(slot_control_tx.as_ref(), cgroup_guard).await
@@ -2408,137 +2645,6 @@ async fn handle_dtlto_ipc_connection(
     };
 
     let validate_and_materialize: Result<u64, String> = async {
-        if outcome.results.len() != job_count {
-            return Err(format!(
-                "DTLTO batch {batch_id} returned {} results, expected {job_count}",
-                outcome.results.len()
-            ));
-        }
-        let mut by_index: Vec<Option<crate::proto::ThinLtoJobResult>> =
-            (0..job_count).map(|_| None).collect();
-        for res in outcome.results {
-            if res.batch_id != batch_id || res.parent_job_id != job_id {
-                return Err(format!(
-                    "DTLTO result batch/job mismatch: got ({}, {}), expected ({batch_id}, {job_id})",
-                    res.batch_id, res.parent_job_id
-                ));
-            }
-            let idx = res.job_index as usize;
-            if idx >= job_count {
-                return Err(format!(
-                    "DTLTO result job_index {idx} out of range (job_count={job_count})"
-                ));
-            }
-            if by_index[idx].is_some() {
-                return Err(format!("duplicate DTLTO result for job_index {idx}"));
-            }
-            by_index[idx] = Some(res);
-        }
-
-        let mut local_jobs: Vec<usize> = Vec::new();
-        let mut remote_tasks = tokio::task::JoinSet::new();
-        let remote_sem = Arc::new(tokio::sync::Semaphore::new(8));
-
-        for (idx, slot) in by_index.into_iter().enumerate() {
-            let res = slot.ok_or_else(|| format!("missing DTLTO result for job_index {idx}"))?;
-            if res.compile_locally {
-                local_jobs.push(idx);
-                continue;
-            }
-            if res.obj_raw_size == 0
-                || res.obj_raw_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
-            {
-                return Err(format!(
-                    "DTLTO job {idx} returned invalid obj_raw_size {}",
-                    res.obj_raw_size
-                ));
-            }
-            if !crate::dtlto_validate::is_valid_blake3_hex(&res.obj_digest) {
-                return Err(format!(
-                    "DTLTO job {idx} returned invalid obj_digest {:?}",
-                    res.obj_digest
-                ));
-            }
-            let bridge_c = Arc::clone(&dtlto_cfg.bridge);
-            let target_c = dtlto_cfg.target_triple.clone();
-            let emit_dir_c = emit_dir.clone();
-            let out_rel_c = parsed.job_out_rels[idx].clone();
-            let sem_c = Arc::clone(&remote_sem);
-            remote_tasks.spawn(async move {
-                let _permit = sem_c
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| "remote DTLTO materialize semaphore closed".to_string())?;
-                let bytes = if !res.obj_zstd_inline.is_empty() {
-                    let zstd = res.obj_zstd_inline;
-                    let raw_len = res.obj_raw_size as usize;
-                    tokio::task::spawn_blocking(move || {
-                        crate::worker::bitcode::decompress_bitcode_inline(&zstd, raw_len)
-                            .map_err(|e| format!("DTLTO inline .o decompress failed: {e:#}"))
-                    })
-                    .await
-                    .map_err(|e| format!("DTLTO inline .o decompress task panicked: {e}"))??
-                } else {
-                    bridge_c
-                        .download_output_object(&res.obj_digest, res.obj_raw_size)
-                        .await?
-                };
-                let expected_digest = res.obj_digest;
-                let expected_size = res.obj_raw_size;
-                tokio::task::spawn_blocking(move || -> Result<(), String> {
-                    if bytes.len() as u64 != expected_size {
-                        return Err(format!(
-                            "DTLTO job {idx} output size mismatch: expected {expected_size}, got {}",
-                            bytes.len()
-                        ));
-                    }
-                    let actual_digest = blake3::hash(&bytes).to_hex().to_string();
-                    if actual_digest != expected_digest {
-                        return Err(format!(
-                            "DTLTO job {idx} output digest mismatch: expected {expected_digest}, got {actual_digest}"
-                        ));
-                    }
-                    if !crate::worker::clang::is_valid_object_for_target(&bytes, &target_c) {
-                        return Err(format!(
-                            "DTLTO job {idx} output is not a valid object for target {target_c}"
-                        ));
-                    }
-                    safe_fs::write_confined_regular_file_atomic(
-                        &emit_dir_c,
-                        &out_rel_c,
-                        &bytes,
-                        0o644,
-                    )
-                    .map_err(|e| {
-                        format!(
-                            "DTLTO job {idx} failed atomic write to {}: {e}",
-                            out_rel_c.display()
-                        )
-                    })?;
-                    Ok(())
-                })
-                .await
-                .map_err(|e| format!("DTLTO remote materialize task panicked: {e}"))??;
-                Ok::<(), String>(())
-            });
-        }
-
-        while let Some(joined) = remote_tasks.join_next().await {
-            match joined {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    remote_tasks.abort_all();
-                    while remote_tasks.join_next().await.is_some() {}
-                    return Err(e);
-                }
-                Err(e) => {
-                    remote_tasks.abort_all();
-                    while remote_tasks.join_next().await.is_some() {}
-                    return Err(format!("DTLTO remote materialize task failed: {e}"));
-                }
-            }
-        }
-
         let local_job_count = local_jobs.len() as u64;
         if !local_jobs.is_empty() {
             let Some(clang_bin) = dtlto_cfg.local_clang_bin.as_ref() else {
@@ -15334,5 +15440,715 @@ with open(out_dir + "/output.o", "wb") as f:
             primary_bytes.len() as u64
         );
         assert_eq!(parsed.submit.jobs[1].cluster_affinity_digest, "");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn make_valid_elf64_x86_64_obj_for_test(fill: u8, len: usize) -> Vec<u8> {
+        let mut buf = vec![fill; len.max(64)];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2;
+        buf[5] = 1;
+        buf[6] = 1;
+        buf[16..18].copy_from_slice(&1u16.to_le_bytes());
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_two_job_dist_fixture(
+        root: &Path,
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        let dtlto_dir = root.join("dtlto");
+        let emit_dir = root.join("emit");
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+        std::fs::create_dir_all(&emit_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let primary_bytes = b"BC\xc0\xdeprimary";
+        let primary_digest = blake3::hash(primary_bytes).to_hex().to_string();
+        let primary_name = format!("{primary_digest}.bc");
+        std::fs::write(dtlto_dir.join(&primary_name), primary_bytes).unwrap();
+        std::fs::write(emit_dir.join("m0.thinlto.bc"), b"idx-0").unwrap();
+        std::fs::write(emit_dir.join("m1.thinlto.bc"), b"idx-1").unwrap();
+
+        let dist_json = serde_json::json!({
+            "common": {
+                "args": [
+                    crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER,
+                    "-c",
+                    "--target=x86_64-unknown-linux-gnu",
+                    "-O2"
+                ],
+                "inputs": []
+            },
+            "jobs": [
+                {
+                    "args": [
+                        format!("/__shardc__/dtlto/{primary_name}"),
+                        "-fthinlto-index=/__shardc__/emit/m0.thinlto.bc",
+                        "-o",
+                        "/__shardc__/emit/m0.native.o"
+                    ],
+                    "inputs": [
+                        format!("/__shardc__/dtlto/{primary_name}"),
+                        "/__shardc__/emit/m0.thinlto.bc"
+                    ],
+                    "outputs": ["/__shardc__/emit/m0.native.o"]
+                },
+                {
+                    "args": [
+                        format!("/__shardc__/dtlto/{primary_name}"),
+                        "-fthinlto-index=/__shardc__/emit/m1.thinlto.bc",
+                        "-o",
+                        "/__shardc__/emit/m1.native.o"
+                    ],
+                    "inputs": [
+                        format!("/__shardc__/dtlto/{primary_name}"),
+                        "/__shardc__/emit/m1.thinlto.bc"
+                    ],
+                    "outputs": ["/__shardc__/emit/m1.native.o"]
+                }
+            ]
+        });
+        std::fs::write(
+            emit_dir.join("out.dist-file.json"),
+            serde_json::to_vec(&dist_json).unwrap(),
+        )
+        .unwrap();
+        (dtlto_dir, emit_dir, work_dir)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dtlto_pipelined_materialization_starts_before_batch_completes() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as TokioBufReader};
+
+        struct StreamingOrderBridge {
+            obj0: Vec<u8>,
+            obj0_digest: String,
+            obj1: Vec<u8>,
+            obj1_digest: String,
+            job0_on_disk: Arc<tokio::sync::Notify>,
+            job1_sent: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl DtltoHostBridge for StreamingOrderBridge {
+            async fn submit_and_upload_missing(
+                &self,
+                _submit: crate::proto::ThinLtoBatchSubmit,
+                _digest_to_host_file: HashMap<String, ConfinedHostFile>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+
+            async fn run_batch_and_collect_results(
+                &self,
+                _batch_id: &str,
+                _parent_job_id: &str,
+                _job_count: usize,
+            ) -> Result<DtltoBatchExecutionOutcome, String> {
+                Err("expected run_batch_and_stream_job_results".to_string())
+            }
+
+            async fn run_batch_and_stream_job_results(
+                &self,
+                batch_id: &str,
+                parent_job_id: &str,
+                _job_count: usize,
+                result_tx: tokio::sync::mpsc::Sender<crate::proto::ThinLtoJobResult>,
+            ) -> Result<(), String> {
+                result_tx
+                    .send(crate::proto::ThinLtoJobResult {
+                        batch_id: batch_id.to_string(),
+                        parent_job_id: parent_job_id.to_string(),
+                        job_index: 0,
+                        compile_locally: false,
+                        obj_digest: self.obj0_digest.clone(),
+                        obj_raw_size: self.obj0.len() as u64,
+                        obj_zstd_inline: Vec::new(),
+                        error: String::new(),
+                        from_cache: false,
+                    })
+                    .await
+                    .map_err(|_| "receiver dropped before job 0".to_string())?;
+
+                tokio::time::timeout(Duration::from_secs(5), self.job0_on_disk.notified())
+                    .await
+                    .map_err(|_| "timed out waiting for job 0 materialization on disk".to_string())?;
+
+                self.job1_sent.store(true, Ordering::SeqCst);
+                result_tx
+                    .send(crate::proto::ThinLtoJobResult {
+                        batch_id: batch_id.to_string(),
+                        parent_job_id: parent_job_id.to_string(),
+                        job_index: 1,
+                        compile_locally: false,
+                        obj_digest: self.obj1_digest.clone(),
+                        obj_raw_size: self.obj1.len() as u64,
+                        obj_zstd_inline: Vec::new(),
+                        error: String::new(),
+                        from_cache: false,
+                    })
+                    .await
+                    .map_err(|_| "receiver dropped before job 1".to_string())?;
+                Ok(())
+            }
+
+            async fn download_output_object(
+                &self,
+                digest: &str,
+                _expected_raw_size: u64,
+            ) -> Result<Vec<u8>, String> {
+                if digest == self.obj0_digest {
+                    Ok(self.obj0.clone())
+                } else if digest == self.obj1_digest {
+                    Ok(self.obj1.clone())
+                } else {
+                    Err(format!("unexpected digest {digest}"))
+                }
+            }
+
+            async fn cancel_batch(&self, _batch_id: &str, _parent_job_id: &str, _reason: &str) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (dtlto_dir, emit_dir, work_dir) = write_two_job_dist_fixture(dir.path());
+        let obj0 = make_valid_elf64_x86_64_obj_for_test(0x11, 256);
+        let obj1 = make_valid_elf64_x86_64_obj_for_test(0x22, 512);
+        let obj0_digest = blake3::hash(&obj0).to_hex().to_string();
+        let obj1_digest = blake3::hash(&obj1).to_hex().to_string();
+
+        let job0_on_disk = Arc::new(tokio::sync::Notify::new());
+        let job1_sent = Arc::new(AtomicBool::new(false));
+        let bridge = Arc::new(StreamingOrderBridge {
+            obj0: obj0.clone(),
+            obj0_digest,
+            obj1: obj1.clone(),
+            obj1_digest,
+            job0_on_disk: Arc::clone(&job0_on_disk),
+            job1_sent: Arc::clone(&job1_sent),
+        });
+
+        let emit_watch = emit_dir.join("m0.native.o");
+        let notify_c = Arc::clone(&job0_on_disk);
+        let job1_sent_c = Arc::clone(&job1_sent);
+        let watcher = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if emit_watch.is_file() {
+                    assert!(
+                        !job1_sent_c.load(Ordering::SeqCst),
+                        "job 0 must materialize on disk before job 1 is sent"
+                    );
+                    notify_c.notify_one();
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for m0.native.o on disk"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let (slot_tx, mut slot_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(msg) = slot_rx.recv().await {
+                match msg {
+                    SlotControlMsg::ParkDtlto { reply_tx } => {
+                        let _ = reply_tx.send(true);
+                    }
+                    SlotControlMsg::ResumeDtlto { reply_tx, .. } => {
+                        let _ = reply_tx.send(2);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (mut client_stream, server_stream) = tokio::net::UnixStream::pair().unwrap();
+        let tracked_arc = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let abort_state = Arc::new(DtltoAbortState::default());
+        let leader_cfg = DtltoLinkLeaderConfig {
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            bridge,
+            local_clang_bin: None,
+            work_dir,
+            transparent_dtlto: false,
+        };
+        let srv_fut = handle_dtlto_ipc_connection(
+            server_stream,
+            "job-stream-order".to_string(),
+            emit_dir.clone(),
+            dtlto_dir,
+            leader_cfg,
+            WorkerSandboxMode::None,
+            0,
+            Duration::from_secs(10),
+            Some(slot_tx),
+            None,
+            tracked_arc,
+            abort_state,
+            false,
+        );
+        let cli_fut = async move {
+            let req = serde_json::to_string(&crate::worker::lld_driver::LldDtltoIpcRequest::Distribute {
+                dist_file_path: "/__shardc__/emit/out.dist-file.json".to_string(),
+            })
+            .unwrap();
+            client_stream
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .unwrap();
+            client_stream.flush().await.unwrap();
+            let mut reader = TokioBufReader::new(client_stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            serde_json::from_str::<crate::worker::lld_driver::LldDtltoIpcResponse>(line.trim()).unwrap()
+        };
+
+        let (conn_out, resp) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(srv_fut, cli_fut)
+        })
+        .await
+        .expect("pipelined test must not deadlock");
+        watcher.await.unwrap();
+
+        assert!(resp.ok, "unexpected error: {}", resp.error);
+        assert!(job1_sent.load(Ordering::SeqCst));
+        assert!(matches!(
+            conn_out,
+            DtltoConnOutcome::Done {
+                resumed_slots: Some((2, false)),
+                distribute_handled: true,
+                local_fallback_jobs: 0,
+                fallback_reason: None,
+                ..
+            }
+        ));
+        assert_eq!(std::fs::read(emit_dir.join("m0.native.o")).unwrap(), obj0);
+        assert_eq!(std::fs::read(emit_dir.join("m1.native.o")).unwrap(), obj1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dtlto_pipelined_materialization_aborts_and_cancels_on_corrupt_object() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as TokioBufReader};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct CorruptAbortBridge {
+            expected_digest: String,
+            corrupt_bytes: Vec<u8>,
+            events: Arc<std::sync::Mutex<Vec<String>>>,
+            producer_dropped: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl DtltoHostBridge for CorruptAbortBridge {
+            async fn submit_and_upload_missing(
+                &self,
+                _submit: crate::proto::ThinLtoBatchSubmit,
+                _digest_to_host_file: HashMap<String, ConfinedHostFile>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+
+            async fn run_batch_and_collect_results(
+                &self,
+                _batch_id: &str,
+                _parent_job_id: &str,
+                _job_count: usize,
+            ) -> Result<DtltoBatchExecutionOutcome, String> {
+                Err("expected run_batch_and_stream_job_results".to_string())
+            }
+
+            async fn run_batch_and_stream_job_results(
+                &self,
+                batch_id: &str,
+                parent_job_id: &str,
+                _job_count: usize,
+                result_tx: tokio::sync::mpsc::Sender<crate::proto::ThinLtoJobResult>,
+            ) -> Result<(), String> {
+                let _drop_flag = DropFlag(Arc::clone(&self.producer_dropped));
+                result_tx
+                    .send(crate::proto::ThinLtoJobResult {
+                        batch_id: batch_id.to_string(),
+                        parent_job_id: parent_job_id.to_string(),
+                        job_index: 0,
+                        compile_locally: false,
+                        obj_digest: self.expected_digest.clone(),
+                        obj_raw_size: self.corrupt_bytes.len() as u64,
+                        obj_zstd_inline: Vec::new(),
+                        error: String::new(),
+                        from_cache: false,
+                    })
+                    .await
+                    .map_err(|_| "receiver dropped".to_string())?;
+                // Job 1 is intentionally never sent; consumer error must drop this future immediately.
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+
+            async fn download_output_object(
+                &self,
+                _digest: &str,
+                _expected_raw_size: u64,
+            ) -> Result<Vec<u8>, String> {
+                Ok(self.corrupt_bytes.clone())
+            }
+
+            async fn cancel_batch(&self, _batch_id: &str, _parent_job_id: &str, _reason: &str) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push("cancel_batch".to_string());
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (dtlto_dir, emit_dir, work_dir) = write_two_job_dist_fixture(dir.path());
+        let expected_obj = make_valid_elf64_x86_64_obj_for_test(0x33, 128);
+        let expected_digest = blake3::hash(&expected_obj).to_hex().to_string();
+        let corrupt_bytes = vec![0xFFu8; expected_obj.len()];
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let producer_dropped = Arc::new(AtomicBool::new(false));
+        let bridge = Arc::new(CorruptAbortBridge {
+            expected_digest,
+            corrupt_bytes,
+            events: Arc::clone(&events),
+            producer_dropped: Arc::clone(&producer_dropped),
+        });
+
+        let (slot_tx, mut slot_rx) = tokio::sync::mpsc::unbounded_channel();
+        let events_c = Arc::clone(&events);
+        tokio::spawn(async move {
+            while let Some(msg) = slot_rx.recv().await {
+                match msg {
+                    SlotControlMsg::ParkDtlto { reply_tx } => {
+                        let _ = reply_tx.send(true);
+                    }
+                    SlotControlMsg::ResumeDtlto { reply_tx, .. } => {
+                        events_c
+                            .lock()
+                            .unwrap()
+                            .push("resume_dtlto_slots".to_string());
+                        let _ = reply_tx.send(2);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (mut client_stream, server_stream) = tokio::net::UnixStream::pair().unwrap();
+        let tracked_arc = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let abort_state = Arc::new(DtltoAbortState::default());
+        let leader_cfg = DtltoLinkLeaderConfig {
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            bridge,
+            local_clang_bin: None,
+            work_dir,
+            transparent_dtlto: false,
+        };
+        let srv_fut = handle_dtlto_ipc_connection(
+            server_stream,
+            "job-corrupt-abort".to_string(),
+            emit_dir.clone(),
+            dtlto_dir.clone(),
+            leader_cfg,
+            WorkerSandboxMode::None,
+            0,
+            Duration::from_secs(10),
+            Some(slot_tx),
+            None,
+            tracked_arc,
+            Arc::clone(&abort_state),
+            false,
+        );
+        let cli_fut = async move {
+            let req = serde_json::to_string(&crate::worker::lld_driver::LldDtltoIpcRequest::Distribute {
+                dist_file_path: "/__shardc__/emit/out.dist-file.json".to_string(),
+            })
+            .unwrap();
+            client_stream
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .unwrap();
+            client_stream.flush().await.unwrap();
+            let mut reader = TokioBufReader::new(client_stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            serde_json::from_str::<crate::worker::lld_driver::LldDtltoIpcResponse>(line.trim()).unwrap()
+        };
+
+        let (conn_out, resp) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(srv_fut, cli_fut)
+        })
+        .await
+        .expect("corrupt abort must not hang waiting for job 1");
+
+        assert!(!resp.ok);
+        assert!(resp.fallback_whole_link);
+        assert!(producer_dropped.load(Ordering::SeqCst));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["cancel_batch".to_string(), "resume_dtlto_slots".to_string()]
+        );
+        assert!(abort_state.active_batch_id.lock().unwrap().is_none());
+        assert!(matches!(
+            conn_out,
+            DtltoConnOutcome::Done {
+                resumed_slots: Some((2, false)),
+                distribute_handled: true,
+                local_fallback_jobs: 0,
+                fallback_reason: Some(_),
+                ..
+            }
+        ));
+        assert!(std::fs::read_dir(&dtlto_dir).unwrap().next().is_none());
+        assert!(!emit_dir.join("out.dist-file.json").exists());
+        assert!(!emit_dir.join("m0.thinlto.bc").exists());
+        assert!(!emit_dir.join("m0.native.o").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dtlto_pipelined_defers_local_fallback_jobs_until_after_resume() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as TokioBufReader};
+
+        struct MixedRemoteAndLocalBridge {
+            obj0: Vec<u8>,
+            obj0_digest: String,
+        }
+
+        #[async_trait::async_trait]
+        impl DtltoHostBridge for MixedRemoteAndLocalBridge {
+            async fn submit_and_upload_missing(
+                &self,
+                _submit: crate::proto::ThinLtoBatchSubmit,
+                _digest_to_host_file: HashMap<String, ConfinedHostFile>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+
+            async fn run_batch_and_collect_results(
+                &self,
+                _batch_id: &str,
+                _parent_job_id: &str,
+                _job_count: usize,
+            ) -> Result<DtltoBatchExecutionOutcome, String> {
+                Err("expected run_batch_and_stream_job_results".to_string())
+            }
+
+            async fn run_batch_and_stream_job_results(
+                &self,
+                batch_id: &str,
+                parent_job_id: &str,
+                _job_count: usize,
+                result_tx: tokio::sync::mpsc::Sender<crate::proto::ThinLtoJobResult>,
+            ) -> Result<(), String> {
+                // Job 0: remote object materialized while parked.
+                result_tx
+                    .send(crate::proto::ThinLtoJobResult {
+                        batch_id: batch_id.to_string(),
+                        parent_job_id: parent_job_id.to_string(),
+                        job_index: 0,
+                        compile_locally: false,
+                        obj_digest: self.obj0_digest.clone(),
+                        obj_raw_size: self.obj0.len() as u64,
+                        obj_zstd_inline: Vec::new(),
+                        error: String::new(),
+                        from_cache: false,
+                    })
+                    .await
+                    .map_err(|_| "receiver dropped".to_string())?;
+                // Job 1: local Tier-1 fallback, deferred until after resume_dtlto_slots.
+                result_tx
+                    .send(crate::proto::ThinLtoJobResult {
+                        batch_id: batch_id.to_string(),
+                        parent_job_id: parent_job_id.to_string(),
+                        job_index: 1,
+                        compile_locally: true,
+                        obj_digest: String::new(),
+                        obj_raw_size: 0,
+                        obj_zstd_inline: Vec::new(),
+                        error: String::new(),
+                        from_cache: false,
+                    })
+                    .await
+                    .map_err(|_| "receiver dropped".to_string())?;
+                Ok(())
+            }
+
+            async fn download_output_object(
+                &self,
+                digest: &str,
+                _expected_raw_size: u64,
+            ) -> Result<Vec<u8>, String> {
+                if digest == self.obj0_digest {
+                    Ok(self.obj0.clone())
+                } else {
+                    Err(format!("unexpected digest {digest}"))
+                }
+            }
+
+            async fn cancel_batch(&self, _batch_id: &str, _parent_job_id: &str, _reason: &str) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (dtlto_dir, emit_dir, work_dir) = write_two_job_dist_fixture(dir.path());
+        let obj0 = make_valid_elf64_x86_64_obj_for_test(0x44, 192);
+        let obj0_digest = blake3::hash(&obj0).to_hex().to_string();
+
+        let resumed_flag = work_dir.join("resumed.flag");
+        let fake_clang = dir.path().join("clang-22");
+        std::fs::write(&fake_clang, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_clang, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_bwrap = dir.path().join("fake_bwrap.sh");
+        let script = format!(
+            r#"#!/bin/sh
+[ -f "{}" ] || exit 3
+OUT_DIR=""
+PREV=""
+PREV2=""
+for arg in "$@"; do
+  if [ "$PREV2" = "--bind" ] && [ "$arg" = "/__shardc__/emit" ]; then
+    OUT_DIR="$PREV"
+  fi
+  PREV2="$PREV"
+  PREV="$arg"
+done
+[ -n "$OUT_DIR" ] || exit 2
+/usr/bin/python3 -c '
+import sys
+out_dir = sys.argv[1]
+buf = bytearray(64)
+buf[0:4] = b"\x7fELF"
+buf[4] = 2
+buf[5] = 1
+buf[6] = 1
+buf[16:18] = (1).to_bytes(2, "little")
+buf[18:20] = (62).to_bytes(2, "little")
+buf[20:24] = (1).to_bytes(4, "little")
+with open(out_dir + "/output.o", "wb") as f:
+    f.write(buf)
+' "$OUT_DIR"
+"#,
+            resumed_flag.display()
+        );
+        std::fs::write(&fake_bwrap, script).unwrap();
+        std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bridge = Arc::new(MixedRemoteAndLocalBridge { obj0: obj0.clone(), obj0_digest });
+        let (slot_tx, mut slot_rx) = tokio::sync::mpsc::unbounded_channel();
+        let emit_dir_watch = emit_dir.clone();
+        let resumed_flag_c = resumed_flag.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = slot_rx.recv().await {
+                match msg {
+                    SlotControlMsg::ParkDtlto { reply_tx } => {
+                        let _ = reply_tx.send(true);
+                    }
+                    SlotControlMsg::ResumeDtlto { reply_tx, .. } => {
+                        assert!(
+                            emit_dir_watch.join("m0.native.o").is_file(),
+                            "remote job 0 must already be materialized before resume"
+                        );
+                        assert!(
+                            !emit_dir_watch.join("m1.native.o").exists(),
+                            "local Tier-1 job 1 must NOT execute before resume"
+                        );
+                        std::fs::write(&resumed_flag_c, b"1").unwrap();
+                        let _ = reply_tx.send(2);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (mut client_stream, server_stream) = tokio::net::UnixStream::pair().unwrap();
+        let tracked_arc = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let abort_state = Arc::new(DtltoAbortState::default());
+        let leader_cfg = DtltoLinkLeaderConfig {
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            bridge,
+            local_clang_bin: Some(fake_clang),
+            work_dir,
+            transparent_dtlto: false,
+        };
+        let srv_fut = handle_dtlto_ipc_connection(
+            server_stream,
+            "job-defer-local".to_string(),
+            emit_dir.clone(),
+            dtlto_dir,
+            leader_cfg,
+            WorkerSandboxMode::LinuxNs {
+                bwrap_bin: fake_bwrap,
+                max_job_fsize_bytes: 0,
+                helper_exe: None,
+                cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+                seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+            },
+            0,
+            Duration::from_secs(10),
+            Some(slot_tx),
+            None,
+            tracked_arc,
+            abort_state,
+            false,
+        );
+        let cli_fut = async move {
+            let req = serde_json::to_string(&crate::worker::lld_driver::LldDtltoIpcRequest::Distribute {
+                dist_file_path: "/__shardc__/emit/out.dist-file.json".to_string(),
+            })
+            .unwrap();
+            client_stream
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .unwrap();
+            client_stream.flush().await.unwrap();
+            let mut reader = TokioBufReader::new(client_stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            serde_json::from_str::<crate::worker::lld_driver::LldDtltoIpcResponse>(line.trim()).unwrap()
+        };
+
+        let (conn_out, resp) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(srv_fut, cli_fut)
+        })
+        .await
+        .expect("mixed remote+local test must complete");
+
+        assert!(resp.ok, "unexpected error: {}", resp.error);
+        assert!(matches!(
+            conn_out,
+            DtltoConnOutcome::Done {
+                resumed_slots: Some((2, false)),
+                distribute_handled: true,
+                local_fallback_jobs: 1,
+                fallback_reason: None,
+                ..
+            }
+        ));
+        assert_eq!(std::fs::read(emit_dir.join("m0.native.o")).unwrap(), obj0);
+        let local_o = std::fs::read(emit_dir.join("m1.native.o")).unwrap();
+        assert!(crate::worker::clang::is_valid_object_for_target(
+            &local_o,
+            "x86_64-unknown-linux-gnu"
+        ));
     }
 }
