@@ -628,7 +628,9 @@ where
 /// Mach-O 64-bit header having `MH_MAGIC_64` (`[0xcf, 0xfa, 0xed, 0xfe]`) and
 /// `filetype == MH_EXECUTE` (`2`), skipping `.dSYM` DWARF bundles (`MH_DSYM = 10`),
 /// objects (`MH_OBJECT = 1`), and dylibs (`MH_DYLIB = 6`). Zero-cost no-op on non-macOS hosts.
-pub(crate) fn maybe_codesign_staged_macho(path: &Path, is_executable: bool) -> anyhow::Result<()> {
+///
+/// Returns `Ok(true)` iff ad-hoc `codesign` ran and mutated `path` on macOS; `Ok(false)` otherwise.
+pub(crate) fn maybe_codesign_staged_macho(path: &Path, is_executable: bool) -> anyhow::Result<bool> {
     #[cfg(target_os = "macos")]
     {
         codesign_macho_file_with_runner(path, is_executable, |p| {
@@ -660,23 +662,23 @@ pub(crate) fn maybe_codesign_staged_macho(path: &Path, is_executable: bool) -> a
                 );
             }
             Ok(())
-        })?;
-        Ok(())
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (path, is_executable);
-        Ok(())
+        Ok(false)
     }
 }
 
+/// Atomically copies `staged_path` to `dest`, returning `Ok(mutated_by_postprocess)`.
 pub(crate) fn copy_staged_to_dest_atomic(
     staged_path: &Path,
     dest: &Path,
     is_executable: bool,
     unlink_staged: bool,
-) -> anyhow::Result<()> {
-    crate::client::materialize::reflink_or_copy_to_dest_atomic(
+) -> anyhow::Result<bool> {
+    let mutated = crate::client::materialize::reflink_or_copy_to_dest_atomic(
         staged_path,
         dest,
         is_executable,
@@ -685,7 +687,7 @@ pub(crate) fn copy_staged_to_dest_atomic(
     if unlink_staged {
         let _ = fs::remove_file(staged_path);
     }
-    Ok(())
+    Ok(mutated)
 }
 
 /// Generalized from `wrap.rs:232-252` by taking `is_probe: bool`.

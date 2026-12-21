@@ -15,6 +15,7 @@ use anyhow::Context;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use crate::action_key::{validate_clippy_args, validate_clippy_disable_docs_links};
+use crate::client::cache::{BinaryBaseLogicalKey, BinaryBaseStatEntry, BinaryFileIdentity};
 use crate::client::cargo_cmd::{THINLTO_SCOPE_MARKER_FILE, check_or_write_thinlto_scope_marker};
 use crate::client::classify::{
     Classification, ClassifiedLocalLink, ClassifiedRemote, CrateTimeKind, DagLocalContext,
@@ -32,7 +33,9 @@ use crate::client::collect::{
 };
 #[cfg(unix)]
 use crate::client::daemon::{ClientShardsEvent, LocalPermitHandle, WireRemapOverride};
-use crate::client::daemon::{ClusterCapabilities, DaemonClient, ExecuteRemoteStreamEvent};
+use crate::client::daemon::{
+    BinaryDeltaCandidate, ClusterCapabilities, DaemonClient, ExecuteRemoteStreamEvent,
+};
 use crate::client::dag::{
     ArtifactKind, BUILD_RECIPE_VERSION, BuildRecipe, DagStore, DepEntry, NativeLibSpec,
     RecipeExtern, SHADOW_TAINT_RECORD_VERSION, ShadowTaintRecord,
@@ -93,11 +96,11 @@ use crate::worker::executor::is_plugin_loader_error;
 pub use crate::client::wrap_common::WrapOutput;
 pub(crate) use crate::client::wrap_common::resolve_local_program;
 use crate::client::remote_exec::{
-    DirectManifestEnvCtx, EmittedPipelinedMetadata, FinalizeRemoteOutcome, PipelinedLearnedHints,
-    RemoteExecuteOutcome, canonical_manifest_dir_for_ws_rel, connect_coordinator_channel,
-    finalize_remote_normalized_args, handle_pipelined_metadata, host_equivalent_remap_args,
-    portable_canonical_remap_args, record_emitted_rmeta_pairs, try_finalize_remote,
-    try_remote_execute, workspace_relative_subdir,
+    DirectManifestEnvCtx, EmittedPipelinedMetadata, FinalizeRemoteOutcome, MaterializedOutputInfo,
+    PipelinedLearnedHints, RemoteExecuteOutcome, canonical_manifest_dir_for_ws_rel,
+    connect_coordinator_channel, finalize_remote_normalized_args, handle_pipelined_metadata,
+    host_equivalent_remap_args, portable_canonical_remap_args, record_emitted_rmeta_pairs,
+    try_finalize_remote, try_remote_execute, workspace_relative_subdir,
 };
 use crate::client::remote_link::{
     DaemonSysrootRequest, LocalDtltoDecision, SysrootManifestDigests, build_extra_dep_args,
@@ -1271,6 +1274,167 @@ fn resolve_exec_stub_target(config: &Config, target_triple: &str) -> Option<Owne
             coordinator_url: config.client.coordinator_url.clone(),
         })
     }
+}
+
+/// Canonicalizes `path` if it exists; otherwise canonicalizes the nearest existing ancestor
+/// and re-joins the remaining relative components, always stripping Windows `\\?\` verbatim
+/// prefixes via `crate::platform::strip_verbatim_prefix` so Build #1 (before `emit_root`
+/// exists) and Build #2 (after creation) always produce identical paths on macOS (`/var` ->
+/// `/private/var`), symlinked workspaces, and Windows.
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = crate::platform::canonicalize_clean(path) {
+        return canon;
+    }
+    let normalized = lexical_normalize(path);
+    let mut missing_suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = normalized.as_path();
+    while let Some(parent) = cur.parent() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        missing_suffix.push(name.to_os_string());
+        if parent.as_os_str().is_empty() {
+            if let Ok(mut canon) = crate::platform::canonicalize_clean(Path::new(".")) {
+                for seg in missing_suffix.iter().rev() {
+                    canon.push(seg);
+                }
+                return crate::platform::strip_verbatim_prefix(canon);
+            }
+            break;
+        }
+        if let Ok(mut canon) = crate::platform::canonicalize_clean(parent) {
+            for seg in missing_suffix.iter().rev() {
+                canon.push(seg);
+            }
+            return crate::platform::strip_verbatim_prefix(canon);
+        }
+        cur = parent;
+    }
+    crate::platform::strip_verbatim_prefix(normalized)
+}
+
+/// Derives the primary linked-binary `BinaryDeltaCandidate` and logical key for `rustc` args.
+pub fn derive_primary_binary_delta_candidate(
+    emit_root: &Path,
+    crate_name: &str,
+    remote_link_kind: RemoteLinkKind,
+    target_triple: &str,
+    normalized_args: &[String],
+    omit_output_blobs: bool,
+) -> Option<BinaryDeltaCandidate> {
+    if omit_output_blobs
+        || crate_name.is_empty()
+        || matches!(
+            remote_link_kind,
+            RemoteLinkKind::None | RemoteLinkKind::ProcMacro
+        )
+    {
+        return None;
+    }
+
+    let mut extra = String::new();
+    let mut i = 0;
+    while i < normalized_args.len() {
+        let arg = normalized_args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "-C" || arg == "--codegen" {
+            if let Some(val) = normalized_args.get(i + 1).map(String::as_str) {
+                if val == "--" {
+                    break;
+                }
+                if let Some(ef) = val
+                    .strip_prefix("extra-filename=")
+                    .or_else(|| val.strip_prefix("extra_filename="))
+                {
+                    extra = ef.to_string();
+                }
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(val) = arg
+            .strip_prefix("-C")
+            .filter(|s| !s.is_empty())
+            .or_else(|| arg.strip_prefix("--codegen="))
+            && let Some(ef) = val
+                .strip_prefix("extra-filename=")
+                .or_else(|| val.strip_prefix("extra_filename="))
+        {
+            extra = ef.to_string();
+            i += 1;
+            continue;
+        }
+        if is_known_two_arg_flag(arg) {
+            if normalized_args.get(i + 1).is_some_and(|v| v == "--") {
+                break;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    let (crate_type, file_name) = match remote_link_kind {
+        RemoteLinkKind::Bin | RemoteLinkKind::Test => {
+            let crate_type = if remote_link_kind == RemoteLinkKind::Bin {
+                "bin"
+            } else {
+                "test"
+            };
+            let name = if target_triple.contains("-windows-") {
+                format!("{crate_name}{extra}.exe")
+            } else if crate::toolchain::is_self_contained_wasm_target(target_triple) {
+                format!("{crate_name}{extra}.wasm")
+            } else {
+                format!("{crate_name}{extra}")
+            };
+            (crate_type, name)
+        }
+        RemoteLinkKind::Cdylib => {
+            let name = if crate::toolchain::is_darwin_target(target_triple) {
+                format!("lib{crate_name}{extra}.dylib")
+            } else if target_triple.contains("-windows-") {
+                format!("{crate_name}{extra}.dll")
+            } else {
+                format!("lib{crate_name}{extra}.so")
+            };
+            ("cdylib", name)
+        }
+        RemoteLinkKind::None | RemoteLinkKind::ProcMacro => return None,
+    };
+
+    let may_mutate_on_materialize = cfg!(target_os = "macos")
+        && crate::toolchain::is_darwin_target(target_triple)
+        && matches!(remote_link_kind, RemoteLinkKind::Bin | RemoteLinkKind::Test);
+
+    let emit_dir = canonicalize_best_effort(emit_root);
+    let emit_path = emit_dir.join(file_name);
+    Some(BinaryDeltaCandidate {
+        emit_path,
+        logical_key: BinaryBaseLogicalKey {
+            emit_dir,
+            crate_name: crate_name.to_string(),
+            crate_type: crate_type.to_string(),
+            target_triple: target_triple.to_string(),
+        },
+        may_mutate_on_materialize,
+    })
+}
+
+fn is_excluded_delta_base_path(path: &Path) -> bool {
+    if path
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().ends_with(".dSYM"))
+    {
+        return true;
+    }
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("d" | "rlib" | "rmeta" | "o" | "bc" | "dwp" | "dwo" | "pdb" | "exp" | "lib" | "a")
+    )
 }
 
 pub async fn run_wrap_with_env(
@@ -3699,6 +3863,7 @@ async fn run_wrap_traced(
             Completed {
                 output: WrapOutput,
                 pipelined_learned_hints: PipelinedLearnedHints,
+                materialized_outputs: Vec<MaterializedOutputInfo>,
             },
             RetryWithoutTreeBundles,
             Fallback {
@@ -3719,6 +3884,14 @@ async fn run_wrap_traced(
         let mut current_env_ws_rel = initial_ws_rel;
         let mut cached_ws_manifest: Option<Option<WorkspaceRootManifest>> = None;
         let mut cached_ws_extra_files: Option<Vec<WorkspaceExtraFile>> = None;
+        let delta_candidate = derive_primary_binary_delta_candidate(
+            &classified.client_out_dir,
+            classified.crate_name.as_deref().unwrap_or(""),
+            classified.remote_link_kind,
+            &target_triple,
+            &classified.normalized_args,
+            omit_output_blobs,
+        );
 
         for bundle_attempt in 0..2 {
             let use_bundles_this_attempt = daemon_caps
@@ -4092,7 +4265,7 @@ async fn run_wrap_traced(
                         tokio::sync::oneshot::channel::<(u64, u64)>();
                     let mut estimate_tx = Some(estimate_tx);
                     let mut hedge_done = false;
-                    let mut remote_fut = Box::pin(dc.execute_remote_streaming(
+                    let mut remote_fut = Box::pin(dc.execute_remote_streaming_with_delta(
                         &config.client.coordinator_url,
                         &req,
                         &collected.blob_paths,
@@ -4102,6 +4275,7 @@ async fn run_wrap_traced(
                         crate_time_key.as_deref(),
                         Some(stream_tx),
                         Some(&mapping.emit_root),
+                        delta_candidate.as_ref(),
                     ));
                     let mut hedge_fut = Box::pin(run_speculative_local(
                         rustc_path,
@@ -4208,6 +4382,7 @@ async fn run_wrap_traced(
                                     FinalizeRemoteOutcome::Completed {
                                         output,
                                         pipelined_learned_hints,
+                                        materialized_outputs,
                                     } => {
                                         if let Some(tx) = hedge_cancel_tx.take() {
                                             let _ = tx.send(());
@@ -4218,6 +4393,7 @@ async fn run_wrap_traced(
                                         break AttemptOutcome::Completed {
                                             output,
                                             pipelined_learned_hints,
+                                            materialized_outputs,
                                         };
                                     }
                                     FinalizeRemoteOutcome::RetryWithoutTreeBundles
@@ -4383,6 +4559,7 @@ async fn run_wrap_traced(
                                                                 output: out,
                                                                 pipelined_learned_hints:
                                                                     PipelinedLearnedHints::default(),
+                                                                materialized_outputs: Vec::new(),
                                                             };
                                                         }
                                                         Err(err) => {
@@ -4478,6 +4655,7 @@ async fn run_wrap_traced(
                                                     output: out,
                                                     pipelined_learned_hints:
                                                         PipelinedLearnedHints::default(),
+                                                    materialized_outputs: Vec::new(),
                                                 };
                                             }
                                             Err(err) => {
@@ -4514,7 +4692,7 @@ async fn run_wrap_traced(
                         }
                     }
                 } else {
-                    let mut remote_fut = Box::pin(dc.execute_remote_streaming(
+                    let mut remote_fut = Box::pin(dc.execute_remote_streaming_with_delta(
                         &config.client.coordinator_url,
                         &req,
                         &collected.blob_paths,
@@ -4524,6 +4702,7 @@ async fn run_wrap_traced(
                         crate_time_key.as_deref(),
                         Some(stream_tx),
                         Some(&mapping.emit_root),
+                        delta_candidate.as_ref(),
                     ));
                     loop {
                         tokio::select! {
@@ -4589,10 +4768,12 @@ async fn run_wrap_traced(
                                     FinalizeRemoteOutcome::Completed {
                                         output,
                                         pipelined_learned_hints,
+                                        materialized_outputs,
                                     } => {
                                         break AttemptOutcome::Completed {
                                             output,
                                             pipelined_learned_hints,
+                                            materialized_outputs,
                                         };
                                     }
                                     FinalizeRemoteOutcome::RetryWithoutTreeBundles
@@ -4658,6 +4839,7 @@ async fn run_wrap_traced(
                     AttemptOutcome::Completed {
                         output,
                         pipelined_learned_hints,
+                        materialized_outputs,
                     } => {
                         let mut keys = Vec::new();
                         if let Some(key) = pipelined_learned_hints.manifest_env_key
@@ -4701,6 +4883,7 @@ async fn run_wrap_traced(
                         break 'reactive AttemptOutcome::Completed {
                             output,
                             pipelined_learned_hints,
+                            materialized_outputs,
                         };
                     }
                     AttemptOutcome::RetryWithoutTreeBundles => {
@@ -5172,7 +5355,58 @@ async fn run_wrap_traced(
             };
 
             match attempt_outcome {
-                AttemptOutcome::Completed { output, .. } => return Ok(output),
+                AttemptOutcome::Completed {
+                    output,
+                    materialized_outputs,
+                    ..
+                } => {
+                    if output.exit_code == 0
+                        && let Some(ref cand) = delta_candidate
+                    {
+                        let exact_match = materialized_outputs
+                            .iter()
+                            .filter(|m| m.size_bytes >= crate::proto::MIN_BINARY_DELTA_BYTES)
+                            .find_map(|m| {
+                                let canon = canonicalize_best_effort(&m.dest_path);
+                                (canon == cand.emit_path).then_some((m, canon))
+                            });
+                        let selected = exact_match.or_else(|| {
+                            materialized_outputs
+                                .iter()
+                                .filter(|m| {
+                                    m.size_bytes >= crate::proto::MIN_BINARY_DELTA_BYTES
+                                        && !is_excluded_delta_base_path(&m.dest_path)
+                                })
+                                .max_by_key(|m| m.size_bytes)
+                                .map(|m| (m, canonicalize_best_effort(&m.dest_path)))
+                        });
+                        if let Some((mat, canon_dest)) = selected
+                            && let Ok(Some(identity)) =
+                                BinaryFileIdentity::from_path_no_follow(&canon_dest)
+                        {
+                            let logical_key = BinaryBaseLogicalKey {
+                                emit_dir: canonicalize_best_effort(&mapping.emit_root),
+                                ..cand.logical_key.clone()
+                            };
+                            let entry = BinaryBaseStatEntry {
+                                emit_path: canon_dest,
+                                logical_key,
+                                identity,
+                                digest: mat.digest.clone(),
+                                size_bytes: mat.size_bytes,
+                                mutated_by_postprocess: mat.mutated_by_postprocess,
+                                is_executable: mat.is_executable,
+                                last_used_seq: 0,
+                            };
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(500),
+                                dc.record_binary_base(&entry),
+                            )
+                            .await;
+                        }
+                    }
+                    return Ok(output);
+                }
                 AttemptOutcome::RetryWithoutTreeBundles => {
                     let _ = dc
                         .invalidate_cluster_status(&config.client.coordinator_url)
@@ -18597,6 +18831,7 @@ mod tests {
             FinalizeRemoteOutcome::Completed {
                 output,
                 pipelined_learned_hints,
+                ..
             } => {
                 assert_eq!(output.exit_code, 0);
                 assert_eq!(
@@ -18687,6 +18922,7 @@ mod tests {
             FinalizeRemoteOutcome::Completed {
                 output,
                 pipelined_learned_hints,
+                ..
             } => {
                 assert_eq!(output.exit_code, 0);
                 assert_eq!(
@@ -18824,6 +19060,7 @@ mod tests {
             FinalizeRemoteOutcome::Completed {
                 output,
                 pipelined_learned_hints,
+                ..
             } => {
                 assert_eq!(output.exit_code, 0);
                 assert_eq!(
@@ -22643,5 +22880,213 @@ exit 0
             "downstream link against registry .rmeta + .rlib failed: {}",
             String::from_utf8_lossy(&down_out.stderr)
         );
+    }
+
+    #[test]
+    fn derive_primary_binary_delta_candidate_handles_kinds_targets_and_extra_filename() {
+        let tmp = TempDir::new().unwrap();
+        let non_existent_emit = tmp.path().join("target/debug/deps");
+        let expected_emit_dir = canonicalize_best_effort(&non_existent_emit);
+
+        // 1. None / ProcMacro / omit_output_blobs / empty crate_name return None.
+        assert!(
+            derive_primary_binary_delta_candidate(
+                &non_existent_emit,
+                "app",
+                RemoteLinkKind::None,
+                "x86_64-unknown-linux-gnu",
+                &[],
+                false,
+            )
+            .is_none()
+        );
+        assert!(
+            derive_primary_binary_delta_candidate(
+                &non_existent_emit,
+                "macros",
+                RemoteLinkKind::ProcMacro,
+                "x86_64-unknown-linux-gnu",
+                &[],
+                false,
+            )
+            .is_none()
+        );
+        assert!(
+            derive_primary_binary_delta_candidate(
+                &non_existent_emit,
+                "app",
+                RemoteLinkKind::Bin,
+                "x86_64-unknown-linux-gnu",
+                &[],
+                true,
+            )
+            .is_none()
+        );
+        assert!(
+            derive_primary_binary_delta_candidate(
+                &non_existent_emit,
+                "",
+                RemoteLinkKind::Bin,
+                "x86_64-unknown-linux-gnu",
+                &[],
+                false,
+            )
+            .is_none()
+        );
+
+        // 2. Linux bin / test / cdylib + extra-filename & extra_filename variants stopping at `--`.
+        let args = vec_args(&[
+            "-C",
+            "extra-filename=-abc",
+            "--codegen=extra_filename=-def",
+            "-Cextra-filename=-ghi",
+            "--codegen",
+            "extra_filename=-xyz",
+            "--",
+            "-C",
+            "extra-filename=-ignored",
+        ]);
+        let linux_bin = derive_primary_binary_delta_candidate(
+            &non_existent_emit,
+            "my_app",
+            RemoteLinkKind::Bin,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            false,
+        )
+        .unwrap();
+        assert_eq!(linux_bin.emit_path, expected_emit_dir.join("my_app-xyz"));
+        assert_eq!(linux_bin.logical_key.emit_dir, expected_emit_dir);
+        assert_eq!(linux_bin.logical_key.crate_name, "my_app");
+        assert_eq!(linux_bin.logical_key.crate_type, "bin");
+        assert_eq!(linux_bin.logical_key.target_triple, "x86_64-unknown-linux-gnu");
+        assert!(!linux_bin.may_mutate_on_materialize);
+
+        let linux_test = derive_primary_binary_delta_candidate(
+            &non_existent_emit,
+            "my_test",
+            RemoteLinkKind::Test,
+            "x86_64-unknown-linux-gnu",
+            &vec_args(&["-C", "extra-filename=-t1"]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(linux_test.emit_path, expected_emit_dir.join("my_test-t1"));
+        assert_eq!(linux_test.logical_key.crate_type, "test");
+
+        let linux_cdylib = derive_primary_binary_delta_candidate(
+            &non_existent_emit,
+            "my_lib",
+            RemoteLinkKind::Cdylib,
+            "x86_64-unknown-linux-gnu",
+            &vec_args(&["-Cextra_filename=-so1"]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            linux_cdylib.emit_path,
+            expected_emit_dir.join("libmy_lib-so1.so")
+        );
+        assert_eq!(linux_cdylib.logical_key.crate_type, "cdylib");
+        assert!(!linux_cdylib.may_mutate_on_materialize);
+
+        // 3. Empty `-C extra-filename=` resets previous value, and `-C --` stops cleanly.
+        let reset_cand = derive_primary_binary_delta_candidate(
+            &non_existent_emit,
+            "my_app",
+            RemoteLinkKind::Bin,
+            "x86_64-unknown-linux-gnu",
+            &vec_args(&[
+                "-C",
+                "extra-filename=-old",
+                "-C",
+                "extra-filename=",
+                "-C",
+                "--",
+                "extra-filename=-after",
+            ]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(reset_cand.emit_path, expected_emit_dir.join("my_app"));
+
+        // 4. macOS dylib vs bin/test `may_mutate_on_materialize`.
+        let mac_dylib = derive_primary_binary_delta_candidate(
+            &non_existent_emit,
+            "mac_lib",
+            RemoteLinkKind::Cdylib,
+            "aarch64-apple-darwin",
+            &vec_args(&["--codegen=extra-filename=-m1"]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            mac_dylib.emit_path,
+            expected_emit_dir.join("libmac_lib-m1.dylib")
+        );
+        assert!(!mac_dylib.may_mutate_on_materialize);
+
+        let mac_bin = derive_primary_binary_delta_candidate(
+            &non_existent_emit,
+            "mac_bin",
+            RemoteLinkKind::Bin,
+            "aarch64-apple-darwin",
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(mac_bin.emit_path, expected_emit_dir.join("mac_bin"));
+        assert_eq!(mac_bin.may_mutate_on_materialize, cfg!(target_os = "macos"));
+
+        // 5. Windows .exe / .dll and WASM .wasm.
+        let win_bin = derive_primary_binary_delta_candidate(
+            &non_existent_emit,
+            "win_app",
+            RemoteLinkKind::Bin,
+            "x86_64-pc-windows-msvc",
+            &vec_args(&["-C", "extra-filename=-w1"]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(win_bin.emit_path, expected_emit_dir.join("win_app-w1.exe"));
+
+        let win_cdylib = derive_primary_binary_delta_candidate(
+            &non_existent_emit,
+            "win_lib",
+            RemoteLinkKind::Cdylib,
+            "x86_64-pc-windows-msvc",
+            &vec_args(&["-C", "extra-filename=-w2"]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(win_cdylib.emit_path, expected_emit_dir.join("win_lib-w2.dll"));
+
+        let wasm_bin = derive_primary_binary_delta_candidate(
+            &non_existent_emit,
+            "wasm_app",
+            RemoteLinkKind::Bin,
+            "wasm32-unknown-unknown",
+            &vec_args(&["-C", "extra-filename=-z1"]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            wasm_bin.emit_path,
+            expected_emit_dir.join("wasm_app-z1.wasm")
+        );
+
+        // 6. Canonicalizes identically before and after `emit_root` directory creation.
+        fs::create_dir_all(&non_existent_emit).unwrap();
+        let after_create = derive_primary_binary_delta_candidate(
+            &non_existent_emit,
+            "my_app",
+            RemoteLinkKind::Bin,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            false,
+        )
+        .unwrap();
+        assert_eq!(after_create.emit_path, linux_bin.emit_path);
+        assert_eq!(after_create.logical_key, linux_bin.logical_key);
     }
 }

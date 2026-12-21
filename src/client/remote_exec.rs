@@ -579,6 +579,15 @@ pub(crate) fn materialize_remote_outputs(
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializedOutputInfo {
+    pub dest_path: PathBuf,
+    pub digest: String,
+    pub size_bytes: u64,
+    pub is_executable: bool,
+    pub mutated_by_postprocess: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn materialize_remote_outputs_with_cas_pins(
     result: &ActionResult,
@@ -623,6 +632,7 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
         shadow_taint_record,
         None,
     )
+    .map(|(out, _)| out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -647,7 +657,7 @@ fn materialize_remote_outputs_with_cas_pins_inner(
     host_build_recipe: Option<&BuildRecipe>,
     shadow_taint_record: Option<&ShadowTaintRecord>,
     mut env_dep_mismatches_out: Option<&mut Vec<EnvDepMismatch>>,
-) -> Result<WrapOutput, MaterializeError> {
+) -> Result<(WrapOutput, Vec<MaterializedOutputInfo>), MaterializeError> {
     enum StagedContent<'a> {
         Stub(StubMetadata),
         ExecStub(ExecStubMetadata),
@@ -665,6 +675,7 @@ fn materialize_remote_outputs_with_cas_pins_inner(
         rel_path: PathBuf,
         content: StagedContent<'a>,
         digest: &'a str,
+        size_bytes: u64,
         kind: ArtifactKind,
     }
 
@@ -791,6 +802,7 @@ fn materialize_remote_outputs_with_cas_pins_inner(
             rel_path,
             content,
             digest: &output.digest,
+            size_bytes: output.size_bytes,
             kind,
         });
     }
@@ -846,6 +858,7 @@ fn materialize_remote_outputs_with_cas_pins_inner(
         }
     }
 
+    let mut materialized_outputs: Vec<MaterializedOutputInfo> = Vec::with_capacity(staged.len());
     for entry in &staged {
         if skip_tainted_rlib_rmeta_overwrite
             && matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta)
@@ -901,11 +914,18 @@ fn materialize_remote_outputs_with_cas_pins_inner(
                 crate::platform::set_file_unix_mode(tmp.as_file(), mode)
                     .map_err(|e| MaterializeError::Other(e.into()))?;
                 let tmp_path = tmp.into_temp_path();
-                maybe_codesign_staged_macho(&tmp_path, *is_executable)
+                let mutated_by_postprocess = maybe_codesign_staged_macho(&tmp_path, *is_executable)
                     .map_err(MaterializeError::Other)?;
                 tmp_path
                     .persist(&dest)
                     .map_err(|e| MaterializeError::Other(e.error.into()))?;
+                materialized_outputs.push(MaterializedOutputInfo {
+                    dest_path: dest,
+                    digest: entry.digest.to_string(),
+                    size_bytes: entry.size_bytes,
+                    is_executable: *is_executable,
+                    mutated_by_postprocess,
+                });
             }
             StagedContent::StagedFile {
                 path,
@@ -915,14 +935,14 @@ fn materialize_remote_outputs_with_cas_pins_inner(
                     anyhow::anyhow!("output path {} has no parent", dest.display())
                 })?;
                 fs::create_dir_all(dest_parent).map_err(|e| MaterializeError::Other(e.into()))?;
-                if cas_pinned_digests.contains(entry.digest) {
+                let mutated_by_postprocess = if cas_pinned_digests.contains(entry.digest) {
                     crate::client::materialize::reflink_or_copy_to_dest_atomic(
                         path,
                         &dest,
                         *is_executable,
                         None,
                     )
-                    .map_err(MaterializeError::Other)?;
+                    .map_err(MaterializeError::Other)?
                 } else {
                     let rem = staged_digest_uses.get_mut(entry.digest).ok_or_else(|| {
                         anyhow::anyhow!("missing staged digest count for {}", entry.digest)
@@ -930,23 +950,32 @@ fn materialize_remote_outputs_with_cas_pins_inner(
                     if *rem > 1 {
                         *rem -= 1;
                         copy_staged_to_dest_atomic(path, &dest, *is_executable, false)
-                            .map_err(MaterializeError::Other)?;
+                            .map_err(MaterializeError::Other)?
                     } else {
                         let mode = if *is_executable { 0o755 } else { 0o644 };
                         crate::platform::set_unix_mode(path, mode)
                             .map_err(|e| MaterializeError::Other(e.into()))?;
-                        maybe_codesign_staged_macho(path, *is_executable)
+                        let mut mutated = maybe_codesign_staged_macho(path, *is_executable)
                             .map_err(MaterializeError::Other)?;
                         match fs::rename(path, &dest) {
                             Ok(()) => {}
                             Err(e) if crate::platform::is_cross_device_link_error(&e) => {
-                                copy_staged_to_dest_atomic(path, &dest, *is_executable, true)
-                                    .map_err(MaterializeError::Other)?;
+                                mutated |=
+                                    copy_staged_to_dest_atomic(path, &dest, *is_executable, true)
+                                        .map_err(MaterializeError::Other)?;
                             }
                             Err(e) => return Err(MaterializeError::Other(e.into())),
                         }
+                        mutated
                     }
-                }
+                };
+                materialized_outputs.push(MaterializedOutputInfo {
+                    dest_path: dest,
+                    digest: entry.digest.to_string(),
+                    size_bytes: entry.size_bytes,
+                    is_executable: *is_executable,
+                    mutated_by_postprocess,
+                });
             }
         }
     }
@@ -1049,11 +1078,14 @@ fn materialize_remote_outputs_with_cas_pins_inner(
     {
         stderr = strip_emitted_metadata_json_line(&stderr, &pm.rewritten_artifact_path);
     }
-    Ok(WrapOutput {
-        exit_code: result.exit_code,
-        stdout: result.stdout.clone(),
-        stderr,
-    })
+    Ok((
+        WrapOutput {
+            exit_code: result.exit_code,
+            stdout: result.stdout.clone(),
+            stderr,
+        },
+        materialized_outputs,
+    ))
 }
 
 const DIRECT_DOWNLOAD_STAGE_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
@@ -1309,6 +1341,7 @@ pub(crate) enum FinalizeRemoteOutcome {
     Completed {
         output: WrapOutput,
         pipelined_learned_hints: PipelinedLearnedHints,
+        materialized_outputs: Vec<MaterializedOutputInfo>,
     },
     RetryWithoutTreeBundles,
     Fallback {
@@ -1457,7 +1490,7 @@ pub(crate) fn try_finalize_remote(
                 };
                 drop(uds_claim_guard);
                 match mat_res {
-                    Ok(out) => {
+                    Ok((out, materialized_outputs)) => {
                         if let Some(t) = trace {
                             let outcome = if from_action_cache {
                                 "remote_hit"
@@ -1471,6 +1504,7 @@ pub(crate) fn try_finalize_remote(
                         return FinalizeRemoteOutcome::Completed {
                             output: out,
                             pipelined_learned_hints,
+                            materialized_outputs,
                         };
                     }
                     Err(MaterializeError::EnvDepMismatch(mismatch)) => {
@@ -1658,6 +1692,7 @@ pub(crate) fn try_finalize_remote(
                             stderr,
                         },
                         pipelined_learned_hints: PipelinedLearnedHints::default(),
+                        materialized_outputs: Vec::new(),
                     };
                 }
             }
@@ -1730,6 +1765,7 @@ pub(crate) fn try_finalize_remote(
             return FinalizeRemoteOutcome::Completed {
                 output: missing_stub_wrap_output(&missing_stubs, dag_store, stream_stdio),
                 pipelined_learned_hints: PipelinedLearnedHints::default(),
+                materialized_outputs: Vec::new(),
             };
         }
         Err(err) => {
@@ -4074,5 +4110,108 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn materialize_records_real_and_staged_outputs_skipping_stubs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        let stage_dir = tmp.path().join("stage");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let rlib_bytes = b"stubbed-rlib-content";
+        let rlib_digest = blake3::hash(rlib_bytes).to_hex().to_string();
+        let real_bin_bytes = b"inline-real-binary-content";
+        let real_bin_digest = blake3::hash(real_bin_bytes).to_hex().to_string();
+        let staged_bin_bytes = b"staged-binary-content-1234";
+        let staged_bin_digest = blake3::hash(staged_bin_bytes).to_hex().to_string();
+        let staged_file_path = stage_dir.join("staged_bin.tmp");
+        fs::write(&staged_file_path, staged_bin_bytes).unwrap();
+
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "libdep.rlib".to_string(),
+                    digest: rlib_digest,
+                    size_bytes: rlib_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "small_bin".to_string(),
+                    digest: real_bin_digest.clone(),
+                    size_bytes: real_bin_bytes.len() as u64,
+                    is_executable: true,
+                },
+                OutputFile {
+                    rel_path: "big_bin".to_string(),
+                    digest: staged_bin_digest.clone(),
+                    size_bytes: staged_bin_bytes.len() as u64,
+                    is_executable: true,
+                },
+            ],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let mut output_blobs = HashMap::new();
+        output_blobs.insert(real_bin_digest.clone(), real_bin_bytes.to_vec());
+        let mut staged_output_files = HashMap::new();
+        staged_output_files.insert(staged_bin_digest.clone(), staged_file_path);
+
+        let mapping = PathMapping {
+            src_root,
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+        let (out, materialized) = materialize_remote_outputs_with_cas_pins_inner(
+            &result,
+            &output_blobs,
+            &staged_output_files,
+            &HashSet::new(),
+            &mapping,
+            &HashMap::new(),
+            &dag_store,
+            &[],
+            None,
+            false,
+            true,
+            None,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("materialization should succeed"));
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(materialized.len(), 2);
+        assert_eq!(materialized[0].dest_path, emit_root.join("small_bin"));
+        assert_eq!(materialized[0].digest, real_bin_digest);
+        assert_eq!(materialized[0].size_bytes, real_bin_bytes.len() as u64);
+        assert!(materialized[0].is_executable);
+        assert_eq!(materialized[1].dest_path, emit_root.join("big_bin"));
+        assert_eq!(materialized[1].digest, staged_bin_digest);
+        assert_eq!(materialized[1].size_bytes, staged_bin_bytes.len() as u64);
+        assert!(materialized[1].is_executable);
     }
 }
