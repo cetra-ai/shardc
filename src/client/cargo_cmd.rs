@@ -1053,17 +1053,32 @@ pub async fn resolve_cargo_thin_target_dir(
 
 /// Returns the managed default target subdirectory name for `client`:
 /// - `ThinLtoScope::Full` -> `"shardc"`
-/// - `ThinLtoScope::Workspace` with empty allowlist -> `"shardc-ws"`
-/// - `ThinLtoScope::Workspace` with allowlist `"workspace:<8hex>"` -> `"shardc-ws-<8hex>"`
+/// - `ThinLtoScope::Workspace` -> `"shardc-ws"` (or `"shardc-ws-<8hex>"` with allowlist)
+/// - `ThinLtoScope::WorkspaceLibs` -> `"shardc-wsl"` (or `"shardc-wsl-<8hex>"` with allowlist)
+/// - `ThinLtoScope::Allowlist` -> `"shardc-al"` (or `"shardc-al-<8hex>"` with allowlist)
 pub(crate) fn thinlto_scope_target_subdir(client: &ClientConfig) -> String {
+    let fp = client.thinlto_scope_fingerprint();
     match client.thinlto_scope {
         ThinLtoScope::Full => "shardc".to_string(),
         ThinLtoScope::Workspace => {
-            let fp = client.thinlto_scope_fingerprint();
             if let Some(hex) = fp.strip_prefix("workspace:") {
                 format!("shardc-ws-{hex}")
             } else {
                 "shardc-ws".to_string()
+            }
+        }
+        ThinLtoScope::WorkspaceLibs => {
+            if let Some(hex) = fp.strip_prefix("workspace-libs:") {
+                format!("shardc-wsl-{hex}")
+            } else {
+                "shardc-wsl".to_string()
+            }
+        }
+        ThinLtoScope::Allowlist => {
+            if let Some(hex) = fp.strip_prefix("allowlist:") {
+                format!("shardc-al-{hex}")
+            } else {
+                "shardc-al".to_string()
             }
         }
     }
@@ -1110,7 +1125,9 @@ pub(crate) fn has_existing_cargo_build_artifacts(target_dir: &Path) -> bool {
             || p1
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n == "shardc" || n.starts_with("shardc-ws"))
+                .is_some_and(|n| {
+                    n == "shardc" || n.starts_with("shardc-ws") || n.starts_with("shardc-al")
+                })
         {
             continue;
         }
@@ -2047,7 +2064,7 @@ pub async fn run_cargo(
 
         let explicit_td = resolve_explicit_cargo_target_dir(cargo_args, cwd);
         let needs_managed_td =
-            thin_target_enabled || config.client.thinlto_scope == ThinLtoScope::Workspace;
+            thin_target_enabled || config.client.thinlto_scope != ThinLtoScope::Full;
         if let Some(explicit_td) = explicit_td {
             effective_target_dir = Some(explicit_td);
         } else if needs_managed_td && !cargo_args_specify_target_dir(cargo_args) {
@@ -4971,9 +4988,10 @@ mod tests {
             "workspace\n"
         );
 
-        // 6. Nested Cargo target roots (`shardc/`, `shardc-ws/`) inside `target/` are skipped by
-        // `has_existing_cargo_build_artifacts` when `target/` itself has no direct `<profile>/deps` artifacts.
-        for nested_dir in ["shardc", "shardc-ws"] {
+        // 6. Nested Cargo target roots (`shardc/`, `shardc-ws/`, `shardc-wsl/`, `shardc-al/`)
+        // inside `target/` are skipped by `has_existing_cargo_build_artifacts` when `target/`
+        // itself has no direct `<profile>/deps` artifacts.
+        for nested_dir in ["shardc", "shardc-ws", "shardc-wsl", "shardc-al"] {
             let tmp_nested = tempfile::tempdir().unwrap();
             let nested_deps = tmp_nested
                 .path()
@@ -5000,6 +5018,22 @@ mod tests {
         let subdir = thinlto_scope_target_subdir(&cfg);
         assert!(subdir.starts_with("shardc-ws-"), "got {subdir}");
         assert_eq!(subdir.len(), "shardc-ws-".len() + 8);
+
+        cfg.thinlto_scope = ThinLtoScope::WorkspaceLibs;
+        cfg.thinlto_crates.clear();
+        assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc-wsl");
+        cfg.thinlto_crates = vec!["arrow-arith".to_string()];
+        let subdir_wsl = thinlto_scope_target_subdir(&cfg);
+        assert!(subdir_wsl.starts_with("shardc-wsl-"), "got {subdir_wsl}");
+        assert_eq!(subdir_wsl.len(), "shardc-wsl-".len() + 8);
+
+        cfg.thinlto_scope = ThinLtoScope::Allowlist;
+        cfg.thinlto_crates.clear();
+        assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc-al");
+        cfg.thinlto_crates = vec!["arrow-arith".to_string()];
+        let subdir_al = thinlto_scope_target_subdir(&cfg);
+        assert!(subdir_al.starts_with("shardc-al-"), "got {subdir_al}");
+        assert_eq!(subdir_al.len(), "shardc-al-".len() + 8);
 
         let existing_shardc = PathBuf::from("/repo/target/shardc");
         assert_eq!(

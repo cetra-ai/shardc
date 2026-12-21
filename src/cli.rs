@@ -72,13 +72,13 @@ pub struct Cli {
     pub thin_target: bool,
     #[arg(long, global = false, conflicts_with = "thin_target")]
     pub no_thin_target: bool,
-    /// Control which crates emit ThinLTO bitcode (`full` = all crates, `workspace` = workspace + allowlisted crates only).
+    /// Control which crates emit ThinLTO bitcode (`full` = all crates, `workspace` = workspace + allowlisted crates only, `workspace-libs` = workspace libraries + allowlisted crates only, `allowlist` = allowlisted crates only).
     #[arg(long, value_enum, global = false)]
     pub thinlto_scope: Option<crate::config::ThinLtoScope>,
     /// Control where the ThinLTO DTLTO leader runs (`remote` = remote worker, `local` = local Linux workstation, `auto` = local when eligible).
     #[arg(long, value_enum, global = false)]
     pub thinlto_leader: Option<crate::config::ThinLtoLeaderMode>,
-    /// Additional non-workspace crate name to keep ThinLTO enabled on when `--thinlto-scope workspace` is active (repeatable or comma-separated).
+    /// Additional crate name to keep ThinLTO enabled on when `--thinlto-scope` is `workspace`, `workspace-libs`, or `allowlist` (repeatable or comma-separated).
     #[arg(long = "thinlto-crate", global = false)]
     pub thinlto_crates: Vec<String>,
     #[arg(long, global = false)]
@@ -3684,6 +3684,36 @@ mod tests {
                 }
             }
             other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        for (flag, expected_scope) in [
+            ("workspace-libs", crate::config::ThinLtoScope::WorkspaceLibs),
+            ("allowlist", crate::config::ThinLtoScope::Allowlist),
+        ] {
+            let inv = parse_invocation(
+                &args(&[
+                    "shardc",
+                    "--thinlto-scope",
+                    flag,
+                    "cargo",
+                    "build",
+                    "--release",
+                ]),
+                false,
+            )
+            .unwrap();
+            match inv {
+                Invocation::Command(cli) => {
+                    assert_eq!(cli.thinlto_scope, Some(expected_scope));
+                    match cli.command {
+                        Command::Cargo { args } => {
+                            assert_eq!(args, vec!["build", "--release"]);
+                        }
+                        other => panic!("expected Command::Cargo, got {other:?}"),
+                    }
+                }
+                other => panic!("expected Invocation::Command, got {other:?}"),
+            }
         }
     }
 

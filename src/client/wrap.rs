@@ -579,23 +579,29 @@ fn parse_prefer_dynamic_opt(opt: &str) -> Option<bool> {
         .then(|| rhs.is_none_or(|v| !is_codegen_off_value(v)))
 }
 
-/// Rewrites `rustc` arguments for `ThinLtoScope::Workspace` on third-party library crates.
+/// Rewrites `rustc` arguments according to `config.thinlto_scope`:
+/// - `Full`: never rewrites.
+/// - `Workspace`: rewrites third-party `lib`/`rlib` crates (not workspace, not allowlisted).
+/// - `WorkspaceLibs`: rewrites third-party `lib`/`rlib` crates, plus non-allowlisted `bin` crates
+///   when `-C linker-plugin-lto` is active (so LLD still runs ThinLTO across workspace `.rlib`
+///   bitcode without importing into the binary's own codegen units).
+/// - `Allowlist`: rewrites all non-allowlisted `lib`/`rlib` crates (workspace and third-party),
+///   plus non-allowlisted `bin` crates when `-C linker-plugin-lto` is active.
+///
 /// Returns `None` when no rewrite applies (scope is `Full`, standalone rustc without
-/// `CARGO_MANIFEST_DIR`, workspace crate, allowlisted crate, `@response` file present, `--test`,
-/// `-C prefer-dynamic` with `lib`, proc-macro, build script, or invocation emitting any linkable
-/// crate type such as `bin`/`cdylib`/`dylib`/`staticlib`/`sdylib`).
+/// `CARGO_MANIFEST_DIR`, crate matches `thinlto_crates`, `@response` file present, `--test`,
+/// `-C prefer-dynamic` with `lib`, proc-macro, build script, or invocation emitting non-eligible
+/// linkable crate types such as `cdylib`/`dylib`/`staticlib`/`sdylib`).
 pub(crate) fn rewrite_thinlto_scope_args(
     args: &[String],
     config: &ClientConfig,
     manifest_dir: Option<&Path>,
     client_env: &HashMap<String, String>,
 ) -> Option<Vec<String>> {
-    if config.thinlto_scope != ThinLtoScope::Workspace {
+    if config.thinlto_scope == ThinLtoScope::Full || manifest_dir.is_none() {
         return None;
     }
-    if manifest_dir.is_none() || detect_is_workspace_crate(manifest_dir, client_env) {
-        return None;
-    }
+    let is_workspace = detect_is_workspace_crate(manifest_dir, client_env);
 
     let mut double_dash_idx: Option<usize> = None;
     let mut crate_name: Option<&str> = None;
@@ -681,16 +687,32 @@ pub(crate) fn rewrite_thinlto_scope_args(
         i += 1;
     }
 
-    if crate_types.is_empty() || crate_types.iter().any(|ct| !matches!(*ct, "lib" | "rlib")) {
-        return None;
-    }
-    if prefer_dynamic && crate_types.contains(&"lib") {
+    if crate_types.is_empty() {
         return None;
     }
     if crate_name.is_some_and(|n| n.starts_with("build_script_")) {
         return None;
     }
     if crate_matches_hydrate_list(crate_name, &config.thinlto_crates) {
+        return None;
+    }
+    let is_rlib_only = crate_types.iter().all(|ct| matches!(*ct, "lib" | "rlib"));
+    let is_bin_only = crate_types.iter().all(|ct| *ct == "bin");
+    if is_rlib_only && prefer_dynamic && crate_types.contains(&"lib") {
+        return None;
+    }
+    let should_rewrite = match config.thinlto_scope {
+        ThinLtoScope::Full => false,
+        ThinLtoScope::Workspace => !is_workspace && is_rlib_only,
+        ThinLtoScope::WorkspaceLibs => {
+            (!is_workspace && is_rlib_only)
+                || (is_bin_only && crate::action_key::args_have_linker_plugin_lto(args))
+        }
+        ThinLtoScope::Allowlist => {
+            is_rlib_only || (is_bin_only && crate::action_key::args_have_linker_plugin_lto(args))
+        }
+    };
+    if !should_rewrite {
         return None;
     }
 
@@ -1879,6 +1901,7 @@ async fn run_wrap_traced(
     let out_dir_env = out_dir_env_norm.as_deref();
     let cargo_target_dir_env = cargo_target_dir_norm.as_deref();
 
+    let original_had_linker_plugin_lto = crate::action_key::args_have_linker_plugin_lto(args);
     let scoped_args: Cow<'_, [String]> = match rewrite_thinlto_scope_args(
         args,
         &config.client,
@@ -1889,6 +1912,8 @@ async fn run_wrap_traced(
         None => Cow::Borrowed(args),
     };
     let args: &[String] = &scoped_args;
+    let stripped_linker_plugin_lto = original_had_linker_plugin_lto
+        && !crate::action_key::args_have_linker_plugin_lto(args);
 
     let thin_target_enabled = config.resolved_thin_target(false);
 
@@ -1996,13 +2021,16 @@ async fn run_wrap_traced(
                     }
                     RemoteLinkKind::None => false,
                 };
+                let effective_linker_plugin_lto =
+                    remote.linker_plugin_lto || stripped_linker_plugin_lto;
                 let want_local_dtlto_candidate = cfg!(target_os = "linux")
                     && config.client.thinlto_leader != ThinLtoLeaderMode::Remote
-                    && remote.linker_plugin_lto
+                    && effective_linker_plugin_lto
                     && matches!(
                         remote.remote_link_kind,
                         RemoteLinkKind::Bin | RemoteLinkKind::Test | RemoteLinkKind::Cdylib
                     );
+                let allow_remote_link_fallback = want_remote_link && !stripped_linker_plugin_lto;
                 if !want_remote_link && !want_local_dtlto_candidate {
                     let (fallback_arg, reason) = if remote.crate_time_kind == CrateTimeKind::Test
                         && let Some(key) =
@@ -2042,7 +2070,7 @@ async fn run_wrap_traced(
                     )
                     .await;
                 }
-                (remote, shardable_fallback, dag_ctx, true, want_remote_link)
+                (remote, shardable_fallback, dag_ctx, true, allow_remote_link_fallback)
             }
         Classification::ShardableLocalLink(local_link) => {
             let fallback_dag_ctx = local_link.dag_ctx.clone();
@@ -2239,6 +2267,9 @@ async fn run_wrap_traced(
             return Ok(out);
         }
     };
+
+    let effective_linker_plugin_lto =
+        classified.linker_plugin_lto || (is_remote_link && stripped_linker_plugin_lto);
 
     if is_clippy {
         let clippy_fallback_reason: Option<&'static str> = if !config.client.remote_clippy {
@@ -2543,7 +2574,7 @@ async fn run_wrap_traced(
             classified.debuginfo_enabled,
             classified.split_debuginfo.as_deref(),
             has_darwin_dsymutil_worker,
-            classified.linker_plugin_lto,
+            effective_linker_plugin_lto,
         )
     {
         tracing::debug!(
@@ -2959,7 +2990,7 @@ async fn run_wrap_traced(
     if is_remote_link && config.client.thinlto_leader != ThinLtoLeaderMode::Remote {
         let effective_caps: Option<ClusterCapabilities> = if daemon.is_some() {
             daemon_caps.clone()
-        } else if !classified.is_proc_macro_crate && classified.linker_plugin_lto {
+        } else if !classified.is_proc_macro_crate && effective_linker_plugin_lto {
             match connect_coordinator_channel(config, Duration::from_secs(5)).await {
                 Ok(channel) => {
                     let mut exec_client = ExecutionServiceClient::new(channel)
@@ -3004,7 +3035,7 @@ async fn run_wrap_traced(
             cfg!(target_os = "linux"),
             is_remote_link,
             classified.is_proc_macro_crate,
-            classified.linker_plugin_lto,
+            effective_linker_plugin_lto,
             &toolchain.host_triple,
             &target_triple,
             &toolchain.llvm_version,
@@ -3264,7 +3295,7 @@ async fn run_wrap_traced(
             external_framework_search_dirs: &classified.external_framework_search_dirs,
             in_target_native_dirs: &in_target_native_dirs,
             needs_external_sysroot,
-            requires_bundled_rust_lld: classified.linker_plugin_lto,
+            requires_bundled_rust_lld: effective_linker_plugin_lto,
             proactive_libs: &proactive_libs,
             max_external_static_bytes: config.client.thin_target_max_external_static_bytes,
             min_macos_version_override: min_macos_version_override.as_deref(),
@@ -5003,7 +5034,7 @@ async fn run_wrap_traced(
                                         .external_framework_search_dirs,
                                     in_target_native_dirs: &in_target_native_dirs,
                                     needs_external_sysroot,
-                                    requires_bundled_rust_lld: classified.linker_plugin_lto,
+                                    requires_bundled_rust_lld: effective_linker_plugin_lto,
                                     proactive_libs: &proactive_libs,
                                     max_external_static_bytes: config
                                         .client
@@ -21159,6 +21190,316 @@ exit 0
             rewrite_thinlto_scope_args(&base_lib, &full_cfg, Some(&reg_manifest), &env),
             None
         );
+    }
+
+    #[test]
+    fn rewrite_thinlto_scope_workspace_libs_and_allowlist() {
+        let tmp = TempDir::new().unwrap();
+        let cargo_home = tmp.path().join("cargo-home");
+        let reg_manifest = cargo_home.join("registry/src/index.crates.io-123/some_dep-1.0.0");
+        let reg_allow_manifest =
+            cargo_home.join("registry/src/index.crates.io-123/arrow-arith-54.0.0");
+        let ws_manifest = tmp.path().join("workspace/crates/my_crate");
+        let mut env = HashMap::new();
+        env.insert(
+            "CARGO_HOME".to_string(),
+            cargo_home.to_string_lossy().into_owned(),
+        );
+
+        let ws_lib = vec_args(&[
+            "--crate-name",
+            "my_lib",
+            "--crate-type",
+            "lib",
+            "-C",
+            "linker-plugin-lto",
+            "src/lib.rs",
+        ]);
+        let third_party_lib = vec_args(&[
+            "--crate-name",
+            "some_dep",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "linker-plugin-lto",
+            "src/lib.rs",
+        ]);
+        let allowlisted_third_party_lib = vec_args(&[
+            "--crate-name",
+            "arrow_arith",
+            "--crate-type",
+            "lib",
+            "-C",
+            "linker-plugin-lto",
+            "src/lib.rs",
+        ]);
+        let bin_linker_plugin = vec_args(&[
+            "--crate-name",
+            "my_app",
+            "--crate-type",
+            "bin",
+            "-C",
+            "linker-plugin-lto",
+            "--",
+            "src/main.rs",
+        ]);
+        let bin_plain_lto = vec_args(&[
+            "--crate-name",
+            "my_app",
+            "--crate-type",
+            "bin",
+            "-C",
+            "lto=thin",
+            "src/main.rs",
+        ]);
+        let allowlisted_bin_linker_plugin = vec_args(&[
+            "--crate-name",
+            "arrow_arith",
+            "--crate-type",
+            "bin",
+            "-C",
+            "linker-plugin-lto",
+            "src/main.rs",
+        ]);
+
+        // --- ThinLtoScope::WorkspaceLibs ---
+        let wsl_cfg = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_crates: vec!["arrow-arith".to_string()],
+            ..ClientConfig::default()
+        };
+
+        // Keeps workspace lib/rlib, rewrites third-party lib/rlib, keeps allowlisted third-party lib.
+        assert_eq!(
+            rewrite_thinlto_scope_args(&ws_lib, &wsl_cfg, Some(&ws_manifest), &env),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(&third_party_lib, &wsl_cfg, Some(&reg_manifest), &env),
+            Some(vec_args(&[
+                "--crate-name",
+                "some_dep",
+                "--crate-type",
+                "rlib",
+                "src/lib.rs",
+                "-C",
+                "embed-bitcode=no",
+            ]))
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(
+                &allowlisted_third_party_lib,
+                &wsl_cfg,
+                Some(&reg_allow_manifest),
+                &env
+            ),
+            None
+        );
+
+        // Rewrites workspace bin with -C linker-plugin-lto to -C embed-bitcode=no,
+        // does NOT rewrite bin with plain -C lto=thin, keeps allowlisted bin.
+        assert_eq!(
+            rewrite_thinlto_scope_args(&bin_linker_plugin, &wsl_cfg, Some(&ws_manifest), &env),
+            Some(vec_args(&[
+                "--crate-name",
+                "my_app",
+                "--crate-type",
+                "bin",
+                "-C",
+                "embed-bitcode=no",
+                "--",
+                "src/main.rs",
+            ]))
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(&bin_plain_lto, &wsl_cfg, Some(&ws_manifest), &env),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(
+                &allowlisted_bin_linker_plugin,
+                &wsl_cfg,
+                Some(&ws_manifest),
+                &env
+            ),
+            None
+        );
+
+        // Keeps build_script_*, --test, proc-macro, cdylib under WorkspaceLibs.
+        for kept in [
+            vec_args(&[
+                "--crate-name",
+                "build_script_build",
+                "--crate-type",
+                "bin",
+                "-C",
+                "linker-plugin-lto",
+                "build.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "my_app",
+                "--crate-type",
+                "bin",
+                "--test",
+                "-C",
+                "linker-plugin-lto",
+                "tests/it.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "pm",
+                "--crate-type",
+                "proc-macro",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "cdy",
+                "--crate-type",
+                "cdylib",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+        ] {
+            assert_eq!(
+                rewrite_thinlto_scope_args(&kept, &wsl_cfg, Some(&ws_manifest), &env),
+                None,
+                "expected WorkspaceLibs to keep {kept:?}"
+            );
+        }
+
+        // --- ThinLtoScope::Allowlist ---
+        let al_cfg = ClientConfig {
+            thinlto_scope: ThinLtoScope::Allowlist,
+            thinlto_crates: vec!["arrow-arith".to_string()],
+            ..ClientConfig::default()
+        };
+
+        // Rewrites non-allowlisted workspace AND third-party lib/rlib.
+        assert_eq!(
+            rewrite_thinlto_scope_args(&ws_lib, &al_cfg, Some(&ws_manifest), &env),
+            Some(vec_args(&[
+                "--crate-name",
+                "my_lib",
+                "--crate-type",
+                "lib",
+                "src/lib.rs",
+                "-C",
+                "embed-bitcode=no",
+            ]))
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(&third_party_lib, &al_cfg, Some(&reg_manifest), &env),
+            Some(vec_args(&[
+                "--crate-name",
+                "some_dep",
+                "--crate-type",
+                "rlib",
+                "src/lib.rs",
+                "-C",
+                "embed-bitcode=no",
+            ]))
+        );
+
+        // Keeps allowlisted workspace AND third-party lib/rlib.
+        assert_eq!(
+            rewrite_thinlto_scope_args(
+                &allowlisted_third_party_lib,
+                &al_cfg,
+                Some(&ws_manifest),
+                &env
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(
+                &allowlisted_third_party_lib,
+                &al_cfg,
+                Some(&reg_allow_manifest),
+                &env
+            ),
+            None
+        );
+
+        // Rewrites non-allowlisted bin with -C linker-plugin-lto, does NOT rewrite plain -C lto=thin,
+        // keeps allowlisted bin.
+        assert_eq!(
+            rewrite_thinlto_scope_args(&bin_linker_plugin, &al_cfg, Some(&ws_manifest), &env),
+            Some(vec_args(&[
+                "--crate-name",
+                "my_app",
+                "--crate-type",
+                "bin",
+                "-C",
+                "embed-bitcode=no",
+                "--",
+                "src/main.rs",
+            ]))
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(&bin_plain_lto, &al_cfg, Some(&ws_manifest), &env),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(
+                &allowlisted_bin_linker_plugin,
+                &al_cfg,
+                Some(&ws_manifest),
+                &env
+            ),
+            None
+        );
+
+        // Keeps proc-macro, cdylib, build_script_*, --test under Allowlist.
+        for kept in [
+            vec_args(&[
+                "--crate-name",
+                "pm",
+                "--crate-type",
+                "proc-macro",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "cdy",
+                "--crate-type",
+                "cdylib",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "build_script_custom",
+                "--crate-type",
+                "lib",
+                "-C",
+                "linker-plugin-lto",
+                "build.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "some_dep",
+                "--crate-type",
+                "lib",
+                "--test",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+        ] {
+            assert_eq!(
+                rewrite_thinlto_scope_args(&kept, &al_cfg, Some(&ws_manifest), &env),
+                None,
+                "expected Allowlist to keep {kept:?}"
+            );
+        }
     }
 
     #[test]
