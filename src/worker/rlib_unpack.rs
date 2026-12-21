@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -534,6 +534,7 @@ fn stage_bitcode_slice<R: Read + Seek>(
     staged_total_bytes: &mut u64,
     staged_bitcode_count: &mut usize,
     bitcode_digest_counts: &mut HashMap<String, usize>,
+    mut staged_bc_digests: Option<&mut HashMap<String, (String, u64)>>,
     cancel: Option<&AtomicBool>,
 ) -> Result<String, UnpackRlibsError> {
     if !*staged_dir_created {
@@ -571,6 +572,9 @@ fn stage_bitcode_slice<R: Read + Seek>(
                 link_path.display()
             ))
         })?;
+        if let Some(map) = staged_bc_digests.as_deref_mut() {
+            map.insert(link_name.clone(), (digest, written_bytes));
+        }
         format!("{canonical_base}/{link_name}")
     } else {
         let final_name = format!("{digest}.bc");
@@ -584,6 +588,9 @@ fn stage_bitcode_slice<R: Read + Seek>(
         })?;
         guard.disarm();
         *staged_total_bytes += written_bytes;
+        if let Some(map) = staged_bc_digests.as_deref_mut() {
+            map.insert(final_name.clone(), (digest.clone(), written_bytes));
+        }
         bitcode_digest_counts.insert(digest, 1);
         format!("{canonical_base}/{final_name}")
     };
@@ -764,6 +771,7 @@ fn unpack_single_rlib_direct(
     staged_bitcode_count: &mut usize,
     staged_native_count: &mut usize,
     bitcode_digest_counts: &mut HashMap<String, usize>,
+    mut staged_bc_digests: Option<&mut HashMap<String, (String, u64)>>,
     next_archive_idx: &mut usize,
     rewritten_args: &mut Vec<String>,
     cancel: Option<&AtomicBool>,
@@ -825,6 +833,7 @@ fn unpack_single_rlib_direct(
                 staged_total_bytes,
                 staged_bitcode_count,
                 bitcode_digest_counts,
+                staged_bc_digests.as_deref_mut(),
                 cancel,
             )?,
             RlibMemberKind::EmbeddedLlvmbc { rel_off, len } => {
@@ -842,6 +851,7 @@ fn unpack_single_rlib_direct(
                     staged_total_bytes,
                     staged_bitcode_count,
                     bitcode_digest_counts,
+                    staged_bc_digests.as_deref_mut(),
                     cancel,
                 )?
             }
@@ -1012,6 +1022,7 @@ pub fn unpack_rlibs_for_dtlto(
                 &mut staged_bitcode_count,
                 &mut staged_native_count,
                 &mut bitcode_digest_counts,
+                None,
                 &mut next_archive_idx,
                 &mut rewritten_args,
                 None,
@@ -1053,6 +1064,7 @@ pub fn unpack_rlibs_for_dtlto(
                         &mut staged_total_bytes,
                         &mut staged_bitcode_count,
                         &mut bitcode_digest_counts,
+                        None,
                         None,
                     )?;
                     rewritten_args.push(staged_path);
@@ -1204,6 +1216,7 @@ pub struct HostStageOutcome {
     pub cache_hits: usize,
     pub cache_misses: usize,
     pub pure_native_hits: usize,
+    pub staged_bc_digests: HashMap<String, (String, u64)>,
 }
 
 fn open_nonblocking_regular_file(host_path: &Path) -> Result<(File, fs::Metadata), UnpackRlibsError> {
@@ -2125,6 +2138,7 @@ fn stage_cached_rlib_manifest_members(
     staged_bitcode_count: &mut usize,
     staged_native_count: &mut usize,
     bitcode_digest_counts: &mut HashMap<String, usize>,
+    staged_bc_digests: &mut HashMap<String, (String, u64)>,
     next_archive_idx: &mut usize,
     rewritten_args: &mut Vec<String>,
     cancel: &AtomicBool,
@@ -2165,6 +2179,7 @@ fn stage_cached_rlib_manifest_members(
                             link_path.display()
                         ))
                     })?;
+                    staged_bc_digests.insert(link_name.clone(), (digest.clone(), *size_bytes));
                     format!("{canonical_base}/{link_name}")
                 } else {
                     let projected = staged_total_bytes.checked_add(*size_bytes).ok_or_else(|| {
@@ -2197,6 +2212,7 @@ fn stage_cached_rlib_manifest_members(
                     )?;
                     *staged_total_bytes = projected;
                     bitcode_digest_counts.insert(digest.clone(), 1);
+                    staged_bc_digests.insert(final_name.clone(), (digest.clone(), *size_bytes));
                     format!("{canonical_base}/{final_name}")
                 };
                 *staged_bitcode_count += 1;
@@ -2275,6 +2291,7 @@ pub fn stage_dtlto_inputs_with_cache(
     let mut staged_native_count: usize = 0;
     let mut staged_total_bytes: u64 = 0;
     let mut bitcode_digest_counts: HashMap<String, usize> = HashMap::new();
+    let mut staged_bc_digests: HashMap<String, (String, u64)> = HashMap::new();
     let mut staged_dir_created = false;
     let mut native_dir_created = false;
     let mut next_archive_idx: usize = 0;
@@ -2364,6 +2381,7 @@ pub fn stage_dtlto_inputs_with_cache(
                         &mut staged_bitcode_count,
                         &mut staged_native_count,
                         &mut bitcode_digest_counts,
+                        &mut staged_bc_digests,
                         &mut next_archive_idx,
                         &mut rewritten_args,
                         cancel,
@@ -2398,6 +2416,7 @@ pub fn stage_dtlto_inputs_with_cache(
                         &mut staged_bitcode_count,
                         &mut staged_native_count,
                         &mut bitcode_digest_counts,
+                        Some(&mut staged_bc_digests),
                         &mut next_archive_idx,
                         &mut rewritten_args,
                         Some(cancel),
@@ -2457,6 +2476,7 @@ pub fn stage_dtlto_inputs_with_cache(
                     &mut staged_total_bytes,
                     &mut staged_bitcode_count,
                     &mut bitcode_digest_counts,
+                    Some(&mut staged_bc_digests),
                     Some(cancel),
                 )?;
                 rewritten_args.push(staged_path);
@@ -2480,6 +2500,43 @@ pub fn stage_dtlto_inputs_with_cache(
         cache_hits,
         cache_misses,
         pure_native_hits,
+        staged_bc_digests,
+    })
+}
+
+struct ResolvedLocalRlib {
+    entry_dir: PathBuf,
+    manifest: CachedRlibManifest,
+    pin: Option<RlibUnpackPinGuard>,
+    cache_hit: bool,
+}
+
+fn resolve_single_local_rlib(
+    abs_path: &Path,
+    max_staged_bytes: u64,
+    precomputed_rlib_digests: &HashMap<PathBuf, String>,
+    cache: &Arc<RlibUnpackCache>,
+    cancel: &AtomicBool,
+) -> Result<ResolvedLocalRlib, UnpackRlibsError> {
+    let canon_key = fs::canonicalize(abs_path).unwrap_or_else(|_| abs_path.to_path_buf());
+    let rlib_digest = match precomputed_rlib_digests
+        .get(&canon_key)
+        .or_else(|| precomputed_rlib_digests.get(abs_path))
+    {
+        Some(digest) => digest.clone(),
+        None => cache.resolve_immutable_rlib_digest(abs_path, true, cancel)?,
+    };
+    let key = RlibUnpackCacheKey {
+        rlib_digest,
+        extract_embedded_llvmbc: false,
+    };
+    let (entry_dir, manifest, pin, cache_hit) =
+        cache.get_or_unpack_and_pin(abs_path, &key, max_staged_bytes, cancel)?;
+    Ok(ResolvedLocalRlib {
+        entry_dir,
+        manifest,
+        pin: Some(pin),
+        cache_hit,
     })
 }
 
@@ -2499,6 +2556,98 @@ pub fn stage_local_dtlto_inputs_with_cache(
     cache: &Arc<RlibUnpackCache>,
     cancel: &AtomicBool,
 ) -> Result<HostStageOutcome, UnpackRlibsError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(UnpackRlibsError::Fallback(
+            "DTLTO input staging cancelled".to_string(),
+        ));
+    }
+
+    // Dry scan to collect distinct non-excluded .rlib paths for parallel digest + unpack.
+    let mut scan_flags = LldLinkFlagState::default();
+    let mut scratch_args = Vec::with_capacity(lld_args.len());
+    let mut unique_rlibs: Vec<PathBuf> = Vec::new();
+    let mut seen_rlibs: HashSet<PathBuf> = HashSet::new();
+    let mut scan_i = 0;
+    while scan_i < lld_args.len() {
+        if scan_flags.try_consume(lld_args, &mut scan_i, &mut scratch_args)? {
+            continue;
+        }
+        let arg = &lld_args[scan_i];
+        let abs_path = if Path::new(arg).is_absolute() {
+            PathBuf::from(arg)
+        } else {
+            host_cwd.join(arg)
+        };
+        let file_name = abs_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !is_excluded_builtins_rlib(&abs_path)
+            && file_name.ends_with(".rlib")
+            && seen_rlibs.insert(abs_path.clone())
+        {
+            unique_rlibs.push(abs_path);
+        }
+        scan_i += 1;
+    }
+
+    let mut resolved_rlibs: HashMap<PathBuf, ResolvedLocalRlib> =
+        HashMap::with_capacity(unique_rlibs.len());
+    if unique_rlibs.len() > 1 {
+        let num_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(unique_rlibs.len());
+        let next_idx = AtomicUsize::new(0);
+        let local_abort = AtomicBool::new(false);
+        let slots: Vec<Mutex<Option<Result<ResolvedLocalRlib, UnpackRlibsError>>>> =
+            (0..unique_rlibs.len()).map(|_| Mutex::new(None)).collect();
+
+        std::thread::scope(|s| {
+            for _ in 0..num_workers {
+                s.spawn(|| {
+                    loop {
+                        if local_abort.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if cancel.load(Ordering::Acquire) {
+                            local_abort.store(true, Ordering::Release);
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= unique_rlibs.len() {
+                            break;
+                        }
+                        let res = resolve_single_local_rlib(
+                            &unique_rlibs[idx],
+                            max_staged_bytes,
+                            precomputed_rlib_digests,
+                            cache,
+                            cancel,
+                        );
+                        if res.is_err() {
+                            local_abort.store(true, Ordering::Release);
+                        }
+                        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    }
+                });
+            }
+        });
+
+        for (idx, path) in unique_rlibs.into_iter().enumerate() {
+            let slot_res = slots[idx].lock().unwrap_or_else(|e| e.into_inner()).take();
+            match slot_res {
+                Some(Ok(resolved)) => {
+                    resolved_rlibs.insert(path, resolved);
+                }
+                Some(Err(err)) => return Err(err),
+                None => {
+                    return Err(UnpackRlibsError::Fallback(
+                        "DTLTO input staging cancelled".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
     let canonical_base = canonical_dtlto_dir.trim_end_matches('/');
     let mut rewritten_args = Vec::with_capacity(lld_args.len());
     let mut flags = LldLinkFlagState::default();
@@ -2507,6 +2656,7 @@ pub fn stage_local_dtlto_inputs_with_cache(
     let mut staged_native_count: usize = 0;
     let mut staged_total_bytes: u64 = 0;
     let mut bitcode_digest_counts: HashMap<String, usize> = HashMap::new();
+    let mut staged_bc_digests: HashMap<String, (String, u64)> = HashMap::new();
     let mut staged_dir_created = false;
     let mut native_dir_created = false;
     let mut next_archive_idx: usize = 0;
@@ -2543,39 +2693,46 @@ pub fn stage_local_dtlto_inputs_with_cache(
         }
 
         if file_name.ends_with(".rlib") {
-            let canon_key = fs::canonicalize(&abs_path).unwrap_or_else(|_| abs_path.clone());
-            let rlib_digest = match precomputed_rlib_digests
-                .get(&canon_key)
-                .or_else(|| precomputed_rlib_digests.get(&abs_path))
-            {
-                Some(digest) => digest.clone(),
-                None => cache.resolve_immutable_rlib_digest(&abs_path, true, cancel)?,
-            };
-            let key = RlibUnpackCacheKey {
-                rlib_digest,
-                extract_embedded_llvmbc: false,
-            };
-            let (entry_dir, manifest, pin, cache_hit) =
-                cache.get_or_unpack_and_pin(&abs_path, &key, max_staged_bytes, cancel)?;
-            pins.push(pin);
-            if cache_hit {
-                cache_hits += 1;
-            } else {
-                cache_misses += 1;
+            if !resolved_rlibs.contains_key(&abs_path) {
+                let resolved = resolve_single_local_rlib(
+                    &abs_path,
+                    max_staged_bytes,
+                    precomputed_rlib_digests,
+                    cache,
+                    cancel,
+                )?;
+                resolved_rlibs.insert(abs_path.clone(), resolved);
             }
-
-            if manifest.pure_native {
-                if cache_hit {
+            let resolved = resolved_rlibs
+                .get_mut(&abs_path)
+                .expect("resolved_rlibs entry inserted above");
+            if let Some(pin) = resolved.pin.take() {
+                pins.push(pin);
+                if resolved.cache_hit {
+                    cache_hits += 1;
+                } else {
+                    cache_misses += 1;
+                }
+                if resolved.manifest.pure_native && resolved.cache_hit {
                     pure_native_hits += 1;
                 }
+            } else {
+                // Repeated .rlib occurrence on command line: already pinned and cached above.
+                cache_hits += 1;
+                if resolved.manifest.pure_native {
+                    pure_native_hits += 1;
+                }
+            }
+
+            if resolved.manifest.pure_native {
                 rewritten_args.push(arg.clone());
                 i += 1;
                 continue;
             }
 
             stage_cached_rlib_manifest_members(
-                &entry_dir,
-                &manifest,
+                &resolved.entry_dir,
+                &resolved.manifest,
                 &abs_path,
                 flags.in_start_lib,
                 flags.whole_archive,
@@ -2588,6 +2745,7 @@ pub fn stage_local_dtlto_inputs_with_cache(
                 &mut staged_bitcode_count,
                 &mut staged_native_count,
                 &mut bitcode_digest_counts,
+                &mut staged_bc_digests,
                 &mut next_archive_idx,
                 &mut rewritten_args,
                 cancel,
@@ -2617,6 +2775,7 @@ pub fn stage_local_dtlto_inputs_with_cache(
                     &mut staged_total_bytes,
                     &mut staged_bitcode_count,
                     &mut bitcode_digest_counts,
+                    Some(&mut staged_bc_digests),
                     Some(cancel),
                 )?;
                 rewritten_args.push(staged_path);
@@ -2640,6 +2799,7 @@ pub fn stage_local_dtlto_inputs_with_cache(
         cache_hits,
         cache_misses,
         pure_native_hits,
+        staged_bc_digests,
     })
 }
 
@@ -3763,5 +3923,127 @@ mod tests {
         assert_eq!(out_2.cache_misses, 0);
         assert_eq!(out_2.pure_native_hits, 1);
         assert_eq!(out_2.outcome.rewritten_args, out_1.outcome.rewritten_args);
+        assert_eq!(out_2.staged_bc_digests, out_1.staged_bc_digests);
+    }
+
+    #[test]
+    fn stage_local_dtlto_inputs_parallel_multi_rlib_duplicate_and_staged_bc_digests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas_dir = tmp.path().join("cas");
+        let cache = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let host_cwd = tmp.path().join("workspace");
+        let deps_dir = host_cwd.join("target/release/deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+
+        let bc_a = make_bitcode(b"alpha-cgu-0");
+        let bc_shared = make_bitcode(b"shared-cgu-payload");
+        let bc_b = make_bitcode(b"beta-cgu-0");
+        let bc_pos = make_bitcode(b"positional-cgu");
+        let elf_native = make_minimal_elf64_le_rel(b"native-member");
+
+        let d_a = blake3::hash(&bc_a).to_hex().to_string();
+        let d_shared = blake3::hash(&bc_shared).to_hex().to_string();
+        let d_b = blake3::hash(&bc_b).to_hex().to_string();
+        let d_pos = blake3::hash(&bc_pos).to_hex().to_string();
+        let d_native = blake3::hash(&elf_native).to_hex().to_string();
+
+        let mut rlib_a = b"!<arch>\n".to_vec();
+        push_ar_member(&mut rlib_a, "cgu0.rcgu.o/", &bc_a);
+        push_ar_member(&mut rlib_a, "shared.rcgu.o/", &bc_shared);
+        let path_a = deps_dir.join("libalpha.rlib");
+        fs::write(&path_a, &rlib_a).unwrap();
+
+        let mut rlib_b = b"!<arch>\n".to_vec();
+        push_ar_member(&mut rlib_b, "shared.rcgu.o/", &bc_shared);
+        push_ar_member(&mut rlib_b, "cgu1.rcgu.o/", &bc_b);
+        push_ar_member(&mut rlib_b, "asm.o/", &elf_native);
+        let path_b = deps_dir.join("libbeta.rlib");
+        fs::write(&path_b, &rlib_b).unwrap();
+
+        let mut rlib_pure = b"!<arch>\n".to_vec();
+        push_ar_member(&mut rlib_pure, "pure.o/", &elf_native);
+        let path_pure = deps_dir.join("libpure.rlib");
+        fs::write(&path_pure, &rlib_pure).unwrap();
+
+        let pos_o = deps_dir.join("app.0.rcgu.o");
+        fs::write(&pos_o, &bc_pos).unwrap();
+
+        let precomputed = HashMap::new();
+        let lld_args = vec![
+            "-o".to_string(),
+            "target/release/app".to_string(),
+            "target/release/deps/app.0.rcgu.o".to_string(),
+            "target/release/deps/libalpha.rlib".to_string(),
+            "target/release/deps/libpure.rlib".to_string(),
+            "target/release/deps/libbeta.rlib".to_string(),
+            // Duplicate .rlib arg must reuse pre-resolved entry without re-unpacking.
+            "target/release/deps/libalpha.rlib".to_string(),
+        ];
+
+        let stage_dir = tmp.path().join("stage_parallel");
+        let out = stage_local_dtlto_inputs_with_cache(
+            &lld_args,
+            &host_cwd,
+            &stage_dir,
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            &precomputed,
+            &cache,
+            &cancel,
+        )
+        .expect("parallel multi-rlib staging must succeed");
+
+        assert_eq!(out.cache_misses, 3);
+        assert_eq!(out.cache_hits, 1);
+        assert_eq!(out.pure_native_hits, 0);
+        assert_eq!(
+            out.outcome.rewritten_args,
+            vec![
+                "-o".to_string(),
+                "target/release/app".to_string(),
+                format!("/__shardc__/dtlto/{d_pos}.bc"),
+                "--start-lib".to_string(),
+                format!("/__shardc__/dtlto/{d_a}.bc"),
+                format!("/__shardc__/dtlto/{d_shared}.bc"),
+                "--end-lib".to_string(),
+                "target/release/deps/libpure.rlib".to_string(),
+                "--start-lib".to_string(),
+                format!("/__shardc__/dtlto/{d_shared}_1.bc"),
+                format!("/__shardc__/dtlto/{d_b}.bc"),
+                format!("/__shardc__/dtlto/native/1_2_{d_native}.o"),
+                "--end-lib".to_string(),
+                "--start-lib".to_string(),
+                format!("/__shardc__/dtlto/{d_a}_1.bc"),
+                format!("/__shardc__/dtlto/{d_shared}_2.bc"),
+                "--end-lib".to_string(),
+            ]
+        );
+
+        let expected_entries = vec![
+            (format!("{d_pos}.bc"), d_pos.clone(), bc_pos.len() as u64),
+            (format!("{d_a}.bc"), d_a.clone(), bc_a.len() as u64),
+            (format!("{d_a}_1.bc"), d_a, bc_a.len() as u64),
+            (format!("{d_shared}.bc"), d_shared.clone(), bc_shared.len() as u64),
+            (format!("{d_shared}_1.bc"), d_shared.clone(), bc_shared.len() as u64),
+            (format!("{d_shared}_2.bc"), d_shared, bc_shared.len() as u64),
+            (format!("{d_b}.bc"), d_b, bc_b.len() as u64),
+        ];
+        assert_eq!(out.staged_bc_digests.len(), expected_entries.len());
+        for (file_name, expected_digest, expected_len) in expected_entries {
+            let entry = out
+                .staged_bc_digests
+                .get(&file_name)
+                .unwrap_or_else(|| panic!("missing staged_bc_digests entry for {file_name}"));
+            assert_eq!(entry.0, expected_digest);
+            assert_eq!(entry.1, expected_len);
+            let actual_bytes = fs::read(stage_dir.join(&file_name)).unwrap();
+            assert_eq!(actual_bytes.len() as u64, expected_len);
+            assert_eq!(
+                blake3::hash(&actual_bytes).to_hex().to_string(),
+                expected_digest
+            );
+        }
     }
 }
