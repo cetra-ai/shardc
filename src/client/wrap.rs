@@ -579,23 +579,29 @@ fn parse_prefer_dynamic_opt(opt: &str) -> Option<bool> {
         .then(|| rhs.is_none_or(|v| !is_codegen_off_value(v)))
 }
 
-/// Rewrites `rustc` arguments for `ThinLtoScope::Workspace` on third-party library crates.
+/// Rewrites `rustc` arguments according to `config.thinlto_scope`:
+/// - `Full`: never rewrites.
+/// - `Workspace`: rewrites third-party `lib`/`rlib` crates (not workspace, not allowlisted).
+/// - `WorkspaceLibs`: rewrites third-party `lib`/`rlib` crates, plus non-allowlisted `bin` crates
+///   when `-C linker-plugin-lto` is active (so LLD still runs ThinLTO across workspace `.rlib`
+///   bitcode without importing into the binary's own codegen units).
+/// - `Allowlist`: rewrites all non-allowlisted `lib`/`rlib` crates (workspace and third-party),
+///   plus non-allowlisted `bin` crates when `-C linker-plugin-lto` is active.
+///
 /// Returns `None` when no rewrite applies (scope is `Full`, standalone rustc without
-/// `CARGO_MANIFEST_DIR`, workspace crate, allowlisted crate, `@response` file present, `--test`,
-/// `-C prefer-dynamic` with `lib`, proc-macro, build script, or invocation emitting any linkable
-/// crate type such as `bin`/`cdylib`/`dylib`/`staticlib`/`sdylib`).
+/// `CARGO_MANIFEST_DIR`, crate matches `thinlto_crates`, `@response` file present, `--test`,
+/// `-C prefer-dynamic` with `lib`, proc-macro, build script, or invocation emitting non-eligible
+/// linkable crate types such as `cdylib`/`dylib`/`staticlib`/`sdylib`).
 pub(crate) fn rewrite_thinlto_scope_args(
     args: &[String],
     config: &ClientConfig,
     manifest_dir: Option<&Path>,
     client_env: &HashMap<String, String>,
 ) -> Option<Vec<String>> {
-    if config.thinlto_scope != ThinLtoScope::Workspace {
+    if config.thinlto_scope == ThinLtoScope::Full || manifest_dir.is_none() {
         return None;
     }
-    if manifest_dir.is_none() || detect_is_workspace_crate(manifest_dir, client_env) {
-        return None;
-    }
+    let is_workspace = detect_is_workspace_crate(manifest_dir, client_env);
 
     let mut double_dash_idx: Option<usize> = None;
     let mut crate_name: Option<&str> = None;
@@ -681,16 +687,32 @@ pub(crate) fn rewrite_thinlto_scope_args(
         i += 1;
     }
 
-    if crate_types.is_empty() || crate_types.iter().any(|ct| !matches!(*ct, "lib" | "rlib")) {
-        return None;
-    }
-    if prefer_dynamic && crate_types.contains(&"lib") {
+    if crate_types.is_empty() {
         return None;
     }
     if crate_name.is_some_and(|n| n.starts_with("build_script_")) {
         return None;
     }
     if crate_matches_hydrate_list(crate_name, &config.thinlto_crates) {
+        return None;
+    }
+    let is_rlib_only = crate_types.iter().all(|ct| matches!(*ct, "lib" | "rlib"));
+    let is_bin_only = crate_types.iter().all(|ct| *ct == "bin");
+    if is_rlib_only && prefer_dynamic && crate_types.contains(&"lib") {
+        return None;
+    }
+    let should_rewrite = match config.thinlto_scope {
+        ThinLtoScope::Full => false,
+        ThinLtoScope::Workspace => !is_workspace && is_rlib_only,
+        ThinLtoScope::WorkspaceLibs => {
+            (!is_workspace && is_rlib_only)
+                || (is_bin_only && crate::action_key::args_have_linker_plugin_lto(args))
+        }
+        ThinLtoScope::Allowlist => {
+            is_rlib_only || (is_bin_only && crate::action_key::args_have_linker_plugin_lto(args))
+        }
+    };
+    if !should_rewrite {
         return None;
     }
 
@@ -1790,6 +1812,58 @@ async fn run_wrap_inner(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RemoteLinkRouting {
+    effective_linker_plugin_lto: bool,
+    #[cfg(test)]
+    want_local_dtlto_candidate: bool,
+    allow_remote_link_fallback: bool,
+    effective_leader_mode: ThinLtoLeaderMode,
+    early_fallback_reason: Option<&'static str>,
+}
+
+fn compute_remote_link_routing(
+    is_linux: bool,
+    leader_mode: ThinLtoLeaderMode,
+    remote_link_kind: RemoteLinkKind,
+    remote_linker_plugin_lto: bool,
+    stripped_linker_plugin_lto: bool,
+    want_remote_link: bool,
+) -> RemoteLinkRouting {
+    let effective_linker_plugin_lto = remote_linker_plugin_lto || stripped_linker_plugin_lto;
+    let want_local_dtlto_candidate = is_linux
+        && leader_mode != ThinLtoLeaderMode::Remote
+        && effective_linker_plugin_lto
+        && matches!(
+            remote_link_kind,
+            RemoteLinkKind::Bin | RemoteLinkKind::Test | RemoteLinkKind::Cdylib
+        );
+    let allow_remote_link_fallback = want_remote_link && !stripped_linker_plugin_lto;
+    let effective_leader_mode =
+        if !allow_remote_link_fallback && leader_mode == ThinLtoLeaderMode::Auto {
+            ThinLtoLeaderMode::Local
+        } else {
+            leader_mode
+        };
+    let early_fallback_reason = if !allow_remote_link_fallback && !want_local_dtlto_candidate {
+        Some(if want_remote_link && stripped_linker_plugin_lto {
+            "stripped_linker_plugin_lto_local_only"
+        } else {
+            "remote_link_disabled"
+        })
+    } else {
+        None
+    };
+    RemoteLinkRouting {
+        effective_linker_plugin_lto,
+        #[cfg(test)]
+        want_local_dtlto_candidate,
+        allow_remote_link_fallback,
+        effective_leader_mode,
+        early_fallback_reason,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_wrap_traced(
     config: &Config,
@@ -1879,6 +1953,7 @@ async fn run_wrap_traced(
     let out_dir_env = out_dir_env_norm.as_deref();
     let cargo_target_dir_env = cargo_target_dir_norm.as_deref();
 
+    let original_had_linker_plugin_lto = crate::action_key::args_have_linker_plugin_lto(args);
     let scoped_args: Cow<'_, [String]> = match rewrite_thinlto_scope_args(
         args,
         &config.client,
@@ -1889,6 +1964,8 @@ async fn run_wrap_traced(
         None => Cow::Borrowed(args),
     };
     let args: &[String] = &scoped_args;
+    let stripped_linker_plugin_lto = original_had_linker_plugin_lto
+        && !crate::action_key::args_have_linker_plugin_lto(args);
 
     let thin_target_enabled = config.resolved_thin_target(false);
 
@@ -1978,72 +2055,98 @@ async fn run_wrap_traced(
         t.set_classify_ms(started.elapsed().as_millis() as u64);
     }
 
-    let (classified, mut shardable_fallback, fallback_dag_ctx, is_remote_link, allow_remote_link_fallback) =
-        match classification {
-            Classification::RemoteEligible(c) => {
-                let dag_ctx = dag_context_from_classified(&c);
-                (c, None, dag_ctx, false, true)
+    let (
+        classified,
+        mut shardable_fallback,
+        fallback_dag_ctx,
+        is_remote_link,
+        allow_remote_link_fallback,
+        effective_leader_mode,
+        effective_linker_plugin_lto,
+    ) = match classification {
+        Classification::RemoteEligible(c) => {
+            let dag_ctx = dag_context_from_classified(&c);
+            let lplto = c.linker_plugin_lto;
+            (
+                c,
+                None,
+                dag_ctx,
+                false,
+                true,
+                config.client.thinlto_leader,
+                lplto,
+            )
+        }
+        Classification::RemoteLinkable {
+            remote,
+            shardable_fallback,
+            dag_ctx,
+        } => {
+            let want_remote_link = match remote.remote_link_kind {
+                RemoteLinkKind::ProcMacro => true,
+                RemoteLinkKind::Bin | RemoteLinkKind::Test | RemoteLinkKind::Cdylib => {
+                    thin_target_enabled
+                }
+                RemoteLinkKind::None => false,
+            };
+            let routing = compute_remote_link_routing(
+                cfg!(target_os = "linux"),
+                config.client.thinlto_leader,
+                remote.remote_link_kind,
+                remote.linker_plugin_lto,
+                stripped_linker_plugin_lto,
+                want_remote_link,
+            );
+            if let Some(default_reason) = routing.early_fallback_reason {
+                let (fallback_arg, reason) = if default_reason == "remote_link_disabled"
+                    && remote.crate_time_kind == CrateTimeKind::Test
+                    && let Some(key) =
+                        detect_direct_manifest_env_macro_key(manifest_dir, &remote.input_rs_abs)
+                {
+                    tracing::debug!(
+                        key,
+                        "test crate uses compile-time manifest path env macro with remote linking disabled; falling back to unsharded local rustc"
+                    );
+                    (None, format!("test_manifest_env_dep:{key}"))
+                } else {
+                    (shardable_fallback, default_reason.to_string())
+                };
+                if let Some(t) = trace.as_mut() {
+                    t.set_outcome("local_only", Some(reason.clone()));
+                }
+                return run_shardable_or_local_fallback(
+                    fallback_arg,
+                    dag_ctx,
+                    daemon,
+                    config,
+                    rustc_path,
+                    args,
+                    cwd,
+                    client_env,
+                    inherit_os_env,
+                    stream_stdio,
+                    &dag_store,
+                    manifest_dir,
+                    out_dir_env,
+                    None,
+                    false,
+                    None,
+                    Some(&reason),
+                    None,
+                    trace.as_mut(),
+                )
+                .await;
             }
-            Classification::RemoteLinkable {
+            (
                 remote,
                 shardable_fallback,
                 dag_ctx,
-            } => {
-                let want_remote_link = match remote.remote_link_kind {
-                    RemoteLinkKind::ProcMacro => true,
-                    RemoteLinkKind::Bin | RemoteLinkKind::Test | RemoteLinkKind::Cdylib => {
-                        thin_target_enabled
-                    }
-                    RemoteLinkKind::None => false,
-                };
-                let want_local_dtlto_candidate = cfg!(target_os = "linux")
-                    && config.client.thinlto_leader != ThinLtoLeaderMode::Remote
-                    && remote.linker_plugin_lto
-                    && matches!(
-                        remote.remote_link_kind,
-                        RemoteLinkKind::Bin | RemoteLinkKind::Test | RemoteLinkKind::Cdylib
-                    );
-                if !want_remote_link && !want_local_dtlto_candidate {
-                    let (fallback_arg, reason) = if remote.crate_time_kind == CrateTimeKind::Test
-                        && let Some(key) =
-                            detect_direct_manifest_env_macro_key(manifest_dir, &remote.input_rs_abs)
-                    {
-                        tracing::debug!(
-                            key,
-                            "test crate uses compile-time manifest path env macro with remote linking disabled; falling back to unsharded local rustc"
-                        );
-                        (None, format!("test_manifest_env_dep:{key}"))
-                    } else {
-                        (shardable_fallback, "remote_link_disabled".to_string())
-                    };
-                    if let Some(t) = trace.as_mut() {
-                        t.set_outcome("local_only", Some(reason.clone()));
-                    }
-                    return run_shardable_or_local_fallback(
-                        fallback_arg,
-                        dag_ctx,
-                        daemon,
-                        config,
-                        rustc_path,
-                        args,
-                        cwd,
-                        client_env,
-                        inherit_os_env,
-                        stream_stdio,
-                        &dag_store,
-                        manifest_dir,
-                        out_dir_env,
-                        None,
-                        false,
-                        None,
-                        Some(&reason),
-                        None,
-                        trace.as_mut(),
-                    )
-                    .await;
-                }
-                (remote, shardable_fallback, dag_ctx, true, want_remote_link)
-            }
+                true,
+                routing.allow_remote_link_fallback,
+                routing.effective_leader_mode,
+                routing.effective_linker_plugin_lto,
+            )
+        }
         Classification::ShardableLocalLink(local_link) => {
             let fallback_dag_ctx = local_link.dag_ctx.clone();
             if local_link.is_test_crate
@@ -2543,7 +2646,7 @@ async fn run_wrap_traced(
             classified.debuginfo_enabled,
             classified.split_debuginfo.as_deref(),
             has_darwin_dsymutil_worker,
-            classified.linker_plugin_lto,
+            effective_linker_plugin_lto,
         )
     {
         tracing::debug!(
@@ -2956,10 +3059,10 @@ async fn run_wrap_traced(
         .await;
     }
 
-    if is_remote_link && config.client.thinlto_leader != ThinLtoLeaderMode::Remote {
+    if is_remote_link && effective_leader_mode != ThinLtoLeaderMode::Remote {
         let effective_caps: Option<ClusterCapabilities> = if daemon.is_some() {
             daemon_caps.clone()
-        } else if !classified.is_proc_macro_crate && classified.linker_plugin_lto {
+        } else if !classified.is_proc_macro_crate && effective_linker_plugin_lto {
             match connect_coordinator_channel(config, Duration::from_secs(5)).await {
                 Ok(channel) => {
                     let mut exec_client = ExecutionServiceClient::new(channel)
@@ -3000,11 +3103,11 @@ async fn run_wrap_traced(
         };
 
         match decide_local_dtlto_leader(
-            config.client.thinlto_leader,
+            effective_leader_mode,
             cfg!(target_os = "linux"),
             is_remote_link,
             classified.is_proc_macro_crate,
-            classified.linker_plugin_lto,
+            effective_linker_plugin_lto,
             &toolchain.host_triple,
             &target_triple,
             &toolchain.llvm_version,
@@ -21159,6 +21262,515 @@ exit 0
             rewrite_thinlto_scope_args(&base_lib, &full_cfg, Some(&reg_manifest), &env),
             None
         );
+    }
+
+    #[test]
+    fn rewrite_thinlto_scope_workspace_libs_and_allowlist() {
+        let tmp = TempDir::new().unwrap();
+        let cargo_home = tmp.path().join("cargo-home");
+        let reg_manifest = cargo_home.join("registry/src/index.crates.io-123/some_dep-1.0.0");
+        let reg_allow_manifest =
+            cargo_home.join("registry/src/index.crates.io-123/arrow-arith-54.0.0");
+        let ws_manifest = tmp.path().join("workspace/crates/my_crate");
+        let mut env = HashMap::new();
+        env.insert(
+            "CARGO_HOME".to_string(),
+            cargo_home.to_string_lossy().into_owned(),
+        );
+
+        let ws_lib = vec_args(&[
+            "--crate-name",
+            "my_lib",
+            "--crate-type",
+            "lib",
+            "-C",
+            "linker-plugin-lto",
+            "src/lib.rs",
+        ]);
+        let third_party_lib = vec_args(&[
+            "--crate-name",
+            "some_dep",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "linker-plugin-lto",
+            "src/lib.rs",
+        ]);
+        let allowlisted_third_party_lib = vec_args(&[
+            "--crate-name",
+            "arrow_arith",
+            "--crate-type",
+            "lib",
+            "-C",
+            "linker-plugin-lto",
+            "src/lib.rs",
+        ]);
+        let bin_linker_plugin = vec_args(&[
+            "--crate-name",
+            "my_app",
+            "--crate-type",
+            "bin",
+            "-C",
+            "linker-plugin-lto",
+            "--",
+            "src/main.rs",
+        ]);
+        let bin_plain_lto = vec_args(&[
+            "--crate-name",
+            "my_app",
+            "--crate-type",
+            "bin",
+            "-C",
+            "lto=thin",
+            "src/main.rs",
+        ]);
+        let allowlisted_bin_linker_plugin = vec_args(&[
+            "--crate-name",
+            "arrow_arith",
+            "--crate-type",
+            "bin",
+            "-C",
+            "linker-plugin-lto",
+            "src/main.rs",
+        ]);
+
+        // --- ThinLtoScope::WorkspaceLibs ---
+        let wsl_cfg = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_crates: vec!["arrow-arith".to_string()],
+            ..ClientConfig::default()
+        };
+
+        // Keeps workspace lib/rlib, rewrites third-party lib/rlib, keeps allowlisted third-party lib.
+        assert_eq!(
+            rewrite_thinlto_scope_args(&ws_lib, &wsl_cfg, Some(&ws_manifest), &env),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(&third_party_lib, &wsl_cfg, Some(&reg_manifest), &env),
+            Some(vec_args(&[
+                "--crate-name",
+                "some_dep",
+                "--crate-type",
+                "rlib",
+                "src/lib.rs",
+                "-C",
+                "embed-bitcode=no",
+            ]))
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(
+                &allowlisted_third_party_lib,
+                &wsl_cfg,
+                Some(&reg_allow_manifest),
+                &env
+            ),
+            None
+        );
+
+        // Rewrites workspace bin with -C linker-plugin-lto to -C embed-bitcode=no,
+        // does NOT rewrite bin with plain -C lto=thin, keeps allowlisted bin.
+        assert_eq!(
+            rewrite_thinlto_scope_args(&bin_linker_plugin, &wsl_cfg, Some(&ws_manifest), &env),
+            Some(vec_args(&[
+                "--crate-name",
+                "my_app",
+                "--crate-type",
+                "bin",
+                "-C",
+                "embed-bitcode=no",
+                "--",
+                "src/main.rs",
+            ]))
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(&bin_plain_lto, &wsl_cfg, Some(&ws_manifest), &env),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(
+                &allowlisted_bin_linker_plugin,
+                &wsl_cfg,
+                Some(&ws_manifest),
+                &env
+            ),
+            None
+        );
+
+        // Keeps build_script_*, --test, proc-macro, cdylib under WorkspaceLibs.
+        for kept in [
+            vec_args(&[
+                "--crate-name",
+                "build_script_build",
+                "--crate-type",
+                "bin",
+                "-C",
+                "linker-plugin-lto",
+                "build.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "my_app",
+                "--crate-type",
+                "bin",
+                "--test",
+                "-C",
+                "linker-plugin-lto",
+                "tests/it.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "pm",
+                "--crate-type",
+                "proc-macro",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "cdy",
+                "--crate-type",
+                "cdylib",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+        ] {
+            assert_eq!(
+                rewrite_thinlto_scope_args(&kept, &wsl_cfg, Some(&ws_manifest), &env),
+                None,
+                "expected WorkspaceLibs to keep {kept:?}"
+            );
+        }
+
+        // --- ThinLtoScope::Allowlist ---
+        let al_cfg = ClientConfig {
+            thinlto_scope: ThinLtoScope::Allowlist,
+            thinlto_crates: vec!["arrow-arith".to_string()],
+            ..ClientConfig::default()
+        };
+
+        // Rewrites non-allowlisted workspace AND third-party lib/rlib.
+        assert_eq!(
+            rewrite_thinlto_scope_args(&ws_lib, &al_cfg, Some(&ws_manifest), &env),
+            Some(vec_args(&[
+                "--crate-name",
+                "my_lib",
+                "--crate-type",
+                "lib",
+                "src/lib.rs",
+                "-C",
+                "embed-bitcode=no",
+            ]))
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(&third_party_lib, &al_cfg, Some(&reg_manifest), &env),
+            Some(vec_args(&[
+                "--crate-name",
+                "some_dep",
+                "--crate-type",
+                "rlib",
+                "src/lib.rs",
+                "-C",
+                "embed-bitcode=no",
+            ]))
+        );
+
+        // Keeps allowlisted workspace AND third-party lib/rlib.
+        assert_eq!(
+            rewrite_thinlto_scope_args(
+                &allowlisted_third_party_lib,
+                &al_cfg,
+                Some(&ws_manifest),
+                &env
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(
+                &allowlisted_third_party_lib,
+                &al_cfg,
+                Some(&reg_allow_manifest),
+                &env
+            ),
+            None
+        );
+
+        // Rewrites non-allowlisted bin with -C linker-plugin-lto, does NOT rewrite plain -C lto=thin,
+        // keeps allowlisted bin.
+        assert_eq!(
+            rewrite_thinlto_scope_args(&bin_linker_plugin, &al_cfg, Some(&ws_manifest), &env),
+            Some(vec_args(&[
+                "--crate-name",
+                "my_app",
+                "--crate-type",
+                "bin",
+                "-C",
+                "embed-bitcode=no",
+                "--",
+                "src/main.rs",
+            ]))
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(&bin_plain_lto, &al_cfg, Some(&ws_manifest), &env),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(
+                &allowlisted_bin_linker_plugin,
+                &al_cfg,
+                Some(&ws_manifest),
+                &env
+            ),
+            None
+        );
+
+        // Keeps proc-macro, cdylib, build_script_*, --test, mixed bin,rlib,
+        // last-flag-wins `-C linker-plugin-lto -C linker-plugin-lto=off` on bin,
+        // and `-C prefer-dynamic` + `--crate-type lib` under Allowlist.
+        for kept in [
+            vec_args(&[
+                "--crate-name",
+                "pm",
+                "--crate-type",
+                "proc-macro",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "cdy",
+                "--crate-type",
+                "cdylib",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "build_script_custom",
+                "--crate-type",
+                "lib",
+                "-C",
+                "linker-plugin-lto",
+                "build.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "some_dep",
+                "--crate-type",
+                "lib",
+                "--test",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "combo_bin",
+                "--crate-type",
+                "bin,rlib",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "my_app",
+                "--crate-type",
+                "bin",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "linker-plugin-lto=off",
+                "src/main.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "my_lib",
+                "--crate-type",
+                "lib",
+                "-C",
+                "prefer-dynamic",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+        ] {
+            assert_eq!(
+                rewrite_thinlto_scope_args(&kept, &al_cfg, Some(&ws_manifest), &env),
+                None,
+                "expected Allowlist to keep {kept:?}"
+            );
+        }
+
+        // Mixed bin,rlib and last-flag-wins linker-plugin-lto=off are also kept under WorkspaceLibs.
+        for kept_wsl in [
+            vec_args(&[
+                "--crate-name",
+                "combo_bin",
+                "--crate-type",
+                "bin,rlib",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "my_app",
+                "--crate-type",
+                "bin",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "linker-plugin-lto=off",
+                "src/main.rs",
+            ]),
+        ] {
+            assert_eq!(
+                rewrite_thinlto_scope_args(&kept_wsl, &wsl_cfg, Some(&ws_manifest), &env),
+                None,
+                "expected WorkspaceLibs to keep {kept_wsl:?}"
+            );
+        }
+
+        // Bin with both `-C linker-plugin-lto` and `-C lto=thin` strips both and adds `-C embed-bitcode=no`.
+        let bin_both_lto = vec_args(&[
+            "--crate-name",
+            "my_app",
+            "--crate-type",
+            "bin",
+            "-C",
+            "linker-plugin-lto",
+            "-C",
+            "lto=thin",
+            "--",
+            "src/main.rs",
+        ]);
+        for cfg in [&wsl_cfg, &al_cfg] {
+            assert_eq!(
+                rewrite_thinlto_scope_args(&bin_both_lto, cfg, Some(&ws_manifest), &env),
+                Some(vec_args(&[
+                    "--crate-name",
+                    "my_app",
+                    "--crate-type",
+                    "bin",
+                    "-C",
+                    "embed-bitcode=no",
+                    "--",
+                    "src/main.rs",
+                ]))
+            );
+        }
+    }
+
+    #[test]
+    fn thinlto_scope_remote_link_routing_and_dtlto_leader_matrix() {
+        let linux_target = "x86_64-unknown-linux-gnu";
+        let ready_caps = ClusterCapabilities {
+            supports_client_dtlto: true,
+            dtlto_peer_targets: vec![(22, linux_target.to_string())],
+            ..ClusterCapabilities::default()
+        };
+
+        for is_linux in [true, false] {
+            for want_remote_link in [true, false] {
+                for stripped_linker_plugin_lto in [false, true] {
+                    for leader_mode in [
+                        ThinLtoLeaderMode::Remote,
+                        ThinLtoLeaderMode::Auto,
+                        ThinLtoLeaderMode::Local,
+                    ] {
+                        let remote_linker_plugin_lto = !stripped_linker_plugin_lto;
+                        let routing = compute_remote_link_routing(
+                            is_linux,
+                            leader_mode,
+                            RemoteLinkKind::Bin,
+                            remote_linker_plugin_lto,
+                            stripped_linker_plugin_lto,
+                            want_remote_link,
+                        );
+                        assert!(routing.effective_linker_plugin_lto);
+                        assert_eq!(
+                            routing.allow_remote_link_fallback,
+                            want_remote_link && !stripped_linker_plugin_lto
+                        );
+                        assert_eq!(
+                            routing.want_local_dtlto_candidate,
+                            is_linux && leader_mode != ThinLtoLeaderMode::Remote
+                        );
+
+                        if !routing.allow_remote_link_fallback
+                            && !routing.want_local_dtlto_candidate
+                        {
+                            let expected_reason = if want_remote_link && stripped_linker_plugin_lto {
+                                "stripped_linker_plugin_lto_local_only"
+                            } else {
+                                "remote_link_disabled"
+                            };
+                            assert_eq!(routing.early_fallback_reason, Some(expected_reason));
+                            continue;
+                        }
+                        assert_eq!(routing.early_fallback_reason, None);
+
+                        if !routing.allow_remote_link_fallback
+                            && leader_mode == ThinLtoLeaderMode::Auto
+                        {
+                            assert_eq!(routing.effective_leader_mode, ThinLtoLeaderMode::Local);
+                        } else {
+                            assert_eq!(routing.effective_leader_mode, leader_mode);
+                        }
+
+                        for has_stub_inputs in [false, true] {
+                            let decision = decide_local_dtlto_leader(
+                                routing.effective_leader_mode,
+                                is_linux,
+                                true,
+                                false,
+                                routing.effective_linker_plugin_lto,
+                                linux_target,
+                                linux_target,
+                                "22.1.0",
+                                has_stub_inputs,
+                                Some(&ready_caps),
+                            );
+                            if leader_mode == ThinLtoLeaderMode::Remote {
+                                assert_eq!(
+                                    decision,
+                                    LocalDtltoDecision::UseRemoteLeader("mode_remote")
+                                );
+                                assert!(routing.allow_remote_link_fallback);
+                            } else if !is_linux {
+                                assert_eq!(
+                                    decision,
+                                    LocalDtltoDecision::UseRemoteLeader("non_linux_host")
+                                );
+                                assert!(routing.allow_remote_link_fallback);
+                            } else if has_stub_inputs
+                                && routing.effective_leader_mode == ThinLtoLeaderMode::Auto
+                            {
+                                assert_eq!(
+                                    decision,
+                                    LocalDtltoDecision::UseRemoteLeader("thin_target_stubs_auto")
+                                );
+                                assert!(routing.allow_remote_link_fallback);
+                            } else {
+                                assert_eq!(
+                                    decision,
+                                    LocalDtltoDecision::UseLocalLeader {
+                                        hydrate_stubs: has_stub_inputs
+                                    },
+                                    "failed for is_linux={is_linux}, want_remote_link={want_remote_link}, \
+                                     stripped={stripped_linker_plugin_lto}, mode={leader_mode:?}, stubs={has_stub_inputs}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

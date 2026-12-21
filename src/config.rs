@@ -133,11 +133,15 @@ impl Default for ThinBinariesMode {
     serde::Deserialize,
     clap::ValueEnum,
 )]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum ThinLtoScope {
     #[default]
     Full,
     Workspace,
+    #[serde(alias = "workspace_libs")]
+    #[value(alias = "workspace_libs")]
+    WorkspaceLibs,
+    Allowlist,
 }
 
 impl ThinLtoScope {
@@ -145,6 +149,8 @@ impl ThinLtoScope {
         match self {
             Self::Full => "full",
             Self::Workspace => "workspace",
+            Self::WorkspaceLibs => "workspace-libs",
+            Self::Allowlist => "allowlist",
         }
     }
 }
@@ -156,8 +162,10 @@ impl std::str::FromStr for ThinLtoScope {
         match s.trim().to_ascii_lowercase().as_str() {
             "full" => Ok(Self::Full),
             "workspace" => Ok(Self::Workspace),
+            "workspace-libs" | "workspace_libs" => Ok(Self::WorkspaceLibs),
+            "allowlist" => Ok(Self::Allowlist),
             other => Err(format!(
-                "invalid thinlto_scope {other:?}: expected \"full\" or \"workspace\""
+                "invalid thinlto_scope {other:?}: expected \"full\", \"workspace\", \"workspace-libs\", or \"allowlist\""
             )),
         }
     }
@@ -332,11 +340,12 @@ impl ClientConfig {
         if self.thinlto_scope == ThinLtoScope::Full {
             return "full".to_string();
         }
+        let prefix = self.thinlto_scope.as_str();
         let mut normalized = normalize_crate_name_list(&self.thinlto_crates);
         normalized.sort();
         normalized.dedup();
         if normalized.is_empty() {
-            return "workspace".to_string();
+            return prefix.to_string();
         }
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"shardc:thinlto-scope:v1\0");
@@ -345,7 +354,7 @@ impl ClientConfig {
             hasher.update(name.as_bytes());
         }
         let hex = hasher.finalize().to_hex();
-        format!("workspace:{}", &hex[..8])
+        format!("{prefix}:{}", &hex[..8])
     }
 }
 
@@ -6779,6 +6788,111 @@ thinlto_crates = ["arrow-arith", "databend_common", "arrow_arith", " "]
         assert!(
             err.to_string().contains("SHARDC_THINLTO_SCOPE"),
             "expected error to mention SHARDC_THINLTO_SCOPE, got: {err}"
+        );
+
+        // WorkspaceLibs (canonical kebab-case + underscore alias via TOML and env) and Allowlist.
+        let mut wsl_toml = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            wsl_toml,
+            "[client]\nthinlto_scope = \"workspace-libs\"\nthinlto_crates = [\"arrow-arith\"]\n"
+        )
+        .unwrap();
+        let wsl_cfg = Config::load_with_env(Some(wsl_toml.path()), &|_| None).unwrap();
+        assert_eq!(wsl_cfg.client.thinlto_scope, ThinLtoScope::WorkspaceLibs);
+        assert_eq!(wsl_cfg.client.thinlto_scope.as_str(), "workspace-libs");
+        let fp_wsl = wsl_cfg.client.thinlto_scope_fingerprint();
+        assert!(
+            fp_wsl.starts_with("workspace-libs:") && fp_wsl.len() == "workspace-libs:".len() + 8,
+            "unexpected workspace-libs fingerprint: {fp_wsl}"
+        );
+
+        let mut wsl_alias_toml = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            wsl_alias_toml,
+            "[client]\nthinlto_scope = \"workspace_libs\"\n"
+        )
+        .unwrap();
+        let wsl_alias_cfg = Config::load_with_env(Some(wsl_alias_toml.path()), &|_| None).unwrap();
+        assert_eq!(
+            wsl_alias_cfg.client.thinlto_scope,
+            ThinLtoScope::WorkspaceLibs
+        );
+        assert_eq!(
+            wsl_alias_cfg.client.thinlto_scope_fingerprint(),
+            "workspace-libs"
+        );
+
+        let env_wsl_alias = Config::load_with_env(None, &|k| match k {
+            "SHARDC_THINLTO_SCOPE" => Some("workspace_libs".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            env_wsl_alias.client.thinlto_scope,
+            ThinLtoScope::WorkspaceLibs
+        );
+
+        let env_wsl = Config::load_with_env(None, &|k| match k {
+            "SHARDC_THINLTO_SCOPE" => Some("workspace-libs".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_wsl.client.thinlto_scope, ThinLtoScope::WorkspaceLibs);
+
+        let env_al = Config::load_with_env(None, &|k| match k {
+            "SHARDC_THINLTO_SCOPE" => Some("allowlist".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_al.client.thinlto_scope, ThinLtoScope::Allowlist);
+
+        assert_eq!(
+            serde_json::to_string(&ThinLtoScope::WorkspaceLibs).unwrap(),
+            "\"workspace-libs\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ThinLtoScope::Allowlist).unwrap(),
+            "\"allowlist\""
+        );
+
+        let mut al_toml = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            al_toml,
+            "[client]\nthinlto_scope = \"allowlist\"\nthinlto_crates = [\"arrow-arith\"]\n"
+        )
+        .unwrap();
+        let al_cfg = Config::load_with_env(Some(al_toml.path()), &|_| None).unwrap();
+        assert_eq!(al_cfg.client.thinlto_scope, ThinLtoScope::Allowlist);
+        assert_eq!(al_cfg.client.thinlto_scope.as_str(), "allowlist");
+        let fp_al = al_cfg.client.thinlto_scope_fingerprint();
+        assert!(
+            fp_al.starts_with("allowlist:") && fp_al.len() == "allowlist:".len() + 8,
+            "unexpected allowlist fingerprint: {fp_al}"
+        );
+
+        let al_empty = ClientConfig {
+            thinlto_scope: ThinLtoScope::Allowlist,
+            thinlto_crates: Vec::new(),
+            ..ClientConfig::default()
+        };
+        assert_eq!(al_empty.thinlto_scope_fingerprint(), "allowlist");
+
+        let ws_same_crate = ClientConfig {
+            thinlto_scope: ThinLtoScope::Workspace,
+            thinlto_crates: vec!["arrow_arith".to_string()],
+            ..ClientConfig::default()
+        };
+        let fp_ws_same = ws_same_crate.thinlto_scope_fingerprint();
+        assert_ne!(fp_ws_same, fp_wsl);
+        assert_ne!(fp_ws_same, fp_al);
+        assert_ne!(fp_wsl, fp_al);
+        assert_eq!(
+            fp_ws_same.strip_prefix("workspace:"),
+            fp_wsl.strip_prefix("workspace-libs:")
+        );
+        assert_eq!(
+            fp_ws_same.strip_prefix("workspace:"),
+            fp_al.strip_prefix("allowlist:")
         );
     }
 
