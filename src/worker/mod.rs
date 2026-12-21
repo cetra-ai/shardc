@@ -4,6 +4,7 @@ pub mod cargo_locate;
 pub mod cgroup;
 pub mod clang;
 pub mod codegen_plugin;
+pub mod delta_base_cache;
 pub mod discovery_cache;
 pub mod doctest_capture;
 pub mod erofs_store;
