@@ -2110,6 +2110,151 @@ fn resolve_sandbox_arg_to_host_file(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn stage_cached_rlib_manifest_members(
+    entry_dir: &Path,
+    manifest: &CachedRlibManifest,
+    display_path: &Path,
+    in_start_lib: bool,
+    whole_archive: bool,
+    dtlto_host_dir: &Path,
+    canonical_base: &str,
+    max_staged_bytes: u64,
+    staged_dir_created: &mut bool,
+    native_dir_created: &mut bool,
+    staged_total_bytes: &mut u64,
+    staged_bitcode_count: &mut usize,
+    staged_native_count: &mut usize,
+    bitcode_digest_counts: &mut HashMap<String, usize>,
+    next_archive_idx: &mut usize,
+    rewritten_args: &mut Vec<String>,
+    cancel: &AtomicBool,
+) -> Result<(), UnpackRlibsError> {
+    if in_start_lib {
+        return Err(UnpackRlibsError::Fallback(format!(
+            "cannot unpack .rlib {} inside active --start-lib",
+            display_path.display()
+        )));
+    }
+
+    let archive_idx = *next_archive_idx;
+    *next_archive_idx += 1;
+    let mut staged_members: Vec<String> = Vec::with_capacity(manifest.members.len());
+
+    for (cur_member_idx, member) in manifest.members.iter().enumerate() {
+        if cancel.load(Ordering::Acquire) {
+            return Err(UnpackRlibsError::Fallback(
+                "DTLTO input staging cancelled".to_string(),
+            ));
+        }
+        match member {
+            CachedRlibMember::Bitcode {
+                file_name,
+                digest,
+                size_bytes,
+            } => {
+                let staged_path = if let Some(count) = bitcode_digest_counts.get_mut(digest) {
+                    let suffix_idx = *count;
+                    *count += 1;
+                    let first_path = dtlto_host_dir.join(format!("{digest}.bc"));
+                    let link_name = format!("{digest}_{suffix_idx}.bc");
+                    let link_path = dtlto_host_dir.join(&link_name);
+                    fs::hard_link(&first_path, &link_path).map_err(|e| {
+                        UnpackRlibsError::Fallback(format!(
+                            "failed hardlinking {} -> {}: {e}",
+                            first_path.display(),
+                            link_path.display()
+                        ))
+                    })?;
+                    format!("{canonical_base}/{link_name}")
+                } else {
+                    let projected = staged_total_bytes.checked_add(*size_bytes).ok_or_else(|| {
+                        UnpackRlibsError::Fallback("staged byte count overflow".to_string())
+                    })?;
+                    if projected > max_staged_bytes {
+                        return Err(UnpackRlibsError::Fallback(format!(
+                            "DTLTO staged bytes exceeded cap ({projected} > {max_staged_bytes})"
+                        )));
+                    }
+                    if !*staged_dir_created {
+                        fs::create_dir_all(dtlto_host_dir).map_err(|e| {
+                            UnpackRlibsError::Fallback(format!(
+                                "failed creating DTLTO stage dir {}: {e}",
+                                dtlto_host_dir.display()
+                            ))
+                        })?;
+                        *staged_dir_created = true;
+                    }
+                    let final_name = format!("{digest}.bc");
+                    let final_path = dtlto_host_dir.join(&final_name);
+                    hardlink_or_copy_readonly(&entry_dir.join(file_name), &final_path).map_err(
+                        |e| {
+                            UnpackRlibsError::Fallback(format!(
+                                "failed staging cached bitcode {} -> {}: {e}",
+                                entry_dir.join(file_name).display(),
+                                final_path.display()
+                            ))
+                        },
+                    )?;
+                    *staged_total_bytes = projected;
+                    bitcode_digest_counts.insert(digest.clone(), 1);
+                    format!("{canonical_base}/{final_name}")
+                };
+                *staged_bitcode_count += 1;
+                staged_members.push(staged_path);
+            }
+            CachedRlibMember::Native {
+                file_name,
+                digest,
+                size_bytes,
+            } => {
+                let projected = staged_total_bytes.checked_add(*size_bytes).ok_or_else(|| {
+                    UnpackRlibsError::Fallback("staged byte count overflow".to_string())
+                })?;
+                if projected > max_staged_bytes {
+                    return Err(UnpackRlibsError::Fallback(format!(
+                        "DTLTO staged bytes exceeded cap ({projected} > {max_staged_bytes})"
+                    )));
+                }
+                let native_dir = dtlto_host_dir.join("native");
+                if !*native_dir_created {
+                    fs::create_dir_all(&native_dir).map_err(|e| {
+                        UnpackRlibsError::Fallback(format!(
+                            "failed creating DTLTO native stage dir {}: {e}",
+                            native_dir.display()
+                        ))
+                    })?;
+                    *staged_dir_created = true;
+                    *native_dir_created = true;
+                }
+                let target_name = format!("{archive_idx}_{cur_member_idx}_{digest}.o");
+                let target_path = native_dir.join(&target_name);
+                hardlink_or_copy_readonly(&entry_dir.join(file_name), &target_path).map_err(
+                    |e| {
+                        UnpackRlibsError::Fallback(format!(
+                            "failed staging cached native object {} -> {}: {e}",
+                            entry_dir.join(file_name).display(),
+                            target_path.display()
+                        ))
+                    },
+                )?;
+                *staged_total_bytes = projected;
+                *staged_native_count += 1;
+                staged_members.push(format!("{canonical_base}/native/{target_name}"));
+            }
+        }
+    }
+
+    if whole_archive {
+        rewritten_args.extend(staged_members);
+    } else {
+        rewritten_args.push("--start-lib".to_string());
+        rewritten_args.extend(staged_members);
+        rewritten_args.push("--end-lib".to_string());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn stage_dtlto_inputs_with_cache(
     lld_args: &[String],
     sandbox_cwd: &str,
@@ -2204,145 +2349,25 @@ pub fn stage_dtlto_inputs_with_cache(
                         continue;
                     }
 
-                    if flags.in_start_lib {
-                        return Err(UnpackRlibsError::Fallback(format!(
-                            "cannot unpack .rlib {} inside active --start-lib",
-                            host_path.display()
-                        )));
-                    }
-
-                    let archive_idx = next_archive_idx;
-                    next_archive_idx += 1;
-                    let mut staged_members: Vec<String> =
-                        Vec::with_capacity(manifest.members.len());
-
-                    for (cur_member_idx, member) in manifest.members.iter().enumerate() {
-                        if cancel.load(Ordering::Acquire) {
-                            return Err(UnpackRlibsError::Fallback(
-                                "DTLTO input staging cancelled".to_string(),
-                            ));
-                        }
-                        match member {
-                            CachedRlibMember::Bitcode {
-                                file_name,
-                                digest,
-                                size_bytes,
-                            } => {
-                                let staged_path = if let Some(count) =
-                                    bitcode_digest_counts.get_mut(digest)
-                                {
-                                    let suffix_idx = *count;
-                                    *count += 1;
-                                    let first_path = dtlto_host_dir.join(format!("{digest}.bc"));
-                                    let link_name = format!("{digest}_{suffix_idx}.bc");
-                                    let link_path = dtlto_host_dir.join(&link_name);
-                                    fs::hard_link(&first_path, &link_path).map_err(|e| {
-                                        UnpackRlibsError::Fallback(format!(
-                                            "failed hardlinking {} -> {}: {e}",
-                                            first_path.display(),
-                                            link_path.display()
-                                        ))
-                                    })?;
-                                    format!("{canonical_base}/{link_name}")
-                                } else {
-                                    let projected = staged_total_bytes
-                                        .checked_add(*size_bytes)
-                                        .ok_or_else(|| {
-                                            UnpackRlibsError::Fallback(
-                                                "staged byte count overflow".to_string(),
-                                            )
-                                        })?;
-                                    if projected > max_staged_bytes {
-                                        return Err(UnpackRlibsError::Fallback(format!(
-                                            "DTLTO staged bytes exceeded cap ({projected} > {max_staged_bytes})"
-                                        )));
-                                    }
-                                    if !staged_dir_created {
-                                        fs::create_dir_all(dtlto_host_dir).map_err(|e| {
-                                            UnpackRlibsError::Fallback(format!(
-                                                "failed creating DTLTO stage dir {}: {e}",
-                                                dtlto_host_dir.display()
-                                            ))
-                                        })?;
-                                        staged_dir_created = true;
-                                    }
-                                    let final_name = format!("{digest}.bc");
-                                    let final_path = dtlto_host_dir.join(&final_name);
-                                    hardlink_or_copy_readonly(
-                                        &entry_dir.join(file_name),
-                                        &final_path,
-                                    )
-                                    .map_err(|e| {
-                                        UnpackRlibsError::Fallback(format!(
-                                            "failed staging cached bitcode {} -> {}: {e}",
-                                            entry_dir.join(file_name).display(),
-                                            final_path.display()
-                                        ))
-                                    })?;
-                                    staged_total_bytes = projected;
-                                    bitcode_digest_counts.insert(digest.clone(), 1);
-                                    format!("{canonical_base}/{final_name}")
-                                };
-                                staged_bitcode_count += 1;
-                                staged_members.push(staged_path);
-                            }
-                            CachedRlibMember::Native {
-                                file_name,
-                                digest,
-                                size_bytes,
-                            } => {
-                                let projected = staged_total_bytes
-                                    .checked_add(*size_bytes)
-                                    .ok_or_else(|| {
-                                        UnpackRlibsError::Fallback(
-                                            "staged byte count overflow".to_string(),
-                                        )
-                                    })?;
-                                if projected > max_staged_bytes {
-                                    return Err(UnpackRlibsError::Fallback(format!(
-                                        "DTLTO staged bytes exceeded cap ({projected} > {max_staged_bytes})"
-                                    )));
-                                }
-                                let native_dir = dtlto_host_dir.join("native");
-                                if !native_dir_created {
-                                    fs::create_dir_all(&native_dir).map_err(|e| {
-                                        UnpackRlibsError::Fallback(format!(
-                                            "failed creating DTLTO native stage dir {}: {e}",
-                                            native_dir.display()
-                                        ))
-                                    })?;
-                                    staged_dir_created = true;
-                                    native_dir_created = true;
-                                }
-                                let target_name =
-                                    format!("{archive_idx}_{cur_member_idx}_{digest}.o");
-                                let target_path = native_dir.join(&target_name);
-                                hardlink_or_copy_readonly(
-                                    &entry_dir.join(file_name),
-                                    &target_path,
-                                )
-                                .map_err(|e| {
-                                    UnpackRlibsError::Fallback(format!(
-                                        "failed staging cached native object {} -> {}: {e}",
-                                        entry_dir.join(file_name).display(),
-                                        target_path.display()
-                                    ))
-                                })?;
-                                staged_total_bytes = projected;
-                                staged_native_count += 1;
-                                staged_members
-                                    .push(format!("{canonical_base}/native/{target_name}"));
-                            }
-                        }
-                    }
-
-                    if flags.whole_archive {
-                        rewritten_args.extend(staged_members);
-                    } else {
-                        rewritten_args.push("--start-lib".to_string());
-                        rewritten_args.extend(staged_members);
-                        rewritten_args.push("--end-lib".to_string());
-                    }
+                    stage_cached_rlib_manifest_members(
+                        &entry_dir,
+                        &manifest,
+                        &host_path,
+                        flags.in_start_lib,
+                        flags.whole_archive,
+                        dtlto_host_dir,
+                        canonical_base,
+                        max_staged_bytes,
+                        &mut staged_dir_created,
+                        &mut native_dir_created,
+                        &mut staged_total_bytes,
+                        &mut staged_bitcode_count,
+                        &mut staged_native_count,
+                        &mut bitcode_digest_counts,
+                        &mut next_archive_idx,
+                        &mut rewritten_args,
+                        cancel,
+                    )?;
                     i += 1;
                     continue;
                 }
@@ -2418,6 +2443,166 @@ pub fn stage_dtlto_inputs_with_cache(
                 UnpackRlibsError::Fallback(format!(
                     "failed reading positional object {}: {e}",
                     display_path.display()
+                ))
+            })?;
+            if is_bc {
+                let staged_path = stage_bitcode_slice(
+                    &mut file,
+                    0,
+                    file_len,
+                    dtlto_host_dir,
+                    canonical_base,
+                    max_staged_bytes,
+                    &mut staged_dir_created,
+                    &mut staged_total_bytes,
+                    &mut staged_bitcode_count,
+                    &mut bitcode_digest_counts,
+                    Some(cancel),
+                )?;
+                rewritten_args.push(staged_path);
+                i += 1;
+                continue;
+            }
+        }
+
+        rewritten_args.push(arg.clone());
+        i += 1;
+    }
+
+    Ok(HostStageOutcome {
+        outcome: UnpackRlibsOutcome {
+            rewritten_args,
+            staged_bitcode_count,
+            staged_native_count,
+            staged_total_bytes,
+        },
+        pins,
+        cache_hits,
+        cache_misses,
+        pure_native_hits,
+    })
+}
+
+/// Host-path DTLTO input staging companion for local-leader DTLTO (`M6b`).
+///
+/// Reuses `RlibUnpackCache` with `extract_embedded_llvmbc: false`, resolves `.rlib` and `.o` paths
+/// relative to `host_cwd`, hardlinks cached bitcode/native members into `dtlto_host_dir`, and
+/// stages raw bitcode `.o`/`.rcgu.o` objects as `<canonical_dtlto_dir>/<blake3>.bc`.
+#[allow(clippy::too_many_arguments)]
+pub fn stage_local_dtlto_inputs_with_cache(
+    lld_args: &[String],
+    host_cwd: &Path,
+    dtlto_host_dir: &Path,
+    canonical_dtlto_dir: &str,
+    max_staged_bytes: u64,
+    precomputed_rlib_digests: &HashMap<PathBuf, String>,
+    cache: &Arc<RlibUnpackCache>,
+    cancel: &AtomicBool,
+) -> Result<HostStageOutcome, UnpackRlibsError> {
+    let canonical_base = canonical_dtlto_dir.trim_end_matches('/');
+    let mut rewritten_args = Vec::with_capacity(lld_args.len());
+    let mut flags = LldLinkFlagState::default();
+
+    let mut staged_bitcode_count: usize = 0;
+    let mut staged_native_count: usize = 0;
+    let mut staged_total_bytes: u64 = 0;
+    let mut bitcode_digest_counts: HashMap<String, usize> = HashMap::new();
+    let mut staged_dir_created = false;
+    let mut native_dir_created = false;
+    let mut next_archive_idx: usize = 0;
+
+    let mut pins: Vec<RlibUnpackPinGuard> = Vec::new();
+    let mut cache_hits: usize = 0;
+    let mut cache_misses: usize = 0;
+    let mut pure_native_hits: usize = 0;
+
+    let mut i = 0;
+    while i < lld_args.len() {
+        if cancel.load(Ordering::Acquire) {
+            return Err(UnpackRlibsError::Fallback(
+                "DTLTO input staging cancelled".to_string(),
+            ));
+        }
+
+        if flags.try_consume(lld_args, &mut i, &mut rewritten_args)? {
+            continue;
+        }
+        let arg = &lld_args[i];
+
+        let abs_path = if Path::new(arg).is_absolute() {
+            PathBuf::from(arg)
+        } else {
+            host_cwd.join(arg)
+        };
+        let file_name = abs_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+        if is_excluded_builtins_rlib(&abs_path) {
+            rewritten_args.push(arg.clone());
+            i += 1;
+            continue;
+        }
+
+        if file_name.ends_with(".rlib") {
+            let canon_key = fs::canonicalize(&abs_path).unwrap_or_else(|_| abs_path.clone());
+            let rlib_digest = match precomputed_rlib_digests
+                .get(&canon_key)
+                .or_else(|| precomputed_rlib_digests.get(&abs_path))
+            {
+                Some(digest) => digest.clone(),
+                None => cache.resolve_immutable_rlib_digest(&abs_path, true, cancel)?,
+            };
+            let key = RlibUnpackCacheKey {
+                rlib_digest,
+                extract_embedded_llvmbc: false,
+            };
+            let (entry_dir, manifest, pin, cache_hit) =
+                cache.get_or_unpack_and_pin(&abs_path, &key, max_staged_bytes, cancel)?;
+            pins.push(pin);
+            if cache_hit {
+                cache_hits += 1;
+            } else {
+                cache_misses += 1;
+            }
+
+            if manifest.pure_native {
+                if cache_hit {
+                    pure_native_hits += 1;
+                }
+                rewritten_args.push(arg.clone());
+                i += 1;
+                continue;
+            }
+
+            stage_cached_rlib_manifest_members(
+                &entry_dir,
+                &manifest,
+                &abs_path,
+                flags.in_start_lib,
+                flags.whole_archive,
+                dtlto_host_dir,
+                canonical_base,
+                max_staged_bytes,
+                &mut staged_dir_created,
+                &mut native_dir_created,
+                &mut staged_total_bytes,
+                &mut staged_bitcode_count,
+                &mut staged_native_count,
+                &mut bitcode_digest_counts,
+                &mut next_archive_idx,
+                &mut rewritten_args,
+                cancel,
+            )?;
+            i += 1;
+            continue;
+        }
+
+        if file_name.ends_with(".o") {
+            let (mut file, meta) = open_nonblocking_regular_file(&abs_path)?;
+            let file_len = meta.len();
+            let is_bc = is_llvm_bitcode_reader(&mut file, 0, file_len).map_err(|e| {
+                UnpackRlibsError::Fallback(format!(
+                    "failed reading positional object {}: {e}",
+                    abs_path.display()
                 ))
             })?;
             if is_bc {
@@ -3463,5 +3648,120 @@ mod tests {
         )
         .expect_err("pre-cancelled staging must fail immediately");
         assert!(matches!(err_cancel, UnpackRlibsError::Fallback(_)));
+    }
+
+    #[test]
+    fn stage_local_dtlto_inputs_uses_cache_and_stages_raw_bc() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cas_dir = tmp.path().join("cas");
+        let cache = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let host_cwd = tmp.path().join("workspace");
+        let deps_dir = host_cwd.join("target/release/deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+
+        let bc_lib = make_bitcode(b"local-lib-bc");
+        let bc_bin = make_bitcode(b"local-bin-cgu");
+        let elf_native = make_minimal_elf64_le_rel(b"local-native-obj");
+        let digest_lib = blake3::hash(&bc_lib).to_hex().to_string();
+        let digest_bin = blake3::hash(&bc_bin).to_hex().to_string();
+        let digest_native = blake3::hash(&elf_native).to_hex().to_string();
+
+        // Mixed bitcode + native .rlib (passed relative to host_cwd).
+        let mut mixed_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut mixed_rlib, "lib.rmeta/", b"rmeta");
+        push_ar_member(&mut mixed_rlib, "cgu0.rcgu.o/", &bc_lib);
+        push_ar_member(&mut mixed_rlib, "stub.o/", &elf_native);
+        let mixed_path = deps_dir.join("libmixed-local.rlib");
+        fs::write(&mixed_path, &mixed_rlib).unwrap();
+        let mixed_digest = blake3::hash(&mixed_rlib).to_hex().to_string();
+
+        // Pure-native .rlib (passed via absolute path).
+        let mut pure_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut pure_rlib, "pure.o/", &elf_native);
+        let pure_path = deps_dir.join("libpure-local.rlib");
+        fs::write(&pure_path, &pure_rlib).unwrap();
+
+        // Positional raw bitcode .rcgu.o and native ELF .o.
+        let raw_bc_path = deps_dir.join("app.0.rcgu.o");
+        let native_o_path = deps_dir.join("crt.o");
+        fs::write(&raw_bc_path, &bc_bin).unwrap();
+        fs::write(&native_o_path, &elf_native).unwrap();
+
+        let mut precomputed = HashMap::new();
+        precomputed.insert(fs::canonicalize(&mixed_path).unwrap(), mixed_digest.clone());
+
+        let lld_args = vec![
+            "-o".to_string(),
+            "target/release/app".to_string(),
+            "target/release/deps/app.0.rcgu.o".to_string(),
+            native_o_path.to_string_lossy().into_owned(),
+            "target/release/deps/libmixed-local.rlib".to_string(),
+            pure_path.to_string_lossy().into_owned(),
+        ];
+
+        // 1. Cold local staging run.
+        let stage_1 = tmp.path().join("stage_1");
+        let out_1 = stage_local_dtlto_inputs_with_cache(
+            &lld_args,
+            &host_cwd,
+            &stage_1,
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            &precomputed,
+            &cache,
+            &cancel,
+        )
+        .expect("first local staging should succeed");
+
+        assert_eq!(out_1.cache_misses, 2);
+        assert_eq!(out_1.cache_hits, 0);
+        assert_eq!(out_1.outcome.staged_bitcode_count, 2);
+        assert_eq!(out_1.outcome.staged_native_count, 1);
+        assert_eq!(
+            out_1.outcome.rewritten_args,
+            vec![
+                "-o".to_string(),
+                "target/release/app".to_string(),
+                format!("/__shardc__/dtlto/{digest_bin}.bc"),
+                native_o_path.to_string_lossy().into_owned(),
+                "--start-lib".to_string(),
+                format!("/__shardc__/dtlto/{digest_lib}.bc"),
+                format!("/__shardc__/dtlto/native/0_1_{digest_native}.o"),
+                "--end-lib".to_string(),
+                pure_path.to_string_lossy().into_owned(),
+            ]
+        );
+        let staged_meta_1 = fs::metadata(stage_1.join(format!("{digest_lib}.bc"))).unwrap();
+        let cache_dir = cache
+            .entry_dir_path(&RlibUnpackCacheKey {
+                rlib_digest: mixed_digest,
+                extract_embedded_llvmbc: false,
+            })
+            .unwrap();
+        let cache_meta = fs::metadata(cache_dir.join("m0.bc")).unwrap();
+        assert_eq!(staged_meta_1.ino(), cache_meta.ino());
+
+        // 2. Warm local staging run hits cache for both .rlibs.
+        let stage_2 = tmp.path().join("stage_2");
+        let out_2 = stage_local_dtlto_inputs_with_cache(
+            &lld_args,
+            &host_cwd,
+            &stage_2,
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            &precomputed,
+            &cache,
+            &cancel,
+        )
+        .expect("second local staging should hit cache");
+
+        assert_eq!(out_2.cache_hits, 2);
+        assert_eq!(out_2.cache_misses, 0);
+        assert_eq!(out_2.pure_native_hits, 1);
+        assert_eq!(out_2.outcome.rewritten_args, out_1.outcome.rewritten_args);
     }
 }

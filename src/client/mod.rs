@@ -15,6 +15,8 @@ pub mod hydrate;
 pub mod ipc;
 pub mod linker_script;
 pub mod local_ac;
+#[cfg(unix)]
+pub mod local_dtlto;
 pub(crate) mod materialize;
 pub mod mcp;
 pub mod onboard;

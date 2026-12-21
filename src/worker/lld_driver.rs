@@ -436,6 +436,7 @@ fn expand_args_recursive(
     active_files: &mut HashSet<PathBuf>,
     prev_skips_at: &mut bool,
     is_msvc: bool,
+    base_dir: Option<&Path>,
     out: &mut Vec<String>,
 ) -> Result<(), LldDriverError> {
     for arg in args {
@@ -449,8 +450,11 @@ fn expand_args_recursive(
                     reason: format!("nesting depth exceeded {MAX_RSP_DEPTH}"),
                 });
             }
-            let rsp_path = Path::new(rsp_path_str);
-            let canon = std::fs::canonicalize(rsp_path).map_err(|e| LldDriverError::ResponseFile {
+            let rsp_path = match base_dir {
+                Some(dir) if Path::new(rsp_path_str).is_relative() => dir.join(rsp_path_str),
+                _ => PathBuf::from(rsp_path_str),
+            };
+            let canon = std::fs::canonicalize(&rsp_path).map_err(|e| LldDriverError::ResponseFile {
                 path: rsp_path_str.to_string(),
                 reason: e.to_string(),
             })?;
@@ -503,6 +507,7 @@ fn expand_args_recursive(
                 active_files,
                 prev_skips_at,
                 is_msvc,
+                base_dir,
                 out,
             );
             active_files.remove(&canon);
@@ -524,6 +529,28 @@ fn expand_args_recursive(
         }
     }
     Ok(())
+}
+
+/// Expands GNU `@rsp` response files in `args`, resolving relative `@rsp` paths against `cwd`.
+pub(crate) fn expand_gnu_response_files(
+    args: &[String],
+    cwd: &Path,
+) -> Result<Vec<String>, LldDriverError> {
+    let mut expanded = Vec::with_capacity(args.len());
+    let mut total_bytes = 0usize;
+    let mut active_files = HashSet::new();
+    let mut prev_skips_at = false;
+    expand_args_recursive(
+        args,
+        0,
+        &mut total_bytes,
+        &mut active_files,
+        &mut prev_skips_at,
+        false,
+        Some(cwd),
+        &mut expanded,
+    )?;
+    Ok(expanded)
 }
 
 fn is_disallowed_thinlto_raw_flag(arg: &str) -> bool {
@@ -1024,6 +1051,7 @@ fn translate_darwin_cc_args_to_lld(
         &mut active_files,
         &mut prev_skips_at,
         false,
+        None,
         &mut expanded,
     )?;
 
@@ -1385,6 +1413,7 @@ fn translate_msvc_args_to_lld(
         &mut active_files,
         &mut prev_skips_at,
         true,
+        None,
         &mut expanded,
     )?;
 
@@ -1715,6 +1744,7 @@ pub fn translate_cc_args_to_lld_with_cwd(
         &mut active_files,
         &mut prev_skips_at,
         false,
+        None,
         &mut expanded,
     )?;
 
@@ -3459,6 +3489,7 @@ mod tests {
             &mut active_files,
             &mut prev_is_xlinker,
             false,
+            None,
             &mut out,
         )
         .unwrap_err();
