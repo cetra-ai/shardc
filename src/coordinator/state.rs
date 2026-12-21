@@ -1123,6 +1123,69 @@ struct OrphanedBitcodeTask {
     done_tx: oneshot::Sender<BitcodeCguDone>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StickyLinkLeaderKey {
+    namespace: String,
+    crate_name: String,
+    crate_type: String,
+    target_triple: String,
+}
+
+#[derive(Debug)]
+struct StickyLinkLeaderLru {
+    entries: HashMap<StickyLinkLeaderKey, (String, u64)>,
+    order: VecDeque<(u64, StickyLinkLeaderKey)>,
+    next_seq: u64,
+    max_entries: usize,
+}
+
+impl Default for StickyLinkLeaderLru {
+    fn default() -> Self {
+        Self::with_capacity(STICKY_LINK_LEADER_MAX_ENTRIES)
+    }
+}
+
+impl StickyLinkLeaderLru {
+    fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            next_seq: 0,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn get(&self, key: &StickyLinkLeaderKey) -> Option<&str> {
+        self.entries.get(key).map(|(worker_id, _)| worker_id.as_str())
+    }
+
+    fn record(&mut self, key: StickyLinkLeaderKey, worker_id: String) {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.entries.insert(key.clone(), (worker_id, seq));
+        self.order.push_back((seq, key));
+        while self.entries.len() > self.max_entries {
+            let Some((old_seq, old_key)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&old_key)
+                .is_some_and(|(_, cur_seq)| *cur_seq == old_seq)
+            {
+                self.entries.remove(&old_key);
+            }
+        }
+        if self.order.len() > self.max_entries.saturating_mul(4) {
+            self.order.retain(|(seq, k)| {
+                self.entries
+                    .get(k)
+                    .is_some_and(|(_, cur_seq)| *cur_seq == *seq)
+            });
+        }
+    }
+}
+
 #[derive(Debug)]
 struct InFlightJob {
     worker_id: String,
@@ -1147,6 +1210,7 @@ struct InFlightJob {
     dtlto_jobs: u64,
     dtlto_hits: u64,
     dtlto_misses: u64,
+    sticky_link_key: Option<StickyLinkLeaderKey>,
 }
 
 #[derive(Debug)]
@@ -1178,6 +1242,7 @@ struct RustWaiterSpec {
     require_dtlto_leader: bool,
     min_job_memory_bytes: u64,
     prefer_high_memory: bool,
+    sticky_link_key: Option<StickyLinkLeaderKey>,
 }
 
 #[derive(Debug)]
@@ -1265,6 +1330,7 @@ struct RegistryInner {
     next_dtlto_seq: u64,
     next_waiter_seq: u64,
     last_cluster_activity_unix_secs: u64,
+    sticky_link_leaders: StickyLinkLeaderLru,
 }
 
 #[derive(Debug, Default)]
@@ -2296,6 +2362,7 @@ impl CoordinatorState {
             require_dtlto_leader,
             min_job_memory_bytes,
             prefer_high_memory,
+            sticky_link_key: extract_sticky_link_leader_key(&access.namespace, req),
         }));
         self.insert_waiter_entry_locked(inner, kind, exclude_worker_id, clamped_est_ms, access)
     }
@@ -3632,6 +3699,7 @@ impl CoordinatorState {
         let requires_tree_bundles = request_has_tree_bundles(req);
         let require_cranelift = request_requires_cranelift(req);
         let require_clippy = request_requires_clippy(req);
+        let sticky_link_key = extract_sticky_link_leader_key(&access.namespace, req);
 
         let clamped_est_ms = req
             .estimated_duration_ms
@@ -3783,6 +3851,7 @@ impl CoordinatorState {
             &inner.wait_queue,
             &inner.tenant_active_jobs,
             &inner.dtlto_resume_waiters,
+            &inner.sticky_link_leaders,
             &free_candidates,
             access,
             clamped_est_ms,
@@ -3814,6 +3883,9 @@ impl CoordinatorState {
         };
 
         let unit_work_ms = request_unit_work_ms(clamped_est_ms, &free_candidates);
+        let preferred_worker_id = sticky_link_key
+            .as_ref()
+            .and_then(|k| inner.sticky_link_leaders.get(k));
         let chosen_id = free_candidates
             .iter()
             .copied()
@@ -3844,6 +3916,7 @@ impl CoordinatorState {
                         free_for(b),
                         unit_work_ms,
                         Some(access.namespace.as_str()),
+                        preferred_worker_id,
                     )
                 })
             })
@@ -3968,6 +4041,7 @@ impl CoordinatorState {
                 dtlto_jobs: 0,
                 dtlto_hits: 0,
                 dtlto_misses: 0,
+                sticky_link_key,
             },
         );
         inc_tenant_active(&mut inner, &access.namespace, cpu_slots as usize);
@@ -4096,6 +4170,7 @@ impl CoordinatorState {
             &inner.wait_queue,
             &inner.tenant_active_jobs,
             &inner.dtlto_resume_waiters,
+            &inner.sticky_link_leaders,
             &free_candidates,
             access,
             0,
@@ -4147,6 +4222,7 @@ impl CoordinatorState {
                     free_for(b),
                     unit_work_ms,
                     Some(access.namespace.as_str()),
+                    None,
                 )
             })
             .map(|w| w.worker_id.clone())
@@ -4190,6 +4266,7 @@ impl CoordinatorState {
                 dtlto_jobs: 0,
                 dtlto_hits: 0,
                 dtlto_misses: 0,
+                sticky_link_key: None,
             },
         );
         inc_tenant_active(&mut inner, &access.namespace, 1);
@@ -4339,6 +4416,7 @@ impl CoordinatorState {
                     dtlto_jobs: 0,
                     dtlto_hits: 0,
                     dtlto_misses: 0,
+                    sticky_link_key: None,
                 },
             );
             inc_tenant_active(&mut inner, &access.namespace, 1);
@@ -4504,6 +4582,7 @@ impl CoordinatorState {
                     dtlto_jobs: 0,
                     dtlto_hits: 0,
                     dtlto_misses: 0,
+                    sticky_link_key: None,
                 },
             );
             inc_tenant_active(&mut inner, &access.namespace, 1);
@@ -4575,6 +4654,7 @@ impl CoordinatorState {
             && req.link_mode == crate::proto::LinkMode::None as i32;
         let require_bundled_rust_lld = crate::action_key::request_requires_bundled_rust_lld(req);
         let require_dtlto_leader = crate::action_key::request_requires_dtlto_leader(req);
+        let sticky_link_key = extract_sticky_link_leader_key(&access.namespace, req);
         let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
 
         let clamped_est_ms = req
@@ -4658,6 +4738,9 @@ impl CoordinatorState {
         }
 
         let unit_work_ms = request_unit_work_ms(clamped_est_ms, &candidates);
+        let preferred_worker_id = sticky_link_key
+            .as_ref()
+            .and_then(|k| inner.sticky_link_leaders.get(k));
         let chosen_id = candidates
             .iter()
             .copied()
@@ -4684,6 +4767,7 @@ impl CoordinatorState {
                             b_free,
                             unit_work_ms,
                             Some(access.namespace.as_str()),
+                            preferred_worker_id,
                         )
                     })
             })
@@ -4749,6 +4833,7 @@ impl CoordinatorState {
                 dtlto_jobs: 0,
                 dtlto_hits: 0,
                 dtlto_misses: 0,
+                sticky_link_key,
             },
         );
         inc_tenant_active(&mut inner, &access.namespace, cpu_slots as usize);
@@ -5231,6 +5316,11 @@ impl CoordinatorState {
             }
             inner.dtlto_resume_waiters.retain(|rw| rw.job_id != job_id);
             inner.last_cluster_activity_unix_secs = now_secs;
+            if matches!(&event, JobEvent::Completed { result, .. } if result.exit_code == 0)
+                && let Some(key) = job.sticky_link_key.take()
+            {
+                inner.sticky_link_leaders.record(key, job.worker_id.clone());
+            }
             drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
             wake_eligible_waiters_locked(&mut inner);
             let should_pump_dtlto = !inner.dtlto_task_queue.is_empty();
@@ -7303,7 +7393,13 @@ impl CoordinatorState {
                 .collect();
             let mut woken_ns_reserved: HashMap<String, usize> = HashMap::new();
             for w in inner.wait_queue.values().filter(|w| w.woken) {
-                reserve_waiter_slot(&inner.workers, &mut free_counts, w.clamped_est_ms, w);
+                reserve_waiter_slot(
+                    &inner.workers,
+                    &mut free_counts,
+                    w.clamped_est_ms,
+                    w,
+                    &inner.sticky_link_leaders,
+                );
                 if !w.access.namespace.is_empty() {
                     *sim_active.entry(w.access.namespace.clone()).or_insert(0) += 1;
                     *woken_ns_reserved
@@ -10434,6 +10530,67 @@ pub(crate) fn extract_crate_name_from_execute_request(req: &ExecuteRequest) -> S
     String::new()
 }
 
+fn extract_sticky_link_leader_key(
+    namespace: &str,
+    req: &ExecuteRequest,
+) -> Option<StickyLinkLeaderKey> {
+    if !crate::action_key::request_is_linked_binary(req) {
+        return None;
+    }
+    if req.target_triple.is_empty() {
+        return None;
+    }
+    let crate_name = extract_crate_name_from_execute_request(req);
+    if crate_name.is_empty() {
+        return None;
+    }
+
+    let mut crate_types: Vec<String> = Vec::new();
+    let mut has_test = false;
+    let mut args = req.normalized_args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--test" {
+            has_test = true;
+        } else if arg == "--crate-type" {
+            if let Some(val) = args.next() {
+                if val == "--" {
+                    break;
+                }
+                for item in val.split(',').filter(|s| !s.is_empty()) {
+                    crate_types.push(item.to_string());
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--crate-type=") {
+            for item in val.split(',').filter(|s| !s.is_empty()) {
+                crate_types.push(item.to_string());
+            }
+        }
+    }
+    crate_types.sort();
+    crate_types.dedup();
+    let crate_type = if crate_types.is_empty() {
+        if has_test {
+            "test".to_string()
+        } else {
+            "bin".to_string()
+        }
+    } else if has_test {
+        format!("{}+test", crate_types.join(","))
+    } else {
+        crate_types.join(",")
+    };
+
+    Some(StickyLinkLeaderKey {
+        namespace: namespace.to_string(),
+        crate_name,
+        crate_type,
+        target_triple: req.target_triple.clone(),
+    })
+}
+
 fn non_system_tenant(ns: &str) -> Option<String> {
     if ns.is_empty() || ns == PUBLIC_NAMESPACE || ns == LEGACY_NAMESPACE {
         None
@@ -10687,6 +10844,9 @@ const WORKER_RANK_DEFAULT_WALL_MS: f64 = 400.0;
 const WORKER_RANK_LOAD_PENALTY: f64 = 0.5;
 const WORKER_RANK_RTT_MULTIPLIER: f64 = 6.0;
 pub(crate) const WARM_VM_AFFINITY_BONUS_MS: f64 = 50.0;
+pub(crate) const STICKY_LINK_LEADER_MAX_ENTRIES: usize = 4096;
+pub(crate) const STICKY_LINK_LEADER_BONUS_MS: f64 = 15_000.0;
+pub(crate) const STICKY_LINK_LEADER_MAX_UTILIZATION: f64 = 0.75;
 
 fn effective_worker_speed(speed_score: f64) -> f64 {
     if speed_score.is_finite() && speed_score > 0.0 {
@@ -10732,6 +10892,7 @@ fn predicted_worker_completion_ms(
     active_jobs: usize,
     slot_cap: usize,
     tenant_ns: Option<&str>,
+    preferred_worker_id: Option<&str>,
 ) -> f64 {
     let cap = slot_cap.max(1) as f64;
     let utilization = ((active_jobs as f64) / cap).clamp(0.0, 1.0);
@@ -10748,7 +10909,14 @@ fn predicted_worker_completion_ms(
     } else {
         0.0
     };
-    base_ms + cold_penalty
+    let sticky_bonus = if preferred_worker_id.is_some_and(|pref| pref == w.worker_id)
+        && utilization <= STICKY_LINK_LEADER_MAX_UTILIZATION
+    {
+        STICKY_LINK_LEADER_BONUS_MS
+    } else {
+        0.0
+    };
+    base_ms + cold_penalty - sticky_bonus
 }
 
 /// Orders `a` before `b` when `a` is a better candidate (lower predicted completion time,
@@ -10760,13 +10928,28 @@ fn cmp_single_job_worker(
     b_free: usize,
     unit_work_ms: f64,
     tenant_ns: Option<&str>,
+    preferred_worker_id: Option<&str>,
 ) -> std::cmp::Ordering {
     let a_cap = a.max_concurrent_jobs.max(1) as usize;
     let b_cap = b.max_concurrent_jobs.max(1) as usize;
     let a_active = a_cap.saturating_sub(a_free);
     let b_active = b_cap.saturating_sub(b_free);
-    let pa = predicted_worker_completion_ms(a, unit_work_ms, a_active, a_cap, tenant_ns);
-    let pb = predicted_worker_completion_ms(b, unit_work_ms, b_active, b_cap, tenant_ns);
+    let pa = predicted_worker_completion_ms(
+        a,
+        unit_work_ms,
+        a_active,
+        a_cap,
+        tenant_ns,
+        preferred_worker_id,
+    );
+    let pb = predicted_worker_completion_ms(
+        b,
+        unit_work_ms,
+        b_active,
+        b_cap,
+        tenant_ns,
+        preferred_worker_id,
+    );
     pa.total_cmp(&pb)
         .then_with(|| b_free.cmp(&a_free))
         .then_with(|| a.worker_id.cmp(&b.worker_id))
@@ -10784,8 +10967,8 @@ fn cmp_shard_worker(
     let b_load = worker_active_load(b);
     let a_free = a_cap.saturating_sub(a_load);
     let b_free = b_cap.saturating_sub(b_load);
-    let pa = predicted_worker_completion_ms(a, unit_work_ms, a_load, a_cap, tenant_ns);
-    let pb = predicted_worker_completion_ms(b, unit_work_ms, b_load, b_cap, tenant_ns);
+    let pa = predicted_worker_completion_ms(a, unit_work_ms, a_load, a_cap, tenant_ns, None);
+    let pb = predicted_worker_completion_ms(b, unit_work_ms, b_load, b_cap, tenant_ns, None);
     pa.total_cmp(&pb)
         .then_with(|| b_free.cmp(&a_free))
         .then_with(|| b.cpu_cores.cmp(&a.cpu_cores))
@@ -10816,6 +10999,7 @@ fn reserve_waiter_slot(
     free_counts: &mut HashMap<String, usize>,
     est_ms: u64,
     waiter: &QueuedWaiter,
+    sticky_link_leaders: &StickyLinkLeaderLru,
 ) -> Option<String> {
     let matching: Vec<&WorkerSessionEntry> = workers
         .values()
@@ -10832,6 +11016,13 @@ fn reserve_waiter_slot(
         &waiter.kind,
         WaiterKind::Rust(spec) if spec.min_job_memory_bytes > 0 || spec.prefer_high_memory
     );
+    let preferred_worker_id = match &waiter.kind {
+        WaiterKind::Rust(spec) => spec
+            .sticky_link_key
+            .as_ref()
+            .and_then(|k| sticky_link_leaders.get(k)),
+        WaiterKind::C { .. } => None,
+    };
     let chosen_id = matching
         .iter()
         .copied()
@@ -10849,6 +11040,7 @@ fn reserve_waiter_slot(
                     free_counts[&b.worker_id],
                     unit_work_ms,
                     Some(waiter.access.namespace.as_str()),
+                    preferred_worker_id,
                 )
             })
         })
@@ -11797,11 +11989,13 @@ enum FairShareSimOutcome {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn simulate_fair_share_for_candidate(
     workers: &HashMap<String, WorkerSessionEntry>,
     wait_queue: &BTreeMap<u64, QueuedWaiter>,
     tenant_active_jobs: &HashMap<String, usize>,
     resume_waiters: &VecDeque<DtltoResumeWaiter>,
+    sticky_link_leaders: &StickyLinkLeaderLru,
     free_candidates: &[&WorkerSessionEntry],
     access: &DispatchAccess,
     clamped_est_ms: u64,
@@ -11940,7 +12134,13 @@ fn simulate_fair_share_for_candidate(
                     break;
                 }
                 let w = &wait_queue[&key];
-                let _ = reserve_waiter_slot(workers, &mut free_counts, w.clamped_est_ms, w);
+                let _ = reserve_waiter_slot(
+                    workers,
+                    &mut free_counts,
+                    w.clamped_est_ms,
+                    w,
+                    sticky_link_leaders,
+                );
                 if !w.access.namespace.is_empty() {
                     *sim_active.entry(w.access.namespace.clone()).or_insert(0) += 1;
                 }
@@ -12275,6 +12475,7 @@ fn wake_eligible_waiters_locked(inner: &mut RegistryInner) {
     let RegistryInner {
         workers,
         wait_queue,
+        sticky_link_leaders,
         ..
     } = inner;
 
@@ -12333,7 +12534,15 @@ fn wake_eligible_waiters_locked(inner: &mut RegistryInner) {
         };
         let winner_key = remaining_keys.swap_remove(pos);
         let waiter = wait_queue.get_mut(&winner_key).expect("key from wait_queue");
-        if reserve_waiter_slot(workers, &mut free_counts, waiter.clamped_est_ms, waiter).is_some() {
+        if reserve_waiter_slot(
+            workers,
+            &mut free_counts,
+            waiter.clamped_est_ms,
+            waiter,
+            sticky_link_leaders,
+        )
+        .is_some()
+        {
             if !waiter.access.namespace.is_empty() {
                 *sim_active.entry(waiter.access.namespace.clone()).or_insert(0) += 1;
             }
@@ -23757,6 +23966,7 @@ mod tests {
             require_dtlto_leader: false,
             min_job_memory_bytes: 0,
             prefer_high_memory: false,
+            sticky_link_key: None,
         };
         let inner = state.inner.lock().unwrap();
         let w_gnu = inner.workers.get("w-gnu-only").unwrap();
@@ -24406,6 +24616,7 @@ mod tests {
             require_dtlto_leader: crate::action_key::request_requires_dtlto_leader(req),
             min_job_memory_bytes: 0,
             prefer_high_memory: false,
+            sticky_link_key: None,
         };
 
         let inner = state.inner.lock().unwrap();
@@ -26439,6 +26650,7 @@ mod tests {
             require_dtlto_leader: crate::action_key::request_requires_dtlto_leader(req),
             min_job_memory_bytes: 0,
             prefer_high_memory: false,
+            sticky_link_key: None,
         };
 
         let inner = state.inner.lock().unwrap();
@@ -28248,5 +28460,332 @@ mod tests {
         })
         .await
         .expect("orphaned unconfirmed transient .o S3 key must be deleted on worker disconnect");
+    }
+
+    #[test]
+    fn sticky_link_leader_key_distinguishes_crate_type_test_and_skips_rlib_and_proc_macro() {
+        let base_req = |args: Vec<&str>, link_mode: crate::proto::LinkMode| ExecuteRequest {
+            protocol_version: PROTOCOL_VERSION,
+            rustc_release: "1.99.0-nightly".to_string(),
+            rustc_commit_hash: "abcdef1234567890".to_string(),
+            rustc_commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1".to_string(),
+            normalized_args: args.into_iter().map(str::to_string).collect(),
+            link_mode: link_mode as i32,
+            ..Default::default()
+        };
+
+        let bin_req = base_req(
+            vec!["--crate-name", "app", "--crate-type", "bin", "src/main.rs"],
+            crate::proto::LinkMode::ClientVirtualSysroot,
+        );
+        let bin_test_req = base_req(
+            vec![
+                "--crate-name",
+                "app",
+                "--crate-type=bin",
+                "--test",
+                "src/main.rs",
+            ],
+            crate::proto::LinkMode::WorkerNativeLibc,
+        );
+        let implicit_test_req = base_req(
+            vec!["--crate-name", "app", "--test", "tests/it.rs"],
+            crate::proto::LinkMode::ClientVirtualSysroot,
+        );
+        let cdylib_req = base_req(
+            vec!["--crate-name", "app", "--crate-type", "cdylib", "src/lib.rs"],
+            crate::proto::LinkMode::ClientVirtualSysroot,
+        );
+        let rlib_req = base_req(
+            vec!["--crate-name", "app", "--crate-type", "rlib", "src/lib.rs"],
+            crate::proto::LinkMode::None,
+        );
+        let proc_macro_req = base_req(
+            vec![
+                "--crate-name",
+                "macros",
+                "--crate-type",
+                "proc-macro",
+                "src/lib.rs",
+            ],
+            crate::proto::LinkMode::WorkerNativeLibc,
+        );
+
+        let k_bin_acme = extract_sticky_link_leader_key("acme", &bin_req).expect("bin key");
+        let k_bin_globex = extract_sticky_link_leader_key("globex", &bin_req).expect("bin key");
+        let k_bin_test =
+            extract_sticky_link_leader_key("acme", &bin_test_req).expect("bin+test key");
+        let k_implicit_test =
+            extract_sticky_link_leader_key("acme", &implicit_test_req).expect("test key");
+        let k_cdylib = extract_sticky_link_leader_key("acme", &cdylib_req).expect("cdylib key");
+
+        assert_eq!(k_bin_acme.crate_type, "bin");
+        assert_eq!(k_bin_test.crate_type, "bin+test");
+        assert_eq!(k_implicit_test.crate_type, "test");
+        assert_eq!(k_cdylib.crate_type, "cdylib");
+
+        assert_ne!(k_bin_acme, k_bin_globex);
+        assert_ne!(k_bin_acme, k_bin_test);
+        assert_ne!(k_bin_test, k_implicit_test);
+        assert_ne!(k_bin_acme, k_cdylib);
+
+        assert_eq!(extract_sticky_link_leader_key("acme", &rlib_req), None);
+        assert_eq!(
+            extract_sticky_link_leader_key("acme", &proc_macro_req),
+            None
+        );
+    }
+
+    #[test]
+    fn sticky_link_leader_lru_bounds_entries_and_updates_recency() {
+        let mk_key = |name: &str| StickyLinkLeaderKey {
+            namespace: "acme".to_string(),
+            crate_name: name.to_string(),
+            crate_type: "bin".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        };
+
+        let mut lru = StickyLinkLeaderLru::with_capacity(2);
+        let k1 = mk_key("c1");
+        let k2 = mk_key("c2");
+        let k3 = mk_key("c3");
+
+        lru.record(k1.clone(), "w-1".to_string());
+        lru.record(k2.clone(), "w-2".to_string());
+        // Refresh k1 so k2 becomes least-recently recorded.
+        lru.record(k1.clone(), "w-1b".to_string());
+        lru.record(k3.clone(), "w-3".to_string());
+
+        assert_eq!(lru.entries.len(), 2);
+        assert_eq!(lru.get(&k1), Some("w-1b"));
+        assert_eq!(lru.get(&k2), None);
+        assert_eq!(lru.get(&k3), Some("w-3"));
+
+        // Repeated updates trigger compaction of stale order entries.
+        for i in 0..32 {
+            lru.record(k1.clone(), format!("w-{i}"));
+        }
+        assert_eq!(lru.entries.len(), 2);
+        assert!(lru.order.len() <= lru.max_entries.saturating_mul(4));
+        assert_eq!(lru.get(&k1), Some("w-31"));
+        assert_eq!(lru.get(&k3), Some("w-3"));
+    }
+
+    #[test]
+    fn sticky_link_leader_routes_repeat_link_to_warm_worker_without_stalling() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                require_sandboxed_workers: Some(true),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let worker_token = AuthPrincipal::Worker {
+            token_id: "tok_w".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let mk_tenant = |id: &str| AuthPrincipal::Tenant {
+            tenant_id: id.to_string(),
+            token_id: format!("tok_{id}"),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas {
+                fair_share_weight: 1,
+                max_concurrent_jobs: 16,
+                max_private_cas_bytes: 1024,
+                max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
+            },
+            suspended: false,
+        };
+        let acme_access = state.dispatch_access_for_principal(&mk_tenant("acme"));
+        let globex_access = state.dispatch_access_for_principal(&mk_tenant("globex"));
+
+        let linux_toolchain = || ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: "abcdef1234567890".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            supports_sysroot_lld_linking: true,
+            ..Default::default()
+        };
+
+        let reg_worker = |id: &str, rtt_ms: f64| {
+            let (tx, _rx) = mpsc::channel(8);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let sid = state.alloc_session_id();
+            state
+                .register_worker_for_principal(
+                    &worker_token,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 5,
+                        max_concurrent_jobs: 5,
+                        toolchains: vec![linux_toolchain()],
+                        speed_score: 10.0,
+                        rtt_ms,
+                        tenant_pool: "default".to_string(),
+                        sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                        supports_tree_bundles: true,
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            sid
+        };
+
+        // w-a has lower RTT (1 ms) than w-b (50 ms), so without sticky bonus w-a wins.
+        let sid_a = reg_worker("w-a", 1.0);
+        let sid_b = reg_worker("w-b", 50.0);
+
+        let link_req = ExecuteRequest {
+            protocol_version: PROTOCOL_VERSION,
+            rustc_release: "1.99.0-nightly".to_string(),
+            rustc_commit_hash: "abcdef1234567890".to_string(),
+            rustc_commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1".to_string(),
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "my_bin".to_string(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "src/main.rs".to_string(),
+            ],
+            estimated_duration_ms: 1000,
+            link_mode: crate::proto::LinkMode::ClientVirtualSysroot as i32,
+            ..Default::default()
+        };
+        let rlib_req = ExecuteRequest {
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "dep_rlib".to_string(),
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+                "--emit=metadata".to_string(),
+                "src/lib.rs".to_string(),
+            ],
+            link_mode: crate::proto::LinkMode::None as i32,
+            ..link_req.clone()
+        };
+
+        let assign_rust = |req: &ExecuteRequest, exclude: Option<&str>, access: &DispatchAccess| {
+            match state.try_assign_job_for_waiter_with_access(req, exclude, None, false, access) {
+                AssignDecision::Assigned(j) => j,
+                other => panic!("expected Assigned, got {other:?}"),
+            }
+        };
+
+        // Seed sticky leader on w-b via a successful ClientVirtualSysroot link.
+        let seed_job = assign_rust(&link_req, Some("w-a"), &acme_access);
+        assert_eq!(seed_job.worker_id, "w-b");
+        state.finish_job(
+            sid_b,
+            &seed_job.job_id,
+            JobEvent::Completed {
+                result: ActionResult {
+                    exit_code: 0,
+                    ..Default::default()
+                },
+                inline_outputs: Vec::new(),
+                duration_ms: 100,
+                dtlto_fallback: false,
+                dtlto_telemetry: None,
+            },
+        );
+
+        // 1. Repeat link selects w-b despite higher RTT and 1 active job (utilization 1/5 <= 0.75).
+        let bg_b1 = assign_rust(&rlib_req, Some("w-a"), &acme_access);
+        assert_eq!(bg_b1.worker_id, "w-b");
+        let repeat_1 = assign_rust(&link_req, None, &acme_access);
+        assert_eq!(repeat_1.worker_id, "w-b");
+        state.finish_job(sid_b, &repeat_1.job_id, JobEvent::Failed("cleanup".to_string()));
+
+        // 2. When w-b is heavily loaded (4/5 slots busy -> utilization 0.8 > 0.75), bonus is disabled
+        //    and idle w-a is chosen immediately.
+        let mut bg_b_jobs = vec![bg_b1];
+        for _ in 0..3 {
+            let j = assign_rust(&rlib_req, Some("w-a"), &acme_access);
+            assert_eq!(j.worker_id, "w-b");
+            bg_b_jobs.push(j);
+        }
+        let overloaded = assign_rust(&link_req, None, &acme_access);
+        assert_eq!(overloaded.worker_id, "w-a");
+        state.finish_job(sid_a, &overloaded.job_id, JobEvent::Failed("cleanup".to_string()));
+
+        // 3a. Full w-b (5/5 slots busy) falls back to w-a without stalling.
+        let bg_b5 = assign_rust(&rlib_req, Some("w-a"), &acme_access);
+        assert_eq!(bg_b5.worker_id, "w-b");
+        bg_b_jobs.push(bg_b5);
+        let full_fallback = assign_rust(&link_req, None, &acme_access);
+        assert_eq!(full_fallback.worker_id, "w-a");
+        state.finish_job(sid_a, &full_fallback.job_id, JobEvent::Failed("cleanup".to_string()));
+
+        for j in bg_b_jobs {
+            state.finish_job(sid_b, &j.job_id, JobEvent::Failed("cleanup".to_string()));
+        }
+
+        // 3b. exclude_worker_id == Some("w-b") routes to w-a without stalling.
+        // 4. Non-zero exit code and LinkFallback on w-a do NOT overwrite recorded w-b.
+        let excluded_nonzero = assign_rust(&link_req, Some("w-b"), &acme_access);
+        assert_eq!(excluded_nonzero.worker_id, "w-a");
+        state.finish_job(
+            sid_a,
+            &excluded_nonzero.job_id,
+            JobEvent::Completed {
+                result: ActionResult {
+                    exit_code: 1,
+                    ..Default::default()
+                },
+                inline_outputs: Vec::new(),
+                duration_ms: 50,
+                dtlto_fallback: false,
+                dtlto_telemetry: None,
+            },
+        );
+        let excluded_fallback = assign_rust(&link_req, Some("w-b"), &acme_access);
+        assert_eq!(excluded_fallback.worker_id, "w-a");
+        state.finish_job(
+            sid_a,
+            &excluded_fallback.job_id,
+            JobEvent::LinkFallback {
+                reason: "missing lib".to_string(),
+                missing_native_libs: Vec::new(),
+            },
+        );
+
+        let still_b = assign_rust(&link_req, None, &acme_access);
+        assert_eq!(still_b.worker_id, "w-b");
+        state.finish_job(sid_b, &still_b.job_id, JobEvent::Failed("cleanup".to_string()));
+
+        // 5. Different tenant namespace does NOT inherit acme's sticky worker.
+        let other_tenant = assign_rust(&link_req, None, &globex_access);
+        assert_eq!(other_tenant.worker_id, "w-a");
+        state.finish_job(sid_a, &other_tenant.job_id, JobEvent::Failed("cleanup".to_string()));
+
+        // 3c. Draining w-b routes to w-a immediately without stalling.
+        assert!(state.drain_worker("w-b").draining);
+        let drained_fallback = assign_rust(&link_req, None, &acme_access);
+        assert_eq!(drained_fallback.worker_id, "w-a");
+        state.finish_job(
+            sid_a,
+            &drained_fallback.job_id,
+            JobEvent::Failed("cleanup".to_string()),
+        );
     }
 }
