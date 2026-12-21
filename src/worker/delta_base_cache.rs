@@ -273,7 +273,7 @@ impl DeltaBaseCache {
                 }
                 let meta = fs::symlink_metadata(&file_path)?;
                 let size_bytes = meta.len();
-                if size_bytes == 0 {
+                if size_bytes == 0 || size_bytes > max_bytes {
                     let _ = fs::remove_file(&file_path);
                     continue;
                 }
@@ -909,18 +909,22 @@ mod tests {
         assert!(cache.pin("ten_a", &d3).unwrap().is_some());
         assert_eq!(cache.stats().total_bytes, 14 * MIB);
 
-        // Now hold a pin on d3 (newest) and insert d2 again; d1 (oldest unpinned) should be evicted.
-        let p3_hold = cache.pin("ten_a", &d3).unwrap().unwrap();
+        // Now hold a pin on d1 (older), then touch-and-drop d3 (so d3 is unpinned with a newer
+        // last_used_seq than d1), and insert d2 again; pin protection must keep d1 and evict d3.
+        let p1_hold = cache.pin("ten_a", &d1).unwrap().unwrap();
+        let p3_touch = cache.pin("ten_a", &d3).unwrap().unwrap();
+        drop(p3_touch);
         let p2_re = cache
             .ingest_and_pin("ten_a", &d2, &src2, size_7m as u64)
             .unwrap()
             .unwrap();
         drop(p2_re);
-        drop(p3_hold);
+        drop(p1_hold);
 
-        assert!(cache.pin("ten_a", &d1).unwrap().is_none());
+        assert!(cache.pin("ten_a", &d1).unwrap().is_some());
         assert!(cache.pin("ten_a", &d2).unwrap().is_some());
-        assert!(cache.pin("ten_a", &d3).unwrap().is_some());
+        assert!(cache.pin("ten_a", &d3).unwrap().is_none());
+        assert_eq!(cache.stats().total_bytes, 14 * MIB);
     }
 
     #[test]

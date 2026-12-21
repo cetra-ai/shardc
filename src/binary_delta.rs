@@ -538,7 +538,7 @@ pub fn encode_delta_to_file(
                         comp_scratch.clear();
                         let bound = compress_bound(target_buf.len());
                         if comp_scratch.capacity() < bound {
-                            comp_scratch.reserve(bound - comp_scratch.capacity());
+                            comp_scratch.reserve(bound);
                         }
                         cctx.compress2(&mut comp_scratch, &target_buf)
                             .map_err(|code| zstd_err(idx, code))?;
@@ -592,9 +592,9 @@ pub fn encode_delta_to_file(
     let mut writer = HashingWriter::new(BufWriter::new(out_file));
 
     writer.write_all(&encode_header(&header))?;
-    for (comp_bytes, raw_len) in &owned_stripes {
+    for (idx, (comp_bytes, raw_len)) in owned_stripes.iter().enumerate() {
         let comp_len = u32::try_from(comp_bytes.len()).map_err(|_| DeltaError::Codec {
-            stripe_index: 0,
+            stripe_index: idx as u32,
             message: format!("compressed stripe length {} overflows u32", comp_bytes.len()),
         })?;
         writer.write_all(&comp_len.to_le_bytes())?;
@@ -882,7 +882,7 @@ pub fn decode_delta_to_file(
                         raw_buf.clear();
                         let needed = plan.raw_len as usize;
                         if raw_buf.capacity() < needed {
-                            raw_buf.reserve(needed - raw_buf.capacity());
+                            raw_buf.reserve(needed);
                         }
                         dctx.decompress(&mut raw_buf, comp_slice)
                             .map_err(|code| zstd_err(idx, code))?;
