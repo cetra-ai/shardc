@@ -654,15 +654,33 @@ async fn e2e_inline_delta_survives_cargo_hardlink_ctime_mutation() {
         .unwrap()
         .unwrap();
     let meta_before = fs::symlink_metadata(&emit_path1).unwrap();
-    std::thread::sleep(Duration::from_millis(5));
+    let probe_path = emit_dir.join(".ctime-tick-probe");
+    let mut advanced = false;
+    for _ in 0..250 {
+        std::thread::sleep(Duration::from_millis(10));
+        fs::write(&probe_path, b"tick").unwrap();
+        let probe_meta = fs::symlink_metadata(&probe_path).unwrap();
+        if (probe_meta.ctime(), probe_meta.ctime_nsec())
+            > (meta_before.ctime(), meta_before.ctime_nsec())
+        {
+            advanced = true;
+            break;
+        }
+    }
+    let _ = fs::remove_file(&probe_path);
+    assert!(advanced, "filesystem ctime clock tick did not advance within 2.5s");
     let uplifted_path = emit_dir.parent().unwrap().join("app_bin.wasm");
     fs::hard_link(&emit_path1, &uplifted_path).unwrap();
     let meta_after = fs::symlink_metadata(&emit_path1).unwrap();
     assert_eq!(meta_after.nlink(), 2);
     assert!(
-        meta_after.ctime() > meta_before.ctime()
-            || (meta_after.ctime() == meta_before.ctime()
-                && meta_after.ctime_nsec() >= meta_before.ctime_nsec())
+        (meta_after.ctime(), meta_after.ctime_nsec())
+            > (meta_before.ctime(), meta_before.ctime_nsec()),
+        "expected strict st_ctime advance on hard_link: before=({}, {}), after=({}, {})",
+        meta_before.ctime(),
+        meta_before.ctime_nsec(),
+        meta_after.ctime(),
+        meta_after.ctime_nsec()
     );
     let id_after = BinaryFileIdentity::from_path_no_follow(&emit_path1)
         .unwrap()
@@ -957,9 +975,11 @@ async fn e2e_omit_output_blobs_skips_delta_and_corrupt_delta_falls_back() {
     let b2 = make_deterministic_binary(21, bin_len, 2048, b"FALLBACK-TRGT");
     let (d1, d2, mut corrupt_delta, enc_12) =
         encode_test_delta(dir.path(), "corrupt", &b1, &b2);
-    // Corrupt payload bytes while preserving length.
+    // Corrupt payload bytes while preserving length, and update delta_digest to match so
+    // the pre-decode BLAKE3 check passes and `decode_delta_from_file` + `UnlinkOnDrop` run.
     let mid = corrupt_delta.len() / 2;
     corrupt_delta[mid] ^= 0xff;
+    let corrupt_delta_digest = blake3::hash(&corrupt_delta).to_hex().to_string();
 
     {
         let mut blobs = shared.cas_blobs.lock().unwrap();
@@ -1133,7 +1153,7 @@ async fn e2e_omit_output_blobs_skips_delta_and_corrupt_delta_falls_back() {
         Some(BinaryDeltaDelivery {
             target_digest: d2.clone(),
             base_digest: d1.clone(),
-            delta_digest: enc_12.delta_digest,
+            delta_digest: corrupt_delta_digest,
             delta_size: enc_12.delta_size,
             encode_ms: 3,
             payload: Some(binary_delta_delivery::Payload::InlineBytes(corrupt_delta)),
@@ -1154,10 +1174,22 @@ async fn e2e_omit_output_blobs_skips_delta_and_corrupt_delta_falls_back() {
     assert_eq!(shared.recorded_requests.lock().unwrap()[2].delta_base_digest, d1);
     assert!(shared.download_blob_calls.lock().unwrap().contains(&d2));
 
+    for entry in fs::read_dir(&emit_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".mr-stage-"), "leftover stage file {name}");
+    }
+
     let traces = read_trace_records(&trace_path);
     assert_eq!(traces.len(), 2);
     assert!(!traces[1].delta_applied);
-    assert!(traces[1].delta_fallback_reason.is_some());
+    assert!(
+        traces[1]
+            .delta_fallback_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("binary delta decode failed")),
+        "unexpected fallback reason: {:?}",
+        traces[1].delta_fallback_reason
+    );
 
     let _ = shutdown_tx.send(());
     let _ = daemon_task.await;

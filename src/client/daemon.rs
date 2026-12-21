@@ -12159,7 +12159,7 @@ async fn apply_binary_delta_to_staged(
     .context("binary delta decode task failed")?
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 async fn execute_remote_pipeline_with_options(
     state: &DaemonState,
@@ -12979,6 +12979,8 @@ async fn execute_remote_pipeline_with_delta(
     );
     if let Some(ref base) = resolved_base {
         req.delta_base_digest = base.digest().to_string();
+    } else {
+        req.delta_base_digest.clear();
     }
     let mut transport_reconnects = 0usize;
     let mut missing_blobs_retries = 0usize;
@@ -16329,7 +16331,7 @@ async fn download_outputs_for_pipeline_with_skip(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(all(test, unix))]
 async fn download_action_outputs_staged(
     cas_pool: &CasChannelPool,
     result: &ActionResult,
@@ -47994,6 +47996,7 @@ esac
         let RemoteDaemonOutcome::Completed {
             staged_output_files,
             stats,
+            uds_claim_guard: _guard2,
             ..
         } = outcome2
         else {
@@ -48101,6 +48104,7 @@ esac
         let RemoteDaemonOutcome::Completed {
             staged_output_files: staged3,
             stats: stats3,
+            uds_claim_guard: _guard3,
             ..
         } = outcome3
         else {
@@ -48326,6 +48330,7 @@ esac
             staged_output_files: staged3,
             cas_pinned_digests: pinned3,
             stats: stats3,
+            uds_claim_guard: _guard3,
             ..
         } = outcome3
         else {
@@ -48476,6 +48481,7 @@ esac
             staged_output_files,
             cas_pinned_digests,
             stats,
+            uds_claim_guard: _guard,
             ..
         } = outcome
         else {
@@ -48625,6 +48631,7 @@ esac
         let RemoteDaemonOutcome::Completed {
             staged_output_files: staged_a,
             stats: stats_a,
+            uds_claim_guard: _guard_a,
             ..
         } = out_a
         else {
@@ -48694,6 +48701,7 @@ esac
         let RemoteDaemonOutcome::Completed {
             staged_output_files: staged_b,
             stats: stats_b,
+            uds_claim_guard: _guard_b,
             ..
         } = out_b
         else {
@@ -48735,6 +48743,7 @@ esac
         let RemoteDaemonOutcome::Completed {
             staged_output_files: staged_c,
             stats: stats_c,
+            uds_claim_guard: _guard_c,
             ..
         } = out_c
         else {

@@ -758,15 +758,17 @@ impl CasStore {
                 policy.as_ref(),
                 &mut evicted_digests,
             )
+            .map(|()| {
+                pin_store.map(|store| PinGuard {
+                    store: Arc::clone(store),
+                    key: key.clone(),
+                })
+            })
         };
         self.notify_evicted(&evicted_digests);
-        commit_res?;
+        let guard = commit_res?;
         tmp_guard.disarm();
 
-        let guard = pin_store.map(|store| PinGuard {
-            store: Arc::clone(store),
-            key,
-        });
         Ok((guard, final_path, size_bytes))
     }
 
