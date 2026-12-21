@@ -1,11 +1,25 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
+use anyhow::Context;
+use uuid::Uuid;
+use walkdir::WalkDir;
+
+use crate::cas::CasStore;
+use crate::proto::CANONICAL_PREFIX;
 use crate::worker::bitcode::is_llvm_bitcode_reader;
+use crate::worker::sandbox::make_dirs_writable;
+
+pub const DEFAULT_RLIB_UNPACK_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
+pub const RLIB_UNPACK_PIN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_SYSROOT_DIGEST_CACHE_ENTRIES: usize = 4096;
 
 pub const MAX_RLIB_AR_MEMBERS: usize = 65_536;
 pub const MAX_GNU_LONG_NAMES_BYTES: u64 = 16 * 1024 * 1024;
@@ -422,7 +436,13 @@ fn stream_slice_to_temp<R: Read + Seek>(
     temp_dir: &Path,
     current_staged_bytes: u64,
     max_staged_bytes: u64,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(TempFileGuard, PathBuf, String, u64), UnpackRlibsError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(UnpackRlibsError::Fallback(
+            "DTLTO input staging cancelled".to_string(),
+        ));
+    }
     let seq = UNPACK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = temp_dir.join(format!(".tmp.unpack.{}.{seq}", std::process::id()));
     let mut tmp_file = OpenOptions::new()
@@ -447,6 +467,11 @@ fn stream_slice_to_temp<R: Read + Seek>(
     let mut written_bytes: u64 = 0;
 
     while remaining > 0 {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(UnpackRlibsError::Fallback(
+                "DTLTO input staging cancelled".to_string(),
+            ));
+        }
         let to_read = (remaining.min(STREAM_CHUNK_BYTES as u64)) as usize;
         let n = match reader.read(&mut buf[..to_read]) {
             Ok(0) => {
@@ -509,6 +534,7 @@ fn stage_bitcode_slice<R: Read + Seek>(
     staged_total_bytes: &mut u64,
     staged_bitcode_count: &mut usize,
     bitcode_digest_counts: &mut HashMap<String, usize>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<String, UnpackRlibsError> {
     if !*staged_dir_created {
         fs::create_dir_all(dtlto_stage_dir).map_err(|e| {
@@ -527,6 +553,7 @@ fn stage_bitcode_slice<R: Read + Seek>(
         dtlto_stage_dir,
         *staged_total_bytes,
         max_staged_bytes,
+        cancel,
     )?;
 
     let canonical_path = if let Some(count) = bitcode_digest_counts.get_mut(&digest) {
@@ -579,6 +606,7 @@ fn stage_native_slice<R: Read + Seek>(
     native_dir_created: &mut bool,
     staged_total_bytes: &mut u64,
     staged_native_count: &mut usize,
+    cancel: Option<&AtomicBool>,
 ) -> Result<String, UnpackRlibsError> {
     let native_dir = dtlto_stage_dir.join("native");
     if !*native_dir_created {
@@ -599,6 +627,7 @@ fn stage_native_slice<R: Read + Seek>(
         &native_dir,
         *staged_total_bytes,
         max_staged_bytes,
+        cancel,
     )?;
 
     let final_name = format!("{archive_idx}_{member_idx}_{digest}.o");
@@ -623,6 +652,303 @@ enum RlibMemberKind {
     NativeElf,
 }
 
+fn scan_rlib_members_for_unpack(
+    file: &mut File,
+    total_len: u64,
+    extract_embedded_llvmbc: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<(usize, Vec<(RlibMemberKind, u64, u64)>), UnpackRlibsError> {
+    let mut bitcode_members: usize = 0;
+    let mut cached_members: Vec<(RlibMemberKind, u64, u64)> = Vec::new();
+    scan_ar_members(file, total_len, |r, member| {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(ArScanError::InvalidFormat(
+                "DTLTO input staging cancelled".to_string(),
+            ));
+        }
+        if is_skipped_rlib_member(&member.name) {
+            return Ok(());
+        }
+        let is_bc = is_llvm_bitcode_reader(r, member.payload_offset, member.payload_len)?;
+        if is_bc {
+            bitcode_members += 1;
+            cached_members.push((
+                RlibMemberKind::RawBitcode,
+                member.payload_offset,
+                member.payload_len,
+            ));
+            return Ok(());
+        }
+        if member.payload_len < 4 {
+            return Err(ArScanError::InvalidFormat(format!(
+                "unsupported non-ELF rlib member {:?} ({} bytes)",
+                member.name, member.payload_len
+            )));
+        }
+        r.seek(SeekFrom::Start(member.payload_offset))?;
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic)?;
+        if &magic != ELF_MAGIC {
+            return Err(ArScanError::InvalidFormat(format!(
+                "unsupported non-ELF rlib member {:?}",
+                member.name
+            )));
+        }
+        if extract_embedded_llvmbc {
+            match crate::worker::bitcode::find_elf_section_span_reader(
+                r,
+                member.payload_offset,
+                member.payload_len,
+                b".llvmbc",
+            ) {
+                Ok(Some((rel_off, len))) => {
+                    let sec_abs = member.payload_offset.checked_add(rel_off).ok_or_else(|| {
+                        ArScanError::InvalidFormat(format!(
+                            "rlib member {:?} .llvmbc offset overflow",
+                            member.name
+                        ))
+                    })?;
+                    if !is_llvm_bitcode_reader(r, sec_abs, len)? {
+                        return Err(ArScanError::InvalidFormat(format!(
+                            "non-bitcode .llvmbc section in rlib member {:?}",
+                            member.name
+                        )));
+                    }
+                    bitcode_members += 1;
+                    cached_members.push((
+                        RlibMemberKind::EmbeddedLlvmbc { rel_off, len },
+                        member.payload_offset,
+                        member.payload_len,
+                    ));
+                }
+                Ok(None) => {
+                    cached_members.push((
+                        RlibMemberKind::NativeElf,
+                        member.payload_offset,
+                        member.payload_len,
+                    ));
+                }
+                Err(err) => {
+                    return Err(ArScanError::InvalidFormat(format!(
+                        "invalid .llvmbc ELF section in rlib member {:?}: {err}",
+                        member.name
+                    )));
+                }
+            }
+        } else {
+            cached_members.push((
+                RlibMemberKind::NativeElf,
+                member.payload_offset,
+                member.payload_len,
+            ));
+        }
+        Ok(())
+    })?;
+    Ok((bitcode_members, cached_members))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unpack_single_rlib_direct(
+    mut file: File,
+    orig_arg: &str,
+    display_path: &Path,
+    in_start_lib: bool,
+    whole_archive: bool,
+    extract_embedded_llvmbc: bool,
+    dtlto_stage_dir: &Path,
+    canonical_base: &str,
+    max_staged_bytes: u64,
+    staged_dir_created: &mut bool,
+    native_dir_created: &mut bool,
+    staged_total_bytes: &mut u64,
+    staged_bitcode_count: &mut usize,
+    staged_native_count: &mut usize,
+    bitcode_digest_counts: &mut HashMap<String, usize>,
+    next_archive_idx: &mut usize,
+    rewritten_args: &mut Vec<String>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), UnpackRlibsError> {
+    let meta = file.metadata().map_err(|e| {
+        UnpackRlibsError::Fallback(format!(
+            "failed statting .rlib {}: {e}",
+            display_path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(UnpackRlibsError::Fallback(format!(
+            ".rlib path {} is not a regular file",
+            display_path.display()
+        )));
+    }
+    let total_len = meta.len();
+
+    // Pass 1 (O(1) RAM): validate every non-metadata member is LLVM bitcode or ELF,
+    // cache member kind + spans, and count bitcode members.
+    let (bitcode_members, cached_members) =
+        scan_rlib_members_for_unpack(&mut file, total_len, extract_embedded_llvmbc, cancel)?;
+
+    if bitcode_members == 0 {
+        // Pure-native .rlib: pass through unchanged without staging any files.
+        rewritten_args.push(orig_arg.to_string());
+        return Ok(());
+    }
+
+    if in_start_lib {
+        return Err(UnpackRlibsError::Fallback(format!(
+            "cannot unpack .rlib {} inside active --start-lib",
+            display_path.display()
+        )));
+    }
+
+    let archive_idx = *next_archive_idx;
+    *next_archive_idx += 1;
+    let mut staged_members: Vec<String> = Vec::with_capacity(cached_members.len());
+
+    // Pass 2 (O(1) RAM): stream cached bitcode, embedded .llvmbc, and native ELF spans to disk.
+    for (cur_member_idx, (kind, payload_offset, payload_len)) in
+        cached_members.into_iter().enumerate()
+    {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(UnpackRlibsError::Fallback(
+                "DTLTO input staging cancelled".to_string(),
+            ));
+        }
+        let staged_path = match kind {
+            RlibMemberKind::RawBitcode => stage_bitcode_slice(
+                &mut file,
+                payload_offset,
+                payload_len,
+                dtlto_stage_dir,
+                canonical_base,
+                max_staged_bytes,
+                staged_dir_created,
+                staged_total_bytes,
+                staged_bitcode_count,
+                bitcode_digest_counts,
+                cancel,
+            )?,
+            RlibMemberKind::EmbeddedLlvmbc { rel_off, len } => {
+                let sec_abs = payload_offset.checked_add(rel_off).ok_or_else(|| {
+                    UnpackRlibsError::Fallback("rlib .llvmbc section offset overflow".to_string())
+                })?;
+                stage_bitcode_slice(
+                    &mut file,
+                    sec_abs,
+                    len,
+                    dtlto_stage_dir,
+                    canonical_base,
+                    max_staged_bytes,
+                    staged_dir_created,
+                    staged_total_bytes,
+                    staged_bitcode_count,
+                    bitcode_digest_counts,
+                    cancel,
+                )?
+            }
+            RlibMemberKind::NativeElf => stage_native_slice(
+                &mut file,
+                payload_offset,
+                payload_len,
+                archive_idx,
+                cur_member_idx,
+                dtlto_stage_dir,
+                canonical_base,
+                max_staged_bytes,
+                staged_dir_created,
+                native_dir_created,
+                staged_total_bytes,
+                staged_native_count,
+                cancel,
+            )?,
+        };
+        staged_members.push(staged_path);
+    }
+
+    if whole_archive {
+        rewritten_args.extend(staged_members);
+    } else {
+        rewritten_args.push("--start-lib".to_string());
+        rewritten_args.extend(staged_members);
+        rewritten_args.push("--end-lib".to_string());
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct LldLinkFlagState {
+    whole_archive: bool,
+    state_stack: Vec<bool>,
+    in_start_lib: bool,
+}
+
+impl LldLinkFlagState {
+    fn try_consume(
+        &mut self,
+        lld_args: &[String],
+        i: &mut usize,
+        rewritten_args: &mut Vec<String>,
+    ) -> Result<bool, UnpackRlibsError> {
+        let arg = &lld_args[*i];
+        if is_value_taking_gnu_lld_flag(arg) {
+            rewritten_args.push(arg.clone());
+            if *i + 1 < lld_args.len() {
+                rewritten_args.push(lld_args[*i + 1].clone());
+                *i += 2;
+            } else {
+                *i += 1;
+            }
+            return Ok(true);
+        }
+        if matches!(arg.as_str(), "--push-state" | "-push-state") {
+            self.state_stack.push(self.whole_archive);
+            rewritten_args.push(arg.clone());
+            *i += 1;
+            return Ok(true);
+        }
+        if matches!(arg.as_str(), "--pop-state" | "-pop-state") {
+            let Some(prev) = self.state_stack.pop() else {
+                return Err(UnpackRlibsError::Fallback(
+                    "unbalanced --pop-state in lld args".to_string(),
+                ));
+            };
+            self.whole_archive = prev;
+            rewritten_args.push(arg.clone());
+            *i += 1;
+            return Ok(true);
+        }
+        if matches!(arg.as_str(), "--whole-archive" | "-whole-archive") {
+            self.whole_archive = true;
+            rewritten_args.push(arg.clone());
+            *i += 1;
+            return Ok(true);
+        }
+        if matches!(arg.as_str(), "--no-whole-archive" | "-no-whole-archive") {
+            self.whole_archive = false;
+            rewritten_args.push(arg.clone());
+            *i += 1;
+            return Ok(true);
+        }
+        if matches!(arg.as_str(), "--start-lib" | "-start-lib") {
+            self.in_start_lib = true;
+            rewritten_args.push(arg.clone());
+            *i += 1;
+            return Ok(true);
+        }
+        if matches!(arg.as_str(), "--end-lib" | "-end-lib") {
+            self.in_start_lib = false;
+            rewritten_args.push(arg.clone());
+            *i += 1;
+            return Ok(true);
+        }
+        if arg.starts_with('-') {
+            rewritten_args.push(arg.clone());
+            *i += 1;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
 pub fn unpack_rlibs_for_dtlto(
     lld_args: &[String],
     dtlto_stage_dir: &Path,
@@ -633,9 +959,7 @@ pub fn unpack_rlibs_for_dtlto(
 ) -> Result<UnpackRlibsOutcome, UnpackRlibsError> {
     let canonical_base = canonical_dtlto_dir.trim_end_matches('/');
     let mut rewritten_args = Vec::with_capacity(lld_args.len());
-    let mut whole_archive = false;
-    let mut state_stack: Vec<bool> = Vec::new();
-    let mut in_start_lib = false;
+    let mut flags = LldLinkFlagState::default();
 
     let mut staged_bitcode_count: usize = 0;
     let mut staged_native_count: usize = 0;
@@ -647,66 +971,10 @@ pub fn unpack_rlibs_for_dtlto(
 
     let mut i = 0;
     while i < lld_args.len() {
+        if flags.try_consume(lld_args, &mut i, &mut rewritten_args)? {
+            continue;
+        }
         let arg = &lld_args[i];
-
-        if is_value_taking_gnu_lld_flag(arg) {
-            rewritten_args.push(arg.clone());
-            if i + 1 < lld_args.len() {
-                rewritten_args.push(lld_args[i + 1].clone());
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-
-        if matches!(arg.as_str(), "--push-state" | "-push-state") {
-            state_stack.push(whole_archive);
-            rewritten_args.push(arg.clone());
-            i += 1;
-            continue;
-        }
-        if matches!(arg.as_str(), "--pop-state" | "-pop-state") {
-            let Some(prev) = state_stack.pop() else {
-                return Err(UnpackRlibsError::Fallback(
-                    "unbalanced --pop-state in lld args".to_string(),
-                ));
-            };
-            whole_archive = prev;
-            rewritten_args.push(arg.clone());
-            i += 1;
-            continue;
-        }
-        if matches!(arg.as_str(), "--whole-archive" | "-whole-archive") {
-            whole_archive = true;
-            rewritten_args.push(arg.clone());
-            i += 1;
-            continue;
-        }
-        if matches!(arg.as_str(), "--no-whole-archive" | "-no-whole-archive") {
-            whole_archive = false;
-            rewritten_args.push(arg.clone());
-            i += 1;
-            continue;
-        }
-        if matches!(arg.as_str(), "--start-lib" | "-start-lib") {
-            in_start_lib = true;
-            rewritten_args.push(arg.clone());
-            i += 1;
-            continue;
-        }
-        if matches!(arg.as_str(), "--end-lib" | "-end-lib") {
-            in_start_lib = false;
-            rewritten_args.push(arg.clone());
-            i += 1;
-            continue;
-        }
-
-        if arg.starts_with('-') {
-            rewritten_args.push(arg.clone());
-            i += 1;
-            continue;
-        }
 
         let abs_path = if Path::new(arg).is_absolute() {
             PathBuf::from(arg)
@@ -722,186 +990,32 @@ pub fn unpack_rlibs_for_dtlto(
         }
 
         if file_name.ends_with(".rlib") {
-            let mut file = File::open(&abs_path).map_err(|e| {
+            let file = File::open(&abs_path).map_err(|e| {
                 UnpackRlibsError::Fallback(format!(
                     "failed opening .rlib {}: {e}",
                     abs_path.display()
                 ))
             })?;
-            let total_len = file
-                .metadata()
-                .map_err(|e| {
-                    UnpackRlibsError::Fallback(format!(
-                        "failed statting .rlib {}: {e}",
-                        abs_path.display()
-                    ))
-                })?
-                .len();
-
-            // Pass 1 (O(1) RAM): validate every non-metadata member is LLVM bitcode or ELF,
-            // cache member kind + spans, and count bitcode members.
-            let mut bitcode_members: usize = 0;
-            let mut cached_members: Vec<(RlibMemberKind, u64, u64)> = Vec::new();
-            scan_ar_members(&mut file, total_len, |r, member| {
-                if is_skipped_rlib_member(&member.name) {
-                    return Ok(());
-                }
-                let is_bc = is_llvm_bitcode_reader(r, member.payload_offset, member.payload_len)?;
-                if is_bc {
-                    bitcode_members += 1;
-                    cached_members.push((
-                        RlibMemberKind::RawBitcode,
-                        member.payload_offset,
-                        member.payload_len,
-                    ));
-                    return Ok(());
-                }
-                if member.payload_len < 4 {
-                    return Err(ArScanError::InvalidFormat(format!(
-                        "unsupported non-ELF rlib member {:?} ({} bytes)",
-                        member.name, member.payload_len
-                    )));
-                }
-                r.seek(SeekFrom::Start(member.payload_offset))?;
-                let mut magic = [0u8; 4];
-                r.read_exact(&mut magic)?;
-                if &magic != ELF_MAGIC {
-                    return Err(ArScanError::InvalidFormat(format!(
-                        "unsupported non-ELF rlib member {:?}",
-                        member.name
-                    )));
-                }
-                if extract_embedded_llvmbc {
-                    match crate::worker::bitcode::find_elf_section_span_reader(
-                        r,
-                        member.payload_offset,
-                        member.payload_len,
-                        b".llvmbc",
-                    ) {
-                        Ok(Some((rel_off, len))) => {
-                            let sec_abs =
-                                member.payload_offset.checked_add(rel_off).ok_or_else(|| {
-                                    ArScanError::InvalidFormat(format!(
-                                        "rlib member {:?} .llvmbc offset overflow",
-                                        member.name
-                                    ))
-                                })?;
-                            if !is_llvm_bitcode_reader(r, sec_abs, len)? {
-                                return Err(ArScanError::InvalidFormat(format!(
-                                    "non-bitcode .llvmbc section in rlib member {:?}",
-                                    member.name
-                                )));
-                            }
-                            bitcode_members += 1;
-                            cached_members.push((
-                                RlibMemberKind::EmbeddedLlvmbc { rel_off, len },
-                                member.payload_offset,
-                                member.payload_len,
-                            ));
-                        }
-                        Ok(None) => {
-                            cached_members.push((
-                                RlibMemberKind::NativeElf,
-                                member.payload_offset,
-                                member.payload_len,
-                            ));
-                        }
-                        Err(err) => {
-                            return Err(ArScanError::InvalidFormat(format!(
-                                "invalid .llvmbc ELF section in rlib member {:?}: {err}",
-                                member.name
-                            )));
-                        }
-                    }
-                } else {
-                    cached_members.push((
-                        RlibMemberKind::NativeElf,
-                        member.payload_offset,
-                        member.payload_len,
-                    ));
-                }
-                Ok(())
-            })?;
-
-            if bitcode_members == 0 {
-                // Pure-native .rlib: pass through unchanged without staging any files.
-                rewritten_args.push(arg.clone());
-                i += 1;
-                continue;
-            }
-
-            if in_start_lib {
-                return Err(UnpackRlibsError::Fallback(format!(
-                    "cannot unpack .rlib {} inside active --start-lib",
-                    abs_path.display()
-                )));
-            }
-
-            let archive_idx = next_archive_idx;
-            next_archive_idx += 1;
-            let mut staged_members: Vec<String> = Vec::with_capacity(cached_members.len());
-
-            // Pass 2 (O(1) RAM): stream cached bitcode, embedded .llvmbc, and native ELF spans to disk.
-            for (cur_member_idx, (kind, payload_offset, payload_len)) in
-                cached_members.into_iter().enumerate()
-            {
-                let staged_path = match kind {
-                    RlibMemberKind::RawBitcode => stage_bitcode_slice(
-                        &mut file,
-                        payload_offset,
-                        payload_len,
-                        dtlto_stage_dir,
-                        canonical_base,
-                        max_staged_bytes,
-                        &mut staged_dir_created,
-                        &mut staged_total_bytes,
-                        &mut staged_bitcode_count,
-                        &mut bitcode_digest_counts,
-                    )?,
-                    RlibMemberKind::EmbeddedLlvmbc { rel_off, len } => {
-                        let sec_abs = payload_offset.checked_add(rel_off).ok_or_else(|| {
-                            UnpackRlibsError::Fallback(
-                                "rlib .llvmbc section offset overflow".to_string(),
-                            )
-                        })?;
-                        stage_bitcode_slice(
-                            &mut file,
-                            sec_abs,
-                            len,
-                            dtlto_stage_dir,
-                            canonical_base,
-                            max_staged_bytes,
-                            &mut staged_dir_created,
-                            &mut staged_total_bytes,
-                            &mut staged_bitcode_count,
-                            &mut bitcode_digest_counts,
-                        )?
-                    }
-                    RlibMemberKind::NativeElf => stage_native_slice(
-                        &mut file,
-                        payload_offset,
-                        payload_len,
-                        archive_idx,
-                        cur_member_idx,
-                        dtlto_stage_dir,
-                        canonical_base,
-                        max_staged_bytes,
-                        &mut staged_dir_created,
-                        &mut native_dir_created,
-                        &mut staged_total_bytes,
-                        &mut staged_native_count,
-                    )?,
-                };
-                staged_members.push(staged_path);
-            }
-
-            if whole_archive {
-                rewritten_args.extend(staged_members);
-            } else {
-                rewritten_args.push("--start-lib".to_string());
-                rewritten_args.extend(staged_members);
-                rewritten_args.push("--end-lib".to_string());
-            }
+            unpack_single_rlib_direct(
+                file,
+                arg,
+                &abs_path,
+                flags.in_start_lib,
+                flags.whole_archive,
+                extract_embedded_llvmbc,
+                dtlto_stage_dir,
+                canonical_base,
+                max_staged_bytes,
+                &mut staged_dir_created,
+                &mut native_dir_created,
+                &mut staged_total_bytes,
+                &mut staged_bitcode_count,
+                &mut staged_native_count,
+                &mut bitcode_digest_counts,
+                &mut next_archive_idx,
+                &mut rewritten_args,
+                None,
+            )?;
             i += 1;
             continue;
         }
@@ -939,6 +1053,7 @@ pub fn unpack_rlibs_for_dtlto(
                         &mut staged_total_bytes,
                         &mut staged_bitcode_count,
                         &mut bitcode_digest_counts,
+                        None,
                     )?;
                     rewritten_args.push(staged_path);
                     i += 1;
@@ -956,6 +1071,1382 @@ pub fn unpack_rlibs_for_dtlto(
         staged_bitcode_count,
         staged_native_count,
         staged_total_bytes,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RlibUnpackCacheKey {
+    pub rlib_digest: String,
+    pub extract_embedded_llvmbc: bool,
+}
+
+impl RlibUnpackCacheKey {
+    /// Returns safe directory name `{rlib_digest}_e{0|1}` (67 ASCII chars).
+    pub fn dir_name(&self) -> String {
+        format!(
+            "{}_e{}",
+            self.rlib_digest,
+            if self.extract_embedded_llvmbc { 1 } else { 0 }
+        )
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CachedRlibMember {
+    Bitcode {
+        file_name: String, // single-component "m{idx}.bc"
+        digest: String,    // 64-hex BLAKE3 of extracted bitcode payload
+        size_bytes: u64,
+    },
+    Native {
+        file_name: String, // single-component "m{idx}.o"
+        digest: String,    // 64-hex BLAKE3 of native ELF member
+        size_bytes: u64,
+    },
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CachedRlibManifest {
+    pub version: u32, // must be 1
+    pub pure_native: bool,
+    pub members: Vec<CachedRlibMember>,
+}
+
+#[derive(Debug)]
+pub struct RlibUnpackPinGuard {
+    cache: Arc<RlibUnpackCache>,
+    key: RlibUnpackCacheKey,
+}
+
+impl Drop for RlibUnpackPinGuard {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.cache.inner.lock()
+            && let Some(entry) = inner.entries.get_mut(&self.key)
+        {
+            entry.pin_count = entry.pin_count.saturating_sub(1);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RlibUnpackEntry {
+    size_bytes: u64,
+    pin_count: usize,
+    grace_until: Instant,
+    last_used_seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct RlibUnpackCacheIndex {
+    entries: HashMap<RlibUnpackCacheKey, RlibUnpackEntry>,
+    total_bytes: u64,
+    next_seq: u64,
+}
+
+impl RlibUnpackCacheIndex {
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+}
+
+struct TempDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            make_dirs_writable(&path);
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct RlibUnpackCache {
+    inner: Mutex<RlibUnpackCacheIndex>,
+    root_dir: PathBuf, // <cas_dir>/rlib_unpack
+    tmp_dir: PathBuf,  // <cas_dir>/rlib_unpack_tmp
+    max_bytes: u64,
+    pin_grace: Duration,
+    /// Memoizes `(canonical_host_path, mtime_nanos, size_bytes) -> blake3_digest`
+    /// for immutable host-mounted .rlib files not directly listed in `input_manifest`
+    /// (e.g. Rust toolchain sysroot `libstd-*.rlib` / `libcore-*.rlib` or TreeBundle `.rlib`s).
+    host_file_digests: Mutex<HashMap<PathBuf, (u128, u64, String)>>,
+}
+
+/// Allowed host roots for translating in-sandbox paths during LinuxNs host-side DTLTO staging.
+#[derive(Debug, Clone)]
+pub struct HostStagePathRoots {
+    pub job_dir: PathBuf,
+    pub rustc_sysroot: PathBuf,
+    pub canonical_ws_rel_dir: Option<String>,
+    pub real_manifest_dir_mount: Option<String>,
+    pub real_out_dir_mount: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct HostStageOutcome {
+    pub outcome: UnpackRlibsOutcome,
+    pub pins: Vec<RlibUnpackPinGuard>,
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+    pub pure_native_hits: usize,
+}
+
+fn open_nonblocking_regular_file(host_path: &Path) -> Result<(File, fs::Metadata), UnpackRlibsError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(host_path).map_err(|e| {
+        UnpackRlibsError::Fallback(format!(
+            "failed opening host file {}: {e}",
+            host_path.display()
+        ))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        UnpackRlibsError::Fallback(format!(
+            "failed statting host file {}: {e}",
+            host_path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(UnpackRlibsError::Fallback(format!(
+            "host path {} is not a regular file",
+            host_path.display()
+        )));
+    }
+    Ok((file, meta))
+}
+
+fn is_valid_cached_member_file_name(file_name: &str) -> bool {
+    if file_name.is_empty()
+        || file_name == "manifest.json"
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains('\0')
+    {
+        return false;
+    }
+    let mut comps = Path::new(file_name).components();
+    matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None))
+}
+
+fn hardlink_or_copy_readonly(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match fs::hard_link(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            let parent = dst.parent().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("destination has no parent: {}", dst.display()),
+                )
+            })?;
+            let seq = UNPACK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = parent.join(format!(".tmp.copy.{}.{seq}", std::process::id()));
+            let mut guard = TempFileGuard::new(tmp.clone());
+            fs::copy(src, &tmp)?;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o444))?;
+            fs::rename(&tmp, dst)?;
+            guard.disarm();
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+impl RlibUnpackCache {
+    pub fn open(cas_dir: &Path, max_bytes: u64) -> anyhow::Result<Arc<Self>> {
+        Self::open_with_grace(cas_dir, max_bytes, RLIB_UNPACK_PIN_GRACE)
+    }
+
+    pub(crate) fn open_with_grace(
+        cas_dir: &Path,
+        max_bytes: u64,
+        pin_grace: Duration,
+    ) -> anyhow::Result<Arc<Self>> {
+        let root_dir = cas_dir.join("rlib_unpack");
+        let tmp_dir = cas_dir.join("rlib_unpack_tmp");
+        fs::create_dir_all(&root_dir)
+            .with_context(|| format!("failed to create rlib_unpack dir {}", root_dir.display()))?;
+        fs::create_dir_all(&tmp_dir).with_context(|| {
+            format!("failed to create rlib_unpack_tmp dir {}", tmp_dir.display())
+        })?;
+
+        for entry in fs::read_dir(&tmp_dir).with_context(|| {
+            format!("failed to read rlib_unpack_tmp dir {}", tmp_dir.display())
+        })? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                make_dirs_writable(&path);
+                fs::remove_dir_all(&path).with_context(|| {
+                    format!("failed to clean stale rlib_unpack_tmp dir {}", path.display())
+                })?;
+            } else {
+                fs::remove_file(&path).with_context(|| {
+                    format!(
+                        "failed to clean stale rlib_unpack_tmp file {}",
+                        path.display()
+                    )
+                })?;
+            }
+        }
+
+        let mut found: Vec<(SystemTime, RlibUnpackCacheKey, u64)> = Vec::new();
+        for entry_res in WalkDir::new(&root_dir)
+            .min_depth(3)
+            .max_depth(3)
+            .follow_links(false)
+        {
+            let entry = entry_res.map_err(std::io::Error::other)?;
+            if !entry.file_type().is_dir() {
+                continue;
+            }
+            let Some(key) = Self::parse_cache_entry_path(&root_dir, entry.path()) else {
+                make_dirs_writable(entry.path());
+                let _ = fs::remove_dir_all(entry.path());
+                continue;
+            };
+            let Some((_manifest, size_bytes)) = Self::load_and_validate_manifest(entry.path())
+            else {
+                make_dirs_writable(entry.path());
+                let _ = fs::remove_dir_all(entry.path());
+                continue;
+            };
+            let mtime = entry
+                .metadata()
+                .map_err(std::io::Error::other)?
+                .modified()
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            found.push((mtime, key, size_bytes));
+        }
+
+        found.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.rlib_digest.cmp(&b.1.rlib_digest))
+                .then_with(|| a.1.extract_embedded_llvmbc.cmp(&b.1.extract_embedded_llvmbc))
+        });
+
+        let now = Instant::now();
+        let mut index = RlibUnpackCacheIndex::default();
+        for (_mtime, key, size_bytes) in found {
+            let seq = index.alloc_seq();
+            index.total_bytes = index.total_bytes.saturating_add(size_bytes);
+            index.entries.insert(
+                key,
+                RlibUnpackEntry {
+                    size_bytes,
+                    pin_count: 0,
+                    grace_until: now,
+                    last_used_seq: seq,
+                },
+            );
+        }
+
+        Ok(Arc::new(Self {
+            inner: Mutex::new(index),
+            root_dir,
+            tmp_dir,
+            max_bytes,
+            pin_grace,
+            host_file_digests: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    fn entry_dir_path(&self, key: &RlibUnpackCacheKey) -> Result<PathBuf, UnpackRlibsError> {
+        CasStore::validate_digest(&key.rlib_digest).map_err(|e| {
+            UnpackRlibsError::Fallback(format!(
+                "invalid rlib cache digest {:?}: {e}",
+                key.rlib_digest
+            ))
+        })?;
+        let ab = &key.rlib_digest[0..2];
+        let cd = &key.rlib_digest[2..4];
+        Ok(self.root_dir.join(ab).join(cd).join(key.dir_name()))
+    }
+
+    fn parse_cache_entry_path(root_dir: &Path, entry_path: &Path) -> Option<RlibUnpackCacheKey> {
+        let rel = entry_path.strip_prefix(root_dir).ok()?;
+        let mut components = rel.components();
+        let ab = components.next()?.as_os_str().to_str()?;
+        let cd = components.next()?.as_os_str().to_str()?;
+        let leaf = components.next()?.as_os_str().to_str()?;
+        if components.next().is_some() {
+            return None;
+        }
+        let (digest, extract_embedded_llvmbc) = if let Some(d) = leaf.strip_suffix("_e0") {
+            (d, false)
+        } else if let Some(d) = leaf.strip_suffix("_e1") {
+            (d, true)
+        } else {
+            return None;
+        };
+        CasStore::validate_digest(digest).ok()?;
+        if ab != &digest[0..2] || cd != &digest[2..4] {
+            return None;
+        }
+        Some(RlibUnpackCacheKey {
+            rlib_digest: digest.to_string(),
+            extract_embedded_llvmbc,
+        })
+    }
+
+    fn load_and_validate_manifest(entry_dir: &Path) -> Option<(CachedRlibManifest, u64)> {
+        let dir_meta = fs::symlink_metadata(entry_dir).ok()?;
+        if !dir_meta.file_type().is_dir() {
+            return None;
+        }
+        let manifest_path = entry_dir.join("manifest.json");
+        let manifest_meta = fs::symlink_metadata(&manifest_path).ok()?;
+        if !manifest_meta.file_type().is_file() {
+            return None;
+        }
+        let manifest_bytes = fs::read(&manifest_path).ok()?;
+        let manifest: CachedRlibManifest = serde_json::from_slice(&manifest_bytes).ok()?;
+        if manifest.version != 1 {
+            return None;
+        }
+        if manifest.pure_native && !manifest.members.is_empty() {
+            return None;
+        }
+
+        let mut total_bytes = manifest_bytes.len() as u64;
+        let mut seen_files: HashSet<&str> = HashSet::with_capacity(manifest.members.len());
+        for member in &manifest.members {
+            let (file_name, digest, size_bytes) = match member {
+                CachedRlibMember::Bitcode {
+                    file_name,
+                    digest,
+                    size_bytes,
+                }
+                | CachedRlibMember::Native {
+                    file_name,
+                    digest,
+                    size_bytes,
+                } => (file_name.as_str(), digest.as_str(), *size_bytes),
+            };
+            if !is_valid_cached_member_file_name(file_name) || !seen_files.insert(file_name) {
+                return None;
+            }
+            CasStore::validate_digest(digest).ok()?;
+            let member_meta = fs::symlink_metadata(entry_dir.join(file_name)).ok()?;
+            if !member_meta.file_type().is_file() || member_meta.len() != size_bytes {
+                return None;
+            }
+            total_bytes = total_bytes.checked_add(size_bytes)?;
+        }
+
+        Some((manifest, total_bytes))
+    }
+
+    fn cleanup_trash_dirs(trash_dirs: Vec<PathBuf>) {
+        for trash_dir in trash_dirs {
+            if fs::symlink_metadata(&trash_dir).is_ok_and(|m| !m.file_type().is_dir()) {
+                let _ = fs::remove_file(&trash_dir);
+            } else {
+                make_dirs_writable(&trash_dir);
+                let _ = fs::remove_dir_all(&trash_dir);
+            }
+        }
+    }
+
+    fn evict_locked(
+        &self,
+        inner: &mut RlibUnpackCacheIndex,
+        skip_key: Option<&RlibUnpackCacheKey>,
+    ) -> Vec<PathBuf> {
+        if inner.total_bytes <= self.max_bytes {
+            return Vec::new();
+        }
+
+        let now = Instant::now();
+        let mut candidates: Vec<(u64, RlibUnpackCacheKey, u64)> = inner
+            .entries
+            .iter()
+            .filter(|(key, entry)| {
+                skip_key != Some(*key) && entry.pin_count == 0 && entry.grace_until <= now
+            })
+            .map(|(key, entry)| (entry.last_used_seq, key.clone(), entry.size_bytes))
+            .collect();
+
+        candidates.sort_by_key(|(seq, _, _)| *seq);
+
+        let mut trash_dirs = Vec::new();
+        for (_seq, victim_key, victim_size) in candidates {
+            if inner.total_bytes <= self.max_bytes {
+                break;
+            }
+            if inner.entries.remove(&victim_key).is_some() {
+                inner.total_bytes = inner.total_bytes.saturating_sub(victim_size);
+                if let Ok(victim_final_dir) = self.entry_dir_path(&victim_key) {
+                    let _ = fs::set_permissions(
+                        &victim_final_dir,
+                        fs::Permissions::from_mode(0o700),
+                    );
+                    let trash_dir = self.tmp_dir.join(format!("evict-{}", Uuid::new_v4()));
+                    if fs::rename(&victim_final_dir, &trash_dir).is_ok() {
+                        trash_dirs.push(trash_dir);
+                    }
+                }
+            }
+        }
+
+        trash_dirs
+    }
+
+    /// Computes or returns cached BLAKE3 digest for an immutable host `.rlib` file (opening
+    /// with `O_NONBLOCK`, checking `file.metadata().is_file()` via `fstat`, and streaming in
+    /// 64 KiB chunks while checking `cancel`). When `memoize` is `true` (persistent
+    /// `rustc_sysroot` files), memoizes `(canonical_path, mtime_nanos, len) -> blake3_digest`
+    /// (clearing the map if it exceeds `MAX_SYSROOT_DIGEST_CACHE_ENTRIES`); when `false`
+    /// (ephemeral per-job `job_dir` TreeBundle files), hashes without polluting the persistent
+    /// sysroot map.
+    pub fn resolve_immutable_rlib_digest(
+        &self,
+        host_path: &Path,
+        memoize: bool,
+        cancel: &AtomicBool,
+    ) -> Result<String, UnpackRlibsError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(UnpackRlibsError::Fallback(
+                "DTLTO input staging cancelled".to_string(),
+            ));
+        }
+
+        let (mut file, meta) = open_nonblocking_regular_file(host_path)?;
+        let file_len = meta.len();
+        let mtime_nanos = if memoize {
+            meta.modified()
+                .ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+        } else {
+            None
+        };
+        let lookup_path = if memoize {
+            Some(fs::canonicalize(host_path).unwrap_or_else(|_| host_path.to_path_buf()))
+        } else {
+            None
+        };
+
+        if let (Some(canon_path), Some(ts)) = (&lookup_path, mtime_nanos)
+            && let Ok(map) = self.host_file_digests.lock()
+            && let Some((cached_ts, cached_len, cached_digest)) = map.get(canon_path)
+            && *cached_ts == ts
+            && *cached_len == file_len
+        {
+            return Ok(cached_digest.clone());
+        }
+
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = [0u8; STREAM_CHUNK_BYTES];
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(UnpackRlibsError::Fallback(
+                    "DTLTO input staging cancelled".to_string(),
+                ));
+            }
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(UnpackRlibsError::Fallback(format!(
+                        "failed reading host .rlib {}: {e}",
+                        host_path.display()
+                    )));
+                }
+            }
+        }
+
+        let digest = hasher.finalize().to_hex().to_string();
+        if let (Some(canon_path), Some(ts)) = (lookup_path, mtime_nanos)
+            && let Ok(mut map) = self.host_file_digests.lock()
+        {
+            if map.len() >= MAX_SYSROOT_DIGEST_CACHE_ENTRIES && !map.contains_key(&canon_path) {
+                map.clear();
+            }
+            map.insert(canon_path, (ts, file_len, digest.clone()));
+        }
+
+        Ok(digest)
+    }
+
+    /// Looks up `(rlib_digest, extract_embedded_llvmbc)` in cache (validating `key.rlib_digest`
+    /// via `CasStore::validate_digest` first). On hit, pins the entry, validates on-disk
+    /// `manifest.json` + member files (evicting/returning `None` if corrupt), updates LRU
+    /// recency, and returns `(entry_dir, manifest, pin_guard)`.
+    pub fn get_and_pin(
+        self: &Arc<Self>,
+        key: &RlibUnpackCacheKey,
+    ) -> Result<Option<(PathBuf, CachedRlibManifest, RlibUnpackPinGuard)>, UnpackRlibsError> {
+        let final_dir = self.entry_dir_path(key)?;
+        let mut trash_dirs = Vec::new();
+        let result = {
+            let mut inner = self
+                .inner
+                .lock()
+                .expect("rlib unpack cache mutex poisoned");
+            if inner.entries.contains_key(key) {
+                if let Some((manifest, _)) = Self::load_and_validate_manifest(&final_dir) {
+                    let now = Instant::now();
+                    let seq = inner.alloc_seq();
+                    if let Some(entry) = inner.entries.get_mut(key) {
+                        entry.pin_count += 1;
+                        entry.grace_until = entry.grace_until.max(now + self.pin_grace);
+                        entry.last_used_seq = seq;
+                    }
+                    Some((
+                        final_dir,
+                        manifest,
+                        RlibUnpackPinGuard {
+                            cache: Arc::clone(self),
+                            key: key.clone(),
+                        },
+                    ))
+                } else {
+                    if let Some(removed) = inner.entries.remove(key) {
+                        inner.total_bytes = inner.total_bytes.saturating_sub(removed.size_bytes);
+                    }
+                    if fs::symlink_metadata(&final_dir).is_ok() {
+                        if fs::symlink_metadata(&final_dir).is_ok_and(|m| m.file_type().is_dir()) {
+                            let _ = fs::set_permissions(
+                                &final_dir,
+                                fs::Permissions::from_mode(0o700),
+                            );
+                        }
+                        let trash_dir = self.tmp_dir.join(format!("evict-{}", Uuid::new_v4()));
+                        if fs::rename(&final_dir, &trash_dir).is_ok() {
+                            trash_dirs.push(trash_dir);
+                        }
+                    }
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        Self::cleanup_trash_dirs(trash_dirs);
+        Ok(result)
+    }
+
+    /// Returns a pinned cache entry for `key`, unpacking `rlib_host_path` on miss using
+    /// `WorkerTreeCache`'s race-free locking protocol (holding `self.inner` across re-check,
+    /// orphan trash move, `0o700 -> rename -> 0o555`, index insertion with `pin_count: 1`,
+    /// and victim `0o700 -> rename` into `tmp_dir/evict-*`, deleting trash dirs outside mutex).
+    pub fn get_or_unpack_and_pin(
+        self: &Arc<Self>,
+        rlib_host_path: &Path,
+        key: &RlibUnpackCacheKey,
+        max_rlib_extract_bytes: u64,
+        cancel: &AtomicBool,
+    ) -> Result<(PathBuf, CachedRlibManifest, RlibUnpackPinGuard, bool), UnpackRlibsError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(UnpackRlibsError::Fallback(
+                "DTLTO input staging cancelled".to_string(),
+            ));
+        }
+
+        if let Some((dir, manifest, pin)) = self.get_and_pin(key)? {
+            return Ok((dir, manifest, pin, true));
+        }
+
+        let final_dir = self.entry_dir_path(key)?;
+        let (mut file, meta) = open_nonblocking_regular_file(rlib_host_path)?;
+        let total_len = meta.len();
+
+        let temp_dir = self.tmp_dir.join(format!("unpack-{}", Uuid::new_v4()));
+        {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&temp_dir).map_err(|e| {
+                UnpackRlibsError::Fallback(format!(
+                    "failed creating rlib unpack temp dir {}: {e}",
+                    temp_dir.display()
+                ))
+            })?;
+        }
+        let mut tmp_guard = TempDirGuard::new(temp_dir.clone());
+
+        let (bitcode_members, cached_members) = scan_rlib_members_for_unpack(
+            &mut file,
+            total_len,
+            key.extract_embedded_llvmbc,
+            Some(cancel),
+        )?;
+
+        let mut extracted_bytes: u64 = 0;
+        let manifest = if bitcode_members == 0 {
+            CachedRlibManifest {
+                version: 1,
+                pure_native: true,
+                members: Vec::new(),
+            }
+        } else {
+            let mut members = Vec::with_capacity(cached_members.len());
+            for (cur_member_idx, (kind, payload_offset, payload_len)) in
+                cached_members.into_iter().enumerate()
+            {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(UnpackRlibsError::Fallback(
+                        "DTLTO input staging cancelled".to_string(),
+                    ));
+                }
+                let (is_bitcode, src_offset, src_len) = match kind {
+                    RlibMemberKind::RawBitcode => (true, payload_offset, payload_len),
+                    RlibMemberKind::EmbeddedLlvmbc { rel_off, len } => {
+                        let sec_abs = payload_offset.checked_add(rel_off).ok_or_else(|| {
+                            UnpackRlibsError::Fallback(
+                                "rlib .llvmbc section offset overflow".to_string(),
+                            )
+                        })?;
+                        (true, sec_abs, len)
+                    }
+                    RlibMemberKind::NativeElf => (false, payload_offset, payload_len),
+                };
+                let (mut file_guard, tmp_path, digest, written_bytes) = stream_slice_to_temp(
+                    &mut file,
+                    src_offset,
+                    src_len,
+                    &temp_dir,
+                    extracted_bytes,
+                    max_rlib_extract_bytes,
+                    Some(cancel),
+                )?;
+                let ext = if is_bitcode { "bc" } else { "o" };
+                let file_name = format!("m{cur_member_idx}.{ext}");
+                let dst = temp_dir.join(&file_name);
+                fs::rename(&tmp_path, &dst).map_err(|e| {
+                    UnpackRlibsError::Fallback(format!(
+                        "failed renaming {} -> {}: {e}",
+                        tmp_path.display(),
+                        dst.display()
+                    ))
+                })?;
+                file_guard.disarm();
+                extracted_bytes = extracted_bytes.checked_add(written_bytes).ok_or_else(|| {
+                    UnpackRlibsError::Fallback("rlib unpack byte overflow".to_string())
+                })?;
+                members.push(if is_bitcode {
+                    CachedRlibMember::Bitcode {
+                        file_name,
+                        digest,
+                        size_bytes: written_bytes,
+                    }
+                } else {
+                    CachedRlibMember::Native {
+                        file_name,
+                        digest,
+                        size_bytes: written_bytes,
+                    }
+                });
+            }
+            CachedRlibManifest {
+                version: 1,
+                pure_native: false,
+                members,
+            }
+        };
+
+        let manifest_bytes = serde_json::to_vec(&manifest).map_err(|e| {
+            UnpackRlibsError::Fallback(format!("failed serializing rlib cache manifest: {e}"))
+        })?;
+        let manifest_path = temp_dir.join("manifest.json");
+        fs::write(&manifest_path, &manifest_bytes).map_err(|e| {
+            UnpackRlibsError::Fallback(format!(
+                "failed writing rlib cache manifest {}: {e}",
+                manifest_path.display()
+            ))
+        })?;
+        let entry_size_bytes = extracted_bytes
+            .checked_add(manifest_bytes.len() as u64)
+            .ok_or_else(|| {
+                UnpackRlibsError::Fallback("rlib unpack entry size overflow".to_string())
+            })?;
+
+        for entry_res in fs::read_dir(&temp_dir).map_err(|e| {
+            UnpackRlibsError::Fallback(format!(
+                "failed reading rlib unpack temp dir {}: {e}",
+                temp_dir.display()
+            ))
+        })? {
+            let entry = entry_res.map_err(|e| {
+                UnpackRlibsError::Fallback(format!("failed iterating rlib unpack temp dir: {e}"))
+            })?;
+            if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o444)).map_err(
+                    |e| {
+                        UnpackRlibsError::Fallback(format!(
+                            "failed chmod 0o444 on {}: {e}",
+                            entry.path().display()
+                        ))
+                    },
+                )?;
+            }
+        }
+        // Keep `temp_dir` at 0o700 until after `rename(2)` into `final_dir`.
+        fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            UnpackRlibsError::Fallback(format!(
+                "failed setting 0o700 on {}: {e}",
+                temp_dir.display()
+            ))
+        })?;
+
+        let mut trash_dirs = Vec::new();
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .expect("rlib unpack cache mutex poisoned");
+            if inner.entries.contains_key(key) {
+                if let Some((existing_manifest, _)) = Self::load_and_validate_manifest(&final_dir)
+                {
+                    let now = Instant::now();
+                    let seq = inner.alloc_seq();
+                    if let Some(entry) = inner.entries.get_mut(key) {
+                        entry.pin_count += 1;
+                        entry.grace_until = entry.grace_until.max(now + self.pin_grace);
+                        entry.last_used_seq = seq;
+                    }
+                    drop(inner);
+                    drop(tmp_guard);
+                    return Ok((
+                        final_dir,
+                        existing_manifest,
+                        RlibUnpackPinGuard {
+                            cache: Arc::clone(self),
+                            key: key.clone(),
+                        },
+                        true,
+                    ));
+                } else if let Some(removed) = inner.entries.remove(key) {
+                    inner.total_bytes = inner.total_bytes.saturating_sub(removed.size_bytes);
+                }
+            }
+
+            if let Some(parent) = final_dir.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    UnpackRlibsError::Fallback(format!(
+                        "failed creating rlib cache parent {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+
+            if fs::symlink_metadata(&final_dir).is_ok() {
+                if fs::symlink_metadata(&final_dir).is_ok_and(|m| m.file_type().is_dir()) {
+                    let _ = fs::set_permissions(&final_dir, fs::Permissions::from_mode(0o700));
+                }
+                let orphan_trash = self.tmp_dir.join(format!("evict-{}", Uuid::new_v4()));
+                fs::rename(&final_dir, &orphan_trash).map_err(|e| {
+                    UnpackRlibsError::Fallback(format!(
+                        "failed moving orphaned rlib cache dir {} -> {}: {e}",
+                        final_dir.display(),
+                        orphan_trash.display()
+                    ))
+                })?;
+                trash_dirs.push(orphan_trash);
+            }
+
+            if let Err(e) = fs::rename(&temp_dir, &final_dir) {
+                drop(inner);
+                Self::cleanup_trash_dirs(trash_dirs);
+                return Err(UnpackRlibsError::Fallback(format!(
+                    "failed committing rlib cache dir {} -> {}: {e}",
+                    temp_dir.display(),
+                    final_dir.display()
+                )));
+            }
+            tmp_guard.disarm();
+
+            if let Err(e) = fs::set_permissions(&final_dir, fs::Permissions::from_mode(0o555)) {
+                let rollback_trash = self.tmp_dir.join(format!("evict-{}", Uuid::new_v4()));
+                let _ = fs::set_permissions(&final_dir, fs::Permissions::from_mode(0o700));
+                if fs::rename(&final_dir, &rollback_trash).is_ok() {
+                    trash_dirs.push(rollback_trash);
+                }
+                drop(inner);
+                Self::cleanup_trash_dirs(trash_dirs);
+                return Err(UnpackRlibsError::Fallback(format!(
+                    "failed setting 0o555 on {}: {e}",
+                    final_dir.display()
+                )));
+            }
+
+            let now = Instant::now();
+            let seq = inner.alloc_seq();
+            inner.entries.insert(
+                key.clone(),
+                RlibUnpackEntry {
+                    size_bytes: entry_size_bytes,
+                    pin_count: 1,
+                    grace_until: now + self.pin_grace,
+                    last_used_seq: seq,
+                },
+            );
+            inner.total_bytes = inner.total_bytes.saturating_add(entry_size_bytes);
+
+            let mut evicted_trash = self.evict_locked(&mut inner, Some(key));
+            trash_dirs.append(&mut evicted_trash);
+        }
+
+        Self::cleanup_trash_dirs(trash_dirs);
+        Ok((
+            final_dir,
+            manifest,
+            RlibUnpackPinGuard {
+                cache: Arc::clone(self),
+                key: key.clone(),
+            },
+            false,
+        ))
+    }
+}
+
+#[derive(Debug)]
+enum ResolvedSandboxFile {
+    ReadOnly {
+        host_path: PathBuf,
+        canonical_manifest_key: Option<String>,
+    },
+    Writable {
+        root_dir: PathBuf,
+        rel_path: PathBuf,
+    },
+}
+
+fn confine_readonly_subroot(
+    sub_root: PathBuf,
+    rel: &Path,
+    manifest_subdir: Option<&str>,
+) -> Result<ResolvedSandboxFile, UnpackRlibsError> {
+    if rel.as_os_str().is_empty() {
+        return Err(UnpackRlibsError::Fallback(
+            "empty relative path under sandbox root".to_string(),
+        ));
+    }
+    let canon_sub = fs::canonicalize(&sub_root).map_err(|e| {
+        UnpackRlibsError::Fallback(format!(
+            "failed canonicalizing host root {}: {e}",
+            sub_root.display()
+        ))
+    })?;
+    let candidate = sub_root.join(rel);
+    let canon_target = fs::canonicalize(&candidate).map_err(|e| {
+        UnpackRlibsError::Fallback(format!(
+            "failed canonicalizing host path {}: {e}",
+            candidate.display()
+        ))
+    })?;
+    let canon_rel = canon_target.strip_prefix(&canon_sub).map_err(|_| {
+        UnpackRlibsError::Fallback(format!(
+            "sandbox path {} escapes host root {}",
+            candidate.display(),
+            sub_root.display()
+        ))
+    })?;
+    if canon_rel.as_os_str().is_empty() {
+        return Err(UnpackRlibsError::Fallback(format!(
+            "sandbox path {} resolves to root directory itself",
+            candidate.display()
+        )));
+    }
+    let canonical_manifest_key = match manifest_subdir {
+        Some(sub) => {
+            let rel_str = canon_rel.to_str().ok_or_else(|| {
+                UnpackRlibsError::Fallback("non-UTF8 canonical path under sandbox root".to_string())
+            })?;
+            Some(format!("{CANONICAL_PREFIX}/{sub}/{rel_str}"))
+        }
+        None => None,
+    };
+    Ok(ResolvedSandboxFile::ReadOnly {
+        host_path: canon_target,
+        canonical_manifest_key,
+    })
+}
+
+fn resolve_sandbox_arg_to_host_file(
+    raw_arg: &str,
+    sandbox_cwd: &str,
+    roots: &HostStagePathRoots,
+) -> Result<ResolvedSandboxFile, UnpackRlibsError> {
+    if raw_arg.is_empty() || raw_arg.contains('\0') || sandbox_cwd.contains('\0') {
+        return Err(UnpackRlibsError::Fallback(
+            "invalid empty or NUL-containing path in DTLTO host staging".to_string(),
+        ));
+    }
+    if !sandbox_cwd.starts_with('/') {
+        return Err(UnpackRlibsError::Fallback(format!(
+            "sandbox_cwd must be absolute, got {sandbox_cwd:?}"
+        )));
+    }
+
+    let joined = if Path::new(raw_arg).is_absolute() {
+        PathBuf::from(raw_arg)
+    } else {
+        Path::new(sandbox_cwd).join(raw_arg)
+    };
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
+    for comp in joined.components() {
+        match comp {
+            Component::RootDir => stack.clear(),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return Err(UnpackRlibsError::Fallback(format!(
+                        "sandbox path {raw_arg:?} traverses above root"
+                    )));
+                }
+            }
+            Component::Normal(s) => stack.push(s.to_os_string()),
+            Component::Prefix(_) => {
+                return Err(UnpackRlibsError::Fallback(format!(
+                    "unsupported path prefix in {raw_arg:?}"
+                )));
+            }
+        }
+    }
+    let mut norm_path = PathBuf::from("/");
+    for seg in &stack {
+        norm_path.push(seg);
+    }
+
+    for sub in ["deps", "native", "sysroot", "src", "out"] {
+        let prefix = format!("{CANONICAL_PREFIX}/{sub}");
+        if let Ok(rel) = norm_path.strip_prefix(&prefix) {
+            return confine_readonly_subroot(roots.job_dir.join(sub), rel, Some(sub));
+        }
+    }
+
+    if let Some(ws_rel) = roots.canonical_ws_rel_dir.as_deref() {
+        let ws_src_prefix = if ws_rel.is_empty() {
+            PathBuf::from(format!("{CANONICAL_PREFIX}/ws"))
+        } else {
+            PathBuf::from(format!("{CANONICAL_PREFIX}/ws/{ws_rel}"))
+        };
+        if let Ok(rel) = norm_path.strip_prefix(&ws_src_prefix) {
+            return confine_readonly_subroot(roots.job_dir.join("src"), rel, Some("src"));
+        }
+        if !ws_rel.is_empty()
+            && let Ok(rel) = norm_path.strip_prefix(format!("{CANONICAL_PREFIX}/ws"))
+        {
+            return confine_readonly_subroot(
+                roots.job_dir.join("ws_extra"),
+                rel,
+                Some("ws_extra"),
+            );
+        }
+    }
+
+    if let Some(out_mount) = roots.real_out_dir_mount.as_deref()
+        && let Ok(rel) = norm_path.strip_prefix(Path::new(out_mount))
+    {
+        return confine_readonly_subroot(roots.job_dir.join("out"), rel, Some("out"));
+    }
+
+    if let Some(manifest_mount) = roots.real_manifest_dir_mount.as_deref()
+        && let Ok(rel) = norm_path.strip_prefix(Path::new(manifest_mount))
+    {
+        return confine_readonly_subroot(roots.job_dir.join("src"), rel, Some("src"));
+    }
+
+    if roots.rustc_sysroot.is_absolute()
+        && let Ok(rel) = norm_path.strip_prefix(&roots.rustc_sysroot)
+    {
+        return confine_readonly_subroot(roots.rustc_sysroot.clone(), rel, None);
+    }
+
+    for sub in ["emit", "tmp"] {
+        let prefix = format!("{CANONICAL_PREFIX}/{sub}");
+        if let Ok(rel) = norm_path.strip_prefix(&prefix) {
+            if rel.as_os_str().is_empty() {
+                return Err(UnpackRlibsError::Fallback(format!(
+                    "sandbox path {raw_arg:?} resolves to writable root {prefix}"
+                )));
+            }
+            return Ok(ResolvedSandboxFile::Writable {
+                root_dir: roots.job_dir.join(sub),
+                rel_path: rel.to_path_buf(),
+            });
+        }
+    }
+
+    Err(UnpackRlibsError::Fallback(format!(
+        "unmapped or disallowed sandbox path for DTLTO host staging: {}",
+        norm_path.display()
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stage_dtlto_inputs_with_cache(
+    lld_args: &[String],
+    sandbox_cwd: &str,
+    dtlto_host_dir: &Path,
+    canonical_dtlto_dir: &str,
+    max_staged_bytes: u64,
+    extract_embedded_llvmbc: bool,
+    roots: &HostStagePathRoots,
+    input_rlib_digests: &HashMap<String, String>,
+    cache: &Arc<RlibUnpackCache>,
+    cancel: &AtomicBool,
+) -> Result<HostStageOutcome, UnpackRlibsError> {
+    let canonical_base = canonical_dtlto_dir.trim_end_matches('/');
+    let mut rewritten_args = Vec::with_capacity(lld_args.len());
+    let mut flags = LldLinkFlagState::default();
+
+    let mut staged_bitcode_count: usize = 0;
+    let mut staged_native_count: usize = 0;
+    let mut staged_total_bytes: u64 = 0;
+    let mut bitcode_digest_counts: HashMap<String, usize> = HashMap::new();
+    let mut staged_dir_created = false;
+    let mut native_dir_created = false;
+    let mut next_archive_idx: usize = 0;
+
+    let mut pins: Vec<RlibUnpackPinGuard> = Vec::new();
+    let mut cache_hits: usize = 0;
+    let mut cache_misses: usize = 0;
+    let mut pure_native_hits: usize = 0;
+
+    let mut i = 0;
+    while i < lld_args.len() {
+        if cancel.load(Ordering::Acquire) {
+            return Err(UnpackRlibsError::Fallback(
+                "DTLTO input staging cancelled".to_string(),
+            ));
+        }
+
+        if flags.try_consume(lld_args, &mut i, &mut rewritten_args)? {
+            continue;
+        }
+        let arg = &lld_args[i];
+
+        let arg_path = Path::new(arg);
+        let file_name = arg_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+        if is_excluded_builtins_rlib(arg_path) {
+            rewritten_args.push(arg.clone());
+            i += 1;
+            continue;
+        }
+
+        if file_name.ends_with(".rlib") {
+            match resolve_sandbox_arg_to_host_file(arg, sandbox_cwd, roots)? {
+                ResolvedSandboxFile::ReadOnly {
+                    host_path,
+                    canonical_manifest_key,
+                } => {
+                    let rlib_digest = match canonical_manifest_key
+                        .as_deref()
+                        .and_then(|k| input_rlib_digests.get(k))
+                    {
+                        Some(digest) => digest.clone(),
+                        None => cache.resolve_immutable_rlib_digest(
+                            &host_path,
+                            canonical_manifest_key.is_none(),
+                            cancel,
+                        )?,
+                    };
+                    let key = RlibUnpackCacheKey {
+                        rlib_digest,
+                        extract_embedded_llvmbc,
+                    };
+                    let (entry_dir, manifest, pin, cache_hit) = cache.get_or_unpack_and_pin(
+                        &host_path,
+                        &key,
+                        max_staged_bytes,
+                        cancel,
+                    )?;
+                    pins.push(pin);
+                    if cache_hit {
+                        cache_hits += 1;
+                    } else {
+                        cache_misses += 1;
+                    }
+
+                    if manifest.pure_native {
+                        if cache_hit {
+                            pure_native_hits += 1;
+                        }
+                        rewritten_args.push(arg.clone());
+                        i += 1;
+                        continue;
+                    }
+
+                    if flags.in_start_lib {
+                        return Err(UnpackRlibsError::Fallback(format!(
+                            "cannot unpack .rlib {} inside active --start-lib",
+                            host_path.display()
+                        )));
+                    }
+
+                    let archive_idx = next_archive_idx;
+                    next_archive_idx += 1;
+                    let mut staged_members: Vec<String> =
+                        Vec::with_capacity(manifest.members.len());
+
+                    for (cur_member_idx, member) in manifest.members.iter().enumerate() {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(UnpackRlibsError::Fallback(
+                                "DTLTO input staging cancelled".to_string(),
+                            ));
+                        }
+                        match member {
+                            CachedRlibMember::Bitcode {
+                                file_name,
+                                digest,
+                                size_bytes,
+                            } => {
+                                let staged_path = if let Some(count) =
+                                    bitcode_digest_counts.get_mut(digest)
+                                {
+                                    let suffix_idx = *count;
+                                    *count += 1;
+                                    let first_path = dtlto_host_dir.join(format!("{digest}.bc"));
+                                    let link_name = format!("{digest}_{suffix_idx}.bc");
+                                    let link_path = dtlto_host_dir.join(&link_name);
+                                    fs::hard_link(&first_path, &link_path).map_err(|e| {
+                                        UnpackRlibsError::Fallback(format!(
+                                            "failed hardlinking {} -> {}: {e}",
+                                            first_path.display(),
+                                            link_path.display()
+                                        ))
+                                    })?;
+                                    format!("{canonical_base}/{link_name}")
+                                } else {
+                                    let projected = staged_total_bytes
+                                        .checked_add(*size_bytes)
+                                        .ok_or_else(|| {
+                                            UnpackRlibsError::Fallback(
+                                                "staged byte count overflow".to_string(),
+                                            )
+                                        })?;
+                                    if projected > max_staged_bytes {
+                                        return Err(UnpackRlibsError::Fallback(format!(
+                                            "DTLTO staged bytes exceeded cap ({projected} > {max_staged_bytes})"
+                                        )));
+                                    }
+                                    if !staged_dir_created {
+                                        fs::create_dir_all(dtlto_host_dir).map_err(|e| {
+                                            UnpackRlibsError::Fallback(format!(
+                                                "failed creating DTLTO stage dir {}: {e}",
+                                                dtlto_host_dir.display()
+                                            ))
+                                        })?;
+                                        staged_dir_created = true;
+                                    }
+                                    let final_name = format!("{digest}.bc");
+                                    let final_path = dtlto_host_dir.join(&final_name);
+                                    hardlink_or_copy_readonly(
+                                        &entry_dir.join(file_name),
+                                        &final_path,
+                                    )
+                                    .map_err(|e| {
+                                        UnpackRlibsError::Fallback(format!(
+                                            "failed staging cached bitcode {} -> {}: {e}",
+                                            entry_dir.join(file_name).display(),
+                                            final_path.display()
+                                        ))
+                                    })?;
+                                    staged_total_bytes = projected;
+                                    bitcode_digest_counts.insert(digest.clone(), 1);
+                                    format!("{canonical_base}/{final_name}")
+                                };
+                                staged_bitcode_count += 1;
+                                staged_members.push(staged_path);
+                            }
+                            CachedRlibMember::Native {
+                                file_name,
+                                digest,
+                                size_bytes,
+                            } => {
+                                let projected = staged_total_bytes
+                                    .checked_add(*size_bytes)
+                                    .ok_or_else(|| {
+                                        UnpackRlibsError::Fallback(
+                                            "staged byte count overflow".to_string(),
+                                        )
+                                    })?;
+                                if projected > max_staged_bytes {
+                                    return Err(UnpackRlibsError::Fallback(format!(
+                                        "DTLTO staged bytes exceeded cap ({projected} > {max_staged_bytes})"
+                                    )));
+                                }
+                                let native_dir = dtlto_host_dir.join("native");
+                                if !native_dir_created {
+                                    fs::create_dir_all(&native_dir).map_err(|e| {
+                                        UnpackRlibsError::Fallback(format!(
+                                            "failed creating DTLTO native stage dir {}: {e}",
+                                            native_dir.display()
+                                        ))
+                                    })?;
+                                    staged_dir_created = true;
+                                    native_dir_created = true;
+                                }
+                                let target_name =
+                                    format!("{archive_idx}_{cur_member_idx}_{digest}.o");
+                                let target_path = native_dir.join(&target_name);
+                                hardlink_or_copy_readonly(
+                                    &entry_dir.join(file_name),
+                                    &target_path,
+                                )
+                                .map_err(|e| {
+                                    UnpackRlibsError::Fallback(format!(
+                                        "failed staging cached native object {} -> {}: {e}",
+                                        entry_dir.join(file_name).display(),
+                                        target_path.display()
+                                    ))
+                                })?;
+                                staged_total_bytes = projected;
+                                staged_native_count += 1;
+                                staged_members
+                                    .push(format!("{canonical_base}/native/{target_name}"));
+                            }
+                        }
+                    }
+
+                    if flags.whole_archive {
+                        rewritten_args.extend(staged_members);
+                    } else {
+                        rewritten_args.push("--start-lib".to_string());
+                        rewritten_args.extend(staged_members);
+                        rewritten_args.push("--end-lib".to_string());
+                    }
+                    i += 1;
+                    continue;
+                }
+                ResolvedSandboxFile::Writable { root_dir, rel_path } => {
+                    let file = crate::worker::safe_fs::open_confined_regular_file(
+                        &root_dir,
+                        &rel_path,
+                    )
+                    .map_err(|e| {
+                        UnpackRlibsError::Fallback(format!(
+                            "failed safely opening writable .rlib {}: {e}",
+                            root_dir.join(&rel_path).display()
+                        ))
+                    })?;
+                    unpack_single_rlib_direct(
+                        file,
+                        arg,
+                        &root_dir.join(&rel_path),
+                        flags.in_start_lib,
+                        flags.whole_archive,
+                        extract_embedded_llvmbc,
+                        dtlto_host_dir,
+                        canonical_base,
+                        max_staged_bytes,
+                        &mut staged_dir_created,
+                        &mut native_dir_created,
+                        &mut staged_total_bytes,
+                        &mut staged_bitcode_count,
+                        &mut staged_native_count,
+                        &mut bitcode_digest_counts,
+                        &mut next_archive_idx,
+                        &mut rewritten_args,
+                        Some(cancel),
+                    )?;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        if file_name.ends_with(".o") {
+            let (mut file, file_len, display_path) =
+                match resolve_sandbox_arg_to_host_file(arg, sandbox_cwd, roots)? {
+                    ResolvedSandboxFile::ReadOnly { host_path, .. } => {
+                        let (file, meta) = open_nonblocking_regular_file(&host_path)?;
+                        let len = meta.len();
+                        (file, len, host_path)
+                    }
+                    ResolvedSandboxFile::Writable { root_dir, rel_path } => {
+                        let file = crate::worker::safe_fs::open_confined_regular_file(
+                            &root_dir,
+                            &rel_path,
+                        )
+                        .map_err(|e| {
+                            UnpackRlibsError::Fallback(format!(
+                                "failed safely opening writable positional object {}: {e}",
+                                root_dir.join(&rel_path).display()
+                            ))
+                        })?;
+                        let len = file
+                            .metadata()
+                            .map_err(|e| {
+                                UnpackRlibsError::Fallback(format!(
+                                    "failed statting positional object {}: {e}",
+                                    root_dir.join(&rel_path).display()
+                                ))
+                            })?
+                            .len();
+                        (file, len, root_dir.join(&rel_path))
+                    }
+                };
+            let is_bc = is_llvm_bitcode_reader(&mut file, 0, file_len).map_err(|e| {
+                UnpackRlibsError::Fallback(format!(
+                    "failed reading positional object {}: {e}",
+                    display_path.display()
+                ))
+            })?;
+            if is_bc {
+                let staged_path = stage_bitcode_slice(
+                    &mut file,
+                    0,
+                    file_len,
+                    dtlto_host_dir,
+                    canonical_base,
+                    max_staged_bytes,
+                    &mut staged_dir_created,
+                    &mut staged_total_bytes,
+                    &mut staged_bitcode_count,
+                    &mut bitcode_digest_counts,
+                    Some(cancel),
+                )?;
+                rewritten_args.push(staged_path);
+                i += 1;
+                continue;
+            }
+        }
+
+        rewritten_args.push(arg.clone());
+        i += 1;
+    }
+
+    Ok(HostStageOutcome {
+        outcome: UnpackRlibsOutcome {
+            rewritten_args,
+            staged_bitcode_count,
+            staged_native_count,
+            staged_total_bytes,
+        },
+        pins,
+        cache_hits,
+        cache_misses,
+        pure_native_hits,
     })
 }
 
@@ -1386,5 +2877,583 @@ mod tests {
             ),
             Err(UnpackRlibsError::Fallback(_))
         ));
+    }
+
+    fn make_test_roots(base: &Path) -> HostStagePathRoots {
+        let job_dir = base.join("job");
+        let rustc_sysroot = base.join("rustc_sysroot");
+        for sub in ["deps", "native", "sysroot", "src", "out", "emit", "tmp", "ws_extra"] {
+            fs::create_dir_all(job_dir.join(sub)).unwrap();
+        }
+        fs::create_dir_all(&rustc_sysroot).unwrap();
+        HostStagePathRoots {
+            job_dir,
+            rustc_sysroot,
+            canonical_ws_rel_dir: None,
+            real_manifest_dir_mount: None,
+            real_out_dir_mount: None,
+        }
+    }
+
+    #[test]
+    fn rlib_unpack_cache_hits_hardlinks_pure_native_and_extract_flag_isolation() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cas_dir = tmp.path().join("cas");
+        let cache = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+        let roots = make_test_roots(tmp.path());
+        let cancel = AtomicBool::new(false);
+
+        let bc_a = make_bitcode(b"cached-alpha");
+        let bc_pos = make_bitcode(b"positional-main");
+        let elf_native = make_minimal_elf64_le_rel(b"native-stub");
+        let digest_a = blake3::hash(&bc_a).to_hex().to_string();
+        let digest_pos = blake3::hash(&bc_pos).to_hex().to_string();
+        let digest_native = blake3::hash(&elf_native).to_hex().to_string();
+
+        // Mixed bitcode + native .rlib in deps/
+        let mut mixed_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut mixed_rlib, "lib.rmeta/", b"rmeta");
+        push_ar_member(&mut mixed_rlib, "cgu0.rcgu.o/", &bc_a);
+        push_ar_member(&mut mixed_rlib, "stub.o/", &elf_native);
+        let mixed_path = roots.job_dir.join("deps/libmixed-1111.rlib");
+        fs::write(&mixed_path, &mixed_rlib).unwrap();
+        let mixed_digest = blake3::hash(&mixed_rlib).to_hex().to_string();
+
+        // Pure-native .rlib in deps/
+        let mut pure_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut pure_rlib, "pure.o/", &elf_native);
+        let pure_path = roots.job_dir.join("deps/libpure_native.rlib");
+        fs::write(&pure_path, &pure_rlib).unwrap();
+        let pure_digest = blake3::hash(&pure_rlib).to_hex().to_string();
+
+        // Positional bitcode .o in emit/
+        fs::write(roots.job_dir.join("emit/main.rcgu.o"), &bc_pos).unwrap();
+
+        let mut input_rlib_digests = HashMap::new();
+        input_rlib_digests.insert(
+            format!("{CANONICAL_PREFIX}/deps/libmixed-1111.rlib"),
+            mixed_digest.clone(),
+        );
+        input_rlib_digests.insert(
+            format!("{CANONICAL_PREFIX}/deps/libpure_native.rlib"),
+            pure_digest.clone(),
+        );
+
+        let args = vec![
+            format!("{CANONICAL_PREFIX}/emit/main.rcgu.o"),
+            format!("{CANONICAL_PREFIX}/deps/libmixed-1111.rlib"),
+            format!("{CANONICAL_PREFIX}/deps/libpure_native.rlib"),
+        ];
+
+        // 1. Cold staging run.
+        let dtlto_dir_1 = tmp.path().join("dtlto_1");
+        let staged_1 = stage_dtlto_inputs_with_cache(
+            &args,
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &dtlto_dir_1,
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            false,
+            &roots,
+            &input_rlib_digests,
+            &cache,
+            &cancel,
+        )
+        .expect("first host staging should succeed");
+
+        assert_eq!(staged_1.cache_misses, 2);
+        assert_eq!(staged_1.cache_hits, 0);
+        assert_eq!(staged_1.pure_native_hits, 0);
+        assert_eq!(staged_1.pins.len(), 2);
+        assert_eq!(staged_1.outcome.staged_bitcode_count, 2);
+        assert_eq!(staged_1.outcome.staged_native_count, 1);
+        assert_eq!(
+            staged_1.outcome.staged_total_bytes,
+            (bc_pos.len() + bc_a.len() + elf_native.len()) as u64
+        );
+        assert_eq!(
+            staged_1.outcome.rewritten_args,
+            vec![
+                format!("/__shardc__/dtlto/{digest_pos}.bc"),
+                "--start-lib".to_string(),
+                format!("/__shardc__/dtlto/{digest_a}.bc"),
+                format!("/__shardc__/dtlto/native/0_1_{digest_native}.o"),
+                "--end-lib".to_string(),
+                format!("{CANONICAL_PREFIX}/deps/libpure_native.rlib"),
+            ]
+        );
+
+        let staged_bc_1 = dtlto_dir_1.join(format!("{digest_a}.bc"));
+        let staged_bc_meta_1 = fs::metadata(&staged_bc_1).unwrap();
+        assert_eq!(staged_bc_meta_1.permissions().mode() & 0o777, 0o444);
+        assert!(staged_bc_meta_1.nlink() >= 2);
+
+        let mixed_cache_dir = cache
+            .entry_dir_path(&RlibUnpackCacheKey {
+                rlib_digest: mixed_digest.clone(),
+                extract_embedded_llvmbc: false,
+            })
+            .unwrap();
+        let cache_bc_meta = fs::metadata(mixed_cache_dir.join("m0.bc")).unwrap();
+        assert_eq!(staged_bc_meta_1.ino(), cache_bc_meta.ino());
+
+        // 2. Warm staging run into fresh dtlto_host_dir_2.
+        let dtlto_dir_2 = tmp.path().join("dtlto_2");
+        let staged_2 = stage_dtlto_inputs_with_cache(
+            &args,
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &dtlto_dir_2,
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            false,
+            &roots,
+            &input_rlib_digests,
+            &cache,
+            &cancel,
+        )
+        .expect("second host staging should hit cache");
+
+        assert_eq!(staged_2.cache_hits, 2);
+        assert_eq!(staged_2.cache_misses, 0);
+        assert_eq!(staged_2.pure_native_hits, 1);
+        let staged_bc_meta_2 = fs::metadata(dtlto_dir_2.join(format!("{digest_a}.bc"))).unwrap();
+        assert_eq!(staged_bc_meta_2.ino(), cache_bc_meta.ino());
+        assert_eq!(staged_bc_meta_2.permissions().mode() & 0o777, 0o444);
+
+        // 3. extract_embedded_llvmbc = false vs true uses distinct _e0 vs _e1 cache entries.
+        let embedded_bc = make_bitcode(b"embedded-llvmbc");
+        let digest_emb = blake3::hash(&embedded_bc).to_hex().to_string();
+        let elf_with_emb = make_elf64_le_with_llvmbc(Some(&embedded_bc));
+        let mut emb_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut emb_rlib, "emb.rcgu.o/", &elf_with_emb);
+        fs::write(roots.job_dir.join("deps/libemb-2222.rlib"), &emb_rlib).unwrap();
+        let emb_digest = blake3::hash(&emb_rlib).to_hex().to_string();
+        input_rlib_digests.insert(
+            format!("{CANONICAL_PREFIX}/deps/libemb-2222.rlib"),
+            emb_digest.clone(),
+        );
+        let emb_args = vec![format!("{CANONICAL_PREFIX}/deps/libemb-2222.rlib")];
+
+        let out_e0 = stage_dtlto_inputs_with_cache(
+            &emb_args,
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &tmp.path().join("dtlto_e0"),
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            false,
+            &roots,
+            &input_rlib_digests,
+            &cache,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(out_e0.outcome.rewritten_args, emb_args);
+        assert_eq!(out_e0.cache_misses, 1);
+
+        let out_e1 = stage_dtlto_inputs_with_cache(
+            &emb_args,
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &tmp.path().join("dtlto_e1"),
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            true,
+            &roots,
+            &input_rlib_digests,
+            &cache,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(out_e1.cache_misses, 1);
+        assert_eq!(
+            out_e1.outcome.rewritten_args,
+            vec![
+                "--start-lib".to_string(),
+                format!("/__shardc__/dtlto/{digest_emb}.bc"),
+                "--end-lib".to_string(),
+            ]
+        );
+        assert!(
+            cache
+                .entry_dir_path(&RlibUnpackCacheKey {
+                    rlib_digest: emb_digest.clone(),
+                    extract_embedded_llvmbc: false,
+                })
+                .unwrap()
+                .exists()
+        );
+        assert!(
+            cache
+                .entry_dir_path(&RlibUnpackCacheKey {
+                    rlib_digest: emb_digest,
+                    extract_embedded_llvmbc: true,
+                })
+                .unwrap()
+                .exists()
+        );
+
+        // 4. Duplicate bitcode digest across cached .rlib and positional .o creates {digest}_1.bc
+        //    via hardlink without double-counting staged_total_bytes.
+        fs::write(roots.job_dir.join("emit/dup.rcgu.o"), &bc_a).unwrap();
+        let dup_dir = tmp.path().join("dtlto_dup");
+        let dup_args = vec![
+            format!("{CANONICAL_PREFIX}/deps/libmixed-1111.rlib"),
+            format!("{CANONICAL_PREFIX}/emit/dup.rcgu.o"),
+        ];
+        let dup_out = stage_dtlto_inputs_with_cache(
+            &dup_args,
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &dup_dir,
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            false,
+            &roots,
+            &input_rlib_digests,
+            &cache,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(dup_out.outcome.staged_bitcode_count, 2);
+        assert_eq!(dup_out.outcome.staged_native_count, 1);
+        assert_eq!(
+            dup_out.outcome.staged_total_bytes,
+            (bc_a.len() + elf_native.len()) as u64
+        );
+        assert_eq!(
+            dup_out.outcome.rewritten_args,
+            vec![
+                "--start-lib".to_string(),
+                format!("/__shardc__/dtlto/{digest_a}.bc"),
+                format!("/__shardc__/dtlto/native/0_1_{digest_native}.o"),
+                "--end-lib".to_string(),
+                format!("/__shardc__/dtlto/{digest_a}_1.bc"),
+            ]
+        );
+        let m_first = fs::metadata(dup_dir.join(format!("{digest_a}.bc"))).unwrap();
+        let m_second = fs::metadata(dup_dir.join(format!("{digest_a}_1.bc"))).unwrap();
+        assert_eq!(m_first.ino(), m_second.ino());
+    }
+
+    #[test]
+    fn rlib_unpack_cache_lru_eviction_restart_and_concurrent_miss_race() {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::sync::Barrier;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cas_dir = tmp.path().join("cas");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let make_rlib = |name: &str, payload_tag: &[u8]| -> (PathBuf, RlibUnpackCacheKey) {
+            let bc = make_bitcode(payload_tag);
+            let mut rlib = b"!<arch>\n".to_vec();
+            push_ar_member(&mut rlib, "cgu.rcgu.o/", &bc);
+            let path = work.join(name);
+            fs::write(&path, &rlib).unwrap();
+            let digest = blake3::hash(&rlib).to_hex().to_string();
+            (
+                path,
+                RlibUnpackCacheKey {
+                    rlib_digest: digest,
+                    extract_embedded_llvmbc: false,
+                },
+            )
+        };
+
+        let (r1_path, k1) = make_rlib("lib1.rlib", &[b'1'; 200]);
+        let (r2_path, k2) = make_rlib("lib2.rlib", &[b'2'; 200]);
+        let (r3_path, k3) = make_rlib("lib3.rlib", &[b'3'; 200]);
+
+        // 1. Pinned entries survive eviction while unpinned entries with expired grace are evicted.
+        // Budget allows ~1 entry (member + manifest ~ 360 bytes), not 2 (> 700 bytes).
+        let cache = RlibUnpackCache::open_with_grace(&cas_dir, 450, Duration::ZERO).unwrap();
+        let (d1, _m1, pin1, hit1) = cache
+            .get_or_unpack_and_pin(&r1_path, &k1, DEFAULT_MAX_DTLTO_STAGED_BYTES, &cancel)
+            .unwrap();
+        assert!(!hit1);
+        let (d2, _m2, pin2, hit2) = cache
+            .get_or_unpack_and_pin(&r2_path, &k2, DEFAULT_MAX_DTLTO_STAGED_BYTES, &cancel)
+            .unwrap();
+        assert!(!hit2);
+
+        // Unpin r2 (so r2 is evictable) while keeping r1 pinned!
+        drop(pin2);
+
+        // Insert r3 -> must evict r2 (unpinned) and spare r1 (pinned).
+        let (_d3, _m3, pin3, hit3) = cache
+            .get_or_unpack_and_pin(&r3_path, &k3, DEFAULT_MAX_DTLTO_STAGED_BYTES, &cancel)
+            .unwrap();
+        assert!(!hit3);
+        assert!(d1.exists(), "pinned entry r1 must not be evicted");
+        assert!(!d2.exists(), "unpinned entry r2 must be evicted");
+        assert!(fs::read_dir(&cache.tmp_dir).unwrap().count() == 0);
+
+        // Re-unpacking evicted r2 succeeds cleanly as a miss.
+        drop(pin1);
+        drop(pin3);
+        let (d2_re, _m2_re, pin2_re, hit2_re) = cache
+            .get_or_unpack_and_pin(&r2_path, &k2, DEFAULT_MAX_DTLTO_STAGED_BYTES, &cancel)
+            .unwrap();
+        assert!(!hit2_re);
+        assert!(d2_re.exists());
+        drop(pin2_re);
+
+        // 2. Restart recovery: stale rlib_unpack_tmp entries swept, corrupt 0o555 entry purged,
+        //    valid committed entries reloaded.
+        let stale_tmp_dir = cache.tmp_dir.join("unpack-stale");
+        fs::create_dir_all(&stale_tmp_dir).unwrap();
+        fs::write(stale_tmp_dir.join("partial.bc"), b"junk").unwrap();
+        fs::set_permissions(&stale_tmp_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::write(cache.tmp_dir.join("stale_file"), b"junk").unwrap();
+
+        let corrupt_key = RlibUnpackCacheKey {
+            rlib_digest: "a".repeat(64),
+            extract_embedded_llvmbc: false,
+        };
+        let corrupt_dir = cache.entry_dir_path(&corrupt_key).unwrap();
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        fs::write(corrupt_dir.join("manifest.json"), b"{not-valid-json").unwrap();
+        fs::set_permissions(&corrupt_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let surviving_dir = cache.entry_dir_path(&k2).unwrap();
+        assert!(surviving_dir.exists());
+        drop(cache);
+
+        let reopened = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+        assert!(!stale_tmp_dir.exists());
+        assert!(!cache_tmp_has_files(&reopened.tmp_dir));
+        assert!(!corrupt_dir.exists());
+        let hit_reopened = reopened.get_and_pin(&k2).unwrap();
+        assert!(hit_reopened.is_some(), "valid entry must reload across restart");
+        drop(hit_reopened);
+
+        // 3. 8 threads racing get_or_unpack_and_pin behind a Barrier share the exact same inode.
+        let (race_path, race_key) = make_rlib("librace.rlib", b"concurrent-race-payload");
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let cache_c = Arc::clone(&reopened);
+            let path_c = race_path.clone();
+            let key_c = race_key.clone();
+            let barrier_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let c = AtomicBool::new(false);
+                barrier_c.wait();
+                let (dir, _manifest, pin, _hit) = cache_c
+                    .get_or_unpack_and_pin(&path_c, &key_c, DEFAULT_MAX_DTLTO_STAGED_BYTES, &c)
+                    .expect("concurrent get_or_unpack_and_pin must succeed");
+                let ino = fs::metadata(dir.join("m0.bc")).unwrap().ino();
+                drop(pin);
+                ino
+            }));
+        }
+        let inodes: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(inodes.windows(2).all(|w| w[0] == w[1]));
+    }
+
+    fn cache_tmp_has_files(tmp_dir: &Path) -> bool {
+        fs::read_dir(tmp_dir)
+            .map(|mut rd| rd.next().is_some())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn host_stage_path_confinement_rejects_traversal_cross_root_symlink_and_fifo() {
+        use std::ffi::CString;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cas_dir = tmp.path().join("cas");
+        let cache = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+        let mut roots = make_test_roots(tmp.path());
+        roots.canonical_ws_rel_dir = Some("crates/app".to_string());
+        roots.real_manifest_dir_mount = Some("/workspace/crates/app".to_string());
+        roots.real_out_dir_mount = Some("/workspace/target/out".to_string());
+        let cancel = AtomicBool::new(false);
+
+        let bc = make_bitcode(b"confined-bc");
+        let digest_bc = blake3::hash(&bc).to_hex().to_string();
+        let mut sample_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut sample_rlib, "cgu.rcgu.o/", &bc);
+        let sample_digest = blake3::hash(&sample_rlib).to_hex().to_string();
+
+        // 1. Reject `..` traversal above root.
+        let err_trav = stage_dtlto_inputs_with_cache(
+            &[format!("{CANONICAL_PREFIX}/deps/../../etc/passwd.rlib")],
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &tmp.path().join("dtlto_trav"),
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            false,
+            &roots,
+            &HashMap::new(),
+            &cache,
+            &cancel,
+        )
+        .expect_err(".. traversal must fail closed");
+        assert!(matches!(err_trav, UnpackRlibsError::Fallback(_)));
+
+        // 2. Reject cross-root symlink deps/trap.rlib -> ../emit/mutable.rlib.
+        fs::write(roots.job_dir.join("emit/mutable.rlib"), &sample_rlib).unwrap();
+        symlink("../emit/mutable.rlib", roots.job_dir.join("deps/trap.rlib")).unwrap();
+        let err_cross = stage_dtlto_inputs_with_cache(
+            &[format!("{CANONICAL_PREFIX}/deps/trap.rlib")],
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &tmp.path().join("dtlto_cross"),
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            false,
+            &roots,
+            &HashMap::new(),
+            &cache,
+            &cancel,
+        )
+        .expect_err("cross-root symlink must fail closed");
+        assert!(matches!(err_cross, UnpackRlibsError::Fallback(_)));
+
+        // 3. Reject symlink inside writable emit/ pointing outside emit/.
+        let outside = tmp.path().join("outside.rlib");
+        fs::write(&outside, &sample_rlib).unwrap();
+        symlink(&outside, roots.job_dir.join("emit/escape.rlib")).unwrap();
+        let err_write_sym = stage_dtlto_inputs_with_cache(
+            &[format!("{CANONICAL_PREFIX}/emit/escape.rlib")],
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &tmp.path().join("dtlto_write_sym"),
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            false,
+            &roots,
+            &HashMap::new(),
+            &cache,
+            &cancel,
+        )
+        .expect_err("symlink inside writable emit/ must fail closed");
+        assert!(matches!(err_write_sym, UnpackRlibsError::Fallback(_)));
+
+        // 4. Reject POSIX FIFO inside writable emit/ without hanging.
+        let fifo_path = roots.job_dir.join("emit/pipe.rlib");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo should succeed");
+        let err_fifo = stage_dtlto_inputs_with_cache(
+            &[format!("{CANONICAL_PREFIX}/emit/pipe.rlib")],
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &tmp.path().join("dtlto_fifo"),
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            false,
+            &roots,
+            &HashMap::new(),
+            &cache,
+            &cancel,
+        )
+        .expect_err("FIFO inside emit/ must fail closed without hanging");
+        assert!(matches!(err_fifo, UnpackRlibsError::Fallback(_)));
+
+        // 5. Normalize ws/<ws_rel>, real_manifest_dir_mount, and real_out_dir_mount to
+        //    canonical /__shardc__/src/... and /__shardc__/out/... manifest keys so
+        //    input_rlib_digests hits cleanly (even with bogus on-disk digest vs manifest key,
+        //    or verifying cache lookup uses the manifest digest).
+        fs::write(roots.job_dir.join("src/from_src.rlib"), &sample_rlib).unwrap();
+        fs::write(roots.job_dir.join("out/from_out.rlib"), &sample_rlib).unwrap();
+        let bogus_or_real_digests = HashMap::from([
+            (
+                format!("{CANONICAL_PREFIX}/src/from_src.rlib"),
+                sample_digest.clone(),
+            ),
+            (
+                format!("{CANONICAL_PREFIX}/out/from_out.rlib"),
+                sample_digest.clone(),
+            ),
+        ]);
+
+        let ws_resolved = resolve_sandbox_arg_to_host_file(
+            &format!("{CANONICAL_PREFIX}/ws/crates/app/from_src.rlib"),
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &roots,
+        )
+        .unwrap();
+        assert!(matches!(
+            ws_resolved,
+            ResolvedSandboxFile::ReadOnly { canonical_manifest_key: Some(ref k), .. }
+            if k == &format!("{CANONICAL_PREFIX}/src/from_src.rlib")
+        ));
+
+        let manifest_mount_resolved = resolve_sandbox_arg_to_host_file(
+            "/workspace/crates/app/from_src.rlib",
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &roots,
+        )
+        .unwrap();
+        assert!(matches!(
+            manifest_mount_resolved,
+            ResolvedSandboxFile::ReadOnly { canonical_manifest_key: Some(ref k), .. }
+            if k == &format!("{CANONICAL_PREFIX}/src/from_src.rlib")
+        ));
+
+        let out_mount_resolved = resolve_sandbox_arg_to_host_file(
+            "/workspace/target/out/from_out.rlib",
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &roots,
+        )
+        .unwrap();
+        assert!(matches!(
+            out_mount_resolved,
+            ResolvedSandboxFile::ReadOnly { canonical_manifest_key: Some(ref k), .. }
+            if k == &format!("{CANONICAL_PREFIX}/out/from_out.rlib")
+        ));
+
+        let norm_out = stage_dtlto_inputs_with_cache(
+            &[
+                format!("{CANONICAL_PREFIX}/ws/crates/app/from_src.rlib"),
+                "/workspace/crates/app/from_src.rlib".to_string(),
+                "/workspace/target/out/from_out.rlib".to_string(),
+            ],
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &tmp.path().join("dtlto_norm"),
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            false,
+            &roots,
+            &bogus_or_real_digests,
+            &cache,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(norm_out.cache_misses, 1);
+        assert_eq!(norm_out.cache_hits, 2);
+        assert_eq!(
+            norm_out.outcome.rewritten_args,
+            vec![
+                "--start-lib".to_string(),
+                format!("/__shardc__/dtlto/{digest_bc}.bc"),
+                "--end-lib".to_string(),
+                "--start-lib".to_string(),
+                format!("/__shardc__/dtlto/{digest_bc}_1.bc"),
+                "--end-lib".to_string(),
+                "--start-lib".to_string(),
+                format!("/__shardc__/dtlto/{digest_bc}_2.bc"),
+                "--end-lib".to_string(),
+            ]
+        );
+
+        // 6. Pre-set cancel = true fails immediately with UnpackRlibsError::Fallback.
+        let pre_cancel = AtomicBool::new(true);
+        let err_cancel = stage_dtlto_inputs_with_cache(
+            &[format!("{CANONICAL_PREFIX}/ws/crates/app/from_src.rlib")],
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &tmp.path().join("dtlto_cancel"),
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            false,
+            &roots,
+            &bogus_or_real_digests,
+            &cache,
+            &pre_cancel,
+        )
+        .expect_err("pre-cancelled staging must fail immediately");
+        assert!(matches!(err_cancel, UnpackRlibsError::Fallback(_)));
     }
 }
