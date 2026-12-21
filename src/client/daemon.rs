@@ -19,6 +19,7 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use uuid::Uuid;
 
 use crate::action_key::{compute_action_key, request_has_tree_bundles};
+use crate::binary_delta::{DeltaDecodeOptions, DeltaSource};
 use crate::cas::{
     ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES, CasBlobKey, CasError, CasKeyMode, CasStore, CasWriter,
     PinGuard, decode_inline_blob, decode_inline_blobs_bounded, decompress_chunk,
@@ -26,6 +27,7 @@ use crate::cas::{
 };
 use crate::client::build_script_cache::MAX_BUILD_SCRIPT_VARIANT_COMPRESSED_BYTES;
 use crate::client::cache::{
+    BinaryBaseLogicalKey, BinaryBaseStatCache, BinaryBaseStatEntry, BinaryFileIdentity,
     CRATE_TIME_MIN_SAMPLE_MS, CachedToolchainProbe, CrateTimeStore, DepFileInfo, FileHashCache,
     LearnedEnvStore, NativeTargetCpuResolution, ProbeCache, prune_expired_dag_files,
 };
@@ -540,6 +542,16 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BinaryDeltaCandidate {
+    pub emit_path: PathBuf,
+    pub logical_key: BinaryBaseLogicalKey,
+    /// True when the host may post-process/mutate the materialized binary (macOS Mach-O `codesign`),
+    /// instructing daemon to write back verified unsigned delta outputs into `local_cas`.
+    #[serde(default)]
+    pub may_mutate_on_materialize: bool,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum DaemonRequest {
     AcquireLocalPermit,
@@ -583,6 +595,8 @@ pub enum DaemonRequest {
         local_ac_enabled: bool,
         #[serde(default)]
         build_id: Option<String>,
+        #[serde(default)]
+        binary_delta_candidate: Option<BinaryDeltaCandidate>,
     },
     ExecuteShards {
         coordinator_url: String,
@@ -635,6 +649,9 @@ pub enum DaemonRequest {
     RecordCrateTime {
         key: String,
         duration_ms: u64,
+    },
+    RecordBinaryBase {
+        entry: BinaryBaseStatEntry,
     },
     GetLearnedEnv {
         key: String,
@@ -1044,6 +1061,7 @@ pub enum DaemonResponse {
         cas_enabled: bool,
     },
     CrateTimeRecorded,
+    BinaryBaseRecorded,
     LearnedEnv {
         keys: Vec<String>,
     },
@@ -4040,6 +4058,7 @@ struct DaemonState {
     cluster_host_snapshots: std::sync::Mutex<HashMap<String, ClusterHostSnapshot>>,
     cluster_status_in_flight: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
     crate_times: Arc<CrateTimeStore>,
+    binary_base_cache: Arc<BinaryBaseStatCache>,
     learned_env: Arc<LearnedEnvStore>,
     in_flight_uploads: InFlightUploadMap,
     upload_scheduler: Arc<UploadScheduler>,
@@ -6307,6 +6326,7 @@ pub async fn run_daemon_with_shutdown(
         cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
         cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
         crate_times: CrateTimeStore::open(config.client_crate_times_path()),
+        binary_base_cache: BinaryBaseStatCache::open(config.client_binary_base_stat_path()),
         learned_env: LearnedEnvStore::open(config.client_learned_env_path()),
         in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
         upload_scheduler: UploadScheduler::new(
@@ -6447,9 +6467,11 @@ pub async fn run_daemon_with_shutdown(
             _ = flush_tick.tick() => {
                 let ct = Arc::clone(&state.crate_times);
                 let le = Arc::clone(&state.learned_env);
+                let bb = Arc::clone(&state.binary_base_cache);
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = ct.flush_if_dirty();
                     let _ = le.flush_if_dirty();
+                    let _ = bb.flush_if_dirty();
                 })
                 .await;
             }
@@ -6494,9 +6516,11 @@ pub async fn run_daemon_with_shutdown(
 
     let ct = Arc::clone(&state.crate_times);
     let le = Arc::clone(&state.learned_env);
+    let bb = Arc::clone(&state.binary_base_cache);
     let _ = tokio::task::spawn_blocking(move || {
         let _ = ct.flush_if_dirty();
         let _ = le.flush_if_dirty();
+        let _ = bb.flush_if_dirty();
     })
     .await;
 
@@ -6753,6 +6777,7 @@ async fn handle_connection_with_guard(
             optimistic_execute,
             local_ac_enabled,
             build_id,
+            binary_delta_candidate,
         } => {
             let mut exec_req = match ExecuteRequest::decode(request.prost_bytes.as_slice()) {
                 Ok(r) => r,
@@ -6831,7 +6856,7 @@ async fn handle_connection_with_guard(
             let staging_target = effective_staging_dir
                 .as_deref()
                 .map(|dir| (dir, &staged_tracker));
-            let pipeline_fut = execute_remote_pipeline_with_options(
+            let pipeline_fut = execute_remote_pipeline_with_delta(
                 &state,
                 &coordinator_url,
                 exec_req,
@@ -6845,6 +6870,7 @@ async fn handle_connection_with_guard(
                 optimistic_execute,
                 local_ac_enabled,
                 build_id.as_deref(),
+                binary_delta_candidate.as_ref(),
             );
             tokio::pin!(pipeline_fut);
 
@@ -7460,6 +7486,11 @@ async fn handle_connection_with_guard(
                 .crate_times
                 .record_normalized(&key, duration_ms, state.local_speed_score);
             write_json_frame(&mut write_half, &DaemonResponse::CrateTimeRecorded).await?;
+        }
+
+        DaemonRequest::RecordBinaryBase { entry } => {
+            state.binary_base_cache.record(entry);
+            write_json_frame(&mut write_half, &DaemonResponse::BinaryBaseRecorded).await?;
         }
 
         DaemonRequest::GetLearnedEnv { key } => {
@@ -8818,9 +8849,11 @@ async fn handle_connection_with_guard(
             .await;
             let ct = Arc::clone(&state.crate_times);
             let le = Arc::clone(&state.learned_env);
+            let bb = Arc::clone(&state.binary_base_cache);
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = ct.flush_if_dirty();
                 let _ = le.flush_if_dirty();
+                let _ = bb.flush_if_dirty();
             })
             .await;
             let _ = write_json_frame(&mut write_half, &DaemonResponse::ShutdownAck).await;
@@ -11340,9 +11373,40 @@ async fn download_outputs_with_transport_retry(
     direct_fetch: Option<(&DirectCasPool, &DirectBlobHintMap)>,
     max_attempts: usize,
 ) -> Result<DownloadedActionOutputs, OutputDownloadError> {
+    let empty_skip = HashSet::new();
+    download_outputs_with_transport_retry_with_skip(
+        state,
+        coordinator_url,
+        cas_pool,
+        result,
+        preloaded,
+        omit_stub_eligible,
+        omit_exec_stubs,
+        staging_target,
+        direct_fetch,
+        max_attempts,
+        &empty_skip,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_outputs_with_transport_retry_with_skip(
+    state: &DaemonState,
+    coordinator_url: &str,
+    cas_pool: &mut Arc<CasChannelPool>,
+    result: &ActionResult,
+    preloaded: &HashMap<String, Vec<u8>>,
+    omit_stub_eligible: bool,
+    omit_exec_stubs: bool,
+    staging_target: Option<(&Path, &SharedStagedTracker)>,
+    direct_fetch: Option<(&DirectCasPool, &DirectBlobHintMap)>,
+    max_attempts: usize,
+    skip_digests: &HashSet<String>,
+) -> Result<DownloadedActionOutputs, OutputDownloadError> {
     let attempts = max_attempts.max(1);
     for attempt in 0..attempts {
-        match download_outputs_for_pipeline(
+        match download_outputs_for_pipeline_with_skip(
             cas_pool,
             result,
             preloaded.clone(),
@@ -11352,6 +11416,7 @@ async fn download_outputs_with_transport_retry(
             direct_fetch.map(|(p, h)| (p, h.clone())),
             state.preferred_download_zstd_level(coordinator_url),
             Some((state, coordinator_url)),
+            skip_digests,
         )
         .await
         {
@@ -11731,8 +11796,407 @@ async fn execute_remote_pipeline(
     .await
 }
 
+enum ResolvedDeltaBase {
+    LocalCas {
+        digest: String,
+        path: PathBuf,
+        _pin: PinGuard,
+    },
+    EmitFile {
+        digest: String,
+        path: PathBuf,
+        expected_identity: BinaryFileIdentity,
+    },
+}
+
+impl ResolvedDeltaBase {
+    fn digest(&self) -> &str {
+        match self {
+            Self::LocalCas { digest, .. } | Self::EmitFile { digest, .. } => digest,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        match self {
+            Self::LocalCas { path, .. } | Self::EmitFile { path, .. } => path,
+        }
+    }
+}
+
+fn resolve_delta_base_for_request(
+    state: &DaemonState,
+    req: &ExecuteRequest,
+    candidate: Option<&BinaryDeltaCandidate>,
+    has_staging_target: bool,
+) -> Option<ResolvedDeltaBase> {
+    if !has_staging_target
+        || req.omit_output_blobs
+        || !crate::action_key::request_is_linked_binary(req)
+    {
+        return None;
+    }
+    let cand = candidate?;
+    let entry = state
+        .binary_base_cache
+        .lookup(&cand.emit_path, Some(&cand.logical_key))?;
+
+    // Tier 1: prefer immutable local_cas held under a PinGuard across the RPC + decode.
+    if let Some(ref cas) = state.local_cas {
+        for exec_flag in [entry.is_executable, !entry.is_executable] {
+            if let Ok((pin, size)) = cas.pin_with_size(
+                &CasBlobKey::new(&entry.digest, exec_flag),
+                CLIENT_CAS_PIN_GRACE,
+            ) && size == entry.size_bytes
+                && let Ok(path) = pin.path()
+            {
+                return Some(ResolvedDeltaBase::LocalCas {
+                    digest: entry.digest,
+                    path,
+                    _pin: pin,
+                });
+            }
+        }
+    }
+
+    // Tier 2: unmutated on-disk emit file fallback (verified via symlink-free lstat).
+    if !entry.mutated_by_postprocess
+        && let Ok(Some(id)) = BinaryFileIdentity::from_path_no_follow(&entry.emit_path)
+        && id == entry.identity
+    {
+        return Some(ResolvedDeltaBase::EmitFile {
+            digest: entry.digest,
+            path: entry.emit_path,
+            expected_identity: entry.identity,
+        });
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_binary_delta_to_staged(
+    state: &DaemonState,
+    http_client: &reqwest::Client,
+    bd: &mut crate::proto::BinaryDeltaDelivery,
+    base: ResolvedDeltaBase,
+    target_size: u64,
+    target_is_exec: bool,
+    output_staging_dir: &Path,
+    tracker: &SharedStagedTracker,
+    may_mutate_on_materialize: bool,
+) -> anyhow::Result<(Option<PinGuard>, PathBuf, u64)> {
+    enum StagedDeltaPayload {
+        Inline(Vec<u8>),
+        File(tempfile::TempPath),
+    }
+
+    let delta_payload = match bd.payload.take() {
+        Some(crate::proto::binary_delta_delivery::Payload::InlineBytes(bytes)) => {
+            anyhow::ensure!(
+                !bytes.is_empty()
+                    && bytes.len() <= crate::proto::MAX_INLINE_DELTA_BYTES
+                    && bytes.len() as u64 == bd.delta_size,
+                "inline delta size mismatch: expected {}, got {}",
+                bd.delta_size,
+                bytes.len()
+            );
+            let actual_digest = blake3::hash(&bytes).to_hex();
+            anyhow::ensure!(
+                actual_digest.as_str() == bd.delta_digest,
+                "inline delta BLAKE3 mismatch: expected {}, got {actual_digest}",
+                bd.delta_digest
+            );
+            StagedDeltaPayload::Inline(bytes)
+        }
+        Some(crate::proto::binary_delta_delivery::Payload::PresignedGetUrl(url)) => {
+            let parsed_url = validate_presigned_download_url(&url)?;
+            let mut resp = http_client
+                .get(parsed_url)
+                .send()
+                .await
+                .map_err(|e| e.without_url())
+                .context("binary delta presigned HTTP GET request failed")?;
+            anyhow::ensure!(
+                resp.status().is_success(),
+                "binary delta presigned HTTP GET returned status {}",
+                resp.status()
+            );
+            tokio::fs::create_dir_all(&state.staging_dir)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to create client staging directory {}",
+                        state.staging_dir.display()
+                    )
+                })?;
+            let (std_file, tmp_delta_path) = tempfile::Builder::new()
+                .prefix(&format!("{STAGING_FILE_PREFIX}{}-", std::process::id()))
+                .tempfile_in(&state.staging_dir)
+                .context("failed to create temp file for binary delta payload")?
+                .into_parts();
+            let mut hasher = blake3::Hasher::new();
+            let mut written: u64 = 0;
+            {
+                let mut async_file = tokio::fs::File::from_std(std_file);
+                while let Some(chunk) = resp
+                    .chunk()
+                    .await
+                    .map_err(|e| e.without_url())
+                    .context("binary delta presigned HTTP body read failed")?
+                {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let next_written = written
+                        .checked_add(chunk.len() as u64)
+                        .ok_or_else(|| anyhow::anyhow!("binary delta download size overflow"))?;
+                    anyhow::ensure!(
+                        next_written <= bd.delta_size
+                            && next_written <= crate::proto::MAX_DELTA_PAYLOAD_BYTES,
+                        "binary delta payload exceeded expected size ({next_written} > {})",
+                        bd.delta_size
+                    );
+                    async_file.write_all(&chunk).await?;
+                    hasher.update(&chunk);
+                    written = next_written;
+                }
+                async_file.flush().await?;
+            }
+            anyhow::ensure!(
+                written == bd.delta_size,
+                "binary delta payload size mismatch: expected {}, got {written}",
+                bd.delta_size
+            );
+            let actual_digest = hasher.finalize().to_hex();
+            anyhow::ensure!(
+                actual_digest.as_str() == bd.delta_digest,
+                "binary delta payload BLAKE3 mismatch: expected {}, got {actual_digest}",
+                bd.delta_digest
+            );
+            StagedDeltaPayload::File(tmp_delta_path)
+        }
+        None | Some(crate::proto::binary_delta_delivery::Payload::TransientUploaded(_)) => {
+            anyhow::bail!("unsupported_delta_payload");
+        }
+    };
+
+    let use_local_cas_writeback = may_mutate_on_materialize
+        && state
+            .local_cas
+            .as_ref()
+            .is_some_and(|cas| target_size <= cas.max_bytes());
+    let cas_opt = if use_local_cas_writeback {
+        state.local_cas.clone()
+    } else {
+        None
+    };
+    let tracker_c = tracker.clone();
+    let output_staging_dir_c = output_staging_dir.to_path_buf();
+    let base_digest_owned = base.digest().to_string();
+    let target_digest_owned = bd.target_digest.clone();
+
+    tokio::task::spawn_blocking(move || -> anyhow::Result<(Option<PinGuard>, PathBuf, u64)> {
+        struct UnlinkOnDrop {
+            path: Option<PathBuf>,
+        }
+        impl Drop for UnlinkOnDrop {
+            fn drop(&mut self) {
+                if let Some(p) = self.path.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+
+        enum DecodeOutTarget {
+            CasWriteback {
+                cas: Arc<CasStore>,
+                tmp_path: tempfile::TempPath,
+            },
+            DirectStaging {
+                staging_path: PathBuf,
+                unlink_guard: UnlinkOnDrop,
+            },
+        }
+
+        let out_target = if let Some(cas) = cas_opt {
+            std::fs::create_dir_all(cas.temp_dir()).with_context(|| {
+                format!(
+                    "failed to create local CAS temp dir {}",
+                    cas.temp_dir().display()
+                )
+            })?;
+            let tmp_path = tempfile::NamedTempFile::new_in(cas.temp_dir())
+                .context("failed to create local CAS delta decode temp file")?
+                .into_temp_path();
+            DecodeOutTarget::CasWriteback { cas, tmp_path }
+        } else {
+            std::fs::create_dir_all(&output_staging_dir_c).with_context(|| {
+                format!(
+                    "failed to create client staging directory {}",
+                    output_staging_dir_c.display()
+                )
+            })?;
+            let staging_path = output_staging_dir_c.join(format!(
+                "{STAGING_FILE_PREFIX}{}-{}",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            let tmp_handle = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staging_path)
+                .with_context(|| {
+                    format!(
+                        "failed to create delta staging file {}",
+                        staging_path.display()
+                    )
+                })?;
+            drop(tmp_handle);
+            let unlink_guard = UnlinkOnDrop {
+                path: Some(staging_path.clone()),
+            };
+            DecodeOutTarget::DirectStaging {
+                staging_path,
+                unlink_guard,
+            }
+        };
+
+        let base_file = {
+            #[cfg(not(unix))]
+            {
+                let sym_meta = std::fs::symlink_metadata(base.path()).with_context(|| {
+                    format!("failed to stat delta base {}", base.path().display())
+                })?;
+                anyhow::ensure!(
+                    !sym_meta.file_type().is_symlink(),
+                    "delta base {} is a symlink",
+                    base.path().display()
+                );
+            }
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            let file = opts.open(base.path()).with_context(|| {
+                format!("failed to open delta base {}", base.path().display())
+            })?;
+            let meta = file.metadata().with_context(|| {
+                format!("failed to stat delta base {}", base.path().display())
+            })?;
+            anyhow::ensure!(
+                meta.is_file(),
+                "delta base {} is not a regular file",
+                base.path().display()
+            );
+            file
+        };
+
+        if let ResolvedDeltaBase::EmitFile {
+            expected_identity, ..
+        } = &base
+        {
+            let actual_identity = BinaryFileIdentity::from_file(&base_file)
+                .with_context(|| format!("failed to fstat delta base {}", base.path().display()))?;
+            if actual_identity.as_ref() != Some(expected_identity) {
+                anyhow::bail!("base_file_mutated");
+            }
+        }
+
+        let decode_out_path: &Path = match &out_target {
+            DecodeOutTarget::CasWriteback { tmp_path, .. } => tmp_path.as_ref(),
+            DecodeOutTarget::DirectStaging { staging_path, .. } => staging_path.as_path(),
+        };
+        let delta_source = match &delta_payload {
+            StagedDeltaPayload::Inline(bytes) => DeltaSource::Bytes(bytes.as_slice()),
+            StagedDeltaPayload::File(tmp_path) => DeltaSource::File(tmp_path.as_ref()),
+        };
+
+        let apply_started = Instant::now();
+        crate::binary_delta::decode_delta_from_file(
+            &base_file,
+            &base_digest_owned,
+            &target_digest_owned,
+            target_size,
+            delta_source,
+            &DeltaDecodeOptions::default(),
+            decode_out_path,
+        )
+        .context("binary delta decode failed")?;
+        let delta_apply_ms = apply_started.elapsed().as_millis() as u64;
+
+        drop(base_file);
+        drop(base);
+        drop(delta_payload);
+
+        match out_target {
+            DecodeOutTarget::CasWriteback { cas, tmp_path } => {
+                let (pin, cas_path, ingested_size) = cas.put_verified_file_and_pin(
+                    &target_digest_owned,
+                    target_is_exec,
+                    tmp_path.as_ref(),
+                    CLIENT_CAS_PIN_GRACE,
+                )?;
+                anyhow::ensure!(
+                    ingested_size == target_size,
+                    "local CAS ingested size mismatch: expected {target_size}, got {ingested_size}"
+                );
+                drop(tmp_path);
+                Ok((Some(pin), cas_path, delta_apply_ms))
+            }
+            DecodeOutTarget::DirectStaging {
+                staging_path,
+                mut unlink_guard,
+            } => {
+                if !tracker_c.record(staging_path.clone()) {
+                    anyhow::bail!("staging guard already closed");
+                }
+                unlink_guard.path = None;
+                Ok((None, staging_path, delta_apply_ms))
+            }
+        }
+    })
+    .await
+    .context("binary delta decode task failed")?
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn execute_remote_pipeline_with_options(
+    state: &DaemonState,
+    coordinator_url: &str,
+    req: ExecuteRequest,
+    action_key: &str,
+    input_blob_paths: &HashMap<String, PathBuf>,
+    tree_bundle_specs: &HashMap<String, TreeBundleSpec>,
+    stub_input_paths: &HashMap<String, PathBuf>,
+    local_claim: Option<LocalSlotClaim>,
+    event_tx: Option<mpsc::Sender<ExecuteRemoteStreamEvent>>,
+    staging_target: Option<(&Path, &SharedStagedTracker)>,
+    optimistic_execute: bool,
+    local_ac_enabled: bool,
+    build_id: Option<&str>,
+) -> RemotePipelineOutcome {
+    execute_remote_pipeline_with_delta(
+        state,
+        coordinator_url,
+        req,
+        action_key,
+        input_blob_paths,
+        tree_bundle_specs,
+        stub_input_paths,
+        local_claim,
+        event_tx,
+        staging_target,
+        optimistic_execute,
+        local_ac_enabled,
+        build_id,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_remote_pipeline_with_delta(
     state: &DaemonState,
     coordinator_url: &str,
     mut req: ExecuteRequest,
@@ -11746,6 +12210,7 @@ async fn execute_remote_pipeline_with_options(
     optimistic_execute: bool,
     local_ac_enabled: bool,
     build_id: Option<&str>,
+    binary_delta_candidate: Option<&BinaryDeltaCandidate>,
 ) -> RemotePipelineOutcome {
     let mut stats = RemoteTraceStats::default();
     let has_tree_bundles = request_has_tree_bundles(&req);
@@ -12506,6 +12971,15 @@ async fn execute_remote_pipeline_with_options(
 
     // Step 4: Streaming Execute with independent 1-shot pre-accept stale-channel reconnect
     // (on direct 1-RTT path) and 1-shot MissingBlobsEvent upload-and-retry.
+    let mut resolved_base = resolve_delta_base_for_request(
+        state,
+        &req,
+        binary_delta_candidate,
+        staging_target.is_some(),
+    );
+    if let Some(ref base) = resolved_base {
+        req.delta_base_digest = base.digest().to_string();
+    }
     let mut transport_reconnects = 0usize;
     let mut missing_blobs_retries = 0usize;
     'exec_attempt: loop {
@@ -12941,7 +13415,148 @@ async fn execute_remote_pipeline_with_options(
                         let omit_exec_stubs =
                             req.omit_output_blobs && cas_retained && is_linked_binary;
                         let dl_started = Instant::now();
-                        let dl_res = download_outputs_with_transport_retry(
+                        let mut skip_digests: HashSet<String> = HashSet::new();
+                        let mut pre_satisfied_delta: Option<(String, PathBuf, Option<PinGuard>)> =
+                            None;
+                        if let Some(mut bd) = ev.binary_delta
+                            && !is_ac_hit
+                            && result.exit_code == 0
+                            && !req.omit_output_blobs
+                            && let Some((output_staging_dir, tracker)) = staging_target
+                            && let Some(base) = resolved_base.take()
+                        {
+                            let mut target_info: Option<(u64, bool)> = None;
+                            let mut target_size_mismatch = false;
+                            for o in &result.outputs {
+                                if o.digest == bd.target_digest {
+                                    match &mut target_info {
+                                        Some((sz, exec)) => {
+                                            if *sz != o.size_bytes {
+                                                target_size_mismatch = true;
+                                                break;
+                                            }
+                                            *exec |= o.is_executable;
+                                        }
+                                        None => {
+                                            target_info = Some((o.size_bytes, o.is_executable));
+                                        }
+                                    }
+                                }
+                            }
+
+                            let validation_err: Option<String> = if bd.base_digest != base.digest()
+                            {
+                                Some(format!(
+                                    "delta base_digest mismatch: expected {}, got {}",
+                                    base.digest(),
+                                    bd.base_digest
+                                ))
+                            } else if CasStore::validate_digest(&bd.target_digest).is_err()
+                                || CasStore::validate_digest(&bd.base_digest).is_err()
+                                || CasStore::validate_digest(&bd.delta_digest).is_err()
+                            {
+                                Some("invalid digest in BinaryDeltaDelivery".to_string())
+                            } else if bd.delta_size == 0
+                                || bd.delta_size > crate::proto::MAX_DELTA_PAYLOAD_BYTES
+                            {
+                                Some(format!("delta_size {} out of bounds", bd.delta_size))
+                            } else if target_size_mismatch || target_info.is_none() {
+                                Some(
+                                    "target output missing or size mismatch in ActionResult"
+                                        .to_string(),
+                                )
+                            } else {
+                                None
+                            };
+
+                            if let Some(reason) = validation_err {
+                                tracing::warn!(
+                                    target_digest = %bd.target_digest,
+                                    error = %reason,
+                                    "binary delta metadata validation failed; falling back to full download"
+                                );
+                                stats.delta_fallback_reason =
+                                    Some(crate::telemetry::scrub_secrets_and_paths(
+                                        &reason,
+                                        &[],
+                                        crate::telemetry::MAX_REASON_STR_BYTES,
+                                    ));
+                            } else if let Some((target_size, target_is_exec)) = target_info {
+                                let mut pass1_hit = None;
+                                if let Some(ref cas) = state.local_cas {
+                                    match try_pin_local_cas_blob_or_copy_exec(
+                                        cas,
+                                        &bd.target_digest,
+                                        target_size,
+                                        target_is_exec,
+                                    )
+                                    .await
+                                    {
+                                        Ok(Some((pin, path))) => {
+                                            pass1_hit = Some((pin, path));
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                digest = %bd.target_digest,
+                                                error = ?err,
+                                                "local CAS Pass-1 check failed before binary delta apply; attempting delta apply"
+                                            );
+                                        }
+                                    }
+                                }
+
+                                if let Some((pin, path)) = pass1_hit {
+                                    skip_digests.insert(bd.target_digest.clone());
+                                    pre_satisfied_delta =
+                                        Some((bd.target_digest, path, Some(pin)));
+                                } else {
+                                    let may_mutate = binary_delta_candidate
+                                        .is_some_and(|c| c.may_mutate_on_materialize);
+                                    let target_digest = bd.target_digest.clone();
+                                    let delta_size = bd.delta_size;
+                                    let encode_ms = bd.encode_ms;
+                                    match apply_binary_delta_to_staged(
+                                        state,
+                                        &cas_pool.http_client,
+                                        &mut bd,
+                                        base,
+                                        target_size,
+                                        target_is_exec,
+                                        output_staging_dir,
+                                        tracker,
+                                        may_mutate,
+                                    )
+                                    .await
+                                    {
+                                        Ok((pin_opt, out_path, delta_apply_ms)) => {
+                                            stats.delta_applied = true;
+                                            stats.delta_bytes = delta_size;
+                                            stats.delta_encode_ms = encode_ms;
+                                            stats.delta_apply_ms = delta_apply_ms;
+                                            skip_digests.insert(target_digest.clone());
+                                            pre_satisfied_delta =
+                                                Some((target_digest, out_path, pin_opt));
+                                        }
+                                        Err(err) => {
+                                            let reason = format!("{err:#}");
+                                            tracing::warn!(
+                                                digest = %target_digest,
+                                                error = %reason,
+                                                "binary delta apply failed; falling back to full download"
+                                            );
+                                            stats.delta_fallback_reason =
+                                                Some(crate::telemetry::scrub_secrets_and_paths(
+                                                    &reason,
+                                                    &[],
+                                                    crate::telemetry::MAX_REASON_STR_BYTES,
+                                                ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let dl_res = download_outputs_with_transport_retry_with_skip(
                             state,
                             coordinator_url,
                             &mut cas_pool,
@@ -12952,13 +13567,21 @@ async fn execute_remote_pipeline_with_options(
                             staging_target,
                             direct_fetch.as_ref().map(|(p, h)| (*p, h)),
                             DOWNLOAD_TRANSPORT_RETRY_ATTEMPTS,
+                            &skip_digests,
                         )
                         .await;
                         stats.download_ms = stats
                             .download_ms
                             .saturating_add(dl_started.elapsed().as_millis() as u64);
                         match dl_res {
-                            Ok(dl) => {
+                            Ok(mut dl) => {
+                                if let Some((digest, path, pin_opt)) = pre_satisfied_delta {
+                                    dl.staged_output_files.insert(digest.clone(), path);
+                                    if let Some(pin) = pin_opt {
+                                        dl.cas_pinned_digests.insert(digest);
+                                        dl.cas_pin_guards.push(pin);
+                                    }
+                                }
                                 maybe_store_local_ac_entry(
                                     state,
                                     coordinator_url,
@@ -12970,7 +13593,13 @@ async fn execute_remote_pipeline_with_options(
                                 )
                                 .await;
                                 stats.from_action_cache = is_ac_hit;
-                                stats.bytes_downloaded = dl.bytes_downloaded;
+                                stats.bytes_downloaded = dl.bytes_downloaded.saturating_add(
+                                    if stats.delta_applied {
+                                        stats.delta_bytes
+                                    } else {
+                                        0
+                                    },
+                                );
                                 stats.thin_target_bytes_avoided = dl.thin_target_bytes_avoided;
                                 stats.output_files = result.outputs.len() as u32;
                                 stats.orig_compile_ms = if result.orig_compile_ms > 0 {
@@ -15649,7 +16278,7 @@ struct DownloadedActionOutputs {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn download_outputs_for_pipeline(
+async fn download_outputs_for_pipeline_with_skip(
     cas_pool: &CasChannelPool,
     result: &ActionResult,
     preloaded: HashMap<String, Vec<u8>>,
@@ -15659,9 +16288,10 @@ async fn download_outputs_for_pipeline(
     direct_fetch: Option<(&DirectCasPool, DirectBlobHintMap)>,
     preferred_zstd_level: u32,
     local_cas_ctx: Option<(&DaemonState, &str)>,
+    skip_digests: &HashSet<String>,
 ) -> Result<DownloadedActionOutputs, OutputDownloadError> {
     if let Some((staging_dir, tracker)) = staging_target {
-        download_action_outputs_staged(
+        download_action_outputs_staged_with_skip(
             cas_pool,
             result,
             preloaded,
@@ -15672,6 +16302,7 @@ async fn download_outputs_for_pipeline(
             direct_fetch,
             preferred_zstd_level,
             local_cas_ctx,
+            skip_digests,
         )
         .await
     } else {
@@ -15698,7 +16329,38 @@ async fn download_outputs_for_pipeline(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 async fn download_action_outputs_staged(
+    cas_pool: &CasChannelPool,
+    result: &ActionResult,
+    preloaded: HashMap<String, Vec<u8>>,
+    omit_stub_eligible: bool,
+    omit_exec_stubs: bool,
+    staging_dir: &Path,
+    tracker: &SharedStagedTracker,
+    direct_fetch: Option<(&DirectCasPool, DirectBlobHintMap)>,
+    preferred_zstd_level: u32,
+    local_cas_ctx: Option<(&DaemonState, &str)>,
+) -> Result<DownloadedActionOutputs, OutputDownloadError> {
+    let empty_skip = HashSet::new();
+    download_action_outputs_staged_with_skip(
+        cas_pool,
+        result,
+        preloaded,
+        omit_stub_eligible,
+        omit_exec_stubs,
+        staging_dir,
+        tracker,
+        direct_fetch,
+        preferred_zstd_level,
+        local_cas_ctx,
+        &empty_skip,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_action_outputs_staged_with_skip(
     cas_pool: &CasChannelPool,
     result: &ActionResult,
     mut preloaded: HashMap<String, Vec<u8>>,
@@ -15709,6 +16371,7 @@ async fn download_action_outputs_staged(
     direct_fetch: Option<(&DirectCasPool, DirectBlobHintMap)>,
     preferred_zstd_level: u32,
     local_cas_ctx: Option<(&DaemonState, &str)>,
+    skip_digests: &HashSet<String>,
 ) -> Result<DownloadedActionOutputs, OutputDownloadError> {
     let mut expected_sizes: HashMap<String, u64> = HashMap::with_capacity(result.outputs.len());
     let mut digest_is_exec: HashMap<String, bool> = HashMap::with_capacity(result.outputs.len());
@@ -15716,6 +16379,9 @@ async fn download_action_outputs_staged(
     let mut skipped_digests: HashSet<&str> = HashSet::new();
     let mut thin_target_bytes_avoided: u64 = 0;
     for output in &result.outputs {
+        if skip_digests.contains(&output.digest) {
+            continue;
+        }
         if should_omit_action_output(output, omit_stub_eligible, omit_exec_stubs) {
             if skipped_digests.insert(output.digest.as_str()) {
                 thin_target_bytes_avoided =
@@ -17294,6 +17960,35 @@ impl DaemonClient {
         on_event: Option<mpsc::Sender<ExecuteRemoteStreamEvent>>,
         output_staging_dir: Option<&Path>,
     ) -> anyhow::Result<RemoteDaemonOutcome> {
+        self.execute_remote_streaming_with_delta(
+            coordinator_url,
+            req,
+            input_blob_paths,
+            tree_bundle_specs,
+            stub_input_paths,
+            colocated_worker,
+            crate_time_key,
+            on_event,
+            output_staging_dir,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_remote_streaming_with_delta(
+        &self,
+        coordinator_url: &str,
+        req: &ExecuteRequest,
+        input_blob_paths: &HashMap<String, PathBuf>,
+        tree_bundle_specs: &HashMap<String, TreeBundleSpec>,
+        stub_input_paths: &HashMap<String, PathBuf>,
+        colocated_worker: bool,
+        crate_time_key: Option<&str>,
+        on_event: Option<mpsc::Sender<ExecuteRemoteStreamEvent>>,
+        output_staging_dir: Option<&Path>,
+        binary_delta_candidate: Option<&BinaryDeltaCandidate>,
+    ) -> anyhow::Result<RemoteDaemonOutcome> {
         let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -17318,6 +18013,7 @@ impl DaemonClient {
                 optimistic_execute: self.optimistic_execute,
                 local_ac_enabled: self.local_ac_enabled,
                 build_id: self.build_id.clone(),
+                binary_delta_candidate: binary_delta_candidate.cloned(),
             },
         )
         .await?;
@@ -18061,6 +18757,29 @@ impl DaemonClient {
         .await?;
         match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
             DaemonResponse::CrateTimeRecorded => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn record_binary_base(&self, entry: &BinaryBaseStatEntry) -> anyhow::Result<()> {
+        let mut stream = IpcStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::RecordBinaryBase {
+                entry: entry.clone(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::BinaryBaseRecorded => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -19999,6 +20718,9 @@ esac
             cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
             cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
+            binary_base_cache: BinaryBaseStatCache::open(
+                dir.path().join("binary_base_stat_v1.json"),
+            ),
             learned_env: LearnedEnvStore::open(dir.path().join("learned_env.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_scheduler: UploadScheduler::new(
@@ -20134,6 +20856,9 @@ esac
             cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
             cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
+            binary_base_cache: BinaryBaseStatCache::open(
+                dir.path().join("binary_base_stat_v1.json"),
+            ),
             learned_env: LearnedEnvStore::open(dir.path().join("learned_env.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_scheduler: UploadScheduler::new(
@@ -20343,6 +21068,9 @@ esac
             cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
             cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
+            binary_base_cache: BinaryBaseStatCache::open(
+                dir.path().join("binary_base_stat_v1.json"),
+            ),
             learned_env: LearnedEnvStore::open(dir.path().join("learned_env.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_scheduler: UploadScheduler::new(
@@ -21507,6 +22235,7 @@ esac
             cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
             cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.join("crate_times.json")),
+            binary_base_cache: BinaryBaseStatCache::open(dir.join("binary_base_stat_v1.json")),
             learned_env: LearnedEnvStore::open(dir.join("learned_env.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_scheduler: UploadScheduler::new(
@@ -44262,6 +44991,9 @@ esac
             cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
             cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
+            binary_base_cache: BinaryBaseStatCache::open(
+                dir.path().join("binary_base_stat_v1.json"),
+            ),
             learned_env: LearnedEnvStore::open(dir.path().join("learned_env.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_scheduler: UploadScheduler::new(
@@ -44570,6 +45302,9 @@ esac
                 cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
                 cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
                 crate_times: CrateTimeStore::open(sub_dir.join("crate_times.json")),
+                binary_base_cache: BinaryBaseStatCache::open(
+                    sub_dir.join("binary_base_stat_v1.json"),
+                ),
                 learned_env: LearnedEnvStore::open(sub_dir.join("learned_env.json")),
                 in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 upload_scheduler: UploadScheduler::new(1, 1, 1),
@@ -44978,6 +45713,9 @@ esac
                 cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
                 cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
                 crate_times: CrateTimeStore::open(sub_dir.join("crate_times.json")),
+                binary_base_cache: BinaryBaseStatCache::open(
+                    sub_dir.join("binary_base_stat_v1.json"),
+                ),
                 learned_env: LearnedEnvStore::open(sub_dir.join("learned_env.json")),
                 in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 upload_scheduler: UploadScheduler::new(2, 2, 2),
@@ -45593,6 +46331,9 @@ esac
                 cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
                 cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
                 crate_times: CrateTimeStore::open(sub_dir.join("crate_times.json")),
+                binary_base_cache: BinaryBaseStatCache::open(
+                    sub_dir.join("binary_base_stat_v1.json"),
+                ),
                 learned_env: LearnedEnvStore::open(sub_dir.join("learned_env.json")),
                 in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 upload_scheduler: UploadScheduler::new(2, 2, 2),
@@ -46686,6 +47427,1332 @@ esac
         let _ = state;
 
         uds_task.abort();
+    }
+
+    struct BinaryDeltaMockState {
+        recorded_base_digests: std::sync::Mutex<Vec<String>>,
+        next_response: std::sync::Mutex<
+            VecDeque<(ActionResult, Option<crate::proto::BinaryDeltaDelivery>)>,
+        >,
+        pre_complete_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        cas_blobs: std::sync::Mutex<HashMap<String, Vec<u8>>>,
+        download_blob_calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl BinaryDeltaMockState {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                recorded_base_digests: std::sync::Mutex::new(Vec::new()),
+                next_response: std::sync::Mutex::new(VecDeque::new()),
+                pre_complete_hook: std::sync::Mutex::new(None),
+                cas_blobs: std::sync::Mutex::new(HashMap::new()),
+                download_blob_calls: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct BinaryDeltaMockCoord {
+        shared: Arc<BinaryDeltaMockState>,
+    }
+
+    #[tonic::async_trait]
+    impl crate::proto::execution_service_server::ExecutionService for BinaryDeltaMockCoord {
+        async fn get_cluster_status(
+            &self,
+            _request: tonic::Request<GetClusterStatusRequest>,
+        ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+            Ok(tonic::Response::new(ClusterStatus::default()))
+        }
+
+        async fn get_action_result(
+            &self,
+            _request: tonic::Request<GetActionResultRequest>,
+        ) -> Result<tonic::Response<crate::proto::GetActionResultResponse>, tonic::Status> {
+            Ok(tonic::Response::new(crate::proto::GetActionResultResponse {
+                hit: false,
+                result: None,
+                inline_blobs: Vec::new(),
+                matched_action_key: None,
+            }))
+        }
+
+        async fn prepare_action(
+            &self,
+            _request: tonic::Request<crate::proto::PrepareActionRequest>,
+        ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+        }
+
+        async fn verify_and_pin_outputs(
+            &self,
+            _request: tonic::Request<crate::proto::VerifyAndPinOutputsRequest>,
+        ) -> Result<tonic::Response<crate::proto::VerifyAndPinOutputsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(
+                "VerifyAndPinOutputs not implemented",
+            ))
+        }
+
+        async fn get_c_object_result(
+            &self,
+            _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+        ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("GetCObjectResult not implemented"))
+        }
+
+        async fn put_c_object_result(
+            &self,
+            _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+        ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("PutCObjectResult not implemented"))
+        }
+
+        async fn execute_c(
+            &self,
+            _request: tonic::Request<crate::proto::ExecuteCRequest>,
+        ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("ExecuteC not implemented"))
+        }
+
+        type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
+            Result<crate::proto::ExecuteEvent, tonic::Status>,
+        >;
+
+        async fn execute(
+            &self,
+            request: tonic::Request<ExecuteRequest>,
+        ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+            let req = request.into_inner();
+            self.shared
+                .recorded_base_digests
+                .lock()
+                .unwrap()
+                .push(req.delta_base_digest);
+            if let Some(hook) = self.shared.pre_complete_hook.lock().unwrap().take() {
+                hook();
+            }
+            let (result, binary_delta) = self
+                .shared
+                .next_response
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("BinaryDeltaMockCoord missing queued response");
+            let (tx, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Ok(crate::proto::ExecuteEvent {
+                        event: Some(execute_event::Event::AcceptedJobId("job-bd-1".to_string())),
+                        inline_blobs: Vec::new(),
+                        slow_spillover: false,
+                        remote_duration_ms: 0,
+                        is_sharded: false,
+                        was_sharded: false,
+                        executed_speed_score: 0.0,
+                        direct_blob_hints: Vec::new(),
+                        matched_action_key: None,
+                        dtlto_telemetry: None,
+                        binary_delta: None,
+                    }))
+                    .await;
+                let _ = tx
+                    .send(Ok(crate::proto::ExecuteEvent {
+                        event: Some(execute_event::Event::Completed(result)),
+                        inline_blobs: Vec::new(),
+                        slow_spillover: false,
+                        remote_duration_ms: 25,
+                        is_sharded: false,
+                        was_sharded: false,
+                        executed_speed_score: 1.0,
+                        direct_blob_hints: Vec::new(),
+                        matched_action_key: None,
+                        dtlto_telemetry: None,
+                        binary_delta,
+                    }))
+                    .await;
+            });
+            Ok(tonic::Response::new(ReceiverStream::new(rx)))
+        }
+
+        type ExecuteShardsStream = tokio_stream::wrappers::ReceiverStream<
+            Result<crate::proto::ExecuteShardsEvent, tonic::Status>,
+        >;
+
+        async fn execute_shards(
+            &self,
+            _request: tonic::Request<crate::proto::ExecuteShardsRequest>,
+        ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("mock"))
+        }
+    }
+
+    #[tonic::async_trait]
+    impl crate::proto::cas_service_server::CasService for BinaryDeltaMockCoord {
+        async fn find_missing_blobs(
+            &self,
+            _request: tonic::Request<FindMissingBlobsRequest>,
+        ) -> Result<tonic::Response<crate::proto::FindMissingBlobsResponse>, tonic::Status> {
+            Ok(tonic::Response::new(
+                crate::proto::FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                },
+            ))
+        }
+
+        async fn upload_blob(
+            &self,
+            _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+        ) -> Result<tonic::Response<crate::proto::UploadBlobResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+            Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+        >;
+
+        async fn upload_blob_live(
+            &self,
+            _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+        ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        type DownloadBlobStream = tokio_stream::wrappers::ReceiverStream<
+            Result<crate::proto::BlobChunk, tonic::Status>,
+        >;
+
+        async fn download_blob(
+            &self,
+            request: tonic::Request<DownloadBlobRequest>,
+        ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+            let digest = request.into_inner().digest;
+            self.shared
+                .download_blob_calls
+                .lock()
+                .unwrap()
+                .push(digest.clone());
+            let bytes = self
+                .shared
+                .cas_blobs
+                .lock()
+                .unwrap()
+                .get(&digest)
+                .cloned();
+            let Some(bytes) = bytes else {
+                return Err(tonic::Status::not_found(digest));
+            };
+            let chunks = encode_blob_chunks(&digest, &bytes)
+                .map_err(|e| tonic::Status::internal(e.to_string()))?;
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                for c in chunks {
+                    let _ = tx.send(Ok(c)).await;
+                }
+            });
+            Ok(tonic::Response::new(ReceiverStream::new(rx)))
+        }
+
+        async fn batch_upload_blobs(
+            &self,
+            _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+        ) -> Result<tonic::Response<crate::proto::BatchUploadBlobsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+            Result<crate::proto::BatchDownloadBlobEvent, tonic::Status>,
+        >;
+
+        async fn batch_download_blobs(
+            &self,
+            _request: tonic::Request<crate::proto::BatchDownloadBlobsRequest>,
+        ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn renew_session_lease(
+            &self,
+            _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+        ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn release_session_lease(
+            &self,
+            _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+        ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn get_presigned_download_urls(
+            &self,
+            _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+        ) -> Result<tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn request_presigned_upload_urls(
+            &self,
+            _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+        ) -> Result<
+            tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn confirm_presigned_uploads(
+            &self,
+            _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+        ) -> Result<tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+    }
+
+    async fn spawn_binary_delta_mock_coord(
+        shared: Arc<BinaryDeltaMockState>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use crate::proto::cas_service_server::CasServiceServer;
+        use crate::proto::execution_service_server::ExecutionServiceServer;
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let svc = BinaryDeltaMockCoord { shared };
+        let handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(ExecutionServiceServer::new(svc.clone()))
+                .add_service(CasServiceServer::new(svc))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    async fn spawn_counted_delta_s3_server(
+        routes: HashMap<String, MockHttpRoute>,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let routes = Arc::new(routes);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let routes = Arc::clone(&routes);
+                let hits = Arc::clone(&hits_c);
+                tokio::spawn(async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&tmp[..n]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                                    || req_buf.len() > 16 * 1024
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let req_line = String::from_utf8_lossy(&req_buf);
+                    let raw_target = req_line
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let path = raw_target.split('?').next().unwrap_or(raw_target);
+                    match routes.get(path) {
+                        Some(MockHttpRoute::Ok(body)) => {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(body).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        Some(MockHttpRoute::Status(code)) => {
+                            let header = format!(
+                                "HTTP/1.1 {code} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        _ => {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                });
+            }
+        });
+        (base_url, hits, task)
+    }
+
+    fn make_synthetic_binary_bytes(seed: u8, len: usize, patch_offset: usize, patch: &[u8]) -> Vec<u8> {
+        let mut buf: Vec<u8> = (0..len)
+            .map(|i| ((i.wrapping_mul(31).wrapping_add(seed as usize)) % 251) as u8)
+            .collect();
+        buf[patch_offset..patch_offset + patch.len()].copy_from_slice(patch);
+        buf
+    }
+
+    fn encode_test_delta(
+        dir: &Path,
+        name: &str,
+        base_bytes: &[u8],
+        target_bytes: &[u8],
+    ) -> (String, String, Vec<u8>, crate::binary_delta::EncodedDelta) {
+        let base_path = dir.join(format!("{name}.base"));
+        let target_path = dir.join(format!("{name}.target"));
+        let delta_path = dir.join(format!("{name}.delta"));
+        std::fs::write(&base_path, base_bytes).unwrap();
+        std::fs::write(&target_path, target_bytes).unwrap();
+        let base_digest = blake3::hash(base_bytes).to_hex().to_string();
+        let target_digest = blake3::hash(target_bytes).to_hex().to_string();
+        let outcome = crate::binary_delta::encode_delta_to_file(
+            &base_path,
+            &base_digest,
+            &target_path,
+            &target_digest,
+            &crate::binary_delta::DeltaEncodeOptions::default(),
+            &delta_path,
+        )
+        .unwrap();
+        let crate::binary_delta::DeltaEncodeOutcome::Encoded(encoded) = outcome else {
+            panic!("expected Encoded delta");
+        };
+        let delta_bytes = std::fs::read(&delta_path).unwrap();
+        (base_digest, target_digest, delta_bytes, encoded)
+    }
+
+    fn make_linked_bin_test_request() -> ExecuteRequest {
+        let mut req = make_client_test_request("1.101.0-nightly", false);
+        req.normalized_args = vec![
+            "--crate-name".to_string(),
+            "app_bin".to_string(),
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+        req.link_mode = crate::proto::LinkMode::SelfContained as i32;
+        req.no_cache = true;
+        req
+    }
+
+    #[tokio::test]
+    async fn binary_delta_daemon_inline_and_transient_apply_with_zero_copy_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let sock_path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+
+        let base_bytes = make_synthetic_binary_bytes(7, 64 * 1024, 1024, b"BUILD-1-BASE");
+        let target_inline = make_synthetic_binary_bytes(7, 64 * 1024, 1024, b"BUILD-2-INLN");
+        let target_transient = make_synthetic_binary_bytes(7, 64 * 1024, 1024, b"BUILD-3-HTTP");
+
+        let (base_digest, inline_digest, inline_delta_bytes, inline_enc) =
+            encode_test_delta(dir.path(), "inline", &base_bytes, &target_inline);
+        let (_, transient_digest, transient_delta_bytes, transient_enc) =
+            encode_test_delta(dir.path(), "transient", &target_inline, &target_transient);
+
+        let dep_bytes = b"/__shardc__/out/app_bin: /__shardc__/src/main.rs\n".to_vec();
+        let dep_digest = blake3::hash(&dep_bytes).to_hex().to_string();
+
+        let mock_shared = BinaryDeltaMockState::new();
+        mock_shared
+            .cas_blobs
+            .lock()
+            .unwrap()
+            .insert(dep_digest.clone(), dep_bytes.clone());
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/delta-3".to_string(),
+            MockHttpRoute::Ok(transient_delta_bytes.clone()),
+        );
+        let (s3_base, s3_hits, s3_task) = spawn_counted_delta_s3_server(routes).await;
+
+        let (coord_url, coord_task) = spawn_binary_delta_mock_coord(Arc::clone(&mock_shared)).await;
+        let client = DaemonClient::for_socket(sock_path);
+
+        let emit_dir = dir.path().join("target/debug/deps");
+        std::fs::create_dir_all(&emit_dir).unwrap();
+        let emit_path = emit_dir.join("app_bin-111");
+        std::fs::write(&emit_path, &base_bytes).unwrap();
+        let id1 = BinaryFileIdentity::from_path_no_follow(&emit_path)
+            .unwrap()
+            .unwrap();
+        let logical_key = BinaryBaseLogicalKey {
+            emit_dir: emit_dir.clone(),
+            crate_name: "app_bin".to_string(),
+            crate_type: "bin".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        };
+        client
+            .record_binary_base(&BinaryBaseStatEntry {
+                emit_path: emit_path.clone(),
+                logical_key: logical_key.clone(),
+                identity: id1,
+                digest: base_digest.clone(),
+                size_bytes: base_bytes.len() as u64,
+                mutated_by_postprocess: false,
+                is_executable: true,
+                last_used_seq: 0,
+            })
+            .await
+            .unwrap();
+
+        let output_staging_dir = dir.path().join("output_staging");
+        let empty_map = HashMap::new();
+        let empty_specs = HashMap::new();
+        let req = make_linked_bin_test_request();
+
+        // 1. Inline delta apply + auxiliary .d download.
+        mock_shared.next_response.lock().unwrap().push_back((
+            ActionResult {
+                exit_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                outputs: vec![
+                    OutputFile {
+                        rel_path: "deps/app_bin-222".to_string(),
+                        digest: inline_digest.clone(),
+                        size_bytes: target_inline.len() as u64,
+                        is_executable: true,
+                    },
+                    OutputFile {
+                        rel_path: "deps/app_bin-222.d".to_string(),
+                        digest: dep_digest.clone(),
+                        size_bytes: dep_bytes.len() as u64,
+                        is_executable: false,
+                    },
+                ],
+                linked_glibc: None,
+                orig_compile_ms: 0,
+                orig_worker_speed_score: 0.0,
+                embeds_canonical_src_path: false,
+                embeds_canonical_out_path: false,
+            },
+            Some(crate::proto::BinaryDeltaDelivery {
+                target_digest: inline_digest.clone(),
+                base_digest: base_digest.clone(),
+                delta_digest: inline_enc.delta_digest.clone(),
+                delta_size: inline_enc.delta_size,
+                encode_ms: 7,
+                payload: Some(crate::proto::binary_delta_delivery::Payload::InlineBytes(
+                    inline_delta_bytes,
+                )),
+            }),
+        ));
+
+        let cand2 = BinaryDeltaCandidate {
+            emit_path: emit_dir.join("app_bin-222"),
+            logical_key: logical_key.clone(),
+            may_mutate_on_materialize: false,
+        };
+        let outcome2 = client
+            .execute_remote_streaming_with_delta(
+                &coord_url,
+                &req,
+                &empty_map,
+                &empty_specs,
+                &empty_map,
+                false,
+                None,
+                None,
+                Some(&output_staging_dir),
+                Some(&cand2),
+            )
+            .await
+            .unwrap();
+        let RemoteDaemonOutcome::Completed {
+            staged_output_files,
+            stats,
+            ..
+        } = outcome2
+        else {
+            panic!("expected Completed outcome for inline delta, got {outcome2:?}");
+        };
+        let staged_bin2 = &staged_output_files[&inline_digest];
+        assert!(staged_bin2.starts_with(&output_staging_dir));
+        assert!(
+            staged_bin2
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(STAGING_FILE_PREFIX))
+        );
+        assert_eq!(std::fs::read(staged_bin2).unwrap(), target_inline);
+        assert_eq!(
+            std::fs::read(&staged_output_files[&dep_digest]).unwrap(),
+            dep_bytes
+        );
+        assert!(stats.delta_applied);
+        assert_eq!(stats.delta_bytes, inline_enc.delta_size);
+        assert_eq!(stats.delta_encode_ms, 7);
+        assert!(stats.delta_fallback_reason.is_none());
+        assert_eq!(
+            stats.bytes_downloaded,
+            inline_enc.delta_size + dep_bytes.len() as u64
+        );
+        assert_eq!(
+            *mock_shared.download_blob_calls.lock().unwrap(),
+            vec![dep_digest.clone()]
+        );
+        assert_eq!(
+            mock_shared.recorded_base_digests.lock().unwrap().as_slice(),
+            &[base_digest.clone()]
+        );
+
+        // Materialize Build #2 and record it; Build #3 uses S3 transient PresignedGetUrl.
+        let emit_path2 = emit_dir.join("app_bin-222");
+        std::fs::write(&emit_path2, &target_inline).unwrap();
+        let id2 = BinaryFileIdentity::from_path_no_follow(&emit_path2)
+            .unwrap()
+            .unwrap();
+        client
+            .record_binary_base(&BinaryBaseStatEntry {
+                emit_path: emit_path2,
+                logical_key: logical_key.clone(),
+                identity: id2,
+                digest: inline_digest.clone(),
+                size_bytes: target_inline.len() as u64,
+                mutated_by_postprocess: false,
+                is_executable: true,
+                last_used_seq: 0,
+            })
+            .await
+            .unwrap();
+
+        mock_shared.next_response.lock().unwrap().push_back((
+            ActionResult {
+                exit_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                outputs: vec![OutputFile {
+                    rel_path: "deps/app_bin-333".to_string(),
+                    digest: transient_digest.clone(),
+                    size_bytes: target_transient.len() as u64,
+                    is_executable: true,
+                }],
+                linked_glibc: None,
+                orig_compile_ms: 0,
+                orig_worker_speed_score: 0.0,
+                embeds_canonical_src_path: false,
+                embeds_canonical_out_path: false,
+            },
+            Some(crate::proto::BinaryDeltaDelivery {
+                target_digest: transient_digest.clone(),
+                base_digest: inline_digest.clone(),
+                delta_digest: transient_enc.delta_digest.clone(),
+                delta_size: transient_enc.delta_size,
+                encode_ms: 11,
+                payload: Some(crate::proto::binary_delta_delivery::Payload::PresignedGetUrl(
+                    format!("{s3_base}/delta-3?X-Amz-Signature=topsecret"),
+                )),
+            }),
+        ));
+
+        let cand3 = BinaryDeltaCandidate {
+            emit_path: emit_dir.join("app_bin-333"),
+            logical_key,
+            may_mutate_on_materialize: false,
+        };
+        let outcome3 = client
+            .execute_remote_streaming_with_delta(
+                &coord_url,
+                &req,
+                &empty_map,
+                &empty_specs,
+                &empty_map,
+                false,
+                None,
+                None,
+                Some(&output_staging_dir),
+                Some(&cand3),
+            )
+            .await
+            .unwrap();
+        let RemoteDaemonOutcome::Completed {
+            staged_output_files: staged3,
+            stats: stats3,
+            ..
+        } = outcome3
+        else {
+            panic!("expected Completed outcome for transient S3 delta, got {outcome3:?}");
+        };
+        assert_eq!(s3_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&staged3[&transient_digest]).unwrap(), target_transient);
+        assert!(stats3.delta_applied);
+        assert_eq!(stats3.delta_bytes, transient_enc.delta_size);
+        assert_eq!(stats3.delta_encode_ms, 11);
+        assert_eq!(stats3.bytes_downloaded, transient_enc.delta_size);
+        assert!(stats3.delta_fallback_reason.is_none());
+
+        accept_task.abort();
+        coord_task.abort();
+        s3_task.abort();
+    }
+
+    #[tokio::test]
+    async fn binary_delta_daemon_macos_writeback_keeps_continuous_delta_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(
+            dir.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let mut state = make_daemon_state_for_test(dir.path());
+        Arc::get_mut(&mut state).unwrap().local_cas = Some(Arc::clone(&cas));
+
+        let sock_path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+
+        let target_1 = make_synthetic_binary_bytes(11, 64 * 1024, 2048, b"MACOS-BUILD-1");
+        let target_2 = make_synthetic_binary_bytes(11, 64 * 1024, 2048, b"MACOS-BUILD-2");
+        let target_3 = make_synthetic_binary_bytes(11, 64 * 1024, 2048, b"MACOS-BUILD-3");
+
+        let (d1, d2, delta_12_bytes, enc_12) =
+            encode_test_delta(dir.path(), "mac12", &target_1, &target_2);
+        let (_, d3, delta_23_bytes, enc_23) =
+            encode_test_delta(dir.path(), "mac23", &target_2, &target_3);
+
+        // Seed unsigned Build #1 in local_cas, while emit_path on disk was codesigned/mutated.
+        cas.put_bytes(Some(&d1), true, &target_1, CLIENT_CAS_PIN_GRACE)
+            .unwrap();
+        let emit_dir = dir.path().join("target/debug");
+        std::fs::create_dir_all(&emit_dir).unwrap();
+        let emit_path1 = emit_dir.join("mac_bin");
+        std::fs::write(&emit_path1, b"codesigned-build-1-mutated-on-disk").unwrap();
+        let id1 = BinaryFileIdentity::from_path_no_follow(&emit_path1)
+            .unwrap()
+            .unwrap();
+        let logical_key = BinaryBaseLogicalKey {
+            emit_dir: emit_dir.clone(),
+            crate_name: "mac_bin".to_string(),
+            crate_type: "bin".to_string(),
+            target_triple: "aarch64-apple-darwin".to_string(),
+        };
+
+        let mock_shared = BinaryDeltaMockState::new();
+        let (coord_url, coord_task) = spawn_binary_delta_mock_coord(Arc::clone(&mock_shared)).await;
+        let client = DaemonClient::for_socket(sock_path);
+        client
+            .record_binary_base(&BinaryBaseStatEntry {
+                emit_path: emit_path1.clone(),
+                logical_key: logical_key.clone(),
+                identity: id1,
+                digest: d1.clone(),
+                size_bytes: target_1.len() as u64,
+                mutated_by_postprocess: true,
+                is_executable: true,
+                last_used_seq: 0,
+            })
+            .await
+            .unwrap();
+
+        let staging_dir = dir.path().join("staging");
+        let empty_map = HashMap::new();
+        let empty_specs = HashMap::new();
+        let req = make_linked_bin_test_request();
+        let cand = BinaryDeltaCandidate {
+            emit_path: emit_path1.clone(),
+            logical_key: logical_key.clone(),
+            may_mutate_on_materialize: true,
+        };
+
+        // Build #2: decodes against local_cas target_1, writes unsigned target_2 back into local_cas.
+        mock_shared.next_response.lock().unwrap().push_back((
+            ActionResult {
+                exit_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                outputs: vec![OutputFile {
+                    rel_path: "mac_bin".to_string(),
+                    digest: d2.clone(),
+                    size_bytes: target_2.len() as u64,
+                    is_executable: true,
+                }],
+                linked_glibc: None,
+                orig_compile_ms: 0,
+                orig_worker_speed_score: 0.0,
+                embeds_canonical_src_path: false,
+                embeds_canonical_out_path: false,
+            },
+            Some(crate::proto::BinaryDeltaDelivery {
+                target_digest: d2.clone(),
+                base_digest: d1.clone(),
+                delta_digest: enc_12.delta_digest.clone(),
+                delta_size: enc_12.delta_size,
+                encode_ms: 5,
+                payload: Some(crate::proto::binary_delta_delivery::Payload::InlineBytes(
+                    delta_12_bytes,
+                )),
+            }),
+        ));
+
+        let outcome2 = client
+            .execute_remote_streaming_with_delta(
+                &coord_url,
+                &req,
+                &empty_map,
+                &empty_specs,
+                &empty_map,
+                false,
+                None,
+                None,
+                Some(&staging_dir),
+                Some(&cand),
+            )
+            .await
+            .unwrap();
+        let RemoteDaemonOutcome::Completed {
+            staged_output_files: staged2,
+            cas_pinned_digests: pinned2,
+            stats: stats2,
+            uds_claim_guard: guard2,
+            ..
+        } = outcome2
+        else {
+            panic!("expected Completed for Build #2, got {outcome2:?}");
+        };
+        assert!(stats2.delta_applied);
+        assert!(pinned2.contains(&d2));
+        assert_eq!(std::fs::read(&staged2[&d2]).unwrap(), target_2);
+        drop(guard2);
+
+        // Simulate macOS ad-hoc codesign mutating emit_path1 on disk, and record Build #2's
+        // unsigned digest d2 + size_bytes with mutated_by_postprocess=true.
+        std::fs::write(&emit_path1, b"codesigned-build-2-mutated-on-disk").unwrap();
+        let id2_mut = BinaryFileIdentity::from_path_no_follow(&emit_path1)
+            .unwrap()
+            .unwrap();
+        client
+            .record_binary_base(&BinaryBaseStatEntry {
+                emit_path: emit_path1,
+                logical_key: logical_key.clone(),
+                identity: id2_mut,
+                digest: d2.clone(),
+                size_bytes: target_2.len() as u64,
+                mutated_by_postprocess: true,
+                is_executable: true,
+                last_used_seq: 0,
+            })
+            .await
+            .unwrap();
+
+        // Build #3: resolves unsigned target_2 from local_cas even though emit_path is mutated!
+        mock_shared.next_response.lock().unwrap().push_back((
+            ActionResult {
+                exit_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                outputs: vec![OutputFile {
+                    rel_path: "mac_bin".to_string(),
+                    digest: d3.clone(),
+                    size_bytes: target_3.len() as u64,
+                    is_executable: true,
+                }],
+                linked_glibc: None,
+                orig_compile_ms: 0,
+                orig_worker_speed_score: 0.0,
+                embeds_canonical_src_path: false,
+                embeds_canonical_out_path: false,
+            },
+            Some(crate::proto::BinaryDeltaDelivery {
+                target_digest: d3.clone(),
+                base_digest: d2.clone(),
+                delta_digest: enc_23.delta_digest.clone(),
+                delta_size: enc_23.delta_size,
+                encode_ms: 6,
+                payload: Some(crate::proto::binary_delta_delivery::Payload::InlineBytes(
+                    delta_23_bytes,
+                )),
+            }),
+        ));
+
+        let outcome3 = client
+            .execute_remote_streaming_with_delta(
+                &coord_url,
+                &req,
+                &empty_map,
+                &empty_specs,
+                &empty_map,
+                false,
+                None,
+                None,
+                Some(&staging_dir),
+                Some(&cand),
+            )
+            .await
+            .unwrap();
+        let RemoteDaemonOutcome::Completed {
+            staged_output_files: staged3,
+            cas_pinned_digests: pinned3,
+            stats: stats3,
+            ..
+        } = outcome3
+        else {
+            panic!("expected Completed for Build #3, got {outcome3:?}");
+        };
+        assert!(stats3.delta_applied);
+        assert!(pinned3.contains(&d3));
+        assert_eq!(std::fs::read(&staged3[&d3]).unwrap(), target_3);
+        assert_eq!(
+            mock_shared.recorded_base_digests.lock().unwrap().as_slice(),
+            &[d1, d2]
+        );
+
+        accept_task.abort();
+        coord_task.abort();
+    }
+
+    #[tokio::test]
+    async fn binary_delta_daemon_pass1_local_cas_short_circuits_delta_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(
+            dir.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let mut state = make_daemon_state_for_test(dir.path());
+        Arc::get_mut(&mut state).unwrap().local_cas = Some(Arc::clone(&cas));
+
+        let sock_path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+
+        let base_bytes = make_synthetic_binary_bytes(21, 64 * 1024, 512, b"BASE-V1");
+        let target_bytes = make_synthetic_binary_bytes(21, 64 * 1024, 512, b"REVERTED-V0");
+        let (base_digest, target_digest, delta_bytes, enc) =
+            encode_test_delta(dir.path(), "pass1", &base_bytes, &target_bytes);
+
+        // Pre-seed BOTH base and target in local_cas (simulating a reverted edit!).
+        cas.put_bytes(Some(&base_digest), true, &base_bytes, CLIENT_CAS_PIN_GRACE)
+            .unwrap();
+        cas.put_bytes(
+            Some(&target_digest),
+            true,
+            &target_bytes,
+            CLIENT_CAS_PIN_GRACE,
+        )
+        .unwrap();
+
+        let mut routes = HashMap::new();
+        routes.insert("/never-hit".to_string(), MockHttpRoute::Ok(delta_bytes));
+        let (s3_base, s3_hits, s3_task) = spawn_counted_delta_s3_server(routes).await;
+
+        let mock_shared = BinaryDeltaMockState::new();
+        let (coord_url, coord_task) = spawn_binary_delta_mock_coord(Arc::clone(&mock_shared)).await;
+        let client = DaemonClient::for_socket(sock_path);
+
+        let emit_dir = dir.path().join("target/debug");
+        std::fs::create_dir_all(&emit_dir).unwrap();
+        let emit_path = emit_dir.join("pass1_bin");
+        std::fs::write(&emit_path, &base_bytes).unwrap();
+        let id = BinaryFileIdentity::from_path_no_follow(&emit_path)
+            .unwrap()
+            .unwrap();
+        let logical_key = BinaryBaseLogicalKey {
+            emit_dir: emit_dir.clone(),
+            crate_name: "pass1_bin".to_string(),
+            crate_type: "bin".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        };
+        client
+            .record_binary_base(&BinaryBaseStatEntry {
+                emit_path: emit_path.clone(),
+                logical_key: logical_key.clone(),
+                identity: id,
+                digest: base_digest.clone(),
+                size_bytes: base_bytes.len() as u64,
+                mutated_by_postprocess: false,
+                is_executable: true,
+                last_used_seq: 0,
+            })
+            .await
+            .unwrap();
+
+        mock_shared.next_response.lock().unwrap().push_back((
+            ActionResult {
+                exit_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                outputs: vec![OutputFile {
+                    rel_path: "pass1_bin".to_string(),
+                    digest: target_digest.clone(),
+                    size_bytes: target_bytes.len() as u64,
+                    is_executable: true,
+                }],
+                linked_glibc: None,
+                orig_compile_ms: 0,
+                orig_worker_speed_score: 0.0,
+                embeds_canonical_src_path: false,
+                embeds_canonical_out_path: false,
+            },
+            Some(crate::proto::BinaryDeltaDelivery {
+                target_digest: target_digest.clone(),
+                base_digest: base_digest.clone(),
+                delta_digest: enc.delta_digest,
+                delta_size: enc.delta_size,
+                encode_ms: 3,
+                payload: Some(crate::proto::binary_delta_delivery::Payload::PresignedGetUrl(
+                    format!("{s3_base}/never-hit"),
+                )),
+            }),
+        ));
+
+        let staging_dir = dir.path().join("staging");
+        let empty_map = HashMap::new();
+        let empty_specs = HashMap::new();
+        let req = make_linked_bin_test_request();
+        let cand = BinaryDeltaCandidate {
+            emit_path,
+            logical_key,
+            may_mutate_on_materialize: false,
+        };
+        let outcome = client
+            .execute_remote_streaming_with_delta(
+                &coord_url,
+                &req,
+                &empty_map,
+                &empty_specs,
+                &empty_map,
+                false,
+                None,
+                None,
+                Some(&staging_dir),
+                Some(&cand),
+            )
+            .await
+            .unwrap();
+        let RemoteDaemonOutcome::Completed {
+            staged_output_files,
+            cas_pinned_digests,
+            stats,
+            ..
+        } = outcome
+        else {
+            panic!("expected Completed outcome on Pass-1 CAS short-circuit, got {outcome:?}");
+        };
+
+        assert_eq!(s3_hits.load(Ordering::SeqCst), 0);
+        assert!(mock_shared.download_blob_calls.lock().unwrap().is_empty());
+        assert!(!stats.delta_applied);
+        assert!(stats.delta_fallback_reason.is_none());
+        assert_eq!(stats.bytes_downloaded, 0);
+        assert!(cas_pinned_digests.contains(&target_digest));
+        assert_eq!(
+            std::fs::read(&staged_output_files[&target_digest]).unwrap(),
+            target_bytes
+        );
+
+        accept_task.abort();
+        coord_task.abort();
+        s3_task.abort();
+    }
+
+    #[tokio::test]
+    async fn binary_delta_daemon_transparent_fallback_on_mutated_base_corrupt_delta_and_s3_500() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let sock_path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+
+        let base_bytes = make_synthetic_binary_bytes(33, 64 * 1024, 4096, b"FALLBACK-BASE");
+        let target_bytes = make_synthetic_binary_bytes(33, 64 * 1024, 4096, b"FALLBACK-TARGET");
+        let (base_digest, target_digest, delta_bytes, enc) =
+            encode_test_delta(dir.path(), "fallback", &base_bytes, &target_bytes);
+
+        let mock_shared = BinaryDeltaMockState::new();
+        mock_shared
+            .cas_blobs
+            .lock()
+            .unwrap()
+            .insert(target_digest.clone(), target_bytes.clone());
+
+        let mut routes = HashMap::new();
+        routes.insert("/err500".to_string(), MockHttpRoute::Status(500));
+        let (s3_base, s3_hits, s3_task) = spawn_counted_delta_s3_server(routes).await;
+
+        let (coord_url, coord_task) = spawn_binary_delta_mock_coord(Arc::clone(&mock_shared)).await;
+        let client = DaemonClient::for_socket(sock_path);
+
+        let emit_dir = dir.path().join("target/debug");
+        std::fs::create_dir_all(&emit_dir).unwrap();
+        let emit_path = emit_dir.join("fb_bin");
+        let logical_key = BinaryBaseLogicalKey {
+            emit_dir: emit_dir.clone(),
+            crate_name: "fb_bin".to_string(),
+            crate_type: "bin".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        };
+        let staging_dir = dir.path().join("staging");
+        let empty_map = HashMap::new();
+        let empty_specs = HashMap::new();
+        let req = make_linked_bin_test_request();
+        let cand = BinaryDeltaCandidate {
+            emit_path: emit_path.clone(),
+            logical_key: logical_key.clone(),
+            may_mutate_on_materialize: false,
+        };
+
+        let make_result = || ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![OutputFile {
+                rel_path: "fb_bin".to_string(),
+                digest: target_digest.clone(),
+                size_bytes: target_bytes.len() as u64,
+                is_executable: true,
+            }],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+
+        // (a) Base mutated on disk between pre-RPC lstat and Completed.
+        std::fs::write(&emit_path, &base_bytes).unwrap();
+        let id = BinaryFileIdentity::from_path_no_follow(&emit_path)
+            .unwrap()
+            .unwrap();
+        client
+            .record_binary_base(&BinaryBaseStatEntry {
+                emit_path: emit_path.clone(),
+                logical_key: logical_key.clone(),
+                identity: id,
+                digest: base_digest.clone(),
+                size_bytes: base_bytes.len() as u64,
+                mutated_by_postprocess: false,
+                is_executable: true,
+                last_used_seq: 0,
+            })
+            .await
+            .unwrap();
+
+        let emit_path_for_hook = emit_path.clone();
+        *mock_shared.pre_complete_hook.lock().unwrap() = Some(Box::new(move || {
+            std::fs::write(&emit_path_for_hook, b"mutated-in-flight-by-cargo").unwrap();
+        }));
+        mock_shared.next_response.lock().unwrap().push_back((
+            make_result(),
+            Some(crate::proto::BinaryDeltaDelivery {
+                target_digest: target_digest.clone(),
+                base_digest: base_digest.clone(),
+                delta_digest: enc.delta_digest.clone(),
+                delta_size: enc.delta_size,
+                encode_ms: 4,
+                payload: Some(crate::proto::binary_delta_delivery::Payload::InlineBytes(
+                    delta_bytes.clone(),
+                )),
+            }),
+        ));
+
+        let out_a = client
+            .execute_remote_streaming_with_delta(
+                &coord_url,
+                &req,
+                &empty_map,
+                &empty_specs,
+                &empty_map,
+                false,
+                None,
+                None,
+                Some(&staging_dir),
+                Some(&cand),
+            )
+            .await
+            .unwrap();
+        let RemoteDaemonOutcome::Completed {
+            staged_output_files: staged_a,
+            stats: stats_a,
+            ..
+        } = out_a
+        else {
+            panic!("expected Completed fallback for (a) mutated base, got {out_a:?}");
+        };
+        assert!(!stats_a.delta_applied);
+        assert!(
+            stats_a
+                .delta_fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("base_file_mutated")),
+            "unexpected fallback reason: {:?}",
+            stats_a.delta_fallback_reason
+        );
+        assert_eq!(std::fs::read(&staged_a[&target_digest]).unwrap(), target_bytes);
+
+        // Restore unmutated base file for (b) and (c).
+        std::fs::write(&emit_path, &base_bytes).unwrap();
+        let id_restored = BinaryFileIdentity::from_path_no_follow(&emit_path)
+            .unwrap()
+            .unwrap();
+        client
+            .record_binary_base(&BinaryBaseStatEntry {
+                emit_path,
+                logical_key,
+                identity: id_restored,
+                digest: base_digest.clone(),
+                size_bytes: base_bytes.len() as u64,
+                mutated_by_postprocess: false,
+                is_executable: true,
+                last_used_seq: 0,
+            })
+            .await
+            .unwrap();
+
+        // (b) Corrupted inline delta bytes / digest mismatch.
+        let mut bad_delta = delta_bytes;
+        bad_delta[0] ^= 0xff;
+        mock_shared.next_response.lock().unwrap().push_back((
+            make_result(),
+            Some(crate::proto::BinaryDeltaDelivery {
+                target_digest: target_digest.clone(),
+                base_digest: base_digest.clone(),
+                delta_digest: enc.delta_digest.clone(),
+                delta_size: enc.delta_size,
+                encode_ms: 4,
+                payload: Some(crate::proto::binary_delta_delivery::Payload::InlineBytes(
+                    bad_delta,
+                )),
+            }),
+        ));
+        let out_b = client
+            .execute_remote_streaming_with_delta(
+                &coord_url,
+                &req,
+                &empty_map,
+                &empty_specs,
+                &empty_map,
+                false,
+                None,
+                None,
+                Some(&staging_dir),
+                Some(&cand),
+            )
+            .await
+            .unwrap();
+        let RemoteDaemonOutcome::Completed {
+            staged_output_files: staged_b,
+            stats: stats_b,
+            ..
+        } = out_b
+        else {
+            panic!("expected Completed fallback for (b) corrupt delta, got {out_b:?}");
+        };
+        assert!(!stats_b.delta_applied);
+        assert!(stats_b.delta_fallback_reason.is_some());
+        assert_eq!(std::fs::read(&staged_b[&target_digest]).unwrap(), target_bytes);
+
+        // (c) HTTP 500 from mock S3 with secret query param scrubbed from reason.
+        mock_shared.next_response.lock().unwrap().push_back((
+            make_result(),
+            Some(crate::proto::BinaryDeltaDelivery {
+                target_digest: target_digest.clone(),
+                base_digest,
+                delta_digest: enc.delta_digest,
+                delta_size: enc.delta_size,
+                encode_ms: 4,
+                payload: Some(crate::proto::binary_delta_delivery::Payload::PresignedGetUrl(
+                    format!("{s3_base}/err500?X-Amz-Signature=supersecret_query_tok"),
+                )),
+            }),
+        ));
+        let out_c = client
+            .execute_remote_streaming_with_delta(
+                &coord_url,
+                &req,
+                &empty_map,
+                &empty_specs,
+                &empty_map,
+                false,
+                None,
+                None,
+                Some(&staging_dir),
+                Some(&cand),
+            )
+            .await
+            .unwrap();
+        let RemoteDaemonOutcome::Completed {
+            staged_output_files: staged_c,
+            stats: stats_c,
+            ..
+        } = out_c
+        else {
+            panic!("expected Completed fallback for (c) S3 500, got {out_c:?}");
+        };
+        assert_eq!(s3_hits.load(Ordering::SeqCst), 1);
+        assert!(!stats_c.delta_applied);
+        let reason_c = stats_c
+            .delta_fallback_reason
+            .as_deref()
+            .expect("expected delta_fallback_reason for HTTP 500");
+        assert!(reason_c.contains("500"), "unexpected reason: {reason_c}");
+        assert!(!reason_c.contains("supersecret_query_tok"));
+        assert_eq!(std::fs::read(&staged_c[&target_digest]).unwrap(), target_bytes);
+
+        accept_task.abort();
+        coord_task.abort();
+        s3_task.abort();
     }
 }
 
