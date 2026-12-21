@@ -1059,6 +1059,35 @@ fn path_triggers_fallback(
     }
 }
 
+/// Proc macros that read files above the crate (`wasmtime::component::bindgen!`,
+/// locale loaders) fail remotely in their own words, because the worker only has
+/// the crate under `/__shardc__/src`. Treat a macro error as one of those when it
+/// names an absolute path and none of the paths it names is missing from inside
+/// the crate, since that would be a real error the worker saw correctly.
+fn macro_error_names_outside_path(texts: &[String], manifest_dir_norm: Option<&Path>) -> bool {
+    let Some(mdir) = manifest_dir_norm else {
+        return false;
+    };
+    let mut names_path = false;
+    for line in texts.iter().flat_map(|t| t.lines()) {
+        if is_source_snippet_or_span_line(line.trim_start()) {
+            continue;
+        }
+        for tok in line.split(|c: char| c.is_whitespace() || "[]()`'\",;".contains(c)) {
+            let p = Path::new(clean_extracted_path(tok));
+            if !p.is_absolute() {
+                continue;
+            }
+            let resolved = lexical_normalize(p);
+            if resolved.starts_with(mdir) && !resolved.exists() {
+                return false;
+            }
+            names_path = true;
+        }
+    }
+    names_path
+}
+
 fn extract_missing_compile_env_keys_from_texts(
     texts: &[String],
     client_env: &HashMap<String, String>,
@@ -1165,6 +1194,15 @@ fn should_fallback_on_diagnostic_texts(
         {
             has_missing_file_indicator = true;
         }
+    }
+
+    // 3. A macro error that names client paths outside the crate
+    if texts
+        .iter()
+        .any(|t| t.contains("this error originates in the "))
+        && macro_error_names_outside_path(texts, manifest_dir_norm.as_deref())
+    {
+        return true;
     }
 
     // 4. Missing out-of-tree or locally-existing file
@@ -1933,6 +1971,45 @@ mod tests {
             ws_root,
             &env,
         ));
+    }
+
+    #[test]
+    fn should_fallback_on_macro_error_naming_paths_outside_crate() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path();
+        let crate_dir = ws_root.join("crates/plugin");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        std::fs::create_dir_all(ws_root.join("wit")).unwrap();
+        let env = HashMap::new();
+        let note = "  = note: this error originates in the macro `bindgen` (in Nightly builds, run with -Z macro-backtrace for more info)\n";
+        let fallback = |stderr: String| {
+            should_fallback_on_compile_error(stderr.as_bytes(), Some(&crate_dir), ws_root, &env)
+        };
+
+        // `bindgen!` reading `../../wit`, reported through an anyhow chain.
+        assert!(fallback(format!(
+            "error: failed to read path for WIT [{}/../../wit/world.wit]\n\n           Caused by:\n               No such file or directory (os error 2)\n --> src/lib.rs:1:1\n{note}",
+            crate_dir.display()
+        )));
+
+        // A locale macro that searched the folders above the crate.
+        assert!(fallback(format!(
+            "error: msg!: no assets/locales/en.json in {} or the 8 folders above it\n --> src/lib.rs:1:1\n{note}",
+            crate_dir.display()
+        )));
+
+        // A file missing from inside the crate is a real error.
+        assert!(!fallback(format!(
+            "error: folder '{}/nonexistent/' does not exist. cwd: '{}'\n{note}",
+            crate_dir.display(),
+            crate_dir.display()
+        )));
+
+        // The same wording outside a macro keeps the old behavior.
+        assert!(!fallback(format!(
+            "error: msg!: no assets/locales/en.json in {} or the 8 folders above it\n",
+            crate_dir.display()
+        )));
     }
 
     #[test]
