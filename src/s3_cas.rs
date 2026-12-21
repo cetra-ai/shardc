@@ -415,6 +415,7 @@ impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
 pub struct S3CasStore {
     config: S3CasConfig,
     db_path: PathBuf,
+    temp_dir: PathBuf,
     // Lock ordering: ALWAYS lock `db` before `cache` (never acquire `db` while holding `cache`).
     db: Mutex<Connection>,
     cache: RwLock<HashMap<String, S3BlobMeta>>,
@@ -427,6 +428,7 @@ impl fmt::Debug for S3CasStore {
         f.debug_struct("S3CasStore")
             .field("config", &self.config)
             .field("db_path", &self.db_path)
+            .field("temp_dir", &self.temp_dir)
             .field("cached_blobs", &cached_blobs)
             .finish()
     }
@@ -443,6 +445,28 @@ impl S3CasStore {
                     parent.display()
                 )
             })?;
+        }
+
+        let temp_dir = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("s3_tmp"))
+            .unwrap_or_else(|| PathBuf::from("s3_tmp"));
+        std::fs::create_dir_all(&temp_dir).with_context(|| {
+            format!(
+                "failed to create s3_cas temp directory {}",
+                temp_dir.display()
+            )
+        })?;
+        if let Ok(entries) = std::fs::read_dir(&temp_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
         }
 
         #[cfg(unix)]
@@ -530,6 +554,7 @@ impl S3CasStore {
         Ok(Arc::new(Self {
             config,
             db_path: db_path.to_path_buf(),
+            temp_dir,
             db: Mutex::new(conn),
             cache: RwLock::new(cache),
             client,
@@ -724,18 +749,28 @@ impl S3CasStore {
     ) -> anyhow::Result<u64> {
         let key = s3_object_key(&self.config.prefix, digest)?;
         let local_path = local_path.to_path_buf();
+        let temp_dir = self.temp_dir.clone();
         let (temp_path, s3_size_bytes, sha256_hex) = tokio::task::spawn_blocking(move || {
-            let tmp = tempfile::NamedTempFile::new()
+            std::fs::create_dir_all(&temp_dir).with_context(|| {
+                format!(
+                    "failed to ensure s3_cas temp directory {}",
+                    temp_dir.display()
+                )
+            })?;
+            let tmp = tempfile::NamedTempFile::new_in(&temp_dir)
                 .context("failed to create temp file for S3 zstd upload")?;
             let hashing = HashingWriter {
-                inner: std::io::BufWriter::new(tmp),
+                inner: std::io::BufWriter::with_capacity(crate::cas::LARGE_IO_BUF_BYTES, tmp),
                 hasher: Sha256::new(),
                 bytes_written: 0,
             };
             let level = adaptive_zstd_level(raw_size_bytes);
             let mut encoder = zstd::stream::write::Encoder::new(hashing, level)
                 .context("failed to initialize zstd encoder for S3 upload")?;
-            let mut src = std::io::BufReader::new(
+            crate::cas::configure_zstd_encoder_for_size(&mut encoder, raw_size_bytes)
+                .context("failed to configure zstd multithread encoder for S3 upload")?;
+            let mut src = std::io::BufReader::with_capacity(
+                crate::cas::LARGE_IO_BUF_BYTES,
                 std::fs::File::open(&local_path).with_context(|| {
                     format!("failed to open local CAS blob {}", local_path.display())
                 })?,
@@ -1074,8 +1109,12 @@ mod tests {
         assert!(dbg.contains("<redacted>"));
     }
 
-    #[tokio::test]
-    async fn s3_cas_store_put_head_get_delete_and_sqlite_reload_against_mock_http() {
+    async fn spawn_mock_s3_http_server() -> (
+        std::net::SocketAddr,
+        Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        Arc<Mutex<Vec<(String, String)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -1187,6 +1226,13 @@ mod tests {
             }
         });
 
+        (addr, objects, observed_put_headers, srv_handle)
+    }
+
+    #[tokio::test]
+    async fn s3_cas_store_put_head_get_delete_and_sqlite_reload_against_mock_http() {
+        let (addr, objects, observed_put_headers, srv_handle) = spawn_mock_s3_http_server().await;
+
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("s3_cas_index.db");
         let raw_payload = vec![b'R'; 200 * 1024];
@@ -1254,6 +1300,53 @@ mod tests {
         assert!(!reloaded.contains(&digest));
         assert_eq!(reloaded.head_object(&digest).await.unwrap(), None);
         assert_eq!(reloaded.stats(), (0, 0));
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn put_zstd_from_file_uses_data_dir_temp_and_cleans_up() {
+        let (addr, objects, _observed_put_headers, srv_handle) = spawn_mock_s3_http_server().await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("s3_cas_index.db");
+        let s3_tmp = dir.path().join("s3_tmp");
+        std::fs::create_dir_all(s3_tmp.join("stale_dir")).unwrap();
+        std::fs::write(s3_tmp.join("stale_file"), b"leftover").unwrap();
+        std::fs::write(s3_tmp.join("stale_dir/nested"), b"nested").unwrap();
+
+        let cfg = test_s3_config(Some(format!("http://{addr}")), None);
+        let store = S3CasStore::open(&db_path, cfg.clone()).unwrap();
+        assert!(s3_tmp.is_dir());
+        assert_eq!(
+            std::fs::read_dir(&s3_tmp).unwrap().count(),
+            0,
+            "S3CasStore::open must sweep stale files and subdirectories in s3_tmp"
+        );
+
+        let raw_payload: Vec<u8> = (0..(512 * 1024))
+            .map(|i| ((i * 17 + 3) % 251) as u8)
+            .collect();
+        let digest = blake3::hash(&raw_payload).to_hex().to_string();
+        let raw_file = dir.path().join("blob.raw");
+        std::fs::write(&raw_file, &raw_payload).unwrap();
+
+        let s3_size = store
+            .put_zstd_from_file(&digest, &raw_file, raw_payload.len() as u64)
+            .await
+            .unwrap();
+        assert!(s3_size > 0);
+        assert_eq!(
+            std::fs::read_dir(&s3_tmp).unwrap().count(),
+            0,
+            "s3_tmp must contain zero leftover temp files after upload"
+        );
+
+        let expected_key = s3_object_key(&cfg.prefix, &digest).unwrap();
+        let expected_path = format!("/{}/{}", cfg.bucket, expected_key);
+        let stored_zst = objects.lock().unwrap().get(&expected_path).unwrap().clone();
+        let decoded = zstd::stream::decode_all(stored_zst.as_slice()).unwrap();
+        assert_eq!(decoded, raw_payload);
 
         srv_handle.abort();
     }

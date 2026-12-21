@@ -1048,6 +1048,7 @@ impl GrpcOutputUploader {
                 }
 
                 let http_client = self.cas_pool.http_client.clone();
+                let cas_tmp_dir = self.cas.temp_dir();
                 join_set.spawn(async move {
                     let digest = entry.digest;
                     let is_executable = entry.is_executable;
@@ -1104,7 +1105,7 @@ impl GrpcOutputUploader {
                                 Err(err) => {
                                     tracing::debug!(
                                         %digest,
-                                        error = %err,
+                                        error = %err.without_url(),
                                         "S3 pre-signed PUT failed; falling back to gRPC"
                                     );
                                     false
@@ -1124,16 +1125,26 @@ impl GrpcOutputUploader {
                             let compress_res = tokio::task::spawn_blocking(
                                 move || -> anyhow::Result<(tempfile::TempPath, u64)> {
                                     use std::io::Write as _;
-                                    let tmp = tempfile::NamedTempFile::new()?;
+                                    std::fs::create_dir_all(&cas_tmp_dir)?;
+                                    let tmp = tempfile::NamedTempFile::new_in(&cas_tmp_dir)?;
                                     let counting = CountingWriter {
-                                        inner: std::io::BufWriter::new(tmp),
+                                        inner: std::io::BufWriter::with_capacity(
+                                            crate::cas::LARGE_IO_BUF_BYTES,
+                                            tmp,
+                                        ),
                                         bytes_written: 0,
                                     };
                                     let level = adaptive_zstd_level(size_bytes);
                                     let mut encoder =
                                         zstd::stream::write::Encoder::new(counting, level)?;
-                                    let mut src =
-                                        std::io::BufReader::new(std::fs::File::open(&src_path)?);
+                                    crate::cas::configure_zstd_encoder_for_size(
+                                        &mut encoder,
+                                        size_bytes,
+                                    )?;
+                                    let mut src = std::io::BufReader::with_capacity(
+                                        crate::cas::LARGE_IO_BUF_BYTES,
+                                        std::fs::File::open(&src_path)?,
+                                    );
                                     let bytes_copied = std::io::copy(&mut src, &mut encoder)?;
                                     anyhow::ensure!(
                                         bytes_copied == size_bytes,
@@ -1199,7 +1210,7 @@ impl GrpcOutputUploader {
                                     Err(err) => {
                                         tracing::debug!(
                                             %digest,
-                                            error = %err,
+                                            error = %err.without_url(),
                                             "S3 pre-signed PUT failed; falling back to gRPC"
                                         );
                                         false
@@ -2719,6 +2730,9 @@ fn encode_standalone_dtlto_s3_zstd(
         crate::worker::bitcode::BITCODE_ZSTD_LEVEL,
     )
     .with_context(|| format!("failed initializing zstd encoder for DTLTO blob {digest}"))?;
+    crate::cas::configure_zstd_encoder_for_size(&mut encoder, host_file.size_bytes).with_context(
+        || format!("failed configuring zstd multithread encoder for DTLTO blob {digest}"),
+    )?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut remaining = host_file.size_bytes;
@@ -19321,6 +19335,11 @@ mod tests {
                 .unwrap(),
             put_file_bytes
         );
+        assert_eq!(
+            std::fs::read_dir(uploader.cas.temp_dir()).unwrap().count(),
+            0,
+            "CasStore::temp_dir() must have no leftover temp files after OutputUploadPayload::File presigned upload"
+        );
 
         // 2. upload_blob_entries_live: covers Bytes, File > MAX_INLINE_OUTPUT_FILE_BYTES,
         //    already_present, 503 fallback to live upload, <threshold fallback to gRPC,
@@ -19434,6 +19453,11 @@ mod tests {
         assert_eq!(
             grpc_uploaded.lock().unwrap().get(&live_small_digest).unwrap(),
             &live_small_bytes
+        );
+        assert_eq!(
+            std::fs::read_dir(uploader.cas.temp_dir()).unwrap().count(),
+            0,
+            "CasStore::temp_dir() must have no leftover temp files after live OutputUploadPayload::File presigned upload"
         );
 
         // 3. Unimplemented caches `presigned_upload_supported = false`.
