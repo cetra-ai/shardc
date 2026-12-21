@@ -694,6 +694,9 @@ fn run() -> anyhow::Result<i32> {
             if let Some(scope) = cli.thinlto_scope {
                 config.client.thinlto_scope = scope;
             }
+            if let Some(leader) = cli.thinlto_leader {
+                config.client.thinlto_leader = leader;
+            }
             if !cli.thinlto_crates.is_empty() {
                 let mut crates = normalize_crate_name_list(
                     cli.thinlto_crates.iter().flat_map(|s| s.split(',')),

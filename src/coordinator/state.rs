@@ -8050,6 +8050,9 @@ impl CoordinatorState {
                 as u64,
             cas_eviction_seq: self.cas_eviction_seq(),
             cas_epoch: self.cas_epoch.clone(),
+            supports_client_dtlto: cfg!(unix)
+                && self.s3_cas.is_some()
+                && self.config.max_client_dtlto_streams_per_tenant > 0,
         })
     }
 
@@ -8559,6 +8562,9 @@ impl CoordinatorState {
                         crate::proto::MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES as u64,
                     cas_eviction_seq: self.cas_eviction_seq(),
                     cas_epoch: self.cas_epoch.clone(),
+                    supports_client_dtlto: cfg!(unix)
+                        && self.s3_cas.is_some()
+                        && self.config.max_client_dtlto_streams_per_tenant > 0,
                 })
             }
         }

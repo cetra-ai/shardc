@@ -316,6 +316,8 @@ message ClusterStatus {
   uint64 cas_eviction_seq = 17;
   // Per-instance Coordinator CAS epoch UUID (empty on older coordinators; rotates on restart/wipe).
   string cas_epoch = 18;
+  // True when coordinator supports ClientDtltoService/RunClientDtltoBatch (M6b).
+  bool supports_client_dtlto = 19;
 }
 
 message GetActionResultRequest {
@@ -1107,6 +1109,97 @@ service DtltoService {
   rpc UploadTransientBlobs(stream DtltoTransientChunk) returns (DtltoTransientUploadResponse);
   rpc RequestDtltoOutputUploadUrl(RequestDtltoOutputUploadUrlRequest) returns (RequestDtltoOutputUploadUrlResponse);
   rpc ConfirmDtltoOutputUpload(ConfirmDtltoOutputUploadRequest) returns (ConfirmDtltoOutputUploadResponse);
+}
+
+// --- Client-Led Hybrid DTLTO Service (M6b) ---
+
+message ClientDtltoSubmit {
+  uint32 llvm_major = 1;
+  string target_triple = 2;
+  // Validated backend flags only (NO compiler binary, NO -c, NO input/index/output paths).
+  repeated string common_backend_args = 3;
+  repeated ThinLtoJobSpec jobs = 4;
+  repeated DtltoInputSize input_sizes = 5;
+}
+
+message ClientDtltoPlannedUploadItem {
+  string item_id = 1;                  // "p0", "p1", ... for packs; "<digest>" for standalone
+  bool is_pack = 2;
+  repeated string member_digests = 3;  // exact ordered member digests (len 1 if !is_pack)
+  uint64 total_raw_bytes = 4;          // sum of planned raw input bytes
+}
+
+message ClientDtltoBatchPlan {
+  string batch_id = 1;                 // server-generated opaque batch ID ("cdtlto-<uuid>")
+  string rejected_reason = 2;          // non-empty iff rejected
+  repeated ClientDtltoPlannedUploadItem upload_items = 3;
+  uint32 cache_hit_count = 4;
+  uint32 miss_job_count = 5;
+}
+
+message ClientDtltoUploadSize {
+  string item_id = 1;
+  uint64 compressed_bytes = 2;         // exact Zstd-1 byte length signed into Content-Length
+}
+
+message ClientDtltoRequestUploadUrls {
+  string batch_id = 1;
+  repeated ClientDtltoUploadSize items = 2;
+}
+
+message ClientDtltoSignedUploadUrl {
+  string item_id = 1;
+  string presigned_put_url = 2;        // SigV4 URL signing exact `content-length;host`
+  uint64 compressed_bytes = 3;
+  uint64 expires_at_unix_secs = 4;
+}
+
+message ClientDtltoUploadUrls {
+  string batch_id = 1;
+  repeated ClientDtltoSignedUploadUrl urls = 2;
+  string rejected_reason = 3;
+}
+
+message ClientDtltoInputsReady {
+  string batch_id = 1;
+}
+
+message ClientDtltoCancel {
+  string batch_id = 1;
+  string reason = 2;
+}
+
+message ClientDtltoJobResult {
+  string batch_id = 1;
+  uint32 job_index = 2;
+  bool compile_locally = 3;
+  string obj_digest = 4;
+  uint64 obj_raw_size = 5;
+  bytes obj_zstd_inline = 6;           // populated for small or local-only CAS .o outputs
+  string obj_presigned_get_url = 7;    // populated for S3-resident (persistent or transient) .o outputs
+  string error = 8;
+  bool from_cache = 9;
+}
+
+message ClientDtltoToCoordinator {
+  oneof msg {
+    ClientDtltoSubmit submit = 1;
+    ClientDtltoRequestUploadUrls request_upload_urls = 2;
+    ClientDtltoInputsReady inputs_ready = 3;
+    ClientDtltoCancel cancel = 4;
+  }
+}
+
+message CoordinatorToClientDtlto {
+  oneof msg {
+    ClientDtltoBatchPlan batch_plan = 1;
+    ClientDtltoUploadUrls upload_urls = 2;
+    ClientDtltoJobResult job_result = 3;
+  }
+}
+
+service ClientDtltoService {
+  rpc RunClientDtltoBatch(stream ClientDtltoToCoordinator) returns (stream CoordinatorToClientDtlto);
 }
 
 // --- Identity & Admin Services (M9a-1) ---
