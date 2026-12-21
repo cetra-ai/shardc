@@ -375,6 +375,31 @@ pub trait DtltoHostBridge: Send + Sync {
         .map_err(|e| format!("DTLTO materialize task panicked: {e}"))?
     }
 
+    /// Materializes a transient-S3 `.o` output directly from `presigned_url` to
+    /// `emit_dir/out_rel`, verifying exact size, BLAKE3 digest, and target object header
+    /// before atomic rename.
+    async fn materialize_transient_s3_object_to_file(
+        &self,
+        presigned_url: &str,
+        digest: &str,
+        expected_raw_size: u64,
+        emit_dir: &Path,
+        out_rel: &Path,
+        target_triple: &str,
+        cancel: DtltoCancelToken,
+    ) -> Result<(), String> {
+        let _ = (
+            presigned_url,
+            digest,
+            expected_raw_size,
+            emit_dir,
+            out_rel,
+            target_triple,
+            cancel,
+        );
+        Err("transient S3 DTLTO output download not supported by bridge".to_string())
+    }
+
     /// Best-effort cancel of an active batch and mailbox cleanup on timeout/error/fallback.
     async fn cancel_batch(&self, batch_id: &str, parent_job_id: &str, reason: &str);
 }
@@ -2035,6 +2060,14 @@ fn parse_and_validate_dist_file(
     }
 
     let batch_id = format!("dtlto-{}", uuid::Uuid::new_v4().simple());
+    let mut input_sizes: Vec<crate::proto::DtltoInputSize> = digest_to_host_file
+        .iter()
+        .map(|(digest, host_file)| crate::proto::DtltoInputSize {
+            digest: digest.clone(),
+            raw_size: host_file.size_bytes,
+        })
+        .collect();
+    input_sizes.sort_by(|a, b| a.digest.cmp(&b.digest));
     let submit = crate::proto::ThinLtoBatchSubmit {
         batch_id,
         parent_job_id: parent_job_id.to_string(),
@@ -2042,7 +2075,7 @@ fn parse_and_validate_dist_file(
         target_triple: target_triple.to_string(),
         common_backend_args: validated_common_args.clone(),
         jobs: job_specs,
-        input_sizes: Vec::new(),
+        input_sizes,
     };
     crate::dtlto_validate::validate_dtlto_batch_submit(&submit)?;
 
@@ -2628,6 +2661,18 @@ async fn handle_dtlto_ipc_connection(
                                     .map_err(|e| {
                                         format!("DTLTO remote materialize task panicked: {e}")
                                     })?
+                                } else if !res.transient_obj_presigned_get_url.is_empty() {
+                                    bridge_c
+                                        .materialize_transient_s3_object_to_file(
+                                            &res.transient_obj_presigned_get_url,
+                                            &res.obj_digest,
+                                            res.obj_raw_size,
+                                            &emit_dir_c,
+                                            &out_rel_c,
+                                            &target_c,
+                                            cancel_c,
+                                        )
+                                        .await
                                 } else {
                                     bridge_c
                                         .materialize_output_object_to_file(

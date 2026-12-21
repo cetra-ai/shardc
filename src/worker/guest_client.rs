@@ -1889,7 +1889,7 @@ impl GuestDataClient {
                         }
                         continue;
                     }
-                    let req_blobs = match submit_res {
+                    let mut req_blobs = match submit_res {
                         Ok(Ok(mut r)) => {
                             if r.batch_id != expected_batch_id || r.parent_job_id != job_id {
                                 if r.rejected_reason.is_empty()
@@ -1954,6 +1954,8 @@ impl GuestDataClient {
                             s3_upload_plans: Vec::new(),
                         },
                     };
+                    // Defense-in-depth: never forward host S3 presigned upload URLs into the guest.
+                    req_blobs.s3_upload_plans.clear();
                     send_data_request_nonblocking(
                         &self.inner.writer_tx,
                         stream_id,
