@@ -3670,6 +3670,7 @@ mod tests {
 
         // 4. Duplicate digest across two outputs via staged path: matching sizes succeed,
         //    mismatched sizes error.
+        let calls_before_4 = download_calls.load(Ordering::SeqCst);
         let mapping_4_ok = make_mapping("emit_4_ok");
         let res_4_ok = make_action_result(vec![
             OutputFile {
@@ -3705,14 +3706,19 @@ mod tests {
             )
             .await,
         );
-        assert_eq!(
-            fs::read(mapping_4_ok.emit_root.join("dup_a.bin")).unwrap(),
-            dup_bytes
-        );
-        assert_eq!(
-            fs::read(mapping_4_ok.emit_root.join("dup_b.bin")).unwrap(),
-            dup_bytes
-        );
+        assert_eq!(download_calls.load(Ordering::SeqCst), calls_before_4);
+        let dup_a_path = mapping_4_ok.emit_root.join("dup_a.bin");
+        let dup_b_path = mapping_4_ok.emit_root.join("dup_b.bin");
+        assert_eq!(fs::read(&dup_a_path).unwrap(), dup_bytes);
+        assert_eq!(fs::read(&dup_b_path).unwrap(), dup_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode_a = fs::metadata(&dup_a_path).unwrap().permissions().mode();
+            let mode_b = fs::metadata(&dup_b_path).unwrap().permissions().mode();
+            assert_eq!(mode_a & 0o777, 0o644);
+            assert_eq!(mode_b & 0o777, 0o755);
+        }
         assert_no_direct_stage_dirs(&mapping_4_ok.emit_root);
 
         let mapping_4_bad = make_mapping("emit_4_bad");

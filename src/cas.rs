@@ -2995,6 +2995,20 @@ mod tests {
             st_encoder.finish().unwrap();
             let st_decoded = zstd::stream::decode_all(st_compressed.as_slice()).unwrap();
             assert_eq!(st_decoded, raw);
+
+            // And verify configure_zstd_encoder_for_size roundtrips cleanly at >= 100 MiB threshold.
+            let mut mt_cfg_compressed = Vec::new();
+            let mut mt_cfg_encoder =
+                zstd::stream::write::Encoder::new(&mut mt_cfg_compressed, ZSTD_LEVEL_FAST).unwrap();
+            configure_zstd_encoder_for_size(&mut mt_cfg_encoder, ZSTD_MT_THRESHOLD_BYTES).unwrap();
+            mt_cfg_encoder.write_all(&raw).unwrap();
+            mt_cfg_encoder.finish().unwrap();
+            let mt_cfg_decoded = zstd::stream::decode_all(mt_cfg_compressed.as_slice()).unwrap();
+            assert_eq!(mt_cfg_decoded, raw);
+            assert_eq!(
+                blake3::hash(&mt_cfg_decoded).to_hex().to_string(),
+                expected_digest
+            );
         }
     }
 }

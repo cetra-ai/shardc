@@ -14841,12 +14841,6 @@ where
     T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
     <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
 {
-    let (msg_tx, writer_handle) = spawn_staging_file_writer(
-        staging_dir.to_path_buf(),
-        digest.to_string(),
-        expected_size,
-        tracker.cloned(),
-    );
     stream_download_blob_to_writer(
         cas_client,
         digest,
@@ -14854,8 +14848,14 @@ where
         bearer_token,
         header_timeout,
         preferred_zstd_level,
-        msg_tx,
-        writer_handle,
+        || {
+            spawn_staging_file_writer(
+                staging_dir.to_path_buf(),
+                digest.to_string(),
+                expected_size,
+                tracker.cloned(),
+            )
+        },
     )
     .await
 }
@@ -14877,12 +14877,6 @@ where
     T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
     <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
 {
-    let (msg_tx, writer_handle) = spawn_cas_blob_writer(
-        Arc::clone(cas),
-        digest.to_string(),
-        expected_size,
-        is_executable,
-    );
     stream_download_blob_to_writer(
         cas_client,
         digest,
@@ -14890,28 +14884,37 @@ where
         bearer_token,
         header_timeout,
         preferred_zstd_level,
-        msg_tx,
-        writer_handle,
+        || {
+            spawn_cas_blob_writer(
+                Arc::clone(cas),
+                digest.to_string(),
+                expected_size,
+                is_executable,
+            )
+        },
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn stream_download_blob_to_writer<T, R>(
+async fn stream_download_blob_to_writer<T, R, F>(
     cas_client: &CasServiceClient<T>,
     digest: &str,
     expected_size: u64,
     bearer_token: Option<&str>,
     header_timeout: Option<Duration>,
     preferred_zstd_level: u32,
-    msg_tx: mpsc::Sender<DownloadWriterMsg>,
-    writer_handle: tokio::task::JoinHandle<anyhow::Result<R>>,
+    spawn_writer: F,
 ) -> Result<R, OutputDownloadError>
 where
     T: tonic::client::GrpcService<tonic::body::Body> + Clone,
     T::Error: Into<tonic::codegen::StdError>,
     T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
     <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
+    F: FnOnce() -> (
+        mpsc::Sender<DownloadWriterMsg>,
+        tokio::task::JoinHandle<anyhow::Result<R>>,
+    ),
 {
     let mut stream = open_download_blob_stream(
         cas_client,
@@ -14921,6 +14924,8 @@ where
         preferred_zstd_level,
     )
     .await?;
+
+    let (msg_tx, writer_handle) = spawn_writer();
 
     let recv_res: Result<bool, OutputDownloadError> = async move {
         let mut chunk_idx = 0usize;
