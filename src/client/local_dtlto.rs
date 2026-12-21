@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
@@ -68,6 +69,9 @@ pub const ENV_LOCAL_DTLTO_OBJ_CACHE_MAX_BYTES: &str = "SHARDC_LOCAL_DTLTO_OBJ_CA
 const DEFAULT_LOCAL_DTLTO_OBJ_CACHE_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
 const LOCAL_DTLTO_OBJ_CACHE_EVICT_TARGET_PCT: u64 = 85;
 const LOCAL_DTLTO_OBJ_CACHE_MTIME_TOUCH_INTERVAL: Duration = Duration::from_secs(60);
+const LOCAL_DTLTO_OBJ_CACHE_STALE_TMP_AGE: Duration = Duration::from_secs(3600);
+
+static LOCAL_OBJ_CACHE_COPY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const DRIVER_RSP_THRESHOLD_BYTES: usize = 64 * 1024;
 const MAX_DTLTO_IPC_REQUEST_BYTES: usize = 8 * 1024 * 1024;
@@ -710,12 +714,15 @@ pub struct LocalDtltoSessionConfig {
     pub rlib_cache_dir: PathBuf,
 }
 
+type StagedBcDigestMap = HashMap<String, (String, u64)>;
+type ParallelSlot<T> = Mutex<Option<Result<T, String>>>;
+
 #[derive(Debug)]
 struct SharedBridgeState {
     host_cwd: Mutex<Option<PathBuf>>,
     emit_dir_canon: Arc<Mutex<Option<PathBuf>>>,
     tracked_emit_intermediates: Arc<Mutex<HashSet<PathBuf>>>,
-    staged_bc_digests: Arc<Mutex<HashMap<String, (String, u64)>>>,
+    staged_bc_digests: Arc<Mutex<StagedBcDigestMap>>,
     telemetry: Mutex<Option<DtltoTelemetry>>,
     stage_handled: Mutex<bool>,
     distribute_handled: Mutex<bool>,
@@ -1230,7 +1237,7 @@ async fn handle_bridge_ipc_connection(
             let stage_dir_c = stage_dir.clone();
             let cancel = AtomicBool::new(false);
             let stage_res = tokio::task::spawn_blocking(
-                move || -> Result<(LldDtltoIpcResponse, HashMap<String, (String, u64)>), String> {
+                move || -> Result<(LldDtltoIpcResponse, StagedBcDigestMap), String> {
                     fs::create_dir_all(&cfg_c.rlib_cache_dir).map_err(|e| {
                         format!(
                             "failed creating client rlib_cache_dir {}: {e}",
@@ -1511,6 +1518,7 @@ fn resolve_or_hash_confined_input(
     hash_confined_input_bounded(root_dir, rel_path)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_local_dist_file(
     dist_file_path: &str,
     host_cwd: &Path,
@@ -1723,7 +1731,7 @@ fn parse_local_dist_file(
             .min(unique_inputs.len());
         let next_idx = AtomicUsize::new(0);
         let abort = AtomicBool::new(false);
-        let slots: Vec<Mutex<Option<Result<(String, u64), String>>>> =
+        let slots: Vec<ParallelSlot<(String, u64)>> =
             (0..unique_inputs.len()).map(|_| Mutex::new(None)).collect();
 
         std::thread::scope(|s| {
@@ -2195,7 +2203,7 @@ fn encode_planned_upload_items_with_cap(
         .min(upload_items.len());
     let next_idx = AtomicUsize::new(0);
     let abort = AtomicBool::new(false);
-    let slots: Vec<Mutex<Option<Result<(String, EncodedUploadPayload), String>>>> =
+    let slots: Vec<ParallelSlot<(String, EncodedUploadPayload)>> =
         (0..upload_items.len()).map(|_| Mutex::new(None)).collect();
 
     std::thread::scope(|s| {
@@ -2356,9 +2364,9 @@ fn validate_dtlto_elf_header(hdr: &[u8], target_triple: &str) -> Result<(), Stri
     }
 }
 
-fn resolve_local_dtlto_obj_cache_max_bytes() -> u64 {
-    match std::env::var(ENV_LOCAL_DTLTO_OBJ_CACHE_MAX_BYTES) {
-        Ok(raw) => match raw.trim().parse::<u64>() {
+fn resolve_local_dtlto_obj_cache_max_bytes_from_str(raw: Option<&str>) -> u64 {
+    match raw {
+        Some(raw) => match raw.trim().parse::<u64>() {
             Ok(v) => v,
             Err(_) => {
                 tracing::warn!(
@@ -2369,13 +2377,171 @@ fn resolve_local_dtlto_obj_cache_max_bytes() -> u64 {
                 DEFAULT_LOCAL_DTLTO_OBJ_CACHE_MAX_BYTES
             }
         },
-        Err(_) => DEFAULT_LOCAL_DTLTO_OBJ_CACHE_MAX_BYTES,
+        None => DEFAULT_LOCAL_DTLTO_OBJ_CACHE_MAX_BYTES,
     }
+}
+
+fn resolve_local_dtlto_obj_cache_max_bytes() -> u64 {
+    let raw = std::env::var(ENV_LOCAL_DTLTO_OBJ_CACHE_MAX_BYTES).ok();
+    resolve_local_dtlto_obj_cache_max_bytes_from_str(raw.as_deref())
+}
+
+struct ConfinedTmpUnlinkGuard {
+    dir_raw: RawFd,
+    tmp_c: Option<CString>,
+}
+
+impl Drop for ConfinedTmpUnlinkGuard {
+    fn drop(&mut self) {
+        if let Some(tmp_c) = self.tmp_c.take() {
+            unsafe {
+                libc::unlinkat(self.dir_raw, tmp_c.as_ptr(), 0);
+            }
+        }
+    }
+}
+
+fn copy_fd_to_confined_readonly_atomic(
+    src_file: &mut File,
+    expected_len: u64,
+    dst_root: &Path,
+    dst_rel: &Path,
+) -> std::io::Result<()> {
+    if expected_len == 0 || expected_len > MAX_BITCODE_OBJECT_BYTES as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("object size {expected_len} out of bounds"),
+        ));
+    }
+    let mut parts: Vec<&OsStr> = Vec::new();
+    for comp in dst_rel.components() {
+        match comp {
+            Component::Normal(seg) => parts.push(seg),
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "confined path contains non-normal component: {}",
+                        dst_rel.display()
+                    ),
+                ));
+            }
+        }
+    }
+    let Some((leaf, parent_parts)) = parts.split_last() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "confined path must not be empty",
+        ));
+    };
+    let mut parents_rel = PathBuf::new();
+    for seg in parent_parts {
+        parents_rel.push(seg);
+    }
+
+    let dir_fd = safe_fs::open_confined_dir_nofollow(dst_root, &parents_rel)?;
+    let dir_raw = dir_fd.as_raw_fd();
+    let leaf_c = CString::new(leaf.as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path component contains NUL",
+        )
+    })?;
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    loop {
+        let rc = unsafe {
+            libc::fstatat(
+                dir_raw,
+                leaf_c.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "target is not a regular file",
+                ));
+            }
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            break;
+        }
+        return Err(err);
+    }
+
+    let seq = LOCAL_OBJ_CACHE_COPY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".tmp.obj.{}.{}", std::process::id(), seq);
+    let tmp_c = CString::new(tmp_name).expect("ascii tmp name has no NUL");
+    let tmp_owned_fd = loop {
+        let fd = unsafe {
+            libc::openat(
+                dir_raw,
+                tmp_c.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o444 as libc::c_uint,
+            )
+        };
+        if fd >= 0 {
+            break unsafe { OwnedFd::from_raw_fd(fd) };
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    };
+    let mut unlink_guard = ConfinedTmpUnlinkGuard {
+        dir_raw,
+        tmp_c: Some(tmp_c),
+    };
+    let mut tmp_file = File::from(tmp_owned_fd);
+
+    src_file.seek(SeekFrom::Start(0))?;
+    let max_copy = MAX_BITCODE_OBJECT_BYTES as u64;
+    let copied = std::io::copy(
+        &mut Read::by_ref(src_file).take(max_copy + 1),
+        &mut tmp_file,
+    )?;
+    if copied != expected_len || copied > max_copy {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("object copy length mismatch: expected {expected_len}, copied {copied}"),
+        ));
+    }
+    tmp_file.flush()?;
+    loop {
+        let rc = unsafe { libc::fchmod(tmp_file.as_raw_fd(), 0o444 as libc::mode_t) };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+    drop(tmp_file);
+
+    let tmp_c_ref = unlink_guard.tmp_c.as_ref().expect("tmp_c present");
+    if unsafe { libc::renameat(dir_raw, tmp_c_ref.as_ptr(), dir_raw, leaf_c.as_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    unlink_guard.tmp_c = None;
+    drop(unlink_guard);
+    drop(dir_fd);
+    Ok(())
 }
 
 struct LocalDtltoObjCache {
     objects_dir: PathBuf,
-    tmp_dir: PathBuf,
     evict_lock_path: PathBuf,
     max_bytes: u64,
 }
@@ -2384,10 +2550,9 @@ impl LocalDtltoObjCache {
     fn open(rlib_cache_dir: &Path, max_bytes: u64) -> Self {
         let root_dir = rlib_cache_dir.join("dtlto-obj-cache");
         let objects_dir = root_dir.join("objects");
-        let tmp_dir = root_dir.join("tmp");
         let evict_lock_path = root_dir.join("evict.lock");
         let effective_max_bytes = if max_bytes > 0 {
-            if fs::create_dir_all(&objects_dir).is_err() || fs::create_dir_all(&tmp_dir).is_err() {
+            if fs::create_dir_all(&objects_dir).is_err() {
                 0
             } else {
                 max_bytes
@@ -2397,7 +2562,6 @@ impl LocalDtltoObjCache {
         };
         Self {
             objects_dir,
-            tmp_dir,
             evict_lock_path,
             max_bytes: effective_max_bytes,
         }
@@ -2435,6 +2599,22 @@ impl LocalDtltoObjCache {
         };
         let len = meta.len();
         if len == 0 || len > MAX_BITCODE_OBJECT_BYTES as u64 {
+            let _ = safe_fs::unlink_confined_file(&self.objects_dir, &obj_rel);
+            return false;
+        }
+
+        let mut hdr = [0u8; 64];
+        let mut hdr_len = 0usize;
+        while hdr_len < hdr.len() {
+            match file.read(&mut hdr[hdr_len..]) {
+                Ok(0) => break,
+                Ok(n) => hdr_len += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        if validate_dtlto_elf_header(&hdr[..hdr_len], target_triple).is_err() {
+            let _ = safe_fs::unlink_confined_file(&self.objects_dir, &obj_rel);
             return false;
         }
 
@@ -2444,31 +2624,13 @@ impl LocalDtltoObjCache {
             emit_dir_canon,
             out_rel,
             true,
-            false,
+            true,
         )
         .is_ok()
         {
             true
         } else {
-            let mut hasher = blake3::Hasher::new();
-            if std::io::copy(&mut file, &mut hasher).is_err() {
-                return false;
-            }
-            let digest = hasher.finalize().to_hex().to_string();
-            use std::io::Seek;
-            if file.seek(std::io::SeekFrom::Start(0)).is_err() {
-                return false;
-            }
-            safe_fs::write_confined_regular_file_atomic_from_reader(
-                emit_dir_canon,
-                out_rel,
-                &mut file,
-                len,
-                &digest,
-                0o644,
-                |hdr| validate_dtlto_elf_header(hdr, target_triple),
-            )
-            .is_ok()
+            copy_fd_to_confined_readonly_atomic(&mut file, len, emit_dir_canon, out_rel).is_ok()
         };
 
         if materialized {
@@ -2476,7 +2638,6 @@ impl LocalDtltoObjCache {
                 && mtime.elapsed().unwrap_or(Duration::ZERO)
                     > LOCAL_DTLTO_OBJ_CACHE_MTIME_TOUCH_INTERVAL
             {
-                #[cfg(unix)]
                 unsafe {
                     libc::futimens(file.as_raw_fd(), std::ptr::null());
                 }
@@ -2574,29 +2735,14 @@ impl LocalDtltoObjCache {
             return true;
         }
 
-        if safe_fs::open_confined_dir_nofollow(&self.objects_dir, Path::new(bucket_name)).is_err() {
-            return false;
-        }
         let Ok(mut src_file) = safe_fs::open_confined_regular_file(emit_dir_canon, out_rel) else {
             return false;
         };
         let Ok(meta) = src_file.metadata() else {
             return false;
         };
-        let len = meta.len();
-        if len == 0 || len > MAX_BITCODE_OBJECT_BYTES as u64 {
-            return false;
-        }
-        let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&self.tmp_dir) else {
-            return false;
-        };
-        if std::io::copy(&mut src_file, &mut tmp).is_err() || tmp.as_file().flush().is_err() {
-            return false;
-        }
-        if fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o444)).is_err() {
-            return false;
-        }
-        tmp.persist(self.objects_dir.join(&obj_rel)).is_ok()
+        copy_fd_to_confined_readonly_atomic(&mut src_file, meta.len(), &self.objects_dir, &obj_rel)
+            .is_ok()
     }
 
     fn evict_if_needed(&self) {
@@ -2630,6 +2776,10 @@ impl LocalDtltoObjCache {
             if !ft.is_dir() || ft.is_symlink() {
                 continue;
             }
+            let bucket_name = bucket_res.file_name();
+            let Some(bucket_str) = bucket_name.to_str() else {
+                continue;
+            };
             let Ok(files) = fs::read_dir(bucket_res.path()) else {
                 continue;
             };
@@ -2644,16 +2794,26 @@ impl LocalDtltoObjCache {
                 let Some(name_str) = name.to_str() else {
                     continue;
                 };
-                if name_str.starts_with('.') || !name_str.ends_with(".o") {
-                    continue;
-                }
+                let rel_path = Path::new(bucket_str).join(name_str);
                 let Ok(meta) = file_res.metadata() else {
                     continue;
                 };
+                if name_str.starts_with(".tmp.") {
+                    if let Ok(mtime) = meta.modified()
+                        && mtime.elapsed().unwrap_or(Duration::ZERO)
+                            > LOCAL_DTLTO_OBJ_CACHE_STALE_TMP_AGE
+                    {
+                        let _ = safe_fs::unlink_confined_file(&self.objects_dir, &rel_path);
+                    }
+                    continue;
+                }
+                if name_str.starts_with('.') || !name_str.ends_with(".o") {
+                    continue;
+                }
                 let size = meta.len();
                 let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                 total_bytes = total_bytes.saturating_add(size);
-                entries.push((mtime, size, file_res.path()));
+                entries.push((mtime, size, rel_path));
             }
         }
 
@@ -2663,11 +2823,11 @@ impl LocalDtltoObjCache {
         let target_bytes =
             ((self.max_bytes as u128 * LOCAL_DTLTO_OBJ_CACHE_EVICT_TARGET_PCT as u128) / 100) as u64;
         entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
-        for (_mtime, size, path) in entries {
+        for (_mtime, size, rel_path) in entries {
             if total_bytes <= target_bytes {
                 break;
             }
-            if fs::remove_file(&path).is_ok() {
+            if safe_fs::unlink_confined_file(&self.objects_dir, &rel_path).is_ok() {
                 total_bytes = total_bytes.saturating_sub(size);
             }
         }
@@ -2907,6 +3067,38 @@ impl Drop for AbortOnDrop {
     }
 }
 
+fn build_filtered_dtlto_submit(
+    submit: &ClientDtltoSubmit,
+    missed_orig_indices: &[usize],
+) -> ClientDtltoSubmit {
+    let mut referenced_digests: HashSet<&str> = HashSet::new();
+    let mut filtered_jobs: Vec<ThinLtoJobSpec> = Vec::with_capacity(missed_orig_indices.len());
+    for (new_idx, &orig_idx) in missed_orig_indices.iter().enumerate() {
+        let mut job = submit.jobs[orig_idx].clone();
+        job.job_index = new_idx as u32;
+        referenced_digests.insert(submit.jobs[orig_idx].primary_bc_digest.as_str());
+        referenced_digests.insert(submit.jobs[orig_idx].index_bc_digest.as_str());
+        for imp in &submit.jobs[orig_idx].imports {
+            referenced_digests.insert(imp.digest.as_str());
+        }
+        filtered_jobs.push(job);
+    }
+    let mut filtered_input_sizes: Vec<DtltoInputSize> = submit
+        .input_sizes
+        .iter()
+        .filter(|entry| referenced_digests.contains(entry.digest.as_str()))
+        .cloned()
+        .collect();
+    filtered_input_sizes.sort_by(|a, b| a.digest.cmp(&b.digest));
+    ClientDtltoSubmit {
+        llvm_major: submit.llvm_major,
+        target_triple: submit.target_triple.clone(),
+        common_backend_args: submit.common_backend_args.clone(),
+        jobs: filtered_jobs,
+        input_sizes: filtered_input_sizes,
+    }
+}
+
 async fn run_local_dtlto_distribute_inner(
     dist_file_path: &str,
     cfg: &LocalDtltoSessionConfig,
@@ -2914,6 +3106,27 @@ async fn run_local_dtlto_distribute_inner(
     stage_tmp_dir: &Path,
     http_client: &reqwest::Client,
     shared: &SharedBridgeState,
+) -> Result<(), String> {
+    run_local_dtlto_distribute_inner_with_cache_max_bytes(
+        dist_file_path,
+        cfg,
+        stage_dir,
+        stage_tmp_dir,
+        http_client,
+        shared,
+        resolve_local_dtlto_obj_cache_max_bytes(),
+    )
+    .await
+}
+
+async fn run_local_dtlto_distribute_inner_with_cache_max_bytes(
+    dist_file_path: &str,
+    cfg: &LocalDtltoSessionConfig,
+    stage_dir: &Path,
+    stage_tmp_dir: &Path,
+    http_client: &reqwest::Client,
+    shared: &SharedBridgeState,
+    obj_cache_max_bytes: u64,
 ) -> Result<(), String> {
     let start = Instant::now();
     let host_cwd = shared
@@ -2965,7 +3178,7 @@ async fn run_local_dtlto_distribute_inner(
 
     let obj_cache = Arc::new(LocalDtltoObjCache::open(
         &cfg.rlib_cache_dir,
-        resolve_local_dtlto_obj_cache_max_bytes(),
+        obj_cache_max_bytes,
     ));
     let (local_hit_count, missed_orig_indices) = if obj_cache.is_enabled() {
         let obj_cache_c = Arc::clone(&obj_cache);
@@ -2995,33 +3208,7 @@ async fn run_local_dtlto_distribute_inner(
         return Ok(());
     }
 
-    let mut referenced_digests: HashSet<&str> = HashSet::new();
-    let mut filtered_jobs: Vec<ThinLtoJobSpec> = Vec::with_capacity(missed_orig_indices.len());
-    for (new_idx, &orig_idx) in missed_orig_indices.iter().enumerate() {
-        let mut job = parsed.submit.jobs[orig_idx].clone();
-        job.job_index = new_idx as u32;
-        referenced_digests.insert(parsed.submit.jobs[orig_idx].primary_bc_digest.as_str());
-        referenced_digests.insert(parsed.submit.jobs[orig_idx].index_bc_digest.as_str());
-        for imp in &parsed.submit.jobs[orig_idx].imports {
-            referenced_digests.insert(imp.digest.as_str());
-        }
-        filtered_jobs.push(job);
-    }
-    let mut filtered_input_sizes: Vec<DtltoInputSize> = parsed
-        .submit
-        .input_sizes
-        .iter()
-        .filter(|entry| referenced_digests.contains(entry.digest.as_str()))
-        .cloned()
-        .collect();
-    filtered_input_sizes.sort_by(|a, b| a.digest.cmp(&b.digest));
-    let filtered_submit = ClientDtltoSubmit {
-        llvm_major: parsed.submit.llvm_major,
-        target_triple: parsed.submit.target_triple.clone(),
-        common_backend_args: parsed.submit.common_backend_args.clone(),
-        jobs: filtered_jobs,
-        input_sizes: filtered_input_sizes,
-    };
+    let filtered_submit = build_filtered_dtlto_submit(&parsed.submit, &missed_orig_indices);
 
     let transport = CoordinatorClientTransport::from_client_config(&cfg.config.client)
         .map_err(|e| format!("failed building coordinator transport: {e:#}"))?;
@@ -3319,39 +3506,39 @@ async fn run_local_dtlto_distribute_inner(
                         }
                         seen[idx] = true;
                         received_count += 1;
+                        let orig_idx = missed_orig_indices[idx];
 
                         if res.compile_locally {
-                            local_jobs.push(missed_orig_indices[idx]);
+                            local_jobs.push(orig_idx);
                             continue;
                         }
                         if !res.error.is_empty() {
-                            first_err = Some(format!("DTLTO job {idx} failed: {}", res.error));
+                            first_err = Some(format!("DTLTO job {orig_idx} failed: {}", res.error));
                             continue;
                         }
                         if res.obj_raw_size == 0
                             || res.obj_raw_size > MAX_BITCODE_OBJECT_BYTES as u64
                         {
                             first_err = Some(format!(
-                                "DTLTO job {idx} returned invalid obj_raw_size {}",
+                                "DTLTO job {orig_idx} returned invalid obj_raw_size {}",
                                 res.obj_raw_size
                             ));
                             continue;
                         }
                         if !is_valid_blake3_hex(&res.obj_digest) {
                             first_err = Some(format!(
-                                "DTLTO job {idx} returned invalid obj_digest {:?}",
+                                "DTLTO job {orig_idx} returned invalid obj_digest {:?}",
                                 res.obj_digest
                             ));
                             continue;
                         }
                         if res.obj_zstd_inline.is_empty() && res.obj_presigned_get_url.is_empty() {
                             first_err = Some(format!(
-                                "DTLTO job {idx} returned neither inline nor presigned .o payload"
+                                "DTLTO job {orig_idx} returned neither inline nor presigned .o payload"
                             ));
                             continue;
                         }
 
-                        let orig_idx = missed_orig_indices[idx];
                         let http_c = http_client.clone();
                         let target_c = cfg.target_triple.clone();
                         let emit_dir_c = parsed.emit_dir_canon.clone();
@@ -4215,12 +4402,8 @@ mod tests {
         assert!(cache.put_from_confined_output(&emit_dir, out3_rel, &k3));
 
         // Set explicit decreasing ages via utimensat so mtime order is strictly k1 < k2 < k3.
-        let set_age = |key: &str, secs_ago: i64| {
-            let p = cache
-                .objects_dir
-                .join(&key[0..2])
-                .join(format!("{key}.o"));
-            let f = OpenOptions::new().read(true).open(&p).unwrap();
+        let set_age = |path: &Path, secs_ago: libc::time_t| {
+            let f = OpenOptions::new().read(true).open(path).unwrap();
             let mut tv: [libc::timespec; 2] = unsafe { std::mem::zeroed() };
             let now = unsafe { libc::time(std::ptr::null_mut()) };
             tv[0].tv_sec = now - secs_ago;
@@ -4228,18 +4411,501 @@ mod tests {
             let rc = unsafe { libc::futimens(f.as_raw_fd(), tv.as_ptr()) };
             assert_eq!(rc, 0, "futimens failed: {}", std::io::Error::last_os_error());
         };
-        set_age(&k1, 300);
-        set_age(&k2, 200);
-        set_age(&k3, 10);
-
-        cache.evict_if_needed();
-
         let p1 = cache.objects_dir.join(&k1[0..2]).join(format!("{k1}.o"));
         let p2 = cache.objects_dir.join(&k2[0..2]).join(format!("{k2}.o"));
         let p3 = cache.objects_dir.join(&k3[0..2]).join(format!("{k3}.o"));
+        set_age(&p1, 300);
+        set_age(&p2, 200);
+        set_age(&p3, 10);
+
+        // Aged .tmp.* (>1h) must be swept during eviction while fresh .tmp.* is preserved.
+        let stale_tmp = cache.objects_dir.join(&k3[0..2]).join(".tmp.obj.stale");
+        let fresh_tmp = cache.objects_dir.join(&k3[0..2]).join(".tmp.obj.fresh");
+        fs::write(&stale_tmp, b"stale").unwrap();
+        fs::write(&fresh_tmp, b"fresh").unwrap();
+        set_age(&stale_tmp, 7200);
+        set_age(&fresh_tmp, 10);
+
+        cache.evict_if_needed();
+
         assert!(!p1.exists(), "oldest entry k1 must be evicted");
         assert!(!p2.exists(), "second oldest entry k2 must be evicted to reach 85% target");
         assert!(p3.exists(), "newest entry k3 must remain");
+        assert!(!stale_tmp.exists(), "aged .tmp.* entry must be swept");
+        assert!(fresh_tmp.exists(), "fresh .tmp.* entry must be preserved");
+    }
+
+    #[test]
+    fn resolve_local_dtlto_obj_cache_max_bytes_from_str_parses_default_zero_custom_and_invalid() {
+        assert_eq!(
+            resolve_local_dtlto_obj_cache_max_bytes_from_str(None),
+            DEFAULT_LOCAL_DTLTO_OBJ_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            resolve_local_dtlto_obj_cache_max_bytes_from_str(Some("0")),
+            0
+        );
+        assert_eq!(
+            resolve_local_dtlto_obj_cache_max_bytes_from_str(Some(" 1048576 ")),
+            1048576
+        );
+        assert_eq!(
+            resolve_local_dtlto_obj_cache_max_bytes_from_str(Some("not-a-number")),
+            DEFAULT_LOCAL_DTLTO_OBJ_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            resolve_local_dtlto_obj_cache_max_bytes_from_str(Some("-5")),
+            DEFAULT_LOCAL_DTLTO_OBJ_CACHE_MAX_BYTES
+        );
+    }
+
+    #[test]
+    fn local_dtlto_obj_cache_batch_hardening_stale_readonly_corrupt_self_heal_and_mtime_touch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rlib_cache_dir = tmp.path().join("client_cache");
+        let emit_dir_raw = tmp.path().join("emit");
+        fs::create_dir_all(&emit_dir_raw).unwrap();
+        let emit_dir = fs::canonicalize(&emit_dir_raw).unwrap();
+
+        let cache = LocalDtltoObjCache::open(&rlib_cache_dir, 64 * 1024 * 1024);
+
+        let obj0 = make_minimal_elf64_le_rel(b"obj-0-payload");
+        let obj1 = make_minimal_elf64_le_rel(b"obj-1-payload");
+        let k0 = blake3::hash(b"batch-k0").to_hex().to_string();
+        let k1 = blake3::hash(b"batch-k1").to_hex().to_string();
+        let k2 = blake3::hash(b"batch-k2").to_hex().to_string();
+
+        // Seed k0 and k1 into cache.
+        fs::write(emit_dir.join("seed0.o"), &obj0).unwrap();
+        fs::write(emit_dir.join("seed1.o"), &obj1).unwrap();
+        assert!(cache.put_from_confined_output(&emit_dir, Path::new("seed0.o"), &k0));
+        assert!(cache.put_from_confined_output(&emit_dir, Path::new("seed1.o"), &k1));
+
+        // 1. All-hit, including overwriting a stale 0o444 file at out_rel[0].
+        let out_rels = vec![
+            PathBuf::from("out0.o"),
+            PathBuf::from("out1.o"),
+        ];
+        fs::write(emit_dir.join("out0.o"), b"stale-readonly-bytes").unwrap();
+        fs::set_permissions(emit_dir.join("out0.o"), fs::Permissions::from_mode(0o444)).unwrap();
+
+        // Age k0 > 60s so hit refreshes its mtime via futimens; keep k1 fresh.
+        let p0 = cache.objects_dir.join(&k0[0..2]).join(format!("{k0}.o"));
+        let f0 = OpenOptions::new().read(true).open(&p0).unwrap();
+        let mut tv: [libc::timespec; 2] = unsafe { std::mem::zeroed() };
+        let now = unsafe { libc::time(std::ptr::null_mut()) };
+        tv[0].tv_sec = now - 120;
+        tv[1].tv_sec = now - 120;
+        assert_eq!(unsafe { libc::futimens(f0.as_raw_fd(), tv.as_ptr()) }, 0);
+        drop(f0);
+
+        let (hits, missed) = cache.lookup_and_materialize_batch(
+            &[k0.clone(), k1.clone()],
+            &emit_dir,
+            &out_rels,
+            "x86_64-unknown-linux-gnu",
+        );
+        assert_eq!(hits, 2);
+        assert!(missed.is_empty());
+        assert_eq!(fs::read(emit_dir.join("out0.o")).unwrap(), obj0);
+        assert_eq!(fs::read(emit_dir.join("out1.o")).unwrap(), obj1);
+        let refreshed_mtime = fs::metadata(&p0).unwrap().modified().unwrap();
+        assert!(
+            refreshed_mtime.elapsed().unwrap_or(Duration::ZERO) < Duration::from_secs(10),
+            "hit on >60s old cached .o must refresh mtime"
+        );
+
+        // 2. Corrupt/non-ELF cached entry at k1 is rejected, self-healed (unlinked), and treated as miss.
+        let p1 = cache.objects_dir.join(&k1[0..2]).join(format!("{k1}.o"));
+        fs::set_permissions(&p1, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&p1, b"not-an-elf-object").unwrap();
+        fs::remove_file(emit_dir.join("out1.o")).unwrap();
+
+        let out_rels_3 = vec![
+            PathBuf::from("out0.o"),
+            PathBuf::from("out1.o"),
+            PathBuf::from("out2.o"),
+        ];
+        let (hits_partial, missed_partial) = cache.lookup_and_materialize_batch(
+            &[k0.clone(), k1.clone(), k2.clone()],
+            &emit_dir,
+            &out_rels_3,
+            "x86_64-unknown-linux-gnu",
+        );
+        assert_eq!(hits_partial, 1);
+        assert_eq!(missed_partial, vec![1, 2]);
+        assert!(!p1.exists(), "corrupt cached .o must be unlinked (self-healed)");
+        assert!(!emit_dir.join("out1.o").exists());
+
+        // 3. All-miss batch.
+        let (hits_none, missed_all) = cache.lookup_and_materialize_batch(
+            &[k1, k2],
+            &emit_dir,
+            &[PathBuf::from("m1.o"), PathBuf::from("m2.o")],
+            "x86_64-unknown-linux-gnu",
+        );
+        assert_eq!(hits_none, 0);
+        assert_eq!(missed_all, vec![0, 1]);
+    }
+
+    #[test]
+    fn build_filtered_dtlto_submit_excludes_hit_jobs_and_unreferenced_inputs() {
+        let d = |c: char| std::iter::repeat_n(c, 64).collect::<String>();
+        let d_shared = d('a');
+        let d_hit_only_prim = d('b');
+        let d_hit_only_idx = d('c');
+        let d_hit_only_imp = d('d');
+        let d_m0_prim = d('e');
+        let d_m0_idx = d('f');
+        let d_m2_prim = d('1');
+        let d_m2_idx = d('2');
+        let d_m2_imp = d('3');
+
+        let make_job = |job_index: u32, p: &str, idx: &str, imps: Vec<&str>| ThinLtoJobSpec {
+            job_index,
+            primary_bc_name: format!("p{job_index}.bc"),
+            primary_bc_digest: p.to_string(),
+            index_bc_name: format!("{idx}.thinlto.bc"),
+            index_bc_digest: idx.to_string(),
+            imports: imps
+                .into_iter()
+                .enumerate()
+                .map(|(i, dg)| ThinLtoImportInput {
+                    name: format!("imp{i}.bc"),
+                    digest: dg.to_string(),
+                })
+                .collect(),
+            primary_bc_raw_size: 128,
+            cluster_affinity_digest: String::new(),
+        };
+
+        let mut input_sizes = vec![
+            DtltoInputSize { digest: d_shared.clone(), raw_size: 10 },
+            DtltoInputSize { digest: d_hit_only_prim.clone(), raw_size: 20 },
+            DtltoInputSize { digest: d_hit_only_idx.clone(), raw_size: 30 },
+            DtltoInputSize { digest: d_hit_only_imp.clone(), raw_size: 40 },
+            DtltoInputSize { digest: d_m0_prim.clone(), raw_size: 50 },
+            DtltoInputSize { digest: d_m0_idx.clone(), raw_size: 60 },
+            DtltoInputSize { digest: d_m2_prim.clone(), raw_size: 70 },
+            DtltoInputSize { digest: d_m2_idx.clone(), raw_size: 80 },
+            DtltoInputSize { digest: d_m2_imp.clone(), raw_size: 90 },
+        ];
+        input_sizes.sort_by(|a, b| a.digest.cmp(&b.digest));
+
+        let full = ClientDtltoSubmit {
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            common_backend_args: vec!["-O2".to_string()],
+            jobs: vec![
+                make_job(0, &d_m0_prim, &d_m0_idx, vec![&d_shared]),
+                make_job(1, &d_hit_only_prim, &d_hit_only_idx, vec![&d_hit_only_imp, &d_shared]),
+                make_job(2, &d_m2_prim, &d_m2_idx, vec![&d_m2_imp]),
+            ],
+            input_sizes,
+        };
+
+        // Job 1 hit locally; jobs 0 and 2 missed.
+        let filtered = build_filtered_dtlto_submit(&full, &[0, 2]);
+        assert_eq!(filtered.jobs.len(), 2);
+        assert_eq!(filtered.jobs[0].job_index, 0);
+        assert_eq!(filtered.jobs[0].primary_bc_digest, d_m0_prim);
+        assert_eq!(filtered.jobs[1].job_index, 1);
+        assert_eq!(filtered.jobs[1].primary_bc_digest, d_m2_prim);
+
+        let mut expected_digests = vec![
+            d_shared, d_m0_prim, d_m0_idx, d_m2_prim, d_m2_idx, d_m2_imp,
+        ];
+        expected_digests.sort();
+        let actual_digests: Vec<String> = filtered
+            .input_sizes
+            .iter()
+            .map(|e| e.digest.clone())
+            .collect();
+        assert_eq!(actual_digests, expected_digests);
+    }
+
+    #[tokio::test]
+    async fn distribute_partial_hit_remaps_orig_indices_local_fallback_and_telemetry() {
+        use std::pin::Pin;
+        use tonic::transport::Server;
+        use crate::proto::client_dtlto_service_server::{
+            ClientDtltoService, ClientDtltoServiceServer,
+        };
+        use crate::proto::ClientDtltoBatchPlan;
+
+        struct MockRemoteCoord {
+            recorded_submit: Arc<Mutex<Option<ClientDtltoSubmit>>>,
+            remote_obj_bytes: Vec<u8>,
+        }
+
+        #[tonic::async_trait]
+        impl ClientDtltoService for MockRemoteCoord {
+            type RunClientDtltoBatchStream = Pin<
+                Box<
+                    dyn tokio_stream::Stream<Item = Result<CoordinatorToClientDtlto, tonic::Status>>
+                        + Send,
+                >,
+            >;
+
+            async fn run_client_dtlto_batch(
+                &self,
+                request: tonic::Request<tonic::Streaming<ClientDtltoToCoordinator>>,
+            ) -> Result<tonic::Response<Self::RunClientDtltoBatchStream>, tonic::Status> {
+                let mut inbound = request.into_inner();
+                let first = inbound.message().await?.ok_or_else(|| {
+                    tonic::Status::invalid_argument("missing ClientDtltoSubmit")
+                })?;
+                let submit = match first.msg {
+                    Some(client_dtlto_to_coordinator::Msg::Submit(s)) => s,
+                    _ => return Err(tonic::Status::invalid_argument("expected Submit")),
+                };
+                *self.recorded_submit.lock().unwrap() = Some(submit);
+
+                let obj_digest = blake3::hash(&self.remote_obj_bytes).to_hex().to_string();
+                let obj_zstd = zstd::bulk::compress(&self.remote_obj_bytes, 1).unwrap();
+                let batch_id = "cdtlto-mock-1".to_string();
+                let msgs = vec![
+                    Ok(CoordinatorToClientDtlto {
+                        msg: Some(coordinator_to_client_dtlto::Msg::BatchPlan(
+                            ClientDtltoBatchPlan {
+                                batch_id: batch_id.clone(),
+                                rejected_reason: String::new(),
+                                upload_items: Vec::new(),
+                                cache_hit_count: 1,
+                                miss_job_count: 1,
+                            },
+                        )),
+                    }),
+                    // Filtered job 0 -> orig job 0 (remote inline .o).
+                    Ok(CoordinatorToClientDtlto {
+                        msg: Some(coordinator_to_client_dtlto::Msg::JobResult(
+                            ClientDtltoJobResult {
+                                batch_id: batch_id.clone(),
+                                job_index: 0,
+                                compile_locally: false,
+                                obj_digest,
+                                obj_raw_size: self.remote_obj_bytes.len() as u64,
+                                obj_zstd_inline: obj_zstd,
+                                obj_presigned_get_url: String::new(),
+                                error: String::new(),
+                                from_cache: true,
+                            },
+                        )),
+                    }),
+                    // Filtered job 1 -> orig job 2 (compile_locally fallback).
+                    Ok(CoordinatorToClientDtlto {
+                        msg: Some(coordinator_to_client_dtlto::Msg::JobResult(
+                            ClientDtltoJobResult {
+                                batch_id,
+                                job_index: 1,
+                                compile_locally: true,
+                                obj_digest: String::new(),
+                                obj_raw_size: 0,
+                                obj_zstd_inline: Vec::new(),
+                                obj_presigned_get_url: String::new(),
+                                error: String::new(),
+                                from_cache: false,
+                            },
+                        )),
+                    }),
+                ];
+                Ok(tonic::Response::new(Box::pin(tokio_stream::iter(msgs))))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let host_cwd = tmp.path().join("ws");
+        let emit_dir = host_cwd.join("target/release/deps");
+        let stage_dir = tmp.path().join("stage");
+        let stage_tmp_dir = tmp.path().join("stage_tmp");
+        let rlib_cache_dir = tmp.path().join("cache");
+        fs::create_dir_all(&emit_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+        fs::create_dir_all(&stage_tmp_dir).unwrap();
+
+        let obj_local_hit = make_minimal_elf64_le_rel(b"local-cache-hit-j1");
+        let obj_remote_hit = make_minimal_elf64_le_rel(b"remote-inline-hit-j0");
+        let obj_local_cc = make_minimal_elf64_le_rel(b"local-bwrap-fallback-j2");
+
+        // Create fake bwrap script that writes `obj_local_cc` to `-o <path>` and exits 0.
+        let fake_cc_out_src = tmp.path().join("fake_cc.o");
+        fs::write(&fake_cc_out_src, &obj_local_cc).unwrap();
+        let fake_bwrap = tmp.path().join("fake-bwrap.sh");
+        fs::write(
+            &fake_bwrap,
+            format!(
+                "#!/bin/sh\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\ncp \"{}\" \"$out\"\n",
+                fake_cc_out_src.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded_submit = Arc::new(Mutex::new(None));
+        let svc = MockRemoteCoord {
+            recorded_submit: Arc::clone(&recorded_submit),
+            remote_obj_bytes: obj_remote_hit.clone(),
+        };
+        let srv_handle = tokio::spawn(async move {
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+            let _ = Server::builder()
+                .add_service(ClientDtltoServiceServer::new(svc))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let mut staged_bc_digests = HashMap::new();
+        let mut jobs_json = Vec::new();
+        let mut job_specs_for_key = Vec::new();
+        for idx in 0..3usize {
+            let mut bc = b"BC\xc0\xdeprimary-".to_vec();
+            bc.extend_from_slice(idx.to_string().as_bytes());
+            let d_bc = blake3::hash(&bc).to_hex().to_string();
+            let bc_name = format!("{d_bc}.bc");
+            fs::write(stage_dir.join(&bc_name), &bc).unwrap();
+            staged_bc_digests.insert(bc_name.clone(), (d_bc.clone(), bc.len() as u64));
+
+            let mut idx_bytes = b"BC\xc0\xdeindex-".to_vec();
+            idx_bytes.extend_from_slice(idx.to_string().as_bytes());
+            let d_idx = blake3::hash(&idx_bytes).to_hex().to_string();
+            let idx_rel = format!("target/release/deps/j{idx}.thinlto.bc");
+            fs::write(host_cwd.join(&idx_rel), &idx_bytes).unwrap();
+
+            let out_rel = format!("target/release/deps/j{idx}.o");
+            jobs_json.push(serde_json::json!({
+                "args": [
+                    format!("/__shardc__/dtlto/{bc_name}"),
+                    format!("-fthinlto-index={idx_rel}"),
+                    "-o",
+                    out_rel,
+                ],
+                "inputs": [
+                    format!("/__shardc__/dtlto/{bc_name}"),
+                    idx_rel,
+                ],
+                "outputs": [out_rel],
+            }));
+            job_specs_for_key.push(ThinLtoJobSpec {
+                job_index: idx as u32,
+                primary_bc_name: bc_name,
+                primary_bc_digest: d_bc,
+                index_bc_name: format!("{d_idx}.thinlto.bc"),
+                index_bc_digest: d_idx,
+                imports: Vec::new(),
+                primary_bc_raw_size: bc.len() as u64,
+                cluster_affinity_digest: String::new(),
+            });
+        }
+        let dist_rel = "target/release/deps/app.dist-file.json";
+        let dist_json = serde_json::json!({
+            "common": {
+                "args": ["/__shardc__/dtlto-clang", "-c", "-O2", "--target=x86_64-unknown-linux-gnu"],
+                "inputs": []
+            },
+            "jobs": jobs_json,
+        });
+        fs::write(host_cwd.join(dist_rel), serde_json::to_vec(&dist_json).unwrap()).unwrap();
+
+        let validated_common_args = vec![
+            "-O2".to_string(),
+            "--target=x86_64-unknown-linux-gnu".to_string(),
+        ];
+        // Pre-seed job 1 into LocalDtltoObjCache.
+        let obj_cache = LocalDtltoObjCache::open(&rlib_cache_dir, 64 * 1024 * 1024);
+        let k1 = compute_dtlto_object_cache_key(
+            "local",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &validated_common_args,
+            &job_specs_for_key[1],
+        )
+        .unwrap();
+        let emit_canon = fs::canonicalize(&emit_dir).unwrap();
+        fs::write(emit_canon.join("seed1.o"), &obj_local_hit).unwrap();
+        assert!(obj_cache.put_from_confined_output(&emit_canon, Path::new("seed1.o"), &k1));
+        fs::remove_file(emit_canon.join("seed1.o")).unwrap();
+
+        let mut config = Config::default();
+        config.client.coordinator_url = format!("http://{addr}");
+        let session_cfg = LocalDtltoSessionConfig {
+            config,
+            prereqs: LocalDtltoPrereqs {
+                rust_lld_bin: PathBuf::from("/unused/rust-lld"),
+                bwrap_bin: fake_bwrap.clone(),
+                local_clang_bin: Some(PathBuf::from("/unused/clang")),
+            },
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_major: 22,
+            precomputed_rlib_digests: HashMap::new(),
+            rlib_cache_dir: rlib_cache_dir.clone(),
+        };
+
+        let shared = SharedBridgeState::new();
+        *shared.host_cwd.lock().unwrap() = Some(host_cwd);
+        *shared.staged_bc_digests.lock().unwrap() = staged_bc_digests;
+        let http_client = reqwest::Client::new();
+
+        run_local_dtlto_distribute_inner_with_cache_max_bytes(
+            dist_rel,
+            &session_cfg,
+            &stage_dir,
+            &stage_tmp_dir,
+            &http_client,
+            &shared,
+            64 * 1024 * 1024,
+        )
+        .await
+        .expect("partial-hit distribute must succeed");
+        srv_handle.abort();
+
+        // 1. Mock coordinator saw only jobs 0 and 2 renumbered 0, 1.
+        let sent = recorded_submit.lock().unwrap().clone().unwrap();
+        assert_eq!(sent.jobs.len(), 2);
+        assert_eq!(sent.jobs[0].job_index, 0);
+        assert_eq!(
+            sent.jobs[0].primary_bc_digest,
+            job_specs_for_key[0].primary_bc_digest
+        );
+        assert_eq!(sent.jobs[1].job_index, 1);
+        assert_eq!(
+            sent.jobs[1].primary_bc_digest,
+            job_specs_for_key[2].primary_bc_digest
+        );
+
+        // 2. All 3 outputs materialized in emit_dir at their original paths.
+        assert_eq!(fs::read(emit_dir.join("j0.o")).unwrap(), obj_remote_hit);
+        assert_eq!(fs::read(emit_dir.join("j1.o")).unwrap(), obj_local_hit);
+        assert_eq!(fs::read(emit_dir.join("j2.o")).unwrap(), obj_local_cc);
+
+        // 3. Missed jobs 0 and 2 were stored in LocalDtltoObjCache.
+        let k0 = compute_dtlto_object_cache_key(
+            "local",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &validated_common_args,
+            &job_specs_for_key[0],
+        )
+        .unwrap();
+        let k2 = compute_dtlto_object_cache_key(
+            "local",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &validated_common_args,
+            &job_specs_for_key[2],
+        )
+        .unwrap();
+        assert!(obj_cache.objects_dir.join(&k0[0..2]).join(format!("{k0}.o")).exists());
+        assert!(obj_cache.objects_dir.join(&k2[0..2]).join(format!("{k2}.o")).exists());
+
+        // 4. Telemetry accurately sums local hits + remote hits.
+        let telem = shared.telemetry.lock().unwrap().clone().unwrap();
+        assert_eq!(telem.jobs, 3);
+        assert_eq!(telem.hits, 2); // 1 local hit + 1 remote cache_hit_count
+        assert_eq!(telem.misses, 1);
+        assert_eq!(telem.local_fallback_jobs, 1);
+        assert!(telem.fallback_reason.is_empty());
     }
 
     #[test]
@@ -4420,12 +5086,13 @@ mod tests {
         digest_map.insert(d2.clone(), hf2);
         digest_map.insert(d3.clone(), hf3);
 
+        let pack_raw_len = (raw0.len() + raw1.len()) as u64;
         let items = vec![
             ClientDtltoPlannedUploadItem {
                 item_id: "p0".to_string(),
                 is_pack: true,
                 member_digests: vec![d0.clone(), d1.clone()],
-                total_raw_bytes: (raw0.len() + raw1.len()) as u64,
+                total_raw_bytes: pack_raw_len,
             },
             ClientDtltoPlannedUploadItem {
                 item_id: d2.clone(),
@@ -4510,5 +5177,34 @@ mod tests {
         }
         assert!(total_in_memory <= 100);
         assert_eq!(spill_count, items.len());
+        drop(spilled);
+
+        // Error propagation + spill file cleanup on sibling failure.
+        let err_spill_dir = tmp.path().join("err_spill");
+        fs::create_dir_all(&err_spill_dir).unwrap();
+        let bad_digest = blake3::hash(b"missing-from-map").to_hex().to_string();
+        let failing_items = vec![
+            ClientDtltoPlannedUploadItem {
+                item_id: "p0".to_string(),
+                is_pack: true,
+                member_digests: vec![d0, d1],
+                total_raw_bytes: pack_raw_len,
+            },
+            ClientDtltoPlannedUploadItem {
+                item_id: bad_digest.clone(),
+                is_pack: false,
+                member_digests: vec![bad_digest.clone()],
+                total_raw_bytes: 128,
+            },
+        ];
+        let err = encode_planned_upload_items_with_cap(&failing_items, &digest_map, &err_spill_dir, 1)
+            .err()
+            .expect("missing standalone digest must return Err");
+        assert!(err.contains(&bad_digest), "{err}");
+        assert_eq!(
+            fs::read_dir(&err_spill_dir).unwrap().count(),
+            0,
+            "spill files created by successful siblings must be cleaned up on error"
+        );
     }
 }
