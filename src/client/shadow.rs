@@ -937,6 +937,7 @@ async fn resolve_shadow_node_inner(
         rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     };
 
     let outcome = ctx
@@ -1302,6 +1303,7 @@ mod tests {
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         }
     }
 
@@ -2539,6 +2541,7 @@ mod tests {
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                 });

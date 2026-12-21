@@ -550,6 +550,7 @@ fn make_rs_request(
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -608,6 +609,7 @@ async fn send_success_completion_with_duration(
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -743,6 +745,7 @@ async fn run_unit_timing_roundtrip_case(case: UnitTimingRoundtripCase<'_>) {
                     inline_outputs: vec![encode_inline_blob(rlib1_digest, rlib1_bytes)],
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -873,6 +876,7 @@ async fn run_unit_timing_roundtrip_case(case: UnitTimingRoundtripCase<'_>) {
                     inline_outputs: vec![encode_inline_blob(rlib2_digest, rlib2_bytes)],
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await

@@ -607,6 +607,7 @@ fn make_rs_request(
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -665,6 +666,7 @@ async fn send_success_completion_with_duration(
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -974,6 +976,7 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
                     inline_outputs: vec![encode_inline_blob(short_rlib_digest, short_rlib_bytes)],
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -1014,6 +1017,7 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
                     inline_outputs: vec![encode_inline_blob(heavy_rlib_digest, heavy_rlib_bytes)],
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await

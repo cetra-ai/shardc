@@ -670,6 +670,7 @@ fn build_rustdoc_execute_request(
         rustdoc_merge_mode: merge_mode as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -806,6 +807,7 @@ async fn connect_mock_worker(
             supports_darwin_llvm_ar: false,
             max_job_memory_bytes: 0,
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         })),
     })
     .await
@@ -1697,6 +1699,7 @@ async fn m14b2_e2e_rustdoc_coordinator_security_validation_and_multitenant_routi
                 duration_ms: 10,
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await

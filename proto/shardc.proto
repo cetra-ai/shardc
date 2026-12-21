@@ -286,6 +286,7 @@ message WorkerSummary {
   bool supports_self_contained_linking = 22;
   bool supports_ws_extra_files = 23;
   repeated DtltoClangBackend dtlto_clang_backends = 24;
+  bool supports_binary_delta = 25;
 }
 
 message ClusterStatus {
@@ -418,6 +419,9 @@ message ExecuteRequest {
   // with ws_manifest/Cargo.toml. Must be a strict validated ancestor of CARGO_MANIFEST_DIR.
   string real_ws_manifest_root = 31;
   ThinLtoMode thinlto_mode = 32;
+  // Optional BLAKE3 hex digest of client's local base binary for striped delta transfer.
+  // Non-keyed; NEVER hashed into ActionKey or RustSingleflightKey.
+  string delta_base_digest = 33;
 }
 
 message MissingBlobsEvent {
@@ -450,6 +454,19 @@ message DtltoJobTelemetry {
   string fallback_reason = 6;
 }
 
+message BinaryDeltaDelivery {
+  string target_digest = 1;
+  string base_digest = 2;
+  string delta_digest = 3;
+  uint64 delta_size = 4;
+  uint64 encode_ms = 5;
+  oneof payload {
+    bytes inline_bytes = 6;
+    bool transient_uploaded = 7;
+    string presigned_get_url = 8;
+  }
+}
+
 message ExecuteEvent {
   oneof event {
     string accepted_job_id = 1;
@@ -470,6 +487,7 @@ message ExecuteEvent {
   repeated DirectBlobHint direct_blob_hints = 14;
   optional string matched_action_key = 16;
   optional DtltoJobTelemetry dtlto_telemetry = 17;
+  optional BinaryDeltaDelivery binary_delta = 18;
 }
 
 message InstallingToolchainEvent {
@@ -613,6 +631,7 @@ message WorkerRegister {
   bool supports_self_contained_linking = 24;
   bool supports_ws_extra_files = 25;
   repeated DtltoClangBackend dtlto_clang_backends = 26;
+  bool supports_binary_delta = 27;
 }
 
 message WorkerHeartbeat {
@@ -631,6 +650,7 @@ message JobCompleted {
   repeated InlineBlob inline_outputs = 4;
   optional DtltoJobTelemetry dtlto_telemetry = 5;
   bool dtlto_fallback = 6;
+  optional BinaryDeltaDelivery binary_delta = 7;
 }
 
 message JobExecutionError {
@@ -907,8 +927,20 @@ message CoordinatorToWorker {
   }
 }
 
+message RequestBinaryDeltaUploadUrlRequest {
+  string job_id = 1;
+  string delta_digest = 2;
+  uint64 delta_size = 3;
+}
+
+message RequestBinaryDeltaUploadUrlResponse {
+  string presigned_put_url = 1;
+  uint64 expires_at_unix_secs = 2;
+}
+
 service WorkerService {
   rpc WorkerSession(stream WorkerToCoordinator) returns (stream CoordinatorToWorker);
+  rpc RequestBinaryDeltaUploadUrl(RequestBinaryDeltaUploadUrlRequest) returns (RequestBinaryDeltaUploadUrlResponse);
 }
 
 // --- Distributed ThinLTO (DTLTO) Protocol (M2a-1) ---

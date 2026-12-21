@@ -736,6 +736,7 @@ async fn connect_mock_worker(
             supports_darwin_llvm_ar: false,
             max_job_memory_bytes: 0,
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         })),
     })
     .await
@@ -1600,6 +1601,7 @@ async fn m14a_e2e_coordinator_security_validation_and_clippy_worker_matching() {
                 duration_ms: 10,
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await

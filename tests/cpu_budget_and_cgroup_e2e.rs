@@ -466,6 +466,7 @@ fn make_mock_exec_request(
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -515,6 +516,7 @@ async fn connect_mock_worker(
             supports_darwin_llvm_ar: false,
             max_job_memory_bytes: 0,
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         })),
     })
     .await
@@ -567,6 +569,7 @@ fn completed_job_msg(job_id: String, duration_ms: u64) -> WorkerToCoordinator {
             duration_ms,
             dtlto_telemetry: None,
             dtlto_fallback: false,
+            binary_delta: None,
         })),
     }
 }
@@ -1091,6 +1094,7 @@ fn make_rlib_execute_request(
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -1593,6 +1597,14 @@ impl WorkerService for ProxyWorkerControlService {
         });
 
         Ok(Response::new(ReceiverStream::new(to_worker_rx)))
+    }
+    async fn request_binary_delta_upload_url(
+        &self,
+        _request: tonic::Request<shardc::proto::RequestBinaryDeltaUploadUrlRequest>,
+    ) -> Result<tonic::Response<shardc::proto::RequestBinaryDeltaUploadUrlResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "binary delta upload url not yet wired",
+        ))
     }
 }
 
@@ -2885,6 +2897,7 @@ async fn coordinator_oom_retries_on_higher_memory_worker_with_min_memory_bytes_a
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes,
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 })),
             })
             .await
@@ -2965,6 +2978,7 @@ async fn coordinator_oom_retries_on_higher_memory_worker_with_min_memory_bytes_a
                 duration_ms: 50,
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -3121,6 +3135,7 @@ async fn client_falls_back_locally_when_all_workers_oom() {
             supports_darwin_llvm_ar: false,
             max_job_memory_bytes: 3584 * 1024 * 1024,
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         })),
     })
     .await
@@ -3162,6 +3177,7 @@ async fn client_falls_back_locally_when_all_workers_oom() {
                             duration_ms: 25,
                             dtlto_telemetry: None,
                             dtlto_fallback: false,
+                            binary_delta: None,
                         })),
                     })
                     .await;
@@ -3288,6 +3304,7 @@ async fn high_memory_lto_compile_soft_prefers_large_worker_and_sets_8gib_attempt
                 supports_darwin_llvm_ar: false,
                 max_job_memory_bytes,
                 dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             })),
         })
         .await
@@ -3517,6 +3534,7 @@ async fn bitcode_shard0_attempt0_floor_and_sharded_oom_retry_e2e() {
                 supports_darwin_llvm_ar: false,
                 max_job_memory_bytes,
                 dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             })),
         })
         .await
@@ -3619,6 +3637,7 @@ async fn bitcode_shard0_attempt0_floor_and_sharded_oom_retry_e2e() {
                 duration_ms: 25,
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await

@@ -636,6 +636,7 @@ impl LegacyWorkerHandle {
                                                         inline_outputs,
                                                         dtlto_telemetry,
                                                         dtlto_fallback,
+                                                        binary_delta: None,
                                                     },
                                                 )),
                                             },

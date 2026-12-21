@@ -979,6 +979,7 @@ fn make_rlib_request_with_inputs(
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -1351,6 +1352,14 @@ impl WorkerService for ProxyForwarder {
             }
         });
         Ok(Response::new(ReceiverStream::new(down_rx)))
+    }
+    async fn request_binary_delta_upload_url(
+        &self,
+        _request: tonic::Request<shardc::proto::RequestBinaryDeltaUploadUrlRequest>,
+    ) -> Result<tonic::Response<shardc::proto::RequestBinaryDeltaUploadUrlResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "binary delta upload url not yet wired",
+        ))
     }
 }
 

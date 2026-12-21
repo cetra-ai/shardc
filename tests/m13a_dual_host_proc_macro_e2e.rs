@@ -1615,6 +1615,7 @@ pub fn iso_mac(_input: TokenStream) -> TokenStream {
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     };
     let dummy_key = compute_action_key(&dummy_req);
     assert!(

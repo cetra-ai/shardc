@@ -4013,6 +4013,7 @@ async fn run_wrap_traced(
                 rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
                 real_ws_manifest_root,
                 thinlto_mode,
+                delta_base_digest: String::new(),
             };
 
             let mut mapping = PathMapping {
@@ -5370,6 +5371,7 @@ async fn run_wrap_traced(
         rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     };
 
     let emit_renames = build_extra_filename_emit_renames(
@@ -9019,6 +9021,7 @@ async fn try_client_assembler_sharding(
             rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
         };
 
         let mapping = PathMapping {
@@ -11117,6 +11120,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
                 WorkerSummary {
                     worker_id: "w-slow".to_string(),
@@ -11143,6 +11147,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
             ],
             cluster_cores: 12,
@@ -11202,6 +11207,7 @@ mod tests {
                 supports_darwin_llvm_ar: false,
                 sandbox_mode: String::new(),
                 dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             }],
             cluster_cores: 16,
             total_active_jobs: 0,
@@ -11256,6 +11262,7 @@ mod tests {
                 supports_darwin_llvm_ar: false,
                 sandbox_mode: "kvm-microvm".to_string(),
                 dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             }],
             cluster_cores: 4,
             total_active_jobs: 0,
@@ -11482,6 +11489,7 @@ mod tests {
             supports_darwin_llvm_ar: false,
             sandbox_mode: sandbox_mode.to_string(),
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         };
 
         let status = ClusterStatus {
@@ -11955,6 +11963,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
                 WorkerSummary {
                     worker_id: "w-host-only".to_string(),
@@ -12000,6 +12009,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
             ],
             cluster_cores: 24,
@@ -12077,6 +12087,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
                 WorkerSummary {
                     worker_id: "w-nightly-cross".to_string(),
@@ -12125,6 +12136,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
                 WorkerSummary {
                     worker_id: "w-stable".to_string(),
@@ -12170,6 +12182,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
                 WorkerSummary {
                     worker_id: "w-stable-bc".to_string(),
@@ -12215,6 +12228,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
             ],
             cluster_cores: 32,
@@ -12298,6 +12312,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
                 WorkerSummary {
                     worker_id: "w-clif".to_string(),
@@ -12346,6 +12361,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     sandbox_mode: String::new(),
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
             ],
             ..Default::default()
@@ -12522,6 +12538,7 @@ mod tests {
                         supports_darwin_llvm_ar: false,
                         sandbox_mode: String::new(),
                         dtlto_clang_backends: Vec::new(),
+                        supports_binary_delta: false,
                     }],
                     cluster_cores: 4,
                     total_active_jobs: 0,
@@ -12640,6 +12657,7 @@ mod tests {
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                 });
@@ -20076,6 +20094,7 @@ mod tests {
                         supports_darwin_llvm_ar: false,
                         sandbox_mode: String::new(),
                         dtlto_clang_backends: Vec::new(),
+                        supports_binary_delta: false,
                     }],
                     cluster_cores: 4,
                     total_active_jobs: 0,
@@ -20184,6 +20203,7 @@ mod tests {
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                 });
@@ -20620,6 +20640,7 @@ exit 0
                         supports_darwin_llvm_ar: false,
                         sandbox_mode: String::new(),
                         dtlto_clang_backends: Vec::new(),
+                        supports_binary_delta: false,
                     }],
                     cluster_cores: 4,
                     total_active_jobs: 0,
@@ -20730,6 +20751,7 @@ exit 0
                             direct_blob_hints: Vec::new(),
                             matched_action_key: None,
                             dtlto_telemetry: None,
+                            binary_delta: None,
                         }))
                         .await;
                 });

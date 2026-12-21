@@ -619,6 +619,7 @@ impl MockNightlyWorker {
                     duration_ms: 15,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -645,6 +646,7 @@ impl MockNightlyWorker {
                     duration_ms: 10,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -815,6 +817,7 @@ fn make_nightly_execute_request(
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 

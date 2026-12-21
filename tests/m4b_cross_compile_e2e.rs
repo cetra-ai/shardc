@@ -516,6 +516,7 @@ async fn send_success_completion(
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -828,6 +829,7 @@ async fn e2e_cross_host_simulated_darwin_client_executes_on_linux_worker_and_sha
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     };
 
     let mut exec = coord.exec_client.clone();
@@ -1004,6 +1006,7 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     };
 
     // 1. Only Linux worker online: must return UnavailableReason, never AssignJob, never InstallToolchain.
@@ -1185,6 +1188,7 @@ async fn e2e_cross_target_auto_install_dispatched_to_linux_worker() {
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     };
 
     let mut s1 = exec.execute(req.clone()).await.unwrap().into_inner();

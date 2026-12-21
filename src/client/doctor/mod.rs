@@ -3594,6 +3594,7 @@ HOST_CC = "musl-gcc"
             supports_darwin_llvm_ar: true,
             sandbox_mode: String::new(),
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         };
 
         let full_status = ClusterStatus {
@@ -3717,6 +3718,7 @@ HOST_CC = "musl-gcc"
                 supports_darwin_llvm_ar: false,
                 sandbox_mode: String::new(),
                 dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             };
 
         let status_ready = ClusterStatus {

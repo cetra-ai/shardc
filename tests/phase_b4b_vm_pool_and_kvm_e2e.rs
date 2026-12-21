@@ -447,6 +447,7 @@ fn build_rust_execute_request(
         rustdoc_merge_mode: 0,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 

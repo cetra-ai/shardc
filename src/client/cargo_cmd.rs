@@ -2828,6 +2828,7 @@ mod tests {
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         };
 
         let status = ClusterStatus {
@@ -3047,6 +3048,7 @@ mod tests {
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         };
         let linux_only_worker = WorkerSummary {
             worker_id: "w-linux-only".to_string(),
@@ -3092,6 +3094,7 @@ mod tests {
             supports_darwin_llvm_ar: false,
             sandbox_mode: String::new(),
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         };
         let status = ClusterStatus {
             workers: vec![linux_cross_worker, linux_only_worker],

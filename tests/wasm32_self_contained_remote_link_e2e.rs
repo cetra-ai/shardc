@@ -1510,6 +1510,7 @@ async fn wasm32_falls_back_when_worker_lacks_self_contained_capability() {
             supports_darwin_llvm_ar: false,
             max_job_memory_bytes: 0,
             dtlto_clang_backends: Vec::new(),
+            supports_binary_delta: false,
         })),
     })
     .await

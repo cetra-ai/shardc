@@ -1025,9 +1025,34 @@ async fn send_execute_event_with_blobs(
         direct_blob_hints: Vec::new(),
         matched_action_key: None,
         dtlto_telemetry: None,
+        binary_delta: None,
     }))
     .await
     .is_ok()
+}
+
+fn scrub_delta_base_digest_for_assign(req: &mut ExecuteRequest) {
+    if req.delta_base_digest.is_empty() {
+        return;
+    }
+    if req.omit_output_blobs
+        || !crate::action_key::request_is_linked_binary(req)
+        || crate::cas::CasStore::validate_digest(&req.delta_base_digest).is_err()
+    {
+        req.delta_base_digest.clear();
+    }
+}
+
+fn filter_binary_delta_for_subscriber(
+    req: &ExecuteRequest,
+    delta: Option<&crate::proto::BinaryDeltaDelivery>,
+) -> Option<crate::proto::BinaryDeltaDelivery> {
+    if req.omit_output_blobs || req.delta_base_digest.is_empty() {
+        return None;
+    }
+    delta
+        .filter(|bd| bd.base_digest == req.delta_base_digest)
+        .cloned()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1041,6 +1066,7 @@ async fn send_completed_event(
     direct_blob_hints: Vec<DirectBlobHint>,
     matched_action_key: Option<String>,
     dtlto_telemetry: Option<crate::proto::DtltoJobTelemetry>,
+    binary_delta: Option<crate::proto::BinaryDeltaDelivery>,
 ) -> bool {
     tx.send(Ok(ExecuteEvent {
         event: Some(execute_event::Event::Completed(result)),
@@ -1053,6 +1079,7 @@ async fn send_completed_event(
         direct_blob_hints,
         matched_action_key,
         dtlto_telemetry,
+        binary_delta,
     }))
     .await
     .is_ok()
@@ -1075,6 +1102,7 @@ async fn send_accepted_event(
         direct_blob_hints: Vec::new(),
         matched_action_key: None,
         dtlto_telemetry: None,
+        binary_delta: None,
     }))
     .await
     .is_ok()
@@ -5453,11 +5481,13 @@ async fn run_execute_shards_task(
     }
 
     // 5. Dispatch AssignJob to all M remote workers.
+    let mut assign_req = base_req.clone();
+    assign_req.delta_base_digest.clear();
     for shard in &shards {
         let msg = CoordinatorToWorker {
             msg: Some(coordinator_to_worker::Msg::AssignJob(AssignJob {
                 job_id: shard.job_id.clone(),
-                request: Some(base_req.clone()),
+                request: Some(assign_req.clone()),
                 disable_pipelining: true,
                 shard_spec: Some(ShardSpec {
                     shard_index: shard.shard_index,
@@ -6007,6 +6037,7 @@ async fn handle_w0_terminal_event(
             duration_ms,
             dtlto_fallback: _,
             dtlto_telemetry: _,
+            binary_delta: _,
         }) => {
             cancel_remaining_shards(state, None, pending_remote_shards, "assembler completed")
                 .await;
@@ -6024,6 +6055,7 @@ async fn handle_w0_terminal_event(
                     true,
                     0.0,
                     Vec::new(),
+                    None,
                     None,
                     None,
                 )
@@ -6190,6 +6222,7 @@ async fn handle_w0_terminal_event(
                 0.0,
                 direct_blob_hints,
                 matched_action_key,
+                None,
                 None,
             )
             .await;
@@ -6511,10 +6544,12 @@ async fn run_bitcode_sharded_attempt(
         reason: "bitcode parent job ended",
     };
 
+    let mut assign_req = req.clone();
+    scrub_delta_base_digest_for_assign(&mut assign_req);
     let assign_msg = CoordinatorToWorker {
         msg: Some(coordinator_to_worker::Msg::AssignJob(AssignJob {
             job_id: parent_job_id.clone(),
-            request: Some(req.clone()),
+            request: Some(assign_req),
             disable_pipelining: true,
             shard_spec: None,
             bitcode_shard_spec: Some(BitcodeShardSpec {
@@ -6899,6 +6934,7 @@ async fn run_bitcode_sharded_attempt(
                         duration_ms,
                         dtlto_fallback: _,
                         dtlto_telemetry: _,
+                        binary_delta,
                     }) => {
                         let ice_under_parallel_frontend =
                             result.exit_code == 101 && shard0_parallel_frontend_threads >= 2;
@@ -6978,6 +7014,7 @@ async fn run_bitcode_sharded_attempt(
                                 true,
                                 0.0,
                                 Vec::new(),
+                                None,
                                 None,
                                 None,
                             )
@@ -7107,6 +7144,17 @@ async fn run_bitcode_sharded_attempt(
                                 disable_parallel_frontend: false, oom_min_memory_bytes: 0, saved_oom_result: None,
                             };
                         }
+                        if !req.omit_output_blobs && is_linked_bin {
+                            for out in &result.outputs {
+                                if out.size_bytes >= crate::proto::MIN_BINARY_DELTA_BYTES {
+                                    state.record_binary_delta_base(
+                                        caller_namespace,
+                                        &out.digest,
+                                        &shard0_worker_id,
+                                    );
+                                }
+                            }
+                        }
 
                         let peer_ms = peer_cpu_ms.load(Ordering::Relaxed);
                         let shard0_cpu_ms = duration_ms.saturating_mul(u64::from(
@@ -7211,6 +7259,7 @@ async fn run_bitcode_sharded_attempt(
                             direct_blob_hints,
                             matched_action_key,
                             None,
+                            binary_delta,
                         )
                         .await;
                         return ShardedAttemptOutcome::Done;
@@ -7302,6 +7351,8 @@ async fn run_sharded_attempt(
         .into_iter()
         .collect();
 
+    let mut assign_req = req.clone();
+    assign_req.delta_base_digest.clear();
     for shard in &assignment.shards {
         let role = if shard.shard_index == 0 {
             ShardRole::Assemble as i32
@@ -7311,7 +7362,7 @@ async fn run_sharded_attempt(
         let msg = CoordinatorToWorker {
             msg: Some(coordinator_to_worker::Msg::AssignJob(AssignJob {
                 job_id: shard.job_id.clone(),
-                request: Some(req.clone()),
+                request: Some(assign_req.clone()),
                 disable_pipelining: true,
                 shard_spec: Some(ShardSpec {
                     shard_index: shard.shard_index,
@@ -7714,6 +7765,7 @@ async fn run_sharded_attempt(
                                     Vec::new(),
                                     None,
                                     None,
+                                    None,
                                 )
                                 .await;
                                 return ShardedAttemptOutcome::Done;
@@ -7938,6 +7990,8 @@ async fn drive_rust_singleflight_follower(
                         state
                             .usage
                             .record_ac_hit(caller_namespace, caller_namespace == PUBLIC_NAMESPACE);
+                        let follower_delta =
+                            filter_binary_delta_for_subscriber(req, comp.binary_delta.as_ref());
                         let _ = send_completed_event(
                             tx,
                             comp.result,
@@ -7948,6 +8002,7 @@ async fn drive_rust_singleflight_follower(
                             Vec::new(),
                             comp.matched_action_key,
                             None,
+                            follower_delta,
                         )
                         .await;
                     } else {
@@ -7960,6 +8015,7 @@ async fn drive_rust_singleflight_follower(
                             comp.was_sharded,
                             comp.executed_speed_score,
                             Vec::new(),
+                            None,
                             None,
                             None,
                         )
@@ -8128,6 +8184,7 @@ async fn drive_rust_singleflight_broker(
                                 matched_action_key: ee.matched_action_key.clone(),
                                 was_sharded: ee.was_sharded,
                                 executed_speed_score: ee.executed_speed_score,
+                                binary_delta: ee.binary_delta.clone(),
                             }));
                         } else {
                             l.finish(RustFlightTerminal::Fallback);
@@ -8215,6 +8272,7 @@ async fn run_execute_task(
                     0.0,
                     Vec::new(),
                     Some(matched_key),
+                    None,
                     None,
                 )
                 .await;
@@ -8758,6 +8816,7 @@ async fn run_execute_dispatch_body(
                                 Vec::new(),
                                 None,
                                 oom_dtlto_telemetry,
+                                None,
                             )
                             .await;
                             return;
@@ -8817,6 +8876,7 @@ async fn run_execute_dispatch_body(
                                         Vec::new(),
                                         None,
                                         oom_dtlto_telemetry,
+                                        None,
                                     )
                                     .await;
                                     return;
@@ -8859,6 +8919,7 @@ async fn run_execute_dispatch_body(
                                     Vec::new(),
                                     None,
                                     oom_dtlto_telemetry,
+                                    None,
                                 )
                                 .await;
                                 return;
@@ -8923,6 +8984,7 @@ async fn run_execute_dispatch_body(
                             Vec::new(),
                             None,
                             oom_dtlto_telemetry,
+                            None,
                         )
                         .await;
                         return;
@@ -9070,10 +9132,13 @@ async fn run_execute_dispatch_body(
             0
         };
 
+        let mut assign_req = req.clone();
+        scrub_delta_base_digest_for_assign(&mut assign_req);
+
         let assign_msg = CoordinatorToWorker {
             msg: Some(coordinator_to_worker::Msg::AssignJob(AssignJob {
                 job_id: job_id.clone(),
-                request: Some(req.clone()),
+                request: Some(assign_req),
                 disable_pipelining: req.driver_kind != DriverKind::Rustc as i32 || pipelined_emitted,
                 shard_spec: None,
                 bitcode_shard_spec: None,
@@ -9144,6 +9209,7 @@ async fn run_execute_dispatch_body(
                     duration_ms,
                     dtlto_fallback,
                     dtlto_telemetry,
+                    binary_delta,
                 }) => {
                     if result.exit_code == 0 {
                         let is_linked_bin = request_is_linked_binary(&req);
@@ -9267,6 +9333,17 @@ async fn run_execute_dispatch_body(
                                     )
                                     .await;
                                     return;
+                                }
+                                if !req.omit_output_blobs && is_linked_bin {
+                                    for out in &result.outputs {
+                                        if out.size_bytes >= crate::proto::MIN_BINARY_DELTA_BYTES {
+                                            state.record_binary_delta_base(
+                                                &caller_namespace,
+                                                &out.digest,
+                                                &worker_id,
+                                            );
+                                        }
+                                    }
                                 }
                                 let exec_speed = state
                                     .worker_speed_score(&worker_id)
@@ -9399,6 +9476,7 @@ async fn run_execute_dispatch_body(
                                     direct_blob_hints,
                                     matched_action_key,
                                     dtlto_telemetry,
+                                    binary_delta,
                                 )
                                 .await;
                                 return;
@@ -9496,6 +9574,7 @@ async fn run_execute_dispatch_body(
                             Vec::new(),
                             None,
                             dtlto_telemetry,
+                            None,
                         )
                         .await;
                         return;
@@ -10090,6 +10169,7 @@ impl WorkerService for WorkerServiceImpl {
                                             duration_ms: done.duration_ms,
                                             dtlto_fallback: done.dtlto_fallback,
                                             dtlto_telemetry: done.dtlto_telemetry,
+                                            binary_delta: done.binary_delta,
                                         },
                                         None => JobEvent::Failed(
                                             "worker sent JobCompleted without result".to_string(),
@@ -10397,6 +10477,55 @@ impl WorkerService for WorkerServiceImpl {
         });
 
         Ok(Response::new(ReceiverStream::new(rx)))
+    }
+    async fn request_binary_delta_upload_url(
+        &self,
+        request: Request<crate::proto::RequestBinaryDeltaUploadUrlRequest>,
+    ) -> Result<Response<crate::proto::RequestBinaryDeltaUploadUrlResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Worker],
+            "WorkerService/RequestBinaryDeltaUploadUrl",
+        )?;
+        let Some(ref s3) = self.state.s3_cas else {
+            return Err(Status::unimplemented("S3 CAS not configured"));
+        };
+        let caller_worker_token_id: Option<&str> = match &principal {
+            AuthPrincipal::Worker { token_id, .. } => Some(token_id.as_str()),
+            AuthPrincipal::Legacy => None,
+            _ => return Err(Status::permission_denied("unauthorized caller")),
+        };
+        let req = request.into_inner();
+        if let Err(err) = CasStore::validate_digest(&req.delta_digest) {
+            return Err(Status::invalid_argument(format!(
+                "invalid binary delta digest: {err}"
+            )));
+        }
+        if !(req.delta_size > crate::proto::MAX_INLINE_DELTA_BYTES as u64
+            && req.delta_size <= crate::proto::MAX_DELTA_PAYLOAD_BYTES)
+        {
+            return Err(Status::invalid_argument(format!(
+                "binary delta_size {} out of transient bounds ({}, {}]",
+                req.delta_size,
+                crate::proto::MAX_INLINE_DELTA_BYTES,
+                crate::proto::MAX_DELTA_PAYLOAD_BYTES,
+            )));
+        }
+        let (presigned_put_url, expires_at_unix_secs) =
+            self.state.authorize_and_record_binary_delta_grant(
+                &req.job_id,
+                caller_worker_token_id,
+                &req.delta_digest,
+                req.delta_size,
+                s3,
+            )?;
+        Ok(Response::new(
+            crate::proto::RequestBinaryDeltaUploadUrlResponse {
+                presigned_put_url,
+                expires_at_unix_secs,
+            },
+        ))
     }
 }
 
@@ -12584,6 +12713,7 @@ mod tests {
             rustdoc_merge_mode: crate::proto::RustdocMergeMode::RustdocMergeDefault as i32,
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
+            delta_base_digest: String::new(),
         }
     }
 
@@ -13042,6 +13172,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -13245,6 +13376,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -13556,6 +13688,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -14095,6 +14228,7 @@ mod tests {
                 inline_outputs: vec![encode_inline_blob(out_digest.clone(), out_bytes.clone())],
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -14261,6 +14395,7 @@ mod tests {
                 )],
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -14440,6 +14575,7 @@ mod tests {
                 ],
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -14667,6 +14803,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -17434,6 +17571,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -17526,6 +17664,7 @@ mod tests {
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -17898,6 +18037,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -17973,6 +18113,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -19242,6 +19383,7 @@ mod tests {
                     duration_ms: 42,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -19469,6 +19611,7 @@ mod tests {
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -19911,6 +20054,7 @@ mod tests {
                     duration_ms: 25,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -20148,6 +20292,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -20211,6 +20356,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -20299,6 +20445,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -20380,6 +20527,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -20667,6 +20815,7 @@ mod tests {
                 duration_ms: 10,
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -20700,6 +20849,7 @@ mod tests {
                 duration_ms: 20,
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -20792,6 +20942,7 @@ mod tests {
                 duration_ms: 15,
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -20904,6 +21055,7 @@ mod tests {
                     duration_ms: 20,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -20952,6 +21104,7 @@ mod tests {
                     duration_ms: 30,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -22081,6 +22234,7 @@ mod tests {
                 supports_darwin_llvm_ar: false,
                 max_job_memory_bytes: 0,
                 dtlto_clang_backends: Vec::new(),
+                supports_binary_delta: false,
             })),
         })
         .await
@@ -22826,6 +22980,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 })),
             })
             .await
@@ -22956,6 +23111,7 @@ mod tests {
                     duration_ms: 10,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -23034,6 +23190,7 @@ mod tests {
                     duration_ms: 10,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -23117,6 +23274,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 })),
             })
             .await
@@ -23213,6 +23371,7 @@ mod tests {
                     duration_ms: 10,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -23272,6 +23431,7 @@ mod tests {
                     duration_ms: 10,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -23956,6 +24116,7 @@ mod tests {
                 duration_ms: 250,
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -24011,6 +24172,7 @@ mod tests {
                 duration_ms: 100,
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -25202,6 +25364,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 })),
             })
             .await
@@ -25326,6 +25489,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -25367,6 +25531,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -26081,6 +26246,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
             )),
         })
@@ -26367,6 +26533,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
             )),
         })
@@ -26795,6 +26962,7 @@ mod tests {
                     supports_darwin_llvm_ar: false,
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
                 },
             )),
         })
@@ -28555,6 +28723,7 @@ mod tests {
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -28591,6 +28760,7 @@ mod tests {
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -28630,6 +28800,7 @@ mod tests {
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -28723,6 +28894,7 @@ mod tests {
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -28842,6 +29014,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -28942,6 +29115,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -29155,6 +29329,7 @@ mod tests {
                     duration_ms: 20,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -29191,6 +29366,7 @@ mod tests {
                     duration_ms: 30,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -29319,6 +29495,7 @@ mod tests {
                     duration_ms: 20,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -29591,6 +29768,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -29622,6 +29800,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -30595,6 +30774,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -31308,6 +31488,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -31402,6 +31583,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -31532,6 +31714,7 @@ mod tests {
                 inline_outputs: Vec::new(),
                 dtlto_telemetry: None,
                 dtlto_fallback: true,
+                binary_delta: None,
             })),
         })
         .await
@@ -32081,6 +32264,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -32349,6 +32533,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -33603,6 +33788,7 @@ mod tests {
                 inline_outputs: vec![encode_inline_blob(rlib_digest.clone(), rlib_bytes)],
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
+                binary_delta: None,
             })),
         })
         .await
@@ -33761,6 +33947,7 @@ mod tests {
                     duration_ms: 15,
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
+                    binary_delta: None,
                 })),
             })
             .await
@@ -33770,5 +33957,1024 @@ mod tests {
             execute_event::Event::Completed(res) => assert_eq!(res.exit_code, 0),
             other => panic!("expected Completed, got {other:?}"),
         }
+    }
+
+    async fn spawn_binary_delta_mock_s3() -> (
+        std::net::SocketAddr,
+        Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let requests: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reqs_srv = Arc::clone(&requests);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let reqs_conn = Arc::clone(&reqs_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                            let first_line = head.lines().next().unwrap_or("");
+                            let mut parts = first_line.split_whitespace();
+                            let method = parts.next().unwrap_or("").to_string();
+                            let path = parts.next().unwrap_or("").to_string();
+                            let content_len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            let body_start = pos + 4;
+                            while buf.len() < body_start + content_len {
+                                let m = sock.read(&mut tmp).await.unwrap_or(0);
+                                if m == 0 {
+                                    break;
+                                }
+                                buf.extend_from_slice(&tmp[..m]);
+                            }
+                            reqs_conn.lock().unwrap().push((method, path));
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, requests, handle)
+    }
+
+    async fn connect_binary_delta_sysroot_worker(
+        ch: Channel,
+        worker_id: &str,
+        max_concurrent_jobs: u32,
+        speed_score: f64,
+        toolchains: Vec<ToolchainInfo>,
+        supports_binary_delta: bool,
+        bearer_token: Option<&crate::transport::AuthTokenSecret>,
+    ) -> (
+        mpsc::Sender<WorkerToCoordinator>,
+        tonic::Streaming<CoordinatorToWorker>,
+    ) {
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let mut client = WorkerServiceClient::new(InterceptedService::new(
+            ch,
+            BearerAuthInterceptor::from_optional_token(bearer_token).unwrap(),
+        ))
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        let (tx, rx) = mpsc::channel(32);
+        tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: worker_id.to_string(),
+                cpu_cores: max_concurrent_jobs,
+                max_concurrent_jobs,
+                toolchains,
+                glibc_version: Some(GlibcVersion {
+                    major: 2,
+                    minor: 35,
+                }),
+                auto_install_toolchains: false,
+                speed_score,
+                rtt_ms: 0.0,
+                supports_tree_bundles: true,
+                supports_native_linking: false,
+                cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: true,
+                supports_binary_delta,
+                sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                tenant_pool: "default".to_string(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+
+        let mut resp = client
+            .worker_session(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            resp.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+        (tx, resp)
+    }
+
+    fn make_sysroot_linked_bin_request(
+        state: &CoordinatorState,
+        sysroot_digest: &str,
+        src_tag: &str,
+        delta_base_digest: &str,
+    ) -> ExecuteRequest {
+        let src_digest = state
+            .cas
+            .put_bytes(
+                None,
+                false,
+                format!("fn main() {{ /* {src_tag} */ }}").as_bytes(),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let mut req = sample_execute_request(
+            vec![
+                InputFile {
+                    canonical_path: "src/main.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: src_digest,
+                    symlink_target: String::new(),
+                },
+                InputFile {
+                    canonical_path: "sysroot".to_string(),
+                    kind: InputKind::TreeBundle as i32,
+                    is_executable: false,
+                    digest: sysroot_digest.to_string(),
+                    symlink_target: String::new(),
+                },
+            ],
+            Some(GlibcVersion {
+                major: 2,
+                minor: 31,
+            }),
+        );
+        req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+        req.link_mode = LinkMode::ClientVirtualSysroot as i32;
+        req.delta_base_digest = delta_base_digest.to_string();
+        req
+    }
+
+    async fn recv_execute_completed_event(
+        stream: &mut tonic::Streaming<ExecuteEvent>,
+    ) -> ExecuteEvent {
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(3), stream.message())
+            .await
+            .expect("timed out waiting for ExecuteEvent")
+            .expect("ExecuteEvent stream error")
+        {
+            match ev.event.as_ref() {
+                Some(execute_event::Event::AcceptedJobId(_))
+                | Some(execute_event::Event::InstallingToolchain(_))
+                | Some(execute_event::Event::PipelinedMetadata(_)) => continue,
+                Some(execute_event::Event::Completed(_)) => return ev,
+                other => panic!("expected Completed ExecuteEvent, got {other:?}"),
+            }
+        }
+        panic!("ExecuteEvent stream ended before Completed");
+    }
+
+    #[tokio::test]
+    async fn binary_delta_upload_url_enforces_auth_first_s3_unimplemented_and_size_bounds() {
+        use crate::proto::RequestBinaryDeltaUploadUrlRequest;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        // 1. Multi-tenant coordinator WITHOUT S3 configured:
+        //    Tenant token -> PermissionDenied (auth-first), Worker token -> Unimplemented.
+        let mt_no_s3 = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let auth_store = mt_no_s3.state.auth_store.as_ref().unwrap();
+        let tenant_tok = auth_store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("ten-delta".to_string()),
+                allowed_pools: Vec::new(),
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "tenant".to_string(),
+            })
+            .unwrap();
+        let worker_tok = auth_store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "worker".to_string(),
+            })
+            .unwrap();
+
+        let mut tenant_worker_cli = WorkerServiceClient::new(InterceptedService::new(
+            mt_no_s3.channel.clone(),
+            BearerAuthInterceptor::from_optional_token(Some(&tenant_tok.plaintext_token)).unwrap(),
+        ));
+        let mut authed_worker_cli = WorkerServiceClient::new(InterceptedService::new(
+            mt_no_s3.channel.clone(),
+            BearerAuthInterceptor::from_optional_token(Some(&worker_tok.plaintext_token)).unwrap(),
+        ));
+
+        let valid_delta_digest = blake3::hash(b"delta-payload").to_hex().to_string();
+        let valid_delta_size = crate::proto::MAX_INLINE_DELTA_BYTES as u64 + 1;
+
+        let err_tenant = tenant_worker_cli
+            .request_binary_delta_upload_url(RequestBinaryDeltaUploadUrlRequest {
+                job_id: "job-1".to_string(),
+                delta_digest: valid_delta_digest.clone(),
+                delta_size: valid_delta_size,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_tenant.code(), Code::PermissionDenied);
+
+        let err_worker_no_s3 = authed_worker_cli
+            .request_binary_delta_upload_url(RequestBinaryDeltaUploadUrlRequest {
+                job_id: "job-1".to_string(),
+                delta_digest: valid_delta_digest.clone(),
+                delta_size: valid_delta_size,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_worker_no_s3.code(), Code::Unimplemented);
+
+        // 2. Legacy coordinator WITHOUT S3 configured -> Legacy caller gets Unimplemented.
+        let legacy_no_s3 = spawn_test_coordinator().await;
+        let mut legacy_worker_cli = worker_client(legacy_no_s3.channel.clone());
+        let err_legacy_no_s3 = legacy_worker_cli
+            .request_binary_delta_upload_url(RequestBinaryDeltaUploadUrlRequest {
+                job_id: "job-1".to_string(),
+                delta_digest: valid_delta_digest.clone(),
+                delta_size: valid_delta_size,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_legacy_no_s3.code(), Code::Unimplemented);
+
+        // 3. Legacy coordinator WITH S3 configured -> validates delta_digest and size bounds.
+        let (s3_addr, _s3_reqs, s3_handle) = spawn_binary_delta_mock_s3().await;
+        let coord_s3 = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.s3_bucket = Some("delta-bucket".to_string());
+            cfg.coordinator.s3_region = "us-east-1".to_string();
+            cfg.coordinator.s3_endpoint_url = Some(format!("http://{s3_addr}"));
+            cfg.coordinator.s3_access_key_id = Some("AKIAIOSFODNN7EXAMPLE".to_string());
+            cfg.coordinator.s3_secret_access_key = Some(
+                crate::transport::AuthTokenSecret::new(
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                )
+                .unwrap(),
+            );
+        })
+        .await;
+        let mut s3_worker_cli = worker_client(coord_s3.channel.clone());
+
+        let err_bad_digest = s3_worker_cli
+            .request_binary_delta_upload_url(RequestBinaryDeltaUploadUrlRequest {
+                job_id: "job-1".to_string(),
+                delta_digest: "not-a-blake3-hex".to_string(),
+                delta_size: valid_delta_size,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_bad_digest.code(), Code::InvalidArgument);
+
+        let err_too_small = s3_worker_cli
+            .request_binary_delta_upload_url(RequestBinaryDeltaUploadUrlRequest {
+                job_id: "job-1".to_string(),
+                delta_digest: valid_delta_digest.clone(),
+                delta_size: crate::proto::MAX_INLINE_DELTA_BYTES as u64,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_too_small.code(), Code::InvalidArgument);
+
+        let err_too_large = s3_worker_cli
+            .request_binary_delta_upload_url(RequestBinaryDeltaUploadUrlRequest {
+                job_id: "job-1".to_string(),
+                delta_digest: valid_delta_digest,
+                delta_size: crate::proto::MAX_DELTA_PAYLOAD_BYTES + 1,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_too_large.code(), Code::InvalidArgument);
+
+        s3_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn binary_delta_execute_scrubs_invalid_and_ineligible_base_digest_before_assign_job() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.cgu_shard_min_duration_ms = 0;
+        })
+        .await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let sysroot_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, b"MRTB0001-sysroot", Duration::from_secs(60))
+            .unwrap();
+        let mut tc = sample_toolchain();
+        tc.supports_sysroot_lld_linking = true;
+        tc.cgu_sharding_supported = true;
+
+        let (w_tx, mut w_rx) = connect_binary_delta_sysroot_worker(
+            coord.channel.clone(),
+            "w-scrub",
+            4,
+            10.0,
+            vec![tc],
+            true,
+            None,
+        )
+        .await;
+
+        let valid_base = blake3::hash(b"valid-base-binary").to_hex().to_string();
+
+        // Helper to drive a single-job Execute and return AssignJob.request.delta_base_digest.
+        async fn run_and_get_assigned_base(
+            mut req: ExecuteRequest,
+            tag: &str,
+            exec: &mut ExecutionServiceClient<Channel>,
+            w_tx: &mpsc::Sender<WorkerToCoordinator>,
+            w_rx: &mut tonic::Streaming<CoordinatorToWorker>,
+        ) -> String {
+            req.no_cache = true;
+            let mut stream = exec.execute(req).await.unwrap().into_inner();
+            let assign = recv_assign_job(w_rx).await;
+            let assigned_base = assign
+                .request
+                .as_ref()
+                .expect("AssignJob missing request")
+                .delta_base_digest
+                .clone();
+            let out_bytes = format!("out-{tag}").into_bytes();
+            let out_digest = blake3::hash(&out_bytes).to_hex().to_string();
+            w_tx.send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: assign.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: out_digest.clone(),
+                            size_bytes: out_bytes.len() as u64,
+                            is_executable: true,
+                        }],
+                        linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
+                        embeds_canonical_src_path: false,
+                        embeds_canonical_out_path: false,
+                    }),
+                    inline_outputs: vec![encode_inline_blob(out_digest, out_bytes)],
+                    duration_ms: 5,
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: None,
+                })),
+            })
+            .await
+            .unwrap();
+            let _ = recv_execute_completed_event(&mut stream).await;
+            assigned_base
+        }
+
+        // 1. Invalid digest on eligible linked binary -> scrubbed to "".
+        let bad_digest_req = make_sysroot_linked_bin_request(
+            &coord.state,
+            &sysroot_digest,
+            "scrub-bad-digest",
+            "not-a-valid-digest",
+        );
+        assert_eq!(
+            run_and_get_assigned_base(bad_digest_req, "bad", &mut exec, &w_tx, &mut w_rx).await,
+            ""
+        );
+
+        // 2. Valid digest with omit_output_blobs = true -> scrubbed to "".
+        let mut omit_req = make_sysroot_linked_bin_request(
+            &coord.state,
+            &sysroot_digest,
+            "scrub-omit",
+            &valid_base,
+        );
+        omit_req.omit_output_blobs = true;
+        assert_eq!(
+            run_and_get_assigned_base(omit_req, "omit", &mut exec, &w_tx, &mut w_rx).await,
+            ""
+        );
+
+        // 3. Valid digest on .rlib request -> scrubbed to "".
+        let mut rlib_req = sample_execute_request(Vec::new(), None);
+        rlib_req.delta_base_digest = valid_base.clone();
+        assert_eq!(
+            run_and_get_assigned_base(rlib_req, "rlib", &mut exec, &w_tx, &mut w_rx).await,
+            ""
+        );
+
+        // 4. Positive control: valid digest on non-omitted linked binary -> preserved.
+        let ok_req = make_sysroot_linked_bin_request(
+            &coord.state,
+            &sysroot_digest,
+            "scrub-valid",
+            &valid_base,
+        );
+        assert_eq!(
+            run_and_get_assigned_base(ok_req, "ok", &mut exec, &w_tx, &mut w_rx).await,
+            valid_base
+        );
+
+        // 5. ExecuteShards request with valid digest -> scrubbed to "" on shard AssignJob.
+        let mut shards_base_req = make_sysroot_linked_bin_request(
+            &coord.state,
+            &sysroot_digest,
+            "scrub-shards",
+            &valid_base,
+        );
+        shards_base_req.allow_cgu_sharding = true;
+        let shards_stream = exec
+            .execute_shards(ExecuteShardsRequest {
+                base_request: Some(shards_base_req),
+                exclude_worker_id: None,
+                max_remote_shards: 1,
+                explicit_codegen_units: Some(2),
+                inject_lto_off: false,
+                remap_overrides: Vec::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let shard_assign = recv_assign_job(&mut w_rx).await;
+        assert_eq!(
+            shard_assign
+                .request
+                .as_ref()
+                .expect("shard AssignJob missing request")
+                .delta_base_digest,
+            ""
+        );
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobError(JobExecutionError {
+                job_id: shard_assign.job_id,
+                reason: "done checking AssignJob".to_string(),
+            })),
+        })
+        .await
+        .unwrap();
+        drop(shards_stream);
+    }
+
+    #[tokio::test]
+    async fn binary_delta_execute_forwards_inline_and_transient_and_records_base_after_provenance() {
+        use crate::proto::binary_delta_delivery::Payload;
+        use crate::proto::{BinaryDeltaDelivery, RequestBinaryDeltaUploadUrlRequest};
+
+        let (s3_addr, _s3_reqs, s3_handle) = spawn_binary_delta_mock_s3().await;
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.enable_bitcode_sharding = true;
+            cfg.coordinator.cgu_shard_min_duration_ms = 0;
+            cfg.coordinator.s3_bucket = Some("delta-bucket".to_string());
+            cfg.coordinator.s3_region = "us-east-1".to_string();
+            cfg.coordinator.s3_endpoint_url = Some(format!("http://{s3_addr}"));
+            cfg.coordinator.s3_access_key_id = Some("AKIAIOSFODNN7EXAMPLE".to_string());
+            cfg.coordinator.s3_secret_access_key = Some(
+                crate::transport::AuthTokenSecret::new(
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                )
+                .unwrap(),
+            );
+        })
+        .await;
+        let mut exec = exec_client(coord.channel.clone());
+        let mut worker_rpc = worker_client(coord.channel.clone());
+
+        let (s0_tc, arm_tc, _) = sample_virtual_sysroot_bitcode_fixture(&coord);
+        let sysroot_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, b"MRTB0001-sysroot", Duration::from_secs(60))
+            .unwrap();
+
+        // Register w-slow (1 slot, speed 10.0) and w-fast (1 slot, speed 100.0), both capable of
+        // ClientVirtualSysroot + bitcode shard0 + binary delta. Without base affinity,
+        // w-fast always wins.
+        let (w_slow_tx, mut w_slow_rx) = connect_binary_delta_sysroot_worker(
+            coord.channel.clone(),
+            "w-slow",
+            1,
+            10.0,
+            vec![s0_tc.clone()],
+            true,
+            None,
+        )
+        .await;
+        let (w_fast_tx, mut w_fast_rx) = connect_binary_delta_sysroot_worker(
+            coord.channel.clone(),
+            "w-fast",
+            1,
+            100.0,
+            vec![s0_tc.clone()],
+            true,
+            None,
+        )
+        .await;
+        let (_w_arm_tx, _w_arm_rx) = connect_binary_delta_sysroot_worker(
+            coord.channel.clone(),
+            "w-arm",
+            4,
+            5.0,
+            vec![arm_tc],
+            false,
+            None,
+        )
+        .await;
+
+        let base_a = blake3::hash(b"base-binary-a").to_hex().to_string();
+        let big_out_missing_bytes = vec![0x11u8; crate::proto::MIN_BINARY_DELTA_BYTES as usize];
+        let big_out_missing_digest = blake3::hash(&big_out_missing_bytes).to_hex().to_string();
+
+        let make_tc_req = |tag: &str, delta_base: &str| {
+            let mut r =
+                make_sysroot_linked_bin_request(&coord.state, &sysroot_digest, tag, delta_base);
+            r.rustc_release = s0_tc.rustc_release.clone();
+            r.rustc_commit_hash = s0_tc.commit_hash.clone();
+            r.llvm_version = s0_tc.llvm_version.clone();
+            r
+        };
+
+        // 1. Provenance failure must NOT record base affinity:
+        //    First attempt lands on w-fast, completes with missing CAS output -> retries on w-slow,
+        //    also missing CAS output -> UnavailableReason. Neither records big_out_missing_digest.
+        let req_missing = make_tc_req("prov-fail", &base_a);
+        let mut s_missing = exec.execute(req_missing).await.unwrap().into_inner();
+        let aj_m1 = recv_assign_job(&mut w_fast_rx).await;
+        w_fast_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_m1.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: big_out_missing_digest.clone(),
+                            size_bytes: big_out_missing_bytes.len() as u64,
+                            is_executable: true,
+                        }],
+                        ..Default::default()
+                    }),
+                    duration_ms: 10,
+                    inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: None,
+                })),
+            })
+            .await
+            .unwrap();
+        let aj_m2 = recv_assign_job(&mut w_slow_rx).await;
+        w_slow_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_m2.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: big_out_missing_digest.clone(),
+                            size_bytes: big_out_missing_bytes.len() as u64,
+                            is_executable: true,
+                        }],
+                        ..Default::default()
+                    }),
+                    duration_ms: 10,
+                    inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: None,
+                })),
+            })
+            .await
+            .unwrap();
+        match recv_terminal_event(&mut s_missing).await {
+            execute_event::Event::UnavailableReason(r) => {
+                assert!(r.contains("missing from CAS"), "unexpected reason: {r}");
+            }
+            other => panic!("expected UnavailableReason, got {other:?}"),
+        }
+
+        // Request using big_out_missing_digest as delta_base_digest must still pick w-fast (by speed).
+        // Make this job succeed with a valid inline delta and spoof-check first, or commit a >=16MiB output on w-slow.
+        // First let's run an unsharded job on w-fast that verifies spoofed delta is dropped without failing the job.
+        let mut req_spoof = make_tc_req("spoof-check", &big_out_missing_digest);
+        req_spoof.no_cache = true;
+        let mut s_spoof = exec.execute(req_spoof).await.unwrap().into_inner();
+        let aj_spoof = recv_assign_job(&mut w_fast_rx).await;
+        let small_out_bytes = b"\x7fELF-small-spoof-ok".to_vec();
+        let small_out_digest = coord
+            .state
+            .cas
+            .put_bytes(None, true, &small_out_bytes, Duration::from_secs(60))
+            .unwrap();
+        let spoof_delta_digest = blake3::hash(b"spoof-delta").to_hex().to_string();
+        w_fast_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_spoof.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: small_out_digest.clone(),
+                            size_bytes: small_out_bytes.len() as u64,
+                            is_executable: true,
+                        }],
+                        ..Default::default()
+                    }),
+                    duration_ms: 10,
+                    inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: Some(BinaryDeltaDelivery {
+                        target_digest: small_out_digest,
+                        base_digest: big_out_missing_digest.clone(),
+                        delta_digest: spoof_delta_digest,
+                        delta_size: 10,
+                        encode_ms: 1,
+                        payload: Some(Payload::PresignedGetUrl(
+                            "https://evil.example/spoof".to_string(),
+                        )),
+                    }),
+                })),
+            })
+            .await
+            .unwrap();
+        let ev_spoof = recv_execute_completed_event(&mut s_spoof).await;
+        assert!(matches!(
+            ev_spoof.event,
+            Some(execute_event::Event::Completed(ref r)) if r.exit_code == 0
+        ));
+        assert!(
+            ev_spoof.binary_delta.is_none(),
+            "spoofed PresignedGetUrl must be dropped without failing job"
+        );
+
+        // 2. Unsharded job with valid inline binary_delta + Action Cache check (delta NOT persisted in AC).
+        //    Seed base_a -> w-slow in LRU? Instead, let's produce big_out_on_slow (>=16 MiB) on w-slow
+        //    using bitcode sharding (while w-fast is busy!) OR unsharded, and test both!
+        let mut req_inline = make_tc_req("inline-ac-check", &base_a);
+        // Set no_cache = false so AC stores the ActionResult.
+        req_inline.no_cache = false;
+        let inline_out_bytes = vec![0x22u8; crate::proto::MIN_BINARY_DELTA_BYTES as usize];
+        let inline_out_digest = coord
+            .state
+            .cas
+            .put_bytes(None, true, &inline_out_bytes, Duration::from_secs(60))
+            .unwrap();
+        let inline_delta_bytes = b"valid-inline-binary-delta-payload".to_vec();
+        let inline_delta_digest = blake3::hash(&inline_delta_bytes).to_hex().to_string();
+
+        let mut s_inline = exec.execute(req_inline.clone()).await.unwrap().into_inner();
+        let aj_inline = recv_assign_job(&mut w_fast_rx).await;
+        w_fast_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_inline.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: inline_out_digest.clone(),
+                            size_bytes: inline_out_bytes.len() as u64,
+                            is_executable: true,
+                        }],
+                        ..Default::default()
+                    }),
+                    duration_ms: 15,
+                    inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: Some(BinaryDeltaDelivery {
+                        target_digest: inline_out_digest.clone(),
+                        base_digest: base_a.clone(),
+                        delta_digest: inline_delta_digest.clone(),
+                        delta_size: inline_delta_bytes.len() as u64,
+                        encode_ms: 2,
+                        payload: Some(Payload::InlineBytes(inline_delta_bytes.clone())),
+                    }),
+                })),
+            })
+            .await
+            .unwrap();
+        let ev_inline = recv_execute_completed_event(&mut s_inline).await;
+        let delivered_inline = ev_inline
+            .binary_delta
+            .expect("unsharded inline binary_delta must be forwarded");
+        assert_eq!(delivered_inline.target_digest, inline_out_digest);
+        assert_eq!(delivered_inline.base_digest, base_a);
+        assert_eq!(
+            delivered_inline.payload,
+            Some(Payload::InlineBytes(inline_delta_bytes))
+        );
+
+        // Subsequent Action Cache hit must NOT carry binary_delta.
+        let mut s_ac_hit = exec.execute(req_inline).await.unwrap().into_inner();
+        let ev_ac_hit = recv_execute_completed_event(&mut s_ac_hit).await;
+        assert!(matches!(
+            ev_ac_hit.event,
+            Some(execute_event::Event::Completed(ref r)) if r.exit_code == 0
+        ));
+        assert!(
+            ev_ac_hit.binary_delta.is_none(),
+            "Action Cache hit must never replay binary_delta"
+        );
+
+        // 3. Bitcode-sharded job delivering S3-transient binary_delta + recording base affinity on shard0_worker_id.
+        //    Occupy w-fast's single slot with a dummy job so the bitcode-sharded job lands on w-slow.
+        let mut busy_req = make_tc_req("busy-fast", "");
+        busy_req.no_cache = true;
+        let mut busy_stream = exec.execute(busy_req).await.unwrap().into_inner();
+        let busy_job_id = recv_assign_job(&mut w_fast_rx).await.job_id;
+
+        let mut bc_req = make_tc_req("bitcode-transient", &base_a);
+        bc_req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "-C".to_string(),
+            "opt-level=2".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+        bc_req.allow_cgu_sharding = true;
+        bc_req.estimated_duration_ms = 5000;
+        bc_req.no_cache = true;
+
+        let mut s_bc = exec.execute(bc_req).await.unwrap().into_inner();
+        let aj_bc = recv_assign_job(&mut w_slow_rx).await;
+        assert!(aj_bc.bitcode_shard_spec.is_some());
+
+        let transient_delta_size = crate::proto::MAX_INLINE_DELTA_BYTES as u64 + 128;
+        let transient_delta_digest = blake3::hash(b"transient-delta-obj").to_hex().to_string();
+        let upload_resp = worker_rpc
+            .request_binary_delta_upload_url(RequestBinaryDeltaUploadUrlRequest {
+                job_id: aj_bc.job_id.clone(),
+                delta_digest: transient_delta_digest.clone(),
+                delta_size: transient_delta_size,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(upload_resp
+            .presigned_put_url
+            .contains("binary-delta-transient/legacy/"));
+
+        let bc_out_bytes = vec![0x33u8; crate::proto::MIN_BINARY_DELTA_BYTES as usize];
+        let bc_out_digest = coord
+            .state
+            .cas
+            .put_bytes(None, true, &bc_out_bytes, Duration::from_secs(60))
+            .unwrap();
+        w_slow_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_bc.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: bc_out_digest.clone(),
+                            size_bytes: bc_out_bytes.len() as u64,
+                            is_executable: true,
+                        }],
+                        ..Default::default()
+                    }),
+                    duration_ms: 25,
+                    inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: Some(BinaryDeltaDelivery {
+                        target_digest: bc_out_digest.clone(),
+                        base_digest: base_a,
+                        delta_digest: transient_delta_digest,
+                        delta_size: transient_delta_size,
+                        encode_ms: 4,
+                        payload: Some(Payload::TransientUploaded(true)),
+                    }),
+                })),
+            })
+            .await
+            .unwrap();
+
+        let ev_bc = recv_execute_completed_event(&mut s_bc).await;
+        let delivered_bc = ev_bc
+            .binary_delta
+            .expect("bitcode-sharded transient binary_delta must be forwarded");
+        assert!(matches!(
+            delivered_bc.payload,
+            Some(Payload::PresignedGetUrl(ref url)) if url.contains("binary-delta-transient/legacy/")
+        ));
+
+        // Free w-fast so w-fast is completely idle and has higher speed_score (100 vs 10).
+        w_fast_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: busy_job_id,
+                    result: Some(ActionResult {
+                        exit_code: 1,
+                        ..Default::default()
+                    }),
+                    duration_ms: 1,
+                    inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: None,
+                })),
+            })
+            .await
+            .unwrap();
+        let _ = recv_execute_completed_event(&mut busy_stream).await;
+
+        // Now send a new request with delta_base_digest = bc_out_digest:
+        // Provenance-verified recording on w-slow must route this request to w-slow over idle w-fast.
+        let mut req_affinity = make_tc_req("affinity-followup", &bc_out_digest);
+        req_affinity.no_cache = true;
+        let mut s_aff = exec.execute(req_affinity).await.unwrap().into_inner();
+        let aj_aff = recv_assign_job(&mut w_slow_rx).await;
+        w_slow_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_aff.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 1,
+                        ..Default::default()
+                    }),
+                    duration_ms: 1,
+                    inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: None,
+                })),
+            })
+            .await
+            .unwrap();
+        let _ = recv_execute_completed_event(&mut s_aff).await;
+
+        s3_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn binary_delta_singleflight_filters_by_base_digest_and_omit_output_blobs() {
+        use crate::proto::BinaryDeltaDelivery;
+        use crate::proto::binary_delta_delivery::Payload;
+
+        let coord = spawn_test_coordinator().await;
+        let mut exec_leader = exec_client(coord.channel.clone());
+        let mut exec_f1 = exec_client(coord.channel.clone());
+        let mut exec_f2 = exec_client(coord.channel.clone());
+        let mut exec_f3 = exec_client(coord.channel.clone());
+
+        let sysroot_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, b"MRTB0001-sysroot", Duration::from_secs(60))
+            .unwrap();
+        let mut tc = sample_toolchain();
+        tc.supports_sysroot_lld_linking = true;
+        let (w_tx, mut w_rx) = connect_binary_delta_sysroot_worker(
+            coord.channel.clone(),
+            "w-sf",
+            4,
+            10.0,
+            vec![tc],
+            true,
+            None,
+        )
+        .await;
+
+        let base_a = blake3::hash(b"sf-base-a").to_hex().to_string();
+        let base_b = blake3::hash(b"sf-base-b").to_hex().to_string();
+
+        // Use LinkMode::ClientVirtualSysroot (not WorkerNativeLibc) with no_cache=false so
+        // request_is_linked_binary(&req) == true AND singleflight coalescing is active.
+        let leader_req = make_sysroot_linked_bin_request(
+            &coord.state,
+            &sysroot_digest,
+            "sf-shared-src",
+            &base_a,
+        );
+        let f1_req = leader_req.clone();
+        let mut f2_req = leader_req.clone();
+        f2_req.delta_base_digest = base_b;
+        let mut f3_req = leader_req.clone();
+        f3_req.omit_output_blobs = true;
+
+        let mut leader_stream = exec_leader.execute(leader_req).await.unwrap().into_inner();
+        let assign = recv_assign_job(&mut w_rx).await;
+
+        let mut f1_stream = exec_f1.execute(f1_req).await.unwrap().into_inner();
+        let mut f2_stream = exec_f2.execute(f2_req).await.unwrap().into_inner();
+        let mut f3_stream = exec_f3.execute(f3_req).await.unwrap().into_inner();
+
+        let wait_start = tokio::time::Instant::now();
+        while coord.state.in_flight_compiles.metrics().waiters < 3 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(3),
+                "timed out waiting for 3 singleflight followers, got {:?}",
+                coord.state.in_flight_compiles.metrics()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let target_bytes = b"\x7fELF-singleflight-target".to_vec();
+        let target_digest = coord
+            .state
+            .cas
+            .put_bytes(None, true, &target_bytes, Duration::from_secs(60))
+            .unwrap();
+        let delta_bytes = b"sf-inline-delta-bytes".to_vec();
+        let delta_digest = blake3::hash(&delta_bytes).to_hex().to_string();
+
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: assign.job_id,
+                result: Some(ActionResult {
+                    exit_code: 0,
+                    outputs: vec![OutputFile {
+                        rel_path: "app".to_string(),
+                        digest: target_digest.clone(),
+                        size_bytes: target_bytes.len() as u64,
+                        is_executable: true,
+                    }],
+                    ..Default::default()
+                }),
+                duration_ms: 12,
+                inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: Some(BinaryDeltaDelivery {
+                    target_digest,
+                    base_digest: base_a.clone(),
+                    delta_digest,
+                    delta_size: delta_bytes.len() as u64,
+                    encode_ms: 1,
+                    payload: Some(Payload::InlineBytes(delta_bytes)),
+                }),
+            })),
+        })
+        .await
+        .unwrap();
+
+        let ev_leader = recv_execute_completed_event(&mut leader_stream).await;
+        let ev_f1 = recv_execute_completed_event(&mut f1_stream).await;
+        let ev_f2 = recv_execute_completed_event(&mut f2_stream).await;
+        let ev_f3 = recv_execute_completed_event(&mut f3_stream).await;
+
+        assert!(
+            ev_leader.binary_delta.is_some(),
+            "leader (base A, omit=false) must receive binary_delta"
+        );
+        assert!(
+            ev_f1.binary_delta.is_some(),
+            "follower 1 (base A, omit=false) must receive binary_delta"
+        );
+        assert!(
+            ev_f2.binary_delta.is_none(),
+            "follower 2 (base B, omit=false) must NOT receive binary_delta"
+        );
+        assert!(
+            ev_f3.binary_delta.is_none(),
+            "follower 3 (base A, omit=true) must NOT receive binary_delta"
+        );
+
+        // Worker must have received only the single leader AssignJob.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), w_rx.message())
+                .await
+                .is_err(),
+            "expected no extra AssignJob for coalesced followers"
+        );
     }
 }

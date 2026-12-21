@@ -791,6 +791,7 @@ fn make_mock_exec_request(
         rustdoc_merge_mode: shardc::proto::RustdocMergeMode::RustdocMergeDefault as i32,
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
+        delta_base_digest: String::new(),
     }
 }
 
@@ -969,6 +970,7 @@ fn completed_job_msg(job_id: String, duration_ms: u64) -> WorkerToCoordinator {
             duration_ms,
             dtlto_telemetry: None,
             dtlto_fallback: false,
+            binary_delta: None,
         })),
     }
 }
@@ -1506,6 +1508,7 @@ async fn m9d_e2e_soft_private_cas_lru_eviction_never_fails_builds_and_preserves_
             duration_ms: 15,
             dtlto_telemetry: None,
             dtlto_fallback: false,
+            binary_delta: None,
         })),
     })
     .await
