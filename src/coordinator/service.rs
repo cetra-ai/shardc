@@ -6010,6 +6010,7 @@ async fn handle_w0_terminal_event(
             duration_ms,
             dtlto_fallback: _,
             dtlto_telemetry: _,
+            binary_delta: _,
         }) => {
             cancel_remaining_shards(state, None, pending_remote_shards, "assembler completed")
                 .await;
@@ -6902,6 +6903,7 @@ async fn run_bitcode_sharded_attempt(
                         duration_ms,
                         dtlto_fallback: _,
                         dtlto_telemetry: _,
+                        binary_delta: _,
                     }) => {
                         let ice_under_parallel_frontend =
                             result.exit_code == 101 && shard0_parallel_frontend_threads >= 2;
@@ -9147,6 +9149,7 @@ async fn run_execute_dispatch_body(
                     duration_ms,
                     dtlto_fallback,
                     dtlto_telemetry,
+                    binary_delta: _,
                 }) => {
                     if result.exit_code == 0 {
                         let is_linked_bin = request_is_linked_binary(&req);
@@ -10093,6 +10096,7 @@ impl WorkerService for WorkerServiceImpl {
                                             duration_ms: done.duration_ms,
                                             dtlto_fallback: done.dtlto_fallback,
                                             dtlto_telemetry: done.dtlto_telemetry,
+                                            binary_delta: None,
                                         },
                                         None => JobEvent::Failed(
                                             "worker sent JobCompleted without result".to_string(),

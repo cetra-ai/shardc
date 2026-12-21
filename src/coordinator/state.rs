@@ -38,13 +38,13 @@ use crate::direct_fetch::{
     mint_direct_fetch_token, validate_direct_cas_url,
 };
 use crate::proto::{
-    ActionResult, BitcodeCguDone, BitcodeCguEmit, BlobChunk, CancelJob, ClangTargetCapability,
-    ClangToolchainInfo, ClusterStatus, CoordinatorToWorker, DirectBlobHint, DtltoJobTelemetry,
-    DtltoLeaderResumeGrant, DtltoS3DownloadPlan, DtltoS3UploadPlan, ExecuteRequest, GlibcVersion,
-    InlineBlob, InstallToolchain, JobPipelinedMetadata, OutputFile, ShardCompileError,
-    ShardCompleted, ThinLtoBackendDone, ThinLtoBackendTask, ThinLtoBatchSubmit, ThinLtoJobResult,
-    ThinLtoJobSpec, ThinLtoRequestBlobs, ToolchainInfo, WorkerHeartbeat, WorkerRegister,
-    WorkerSummary, coordinator_to_worker,
+    ActionResult, BinaryDeltaDelivery, BitcodeCguDone, BitcodeCguEmit, BlobChunk, CancelJob,
+    ClangTargetCapability, ClangToolchainInfo, ClusterStatus, CoordinatorToWorker, DirectBlobHint,
+    DtltoJobTelemetry, DtltoLeaderResumeGrant, DtltoS3DownloadPlan, DtltoS3UploadPlan,
+    ExecuteRequest, GlibcVersion, InlineBlob, InstallToolchain, JobPipelinedMetadata, OutputFile,
+    ShardCompileError, ShardCompleted, ThinLtoBackendDone, ThinLtoBackendTask,
+    ThinLtoBatchSubmit, ThinLtoJobResult, ThinLtoJobSpec, ThinLtoRequestBlobs, ToolchainInfo,
+    WorkerHeartbeat, WorkerRegister, WorkerSummary, coordinator_to_worker,
 };
 use crate::s3_cas::{S3CasConfig, S3CasStore};
 use crate::stub::is_stub_eligible_output;
@@ -61,6 +61,8 @@ const S3_SPILL_CHANNEL_CAPACITY: usize = 256;
 const S3_SPILL_MAX_CONCURRENCY: usize = 4;
 const PENDING_PRESIGNED_PRUNE_THRESHOLD: usize = 4096;
 const PENDING_PRESIGNED_MAX_ENTRIES: usize = 16_384;
+const MAX_BINARY_DELTA_BASE_ENTRIES: usize = 4_096;
+const MAX_DEFERRED_BINARY_DELTA_DELETES: usize = 4_096;
 
 #[derive(Debug, Clone, Copy)]
 struct PendingPresignedUpload {
@@ -529,6 +531,7 @@ pub enum JobEvent {
         duration_ms: u64,
         dtlto_fallback: bool,
         dtlto_telemetry: Option<DtltoJobTelemetry>,
+        binary_delta: Option<BinaryDeltaDelivery>,
     },
     CCompleted {
         result: crate::proto::CObjectResult,
@@ -700,6 +703,7 @@ struct WorkerSessionEntry {
     supports_conditional_overlapped_upload: bool,
     supports_darwin_dsymutil: bool,
     supports_darwin_llvm_ar: bool,
+    supports_binary_delta: bool,
     dtlto_clang_backends: Vec<crate::proto::DtltoClangBackend>,
     cas_advertise_url: Option<String>,
     direct_fetch_hmac_secret: Option<DirectFetchSecret>,
@@ -1425,6 +1429,90 @@ impl StickyLinkLeaderLru {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BinaryDeltaBaseKey {
+    namespace: String,
+    digest: String,
+}
+
+#[derive(Debug)]
+struct BinaryDeltaBaseLru {
+    entries: HashMap<BinaryDeltaBaseKey, (String, u64)>,
+    order: VecDeque<(u64, BinaryDeltaBaseKey)>,
+    next_seq: u64,
+    max_entries: usize,
+}
+
+impl Default for BinaryDeltaBaseLru {
+    fn default() -> Self {
+        Self::with_capacity(MAX_BINARY_DELTA_BASE_ENTRIES)
+    }
+}
+
+impl BinaryDeltaBaseLru {
+    fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            next_seq: 0,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn normalize_namespace(namespace: &str) -> &str {
+        if namespace.is_empty() {
+            crate::coordinator::auth::LEGACY_NAMESPACE
+        } else {
+            namespace
+        }
+    }
+
+    fn get(&self, namespace: &str, digest: &str) -> Option<&str> {
+        let key = BinaryDeltaBaseKey {
+            namespace: Self::normalize_namespace(namespace).to_string(),
+            digest: digest.to_string(),
+        };
+        self.entries.get(&key).map(|(worker_id, _)| worker_id.as_str())
+    }
+
+    fn record(&mut self, namespace: &str, digest: &str, worker_id: String) {
+        let key = BinaryDeltaBaseKey {
+            namespace: Self::normalize_namespace(namespace).to_string(),
+            digest: digest.to_string(),
+        };
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.entries.insert(key.clone(), (worker_id, seq));
+        self.order.push_back((seq, key));
+        while self.entries.len() > self.max_entries {
+            let Some((old_seq, old_key)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&old_key)
+                .is_some_and(|(_, cur_seq)| *cur_seq == old_seq)
+            {
+                self.entries.remove(&old_key);
+            }
+        }
+        if self.order.len() > self.max_entries.saturating_mul(4) {
+            self.order.retain(|(seq, k)| {
+                self.entries
+                    .get(k)
+                    .is_some_and(|(_, cur_seq)| *cur_seq == *seq)
+            });
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PendingBinaryDeltaGrant {
+    s3_key: String,
+    delta_digest: String,
+    delta_size: u64,
+}
+
 #[derive(Debug)]
 struct InFlightJob {
     worker_id: String,
@@ -1444,6 +1532,8 @@ struct InFlightJob {
     leader_token_id: Option<String>,
     dtlto_lease: DtltoLeaderOutputLease,
     sticky_link_key: Option<StickyLinkLeaderKey>,
+    delta_base_digest: Option<String>,
+    pending_binary_delta_grant: Option<PendingBinaryDeltaGrant>,
 }
 
 #[derive(Debug)]
@@ -1476,6 +1566,7 @@ struct RustWaiterSpec {
     min_job_memory_bytes: u64,
     prefer_high_memory: bool,
     sticky_link_key: Option<StickyLinkLeaderKey>,
+    delta_base_digest: Option<String>,
 }
 
 #[derive(Debug)]
@@ -1565,6 +1656,7 @@ struct RegistryInner {
     next_waiter_seq: u64,
     last_cluster_activity_unix_secs: u64,
     sticky_link_leaders: StickyLinkLeaderLru,
+    binary_delta_bases: BinaryDeltaBaseLru,
 }
 
 #[derive(Debug, Default)]
@@ -1794,6 +1886,9 @@ pub struct CoordinatorState {
     s3_spill_tx: Mutex<Option<mpsc::Sender<(String, u64)>>>,
     s3_spill_inflight: Arc<Mutex<HashSet<String>>>,
     pending_presigned_uploads: Mutex<HashMap<(String, String), PendingPresignedUpload>>,
+    deferred_binary_delta_delete_sem: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    deferred_s3_delete_delay_override: Mutex<Option<Duration>>,
     inner: Mutex<RegistryInner>,
     worker_cas_auth: Mutex<WorkerCasAuthInner>,
     session_leases: Mutex<SessionLeaseInner>,
@@ -2149,6 +2244,11 @@ impl CoordinatorState {
             s3_spill_tx: Mutex::new(None),
             s3_spill_inflight: Arc::new(Mutex::new(HashSet::new())),
             pending_presigned_uploads: Mutex::new(HashMap::new()),
+            deferred_binary_delta_delete_sem: Arc::new(tokio::sync::Semaphore::new(
+                MAX_DEFERRED_BINARY_DELTA_DELETES,
+            )),
+            #[cfg(test)]
+            deferred_s3_delete_delay_override: Mutex::new(None),
             inner: Mutex::new(RegistryInner::default()),
             worker_cas_auth: Mutex::new(WorkerCasAuthInner::default()),
             session_leases: Mutex::new(SessionLeaseInner::default()),
@@ -2597,6 +2697,7 @@ impl CoordinatorState {
             min_job_memory_bytes,
             prefer_high_memory,
             sticky_link_key: extract_sticky_link_leader_key(&access.namespace, req),
+            delta_base_digest: valid_delta_base_digest(req),
         }));
         self.insert_waiter_entry_locked(inner, kind, exclude_worker_id, clamped_est_ms, access)
     }
@@ -2912,6 +3013,7 @@ impl CoordinatorState {
                 supports_conditional_overlapped_upload: reg.supports_conditional_overlapped_upload,
                 supports_darwin_dsymutil: reg.supports_darwin_dsymutil,
                 supports_darwin_llvm_ar: reg.supports_darwin_llvm_ar,
+                supports_binary_delta: reg.supports_binary_delta,
                 dtlto_clang_backends,
                 cas_advertise_url,
                 direct_fetch_hmac_secret,
@@ -3934,6 +4036,7 @@ impl CoordinatorState {
         let require_cranelift = request_requires_cranelift(req);
         let require_clippy = request_requires_clippy(req);
         let sticky_link_key = extract_sticky_link_leader_key(&access.namespace, req);
+        let delta_base_digest = valid_delta_base_digest(req);
 
         let clamped_est_ms = req
             .estimated_duration_ms
@@ -4086,6 +4189,7 @@ impl CoordinatorState {
             &inner.tenant_active_jobs,
             &inner.dtlto_resume_waiters,
             &inner.sticky_link_leaders,
+            &inner.binary_delta_bases,
             &free_candidates,
             access,
             clamped_est_ms,
@@ -4117,9 +4221,14 @@ impl CoordinatorState {
         };
 
         let unit_work_ms = request_unit_work_ms(clamped_est_ms, &free_candidates);
-        let preferred_worker_id = sticky_link_key
-            .as_ref()
-            .and_then(|k| inner.sticky_link_leaders.get(k));
+        let preferred_worker_id = resolve_preferred_link_worker(
+            &access.namespace,
+            delta_base_digest.as_deref(),
+            sticky_link_key.as_ref(),
+            &inner.binary_delta_bases,
+            &inner.sticky_link_leaders,
+            &free_candidates,
+        );
         let chosen_id = free_candidates
             .iter()
             .copied()
@@ -4270,6 +4379,8 @@ impl CoordinatorState {
                 leader_token_id: owner_token_id.clone(),
                 dtlto_lease: DtltoLeaderOutputLease::default(),
                 sticky_link_key,
+                delta_base_digest,
+                pending_binary_delta_grant: None,
             },
         );
         inc_tenant_active(&mut inner, &access.namespace, cpu_slots as usize);
@@ -4399,6 +4510,7 @@ impl CoordinatorState {
             &inner.tenant_active_jobs,
             &inner.dtlto_resume_waiters,
             &inner.sticky_link_leaders,
+            &inner.binary_delta_bases,
             &free_candidates,
             access,
             0,
@@ -4489,6 +4601,8 @@ impl CoordinatorState {
                 leader_token_id: owner_token_id.clone(),
                 dtlto_lease: DtltoLeaderOutputLease::default(),
                 sticky_link_key: None,
+                delta_base_digest: None,
+                pending_binary_delta_grant: None,
             },
         );
         inc_tenant_active(&mut inner, &access.namespace, 1);
@@ -4633,6 +4747,8 @@ impl CoordinatorState {
                     leader_token_id: owner_token_id.clone(),
                     dtlto_lease: DtltoLeaderOutputLease::default(),
                     sticky_link_key: None,
+                    delta_base_digest: None,
+                    pending_binary_delta_grant: None,
                 },
             );
             inc_tenant_active(&mut inner, &access.namespace, 1);
@@ -4793,6 +4909,8 @@ impl CoordinatorState {
                     leader_token_id: owner_token_id.clone(),
                     dtlto_lease: DtltoLeaderOutputLease::default(),
                     sticky_link_key: None,
+                    delta_base_digest: None,
+                    pending_binary_delta_grant: None,
                 },
             );
             inc_tenant_active(&mut inner, &access.namespace, 1);
@@ -4865,6 +4983,7 @@ impl CoordinatorState {
         let require_bundled_rust_lld = crate::action_key::request_requires_bundled_rust_lld(req);
         let require_dtlto_leader = crate::action_key::request_requires_dtlto_leader(req);
         let sticky_link_key = extract_sticky_link_leader_key(&access.namespace, req);
+        let delta_base_digest = valid_delta_base_digest(req);
         let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
 
         let clamped_est_ms = req
@@ -4948,9 +5067,14 @@ impl CoordinatorState {
         }
 
         let unit_work_ms = request_unit_work_ms(clamped_est_ms, &candidates);
-        let preferred_worker_id = sticky_link_key
-            .as_ref()
-            .and_then(|k| inner.sticky_link_leaders.get(k));
+        let preferred_worker_id = resolve_preferred_link_worker(
+            &access.namespace,
+            delta_base_digest.as_deref(),
+            sticky_link_key.as_ref(),
+            &inner.binary_delta_bases,
+            &inner.sticky_link_leaders,
+            &candidates,
+        );
         let chosen_id = candidates
             .iter()
             .copied()
@@ -5038,6 +5162,8 @@ impl CoordinatorState {
                 leader_token_id: owner_token_id.clone(),
                 dtlto_lease: DtltoLeaderOutputLease::default(),
                 sticky_link_key,
+                delta_base_digest,
+                pending_binary_delta_grant: None,
             },
         );
         inc_tenant_active(&mut inner, &access.namespace, cpu_slots as usize);
@@ -5479,13 +5605,177 @@ impl CoordinatorState {
         }
     }
 
+    /// Records `(normalized_namespace, digest) -> worker_id` in the bounded base-affinity LRU,
+    /// ONLY if `worker_id` is still registered with `supports_binary_delta == true` and
+    /// `digest` passes `CasStore::validate_digest`. Normalizes `""` -> `LEGACY_NAMESPACE`.
+    /// Must be called ONLY after output provenance (`verify_and_pin_outputs_or_live`) succeeds.
+    pub fn record_binary_delta_base(&self, namespace: &str, digest: &str, worker_id: &str) {
+        if CasStore::validate_digest(digest).is_err() {
+            return;
+        }
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let supports_delta = inner
+            .workers
+            .get(worker_id)
+            .is_some_and(|w| w.supports_binary_delta);
+        if !supports_delta {
+            return;
+        }
+        inner
+            .binary_delta_bases
+            .record(namespace, digest, worker_id.to_string());
+    }
+
+    /// Authorizes a worker's `RequestBinaryDeltaUploadUrl` call for `job_id`:
+    /// validates `CasStore::validate_digest(delta_digest)` and
+    /// `MAX_INLINE_DELTA_BYTES < delta_size <= MAX_DELTA_PAYLOAD_BYTES`, enforces
+    /// multi-tenant worker token presence & `InFlightJob.leader_token_id` ownership,
+    /// verifies `job.delta_base_digest.is_some()` and at most one grant per `(job_id, session_id)`,
+    /// constructs the coordinator-owned transient S3 key via `binary_delta_transient_s3_key`,
+    /// presigns PUT via `s3.presign_put_key_with_content_length`, and stores the pending grant
+    /// on `InFlightJob`.
+    pub fn authorize_and_record_binary_delta_grant(
+        &self,
+        job_id: &str,
+        caller_worker_token_id: Option<&str>,
+        delta_digest: &str,
+        delta_size: u64,
+        s3: &crate::s3_cas::S3CasStore,
+    ) -> Result<(String, u64), Status> {
+        if let Err(err) = CasStore::validate_digest(delta_digest) {
+            return Err(Status::invalid_argument(format!(
+                "invalid binary delta digest: {err}"
+            )));
+        }
+        if !(delta_size > crate::proto::MAX_INLINE_DELTA_BYTES as u64
+            && delta_size <= crate::proto::MAX_DELTA_PAYLOAD_BYTES)
+        {
+            return Err(Status::invalid_argument(format!(
+                "binary delta_size {delta_size} out of transient bounds ({}, {}]",
+                crate::proto::MAX_INLINE_DELTA_BYTES,
+                crate::proto::MAX_DELTA_PAYLOAD_BYTES,
+            )));
+        }
+        if self.is_multi_tenant() && caller_worker_token_id.is_none() {
+            return Err(Status::permission_denied(
+                "missing worker token in multi-tenant mode",
+            ));
+        }
+
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let job = inner
+            .in_flight_jobs
+            .get_mut(job_id)
+            .ok_or_else(|| Status::not_found("unknown or finished job_id"))?;
+        match caller_worker_token_id {
+            Some(tid) => {
+                if job.leader_token_id.as_deref() != Some(tid) {
+                    return Err(Status::permission_denied("job belongs to another worker"));
+                }
+            }
+            None => {
+                if job.leader_token_id.is_some() {
+                    return Err(Status::permission_denied(
+                        "job belongs to an authenticated worker",
+                    ));
+                }
+            }
+        }
+        if job.delta_base_digest.is_none() {
+            return Err(Status::failed_precondition(
+                "job is not eligible for binary delta transfer",
+            ));
+        }
+        if job.pending_binary_delta_grant.is_some() {
+            return Err(Status::already_exists(
+                "binary delta upload grant already issued for job",
+            ));
+        }
+
+        let object_id = Uuid::new_v4().to_string();
+        let s3_key = crate::s3_cas::binary_delta_transient_s3_key(
+            s3.prefix(),
+            &job.namespace,
+            job_id,
+            &object_id,
+        )
+        .map_err(|e| Status::internal(format!("failed to build binary delta S3 key: {e}")))?;
+        let presigned = s3
+            .presign_put_key_with_content_length(&s3_key, delta_size)
+            .map_err(|e| {
+                Status::internal(format!("failed to presign binary delta PUT URL: {e}"))
+            })?;
+        job.pending_binary_delta_grant = Some(PendingBinaryDeltaGrant {
+            s3_key,
+            delta_digest: delta_digest.to_string(),
+            delta_size,
+        });
+        Ok((presigned.url, presigned.expires_at_unix_secs))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_deferred_s3_delete_delay_override(&self, delay: Option<Duration>) {
+        *self
+            .deferred_s3_delete_delay_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = delay;
+    }
+
+    fn schedule_deferred_binary_delta_delete(&self, s3_key: String, default_delay: Duration) {
+        let Some(ref s3) = self.s3_cas else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        #[cfg(test)]
+        let delay = self
+            .deferred_s3_delete_delay_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or(default_delay);
+        #[cfg(not(test))]
+        let delay = default_delay;
+
+        match Arc::clone(&self.deferred_binary_delta_delete_sem).try_acquire_owned() {
+            Ok(permit) => {
+                let s3 = Arc::clone(s3);
+                handle.spawn(async move {
+                    let _permit = permit;
+                    tokio::time::sleep(delay).await;
+                    if let Err(err) = s3.delete_key(&s3_key).await {
+                        tracing::warn!(
+                            %s3_key,
+                            error = %err,
+                            "deferred binary delta S3 cleanup DELETE failed"
+                        );
+                    }
+                });
+            }
+            Err(_) => {
+                tracing::warn!(
+                    %s3_key,
+                    "deferred binary delta S3 cleanup semaphore saturated; relying on S3 bucket lifecycle rule"
+                );
+            }
+        }
+    }
+
     pub fn finish_job(
         &self,
         session_id: u64,
         job_id: &str,
         event: JobEvent,
     ) -> Option<FinishedJobMeta> {
-        let (event_tx, meta, cleanup, should_pump_dtlto, dtlto_counts) = {
+        let (
+            event_tx,
+            meta,
+            mut cleanup,
+            should_pump_dtlto,
+            dtlto_counts,
+            delta_base_digest,
+            mut pending_grant,
+        ) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let existing = inner.in_flight_jobs.get(job_id)?;
             if existing.session_id != session_id {
@@ -5532,16 +5822,25 @@ impl CoordinatorState {
             drain_dtlto_resume_waiters_locked(&mut inner, self.config.max_cpu_slots_per_job);
             wake_eligible_waiters_locked(&mut inner);
             let should_pump_dtlto = !inner.dtlto_task_queue.is_empty();
+            let delta_base_digest = job.delta_base_digest.take();
+            let pending_grant = job.pending_binary_delta_grant.take();
             let meta = FinishedJobMeta {
                 worker_id: job.worker_id,
                 namespace: job.namespace,
                 label: job.label,
                 kind: job.kind,
             };
-            (job.event_tx, meta, cleanup, should_pump_dtlto, dtlto_counts)
+            (
+                job.event_tx,
+                meta,
+                cleanup,
+                should_pump_dtlto,
+                dtlto_counts,
+                delta_base_digest,
+                pending_grant,
+            )
         };
 
-        self.execute_dtlto_cleanup(cleanup);
         let event = match event {
             JobEvent::Completed {
                 result,
@@ -5549,20 +5848,127 @@ impl CoordinatorState {
                 duration_ms,
                 dtlto_fallback,
                 dtlto_telemetry,
-            } => JobEvent::Completed {
-                result,
-                inline_outputs,
-                duration_ms,
-                dtlto_fallback,
-                dtlto_telemetry: merge_dtlto_job_telemetry(
-                    dtlto_counts.0,
-                    dtlto_counts.1,
-                    dtlto_counts.2,
-                    dtlto_telemetry,
-                ),
-            },
-            other => other,
+                binary_delta,
+            } => {
+                let validated_binary_delta = match binary_delta {
+                    Some(mut bd) => {
+                        use crate::proto::binary_delta_delivery::Payload;
+                        let base_ok =
+                            delta_base_digest.as_deref() == Some(bd.base_digest.as_str());
+                        let exit_ok = result.exit_code == 0;
+                        let digests_ok = CasStore::validate_digest(&bd.target_digest).is_ok()
+                            && CasStore::validate_digest(&bd.delta_digest).is_ok();
+                        let target_in_outputs =
+                            result.outputs.iter().any(|o| o.digest == bd.target_digest);
+
+                        if !(base_ok && exit_ok && digests_ok && target_in_outputs) {
+                            tracing::warn!(
+                                %job_id,
+                                base_ok,
+                                exit_ok,
+                                digests_ok,
+                                target_in_outputs,
+                                "dropping invalid JobCompleted.binary_delta"
+                            );
+                            None
+                        } else {
+                            match bd.payload {
+                                Some(Payload::InlineBytes(ref bytes)) => {
+                                    if !bytes.is_empty()
+                                        && bytes.len() <= crate::proto::MAX_INLINE_DELTA_BYTES
+                                        && bytes.len() as u64 == bd.delta_size
+                                    {
+                                        Some(bd)
+                                    } else {
+                                        tracing::warn!(
+                                            %job_id,
+                                            inline_len = bytes.len(),
+                                            delta_size = bd.delta_size,
+                                            "dropping invalid inline JobCompleted.binary_delta"
+                                        );
+                                        None
+                                    }
+                                }
+                                Some(Payload::TransientUploaded(true)) => {
+                                    let valid_grant = pending_grant.as_ref().is_some_and(|g| {
+                                        g.delta_digest == bd.delta_digest
+                                            && g.delta_size == bd.delta_size
+                                    });
+                                    if !valid_grant {
+                                        tracing::warn!(
+                                            %job_id,
+                                            "dropping JobCompleted.binary_delta TransientUploaded without matching grant"
+                                        );
+                                        None
+                                    } else if let Some(ref s3) = self.s3_cas {
+                                        let grant = pending_grant.take().expect("checked above");
+                                        match s3.presign_get_key(&grant.s3_key) {
+                                            Ok(presigned) => {
+                                                bd.payload =
+                                                    Some(Payload::PresignedGetUrl(presigned.url));
+                                                self.schedule_deferred_binary_delta_delete(
+                                                    grant.s3_key,
+                                                    Duration::from_secs(s3.presign_ttl_secs()),
+                                                );
+                                                Some(bd)
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    %job_id,
+                                                    s3_key = %grant.s3_key,
+                                                    error = %err,
+                                                    "failed to presign GET for transient binary delta; dropping delta and deleting S3 object"
+                                                );
+                                                pending_grant = Some(grant);
+                                                None
+                                            }
+                                        }
+                                    } else {
+                                        tracing::warn!(
+                                            %job_id,
+                                            "dropping JobCompleted.binary_delta TransientUploaded without S3 CAS"
+                                        );
+                                        None
+                                    }
+                                }
+                                _ => {
+                                    tracing::warn!(
+                                        %job_id,
+                                        "dropping JobCompleted.binary_delta with unsupported or spoofed payload"
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                if let Some(grant) = pending_grant.take() {
+                    cleanup.s3_delete_keys.push(grant.s3_key);
+                }
+                JobEvent::Completed {
+                    result,
+                    inline_outputs,
+                    duration_ms,
+                    dtlto_fallback,
+                    dtlto_telemetry: merge_dtlto_job_telemetry(
+                        dtlto_counts.0,
+                        dtlto_counts.1,
+                        dtlto_counts.2,
+                        dtlto_telemetry,
+                    ),
+                    binary_delta: validated_binary_delta,
+                }
+            }
+            other => {
+                if let Some(grant) = pending_grant.take() {
+                    cleanup.s3_delete_keys.push(grant.s3_key);
+                }
+                other
+            }
         };
+
+        self.execute_dtlto_cleanup(cleanup);
         let _ = event_tx.send(event);
         if should_pump_dtlto {
             self.pump_dtlto_scheduler();
@@ -5591,6 +5997,9 @@ impl CoordinatorState {
                 &mut cleanup,
                 &mut credits,
             );
+            if let Some(grant) = job.pending_binary_delta_grant.take() {
+                cleanup.s3_delete_keys.push(grant.s3_key);
+            }
             for (ns, ms) in credits {
                 self.credit_active_compile_ms(&ns, ms);
             }
@@ -8335,6 +8744,7 @@ impl CoordinatorState {
                     w.clamped_est_ms,
                     w,
                     &inner.sticky_link_leaders,
+                    &inner.binary_delta_bases,
                 );
                 if !w.access.namespace.is_empty() {
                     *sim_active.entry(w.access.namespace.clone()).or_insert(0) += 1;
@@ -8845,7 +9255,7 @@ impl CoordinatorState {
                     supports_darwin_llvm_ar: w.supports_darwin_llvm_ar,
                     sandbox_mode: w.sandbox_mode.clone(),
                     dtlto_clang_backends: w.dtlto_clang_backends.clone(),
-                    supports_binary_delta: false,
+                    supports_binary_delta: w.supports_binary_delta,
                 });
             }
             workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -9065,6 +9475,7 @@ impl CoordinatorState {
                     supports_self_contained_linking: bool,
                     supports_darwin_dsymutil: bool,
                     supports_darwin_llvm_ar: bool,
+                    supports_binary_delta: bool,
                     clang_key: Option<CanonicalClangKey>,
                     dtlto_clang_backends: Vec<(u32, Vec<String>)>,
                 }
@@ -9121,6 +9532,7 @@ impl CoordinatorState {
                             supports_self_contained_linking: w.supports_self_contained_linking,
                             supports_darwin_dsymutil: w.supports_darwin_dsymutil,
                             supports_darwin_llvm_ar: w.supports_darwin_llvm_ar,
+                            supports_binary_delta: w.supports_binary_delta,
                             clang_key,
                             dtlto_clang_backends,
                         };
@@ -9162,6 +9574,7 @@ impl CoordinatorState {
                             supports_self_contained_linking,
                             supports_darwin_dsymutil,
                             supports_darwin_llvm_ar,
+                            supports_binary_delta,
                             clang_key,
                             dtlto_clang_backends,
                         },
@@ -9210,7 +9623,7 @@ impl CoordinatorState {
                                 }
                             })
                             .collect(),
-                                supports_binary_delta: false,
+                        supports_binary_delta,
                     });
                 }
 
@@ -11949,12 +12362,43 @@ fn free_worker_slot_counts(
         .collect()
 }
 
+fn valid_delta_base_digest(req: &ExecuteRequest) -> Option<String> {
+    if !req.omit_output_blobs
+        && crate::action_key::request_is_linked_binary(req)
+        && CasStore::validate_digest(&req.delta_base_digest).is_ok()
+    {
+        Some(req.delta_base_digest.clone())
+    } else {
+        None
+    }
+}
+
+fn resolve_preferred_link_worker<'a>(
+    namespace: &str,
+    delta_base_digest: Option<&str>,
+    sticky_link_key: Option<&StickyLinkLeaderKey>,
+    binary_delta_bases: &'a BinaryDeltaBaseLru,
+    sticky_link_leaders: &'a StickyLinkLeaderLru,
+    candidates: &[&WorkerSessionEntry],
+) -> Option<&'a str> {
+    if let Some(digest) = delta_base_digest
+        && let Some(wid) = binary_delta_bases.get(namespace, digest)
+        && candidates
+            .iter()
+            .any(|w| w.worker_id == wid && w.supports_binary_delta)
+    {
+        return Some(wid);
+    }
+    sticky_link_key.and_then(|k| sticky_link_leaders.get(k))
+}
+
 fn reserve_waiter_slot(
     workers: &HashMap<String, WorkerSessionEntry>,
     free_counts: &mut HashMap<String, usize>,
     est_ms: u64,
     waiter: &QueuedWaiter,
     sticky_link_leaders: &StickyLinkLeaderLru,
+    binary_delta_bases: &BinaryDeltaBaseLru,
 ) -> Option<String> {
     let matching: Vec<&WorkerSessionEntry> = workers
         .values()
@@ -11972,10 +12416,14 @@ fn reserve_waiter_slot(
         WaiterKind::Rust(spec) if spec.min_job_memory_bytes > 0 || spec.prefer_high_memory
     );
     let preferred_worker_id = match &waiter.kind {
-        WaiterKind::Rust(spec) => spec
-            .sticky_link_key
-            .as_ref()
-            .and_then(|k| sticky_link_leaders.get(k)),
+        WaiterKind::Rust(spec) => resolve_preferred_link_worker(
+            &waiter.access.namespace,
+            spec.delta_base_digest.as_deref(),
+            spec.sticky_link_key.as_ref(),
+            binary_delta_bases,
+            sticky_link_leaders,
+            &matching,
+        ),
         WaiterKind::C { .. } => None,
     };
     let chosen_id = matching
@@ -12276,6 +12724,9 @@ fn drain_worker_orphans_locked(
                 credits.push(credit);
             }
             cleanup_in_flight_job_dtlto_locked(inner, &job_id, &mut job, dtlto_cleanup, credits);
+            if let Some(grant) = job.pending_binary_delta_grant.take() {
+                dtlto_cleanup.s3_delete_keys.push(grant.s3_key);
+            }
             job_senders.push(job.event_tx);
         }
     }
@@ -12972,6 +13423,7 @@ fn simulate_fair_share_for_candidate(
     tenant_active_jobs: &HashMap<String, usize>,
     resume_waiters: &VecDeque<DtltoResumeWaiter>,
     sticky_link_leaders: &StickyLinkLeaderLru,
+    binary_delta_bases: &BinaryDeltaBaseLru,
     free_candidates: &[&WorkerSessionEntry],
     access: &DispatchAccess,
     clamped_est_ms: u64,
@@ -13116,6 +13568,7 @@ fn simulate_fair_share_for_candidate(
                     w.clamped_est_ms,
                     w,
                     sticky_link_leaders,
+                    binary_delta_bases,
                 );
                 if !w.access.namespace.is_empty() {
                     *sim_active.entry(w.access.namespace.clone()).or_insert(0) += 1;
@@ -13477,6 +13930,7 @@ fn wake_eligible_waiters_locked(inner: &mut RegistryInner) {
         workers,
         wait_queue,
         sticky_link_leaders,
+        binary_delta_bases,
         ..
     } = inner;
 
@@ -13541,6 +13995,7 @@ fn wake_eligible_waiters_locked(inner: &mut RegistryInner) {
             waiter.clamped_est_ms,
             waiter,
             sticky_link_leaders,
+            binary_delta_bases,
         )
         .is_some()
         {
@@ -13732,6 +14187,7 @@ mod tests {
                 duration_ms: 1200,
                 dtlto_fallback: false,
                 dtlto_telemetry: None,
+                binary_delta: None,
             },
         );
         state.finish_job(
@@ -15360,6 +15816,7 @@ mod tests {
                 supports_conditional_overlapped_upload: false,
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
+                supports_binary_delta: false,
                 dtlto_clang_backends: Vec::new(),
                 last_heartbeat: Instant::now(),
                 draining: false,
@@ -24976,6 +25433,7 @@ mod tests {
             min_job_memory_bytes: 0,
             prefer_high_memory: false,
             sticky_link_key: None,
+            delta_base_digest: None,
         };
         let inner = state.inner.lock().unwrap();
         let w_gnu = inner.workers.get("w-gnu-only").unwrap();
@@ -25626,6 +26084,7 @@ mod tests {
             min_job_memory_bytes: 0,
             prefer_high_memory: false,
             sticky_link_key: None,
+            delta_base_digest: None,
         };
 
         let inner = state.inner.lock().unwrap();
@@ -27660,6 +28119,7 @@ mod tests {
             min_job_memory_bytes: 0,
             prefer_high_memory: false,
             sticky_link_key: None,
+            delta_base_digest: None,
         };
 
         let inner = state.inner.lock().unwrap();
@@ -29715,6 +30175,7 @@ mod tests {
                 duration_ms: 100,
                 dtlto_fallback: false,
                 dtlto_telemetry: None,
+                binary_delta: None,
             },
         );
 
@@ -29765,6 +30226,7 @@ mod tests {
                 duration_ms: 50,
                 dtlto_fallback: false,
                 dtlto_telemetry: None,
+                binary_delta: None,
             },
         );
         let excluded_fallback = assign_rust(&link_req, Some("w-b"), &acme_access);
@@ -31252,5 +31714,1224 @@ mod tests {
         };
         assert_eq!(task_unlim.min_memory_bytes, 8 * GIB);
         assert!(rx_8g.try_recv().is_err());
+    }
+
+    async fn spawn_mock_binary_delta_s3()
+    -> (
+        std::net::SocketAddr,
+        Arc<Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deleted_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let deleted_paths_srv = Arc::clone(&deleted_paths);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let deleted_paths_conn = Arc::clone(&deleted_paths_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_line = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_line.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let target = parts.next().unwrap_or("");
+                    let path = target.split('?').next().unwrap_or("");
+                    if method == "DELETE" {
+                        deleted_paths_conn
+                            .lock()
+                            .unwrap()
+                            .push(path.trim_start_matches('/').to_string());
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+        (addr, deleted_paths, handle)
+    }
+
+    fn build_binary_delta_test_state(
+        multi_tenant: bool,
+        s3_endpoint: Option<std::net::SocketAddr>,
+    ) -> (
+        TempDir,
+        Arc<CoordinatorState>,
+        Option<Arc<TokenStore>>,
+        Option<Arc<S3CasStore>>,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.multi_tenant = multi_tenant;
+        cfg.coordinator.require_sandboxed_workers = Some(false);
+        let cas = CasStore::open(
+            cfg.coordinator_cas_dir(),
+            CasKeyMode::DigestOnly,
+            cfg.coordinator.cas_max_bytes,
+        )
+        .unwrap();
+        let ac = Arc::new(
+            ActionCache::open(
+                &cfg.coordinator_action_cache_path(),
+                cfg.coordinator.action_cache_max_entries,
+                cfg.coordinator.action_cache_max_bytes,
+            )
+            .unwrap(),
+        );
+        let auth_store = multi_tenant
+            .then(|| TokenStore::open(&cfg.coordinator_auth_db_path()).unwrap());
+        let vis = multi_tenant
+            .then(|| CasVisibilityStore::open(&cfg.coordinator_cas_visibility_path()).unwrap());
+        let s3 = s3_endpoint.map(|addr| {
+            S3CasStore::open(
+                &dir.path().join("s3_cas_index.db"),
+                S3CasConfig {
+                    bucket: "test-bucket".to_string(),
+                    region: "us-east-1".to_string(),
+                    endpoint_url: Some(format!("http://{addr}")),
+                    prefix: "cas".to_string(),
+                    tier_threshold_bytes: 100,
+                    presign_ttl_secs: 300,
+                    access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+                    secret_access_key: crate::transport::AuthTokenSecret::new(
+                        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                    )
+                    .unwrap(),
+                    session_token: None,
+                },
+            )
+            .unwrap()
+        });
+        let dtlto_transient = DtltoTransientStore::open_wiped(
+            &cfg.coordinator_dtlto_transient_cas_dir(),
+            cfg.coordinator.dtlto_transient_cas_max_bytes,
+        )
+        .unwrap();
+        let state = CoordinatorState::with_auth_visibility_usage_builds_prewarm_s3_and_dtlto(
+            cas,
+            dtlto_transient,
+            ac,
+            cfg.coordinator.clone(),
+            None,
+            auth_store.clone(),
+            vis,
+            UsageStore::in_memory(),
+            BuildStore::in_memory(),
+            PrewarmQueueStore::in_memory(16, 3),
+            s3.clone(),
+        );
+        (dir, state, auth_store, s3)
+    }
+
+    fn binary_delta_test_toolchain() -> ToolchainInfo {
+        ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: "abcdef1234567890".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            supports_sysroot_lld_linking: true,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["x86_64".to_string()],
+            ..Default::default()
+        }
+    }
+
+    fn binary_delta_link_request(base_digest: &str) -> ExecuteRequest {
+        ExecuteRequest {
+            protocol_version: PROTOCOL_VERSION,
+            rustc_release: "1.99.0-nightly".to_string(),
+            rustc_commit_hash: "abcdef1234567890".to_string(),
+            rustc_commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1".to_string(),
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "my_bin".to_string(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "src/main.rs".to_string(),
+            ],
+            estimated_duration_ms: 1000,
+            link_mode: crate::proto::LinkMode::ClientVirtualSysroot as i32,
+            driver_kind: crate::proto::DriverKind::Rustc as i32,
+            delta_base_digest: base_digest.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn binary_delta_base_lru_routing_fallback_waiter_and_worker_summary() {
+        let (_dir, state, auth_store, _s3) = build_binary_delta_test_state(true, None);
+        let auth = auth_store.as_ref().unwrap();
+        let tok_w = auth
+            .create_token(crate::coordinator::auth::CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "workers".to_string(),
+            })
+            .unwrap()
+            .record
+            .token_id;
+        let worker_principal = AuthPrincipal::Worker {
+            token_id: tok_w,
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let tenant_principal = AuthPrincipal::Tenant {
+            tenant_id: "acme".to_string(),
+            token_id: "tok_acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas {
+                fair_share_weight: 1,
+                max_concurrent_jobs: 16,
+                max_private_cas_bytes: 1024,
+                max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
+            },
+            suspended: false,
+        };
+        let acme_access = state.dispatch_access_for_principal(&tenant_principal);
+
+        let reg_worker = |id: &str, rtt_ms: f64, supports_binary_delta: bool| {
+            let (tx, _rx) = mpsc::channel(8);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let sid = state.alloc_session_id();
+            state
+                .register_worker_for_principal(
+                    &worker_principal,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 2,
+                        max_concurrent_jobs: 2,
+                        toolchains: vec![binary_delta_test_toolchain()],
+                        speed_score: 10.0,
+                        rtt_ms,
+                        tenant_pool: "default".to_string(),
+                        sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                        supports_tree_bundles: true,
+                        supports_binary_delta,
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            sid
+        };
+
+        // w-a has higher RTT (50 ms) and supports_binary_delta = true;
+        // w-b has lower RTT (1 ms) and supports_binary_delta = false.
+        let sid_a = reg_worker("w-a", 50.0, true);
+        let sid_b = reg_worker("w-b", 1.0, false);
+
+        // Verify WorkerSummary.supports_binary_delta in legacy/admin cluster_status AND
+        // multi-tenant grouped cluster_status_for_principal.
+        let admin_status = state.cluster_status(None).unwrap();
+        let sum_a = admin_status
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-a")
+            .unwrap();
+        let sum_b = admin_status
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-b")
+            .unwrap();
+        assert!(sum_a.supports_binary_delta);
+        assert!(!sum_b.supports_binary_delta);
+
+        let tenant_status = state
+            .cluster_status_for_principal(&tenant_principal, None)
+            .unwrap();
+        assert_eq!(tenant_status.workers.len(), 2);
+        assert!(tenant_status.workers.iter().any(|w| w.supports_binary_delta));
+        assert!(tenant_status.workers.iter().any(|w| !w.supports_binary_delta));
+
+        let base_digest = blake3::hash(b"base-binary-v1").to_hex().to_string();
+        let req_no_base = binary_delta_link_request("");
+        let req_with_base = binary_delta_link_request(&base_digest);
+        let rlib_req = ExecuteRequest {
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "dep_rlib".to_string(),
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+                "--emit=metadata".to_string(),
+                "src/lib.rs".to_string(),
+            ],
+            link_mode: crate::proto::LinkMode::None as i32,
+            ..req_no_base.clone()
+        };
+
+        // Seed sticky_link_leaders -> w-b.
+        let seed_job = match state.try_assign_job_for_waiter_with_access(
+            &req_no_base,
+            Some("w-a"),
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        assert_eq!(seed_job.worker_id, "w-b");
+        state.finish_job(
+            sid_b,
+            &seed_job.job_id,
+            JobEvent::Completed {
+                result: ActionResult {
+                    exit_code: 0,
+                    ..Default::default()
+                },
+                inline_outputs: Vec::new(),
+                duration_ms: 50,
+                dtlto_fallback: false,
+                dtlto_telemetry: None,
+                binary_delta: None,
+            },
+        );
+
+        // record_binary_delta_base ignores workers with supports_binary_delta = false.
+        state.record_binary_delta_base(&acme_access.namespace, &base_digest, "w-b");
+        {
+            let inner = state.inner.lock().unwrap();
+            assert!(
+                inner
+                    .binary_delta_bases
+                    .get(&acme_access.namespace, &base_digest)
+                    .is_none()
+            );
+        }
+
+        // Record (acme, base_digest) -> w-a.
+        state.record_binary_delta_base(&acme_access.namespace, &base_digest, "w-a");
+        // Empty namespace normalizes to LEGACY_NAMESPACE.
+        state.record_binary_delta_base("", &base_digest, "w-a");
+        {
+            let inner = state.inner.lock().unwrap();
+            assert_eq!(
+                inner
+                    .binary_delta_bases
+                    .get(LEGACY_NAMESPACE, &base_digest),
+                Some("w-a")
+            );
+            assert_eq!(inner.binary_delta_bases.get("", &base_digest), Some("w-a"));
+        }
+
+        // 1. Unsharded dispatch prefers base holder w-a over sticky leader w-b.
+        let unsharded = match state.try_assign_job_for_waiter_with_access(
+            &req_with_base,
+            None,
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        assert_eq!(unsharded.worker_id, "w-a");
+        state.finish_job(sid_a, &unsharded.job_id, JobEvent::Failed("done".to_string()));
+
+        // 2. Bitcode shard0 dispatch prefers base holder w-a over sticky leader w-b.
+        let shard0 = state
+            .try_assign_bitcode_shard0_with_memory_policy(&req_with_base, &acme_access, None, 0)
+            .expect("shard0 assigned");
+        assert_eq!(shard0.worker_id, "w-a");
+        state.finish_job(sid_a, &shard0.job_id, JobEvent::Failed("done".to_string()));
+
+        // 3. Exclusion falls back cleanly to sticky leader w-b.
+        let excluded = match state.try_assign_job_for_waiter_with_access(
+            &req_with_base,
+            Some("w-a"),
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        assert_eq!(excluded.worker_id, "w-b");
+        state.finish_job(sid_b, &excluded.job_id, JobEvent::Failed("done".to_string()));
+
+        // 4. Busy w-a (2/2 slots used) falls back cleanly to w-b.
+        let mut busy_a = Vec::new();
+        for _ in 0..2 {
+            let j = match state.try_assign_job_for_waiter_with_access(
+                &rlib_req,
+                Some("w-b"),
+                None,
+                false,
+                &acme_access,
+            ) {
+                AssignDecision::Assigned(j) => j,
+                other => panic!("expected Assigned on w-a, got {other:?}"),
+            };
+            assert_eq!(j.worker_id, "w-a");
+            busy_a.push(j);
+        }
+        let fallback_b = match state.try_assign_job_for_waiter_with_access(
+            &req_with_base,
+            None,
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected fallback Assigned on w-b, got {other:?}"),
+        };
+        assert_eq!(fallback_b.worker_id, "w-b");
+
+        // 5. reserve_waiter_slot & waiter wakeup honor base-affinity when both have capacity.
+        let busy_b = match state.try_assign_job_for_waiter_with_access(
+            &rlib_req,
+            Some("w-a"),
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned on w-b, got {other:?}"),
+        };
+        assert_eq!(busy_b.worker_id, "w-b");
+        let waiter_guard = state
+            .try_register_queue_waiter_with_access(&req_with_base, None, acme_access.clone())
+            .expect("waiter queued");
+
+        // Verify reserve_waiter_slot directly picks w-a when both w-a and w-b have 1 free slot.
+        {
+            let inner = state.inner.lock().unwrap();
+            let waiter = inner.wait_queue.values().next().unwrap();
+            let mut free_counts = HashMap::from([
+                ("w-a".to_string(), 1usize),
+                ("w-b".to_string(), 1usize),
+            ]);
+            let reserved = reserve_waiter_slot(
+                &inner.workers,
+                &mut free_counts,
+                waiter.clamped_est_ms,
+                waiter,
+                &inner.sticky_link_leaders,
+                &inner.binary_delta_bases,
+            );
+            assert_eq!(reserved.as_deref(), Some("w-a"));
+            assert_eq!(free_counts["w-a"], 0);
+            assert_eq!(free_counts["w-b"], 1);
+        }
+
+        // Release one job on w-a -> waiter wakes and assigns to w-a.
+        let notified = waiter_guard.notified_owned();
+        state.finish_job(sid_a, &busy_a[0].job_id, JobEvent::Failed("free".to_string()));
+        notified.await;
+        let woken_assigned = match state.try_assign_job_for_waiter_with_access(
+            &req_with_base,
+            None,
+            Some(&waiter_guard),
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned on wakeup, got {other:?}"),
+        };
+        assert_eq!(woken_assigned.worker_id, "w-a");
+        state.finish_job(sid_a, &woken_assigned.job_id, JobEvent::Failed("done".to_string()));
+        state.finish_job(sid_a, &busy_a[1].job_id, JobEvent::Failed("done".to_string()));
+        state.finish_job(sid_b, &fallback_b.job_id, JobEvent::Failed("done".to_string()));
+        state.finish_job(sid_b, &busy_b.job_id, JobEvent::Failed("done".to_string()));
+    }
+
+    #[tokio::test]
+    async fn binary_delta_authorize_grant_enforces_bounds_token_eligibility_and_single_grant() {
+        let (addr, _deleted, s3_handle) = spawn_mock_binary_delta_s3().await;
+        let (_dir, state, auth_store, s3_opt) = build_binary_delta_test_state(true, Some(addr));
+        let s3 = s3_opt.as_ref().unwrap();
+        let auth = auth_store.as_ref().unwrap();
+
+        let tok_w1 = auth
+            .create_token(crate::coordinator::auth::CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "w1".to_string(),
+            })
+            .unwrap()
+            .record
+            .token_id;
+        let tok_w2 = auth
+            .create_token(crate::coordinator::auth::CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "w2".to_string(),
+            })
+            .unwrap()
+            .record
+            .token_id;
+        let acme_access = DispatchAccess {
+            allowed_pools: Some(vec!["default".to_string()]),
+            require_sandboxed: false,
+            require_microvm: false,
+            allow_auto_install: false,
+            auto_install_daily_limit: None,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+
+        let (tx, _rx) = mpsc::channel(8);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        let sid_1 = state.alloc_session_id();
+        state
+            .register_worker_for_principal(
+                &AuthPrincipal::Worker {
+                    token_id: tok_w1.clone(),
+                    allowed_pools: vec!["default".to_string()],
+                    worker_id_prefix: None,
+                },
+                sid_1,
+                WorkerRegister {
+                    worker_id: "w-1".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![binary_delta_test_toolchain()],
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                    supports_tree_bundles: true,
+                    supports_binary_delta: true,
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            )
+            .unwrap();
+
+        let base_digest = blake3::hash(b"base-bin").to_hex().to_string();
+        let delta_digest = blake3::hash(b"delta-payload").to_hex().to_string();
+        let valid_size = crate::proto::MAX_INLINE_DELTA_BYTES as u64 + 1;
+
+        let link_req = binary_delta_link_request(&base_digest);
+        let eligible_job = match state.try_assign_job_for_waiter_with_access(
+            &link_req,
+            None,
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+
+        // Invalid digest -> InvalidArgument
+        let err = state
+            .authorize_and_record_binary_delta_grant(
+                &eligible_job.job_id,
+                Some(&tok_w1),
+                "not-a-valid-digest",
+                valid_size,
+                s3,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // Size <= MAX_INLINE_DELTA_BYTES -> InvalidArgument
+        let err = state
+            .authorize_and_record_binary_delta_grant(
+                &eligible_job.job_id,
+                Some(&tok_w1),
+                &delta_digest,
+                crate::proto::MAX_INLINE_DELTA_BYTES as u64,
+                s3,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // Size > MAX_DELTA_PAYLOAD_BYTES -> InvalidArgument
+        let err = state
+            .authorize_and_record_binary_delta_grant(
+                &eligible_job.job_id,
+                Some(&tok_w1),
+                &delta_digest,
+                crate::proto::MAX_DELTA_PAYLOAD_BYTES + 1,
+                s3,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // Missing worker token in multi-tenant mode -> PermissionDenied
+        let err = state
+            .authorize_and_record_binary_delta_grant(
+                &eligible_job.job_id,
+                None,
+                &delta_digest,
+                valid_size,
+                s3,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        // Unknown job -> NotFound
+        let err = state
+            .authorize_and_record_binary_delta_grant(
+                "missing-job-id",
+                Some(&tok_w1),
+                &delta_digest,
+                valid_size,
+                s3,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        // Mismatched leader_token_id -> PermissionDenied
+        let err = state
+            .authorize_and_record_binary_delta_grant(
+                &eligible_job.job_id,
+                Some(&tok_w2),
+                &delta_digest,
+                valid_size,
+                s3,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        // Ineligible jobs (omit_output_blobs = true and .rlib) -> FailedPrecondition
+        let omit_req = ExecuteRequest {
+            omit_output_blobs: true,
+            ..link_req.clone()
+        };
+        let omit_job = match state.try_assign_job_for_waiter_with_access(
+            &omit_req,
+            None,
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        let err = state
+            .authorize_and_record_binary_delta_grant(
+                &omit_job.job_id,
+                Some(&tok_w1),
+                &delta_digest,
+                valid_size,
+                s3,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        state.finish_job(sid_1, &omit_job.job_id, JobEvent::Failed("cleanup".to_string()));
+
+        let rlib_req = ExecuteRequest {
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "dep".to_string(),
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+                "src/lib.rs".to_string(),
+            ],
+            link_mode: crate::proto::LinkMode::None as i32,
+            ..link_req.clone()
+        };
+        let rlib_job = match state.try_assign_job_for_waiter_with_access(
+            &rlib_req,
+            None,
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        let err = state
+            .authorize_and_record_binary_delta_grant(
+                &rlib_job.job_id,
+                Some(&tok_w1),
+                &delta_digest,
+                valid_size,
+                s3,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        state.finish_job(sid_1, &rlib_job.job_id, JobEvent::Failed("cleanup".to_string()));
+
+        // Valid grant returns presigned PUT URL scoped to tenant namespace & job_id.
+        let (put_url, expires_at) = state
+            .authorize_and_record_binary_delta_grant(
+                &eligible_job.job_id,
+                Some(&tok_w1),
+                &delta_digest,
+                valid_size,
+                s3,
+            )
+            .unwrap();
+        assert!(expires_at > 0);
+        let url_path = put_url.split('?').next().unwrap();
+        assert!(
+            url_path.contains(&format!(
+                "/cas/binary-delta-transient/acme/{}/",
+                eligible_job.job_id
+            )),
+            "unexpected presigned URL path: {url_path}"
+        );
+        assert!(url_path.ends_with(".shdcbd"));
+
+        // Second grant for the same job -> AlreadyExists
+        let err = state
+            .authorize_and_record_binary_delta_grant(
+                &eligible_job.job_id,
+                Some(&tok_w1),
+                &delta_digest,
+                valid_size,
+                s3,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::AlreadyExists);
+        state.finish_job(
+            sid_1,
+            &eligible_job.job_id,
+            JobEvent::Failed("cleanup".to_string()),
+        );
+
+        // Legacy mode maps to reserved LEGACY_NAMESPACE ("legacy").
+        let (_dir_leg, legacy_state, _, s3_leg_opt) =
+            build_binary_delta_test_state(false, Some(addr));
+        let s3_leg = s3_leg_opt.as_ref().unwrap();
+        let (tx_leg, _rx_leg) = mpsc::channel(8);
+        let (sd_leg_tx, _sd_leg_rx) = oneshot::channel();
+        let sid_leg = legacy_state.alloc_session_id();
+        legacy_state.register_worker(
+            sid_leg,
+            WorkerRegister {
+                worker_id: "w-leg".to_string(),
+                cpu_cores: 2,
+                max_concurrent_jobs: 2,
+                toolchains: vec![binary_delta_test_toolchain()],
+                tenant_pool: "default".to_string(),
+                sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                supports_tree_bundles: true,
+                supports_binary_delta: true,
+                ..Default::default()
+            },
+            tx_leg,
+            sd_leg_tx,
+        );
+        let leg_job = match legacy_state.try_assign_job_for_waiter(&link_req, None, None, false) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        let (leg_url, _) = legacy_state
+            .authorize_and_record_binary_delta_grant(
+                &leg_job.job_id,
+                None,
+                &delta_digest,
+                valid_size,
+                s3_leg,
+            )
+            .unwrap();
+        let leg_path = leg_url.split('?').next().unwrap();
+        assert!(
+            leg_path.contains(&format!(
+                "/cas/binary-delta-transient/{LEGACY_NAMESPACE}/{}/",
+                leg_job.job_id
+            )),
+            "unexpected legacy URL path: {leg_path}"
+        );
+        legacy_state.finish_job(sid_leg, &leg_job.job_id, JobEvent::Failed("cleanup".into()));
+        s3_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn binary_delta_finish_job_validates_inline_transient_and_rejects_spoofed() {
+        use crate::proto::binary_delta_delivery::Payload;
+
+        let (addr, deleted_paths, s3_handle) = spawn_mock_binary_delta_s3().await;
+        let (_dir, state, auth_store, s3_opt) = build_binary_delta_test_state(true, Some(addr));
+        let s3 = s3_opt.as_ref().unwrap();
+        let auth = auth_store.as_ref().unwrap();
+        state.set_deferred_s3_delete_delay_override(Some(Duration::from_millis(25)));
+
+        let tok_w = auth
+            .create_token(crate::coordinator::auth::CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "w".to_string(),
+            })
+            .unwrap()
+            .record
+            .token_id;
+        let acme_access = DispatchAccess {
+            allowed_pools: Some(vec!["default".to_string()]),
+            require_sandboxed: false,
+            require_microvm: false,
+            allow_auto_install: false,
+            auto_install_daily_limit: None,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+        let (tx, _rx) = mpsc::channel(8);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        let sid = state.alloc_session_id();
+        state
+            .register_worker_for_principal(
+                &AuthPrincipal::Worker {
+                    token_id: tok_w.clone(),
+                    allowed_pools: vec!["default".to_string()],
+                    worker_id_prefix: None,
+                },
+                sid,
+                WorkerRegister {
+                    worker_id: "w-1".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![binary_delta_test_toolchain()],
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                    supports_tree_bundles: true,
+                    supports_binary_delta: true,
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            )
+            .unwrap();
+
+        let base_digest = blake3::hash(b"base").to_hex().to_string();
+        let target_digest = blake3::hash(b"target").to_hex().to_string();
+        let other_digest = blake3::hash(b"other").to_hex().to_string();
+        let delta_digest = blake3::hash(b"delta-bytes").to_hex().to_string();
+        let req = binary_delta_link_request(&base_digest);
+
+        let make_result = |exit_code: i32| ActionResult {
+            exit_code,
+            outputs: vec![OutputFile {
+                rel_path: "my_bin".to_string(),
+                digest: target_digest.clone(),
+                size_bytes: crate::proto::MIN_BINARY_DELTA_BYTES,
+                is_executable: true,
+            }],
+            ..Default::default()
+        };
+
+        let finish_and_recv = |mut assigned: AssignedJob,
+                               exit_code: i32,
+                               bd: Option<BinaryDeltaDelivery>| {
+            state.finish_job(
+                sid,
+                &assigned.job_id,
+                JobEvent::Completed {
+                    result: make_result(exit_code),
+                    inline_outputs: Vec::new(),
+                    duration_ms: 42,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
+                    binary_delta: bd,
+                },
+            );
+            match assigned.event_rx.try_recv().unwrap() {
+                JobEvent::Completed {
+                    result,
+                    binary_delta,
+                    ..
+                } => (result, binary_delta),
+                other => panic!("expected Completed, got {other:?}"),
+            }
+        };
+
+        let assign_one = || match state.try_assign_job_for_waiter_with_access(
+            &req,
+            None,
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+
+        // 1. Valid inline delta passes through unchanged.
+        let valid_inline = BinaryDeltaDelivery {
+            target_digest: target_digest.clone(),
+            base_digest: base_digest.clone(),
+            delta_digest: delta_digest.clone(),
+            delta_size: 64,
+            encode_ms: 7,
+            payload: Some(Payload::InlineBytes(vec![0xABu8; 64])),
+        };
+        let (res, delivered) = finish_and_recv(assign_one(), 0, Some(valid_inline.clone()));
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(delivered, Some(valid_inline));
+
+        // 2. Invalid/spoofed inline & payload variants all drop binary_delta to None without failing job.
+        let invalid_cases = vec![
+            // Oversized inline (> 4 MiB)
+            (
+                0,
+                BinaryDeltaDelivery {
+                    target_digest: target_digest.clone(),
+                    base_digest: base_digest.clone(),
+                    delta_digest: delta_digest.clone(),
+                    delta_size: (crate::proto::MAX_INLINE_DELTA_BYTES + 1) as u64,
+                    encode_ms: 1,
+                    payload: Some(Payload::InlineBytes(vec![
+                        1u8;
+                        crate::proto::MAX_INLINE_DELTA_BYTES + 1
+                    ])),
+                },
+            ),
+            // Size mismatch
+            (
+                0,
+                BinaryDeltaDelivery {
+                    target_digest: target_digest.clone(),
+                    base_digest: base_digest.clone(),
+                    delta_digest: delta_digest.clone(),
+                    delta_size: 65,
+                    encode_ms: 1,
+                    payload: Some(Payload::InlineBytes(vec![1u8; 64])),
+                },
+            ),
+            // Empty inline
+            (
+                0,
+                BinaryDeltaDelivery {
+                    target_digest: target_digest.clone(),
+                    base_digest: base_digest.clone(),
+                    delta_digest: delta_digest.clone(),
+                    delta_size: 0,
+                    encode_ms: 1,
+                    payload: Some(Payload::InlineBytes(Vec::new())),
+                },
+            ),
+            // Wrong base_digest
+            (
+                0,
+                BinaryDeltaDelivery {
+                    target_digest: target_digest.clone(),
+                    base_digest: other_digest.clone(),
+                    delta_digest: delta_digest.clone(),
+                    delta_size: 64,
+                    encode_ms: 1,
+                    payload: Some(Payload::InlineBytes(vec![1u8; 64])),
+                },
+            ),
+            // Unknown target_digest (not in result.outputs)
+            (
+                0,
+                BinaryDeltaDelivery {
+                    target_digest: other_digest.clone(),
+                    base_digest: base_digest.clone(),
+                    delta_digest: delta_digest.clone(),
+                    delta_size: 64,
+                    encode_ms: 1,
+                    payload: Some(Payload::InlineBytes(vec![1u8; 64])),
+                },
+            ),
+            // Worker-spoofed PresignedGetUrl
+            (
+                0,
+                BinaryDeltaDelivery {
+                    target_digest: target_digest.clone(),
+                    base_digest: base_digest.clone(),
+                    delta_digest: delta_digest.clone(),
+                    delta_size: 64,
+                    encode_ms: 1,
+                    payload: Some(Payload::PresignedGetUrl(
+                        "https://evil.example/steal".to_string(),
+                    )),
+                },
+            ),
+            // TransientUploaded(false)
+            (
+                0,
+                BinaryDeltaDelivery {
+                    target_digest: target_digest.clone(),
+                    base_digest: base_digest.clone(),
+                    delta_digest: delta_digest.clone(),
+                    delta_size: 64,
+                    encode_ms: 1,
+                    payload: Some(Payload::TransientUploaded(false)),
+                },
+            ),
+            // TransientUploaded(true) without grant
+            (
+                0,
+                BinaryDeltaDelivery {
+                    target_digest: target_digest.clone(),
+                    base_digest: base_digest.clone(),
+                    delta_digest: delta_digest.clone(),
+                    delta_size: crate::proto::MAX_INLINE_DELTA_BYTES as u64 + 64,
+                    encode_ms: 1,
+                    payload: Some(Payload::TransientUploaded(true)),
+                },
+            ),
+            // Non-zero exit_code
+            (
+                1,
+                BinaryDeltaDelivery {
+                    target_digest: target_digest.clone(),
+                    base_digest: base_digest.clone(),
+                    delta_digest: delta_digest.clone(),
+                    delta_size: 64,
+                    encode_ms: 1,
+                    payload: Some(Payload::InlineBytes(vec![1u8; 64])),
+                },
+            ),
+        ];
+
+        for (exit_code, bad_bd) in invalid_cases {
+            let (res, delivered) = finish_and_recv(assign_one(), exit_code, Some(bad_bd));
+            assert_eq!(res.exit_code, exit_code);
+            assert!(delivered.is_none(), "expected invalid binary_delta to drop");
+        }
+
+        // 3. Valid TransientUploaded(true) mints presigned GET URL and schedules deferred S3 DELETE.
+        let transient_job = assign_one();
+        let transient_size = crate::proto::MAX_INLINE_DELTA_BYTES as u64 + 128;
+        let (put_url, _) = state
+            .authorize_and_record_binary_delta_grant(
+                &transient_job.job_id,
+                Some(&tok_w),
+                &delta_digest,
+                transient_size,
+                s3,
+            )
+            .unwrap();
+        let expected_s3_path = put_url
+            .split('?')
+            .next()
+            .unwrap()
+            .split("/test-bucket/")
+            .nth(1)
+            .unwrap()
+            .to_string();
+
+        let job_id_transient = transient_job.job_id.clone();
+        let (res, delivered) = finish_and_recv(
+            transient_job,
+            0,
+            Some(BinaryDeltaDelivery {
+                target_digest: target_digest.clone(),
+                base_digest,
+                delta_digest,
+                delta_size: transient_size,
+                encode_ms: 12,
+                payload: Some(Payload::TransientUploaded(true)),
+            }),
+        );
+        assert_eq!(res.exit_code, 0);
+        let delivered = delivered.expect("valid transient binary_delta delivered");
+        match delivered.payload {
+            Some(Payload::PresignedGetUrl(get_url)) => {
+                assert!(get_url.contains(&expected_s3_path));
+                assert!(get_url.contains(&format!("binary-delta-transient/acme/{job_id_transient}/")));
+            }
+            other => panic!("expected PresignedGetUrl, got {other:?}"),
+        }
+
+        // Deferred S3 DELETE fires after override delay (~25 ms).
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if deleted_paths
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.ends_with(&expected_s3_path))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("deferred S3 DELETE observed");
+        s3_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn binary_delta_transient_grant_deleted_immediately_on_cancel_error_and_disconnect() {
+        let (addr, deleted_paths, s3_handle) = spawn_mock_binary_delta_s3().await;
+        let (_dir, state, auth_store, s3_opt) = build_binary_delta_test_state(true, Some(addr));
+        let s3 = s3_opt.as_ref().unwrap();
+        let auth = auth_store.as_ref().unwrap();
+
+        let tok_w = auth
+            .create_token(crate::coordinator::auth::CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "w".to_string(),
+            })
+            .unwrap()
+            .record
+            .token_id;
+        let acme_access = DispatchAccess {
+            allowed_pools: Some(vec!["default".to_string()]),
+            require_sandboxed: false,
+            require_microvm: false,
+            allow_auto_install: false,
+            auto_install_daily_limit: None,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+        let register_w = || {
+            let (tx, _rx) = mpsc::channel(8);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let sid = state.alloc_session_id();
+            state
+                .register_worker_for_principal(
+                    &AuthPrincipal::Worker {
+                        token_id: tok_w.clone(),
+                        allowed_pools: vec!["default".to_string()],
+                        worker_id_prefix: None,
+                    },
+                    sid,
+                    WorkerRegister {
+                        worker_id: "w-1".to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![binary_delta_test_toolchain()],
+                        tenant_pool: "default".to_string(),
+                        sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                        supports_tree_bundles: true,
+                        supports_binary_delta: true,
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            sid
+        };
+        let sid = register_w();
+
+        let base_digest = blake3::hash(b"base").to_hex().to_string();
+        let delta_digest = blake3::hash(b"delta").to_hex().to_string();
+        let req = binary_delta_link_request(&base_digest);
+        let delta_size = crate::proto::MAX_INLINE_DELTA_BYTES as u64 + 256;
+
+        let assign_and_grant = || {
+            let assigned = match state.try_assign_job_for_waiter_with_access(
+                &req,
+                None,
+                None,
+                false,
+                &acme_access,
+            ) {
+                AssignDecision::Assigned(j) => j,
+                other => panic!("expected Assigned, got {other:?}"),
+            };
+            let (put_url, _) = state
+                .authorize_and_record_binary_delta_grant(
+                    &assigned.job_id,
+                    Some(&tok_w),
+                    &delta_digest,
+                    delta_size,
+                    s3,
+                )
+                .unwrap();
+            let key_suffix = put_url
+                .split('?')
+                .next()
+                .unwrap()
+                .split("/test-bucket/")
+                .nth(1)
+                .unwrap()
+                .to_string();
+            (assigned, key_suffix)
+        };
+
+        let wait_deleted = |suffix: String| {
+            let deleted_paths = Arc::clone(&deleted_paths);
+            async move {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        if deleted_paths
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .any(|p| p.ends_with(&suffix))
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for immediate DELETE of {suffix}"));
+            }
+        };
+
+        // 1. cancel_job_sync
+        let (job_cancel, key_cancel) = assign_and_grant();
+        state.cancel_job_sync(&job_cancel.job_id, "cancelled by client");
+        wait_deleted(key_cancel).await;
+
+        // 2. finish_job(JobEvent::Failed)
+        let (job_fail, key_fail) = assign_and_grant();
+        state.finish_job(sid, &job_fail.job_id, JobEvent::Failed("worker error".to_string()));
+        wait_deleted(key_fail).await;
+
+        // 3. finish_job(Completed without binary_delta)
+        let (job_no_delta, key_no_delta) = assign_and_grant();
+        state.finish_job(
+            sid,
+            &job_no_delta.job_id,
+            JobEvent::Completed {
+                result: ActionResult {
+                    exit_code: 0,
+                    ..Default::default()
+                },
+                inline_outputs: Vec::new(),
+                duration_ms: 10,
+                dtlto_fallback: false,
+                dtlto_telemetry: None,
+                binary_delta: None,
+            },
+        );
+        wait_deleted(key_no_delta).await;
+
+        // 4. unregister_worker_session -> drain_worker_orphans_locked
+        let (_job_disc, key_disc) = assign_and_grant();
+        state.unregister_worker_session("w-1", sid);
+        wait_deleted(key_disc).await;
+
+        s3_handle.abort();
     }
 }
