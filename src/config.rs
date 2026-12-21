@@ -77,6 +77,8 @@ pub const MAX_WORKER_JOB_TIMEOUT_SECS: u64 = 7200;
 pub const DEFAULT_WORKER_DRAIN_TIMEOUT_SECS: u64 = 110;
 pub const MIN_WORKER_DRAIN_TIMEOUT_SECS: u64 = 1;
 pub const MAX_WORKER_DRAIN_TIMEOUT_SECS: u64 = 3600;
+pub const DEFAULT_WORKER_DELTA_BASE_CACHE_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+pub const MIN_WORKER_DELTA_BASE_CACHE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 pub const DEFAULT_MAX_AUTO_INSTALLED_TOOLCHAINS: usize = 12;
 pub const DEFAULT_VM_MAX_VCPUS: u32 = 32;
 pub const MAX_FIRECRACKER_VCPUS: u32 = 32;
@@ -638,6 +640,9 @@ pub struct WorkerConfig {
     pub vm_max_jobs: u64,
     pub drain_timeout_secs: u64,
     pub imds_spot_monitor: bool,
+    /// Optional explicit byte cap for `<cas_root>/delta_bases/` (0 or < 16 MiB disables).
+    /// When `None`, resolves to `min(8 GiB, cas_max_bytes / 2)`.
+    pub delta_base_cache_max_bytes: Option<u64>,
 }
 
 impl Default for WorkerConfig {
@@ -701,7 +706,22 @@ impl Default for WorkerConfig {
             vm_max_jobs: DEFAULT_VM_MAX_JOBS,
             drain_timeout_secs: DEFAULT_WORKER_DRAIN_TIMEOUT_SECS,
             imds_spot_monitor: false,
+            delta_base_cache_max_bytes: None,
         }
+    }
+}
+
+impl WorkerConfig {
+    /// Resolves the effective byte cap for the worker's `DeltaBaseCache`.
+    /// Values `< MIN_WORKER_DELTA_BASE_CACHE_BYTES` (including `0`) disable the cache.
+    pub fn resolved_delta_base_cache_max_bytes(&self) -> u64 {
+        self.delta_base_cache_max_bytes.unwrap_or_else(|| {
+            DEFAULT_WORKER_DELTA_BASE_CACHE_MAX_BYTES.min(self.cas_max_bytes / 2)
+        })
+    }
+
+    pub fn delta_base_cache_enabled(&self) -> bool {
+        self.resolved_delta_base_cache_max_bytes() >= MIN_WORKER_DELTA_BASE_CACHE_BYTES
     }
 }
 
@@ -900,6 +920,12 @@ impl Config {
         }
         if let Some(val) = env("SHARDC_WORKER_CAS_MAX_BYTES") {
             config.worker.cas_max_bytes = parse_env_int("SHARDC_WORKER_CAS_MAX_BYTES", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_DELTA_BASE_CACHE_MAX_BYTES") {
+            config.worker.delta_base_cache_max_bytes = Some(parse_env_int::<u64>(
+                "SHARDC_WORKER_DELTA_BASE_CACHE_MAX_BYTES",
+                &val,
+            )?);
         }
         if let Some(val) = env("SHARDC_WORKER_MAX_JOBS") {
             config.worker.max_concurrent_jobs =
@@ -6949,6 +6975,108 @@ thinlto_crates = ["arrow-arith", "databend_common", "arrow_arith", " "]
         assert!(
             err.to_string().contains("SHARDC_THINLTO_LEADER"),
             "expected error to mention SHARDC_THINLTO_LEADER, got: {err}"
+        );
+    }
+
+    #[test]
+    fn worker_delta_base_cache_max_bytes_defaults_and_resolver() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(default_cfg.worker.cas_max_bytes, 20 * 1024 * 1024 * 1024);
+        assert_eq!(default_cfg.worker.delta_base_cache_max_bytes, None);
+        assert_eq!(
+            default_cfg.worker.resolved_delta_base_cache_max_bytes(),
+            8 * 1024 * 1024 * 1024
+        );
+        assert!(default_cfg.worker.delta_base_cache_enabled());
+
+        let cas_8g = WorkerConfig {
+            cas_max_bytes: 8 * 1024 * 1024 * 1024,
+            ..WorkerConfig::default()
+        };
+        assert_eq!(
+            cas_8g.resolved_delta_base_cache_max_bytes(),
+            4 * 1024 * 1024 * 1024
+        );
+        assert!(cas_8g.delta_base_cache_enabled());
+
+        let cas_16m = WorkerConfig {
+            cas_max_bytes: 16 * 1024 * 1024,
+            ..WorkerConfig::default()
+        };
+        assert_eq!(
+            cas_16m.resolved_delta_base_cache_max_bytes(),
+            8 * 1024 * 1024
+        );
+        assert!(!cas_16m.delta_base_cache_enabled());
+
+        let cas_zero = WorkerConfig {
+            cas_max_bytes: 0,
+            ..WorkerConfig::default()
+        };
+        assert_eq!(cas_zero.resolved_delta_base_cache_max_bytes(), 0);
+        assert!(!cas_zero.delta_base_cache_enabled());
+    }
+
+    #[test]
+    fn worker_delta_base_cache_max_bytes_toml_and_env_overrides() {
+        let mut toml_zero = tempfile::NamedTempFile::new().unwrap();
+        writeln!(toml_zero, "[worker]\ndelta_base_cache_max_bytes = 0\n").unwrap();
+        let cfg_zero = Config::load_with_env(Some(toml_zero.path()), &|_| None).unwrap();
+        assert_eq!(cfg_zero.worker.delta_base_cache_max_bytes, Some(0));
+        assert_eq!(cfg_zero.worker.resolved_delta_base_cache_max_bytes(), 0);
+        assert!(!cfg_zero.worker.delta_base_cache_enabled());
+
+        let mut toml_16g = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            toml_16g,
+            "[worker]\ncas_max_bytes = 21474836480\ndelta_base_cache_max_bytes = 17179869184\n"
+        )
+        .unwrap();
+        let cfg_16g = Config::load_with_env(Some(toml_16g.path()), &|_| None).unwrap();
+        assert_eq!(
+            cfg_16g.worker.delta_base_cache_max_bytes,
+            Some(17_179_869_184)
+        );
+        assert_eq!(
+            cfg_16g.worker.resolved_delta_base_cache_max_bytes(),
+            17_179_869_184
+        );
+        assert!(cfg_16g.worker.delta_base_cache_enabled());
+
+        let cfg_env_override = Config::load_with_env(Some(toml_16g.path()), &|k| match k {
+            "SHARDC_WORKER_DELTA_BASE_CACHE_MAX_BYTES" => Some("33554432".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            cfg_env_override.worker.delta_base_cache_max_bytes,
+            Some(33_554_432)
+        );
+        assert_eq!(
+            cfg_env_override
+                .worker
+                .resolved_delta_base_cache_max_bytes(),
+            33_554_432
+        );
+        assert!(cfg_env_override.worker.delta_base_cache_enabled());
+
+        let cfg_env_disable = Config::load_with_env(Some(toml_16g.path()), &|k| match k {
+            "SHARDC_WORKER_DELTA_BASE_CACHE_MAX_BYTES" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg_env_disable.worker.delta_base_cache_max_bytes, Some(0));
+        assert!(!cfg_env_disable.worker.delta_base_cache_enabled());
+
+        let err = Config::load_with_env(None, &|k| match k {
+            "SHARDC_WORKER_DELTA_BASE_CACHE_MAX_BYTES" => Some("not-a-number".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("SHARDC_WORKER_DELTA_BASE_CACHE_MAX_BYTES"),
+            "expected error to mention SHARDC_WORKER_DELTA_BASE_CACHE_MAX_BYTES, got: {err}"
         );
     }
 }
