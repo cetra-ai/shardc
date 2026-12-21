@@ -1815,6 +1815,7 @@ async fn run_wrap_inner(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RemoteLinkRouting {
     effective_linker_plugin_lto: bool,
+    #[cfg(test)]
     want_local_dtlto_candidate: bool,
     allow_remote_link_fallback: bool,
     effective_leader_mode: ThinLtoLeaderMode,
@@ -1855,6 +1856,7 @@ fn compute_remote_link_routing(
     };
     RemoteLinkRouting {
         effective_linker_plugin_lto,
+        #[cfg(test)]
         want_local_dtlto_candidate,
         allow_remote_link_fallback,
         effective_leader_mode,
@@ -2060,10 +2062,20 @@ async fn run_wrap_traced(
         is_remote_link,
         allow_remote_link_fallback,
         effective_leader_mode,
+        effective_linker_plugin_lto,
     ) = match classification {
         Classification::RemoteEligible(c) => {
             let dag_ctx = dag_context_from_classified(&c);
-            (c, None, dag_ctx, false, true, config.client.thinlto_leader)
+            let lplto = c.linker_plugin_lto;
+            (
+                c,
+                None,
+                dag_ctx,
+                false,
+                true,
+                config.client.thinlto_leader,
+                lplto,
+            )
         }
         Classification::RemoteLinkable {
             remote,
@@ -2132,6 +2144,7 @@ async fn run_wrap_traced(
                 true,
                 routing.allow_remote_link_fallback,
                 routing.effective_leader_mode,
+                routing.effective_linker_plugin_lto,
             )
         }
         Classification::ShardableLocalLink(local_link) => {
@@ -2329,9 +2342,6 @@ async fn run_wrap_traced(
             return Ok(out);
         }
     };
-
-    let effective_linker_plugin_lto =
-        classified.linker_plugin_lto || (is_remote_link && stripped_linker_plugin_lto);
 
     if is_clippy {
         let clippy_fallback_reason: Option<&'static str> = if !config.client.remote_clippy {
