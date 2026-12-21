@@ -823,12 +823,194 @@ struct BatchS3TransientItem {
     cached_get_url: Option<(String, u64)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DtltoLeaderKind {
+    Worker {
+        parent_job_id: String,
+        worker_id: String,
+        session_id: u64,
+        token_id: Option<String>,
+    },
+}
+
+impl DtltoLeaderKind {
+    fn token_id(&self) -> Option<&str> {
+        match self {
+            Self::Worker { token_id, .. } => token_id.as_deref(),
+        }
+    }
+
+    fn matches_worker_session(
+        &self,
+        worker_id: &str,
+        session_id: u64,
+        parent_job_id: &str,
+    ) -> bool {
+        match self {
+            Self::Worker {
+                parent_job_id: p,
+                worker_id: w,
+                session_id: s,
+                ..
+            } => w == worker_id && *s == session_id && p == parent_job_id,
+        }
+    }
+
+    fn matches_parent_job(&self, job_id: &str) -> bool {
+        match self {
+            Self::Worker { parent_job_id, .. } => parent_job_id == job_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum DtltoLeaderSink {
+    Worker {
+        worker_id: String,
+        session_id: u64,
+    },
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DtltoLeaderOutputLease {
+    pub(crate) output_pins: Vec<PinGuard>,
+    pub(crate) s3_pinned_digests: Vec<String>,
+    pub(crate) leader_output_digests: Vec<String>,
+    pub(crate) transient_s3_output_keys: Vec<String>,
+    pub(crate) dtlto_jobs: u64,
+    pub(crate) dtlto_hits: u64,
+    pub(crate) dtlto_misses: u64,
+}
+
+impl DtltoLeaderOutputLease {
+    fn attach_batch_hits(
+        &mut self,
+        total_jobs: u64,
+        hit_count: u64,
+        miss_count: u64,
+        local_pins: Vec<PinGuard>,
+        s3_pins: Vec<String>,
+        authed_digests: Vec<String>,
+    ) {
+        self.output_pins.extend(local_pins);
+        self.s3_pinned_digests.extend(s3_pins);
+        self.leader_output_digests.extend(authed_digests);
+        self.dtlto_jobs = self.dtlto_jobs.saturating_add(total_jobs);
+        self.dtlto_hits = self.dtlto_hits.saturating_add(hit_count);
+        self.dtlto_misses = self.dtlto_misses.saturating_add(miss_count);
+    }
+
+    fn attach_task_output(
+        &mut self,
+        local_pin: Option<PinGuard>,
+        s3_pin: Option<String>,
+        authed_digest: Option<String>,
+        transient_s3_key: Option<String>,
+    ) {
+        if let Some(k) = transient_s3_key {
+            self.transient_s3_output_keys.push(k);
+        }
+        if let Some(pin) = local_pin {
+            self.output_pins.push(pin);
+        }
+        if let Some(d) = s3_pin {
+            self.s3_pinned_digests.push(d);
+        }
+        if let Some(d) = authed_digest {
+            self.leader_output_digests.push(d);
+        }
+    }
+
+    fn drain_into_cleanup(
+        &mut self,
+        leader_token_id: Option<&str>,
+        cleanup: &mut DtltoCleanupWork,
+    ) {
+        if !self.output_pins.is_empty() {
+            cleanup.drop_output_pins.append(&mut self.output_pins);
+        }
+        if !self.s3_pinned_digests.is_empty() {
+            cleanup.release_s3_pins.append(&mut self.s3_pinned_digests);
+        }
+        if !self.transient_s3_output_keys.is_empty() {
+            cleanup
+                .s3_delete_keys
+                .append(&mut self.transient_s3_output_keys);
+        }
+        let digests = std::mem::take(&mut self.leader_output_digests);
+        if let Some(tok) = leader_token_id
+            && !digests.is_empty()
+        {
+            cleanup.remove_worker_auths.push((tok.to_string(), digests));
+        }
+    }
+}
+
+fn leader_is_active_locked(inner: &RegistryInner, leader: &DtltoLeaderKind) -> bool {
+    match leader {
+        DtltoLeaderKind::Worker {
+            parent_job_id,
+            worker_id,
+            session_id,
+            ..
+        } => {
+            inner
+                .in_flight_jobs
+                .get(parent_job_id)
+                .is_some_and(|j| j.worker_id == *worker_id && j.session_id == *session_id)
+                && inner
+                    .workers
+                    .get(worker_id)
+                    .is_some_and(|w| w.session_id == *session_id)
+        }
+    }
+}
+
+fn leader_lease_mut_locked<'a>(
+    inner: &'a mut RegistryInner,
+    leader: &DtltoLeaderKind,
+) -> Option<&'a mut DtltoLeaderOutputLease> {
+    match leader {
+        DtltoLeaderKind::Worker {
+            parent_job_id,
+            worker_id,
+            session_id,
+            ..
+        } => inner
+            .in_flight_jobs
+            .get_mut(parent_job_id)
+            .filter(|j| j.worker_id == *worker_id && j.session_id == *session_id)
+            .map(|j| &mut j.dtlto_lease),
+    }
+}
+
+fn send_dtlto_result_to_leader_locked(
+    workers: &HashMap<String, WorkerSessionEntry>,
+    sink: &DtltoLeaderSink,
+    result: ThinLtoJobResult,
+) {
+    match sink {
+        DtltoLeaderSink::Worker {
+            worker_id,
+            session_id,
+        } => {
+            if let Some(leader) = workers.get(worker_id)
+                && leader.session_id == *session_id
+            {
+                let msg = CoordinatorToWorker {
+                    msg: Some(coordinator_to_worker::Msg::ThinLtoJobResult(result)),
+                };
+                let _ = send_reliable_to_worker(leader, msg);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct DtltoBatchState {
-    parent_job_id: String,
-    leader_worker_id: String,
-    leader_session_id: u64,
-    leader_token_id: Option<String>,
+    leader: DtltoLeaderKind,
+    leader_sink: DtltoLeaderSink,
+    tenant_max_concurrent_jobs: Option<u32>,
     namespace: String,
     allowed_pools: Option<Vec<String>>,
     fair_share_weight: u32,
@@ -1203,13 +1385,7 @@ struct InFlightJob {
     fair_share_weight: u32,
     require_microvm: bool,
     leader_token_id: Option<String>,
-    dtlto_output_pins: Vec<PinGuard>,
-    dtlto_s3_pinned_digests: Vec<String>,
-    dtlto_leader_output_digests: Vec<String>,
-    dtlto_transient_s3_output_keys: Vec<String>,
-    dtlto_jobs: u64,
-    dtlto_hits: u64,
-    dtlto_misses: u64,
+    dtlto_lease: DtltoLeaderOutputLease,
     sticky_link_key: Option<StickyLinkLeaderKey>,
 }
 
@@ -4034,13 +4210,7 @@ impl CoordinatorState {
                 fair_share_weight: access.fair_share_weight,
                 require_microvm: access.require_microvm,
                 leader_token_id: owner_token_id.clone(),
-                dtlto_output_pins: Vec::new(),
-                dtlto_s3_pinned_digests: Vec::new(),
-                dtlto_leader_output_digests: Vec::new(),
-                dtlto_transient_s3_output_keys: Vec::new(),
-                dtlto_jobs: 0,
-                dtlto_hits: 0,
-                dtlto_misses: 0,
+                dtlto_lease: DtltoLeaderOutputLease::default(),
                 sticky_link_key,
             },
         );
@@ -4259,13 +4429,7 @@ impl CoordinatorState {
                 fair_share_weight: access.fair_share_weight,
                 require_microvm: access.require_microvm,
                 leader_token_id: owner_token_id.clone(),
-                dtlto_output_pins: Vec::new(),
-                dtlto_s3_pinned_digests: Vec::new(),
-                dtlto_leader_output_digests: Vec::new(),
-                dtlto_transient_s3_output_keys: Vec::new(),
-                dtlto_jobs: 0,
-                dtlto_hits: 0,
-                dtlto_misses: 0,
+                dtlto_lease: DtltoLeaderOutputLease::default(),
                 sticky_link_key: None,
             },
         );
@@ -4409,13 +4573,7 @@ impl CoordinatorState {
                     fair_share_weight: access.fair_share_weight,
                     require_microvm: access.require_microvm,
                     leader_token_id: owner_token_id.clone(),
-                    dtlto_output_pins: Vec::new(),
-                    dtlto_s3_pinned_digests: Vec::new(),
-                    dtlto_leader_output_digests: Vec::new(),
-                    dtlto_transient_s3_output_keys: Vec::new(),
-                    dtlto_jobs: 0,
-                    dtlto_hits: 0,
-                    dtlto_misses: 0,
+                    dtlto_lease: DtltoLeaderOutputLease::default(),
                     sticky_link_key: None,
                 },
             );
@@ -4575,13 +4733,7 @@ impl CoordinatorState {
                     fair_share_weight: access.fair_share_weight,
                     require_microvm: access.require_microvm,
                     leader_token_id: owner_token_id.clone(),
-                    dtlto_output_pins: Vec::new(),
-                    dtlto_s3_pinned_digests: Vec::new(),
-                    dtlto_leader_output_digests: Vec::new(),
-                    dtlto_transient_s3_output_keys: Vec::new(),
-                    dtlto_jobs: 0,
-                    dtlto_hits: 0,
-                    dtlto_misses: 0,
+                    dtlto_lease: DtltoLeaderOutputLease::default(),
                     sticky_link_key: None,
                 },
             );
@@ -4826,13 +4978,7 @@ impl CoordinatorState {
                 fair_share_weight: access.fair_share_weight,
                 require_microvm: access.require_microvm,
                 leader_token_id: owner_token_id.clone(),
-                dtlto_output_pins: Vec::new(),
-                dtlto_s3_pinned_digests: Vec::new(),
-                dtlto_leader_output_digests: Vec::new(),
-                dtlto_transient_s3_output_keys: Vec::new(),
-                dtlto_jobs: 0,
-                dtlto_hits: 0,
-                dtlto_misses: 0,
+                dtlto_lease: DtltoLeaderOutputLease::default(),
                 sticky_link_key,
             },
         );
@@ -5288,7 +5434,11 @@ impl CoordinatorState {
                 return None;
             }
             let mut job = inner.in_flight_jobs.remove(job_id).expect("checked above");
-            let dtlto_counts = (job.dtlto_jobs, job.dtlto_hits, job.dtlto_misses);
+            let dtlto_counts = (
+                job.dtlto_lease.dtlto_jobs,
+                job.dtlto_lease.dtlto_hits,
+                job.dtlto_lease.dtlto_misses,
+            );
             let mut credits = Vec::new();
             if let Some(credit) = dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots) {
                 credits.push(credit);
@@ -5657,7 +5807,14 @@ impl CoordinatorState {
             Err(err) => return reject(err),
         };
 
-        let (ns, parent_leader_token_id, allowed_pools, fair_share_weight, require_microvm) = {
+        let (
+            ns,
+            parent_leader_token_id,
+            allowed_pools,
+            fair_share_weight,
+            require_microvm,
+            tenant_max_concurrent_jobs,
+        ) = {
             let inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let Some(job) = inner.in_flight_jobs.get(&submit.parent_job_id) else {
                 return reject("parent job not found".to_string());
@@ -5681,6 +5838,7 @@ impl CoordinatorState {
                 job.allowed_pools.clone(),
                 job.fair_share_weight,
                 job.require_microvm,
+                job.tenant_max_concurrent_jobs,
             )
         };
 
@@ -5691,6 +5849,16 @@ impl CoordinatorState {
         let leader_tok_owned = leader_token_id
             .map(str::to_string)
             .or(parent_leader_token_id);
+        let leader = DtltoLeaderKind::Worker {
+            parent_job_id: submit.parent_job_id.clone(),
+            worker_id: worker_id.to_string(),
+            session_id,
+            token_id: leader_tok_owned.clone(),
+        };
+        let leader_sink = DtltoLeaderSink::Worker {
+            worker_id: worker_id.to_string(),
+            session_id,
+        };
         let cache_ns = if ns.is_empty() {
             LEGACY_NAMESPACE
         } else {
@@ -5995,14 +6163,7 @@ impl CoordinatorState {
         let total_jobs = hit_count.saturating_add(miss_count);
         let race_rejected = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-            let parent_ok = inner
-                .in_flight_jobs
-                .get(&submit.parent_job_id)
-                .is_some_and(|j| j.worker_id == worker_id && j.session_id == session_id)
-                && inner
-                    .workers
-                    .get(worker_id)
-                    .is_some_and(|w| w.session_id == session_id);
+            let parent_ok = leader_is_active_locked(&inner, &leader);
             if !parent_ok {
                 Some((
                     "parent job or worker session no longer active".to_string(),
@@ -6020,18 +6181,15 @@ impl CoordinatorState {
                     hit_authed_digests,
                 ))
             } else {
-                let parent_job = inner
-                    .in_flight_jobs
-                    .get_mut(&submit.parent_job_id)
-                    .expect("checked above");
-                parent_job.dtlto_output_pins.extend(hit_local_pins);
-                parent_job.dtlto_s3_pinned_digests.extend(hit_s3_pins);
-                parent_job
-                    .dtlto_leader_output_digests
-                    .extend(hit_authed_digests);
-                parent_job.dtlto_jobs = parent_job.dtlto_jobs.saturating_add(total_jobs);
-                parent_job.dtlto_hits = parent_job.dtlto_hits.saturating_add(hit_count);
-                parent_job.dtlto_misses = parent_job.dtlto_misses.saturating_add(miss_count);
+                let lease = leader_lease_mut_locked(&mut inner, &leader).expect("checked above");
+                lease.attach_batch_hits(
+                    total_jobs,
+                    hit_count,
+                    miss_count,
+                    hit_local_pins,
+                    hit_s3_pins,
+                    hit_authed_digests,
+                );
                 if hit_count > 0 {
                     self.dtlto_cache_hits_total
                         .fetch_add(hit_count, Ordering::Relaxed);
@@ -6046,10 +6204,9 @@ impl CoordinatorState {
                 inner.dtlto_batches.insert(
                     submit.batch_id.clone(),
                     DtltoBatchState {
-                        parent_job_id: submit.parent_job_id.clone(),
-                        leader_worker_id: worker_id.to_string(),
-                        leader_session_id: session_id,
-                        leader_token_id: leader_tok_owned.clone(),
+                        leader,
+                        leader_sink,
+                        tenant_max_concurrent_jobs,
                         namespace: ns,
                         allowed_pools,
                         fair_share_weight,
@@ -6116,7 +6273,7 @@ impl CoordinatorState {
             ));
         }
         if self.is_multi_tenant()
-            && (worker_token_id.is_none() || batch.leader_token_id.as_deref() != worker_token_id)
+            && (worker_token_id.is_none() || batch.leader.token_id() != worker_token_id)
         {
             return Err(Status::permission_denied(
                 "caller token does not own DTLTO batch",
@@ -6135,7 +6292,7 @@ impl CoordinatorState {
         }
         Ok((
             batch.namespace.clone(),
-            batch.leader_token_id.clone().unwrap_or_default(),
+            batch.leader.token_id().unwrap_or_default().to_string(),
         ))
     }
 
@@ -6183,20 +6340,16 @@ impl CoordinatorState {
             }
             return Err("DTLTO batch not found".to_string());
         };
-        if batch.leader_worker_id != worker_id
-            || batch.leader_session_id != session_id
-            || batch.parent_job_id != parent_job_id
+        if !batch
+            .leader
+            .matches_worker_session(worker_id, session_id, parent_job_id)
         {
             return Err("DTLTO batch not owned by worker session/parent job".to_string());
         }
         if batch.phase != DtltoBatchPhase::AwaitingBlobs {
             return Err("DTLTO batch is not in AwaitingBlobs state".to_string());
         }
-        if !inner
-            .in_flight_jobs
-            .get(parent_job_id)
-            .is_some_and(|j| j.worker_id == worker_id && j.session_id == session_id)
-        {
+        if !leader_is_active_locked(&inner, &batch.leader) {
             return Err("DTLTO parent job is no longer active".to_string());
         }
         if !batch.s3_transient_mode {
@@ -6235,20 +6388,16 @@ impl CoordinatorState {
                 }
                 return Err("DTLTO batch not found".to_string());
             };
-            if batch.leader_worker_id != worker_id
-                || batch.leader_session_id != session_id
-                || batch.parent_job_id != parent_job_id
+            if !batch
+                .leader
+                .matches_worker_session(worker_id, session_id, parent_job_id)
             {
                 return Err("DTLTO batch not owned by worker session/parent job".to_string());
             }
             if batch.phase != DtltoBatchPhase::VerifyingS3Inputs {
                 return Err("DTLTO batch is not in VerifyingS3Inputs state".to_string());
             }
-            if !inner
-                .in_flight_jobs
-                .get(parent_job_id)
-                .is_some_and(|j| j.worker_id == worker_id && j.session_id == session_id)
-            {
+            if !leader_is_active_locked(&inner, &batch.leader) {
                 return Err("DTLTO parent job is no longer active".to_string());
             }
             if batch.remaining_jobs == 0 {
@@ -6305,9 +6454,8 @@ impl CoordinatorState {
         let (cleanup, should_pump_dtlto) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let should_cancel = inner.dtlto_batches.get(batch_id).is_some_and(|b| {
-                b.leader_worker_id == worker_id
-                    && b.leader_session_id == session_id
-                    && b.parent_job_id == parent_job_id
+                b.leader
+                    .matches_worker_session(worker_id, session_id, parent_job_id)
                     && b.phase == DtltoBatchPhase::VerifyingS3Inputs
             });
             if !should_cancel {
@@ -6624,9 +6772,9 @@ impl CoordinatorState {
                 }
                 return Err("DTLTO batch not found".to_string());
             };
-            if batch.leader_worker_id != worker_id
-                || batch.leader_session_id != session_id
-                || batch.parent_job_id != parent_job_id
+            if !batch
+                .leader
+                .matches_worker_session(worker_id, session_id, parent_job_id)
             {
                 return Err("DTLTO batch not owned by worker session/parent job".to_string());
             }
@@ -6645,11 +6793,7 @@ impl CoordinatorState {
                     batch.remaining_missing_digests.len()
                 ));
             }
-            if !inner
-                .in_flight_jobs
-                .get(parent_job_id)
-                .is_some_and(|j| j.worker_id == worker_id && j.session_id == session_id)
-            {
+            if !leader_is_active_locked(&inner, &batch.leader) {
                 return Err("DTLTO parent job is no longer active".to_string());
             }
             if batch.remaining_jobs == 0 {
@@ -6697,9 +6841,8 @@ impl CoordinatorState {
         let (cleanup, should_pump_dtlto) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let owned = inner.dtlto_batches.get(batch_id).is_some_and(|b| {
-                b.leader_worker_id == worker_id
-                    && b.leader_session_id == session_id
-                    && b.parent_job_id == parent_job_id
+                b.leader
+                    .matches_worker_session(worker_id, session_id, parent_job_id)
             });
             if !owned {
                 return;
@@ -6764,7 +6907,7 @@ impl CoordinatorState {
                 .get_mut(&task.batch_id)
                 .map(|b| {
                     b.s3_persistent_output_tickets.remove(&done.task_id);
-                    (b.leader_token_id.clone(), b.namespace.clone())
+                    (b.leader.token_id().map(str::to_string), b.namespace.clone())
                 })
             {
                 (task, leader_tok, batch_ns, true, false)
@@ -7146,16 +7289,13 @@ impl CoordinatorState {
         let mut cleanup = DtltoCleanupWork::default();
         let should_pump_dtlto = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-            let batch_leader = inner
+            let batch_leader: Option<(DtltoLeaderKind, DtltoLeaderSink)> = inner
                 .dtlto_batches
                 .get(&task.batch_id)
-                .map(|b| (b.leader_worker_id.clone(), b.leader_session_id));
-            let parent_live = batch_leader.as_ref().is_some_and(|(lw, ls)| {
-                inner
-                    .in_flight_jobs
-                    .get(&task.parent_job_id)
-                    .is_some_and(|j| j.worker_id == *lw && j.session_id == *ls)
-            });
+                .map(|b| (b.leader.clone(), b.leader_sink.clone()));
+            let parent_live = batch_leader
+                .as_ref()
+                .is_some_and(|(leader, _)| leader_is_active_locked(&inner, leader));
 
             if let Some(k) = orphan_s3_delete_key {
                 cleanup.s3_delete_keys.push(k);
@@ -7174,23 +7314,14 @@ impl CoordinatorState {
                     cleanup.remove_worker_auths.push((leader_tok, vec![d]));
                 }
             } else if effective_ok {
-                let (leader_worker_id, leader_session_id) = batch_leader.expect("checked above");
-                let parent_job = inner
-                    .in_flight_jobs
-                    .get_mut(&task.parent_job_id)
-                    .expect("checked above");
-                if let Some(k) = transient_s3_key {
-                    parent_job.dtlto_transient_s3_output_keys.push(k);
-                }
-                if let Some(pin) = output_pin {
-                    parent_job.dtlto_output_pins.push(pin);
-                }
-                if let Some(d) = cas_s3_pin {
-                    parent_job.dtlto_s3_pinned_digests.push(d);
-                }
-                if let Some(d) = authed_leader_cas_digest {
-                    parent_job.dtlto_leader_output_digests.push(d);
-                }
+                let (leader, leader_sink) = batch_leader.expect("checked above");
+                let lease = leader_lease_mut_locked(&mut inner, &leader).expect("checked above");
+                lease.attach_task_output(
+                    output_pin,
+                    cas_s3_pin,
+                    authed_leader_cas_digest,
+                    transient_s3_key,
+                );
                 if !done.obj_is_transient_s3
                     && let Some(batch) = inner.dtlto_batches.get_mut(&task.batch_id)
                     && let Some((_, k, _, _, _)) =
@@ -7198,27 +7329,22 @@ impl CoordinatorState {
                 {
                     cleanup.s3_delete_keys.push(k);
                 }
-                if let Some(leader) = inner.workers.get(&leader_worker_id)
-                    && leader.session_id == leader_session_id
-                {
-                    let msg = CoordinatorToWorker {
-                        msg: Some(coordinator_to_worker::Msg::ThinLtoJobResult(
-                            ThinLtoJobResult {
-                                batch_id: task.batch_id.clone(),
-                                parent_job_id: task.parent_job_id.clone(),
-                                job_index: task.job_spec.job_index,
-                                compile_locally: false,
-                                obj_digest: done.obj_digest,
-                                obj_raw_size: done.obj_raw_size,
-                                obj_zstd_inline: done.obj_zstd_inline,
-                                error: String::new(),
-                                from_cache: false,
-                                transient_obj_presigned_get_url: transient_get_url,
-                            },
-                        )),
-                    };
-                    let _ = send_reliable_to_worker(leader, msg);
-                }
+                send_dtlto_result_to_leader_locked(
+                    &inner.workers,
+                    &leader_sink,
+                    ThinLtoJobResult {
+                        batch_id: task.batch_id.clone(),
+                        parent_job_id: task.parent_job_id.clone(),
+                        job_index: task.job_spec.job_index,
+                        compile_locally: false,
+                        obj_digest: done.obj_digest,
+                        obj_raw_size: done.obj_raw_size,
+                        obj_zstd_inline: done.obj_zstd_inline,
+                        error: String::new(),
+                        from_cache: false,
+                        transient_obj_presigned_get_url: transient_get_url,
+                    },
+                );
                 mark_dtlto_job_finished_locked(&mut inner, &task.batch_id, &mut cleanup);
             } else if task.attempts < crate::dtlto_validate::DTLTO_MAX_PEER_ATTEMPTS {
                 if let Some(k) = transient_s3_key {
@@ -7264,28 +7390,23 @@ impl CoordinatorState {
                 {
                     cleanup.s3_delete_keys.push(k);
                 }
-                let (leader_worker_id, leader_session_id) = batch_leader.expect("checked above");
-                if let Some(leader) = inner.workers.get(&leader_worker_id)
-                    && leader.session_id == leader_session_id
-                {
-                    let msg = CoordinatorToWorker {
-                        msg: Some(coordinator_to_worker::Msg::ThinLtoJobResult(
-                            ThinLtoJobResult {
-                                batch_id: task.batch_id.clone(),
-                                parent_job_id: task.parent_job_id.clone(),
-                                job_index: task.job_spec.job_index,
-                                compile_locally: true,
-                                obj_digest: String::new(),
-                                obj_raw_size: 0,
-                                obj_zstd_inline: Vec::new(),
-                                error: failure_reason,
-                                from_cache: false,
-                                transient_obj_presigned_get_url: String::new(),
-                            },
-                        )),
-                    };
-                    let _ = send_reliable_to_worker(leader, msg);
-                }
+                let (_, leader_sink) = batch_leader.expect("checked above");
+                send_dtlto_result_to_leader_locked(
+                    &inner.workers,
+                    &leader_sink,
+                    ThinLtoJobResult {
+                        batch_id: task.batch_id.clone(),
+                        parent_job_id: task.parent_job_id.clone(),
+                        job_index: task.job_spec.job_index,
+                        compile_locally: true,
+                        obj_digest: String::new(),
+                        obj_raw_size: 0,
+                        obj_zstd_inline: Vec::new(),
+                        error: failure_reason,
+                        from_cache: false,
+                        transient_obj_presigned_get_url: String::new(),
+                    },
+                );
                 mark_dtlto_job_finished_locked(&mut inner, &task.batch_id, &mut cleanup);
             }
 
@@ -7327,35 +7448,27 @@ impl CoordinatorState {
                         task.batch_id,
                         task.parent_job_id,
                         task.job_spec.job_index,
-                        batch.leader_worker_id.clone(),
-                        batch.leader_session_id,
+                        batch.leader_sink.clone(),
                     ));
                 }
             }
-            for (batch_id, parent_job_id, job_index, leader_worker_id, leader_session_id) in
-                fast_failed
-            {
-                if let Some(leader) = inner.workers.get(&leader_worker_id)
-                    && leader.session_id == leader_session_id
-                {
-                    let msg = CoordinatorToWorker {
-                        msg: Some(coordinator_to_worker::Msg::ThinLtoJobResult(
-                            ThinLtoJobResult {
-                                batch_id: batch_id.clone(),
-                                parent_job_id,
-                                job_index,
-                                compile_locally: true,
-                                obj_digest: String::new(),
-                                obj_raw_size: 0,
-                                obj_zstd_inline: Vec::new(),
-                                error: "no compatible DTLTO peer worker".to_string(),
-                                from_cache: false,
-                                transient_obj_presigned_get_url: String::new(),
-                            },
-                        )),
-                    };
-                    let _ = send_reliable_to_worker(leader, msg);
-                }
+            for (batch_id, parent_job_id, job_index, leader_sink) in fast_failed {
+                send_dtlto_result_to_leader_locked(
+                    &inner.workers,
+                    &leader_sink,
+                    ThinLtoJobResult {
+                        batch_id: batch_id.clone(),
+                        parent_job_id,
+                        job_index,
+                        compile_locally: true,
+                        obj_digest: String::new(),
+                        obj_raw_size: 0,
+                        obj_zstd_inline: Vec::new(),
+                        error: "no compatible DTLTO peer worker".to_string(),
+                        from_cache: false,
+                        transient_obj_presigned_get_url: String::new(),
+                    },
+                );
                 mark_dtlto_job_finished_locked(&mut inner, &batch_id, &mut cleanup);
             }
             if inner.dtlto_task_queue.is_empty() {
@@ -7421,13 +7534,10 @@ impl CoordinatorState {
                     let Some(batch) = inner.dtlto_batches.get(&task.batch_id) else {
                         continue;
                     };
-                    let Some(tenant_cap) = inner
-                        .in_flight_jobs
-                        .get(&batch.parent_job_id)
-                        .map(|j| j.tenant_max_concurrent_jobs)
-                    else {
+                    if !leader_is_active_locked(&inner, &batch.leader) {
                         continue;
-                    };
+                    }
+                    let tenant_cap = batch.tenant_max_concurrent_jobs;
                     let tenant_active = tenant_active_for(&inner, &batch.namespace)
                         + pending_resume_waiters_for_ns(
                             &inner.dtlto_resume_waiters,
@@ -11372,30 +11482,27 @@ fn drain_worker_orphans_locked(
                         seq: task.seq,
                     });
                 } else {
-                    if let Some((leader_worker_id, leader_session_id)) = inner
+                    if let Some(leader_sink) = inner
                         .dtlto_batches
                         .get(&task.batch_id)
-                        .map(|b| (b.leader_worker_id.clone(), b.leader_session_id))
-                        && let Some(leader) = inner.workers.get(&leader_worker_id)
-                        && leader.session_id == leader_session_id
+                        .map(|b| b.leader_sink.clone())
                     {
-                        let msg = CoordinatorToWorker {
-                            msg: Some(coordinator_to_worker::Msg::ThinLtoJobResult(
-                                ThinLtoJobResult {
-                                    batch_id: task.batch_id.clone(),
-                                    parent_job_id: task.parent_job_id.clone(),
-                                    job_index: task.job_spec.job_index,
-                                    compile_locally: true,
-                                    obj_digest: String::new(),
-                                    obj_raw_size: 0,
-                                    obj_zstd_inline: Vec::new(),
-                                    error: "peer worker disconnected".to_string(),
-                                    from_cache: false,
-                                    transient_obj_presigned_get_url: String::new(),
-                                },
-                            )),
-                        };
-                        let _ = send_reliable_to_worker(leader, msg);
+                        send_dtlto_result_to_leader_locked(
+                            &inner.workers,
+                            &leader_sink,
+                            ThinLtoJobResult {
+                                batch_id: task.batch_id.clone(),
+                                parent_job_id: task.parent_job_id.clone(),
+                                job_index: task.job_spec.job_index,
+                                compile_locally: true,
+                                obj_digest: String::new(),
+                                obj_raw_size: 0,
+                                obj_zstd_inline: Vec::new(),
+                                error: "peer worker disconnected".to_string(),
+                                from_cache: false,
+                                transient_obj_presigned_get_url: String::new(),
+                            },
+                        );
                     }
                     mark_dtlto_job_finished_locked(inner, &task.batch_id, dtlto_cleanup);
                 }
@@ -11470,7 +11577,7 @@ fn cleanup_in_flight_job_dtlto_locked(
     let batch_ids: Vec<String> = inner
         .dtlto_batches
         .iter()
-        .filter(|(_, b)| b.parent_job_id == job_id)
+        .filter(|(_, b)| b.leader.matches_parent_job(job_id))
         .map(|(id, _)| id.clone())
         .collect();
     for batch_id in batch_ids {
@@ -11482,29 +11589,8 @@ fn cleanup_in_flight_job_dtlto_locked(
             credits,
         );
     }
-    if !job.dtlto_output_pins.is_empty() {
-        cleanup
-            .drop_output_pins
-            .append(&mut job.dtlto_output_pins);
-    }
-    if !job.dtlto_s3_pinned_digests.is_empty() {
-        cleanup
-            .release_s3_pins
-            .append(&mut job.dtlto_s3_pinned_digests);
-    }
-    if !job.dtlto_transient_s3_output_keys.is_empty() {
-        cleanup
-            .s3_delete_keys
-            .append(&mut job.dtlto_transient_s3_output_keys);
-    }
-    if let Some(ref tok) = job.leader_token_id
-        && !job.dtlto_leader_output_digests.is_empty()
-    {
-        cleanup.remove_worker_auths.push((
-            tok.clone(),
-            std::mem::take(&mut job.dtlto_leader_output_digests),
-        ));
-    }
+    job.dtlto_lease
+        .drain_into_cleanup(job.leader_token_id.as_deref(), cleanup);
 }
 
 fn mark_dtlto_job_finished_locked(
@@ -28787,5 +28873,107 @@ mod tests {
             &drained_fallback.job_id,
             JobEvent::Failed("cleanup".to_string()),
         );
+    }
+
+    #[test]
+    fn dtlto_leader_output_lease_attaches_and_drains_pins_auths_and_s3_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().to_path_buf(), CasKeyMode::DigestOnly, 1024 * 1024).unwrap();
+        let (_d1, pin1) = cas
+            .put_bytes_and_pin(None, false, b"hit-obj-1", Duration::ZERO)
+            .unwrap();
+        let (_d2, pin2) = cas
+            .put_bytes_and_pin(None, false, b"task-obj-2", Duration::ZERO)
+            .unwrap();
+
+        let mut lease = DtltoLeaderOutputLease::default();
+        lease.attach_batch_hits(
+            5,
+            2,
+            3,
+            vec![pin1],
+            vec!["s3-hit-digest".to_string()],
+            vec!["auth-hit-digest".to_string()],
+        );
+        lease.attach_task_output(
+            Some(pin2),
+            Some("s3-task-digest".to_string()),
+            Some("auth-task-digest".to_string()),
+            Some("cas/acme/batch/out/0.zst".to_string()),
+        );
+        lease.attach_task_output(None, None, None, None);
+
+        assert_eq!(lease.dtlto_jobs, 5);
+        assert_eq!(lease.dtlto_hits, 2);
+        assert_eq!(lease.dtlto_misses, 3);
+        assert_eq!(lease.output_pins.len(), 2);
+        assert_eq!(
+            lease.s3_pinned_digests,
+            vec!["s3-hit-digest".to_string(), "s3-task-digest".to_string()]
+        );
+        assert_eq!(
+            lease.leader_output_digests,
+            vec![
+                "auth-hit-digest".to_string(),
+                "auth-task-digest".to_string()
+            ]
+        );
+        assert_eq!(
+            lease.transient_s3_output_keys,
+            vec!["cas/acme/batch/out/0.zst".to_string()]
+        );
+
+        let mut cleanup = DtltoCleanupWork::default();
+        lease.drain_into_cleanup(Some("tok-leader"), &mut cleanup);
+
+        assert!(lease.output_pins.is_empty());
+        assert!(lease.s3_pinned_digests.is_empty());
+        assert!(lease.leader_output_digests.is_empty());
+        assert!(lease.transient_s3_output_keys.is_empty());
+        assert_eq!(cleanup.drop_output_pins.len(), 2);
+        assert_eq!(
+            cleanup.release_s3_pins,
+            vec!["s3-hit-digest".to_string(), "s3-task-digest".to_string()]
+        );
+        assert_eq!(
+            cleanup.s3_delete_keys,
+            vec!["cas/acme/batch/out/0.zst".to_string()]
+        );
+        assert_eq!(
+            cleanup.remove_worker_auths,
+            vec![(
+                "tok-leader".to_string(),
+                vec![
+                    "auth-hit-digest".to_string(),
+                    "auth-task-digest".to_string()
+                ]
+            )]
+        );
+
+        // Draining when leader_token_id is None still clears leader_output_digests
+        // without pushing a worker auth revocation, and leaves pins/keys drained.
+        let (_d3, pin3) = cas
+            .put_bytes_and_pin(None, false, b"task-obj-3", Duration::ZERO)
+            .unwrap();
+        lease.attach_task_output(
+            Some(pin3),
+            Some("s3-none-tok".to_string()),
+            Some("auth-none-tok".to_string()),
+            Some("cas/acme/batch/out/1.zst".to_string()),
+        );
+        let mut cleanup_none = DtltoCleanupWork::default();
+        lease.drain_into_cleanup(None, &mut cleanup_none);
+
+        assert!(lease.output_pins.is_empty());
+        assert!(lease.s3_pinned_digests.is_empty());
+        assert!(lease.leader_output_digests.is_empty());
+        assert!(lease.transient_s3_output_keys.is_empty());
+        assert_eq!(cleanup_none.drop_output_pins.len(), 1);
+        assert_eq!(cleanup_none.release_s3_pins, vec!["s3-none-tok".to_string()]);
+        assert_eq!(
+            cleanup_none.s3_delete_keys,
+            vec!["cas/acme/batch/out/1.zst".to_string()]
+        );
+        assert!(cleanup_none.remove_worker_auths.is_empty());
     }
 }
