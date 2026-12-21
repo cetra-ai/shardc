@@ -283,6 +283,7 @@ pub(crate) struct WorkerCasPool {
     presigned_download_supported: AtomicBool,
     presigned_upload_supported: AtomicBool,
     dtlto_output_presign_supported: AtomicBool,
+    binary_delta_presign_supported: AtomicBool,
     http_client: reqwest::Client,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -319,6 +320,7 @@ impl WorkerCasPool {
             presigned_download_supported: AtomicBool::new(true),
             presigned_upload_supported: AtomicBool::new(true),
             dtlto_output_presign_supported: AtomicBool::new(true),
+            binary_delta_presign_supported: AtomicBool::new(true),
             http_client,
             shutdown_tx,
         }
@@ -932,6 +934,51 @@ impl<W: std::io::Write> std::io::Write for CountingWriter<W> {
     }
 }
 
+struct BinaryDeltaJobContext {
+    job_id: String,
+    tenant_id: String,
+    delta_base_digest: Option<String>,
+    delta_base_cache: Arc<crate::worker::delta_base_cache::DeltaBaseCache>,
+    worker_client: Option<WorkerServiceClient<CoordinatorChannel>>,
+    cpu_budget: usize,
+}
+
+/// Static early-abort budget during overlapped delta encoding: `min(target_size / 4, MAX_DELTA_PAYLOAD_BYTES)`.
+fn static_binary_delta_budget(target_size: u64) -> u64 {
+    (target_size / 4).min(crate::proto::MAX_DELTA_PAYLOAD_BYTES)
+}
+
+/// Final delivery gate once full upload finishes (if `full_zstd_bytes` is known):
+/// requires `delta_size <= full_zstd_bytes / 2` when `Some(z)` and `delta_size <= static_budget`.
+fn passes_binary_delta_delivery_gate(
+    delta_size: u64,
+    target_size: u64,
+    full_zstd_bytes: Option<u64>,
+) -> bool {
+    if delta_size == 0 || delta_size > static_binary_delta_budget(target_size) {
+        return false;
+    }
+    match full_zstd_bytes {
+        Some(full_zstd) => delta_size <= full_zstd / 2,
+        None => true,
+    }
+}
+
+/// Guarantees `base_pin` is ALWAYS dropped before `target_pin` on every exit path
+/// (normal return, upload error `?`, or `tokio::select!` cancellation), preventing
+/// eviction of the newly built target when `2 * target_size > delta_base_cache_max_bytes`.
+struct DeltaPinGuard {
+    base_pin: Option<crate::worker::delta_base_cache::DeltaBasePin>,
+    target_pin: Option<crate::worker::delta_base_cache::DeltaBasePin>,
+}
+
+impl Drop for DeltaPinGuard {
+    fn drop(&mut self) {
+        drop(self.base_pin.take());
+        drop(self.target_pin.take());
+    }
+}
+
 struct GrpcOutputUploader {
     cas_pool: Arc<WorkerCasPool>,
     cas: Arc<CasStore>,
@@ -939,20 +986,29 @@ struct GrpcOutputUploader {
     allow_overlapped_upload: bool,
     conditional_overlapped_upload_cap: Option<u64>,
     local_cas_for_direct_fetch: Option<Arc<CasStore>>,
+    binary_delta_ctx: Option<BinaryDeltaJobContext>,
+    produced_binary_delta: std::sync::Mutex<Option<crate::proto::BinaryDeltaDelivery>>,
 }
 
 impl GrpcOutputUploader {
+    fn take_binary_delta(&self) -> Option<crate::proto::BinaryDeltaDelivery> {
+        self.produced_binary_delta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
     async fn try_upload_entries_presigned(
         &self,
         entries: Vec<OutputUploadEntry>,
-    ) -> anyhow::Result<Vec<OutputUploadEntry>> {
+    ) -> anyhow::Result<(Vec<OutputUploadEntry>, HashMap<String, u64>)> {
         if !self
             .cas_pool
             .presigned_upload_supported
             .load(Ordering::Relaxed)
             || entries.is_empty()
         {
-            return Ok(entries);
+            return Ok((entries, HashMap::new()));
         }
 
         let mut deduped: Vec<OutputUploadEntry> = Vec::with_capacity(entries.len());
@@ -1008,7 +1064,7 @@ impl GrpcOutputUploader {
                     self.cas_pool
                         .presigned_upload_supported
                         .store(false, Ordering::Relaxed);
-                    return Ok(deduped);
+                    return Ok((deduped, HashMap::new()));
                 }
                 Err(status) => {
                     tracing::debug!(
@@ -1034,13 +1090,20 @@ impl GrpcOutputUploader {
         }
 
         let mut uploaded_entries: Vec<OutputUploadEntry> = Vec::with_capacity(to_upload.len());
+        let mut uploaded_zstd_sizes: HashMap<String, u64> = HashMap::new();
         if !to_upload.is_empty() {
-            let mut join_set: JoinSet<anyhow::Result<(OutputUploadEntry, bool)>> = JoinSet::new();
+            let mut join_set: JoinSet<anyhow::Result<(OutputUploadEntry, bool, Option<u64>)>> =
+                JoinSet::new();
             for (entry, url) in to_upload {
                 while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
                     match join_set.join_next().await.expect("join_set non-empty") {
-                        Ok(Ok((entry, true))) => uploaded_entries.push(entry),
-                        Ok(Ok((entry, false))) => remaining_for_grpc.push(entry),
+                        Ok(Ok((entry, true, maybe_zst))) => {
+                            if let Some(sz) = maybe_zst {
+                                uploaded_zstd_sizes.insert(entry.digest.clone(), sz);
+                            }
+                            uploaded_entries.push(entry);
+                        }
+                        Ok(Ok((entry, false, _))) => remaining_for_grpc.push(entry),
                         Ok(Err(err)) => return Err(err),
                         Err(err) => {
                             return Err(anyhow::Error::from(err)
@@ -1086,9 +1149,11 @@ impl GrpcOutputUploader {
                                             payload: OutputUploadPayload::Bytes(data),
                                         },
                                         false,
+                                        None,
                                     ));
                                 }
                             };
+                            let zst_len = zst.len() as u64;
                             let put_ok = match http_client
                                 .put(url)
                                 .header(reqwest::header::CONTENT_LENGTH, zst.len())
@@ -1126,6 +1191,7 @@ impl GrpcOutputUploader {
                                     payload: OutputUploadPayload::Bytes(data),
                                 },
                                 put_ok,
+                                put_ok.then_some(zst_len),
                             ))
                         }
                         OutputUploadPayload::File { path, size_bytes } => {
@@ -1189,6 +1255,7 @@ impl GrpcOutputUploader {
                                             payload: OutputUploadPayload::File { path, size_bytes },
                                         },
                                         false,
+                                        None,
                                     ));
                                 }
                                 Err(err) => {
@@ -1245,6 +1312,7 @@ impl GrpcOutputUploader {
                                     payload: OutputUploadPayload::File { path, size_bytes },
                                 },
                                 put_ok,
+                                put_ok.then_some(zst_size),
                             ))
                         }
                     }
@@ -1253,8 +1321,13 @@ impl GrpcOutputUploader {
 
             while let Some(joined) = join_set.join_next().await {
                 match joined {
-                    Ok(Ok((entry, true))) => uploaded_entries.push(entry),
-                    Ok(Ok((entry, false))) => remaining_for_grpc.push(entry),
+                    Ok(Ok((entry, true, maybe_zst))) => {
+                        if let Some(sz) = maybe_zst {
+                            uploaded_zstd_sizes.insert(entry.digest.clone(), sz);
+                        }
+                        uploaded_entries.push(entry);
+                    }
+                    Ok(Ok((entry, false, _))) => remaining_for_grpc.push(entry),
                     Ok(Err(err)) => return Err(err),
                     Err(err) => {
                         return Err(anyhow::Error::from(err)
@@ -1307,6 +1380,7 @@ impl GrpcOutputUploader {
                 if confirmed.contains(&entry.digest) {
                     local_cas_entries.push(entry);
                 } else {
+                    uploaded_zstd_sizes.remove(&entry.digest);
                     remaining_for_grpc.push(entry);
                 }
             }
@@ -1361,7 +1435,7 @@ impl GrpcOutputUploader {
             }
         }
 
-        Ok(remaining_for_grpc)
+        Ok((remaining_for_grpc, uploaded_zstd_sizes))
     }
 
     async fn upload_blob_entries_grpc(
@@ -1480,101 +1554,40 @@ impl GrpcOutputUploader {
         }
         Ok(())
     }
-}
 
-#[async_trait::async_trait]
-impl OutputUploader for GrpcOutputUploader {
-    async fn upload_blob(&self, digest: &str, data: Vec<u8>) -> anyhow::Result<()> {
-        let mut client = self.cas_pool.next_client();
-        let d = digest.to_string();
-        let chunks = tokio::task::spawn_blocking(move || encode_blob_chunks(&d, &data))
-            .await
-            .map_err(|e| anyhow::anyhow!("encode_blob_chunks task failed for {digest}: {e}"))??;
-        client.upload_blob(tokio_stream::iter(chunks)).await?;
-        Ok(())
-    }
-
-    async fn download_blob_bytes(
+    async fn upload_blob_entries_sync_inner(
         &self,
-        digest: &str,
-        expected_size: u64,
-    ) -> anyhow::Result<Vec<u8>> {
-        CasStore::validate_digest(digest)?;
-        let key = CasBlobKey::new(digest.to_string(), false);
-        let _pin = ensure_blob_in_cas_singleflight(&self.cas_pool, &self.cas, &key).await?;
-        let cas = Arc::clone(&self.cas);
-        let bytes = tokio::task::spawn_blocking(move || cas.read_bytes(&key))
-            .await
-            .map_err(|e| anyhow::anyhow!("CAS read_bytes task failed for {digest}: {e}"))??;
-        anyhow::ensure!(
-            bytes.len() as u64 == expected_size,
-            "downloaded CAS blob {digest} length {} != expected {expected_size}",
-            bytes.len()
-        );
-        Ok(bytes)
-    }
-
-    async fn upload_blobs(&self, blobs: Vec<(String, Vec<u8>)>) -> anyhow::Result<()> {
-        let entries = blobs
-            .into_iter()
-            .map(|(digest, data)| OutputUploadEntry {
-                digest,
-                is_executable: false,
-                is_linked_binary: false,
-                rel_path: String::new(),
-                payload: OutputUploadPayload::Bytes(data),
-            })
-            .collect();
-        self.upload_blob_entries(entries).await
-    }
-
-    async fn upload_blob_entries(&self, entries: Vec<OutputUploadEntry>) -> anyhow::Result<()> {
+        entries: Vec<OutputUploadEntry>,
+    ) -> anyhow::Result<HashMap<String, u64>> {
         if entries.is_empty() {
-            return Ok(());
+            return Ok(HashMap::new());
         }
-        let remaining = self.try_upload_entries_presigned(entries).await?;
+        let (remaining, zstd_sizes) = self.try_upload_entries_presigned(entries).await?;
         if remaining.is_empty() {
-            return Ok(());
+            return Ok(zstd_sizes);
         }
-        self.upload_blob_entries_grpc(remaining).await
+        self.upload_blob_entries_grpc(remaining).await?;
+        Ok(zstd_sizes)
     }
 
-    fn supports_overlapped_upload(&self) -> bool {
-        self.allow_overlapped_upload
-            && self.bg_uploads.is_some()
-            && self.cas_pool.live_upload_supported.load(Ordering::Relaxed)
-    }
-
-    fn should_use_overlapped_upload(&self, total_output_bytes: u64) -> bool {
-        if self.bg_uploads.is_none()
-            || !self.cas_pool.live_upload_supported.load(Ordering::Relaxed)
-        {
-            return false;
-        }
-        if self.allow_overlapped_upload {
-            return true;
-        }
-        if let Some(cap) = self.conditional_overlapped_upload_cap {
-            return cap == 0 || total_output_bytes > cap;
-        }
-        false
-    }
-
-    async fn upload_blob_entries_live(&self, entries: Vec<OutputUploadEntry>) -> anyhow::Result<()> {
+    async fn upload_blob_entries_live_inner(
+        &self,
+        entries: Vec<OutputUploadEntry>,
+    ) -> anyhow::Result<HashMap<String, u64>> {
         if !(self.allow_overlapped_upload || self.conditional_overlapped_upload_cap.is_some())
             || !self.cas_pool.live_upload_supported.load(Ordering::Relaxed)
         {
-            return self.upload_blob_entries(entries).await;
+            return self.upload_blob_entries_sync_inner(entries).await;
         }
         let Some(supervisor) = self.bg_uploads.as_ref() else {
-            return self.upload_blob_entries(entries).await;
+            return self.upload_blob_entries_sync_inner(entries).await;
         };
         if entries.is_empty() {
-            return Ok(());
+            return Ok(HashMap::new());
         }
-        let entries = self.try_upload_entries_presigned(entries).await?;
+        let (entries, zstd_sizes) = self.try_upload_entries_presigned(entries).await?;
         if entries.is_empty() {
-            return Ok(());
+            return Ok(zstd_sizes);
         }
 
         let mut seen_digests = HashSet::with_capacity(entries.len());
@@ -1603,7 +1616,8 @@ impl OutputUploader for GrpcOutputUploader {
         }
 
         if live_files.is_empty() {
-            return self.upload_blob_entries_grpc(sync_entries).await;
+            self.upload_blob_entries_grpc(sync_entries).await?;
+            return Ok(zstd_sizes);
         }
 
         if !sync_entries.is_empty() {
@@ -1625,7 +1639,8 @@ impl OutputUploader for GrpcOutputUploader {
                     payload: OutputUploadPayload::File { path, size_bytes },
                 })
                 .collect();
-            return self.upload_blob_entries_grpc(fallback).await;
+            self.upload_blob_entries_grpc(fallback).await?;
+            return Ok(zstd_sizes);
         };
 
         if let Some(local_cas) = self.local_cas_for_direct_fetch.as_ref() {
@@ -1703,7 +1718,8 @@ impl OutputUploader for GrpcOutputUploader {
             drop(reservation);
             let res = self.upload_blob_entries_grpc(fallback_entries).await;
             drop(staged);
-            return res;
+            res?;
+            return Ok(zstd_sizes);
         }
 
         let mut join_set: JoinSet<LiveRegisterOutcome> = JoinSet::new();
@@ -1724,7 +1740,8 @@ impl OutputUploader for GrpcOutputUploader {
                         let fallback = staged_to_upload_entries(&staged);
                         let res = self.upload_blob_entries_grpc(fallback).await;
                         drop(staged);
-                        return res;
+                        res?;
+                        return Ok(zstd_sizes);
                     }
                     Ok(LiveRegisterOutcome::Failed(err)) => {
                         join_set.abort_all();
@@ -1842,7 +1859,8 @@ impl OutputUploader for GrpcOutputUploader {
                     let fallback = staged_to_upload_entries(&staged);
                     let res = self.upload_blob_entries_grpc(fallback).await;
                     drop(staged);
-                    return res;
+                    res?;
+                    return Ok(zstd_sizes);
                 }
                 Ok(LiveRegisterOutcome::Failed(err)) => {
                     join_set.abort_all();
@@ -1919,7 +1937,455 @@ impl OutputUploader for GrpcOutputUploader {
             });
         }
 
+        Ok(zstd_sizes)
+    }
+
+    async fn upload_entries_with_binary_delta(
+        &self,
+        entries: Vec<OutputUploadEntry>,
+        live: bool,
+    ) -> anyhow::Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        let Some(ctx) = self.binary_delta_ctx.as_ref() else {
+            if live {
+                self.upload_blob_entries_live_inner(entries).await?;
+            } else {
+                self.upload_blob_entries_sync_inner(entries).await?;
+            }
+            return Ok(());
+        };
+
+        struct EligibleDeltaTarget {
+            digest: String,
+            rel_path: String,
+            path: PathBuf,
+            size_bytes: u64,
+        }
+
+        let max_cache_bytes = ctx.delta_base_cache.max_bytes();
+        let mut eligible: Vec<EligibleDeltaTarget> = Vec::new();
+        for entry in &entries {
+            if entry.is_linked_binary
+                && let OutputUploadPayload::File { path, size_bytes } = &entry.payload
+                && *size_bytes >= crate::proto::MIN_BINARY_DELTA_BYTES
+                && *size_bytes <= max_cache_bytes
+            {
+                eligible.push(EligibleDeltaTarget {
+                    digest: entry.digest.clone(),
+                    rel_path: entry.rel_path.clone(),
+                    path: path.clone(),
+                    size_bytes: *size_bytes,
+                });
+            }
+        }
+
+        if eligible.is_empty() {
+            if live {
+                self.upload_blob_entries_live_inner(entries).await?;
+            } else {
+                self.upload_blob_entries_sync_inner(entries).await?;
+            }
+            return Ok(());
+        }
+
+        eligible.sort_by(|a, b| {
+            b.size_bytes
+                .cmp(&a.size_bytes)
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+                .then_with(|| a.digest.cmp(&b.digest))
+        });
+
+        let tenant_id = ctx.tenant_id.clone();
+        let base_digest_opt = ctx.delta_base_digest.clone();
+        let cache = Arc::clone(&ctx.delta_base_cache);
+
+        let pin_guard = match tokio::task::spawn_blocking(move || {
+            let base_pin = if let Some(ref base_digest) = base_digest_opt {
+                match cache.pin(&tenant_id, base_digest) {
+                    Ok(pin) => pin,
+                    Err(err) => {
+                        tracing::warn!(
+                            tenant_id = %tenant_id,
+                            base_digest = %base_digest,
+                            error = %err,
+                            "failed pinning delta base in DeltaBaseCache"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let primary = &eligible[0];
+            let target_pin = match cache.ingest_and_pin(
+                &tenant_id,
+                &primary.digest,
+                &primary.path,
+                primary.size_bytes,
+            ) {
+                Ok(pin) => pin,
+                Err(err) => {
+                    tracing::warn!(
+                        tenant_id = %tenant_id,
+                        target_digest = %primary.digest,
+                        path = %primary.path.display(),
+                        error = %err,
+                        "failed ingesting primary linked binary into DeltaBaseCache"
+                    );
+                    None
+                }
+            };
+
+            let mut seen_digests = HashSet::with_capacity(eligible.len());
+            seen_digests.insert(primary.digest.clone());
+            for sec in &eligible[1..] {
+                if !seen_digests.insert(sec.digest.clone()) {
+                    continue;
+                }
+                if sec.size_bytes <= cache.max_bytes() {
+                    match cache.ingest_and_pin(&tenant_id, &sec.digest, &sec.path, sec.size_bytes) {
+                        Ok(pin) => drop(pin),
+                        Err(err) => {
+                            tracing::warn!(
+                                tenant_id = %tenant_id,
+                                target_digest = %sec.digest,
+                                path = %sec.path.display(),
+                                error = %err,
+                                "failed ingesting secondary linked binary into DeltaBaseCache"
+                            );
+                        }
+                    }
+                }
+            }
+
+            DeltaPinGuard {
+                base_pin,
+                target_pin,
+            }
+        })
+        .await
+        {
+            Ok(guard) => guard,
+            Err(join_err) => {
+                tracing::warn!(
+                    error = %join_err,
+                    "delta pin/ingest blocking task panicked; omitting binary_delta"
+                );
+                DeltaPinGuard {
+                    base_pin: None,
+                    target_pin: None,
+                }
+            }
+        };
+
+        let full_upload_fut = async {
+            if live {
+                self.upload_blob_entries_live_inner(entries).await
+            } else {
+                self.upload_blob_entries_sync_inner(entries).await
+            }
+        };
+
+        let encode_params = match (&pin_guard.base_pin, &pin_guard.target_pin) {
+            (Some(base_pin_ref), Some(target_pin_ref))
+                if base_pin_ref.digest() != target_pin_ref.digest() =>
+            {
+                Some((
+                    base_pin_ref.digest().to_string(),
+                    target_pin_ref.digest().to_string(),
+                    target_pin_ref.size_bytes(),
+                ))
+            }
+            _ => None,
+        };
+
+        if let Some((base_digest, target_digest, target_size)) = encode_params {
+            let cpu_budget = ctx.cpu_budget;
+            let tmp_dir = ctx.delta_base_cache.root().join("tmp");
+            let encode_task = tokio::task::spawn_blocking(
+                move || -> anyhow::Result<(tempfile::NamedTempFile, crate::binary_delta::DeltaEncodeOutcome)> {
+                    let _pin_guard = pin_guard;
+                    let base_pin = _pin_guard.base_pin.as_ref().expect("base_pin checked Some");
+                    let target_pin = _pin_guard.target_pin.as_ref().expect("target_pin checked Some");
+                    std::fs::create_dir_all(&tmp_dir)?;
+                    let tmp_delta = tempfile::NamedTempFile::new_in(&tmp_dir)?;
+                    let opts = crate::binary_delta::DeltaEncodeOptions {
+                        max_threads: cpu_budget,
+                        max_delta_bytes: static_binary_delta_budget(target_size),
+                        ..Default::default()
+                    };
+                    let outcome = crate::binary_delta::encode_delta_to_file(
+                        base_pin.path(),
+                        base_pin.digest(),
+                        target_pin.path(),
+                        target_pin.digest(),
+                        &opts,
+                        tmp_delta.path(),
+                    )?;
+                    Ok((tmp_delta, outcome))
+                },
+            );
+
+            let (upload_res, encode_res) = tokio::join!(full_upload_fut, encode_task);
+            let uploaded_zstd_sizes = upload_res?;
+
+            match encode_res {
+                Ok(Ok((tmp_delta, crate::binary_delta::DeltaEncodeOutcome::Encoded(enc)))) => {
+                    let full_zstd_bytes = uploaded_zstd_sizes.get(&target_digest).copied();
+                    if passes_binary_delta_delivery_gate(
+                        enc.delta_size,
+                        target_size,
+                        full_zstd_bytes,
+                    ) {
+                        if enc.delta_size <= crate::proto::MAX_INLINE_DELTA_BYTES as u64 {
+                            match tokio::fs::read(tmp_delta.path()).await {
+                                Ok(bytes) if bytes.len() as u64 == enc.delta_size => {
+                                    let delivery = crate::proto::BinaryDeltaDelivery {
+                                        target_digest,
+                                        base_digest,
+                                        delta_digest: enc.delta_digest,
+                                        delta_size: enc.delta_size,
+                                        encode_ms: enc.encode_ms,
+                                        payload: Some(
+                                            crate::proto::binary_delta_delivery::Payload::InlineBytes(
+                                                bytes,
+                                            ),
+                                        ),
+                                    };
+                                    *self
+                                        .produced_binary_delta
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()) = Some(delivery);
+                                }
+                                Ok(bytes) => {
+                                    tracing::warn!(
+                                        delta_digest = %enc.delta_digest,
+                                        actual = bytes.len(),
+                                        expected = enc.delta_size,
+                                        "encoded inline delta file length mismatch; omitting binary_delta"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        delta_digest = %enc.delta_digest,
+                                        error = %err,
+                                        "failed reading encoded inline delta temp file; omitting binary_delta"
+                                    );
+                                }
+                            }
+                        } else if enc.delta_size <= crate::proto::MAX_DELTA_PAYLOAD_BYTES
+                            && self
+                                .cas_pool
+                                .binary_delta_presign_supported
+                                .load(Ordering::Relaxed)
+                            && let Some(mut wc) = ctx.worker_client.clone()
+                        {
+                            match wc
+                                .request_binary_delta_upload_url(
+                                    crate::proto::RequestBinaryDeltaUploadUrlRequest {
+                                        job_id: ctx.job_id.clone(),
+                                        delta_digest: enc.delta_digest.clone(),
+                                        delta_size: enc.delta_size,
+                                    },
+                                )
+                                .await
+                            {
+                                Ok(resp) => {
+                                    let inner = resp.into_inner();
+                                    match validate_presigned_url(&inner.presigned_put_url) {
+                                        Ok(url) => {
+                                            let label =
+                                                format!("binary delta {}", enc.delta_digest);
+                                            match put_presigned_with_retry(
+                                                &self.cas_pool.http_client,
+                                                &url,
+                                                PresignedPutSource::TempFile {
+                                                    path: tmp_delta.path(),
+                                                    size_bytes: enc.delta_size,
+                                                },
+                                                &label,
+                                            )
+                                            .await
+                                            {
+                                                Ok(()) => {
+                                                    let delivery = crate::proto::BinaryDeltaDelivery {
+                                                        target_digest,
+                                                        base_digest,
+                                                        delta_digest: enc.delta_digest,
+                                                        delta_size: enc.delta_size,
+                                                        encode_ms: enc.encode_ms,
+                                                        payload: Some(
+                                                            crate::proto::binary_delta_delivery::Payload::TransientUploaded(
+                                                                true,
+                                                            ),
+                                                        ),
+                                                    };
+                                                    *self
+                                                        .produced_binary_delta
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner()) =
+                                                        Some(delivery);
+                                                }
+                                                Err(err) => {
+                                                    tracing::warn!(
+                                                        delta_digest = %enc.delta_digest,
+                                                        error = %err,
+                                                        "transient S3 PUT for binary delta failed; omitting binary_delta"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                delta_digest = %enc.delta_digest,
+                                                error = %err,
+                                                "invalid binary delta pre-signed PUT URL; omitting binary_delta"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(status) if status.code() == tonic::Code::Unimplemented => {
+                                    self.cas_pool
+                                        .binary_delta_presign_supported
+                                        .store(false, Ordering::Relaxed);
+                                    tracing::debug!(
+                                        delta_digest = %enc.delta_digest,
+                                        "RequestBinaryDeltaUploadUrl returned Unimplemented; omitting binary_delta"
+                                    );
+                                }
+                                Err(status) => {
+                                    tracing::warn!(
+                                        delta_digest = %enc.delta_digest,
+                                        %status,
+                                        "RequestBinaryDeltaUploadUrl failed; omitting binary_delta"
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        tracing::debug!(
+                            target_digest = %target_digest,
+                            delta_size = enc.delta_size,
+                            target_size,
+                            ?full_zstd_bytes,
+                            "binary delta failed delivery ratio gate; omitting binary_delta"
+                        );
+                    }
+                }
+                Ok(Ok((
+                    _tmp_delta,
+                    crate::binary_delta::DeltaEncodeOutcome::AbortedBudgetExceeded,
+                ))) => {
+                    tracing::debug!(
+                        target_digest = %target_digest,
+                        base_digest = %base_digest,
+                        target_size,
+                        "binary delta encode aborted on static size budget"
+                    );
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        target_digest = %target_digest,
+                        base_digest = %base_digest,
+                        error = %err,
+                        "binary delta encode failed; omitting binary_delta"
+                    );
+                }
+                Err(join_err) => {
+                    tracing::warn!(
+                        target_digest = %target_digest,
+                        base_digest = %base_digest,
+                        error = %join_err,
+                        "binary delta encode task panicked; omitting binary_delta"
+                    );
+                }
+            }
+        } else {
+            drop(pin_guard);
+            full_upload_fut.await?;
+        }
+
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl OutputUploader for GrpcOutputUploader {
+    async fn upload_blob(&self, digest: &str, data: Vec<u8>) -> anyhow::Result<()> {
+        let mut client = self.cas_pool.next_client();
+        let d = digest.to_string();
+        let chunks = tokio::task::spawn_blocking(move || encode_blob_chunks(&d, &data))
+            .await
+            .map_err(|e| anyhow::anyhow!("encode_blob_chunks task failed for {digest}: {e}"))??;
+        client.upload_blob(tokio_stream::iter(chunks)).await?;
+        Ok(())
+    }
+
+    async fn download_blob_bytes(
+        &self,
+        digest: &str,
+        expected_size: u64,
+    ) -> anyhow::Result<Vec<u8>> {
+        CasStore::validate_digest(digest)?;
+        let key = CasBlobKey::new(digest.to_string(), false);
+        let _pin = ensure_blob_in_cas_singleflight(&self.cas_pool, &self.cas, &key).await?;
+        let cas = Arc::clone(&self.cas);
+        let bytes = tokio::task::spawn_blocking(move || cas.read_bytes(&key))
+            .await
+            .map_err(|e| anyhow::anyhow!("CAS read_bytes task failed for {digest}: {e}"))??;
+        anyhow::ensure!(
+            bytes.len() as u64 == expected_size,
+            "downloaded CAS blob {digest} length {} != expected {expected_size}",
+            bytes.len()
+        );
+        Ok(bytes)
+    }
+
+    async fn upload_blobs(&self, blobs: Vec<(String, Vec<u8>)>) -> anyhow::Result<()> {
+        let entries = blobs
+            .into_iter()
+            .map(|(digest, data)| OutputUploadEntry {
+                digest,
+                is_executable: false,
+                is_linked_binary: false,
+                rel_path: String::new(),
+                payload: OutputUploadPayload::Bytes(data),
+            })
+            .collect();
+        self.upload_blob_entries(entries).await
+    }
+
+    async fn upload_blob_entries(&self, entries: Vec<OutputUploadEntry>) -> anyhow::Result<()> {
+        self.upload_entries_with_binary_delta(entries, false).await
+    }
+
+    fn supports_overlapped_upload(&self) -> bool {
+        self.allow_overlapped_upload
+            && self.bg_uploads.is_some()
+            && self.cas_pool.live_upload_supported.load(Ordering::Relaxed)
+    }
+
+    fn should_use_overlapped_upload(&self, total_output_bytes: u64) -> bool {
+        if self.bg_uploads.is_none()
+            || !self.cas_pool.live_upload_supported.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        if self.allow_overlapped_upload {
+            return true;
+        }
+        if let Some(cap) = self.conditional_overlapped_upload_cap {
+            return cap == 0 || total_output_bytes > cap;
+        }
+        false
+    }
+
+    async fn upload_blob_entries_live(&self, entries: Vec<OutputUploadEntry>) -> anyhow::Result<()> {
+        self.upload_entries_with_binary_delta(entries, true).await
     }
 }
 
@@ -5487,6 +5953,12 @@ async fn run_worker_inner(
         ))
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let delta_worker_client = WorkerServiceClient::new(InterceptedService::new(
+            first_cas_channel.clone(),
+            auth_interceptor.clone(),
+        ))
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         let mut cas_clients = Vec::with_capacity(WORKER_CAS_POOL_SIZE);
         cas_clients.push(wrap_cas_client(first_cas_channel));
 
@@ -5620,7 +6092,7 @@ async fn run_worker_inner(
                 supports_darwin_llvm_ar: advertised_darwin_llvm_ar,
                 max_job_memory_bytes: advertised_max_job_memory_bytes,
                 dtlto_clang_backends: advertised_dtlto_clang_backends,
-                supports_binary_delta: false,
+                supports_binary_delta: sandbox_mgr.delta_base_cache.is_enabled(),
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -6082,6 +6554,7 @@ async fn run_worker_inner(
                                 let dtlto_resume_mailboxes_c = Arc::clone(&dtlto_resume_mailboxes);
                                 let dtlto_clangs_c = Arc::clone(&discovered_dtlto_clangs);
                                 let dtlto_client_c = dtlto_client.clone();
+                                let delta_worker_client_c = delta_worker_client.clone();
                                 let sandbox_mode_c = resolved_sandbox_mode.clone();
                                 let kvm_ctx_c = kvm_ctx.clone();
 
@@ -6132,6 +6605,7 @@ async fn run_worker_inner(
                                         dtlto_batch_mailboxes_c,
                                         dtlto_park_mailboxes_c,
                                         dtlto_resume_mailboxes_c,
+                                        Some(delta_worker_client_c),
                                     )
                                     .await;
                                 });
@@ -8128,6 +8602,8 @@ async fn run_bitcode_cgu_task(
             allow_overlapped_upload: false,
             conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
         };
         let upload_res = tokio::select! {
             biased;
@@ -8254,6 +8730,8 @@ async fn upload_dtlto_output_object(
                 allow_overlapped_upload: false,
                 conditional_overlapped_upload_cap: None,
                 local_cas_for_direct_fetch: None,
+                binary_delta_ctx: None,
+                produced_binary_delta: std::sync::Mutex::new(None),
             };
             uploader
                 .upload_blob(&digest, raw_obj)
@@ -8879,6 +9357,8 @@ async fn run_assigned_c_job(
         allow_overlapped_upload: false,
         conditional_overlapped_upload_cap: None,
         local_cas_for_direct_fetch: None,
+        binary_delta_ctx: None,
+        produced_binary_delta: std::sync::Mutex::new(None),
     };
 
     let preprocessed_bytes = if let Some(inline) = req.inline_preprocessed.clone() {
@@ -9218,6 +9698,7 @@ async fn run_assigned_job(
     dtlto_batch_mailboxes: DtltoBatchMailboxMap,
     dtlto_park_mailboxes: DtltoParkMailboxMap,
     dtlto_resume_mailboxes: DtltoResumeMailboxMap,
+    delta_worker_client: Option<WorkerServiceClient<CoordinatorChannel>>,
 ) {
     if let Err(reason) = crate::coordinator::validate::validate_execute_request_args_and_env(&req) {
         remove_cancel(&active_cancels, &job_id);
@@ -9648,6 +10129,25 @@ async fn run_assigned_job(
     } else {
         None
     };
+    let is_delta_eligible_job = !req.omit_output_blobs
+        && validated_shard.is_none()
+        && crate::action_key::request_is_linked_binary(&req)
+        && sandbox_mgr.delta_base_cache.is_enabled();
+    let binary_delta_ctx = is_delta_eligible_job.then(|| {
+        let base_digest = (!req.delta_base_digest.is_empty()
+            && crate::cas::CasStore::validate_digest(&req.delta_base_digest).is_ok())
+        .then(|| req.delta_base_digest.clone());
+        BinaryDeltaJobContext {
+            job_id: job_id.clone(),
+            tenant_id: tenant_id.clone(),
+            delta_base_digest: base_digest,
+            delta_base_cache: Arc::clone(&sandbox_mgr.delta_base_cache),
+            worker_client: delta_worker_client.clone(),
+            cpu_budget: (effective_cpu_slots as usize)
+                .max(1)
+                .min(crate::binary_delta::DEFAULT_MAX_ENCODE_THREADS),
+        }
+    });
     let linux_ns_input_rlib_digests: HashMap<String, String> =
         if kvm_ctx.is_none() && link_mode == LinkMode::ClientVirtualSysroot {
         req.input_manifest
@@ -9754,14 +10254,17 @@ async fn run_assigned_job(
         0
     };
 
-    let uploader: Arc<dyn OutputUploader> = Arc::new(GrpcOutputUploader {
+    let grpc_uploader = Arc::new(GrpcOutputUploader {
         cas_pool: Arc::clone(&cas_pool),
         cas: Arc::clone(&sandbox_mgr.cas),
         bg_uploads,
         allow_overlapped_upload,
         conditional_overlapped_upload_cap,
         local_cas_for_direct_fetch,
+        binary_delta_ctx,
+        produced_binary_delta: std::sync::Mutex::new(None),
     });
+    let uploader: Arc<dyn OutputUploader> = Arc::clone(&grpc_uploader) as Arc<dyn OutputUploader>;
     let is_sharded = validated_shard.is_some() || validated_bitcode.is_some();
     let shard_role_index = validated_shard.as_ref().and_then(|s| match s.role {
         ValidatedShardRole::Shard => Some(s.shard_index),
@@ -10303,6 +10806,11 @@ async fn run_assigned_job(
                 if !is_sharded {
                     update_speed_score_completed(&speed_score, base_score);
                 }
+                let binary_delta = if result.exit_code == 0 {
+                    grpc_uploader.take_binary_delta()
+                } else {
+                    None
+                };
                 let _ = out_tx
                     .send(WorkerToCoordinator {
                         msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
@@ -10313,7 +10821,7 @@ async fn run_assigned_job(
                             dtlto_telemetry,
                             dtlto_fallback: dtlto_fallback
                                 || (is_transparent_dtlto && dtlto_disabled),
-                            binary_delta: None,
+                            binary_delta,
                         })),
                     })
                     .await;
@@ -13223,6 +13731,8 @@ mod tests {
             allow_overlapped_upload: false,
             conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
         };
         let mut out_blobs = Vec::new();
         let mut expected_outputs = Vec::new();
@@ -15187,6 +15697,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(HashMap::new())),
+            None,
         )
         .await;
 
@@ -15392,6 +15903,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(HashMap::new())),
+            None,
         )
         .await;
 
@@ -15480,6 +15992,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(HashMap::new())),
+            None,
         )
         .await;
         let msg = out_rx.recv().await.expect("expected JobCompleted");
@@ -15676,6 +16189,8 @@ mod tests {
             allow_overlapped_upload: false,
             conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
         };
 
         uploader
@@ -16084,6 +16599,8 @@ mod tests {
             allow_overlapped_upload: true,
             conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
         };
 
         uploader
@@ -16180,6 +16697,8 @@ mod tests {
             allow_overlapped_upload: true,
             conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
         };
 
         up_1.upload_blob_entries_live(vec![OutputUploadEntry {
@@ -16239,6 +16758,8 @@ mod tests {
             allow_overlapped_upload: true,
             conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
         };
 
         up_2.upload_blob_entries_live(vec![OutputUploadEntry {
@@ -16300,6 +16821,8 @@ mod tests {
             allow_overlapped_upload: true,
             conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
         };
 
         up_3.upload_blob_entries_live(vec![OutputUploadEntry {
@@ -17196,6 +17719,8 @@ mod tests {
             allow_overlapped_upload: true,
             conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: Some(Arc::clone(&local_cas)),
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
         };
 
         // 1. Live upload with force_rename persists exec file BEFORE stage_file moves src away,
@@ -17444,6 +17969,8 @@ mod tests {
             allow_overlapped_upload,
             conditional_overlapped_upload_cap: cap_opt,
             local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
         };
 
         // Conditional cap thresholds: < cap (false), == cap (false), > cap (true).
@@ -19306,6 +19833,8 @@ mod tests {
             allow_overlapped_upload: true,
             conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: Some(Arc::clone(&local_direct_cas)),
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
         };
 
         // 1. upload_blob_entries: already_present + Bytes PUT + File PUT + 503 fallback + <threshold gRPC.
@@ -21282,6 +21811,7 @@ mod tests {
                     Arc::new(Mutex::new(HashMap::new())),
                     Arc::new(Mutex::new(HashMap::new())),
                     Arc::new(Mutex::new(HashMap::new())),
+                    None,
                 )
                 .await;
             });
@@ -22179,5 +22709,926 @@ mod tests {
             "GET stream error leaked presigned URL credentials: {stream_err_str}"
         );
         trunc_srv.abort();
+    }
+
+    fn make_prng_bytes(len: usize, mut state: u64) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        let mut i = 0usize;
+        while i < len {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let bytes = z.to_le_bytes();
+            let take = (len - i).min(8);
+            out[i..i + take].copy_from_slice(&bytes[..take]);
+            i += take;
+        }
+        out
+    }
+
+    struct DeltaTestPresignedServers {
+        cas_client: CasServiceClient<CoordinatorChannel>,
+        http_addr: std::net::SocketAddr,
+        s3_objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        delta_s3_puts: Arc<Mutex<HashMap<String, (usize, Vec<u8>)>>>,
+        http_task: tokio::task::JoinHandle<()>,
+        grpc_task: tokio::task::JoinHandle<()>,
+    }
+
+    async fn spawn_delta_test_presigned_servers() -> DeltaTestPresignedServers {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            ConfirmPresignedUploadsResponse, FindMissingBlobsRequest, FindMissingBlobsResponse,
+            PresignedBlobUrl, RequestPresignedUploadUrlsResponse, UploadBlobResponse,
+        };
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        let s3_objects: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let delta_s3_puts: Arc<Mutex<HashMap<String, (usize, Vec<u8>)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let s3_objects_c = Arc::clone(&s3_objects);
+        let delta_s3_puts_c = Arc::clone(&delta_s3_puts);
+        let http_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let s3_objects = Arc::clone(&s3_objects_c);
+                let delta_s3_puts = Arc::clone(&delta_s3_puts_c);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = header_text.split("\r\n");
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let mut content_length: Option<usize> = None;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().ok();
+                        }
+                    }
+                    let Some(content_length) = content_length else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 411 Length Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    };
+                    while buf.len() < header_end + content_length {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = buf[header_end..header_end + content_length].to_vec();
+                    if method == "PUT"
+                        && let Some(digest) = path.strip_prefix("/put/")
+                        && !digest.is_empty()
+                    {
+                        s3_objects.lock().unwrap().insert(digest.to_string(), body);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if method == "PUT"
+                        && let Some(digest) = path.strip_prefix("/delta/")
+                        && !digest.is_empty()
+                    {
+                        delta_s3_puts
+                            .lock()
+                            .unwrap()
+                            .insert(digest.to_string(), (content_length, body));
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        #[derive(Clone)]
+        struct DeltaPresignedMockCas {
+            http_addr: std::net::SocketAddr,
+            s3_objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for DeltaPresignedMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                let mut stream = request.into_inner();
+                let mut digest = String::new();
+                let mut total = 0u64;
+                while let Some(chunk) = stream.message().await? {
+                    if digest.is_empty() {
+                        digest = chunk.digest;
+                    }
+                    total += chunk.raw_len as u64;
+                }
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest,
+                    committed_bytes: total,
+                }))
+            }
+
+            type UploadBlobLiveStream =
+                tokio_stream::wrappers::ReceiverStream<Result<UploadBlobLiveAck, tonic::Status>>;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<crate::proto::BatchUploadBlobsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<crate::proto::BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<GetPresignedDownloadUrlsRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                request: tonic::Request<RequestPresignedUploadUrlsRequest>,
+            ) -> Result<tonic::Response<RequestPresignedUploadUrlsResponse>, tonic::Status>
+            {
+                let mut upload_urls = Vec::new();
+                for item in request.into_inner().items {
+                    upload_urls.push(PresignedBlobUrl {
+                        url: format!("http://{}/put/{}", self.http_addr, item.digest),
+                        digest: item.digest,
+                        raw_size_bytes: item.raw_size_bytes,
+                        expires_at_unix_secs: current_unix_secs() + 300,
+                    });
+                }
+                Ok(tonic::Response::new(RequestPresignedUploadUrlsResponse {
+                    upload_urls,
+                    already_present_digests: Vec::new(),
+                    tier_threshold_bytes: 0,
+                }))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                request: tonic::Request<ConfirmPresignedUploadsRequest>,
+            ) -> Result<tonic::Response<ConfirmPresignedUploadsResponse>, tonic::Status>
+            {
+                let s3 = self.s3_objects.lock().unwrap();
+                let mut confirmed_digests = Vec::new();
+                let mut missing_digests = Vec::new();
+                for item in request.into_inner().items {
+                    if s3.contains_key(&item.digest) {
+                        confirmed_digests.push(item.digest);
+                    } else {
+                        missing_digests.push(item.digest);
+                    }
+                }
+                Ok(tonic::Response::new(ConfirmPresignedUploadsResponse {
+                    confirmed_digests,
+                    missing_digests,
+                }))
+            }
+        }
+
+        let mock_cas = DeltaPresignedMockCas {
+            http_addr,
+            s3_objects: Arc::clone(&s3_objects),
+        };
+        let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let grpc_addr = grpc_listener.local_addr().unwrap();
+        let incoming = TcpIncoming::from(grpc_listener).with_nodelay(Some(true));
+        let grpc_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        let ch = Endpoint::from_shared(format!("http://{grpc_addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_client = CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(ch))
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        DeltaTestPresignedServers {
+            cas_client,
+            http_addr,
+            s3_objects,
+            delta_s3_puts,
+            http_task,
+            grpc_task,
+        }
+    }
+
+    #[tokio::test]
+    async fn binary_delta_worker_inline_delta_overlapped_with_upload_and_pin_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas_dir = dir.path().join("cas");
+        let cas = CasStore::open(
+            cas_dir.clone(),
+            crate::cas::CasKeyMode::DigestAndExec,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+        let delta_base_cache =
+            crate::worker::delta_base_cache::DeltaBaseCache::open(&cas_dir, 20 * 1024 * 1024)
+                .unwrap();
+        assert!(delta_base_cache.is_enabled());
+
+        let base_size = crate::proto::MIN_BINARY_DELTA_BYTES as usize;
+        let base_bytes = make_prng_bytes(base_size, 0x1122_3344_5566_7788);
+        let base_digest = blake3::hash(&base_bytes).to_hex().to_string();
+        let base_path = dir.path().join("base_bin");
+        std::fs::write(&base_path, &base_bytes).unwrap();
+        let initial_pin = delta_base_cache
+            .ingest_and_pin("", &base_digest, &base_path, base_size as u64)
+            .unwrap()
+            .expect("base should ingest");
+        drop(initial_pin);
+
+        let mut target_bytes = base_bytes;
+        let patch = make_prng_bytes(4096, 0xdead_beef_cafe_babe);
+        target_bytes[1024 * 1024..1024 * 1024 + patch.len()].copy_from_slice(&patch);
+        let target_digest = blake3::hash(&target_bytes).to_hex().to_string();
+        let target_path = dir.path().join("target_bin");
+        std::fs::write(&target_path, &target_bytes).unwrap();
+
+        let servers = spawn_delta_test_presigned_servers().await;
+        let cas_pool = Arc::new(WorkerCasPool::from_single(servers.cas_client));
+        let uploader = GrpcOutputUploader {
+            cas_pool,
+            cas,
+            bg_uploads: None,
+            allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: None,
+            binary_delta_ctx: Some(BinaryDeltaJobContext {
+                job_id: "job-inline".to_string(),
+                tenant_id: String::new(),
+                delta_base_digest: Some(base_digest.clone()),
+                delta_base_cache: Arc::clone(&delta_base_cache),
+                worker_client: None,
+                cpu_budget: 2,
+            }),
+            produced_binary_delta: std::sync::Mutex::new(None),
+        };
+
+        uploader
+            .upload_blob_entries(vec![OutputUploadEntry {
+                digest: target_digest.clone(),
+                is_executable: true,
+                is_linked_binary: true,
+                rel_path: "deps/app_bin".to_string(),
+                payload: OutputUploadPayload::File {
+                    path: target_path,
+                    size_bytes: target_bytes.len() as u64,
+                },
+            }])
+            .await
+            .unwrap();
+
+        assert!(servers.s3_objects.lock().unwrap().contains_key(&target_digest));
+        let delivery = uploader
+            .take_binary_delta()
+            .expect("expected inline BinaryDeltaDelivery");
+        assert!(uploader.take_binary_delta().is_none());
+        assert_eq!(delivery.target_digest, target_digest);
+        assert_eq!(delivery.base_digest, base_digest);
+        assert!(delivery.delta_size <= crate::proto::MAX_INLINE_DELTA_BYTES as u64);
+
+        let inline_bytes = match delivery.payload {
+            Some(crate::proto::binary_delta_delivery::Payload::InlineBytes(bytes)) => bytes,
+            other => panic!("expected InlineBytes payload, got {other:?}"),
+        };
+        assert!(inline_bytes.starts_with(crate::binary_delta::DELTA_MAGIC));
+        assert_eq!(inline_bytes.len() as u64, delivery.delta_size);
+        assert_eq!(
+            blake3::hash(&inline_bytes).to_hex().to_string(),
+            delivery.delta_digest
+        );
+
+        let reconstructed_path = dir.path().join("reconstructed_bin");
+        crate::binary_delta::decode_delta_to_file(
+            &base_path,
+            &base_digest,
+            &target_digest,
+            target_bytes.len() as u64,
+            crate::binary_delta::DeltaSource::Bytes(&inline_bytes),
+            &crate::binary_delta::DeltaDecodeOptions::default(),
+            &reconstructed_path,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&reconstructed_path).unwrap(), target_bytes);
+
+        let stats = delta_base_cache.stats();
+        assert_eq!(stats.pinned_entries, 0);
+        assert_eq!(stats.entry_count, 1);
+        assert_eq!(stats.total_bytes, base_size as u64);
+        assert!(
+            delta_base_cache.pin("", &target_digest).unwrap().is_some(),
+            "new target must be retained in DeltaBaseCache"
+        );
+        assert!(
+            delta_base_cache.pin("", &base_digest).unwrap().is_none(),
+            "old base must be evicted when base_pin drops before target_pin under 20 MiB cap"
+        );
+
+        servers.http_task.abort();
+        servers.grpc_task.abort();
+    }
+
+    #[tokio::test]
+    async fn binary_delta_worker_transient_s3_delta_upload_and_unimplemented_fallback() {
+        use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct MockDeltaWorkerService {
+            http_addr: std::net::SocketAddr,
+            unimplemented: Arc<AtomicBool>,
+            recorded_requests: Arc<Mutex<Vec<(String, String, u64)>>>,
+        }
+
+        #[tonic::async_trait]
+        impl WorkerService for MockDeltaWorkerService {
+            type WorkerSessionStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::CoordinatorToWorker, tonic::Status>,
+            >;
+
+            async fn worker_session(
+                &self,
+                _request: tonic::Request<tonic::Streaming<WorkerToCoordinator>>,
+            ) -> Result<tonic::Response<Self::WorkerSessionStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn request_binary_delta_upload_url(
+                &self,
+                request: tonic::Request<crate::proto::RequestBinaryDeltaUploadUrlRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestBinaryDeltaUploadUrlResponse>,
+                tonic::Status,
+            > {
+                let req = request.into_inner();
+                self.recorded_requests.lock().unwrap().push((
+                    req.job_id,
+                    req.delta_digest.clone(),
+                    req.delta_size,
+                ));
+                if self.unimplemented.load(Ordering::Relaxed) {
+                    return Err(tonic::Status::unimplemented("delta presign unsupported"));
+                }
+                Ok(tonic::Response::new(
+                    crate::proto::RequestBinaryDeltaUploadUrlResponse {
+                        presigned_put_url: format!(
+                            "http://{}/delta/{}",
+                            self.http_addr, req.delta_digest
+                        ),
+                        expires_at_unix_secs: current_unix_secs() + 300,
+                    },
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas_dir = dir.path().join("cas");
+        let cas = CasStore::open(
+            cas_dir.clone(),
+            crate::cas::CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let delta_base_cache =
+            crate::worker::delta_base_cache::DeltaBaseCache::open(&cas_dir, 64 * 1024 * 1024)
+                .unwrap();
+
+        let base_size = 24 * 1024 * 1024usize;
+        let base_bytes = make_prng_bytes(base_size, 0x2233_4455_6677_8899);
+        let base_digest = blake3::hash(&base_bytes).to_hex().to_string();
+        let base_path = dir.path().join("base_24m");
+        std::fs::write(&base_path, &base_bytes).unwrap();
+        drop(
+            delta_base_cache
+                .ingest_and_pin("tenant-a", &base_digest, &base_path, base_size as u64)
+                .unwrap()
+                .expect("base should ingest"),
+        );
+
+        let mut target_bytes = base_bytes;
+        let patch = make_prng_bytes(4 * 1024 * 1024 + 512 * 1024, 0xabcd_ef01_2345_6789);
+        target_bytes[1024 * 1024..1024 * 1024 + patch.len()].copy_from_slice(&patch);
+        let target_digest = blake3::hash(&target_bytes).to_hex().to_string();
+        let target_path = dir.path().join("target_24m");
+        std::fs::write(&target_path, &target_bytes).unwrap();
+
+        let servers = spawn_delta_test_presigned_servers().await;
+        let unimplemented = Arc::new(AtomicBool::new(false));
+        let recorded_requests = Arc::new(Mutex::new(Vec::new()));
+        let mock_ws = MockDeltaWorkerService {
+            http_addr: servers.http_addr,
+            unimplemented: Arc::clone(&unimplemented),
+            recorded_requests: Arc::clone(&recorded_requests),
+        };
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let ws_incoming = TcpIncoming::from(ws_listener).with_nodelay(Some(true));
+        let ws_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(WorkerServiceServer::new(mock_ws))
+                .serve_with_incoming(ws_incoming)
+                .await;
+        });
+        let ws_ch = Endpoint::from_shared(format!("http://{ws_addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let worker_client = WorkerServiceClient::new(crate::transport::wrap_unauthenticated_channel(
+            ws_ch,
+        ))
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        let cas_pool = Arc::new(WorkerCasPool::from_single(servers.cas_client));
+
+        // (a) Transient S3 delta upload succeeds.
+        let uploader = GrpcOutputUploader {
+            cas_pool: Arc::clone(&cas_pool),
+            cas: Arc::clone(&cas),
+            bg_uploads: None,
+            allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: None,
+            binary_delta_ctx: Some(BinaryDeltaJobContext {
+                job_id: "job-transient".to_string(),
+                tenant_id: "tenant-a".to_string(),
+                delta_base_digest: Some(base_digest.clone()),
+                delta_base_cache: Arc::clone(&delta_base_cache),
+                worker_client: Some(worker_client.clone()),
+                cpu_budget: 2,
+            }),
+            produced_binary_delta: std::sync::Mutex::new(None),
+        };
+        uploader
+            .upload_blob_entries(vec![OutputUploadEntry {
+                digest: target_digest.clone(),
+                is_executable: true,
+                is_linked_binary: true,
+                rel_path: "deps/big_bin".to_string(),
+                payload: OutputUploadPayload::File {
+                    path: target_path.clone(),
+                    size_bytes: target_bytes.len() as u64,
+                },
+            }])
+            .await
+            .unwrap();
+
+        let delivery = uploader
+            .take_binary_delta()
+            .expect("expected transient BinaryDeltaDelivery");
+        assert!(delivery.delta_size > crate::proto::MAX_INLINE_DELTA_BYTES as u64);
+        assert!(delivery.delta_size <= static_binary_delta_budget(base_size as u64));
+        assert!(matches!(
+            delivery.payload,
+            Some(crate::proto::binary_delta_delivery::Payload::TransientUploaded(true))
+        ));
+
+        let reqs = recorded_requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0],
+            (
+                "job-transient".to_string(),
+                delivery.delta_digest.clone(),
+                delivery.delta_size,
+            )
+        );
+        let puts = servers.delta_s3_puts.lock().unwrap();
+        let (put_content_len, put_body) = puts
+            .get(&delivery.delta_digest)
+            .expect("expected S3 PUT for transient delta");
+        assert_eq!(*put_content_len as u64, delivery.delta_size);
+        assert_eq!(put_body.len() as u64, delivery.delta_size);
+        assert_eq!(
+            blake3::hash(put_body).to_hex().to_string(),
+            delivery.delta_digest
+        );
+        let reconstructed_path = dir.path().join("reconstructed_24m");
+        crate::binary_delta::decode_delta_to_file(
+            &base_path,
+            &base_digest,
+            &target_digest,
+            target_bytes.len() as u64,
+            crate::binary_delta::DeltaSource::Bytes(put_body),
+            &crate::binary_delta::DeltaDecodeOptions::default(),
+            &reconstructed_path,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&reconstructed_path).unwrap(), target_bytes);
+        drop(puts);
+
+        // (b) Status::Unimplemented flips binary_delta_presign_supported = false without failing upload.
+        unimplemented.store(true, Ordering::Relaxed);
+        let uploader_unimpl = GrpcOutputUploader {
+            cas_pool: Arc::clone(&cas_pool),
+            cas,
+            bg_uploads: None,
+            allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: None,
+            binary_delta_ctx: Some(BinaryDeltaJobContext {
+                job_id: "job-transient-unimpl".to_string(),
+                tenant_id: "tenant-a".to_string(),
+                delta_base_digest: Some(base_digest),
+                delta_base_cache,
+                worker_client: Some(worker_client),
+                cpu_budget: 2,
+            }),
+            produced_binary_delta: std::sync::Mutex::new(None),
+        };
+        uploader_unimpl
+            .upload_blob_entries(vec![OutputUploadEntry {
+                digest: target_digest,
+                is_executable: true,
+                is_linked_binary: true,
+                rel_path: "deps/big_bin".to_string(),
+                payload: OutputUploadPayload::File {
+                    path: target_path,
+                    size_bytes: target_bytes.len() as u64,
+                },
+            }])
+            .await
+            .unwrap();
+        assert!(!cas_pool.binary_delta_presign_supported.load(Ordering::Relaxed));
+        assert!(uploader_unimpl.take_binary_delta().is_none());
+
+        ws_task.abort();
+        servers.http_task.abort();
+        servers.grpc_task.abort();
+    }
+
+    #[tokio::test]
+    async fn binary_delta_worker_skips_non_linked_binary_and_ratio_gate_abort() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas_dir = dir.path().join("cas");
+        let cas = CasStore::open(
+            cas_dir.clone(),
+            crate::cas::CasKeyMode::DigestAndExec,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+        let delta_base_cache =
+            crate::worker::delta_base_cache::DeltaBaseCache::open(&cas_dir, 32 * 1024 * 1024)
+                .unwrap();
+
+        let size = crate::proto::MIN_BINARY_DELTA_BYTES as usize;
+        let base_bytes = make_prng_bytes(size, 0x3344_5566_7788_99aa);
+        let base_digest = blake3::hash(&base_bytes).to_hex().to_string();
+        let base_path = dir.path().join("base_16m");
+        std::fs::write(&base_path, &base_bytes).unwrap();
+        drop(
+            delta_base_cache
+                .ingest_and_pin("", &base_digest, &base_path, size as u64)
+                .unwrap()
+                .expect("base should ingest"),
+        );
+
+        let servers = spawn_delta_test_presigned_servers().await;
+        let cas_pool = Arc::new(WorkerCasPool::from_single(servers.cas_client));
+
+        // 1. Non-linked-binary (.rlib / is_linked_binary = false) >= 16 MiB is neither inserted
+        //    into DeltaBaseCache nor delta-encoded.
+        let mut rlib_bytes = base_bytes;
+        rlib_bytes[0..64].fill(0x5A);
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+        let rlib_path = dir.path().join("libfoo.rlib");
+        std::fs::write(&rlib_path, &rlib_bytes).unwrap();
+
+        let uploader_rlib = GrpcOutputUploader {
+            cas_pool: Arc::clone(&cas_pool),
+            cas: Arc::clone(&cas),
+            bg_uploads: None,
+            allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: None,
+            binary_delta_ctx: Some(BinaryDeltaJobContext {
+                job_id: "job-rlib".to_string(),
+                tenant_id: String::new(),
+                delta_base_digest: Some(base_digest.clone()),
+                delta_base_cache: Arc::clone(&delta_base_cache),
+                worker_client: None,
+                cpu_budget: 2,
+            }),
+            produced_binary_delta: std::sync::Mutex::new(None),
+        };
+        uploader_rlib
+            .upload_blob_entries(vec![OutputUploadEntry {
+                digest: rlib_digest.clone(),
+                is_executable: false,
+                is_linked_binary: false,
+                rel_path: "deps/libfoo.rlib".to_string(),
+                payload: OutputUploadPayload::File {
+                    path: rlib_path,
+                    size_bytes: rlib_bytes.len() as u64,
+                },
+            }])
+            .await
+            .unwrap();
+        assert!(servers.s3_objects.lock().unwrap().contains_key(&rlib_digest));
+        assert!(uploader_rlib.take_binary_delta().is_none());
+        assert!(
+            delta_base_cache.pin("", &rlib_digest).unwrap().is_none(),
+            "non-linked-binary output must not be inserted into DeltaBaseCache"
+        );
+
+        // 2. Unrelated incompressible 16 MiB linked binary aborts delta cleanly while upload succeeds.
+        let random_target_bytes = make_prng_bytes(size, 0xfedc_ba98_7654_3210);
+        let random_target_digest = blake3::hash(&random_target_bytes).to_hex().to_string();
+        let random_target_path = dir.path().join("unrelated_bin");
+        std::fs::write(&random_target_path, &random_target_bytes).unwrap();
+
+        let uploader_abort = GrpcOutputUploader {
+            cas_pool,
+            cas,
+            bg_uploads: None,
+            allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: None,
+            binary_delta_ctx: Some(BinaryDeltaJobContext {
+                job_id: "job-abort".to_string(),
+                tenant_id: String::new(),
+                delta_base_digest: Some(base_digest),
+                delta_base_cache,
+                worker_client: None,
+                cpu_budget: 2,
+            }),
+            produced_binary_delta: std::sync::Mutex::new(None),
+        };
+        uploader_abort
+            .upload_blob_entries(vec![OutputUploadEntry {
+                digest: random_target_digest.clone(),
+                is_executable: true,
+                is_linked_binary: true,
+                rel_path: "deps/unrelated_bin".to_string(),
+                payload: OutputUploadPayload::File {
+                    path: random_target_path,
+                    size_bytes: random_target_bytes.len() as u64,
+                },
+            }])
+            .await
+            .unwrap();
+        assert!(
+            servers
+                .s3_objects
+                .lock()
+                .unwrap()
+                .contains_key(&random_target_digest)
+        );
+        assert!(uploader_abort.take_binary_delta().is_none());
+
+        // 3. passes_binary_delta_delivery_gate checks with Some(full_zstd) and None.
+        let target_16m = crate::proto::MIN_BINARY_DELTA_BYTES;
+        let budget_16m = static_binary_delta_budget(target_16m);
+        assert_eq!(budget_16m, target_16m / 4);
+        assert!(!passes_binary_delta_delivery_gate(0, target_16m, None));
+        assert!(passes_binary_delta_delivery_gate(budget_16m, target_16m, None));
+        assert!(!passes_binary_delta_delivery_gate(
+            budget_16m + 1,
+            target_16m,
+            None
+        ));
+        assert!(passes_binary_delta_delivery_gate(
+            budget_16m,
+            target_16m,
+            Some(budget_16m * 2)
+        ));
+        assert!(!passes_binary_delta_delivery_gate(
+            budget_16m,
+            target_16m,
+            Some(budget_16m * 2 - 2)
+        ));
+        let target_4g = 4 * 1024 * 1024 * 1024u64;
+        assert_eq!(
+            static_binary_delta_budget(target_4g),
+            crate::proto::MAX_DELTA_PAYLOAD_BYTES
+        );
+        assert!(passes_binary_delta_delivery_gate(
+            crate::proto::MAX_DELTA_PAYLOAD_BYTES,
+            target_4g,
+            None
+        ));
+        assert!(!passes_binary_delta_delivery_gate(
+            crate::proto::MAX_DELTA_PAYLOAD_BYTES + 1,
+            target_4g,
+            None
+        ));
+
+        servers.http_task.abort();
+        servers.grpc_task.abort();
+    }
+
+    #[tokio::test]
+    async fn binary_delta_worker_live_upload_rename_does_not_race_delta_encode() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging_dir = dir.path().join("staging").join(UPLOAD_STAGING_DIR_NAME);
+        let cas_dir = dir.path().join("local-cas");
+        let local_cas = CasStore::open(
+            cas_dir.clone(),
+            crate::cas::CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let delta_base_cache =
+            crate::worker::delta_base_cache::DeltaBaseCache::open(&cas_dir, 32 * 1024 * 1024)
+                .unwrap();
+
+        let size = crate::proto::MIN_BINARY_DELTA_BYTES as usize;
+        let base_bytes = make_prng_bytes(size, 0x5566_7788_99aa_bbcc);
+        let base_digest = blake3::hash(&base_bytes).to_hex().to_string();
+        let base_path = dir.path().join("base_live");
+        std::fs::write(&base_path, &base_bytes).unwrap();
+        drop(
+            delta_base_cache
+                .ingest_and_pin("", &base_digest, &base_path, size as u64)
+                .unwrap()
+                .expect("base should ingest"),
+        );
+
+        let mut target_bytes = base_bytes;
+        let patch = make_prng_bytes(8192, 0x1357_2468_ace0_bdf1);
+        target_bytes[2 * 1024 * 1024..2 * 1024 * 1024 + patch.len()].copy_from_slice(&patch);
+        let target_digest = blake3::hash(&target_bytes).to_hex().to_string();
+        let src_path = dir.path().join("live_linked_bin");
+        std::fs::write(&src_path, &target_bytes).unwrap();
+
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let mock_cas = MockLiveCas::new(MockLiveUploadMode::AcceptWithCommitGate(gate_rx));
+        let (client, server_task) = spawn_mock_live_cas(mock_cas.clone()).await;
+
+        let cas_pool = Arc::new(WorkerCasPool::from_single(client));
+        let supervisor = Arc::new(BackgroundUploadSupervisor::new(staging_dir));
+        supervisor.set_force_rename(true);
+
+        let uploader = GrpcOutputUploader {
+            cas_pool,
+            cas: Arc::clone(&local_cas),
+            bg_uploads: Some(Arc::clone(&supervisor)),
+            allow_overlapped_upload: true,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: Some(Arc::clone(&local_cas)),
+            binary_delta_ctx: Some(BinaryDeltaJobContext {
+                job_id: "job-live-rename".to_string(),
+                tenant_id: String::new(),
+                delta_base_digest: Some(base_digest.clone()),
+                delta_base_cache: Arc::clone(&delta_base_cache),
+                worker_client: None,
+                cpu_budget: 2,
+            }),
+            produced_binary_delta: std::sync::Mutex::new(None),
+        };
+
+        uploader
+            .upload_blob_entries_live(vec![OutputUploadEntry {
+                digest: target_digest.clone(),
+                is_executable: true,
+                is_linked_binary: true,
+                rel_path: "deps/live_linked_bin".to_string(),
+                payload: OutputUploadPayload::File {
+                    path: src_path.clone(),
+                    size_bytes: target_bytes.len() as u64,
+                },
+            }])
+            .await
+            .unwrap();
+
+        assert!(
+            !src_path.exists(),
+            "force_rename must move src_path away into staging"
+        );
+        assert_eq!(
+            local_cas
+                .read_bytes(&CasBlobKey::new(&target_digest, true))
+                .unwrap(),
+            target_bytes
+        );
+
+        let delivery = uploader
+            .take_binary_delta()
+            .expect("expected inline delta without rename/chmod race");
+        let inline_bytes = match delivery.payload {
+            Some(crate::proto::binary_delta_delivery::Payload::InlineBytes(bytes)) => bytes,
+            other => panic!("expected InlineBytes payload, got {other:?}"),
+        };
+        let reconstructed_path = dir.path().join("reconstructed_live");
+        crate::binary_delta::decode_delta_to_file(
+            &base_path,
+            &base_digest,
+            &target_digest,
+            target_bytes.len() as u64,
+            crate::binary_delta::DeltaSource::Bytes(&inline_bytes),
+            &crate::binary_delta::DeltaDecodeOptions::default(),
+            &reconstructed_path,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&reconstructed_path).unwrap(), target_bytes);
+
+        gate_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while supervisor.staged_bytes() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background live upload did not drain in time");
+        assert_eq!(mock_cas.live_uploads.lock().unwrap().len(), 1);
+
+        supervisor.shutdown().await;
+        server_task.abort();
     }
 }
