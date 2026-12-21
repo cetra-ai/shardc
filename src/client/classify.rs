@@ -71,6 +71,8 @@ pub struct ClassifiedRemote {
     pub requires_external_native_linking: bool,
     /// True iff user supplied a `--remap-path-prefix` whose source matched `manifest_dir`.
     pub has_user_src_remap: bool,
+    /// True iff user supplied any `--remap-path-prefix` flag (including inside `@response` files).
+    pub has_any_user_remap_prefix: bool,
     /// True when `-g` or `-C debuginfo=<non-zero>` is active (last flag wins).
     pub debuginfo_enabled: bool,
     pub linker_plugin_lto: bool,
@@ -1764,6 +1766,7 @@ pub fn classify_driver_args_for_host_with_sysroot(
     let mut debuginfo_enabled = false;
     let mut saw_out_dir = false;
     let mut has_user_src_remap = false;
+    let mut has_any_user_remap_prefix = false;
     let mut is_test_crate = false;
     let mut input_rs_abs: Option<PathBuf> = None;
     let mut input_rs_raw: Option<String> = None;
@@ -2176,6 +2179,7 @@ pub fn classify_driver_args_for_host_with_sysroot(
                 Ok(v) => v,
                 Err(r) => local_only!(r),
             };
+            has_any_user_remap_prefix = true;
             let Some((from_raw, to_raw)) = val.rsplit_once('=') else {
                 local_only!("malformed --remap-path-prefix");
             };
@@ -2678,6 +2682,7 @@ pub fn classify_driver_args_for_host_with_sysroot(
             external_framework_search_dirs,
             requires_external_native_linking: false,
             has_user_src_remap,
+            has_any_user_remap_prefix,
             debuginfo_enabled,
             linker_plugin_lto,
             transparent_thinlto_eligible_args: false,
@@ -2748,6 +2753,7 @@ pub fn classify_driver_args_for_host_with_sysroot(
             external_framework_search_dirs,
             requires_external_native_linking: false,
             has_user_src_remap,
+            has_any_user_remap_prefix,
             debuginfo_enabled,
             linker_plugin_lto,
             transparent_thinlto_eligible_args: false,
@@ -2924,6 +2930,7 @@ pub fn classify_driver_args_for_host_with_sysroot(
                 external_framework_search_dirs: Vec::new(),
                 requires_external_native_linking: false,
                 has_user_src_remap,
+                has_any_user_remap_prefix,
                 debuginfo_enabled,
                 linker_plugin_lto: false,
                 transparent_thinlto_eligible_args: false,
@@ -3015,6 +3022,7 @@ pub fn classify_driver_args_for_host_with_sysroot(
             external_framework_search_dirs,
             requires_external_native_linking,
             has_user_src_remap,
+            has_any_user_remap_prefix,
             debuginfo_enabled,
             linker_plugin_lto,
             transparent_thinlto_eligible_args,
@@ -3342,6 +3350,7 @@ mod tests {
         match classify_rustc_args(&args, cwd, Some(cwd), Some(&out_dir), None, &[]) {
             Classification::RemoteEligible(c) => {
                 assert!(c.has_user_src_remap);
+                assert!(c.has_any_user_remap_prefix);
                 assert!(c
                     .normalized_args
                     .contains(&"/__shardc__/src=/workspace".to_string()));
@@ -3362,7 +3371,8 @@ mod tests {
             }
         }
 
-        // Unrelated --remap-path-prefix (source outside manifest_dir) leaves has_user_src_remap == false.
+        // Unrelated --remap-path-prefix (source outside manifest_dir) leaves has_user_src_remap == false,
+        // while still setting has_any_user_remap_prefix == true.
         let unrelated_remap = s(&[
             "--crate-type",
             "rlib",
@@ -3370,7 +3380,10 @@ mod tests {
             "src/lib.rs",
         ]);
         match classify_rustc_args(&unrelated_remap, cwd, Some(cwd), Some(&out_dir), None, &[]) {
-            Classification::RemoteEligible(c) => assert!(!c.has_user_src_remap),
+            Classification::RemoteEligible(c) => {
+                assert!(!c.has_user_src_remap);
+                assert!(c.has_any_user_remap_prefix);
+            }
             other => panic!("expected RemoteEligible, got {other:?}"),
         }
 

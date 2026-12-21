@@ -595,10 +595,7 @@ pub fn should_pipeline_rmeta(normalized_args: &[String]) -> bool {
         i += 1;
     }
 
-    has_json_artifacts
-        && has_emit_metadata
-        && has_emit_link
-        && !crate::action_key::args_disable_embed_metadata(normalized_args)
+    has_json_artifacts && has_emit_metadata && has_emit_link
 }
 
 #[async_trait::async_trait]
@@ -8563,6 +8560,17 @@ mod tests {
             "--json=artifacts",
             "--",
             "--emit=metadata,link",
+        ])));
+        assert!(should_pipeline_rmeta(&s(&[
+            "--json=diagnostic-rendered-ansi,artifacts",
+            "--emit=dep-info,metadata,link",
+            "-Z",
+            "embed-metadata=no",
+        ])));
+        assert!(should_pipeline_rmeta(&s(&[
+            "--json=artifacts",
+            "--emit=dep-info,metadata,link",
+            "-Zembed_metadata=false",
         ])));
         assert!(!should_pipeline_rmeta(&s(&[
             "--json=diagnostic-short",

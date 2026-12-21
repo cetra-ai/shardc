@@ -6367,6 +6367,8 @@ impl CoordinatorState {
             for (job_spec, cache_key) in jobs {
                 let seq = inner.next_dtlto_seq;
                 inner.next_dtlto_seq += 1;
+                let target_min_memory_bytes =
+                    proactive_dtlto_target_memory_bytes(job_spec.primary_bc_raw_size);
                 inner.dtlto_task_queue.push_back(QueuedDtltoTask {
                     batch_id: batch_id.to_string(),
                     parent_job_id: parent_job_id.to_string(),
@@ -6374,7 +6376,7 @@ impl CoordinatorState {
                     cache_key,
                     attempts: 0,
                     required_min_memory_bytes: 0,
-                    target_min_memory_bytes: 0,
+                    target_min_memory_bytes,
                     excluded_workers: HashSet::new(),
                     seq,
                 });
@@ -6755,6 +6757,8 @@ impl CoordinatorState {
             for (job_spec, cache_key) in jobs {
                 let seq = inner.next_dtlto_seq;
                 inner.next_dtlto_seq += 1;
+                let target_min_memory_bytes =
+                    proactive_dtlto_target_memory_bytes(job_spec.primary_bc_raw_size);
                 inner.dtlto_task_queue.push_back(QueuedDtltoTask {
                     batch_id: batch_id.to_string(),
                     parent_job_id: parent_job_id.to_string(),
@@ -6762,7 +6766,7 @@ impl CoordinatorState {
                     cache_key,
                     attempts: 0,
                     required_min_memory_bytes: 0,
-                    target_min_memory_bytes: 0,
+                    target_min_memory_bytes,
                     excluded_workers: HashSet::new(),
                     seq,
                 });
@@ -7576,6 +7580,8 @@ impl CoordinatorState {
             for (job_spec, cache_key) in jobs {
                 let seq = inner.next_dtlto_seq;
                 inner.next_dtlto_seq += 1;
+                let target_min_memory_bytes =
+                    proactive_dtlto_target_memory_bytes(job_spec.primary_bc_raw_size);
                 inner.dtlto_task_queue.push_back(QueuedDtltoTask {
                     batch_id: batch_id.to_string(),
                     parent_job_id: client_session_id.to_string(),
@@ -7583,7 +7589,7 @@ impl CoordinatorState {
                     cache_key,
                     attempts: 0,
                     required_min_memory_bytes: 0,
-                    target_min_memory_bytes: 0,
+                    target_min_memory_bytes,
                     excluded_workers: HashSet::new(),
                     seq,
                 });
@@ -8158,17 +8164,30 @@ impl CoordinatorState {
                 let mut required_min_memory_bytes = task.required_min_memory_bytes;
                 let mut target_min_memory_bytes = task.target_min_memory_bytes;
                 let mut excluded_workers = task.excluded_workers;
-                if !done.ok && done.oom_killed {
+                let is_oom_retry = !done.ok && done.oom_killed;
+                if is_oom_retry {
                     let failed_limit = done
                         .oom_limit_bytes
                         .max(crate::config::DEFAULT_DTLTO_JOB_MEMORY_BYTES)
                         .max(task.min_memory_bytes);
                     required_min_memory_bytes = failed_limit.saturating_add(1);
-                    target_min_memory_bytes = failed_limit.saturating_mul(2);
+                    target_min_memory_bytes = failed_limit
+                        .saturating_mul(2)
+                        .max(task.target_min_memory_bytes);
+                    tracing::warn!(
+                        batch_id = %task.batch_id,
+                        job_index = task.job_spec.job_index,
+                        %worker_id,
+                        attempts = task.attempts,
+                        primary_bc_mib = task.job_spec.primary_bc_raw_size / (1024 * 1024),
+                        failed_limit_mib = failed_limit / (1024 * 1024),
+                        next_target_mib = target_min_memory_bytes / (1024 * 1024),
+                        "DTLTO task killed by cgroup OOM; re-queuing with retry priority and higher memory limit"
+                    );
                 } else {
                     excluded_workers.insert(worker_id.to_string());
                 }
-                inner.dtlto_task_queue.push_back(QueuedDtltoTask {
+                let requeued = QueuedDtltoTask {
                     batch_id: task.batch_id,
                     parent_job_id: task.parent_job_id,
                     job_spec: task.job_spec,
@@ -8178,7 +8197,12 @@ impl CoordinatorState {
                     target_min_memory_bytes,
                     excluded_workers,
                     seq: task.seq,
-                });
+                };
+                if is_oom_retry {
+                    inner.dtlto_task_queue.push_front(requeued);
+                } else {
+                    inner.dtlto_task_queue.push_back(requeued);
+                }
             } else {
                 if let Some(k) = transient_s3_key {
                     cleanup.s3_delete_keys.push(k);
@@ -8324,7 +8348,7 @@ impl CoordinatorState {
             }
 
             let chosen = {
-                let mut best: Option<(usize, FairShareCandidateKey<'_>, String)> = None;
+                let mut best: Option<(usize, DtltoCandidateKey<'_>, String)> = None;
                 let mut skipped_batches: HashSet<&str> = HashSet::new();
                 for (idx, task) in inner.dtlto_task_queue.iter().enumerate() {
                     if skipped_batches.contains(task.batch_id.as_str()) {
@@ -8351,14 +8375,15 @@ impl CoordinatorState {
                         continue;
                     }
 
-                    let key = FairShareCandidateKey {
+                    let key = DtltoCandidateKey {
                         namespace: batch.namespace.as_str(),
                         fair_share_weight: batch.fair_share_weight,
-                        clamped_est_ms: task.job_spec.primary_bc_raw_size,
+                        is_oom_retry: task.required_min_memory_bytes > 0,
+                        primary_bc_raw_size: task.job_spec.primary_bc_raw_size,
                         seq: task.seq,
                     };
                     if let Some((_, best_key, _)) = best
-                        && cmp_fair_share_candidate(&sim_active, key, best_key)
+                        && cmp_dtlto_candidate(&sim_active, key, best_key)
                             != std::cmp::Ordering::Less
                     {
                         continue;
@@ -8410,7 +8435,20 @@ impl CoordinatorState {
                         .into_iter()
                         .min_by(|a, b| {
                             let mem_ord = if task.required_min_memory_bytes > 0 {
-                                b.max_job_memory_bytes.cmp(&a.max_job_memory_bytes)
+                                let eff = |m: u64| if m == 0 { u64::MAX } else { m };
+                                eff(b.max_job_memory_bytes).cmp(&eff(a.max_job_memory_bytes))
+                            } else if task.target_min_memory_bytes > 0 {
+                                let a_meets = a.max_job_memory_bytes == 0
+                                    || a.max_job_memory_bytes >= task.target_min_memory_bytes;
+                                let b_meets = b.max_job_memory_bytes == 0
+                                    || b.max_job_memory_bytes >= task.target_min_memory_bytes;
+                                b_meets.cmp(&a_meets).then_with(|| {
+                                    if a_meets {
+                                        std::cmp::Ordering::Equal
+                                    } else {
+                                        b.max_job_memory_bytes.cmp(&a.max_job_memory_bytes)
+                                    }
+                                })
                             } else {
                                 std::cmp::Ordering::Equal
                             };
@@ -12450,6 +12488,27 @@ fn mark_dtlto_job_finished_locked(
     }
 }
 
+/// Proactively sizes the initial DTLTO cgroup memory target from the primary bitcode size so
+/// giant monomorphized CGUs (e.g., 100–600 MiB raw bitcode) avoid burning 1–2 failed ~100s
+/// attempts against the 4 GiB default cgroup limit (which also accounts for file page cache).
+///
+/// Returns `0` for normal-sized modules (< 32 MiB) so workers apply `DEFAULT_DTLTO_JOB_MEMORY_BYTES`.
+/// `pump_dtlto_scheduler` clamps any non-zero target to the chosen peer's `max_job_memory_bytes`,
+/// so smaller workers remain eligible when no larger peer is available.
+fn proactive_dtlto_target_memory_bytes(primary_bc_raw_size: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if primary_bc_raw_size >= 384 * MIB {
+        24 * GIB
+    } else if primary_bc_raw_size >= 128 * MIB {
+        16 * GIB
+    } else if primary_bc_raw_size >= 32 * MIB {
+        8 * GIB
+    } else {
+        0
+    }
+}
+
 fn worker_compatible_for_dtlto(
     w: &WorkerSessionEntry,
     batch: &DtltoBatchState,
@@ -13235,6 +13294,31 @@ fn cmp_fair_share_candidate(
     (a_act * b_w)
         .cmp(&(b_act * a_w))
         .then_with(|| b.clamped_est_ms.cmp(&a.clamped_est_ms))
+        .then_with(|| a.seq.cmp(&b.seq))
+}
+
+#[derive(Clone, Copy)]
+struct DtltoCandidateKey<'a> {
+    namespace: &'a str,
+    fair_share_weight: u32,
+    is_oom_retry: bool,
+    primary_bc_raw_size: u64,
+    seq: u64,
+}
+
+fn cmp_dtlto_candidate(
+    sim_active: &HashMap<String, usize>,
+    a: DtltoCandidateKey<'_>,
+    b: DtltoCandidateKey<'_>,
+) -> std::cmp::Ordering {
+    let a_act = sim_active.get(a.namespace).copied().unwrap_or(0) as u128;
+    let b_act = sim_active.get(b.namespace).copied().unwrap_or(0) as u128;
+    let a_w = a.fair_share_weight.max(1) as u128;
+    let b_w = b.fair_share_weight.max(1) as u128;
+    (a_act * b_w)
+        .cmp(&(b_act * a_w))
+        .then_with(|| b.is_oom_retry.cmp(&a.is_oom_retry))
+        .then_with(|| b.primary_bc_raw_size.cmp(&a.primary_bc_raw_size))
         .then_with(|| a.seq.cmp(&b.seq))
 }
 
@@ -30568,5 +30652,596 @@ mod tests {
         state.close_client_dtlto_session(&csess);
         assert!(!state.cas.is_pinned(&obj0_digest));
         assert!(!state.cas.is_pinned(&obj1_digest));
+    }
+
+    #[test]
+    fn proactive_dtlto_target_memory_bytes_tiers() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(proactive_dtlto_target_memory_bytes(0), 0);
+        assert_eq!(proactive_dtlto_target_memory_bytes(32 * MIB - 1), 0);
+        assert_eq!(proactive_dtlto_target_memory_bytes(32 * MIB), 8 * GIB);
+        assert_eq!(proactive_dtlto_target_memory_bytes(128 * MIB - 1), 8 * GIB);
+        assert_eq!(proactive_dtlto_target_memory_bytes(128 * MIB), 16 * GIB);
+        assert_eq!(proactive_dtlto_target_memory_bytes(384 * MIB - 1), 16 * GIB);
+        assert_eq!(proactive_dtlto_target_memory_bytes(384 * MIB), 24 * GIB);
+        assert_eq!(proactive_dtlto_target_memory_bytes(589 * MIB), 24 * GIB);
+    }
+
+    #[tokio::test]
+    async fn pump_dtlto_scheduler_proactive_target_monotonic_oom_floor_and_retry_priority() {
+        use crate::proto::{
+            DtltoClangBackend, ThinLtoBackendDone, ThinLtoBatchSubmit, ThinLtoJobSpec,
+        };
+
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                dtlto_transient_cas_max_bytes: 16 * 1024 * 1024,
+                dtlto_max_parked_leaders_per_worker: 4,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let reg_worker = |id: &str, mem_bytes: u64, has_clang: bool| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(64);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let backends = if has_clang {
+                vec![DtltoClangBackend {
+                    llvm_major: 22,
+                    supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut tc = sharding_toolchain(true);
+            tc.supports_bundled_rust_lld = true;
+            tc.supports_sysroot_lld_linking = true;
+            tc.supports_dtlto_leader = true;
+            state.register_worker(
+                sid,
+                WorkerRegister {
+                    worker_id: id.to_string(),
+                    sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                    cpu_cores: 1,
+                    max_concurrent_jobs: 1,
+                    max_job_memory_bytes: mem_bytes,
+                    toolchains: vec![tc],
+                    dtlto_clang_backends: backends,
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            );
+            (sid, rx)
+        };
+
+        // Register leader first and park 3 leader jobs (one per batch) so each batch stays live.
+        let (sid_leader, _rx_leader) = reg_worker("w-leader", 4 * GIB, false);
+
+        let mut req = sharding_request();
+        req.allow_cgu_sharding = false;
+        let assign_on = |worker: &str, exclude: Option<&str>| match state
+            .try_assign_job_for_waiter(&req, exclude, None, false)
+        {
+            AssignDecision::Assigned(j) => {
+                assert_eq!(j.worker_id, worker);
+                j
+            }
+            other => panic!("expected Assigned({worker}), got {other:?}"),
+        };
+        let leader_1 = assign_on("w-leader", None);
+        state
+            .park_dtlto_leader_job("w-leader", sid_leader, &leader_1.job_id)
+            .unwrap();
+        let leader_2 = assign_on("w-leader", None);
+        state
+            .park_dtlto_leader_job("w-leader", sid_leader, &leader_2.job_id)
+            .unwrap();
+        let leader_3 = assign_on("w-leader", None);
+        state
+            .park_dtlto_leader_job("w-leader", sid_leader, &leader_3.job_id)
+            .unwrap();
+
+        let (sid_4g, mut rx_4g) = reg_worker("w-peer-4g", 4 * GIB, true);
+        let blocker_4g = assign_on("w-peer-4g", Some("w-leader"));
+        let (sid_8g, mut rx_8g) = reg_worker("w-peer-8g", 8 * GIB, true);
+        let (sid_32g, mut rx_32g) = reg_worker("w-peer-32g", 32 * GIB, true);
+
+        let stage_inputs = |batch_id: &str, payload: &[u8]| -> String {
+            let d = blake3::hash(payload).to_hex().to_string();
+            let guard = state
+                .dtlto_transient
+                .reserve_upload_bytes(payload.len() as u64)
+                .unwrap();
+            let mut writer = state.dtlto_transient.begin_write(&d).unwrap();
+            writer.write_chunk(payload).unwrap();
+            let pin = state
+                .dtlto_transient
+                .commit_and_pin(writer, guard, &d, "", "")
+                .unwrap();
+            state
+                .record_dtlto_transient_blob_pinned(batch_id, &d, pin)
+                .unwrap();
+            d
+        };
+
+        let bc_payload = b"bc-payload-1";
+        let idx_payload = b"idx-payload-1";
+        let bc_digest = blake3::hash(bc_payload).to_hex().to_string();
+        let idx_digest = blake3::hash(idx_payload).to_hex().to_string();
+
+        // 1. 400 MiB primary .bc task (target = 24 GiB) prefers 32 GiB peer over 8 GiB peer
+        //    when both are free.
+        let (req1, _) = state.submit_dtlto_batch(
+            "w-leader",
+            sid_leader,
+            None,
+            ThinLtoBatchSubmit {
+                batch_id: "batch-pref".to_string(),
+                parent_job_id: leader_1.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![ThinLtoJobSpec {
+                    job_index: 0,
+                    primary_bc_name: format!("{bc_digest}.0.bc"),
+                    primary_bc_digest: bc_digest.clone(),
+                    index_bc_name: format!("{idx_digest}.0.thinlto.bc"),
+                    index_bc_digest: idx_digest.clone(),
+                    imports: Vec::new(),
+                    primary_bc_raw_size: 400 * MIB,
+                    cluster_affinity_digest: String::new(),
+                }],
+                input_sizes: Vec::new(),
+            },
+        );
+        assert!(req1.rejected_reason.is_empty());
+        stage_inputs("batch-pref", bc_payload);
+        stage_inputs("batch-pref", idx_payload);
+        state
+            .mark_dtlto_batch_inputs_ready("w-leader", sid_leader, "batch-pref", &leader_1.job_id)
+            .unwrap();
+
+        let msg_32g = rx_32g
+            .try_recv()
+            .expect("32 GiB peer should be preferred over 8 GiB peer for 400 MiB task");
+        let task_32g = match msg_32g.unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert_eq!(task_32g.min_memory_bytes, 24 * GIB);
+        assert!(rx_8g.try_recv().is_err());
+
+        // 2. When only a 4 GiB peer is free (occupy 8 GiB and keep 32 GiB busy with task_32g),
+        //    the 400 MiB task dispatches clamped to 4 GiB; after OOM (4 GiB), its retried task
+        //    retains target_min_memory_bytes == 24 GiB (NOT downgraded to 8 GiB) and
+        //    required_min_memory_bytes == 4 GiB + 1.
+        let blocker_8g = assign_on("w-peer-8g", Some("w-leader"));
+        state.finish_job(
+            sid_4g,
+            &blocker_4g.job_id,
+            JobEvent::Failed("free 4g".to_string()),
+        );
+
+        let (req2, _) = state.submit_dtlto_batch(
+            "w-leader",
+            sid_leader,
+            None,
+            ThinLtoBatchSubmit {
+                batch_id: "batch-clamp".to_string(),
+                parent_job_id: leader_2.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![ThinLtoJobSpec {
+                    job_index: 0,
+                    primary_bc_name: format!("{bc_digest}.0.bc"),
+                    primary_bc_digest: bc_digest.clone(),
+                    index_bc_name: format!("{idx_digest}.0.thinlto.bc"),
+                    index_bc_digest: idx_digest.clone(),
+                    imports: Vec::new(),
+                    primary_bc_raw_size: 400 * MIB,
+                    cluster_affinity_digest: String::new(),
+                }],
+                input_sizes: Vec::new(),
+            },
+        );
+        assert!(req2.rejected_reason.is_empty());
+        stage_inputs("batch-clamp", bc_payload);
+        stage_inputs("batch-clamp", idx_payload);
+        state
+            .mark_dtlto_batch_inputs_ready("w-leader", sid_leader, "batch-clamp", &leader_2.job_id)
+            .unwrap();
+
+        let msg_4g = rx_4g
+            .try_recv()
+            .expect("4 GiB peer should receive clamped task when only 4 GiB is free");
+        let task_4g = match msg_4g.unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert_eq!(task_4g.min_memory_bytes, 4 * GIB);
+
+        state.complete_dtlto_backend_task(
+            "w-peer-4g",
+            sid_4g,
+            None,
+            ThinLtoBackendDone {
+                task_id: task_4g.task_id.clone(),
+                batch_id: "batch-clamp".to_string(),
+                parent_job_id: leader_2.job_id.clone(),
+                job_index: 0,
+                ok: false,
+                oom_killed: true,
+                oom_limit_bytes: 4 * GIB,
+                error: "oom".to_string(),
+                ..Default::default()
+            },
+        );
+        {
+            let inner = state.inner.lock().expect("coordinator state mutex");
+            let queued = inner
+                .dtlto_task_queue
+                .iter()
+                .find(|t| t.batch_id == "batch-clamp")
+                .expect("retried task must be in queue");
+            assert_eq!(queued.required_min_memory_bytes, 4 * GIB + 1);
+            assert_eq!(
+                queued.target_min_memory_bytes,
+                24 * GIB,
+                "OOM retry must preserve 24 GiB target floor instead of downgrading to 8 GiB"
+            );
+        }
+
+        // Complete task_32g so 32 GiB peer becomes free and picks up batch-clamp with 24 GiB!
+        let obj_bytes = b"\x7fELF-obj";
+        let (obj_digest, _obj_pin) = state
+            .cas
+            .put_bytes_and_pin(None, false, obj_bytes, Duration::ZERO)
+            .unwrap();
+        state.complete_dtlto_backend_task(
+            "w-peer-32g",
+            sid_32g,
+            None,
+            ThinLtoBackendDone {
+                task_id: task_32g.task_id,
+                batch_id: "batch-pref".to_string(),
+                parent_job_id: leader_1.job_id.clone(),
+                job_index: 0,
+                ok: true,
+                obj_digest: obj_digest.clone(),
+                obj_raw_size: obj_bytes.len() as u64,
+                ..Default::default()
+            },
+        );
+        let msg_32g_retry = rx_32g
+            .try_recv()
+            .expect("32 GiB peer should pick up OOM-retried batch-clamp task");
+        let task_32g_retry = match msg_32g_retry.unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert_eq!(task_32g_retry.min_memory_bytes, 24 * GIB);
+
+        // Clean up task_32g_retry and drain 32 GiB peer so we test OOM retry priority on 8 GiB.
+        state.complete_dtlto_backend_task(
+            "w-peer-32g",
+            sid_32g,
+            None,
+            ThinLtoBackendDone {
+                task_id: task_32g_retry.task_id,
+                batch_id: "batch-clamp".to_string(),
+                parent_job_id: leader_2.job_id.clone(),
+                job_index: 0,
+                ok: true,
+                obj_digest: obj_digest.clone(),
+                obj_raw_size: obj_bytes.len() as u64,
+                ..Default::default()
+            },
+        );
+        state
+            .inner
+            .lock()
+            .expect("coordinator state mutex")
+            .workers
+            .get_mut("w-peer-32g")
+            .unwrap()
+            .draining = true;
+
+        // 3. An OOM-retried smaller CGU (20 MiB) dispatches ahead of a queued larger
+        //    non-retried CGU (25 MiB) in the same batch!
+        let bc_payload_prio = b"bc-payload-prio";
+        let idx_payload_prio = b"idx-payload-prio";
+        let bc_digest_prio = blake3::hash(bc_payload_prio).to_hex().to_string();
+        let idx_digest_prio = blake3::hash(idx_payload_prio).to_hex().to_string();
+        let (req3, _) = state.submit_dtlto_batch(
+            "w-leader",
+            sid_leader,
+            None,
+            ThinLtoBatchSubmit {
+                batch_id: "batch-prio".to_string(),
+                parent_job_id: leader_3.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![
+                    ThinLtoJobSpec {
+                        job_index: 0,
+                        primary_bc_name: format!("{bc_digest_prio}.0.bc"),
+                        primary_bc_digest: bc_digest_prio.clone(),
+                        index_bc_name: format!("{idx_digest_prio}.0.thinlto.bc"),
+                        index_bc_digest: idx_digest_prio.clone(),
+                        imports: Vec::new(),
+                        primary_bc_raw_size: 20 * MIB,
+                        cluster_affinity_digest: String::new(),
+                    },
+                    ThinLtoJobSpec {
+                        job_index: 1,
+                        primary_bc_name: format!("{bc_digest_prio}.1.bc"),
+                        primary_bc_digest: bc_digest_prio,
+                        index_bc_name: format!("{idx_digest_prio}.1.thinlto.bc"),
+                        index_bc_digest: idx_digest_prio,
+                        imports: Vec::new(),
+                        primary_bc_raw_size: 25 * MIB,
+                        cluster_affinity_digest: String::new(),
+                    },
+                ],
+                input_sizes: Vec::new(),
+            },
+        );
+        assert!(req3.rejected_reason.is_empty());
+        stage_inputs("batch-prio", bc_payload_prio);
+        stage_inputs("batch-prio", idx_payload_prio);
+        state
+            .mark_dtlto_batch_inputs_ready("w-leader", sid_leader, "batch-prio", &leader_3.job_id)
+            .unwrap();
+
+        // Only w-peer-4g is free; LPT dispatches job_index 1 (25 MiB) first.
+        let msg_prio_25 = rx_4g.try_recv().expect("4g gets 25 MiB CGU first by LPT");
+        let task_prio_25 = match msg_prio_25.unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert_eq!(task_prio_25.job_index, 1);
+
+        // Non-OOM failure on w-peer-4g excludes w-peer-4g for job_index 1 (since 8 GiB & 32 GiB
+        // exist), so w-peer-4g immediately dispatches job_index 0 (20 MiB).
+        state.complete_dtlto_backend_task(
+            "w-peer-4g",
+            sid_4g,
+            None,
+            ThinLtoBackendDone {
+                task_id: task_prio_25.task_id,
+                batch_id: "batch-prio".to_string(),
+                parent_job_id: leader_3.job_id.clone(),
+                job_index: 1,
+                ok: false,
+                oom_killed: false,
+                error: "transient error".to_string(),
+                ..Default::default()
+            },
+        );
+        let msg_prio_20 = rx_4g.try_recv().expect("4g gets 20 MiB CGU next");
+        let task_prio_20 = match msg_prio_20.unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert_eq!(task_prio_20.job_index, 0);
+
+        // Now job_index 0 (20 MiB) OOMs on w-peer-4g; job_index 1 (25 MiB, non-OOM-retried) is
+        // still in queue.
+        state.complete_dtlto_backend_task(
+            "w-peer-4g",
+            sid_4g,
+            None,
+            ThinLtoBackendDone {
+                task_id: task_prio_20.task_id,
+                batch_id: "batch-prio".to_string(),
+                parent_job_id: leader_3.job_id.clone(),
+                job_index: 0,
+                ok: false,
+                oom_killed: true,
+                oom_limit_bytes: 4 * GIB,
+                error: "oom".to_string(),
+                ..Default::default()
+            },
+        );
+
+        // Free w-peer-8g: both job_index 0 (20 MiB, OOM-retried) and job_index 1 (25 MiB,
+        // non-OOM-retried) are eligible; OOM retry must win over larger LPT size!
+        state.finish_job(
+            sid_8g,
+            &blocker_8g.job_id,
+            JobEvent::Failed("free 8g".to_string()),
+        );
+        let msg_8g_first = rx_8g
+            .try_recv()
+            .expect("8g peer must dispatch OOM-retried 20 MiB CGU ahead of 25 MiB CGU");
+        let task_8g_first = match msg_8g_first.unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert_eq!(
+            task_8g_first.job_index, 0,
+            "OOM-retried 20 MiB CGU must dispatch ahead of queued 25 MiB non-retried CGU"
+        );
+    }
+
+    #[tokio::test]
+    async fn pump_dtlto_scheduler_oom_retry_prefers_unlimited_peer_over_finite() {
+        use crate::proto::{
+            DtltoClangBackend, ThinLtoBackendDone, ThinLtoBatchSubmit, ThinLtoJobSpec,
+        };
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                dtlto_transient_cas_max_bytes: 16 * 1024 * 1024,
+                dtlto_max_parked_leaders_per_worker: 2,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let reg_worker = |id: &str, mem_bytes: u64, has_clang: bool| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(16);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let backends = if has_clang {
+                vec![DtltoClangBackend {
+                    llvm_major: 22,
+                    supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut tc = sharding_toolchain(true);
+            tc.supports_bundled_rust_lld = true;
+            tc.supports_sysroot_lld_linking = true;
+            tc.supports_dtlto_leader = true;
+            state.register_worker(
+                sid,
+                WorkerRegister {
+                    worker_id: id.to_string(),
+                    sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                    cpu_cores: 1,
+                    max_concurrent_jobs: 1,
+                    max_job_memory_bytes: mem_bytes,
+                    toolchains: vec![tc],
+                    dtlto_clang_backends: backends,
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            );
+            (sid, rx)
+        };
+
+        let (sid_leader, _rx_leader) = reg_worker("w-leader", 4 * GIB, false);
+        let (sid_4g, mut rx_4g) = reg_worker("w-peer-4g", 4 * GIB, true);
+
+        let mut req = sharding_request();
+        req.allow_cgu_sharding = false;
+        let leader_job = match state.try_assign_job_for_waiter(&req, None, None, false) {
+            AssignDecision::Assigned(j) => {
+                assert_eq!(j.worker_id, "w-leader");
+                j
+            }
+            other => panic!("expected Assigned(w-leader), got {other:?}"),
+        };
+        state
+            .park_dtlto_leader_job("w-leader", sid_leader, &leader_job.job_id)
+            .unwrap();
+
+        let bc_payload = b"bc-unlim-test";
+        let idx_payload = b"idx-unlim-test";
+        let bc_digest = blake3::hash(bc_payload).to_hex().to_string();
+        let idx_digest = blake3::hash(idx_payload).to_hex().to_string();
+
+        let (resp, _) = state.submit_dtlto_batch(
+            "w-leader",
+            sid_leader,
+            None,
+            ThinLtoBatchSubmit {
+                batch_id: "batch-unlim".to_string(),
+                parent_job_id: leader_job.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![ThinLtoJobSpec {
+                    job_index: 0,
+                    primary_bc_name: format!("{bc_digest}.0.bc"),
+                    primary_bc_digest: bc_digest,
+                    index_bc_name: format!("{idx_digest}.0.thinlto.bc"),
+                    index_bc_digest: idx_digest,
+                    imports: Vec::new(),
+                    primary_bc_raw_size: 0,
+                    cluster_affinity_digest: String::new(),
+                }],
+                input_sizes: Vec::new(),
+            },
+        );
+        assert!(resp.rejected_reason.is_empty());
+        for payload in [bc_payload.as_slice(), idx_payload.as_slice()] {
+            let d = blake3::hash(payload).to_hex().to_string();
+            let guard = state
+                .dtlto_transient
+                .reserve_upload_bytes(payload.len() as u64)
+                .unwrap();
+            let mut writer = state.dtlto_transient.begin_write(&d).unwrap();
+            writer.write_chunk(payload).unwrap();
+            let pin = state
+                .dtlto_transient
+                .commit_and_pin(writer, guard, &d, "", "")
+                .unwrap();
+            state
+                .record_dtlto_transient_blob_pinned("batch-unlim", &d, pin)
+                .unwrap();
+        }
+        state
+            .mark_dtlto_batch_inputs_ready(
+                "w-leader",
+                sid_leader,
+                "batch-unlim",
+                &leader_job.job_id,
+            )
+            .unwrap();
+
+        let task_4g = match rx_4g
+            .try_recv()
+            .expect("4g peer gets initial task")
+            .unwrap()
+            .msg
+            .unwrap()
+        {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+
+        // Connect both an 8 GiB peer and an unlimited (0) peer, then fail task_4g with OOM.
+        let (_sid_8g, mut rx_8g) = reg_worker("w-peer-8g", 8 * GIB, true);
+        let (_sid_unlim, mut rx_unlim) = reg_worker("w-peer-unlim", 0, true);
+
+        state.complete_dtlto_backend_task(
+            "w-peer-4g",
+            sid_4g,
+            None,
+            ThinLtoBackendDone {
+                task_id: task_4g.task_id,
+                batch_id: "batch-unlim".to_string(),
+                parent_job_id: leader_job.job_id,
+                job_index: 0,
+                ok: false,
+                oom_killed: true,
+                oom_limit_bytes: 4 * GIB,
+                error: "oom".to_string(),
+                ..Default::default()
+            },
+        );
+
+        let task_unlim = match rx_unlim
+            .try_recv()
+            .expect("unlimited (max_job_memory_bytes == 0) peer must be preferred over 8 GiB peer on OOM retry")
+            .unwrap()
+            .msg
+            .unwrap()
+        {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        assert_eq!(task_unlim.min_memory_bytes, 8 * GIB);
+        assert!(rx_8g.try_recv().is_err());
     }
 }

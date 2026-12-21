@@ -6257,6 +6257,213 @@ async fn send_local_bitcode_result(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn forward_pipelined_metadata(
+    state: &Arc<CoordinatorState>,
+    caller_namespace: &str,
+    max_pin_bytes: Option<u64>,
+    tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
+    req: &ExecuteRequest,
+    action_key: &str,
+    worker_id: &str,
+    worker_owner_token: Option<&str>,
+    pm: crate::proto::JobPipelinedMetadata,
+    pipelined_emitted: &mut bool,
+    pipelined_inlined_digests: &mut HashSet<String>,
+    pipelined_pins: &mut Vec<PinGuard>,
+) -> bool {
+    if *pipelined_emitted {
+        return true;
+    }
+    let Some(meta) = pm.metadata else {
+        return true;
+    };
+    if CasStore::validate_digest(&meta.digest).is_err() {
+        tracing::warn!(%action_key, %worker_id, digest = %meta.digest, "worker pipelined metadata has invalid digest");
+        return true;
+    }
+    let omit_this_inline =
+        req.omit_output_blobs && crate::stub::is_stub_eligible_output(&meta.rel_path);
+    let mut out_inline: Vec<InlineBlob> = Vec::new();
+    if let Some(inline) = pm.inline_blob {
+        let declared_len = if inline.is_zstd {
+            inline.raw_len
+        } else {
+            inline.data.len() as u64
+        };
+        if inline.digest != meta.digest
+            || meta.size_bytes > MAX_INLINE_OUTPUT_FILE_BYTES as u64
+            || inline.data.len() > MAX_INLINE_OUTPUT_FILE_BYTES
+            || declared_len != meta.size_bytes
+        {
+            tracing::warn!(
+                %action_key,
+                %worker_id,
+                meta_digest = %meta.digest,
+                inline_digest = %inline.digest,
+                meta_size = meta.size_bytes,
+                declared_len,
+                wire_len = inline.data.len(),
+                "worker pipelined inline metadata mismatch or oversized"
+            );
+            return true;
+        }
+        let cas = Arc::clone(&state.cas);
+        let expected_outputs = vec![meta.clone()];
+        match tokio::task::spawn_blocking(move || {
+            ingest_inline_outputs_blocking(cas, vec![inline], &expected_outputs)
+        })
+        .await
+        {
+            Ok(Ok((pins, mut verified_map))) => {
+                let Some(data) = verified_map.remove(&meta.digest) else {
+                    return true;
+                };
+                if data.len() as u64 != meta.size_bytes {
+                    tracing::warn!(
+                        %action_key,
+                        %worker_id,
+                        meta_digest = %meta.digest,
+                        expected_size = meta.size_bytes,
+                        actual_size = data.len(),
+                        "worker pipelined inline metadata size mismatch"
+                    );
+                    return true;
+                }
+                if let Some(tid) = worker_owner_token {
+                    state.record_worker_uploaded_digest(tid, &meta.digest);
+                }
+                if let Err(err) = record_visibility_blob_anyhow(
+                    state,
+                    caller_namespace,
+                    &meta.digest,
+                    data.len() as u64,
+                ) {
+                    tracing::warn!(%action_key, %worker_id, digest = %meta.digest, error = %err, "failed to persist pipelined inline metadata CAS visibility");
+                    return true;
+                }
+                pipelined_pins.extend(pins);
+                state.enqueue_s3_spill(meta.digest.clone(), data.len() as u64);
+                post_record_visibility_quota_check(
+                    state,
+                    caller_namespace,
+                    vec![meta.digest.clone()],
+                )
+                .await;
+                if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES {
+                    let blob = encode_inline_blob(meta.digest.clone(), data);
+                    if let Some(chunks) = hot_chunks_from_inline_blob(&blob) {
+                        state.hot_cache.insert_with_level(
+                            meta.digest.clone(),
+                            chunks,
+                            ZSTD_LEVEL_DEFAULT,
+                        );
+                    }
+                    if !omit_this_inline {
+                        out_inline.push(blob);
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(%action_key, %worker_id, error = %err, "worker pipelined inline metadata ingest failed");
+                return true;
+            }
+            Err(err) => {
+                tracing::warn!(%action_key, %worker_id, error = %err, "worker pipelined inline metadata task failed");
+                return true;
+            }
+        }
+    } else {
+        let worker_tids: Vec<&str> = worker_owner_token.into_iter().collect();
+        if !state.verify_worker_output_provenance(&worker_tids, caller_namespace, &meta.digest) {
+            tracing::warn!(%action_key, %worker_id, digest = %meta.digest, "worker pipelined metadata failed CAS provenance check");
+            return true;
+        }
+        let actual_size = match state.pin_or_verify_blob_any_tier(&meta.digest, CAS_PIN_GRACE) {
+            Ok((pin_opt, actual_size)) => {
+                if let Some(pin) = pin_opt {
+                    pipelined_pins.push(pin);
+                }
+                actual_size
+            }
+            Err(err) => {
+                tracing::warn!(%action_key, %worker_id, digest = %meta.digest, error = %err, "worker pipelined metadata missing from CAS");
+                return true;
+            }
+        };
+        if let Err(err) =
+            record_visibility_blob_anyhow(state, caller_namespace, &meta.digest, actual_size)
+        {
+            tracing::warn!(%action_key, %worker_id, digest = %meta.digest, error = %err, "failed to persist pipelined metadata CAS visibility");
+            return true;
+        }
+        post_record_visibility_quota_check(state, caller_namespace, vec![meta.digest.clone()])
+            .await;
+        if !omit_this_inline && meta.size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
+            let cached_inline = if state
+                .cas
+                .touch_if_present(&CasBlobKey::new(meta.digest.clone(), false))
+            {
+                state.hot_cache.get(&meta.digest).and_then(|chunks| {
+                    inline_blob_from_hot_chunks(&meta.digest, meta.size_bytes, &chunks)
+                })
+            } else {
+                state.hot_cache.remove(&meta.digest);
+                None
+            };
+            if let Some(blob) = cached_inline {
+                out_inline.push(blob);
+            } else {
+                let cas = Arc::clone(&state.cas);
+                let digest = meta.digest.clone();
+                if let Ok(Ok(data)) = tokio::task::spawn_blocking(move || {
+                    cas.read_bytes(&CasBlobKey::new(digest, false))
+                })
+                .await
+                    && data.len() as u64 == meta.size_bytes
+                    && data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
+                {
+                    let blob = encode_inline_blob(meta.digest.clone(), data);
+                    if let Some(chunks) = hot_chunks_from_inline_blob(&blob) {
+                        state.hot_cache.insert_with_level(
+                            meta.digest.clone(),
+                            chunks,
+                            ZSTD_LEVEL_DEFAULT,
+                        );
+                    }
+                    out_inline.push(blob);
+                }
+            }
+        }
+    }
+
+    state.pin_digests_for_session_in(
+        caller_namespace,
+        &req.session_id,
+        max_pin_bytes,
+        [meta.digest.as_str()],
+    );
+
+    let inlined_digest = (!out_inline.is_empty()).then(|| meta.digest.clone());
+    if !send_execute_event_with_blobs(
+        tx,
+        execute_event::Event::PipelinedMetadata(PipelinedMetadataEvent {
+            metadata: Some(meta),
+            json_artifact_line: pm.json_artifact_line,
+        }),
+        out_inline,
+    )
+    .await
+    {
+        return false;
+    }
+    if let Some(digest) = inlined_digest {
+        pipelined_inlined_digests.insert(digest);
+    }
+    *pipelined_emitted = true;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_bitcode_sharded_attempt(
     state: &Arc<CoordinatorState>,
     caller_namespace: &str,
@@ -8406,12 +8613,12 @@ async fn run_execute_dispatch_body(
     let input_digests: Vec<String> = manifest_blob_digests(&req.input_manifest)
         .map(str::to_string)
         .collect();
-    let mut _pipelined_pins: Vec<PinGuard> = Vec::new();
     let start_attempt = if attempted_sharded { 1 } else { 0 };
     let high_memory_compile = crate::action_key::request_indicates_high_memory_compile(&req);
     let mut allow_parallel_frontend = !disable_parallel_frontend_from_sharded;
     let mut retried_parallel_frontend_ice = false;
     let mut attempt = start_attempt;
+    let mut _pipelined_pins: Vec<PinGuard> = Vec::new();
     let mut pipelined_emitted = false;
     let mut pipelined_inlined_digests: HashSet<String> = HashSet::new();
     let mut oom_min_memory_bytes: u64 = oom_min_memory_bytes_from_sharded;
@@ -8867,9 +9074,7 @@ async fn run_execute_dispatch_body(
             msg: Some(coordinator_to_worker::Msg::AssignJob(AssignJob {
                 job_id: job_id.clone(),
                 request: Some(req.clone()),
-                disable_pipelining: req.driver_kind != DriverKind::Rustc as i32
-                    || pipelined_emitted
-                    || crate::action_key::args_disable_embed_metadata(&req.normalized_args),
+                disable_pipelining: req.driver_kind != DriverKind::Rustc as i32 || pipelined_emitted,
                 shard_spec: None,
                 bitcode_shard_spec: None,
                 max_cached_binary_bytes: assign_max_cached_binary_bytes(
@@ -8913,216 +9118,25 @@ async fn run_execute_dispatch_body(
 
             match ev {
                 Some(JobEvent::PipelinedMetadata(pm)) => {
-                    if pipelined_emitted {
-                        continue;
-                    }
-                    let Some(meta) = pm.metadata else {
-                        continue;
-                    };
-                    if CasStore::validate_digest(&meta.digest).is_err() {
-                        tracing::warn!(%action_key, %worker_id, digest = %meta.digest, "worker pipelined metadata has invalid digest");
-                        continue;
-                    }
-                    let omit_this_inline = req.omit_output_blobs
-                        && crate::stub::is_stub_eligible_output(&meta.rel_path);
-                    let mut out_inline: Vec<InlineBlob> = Vec::new();
-                    if let Some(inline) = pm.inline_blob {
-                        let declared_len = if inline.is_zstd {
-                            inline.raw_len
-                        } else {
-                            inline.data.len() as u64
-                        };
-                        if inline.digest != meta.digest
-                            || meta.size_bytes > MAX_INLINE_OUTPUT_FILE_BYTES as u64
-                            || inline.data.len() > MAX_INLINE_OUTPUT_FILE_BYTES
-                            || declared_len != meta.size_bytes
-                        {
-                            tracing::warn!(
-                                %action_key,
-                                %worker_id,
-                                meta_digest = %meta.digest,
-                                inline_digest = %inline.digest,
-                                meta_size = meta.size_bytes,
-                                declared_len,
-                                wire_len = inline.data.len(),
-                                "worker pipelined inline metadata mismatch or oversized"
-                            );
-                            continue;
-                        }
-                        let cas = Arc::clone(&state.cas);
-                        let expected_outputs = vec![meta.clone()];
-                        match tokio::task::spawn_blocking(move || {
-                            ingest_inline_outputs_blocking(cas, vec![inline], &expected_outputs)
-                        })
-                        .await
-                        {
-                            Ok(Ok((pins, mut verified_map))) => {
-                                let Some(data) = verified_map.remove(&meta.digest) else {
-                                    continue;
-                                };
-                                if data.len() as u64 != meta.size_bytes {
-                                    tracing::warn!(
-                                        %action_key,
-                                        %worker_id,
-                                        meta_digest = %meta.digest,
-                                        expected_size = meta.size_bytes,
-                                        actual_size = data.len(),
-                                        "worker pipelined inline metadata size mismatch"
-                                    );
-                                    continue;
-                                }
-                                if let Some(ref tid) = worker_owner_token {
-                                    state.record_worker_uploaded_digest(tid, &meta.digest);
-                                }
-                                if let Err(err) = record_visibility_blob_anyhow(
-                                    &state,
-                                    &caller_namespace,
-                                    &meta.digest,
-                                    data.len() as u64,
-                                ) {
-                                    tracing::warn!(%action_key, %worker_id, digest = %meta.digest, error = %err, "failed to persist pipelined inline metadata CAS visibility");
-                                    continue;
-                                }
-                                _pipelined_pins.extend(pins);
-                                state.enqueue_s3_spill(meta.digest.clone(), data.len() as u64);
-                                post_record_visibility_quota_check(
-                                    &state,
-                                    &caller_namespace,
-                                    vec![meta.digest.clone()],
-                                )
-                                .await;
-                                if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES {
-                                    let blob = encode_inline_blob(meta.digest.clone(), data);
-                                    if let Some(chunks) = hot_chunks_from_inline_blob(&blob) {
-                                        state.hot_cache.insert_with_level(
-                                            meta.digest.clone(),
-                                            chunks,
-                                            ZSTD_LEVEL_DEFAULT,
-                                        );
-                                    }
-                                    if !omit_this_inline {
-                                        out_inline.push(blob);
-                                    }
-                                }
-                            }
-                            Ok(Err(err)) => {
-                                tracing::warn!(%action_key, %worker_id, error = %err, "worker pipelined inline metadata ingest failed");
-                                continue;
-                            }
-                            Err(err) => {
-                                tracing::warn!(%action_key, %worker_id, error = %err, "worker pipelined inline metadata task failed");
-                                continue;
-                            }
-                        }
-                    } else {
-                        let worker_tids: Vec<&str> =
-                            worker_owner_token.as_deref().into_iter().collect();
-                        if !state.verify_worker_output_provenance(
-                            &worker_tids,
-                            &caller_namespace,
-                            &meta.digest,
-                        ) {
-                            tracing::warn!(%action_key, %worker_id, digest = %meta.digest, "worker pipelined metadata failed CAS provenance check");
-                            continue;
-                        }
-                        let actual_size = match state
-                            .pin_or_verify_blob_any_tier(&meta.digest, CAS_PIN_GRACE)
-                        {
-                            Ok((pin_opt, actual_size)) => {
-                                if let Some(pin) = pin_opt {
-                                    _pipelined_pins.push(pin);
-                                }
-                                actual_size
-                            }
-                            Err(err) => {
-                                tracing::warn!(%action_key, %worker_id, digest = %meta.digest, error = %err, "worker pipelined metadata missing from CAS");
-                                continue;
-                            }
-                        };
-                        if let Err(err) = record_visibility_blob_anyhow(
-                            &state,
-                            &caller_namespace,
-                            &meta.digest,
-                            actual_size,
-                        ) {
-                            tracing::warn!(%action_key, %worker_id, digest = %meta.digest, error = %err, "failed to persist pipelined metadata CAS visibility");
-                            continue;
-                        }
-                        post_record_visibility_quota_check(
-                            &state,
-                            &caller_namespace,
-                            vec![meta.digest.clone()],
-                        )
-                        .await;
-                        if !omit_this_inline
-                            && meta.size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64
-                        {
-                            let cached_inline = if state
-                                .cas
-                                .touch_if_present(&CasBlobKey::new(meta.digest.clone(), false))
-                            {
-                                state.hot_cache.get(&meta.digest).and_then(|chunks| {
-                                    inline_blob_from_hot_chunks(
-                                        &meta.digest,
-                                        meta.size_bytes,
-                                        &chunks,
-                                    )
-                                })
-                            } else {
-                                state.hot_cache.remove(&meta.digest);
-                                None
-                            };
-                            if let Some(blob) = cached_inline {
-                                out_inline.push(blob);
-                            } else {
-                                let cas = Arc::clone(&state.cas);
-                                let digest = meta.digest.clone();
-                                if let Ok(Ok(data)) = tokio::task::spawn_blocking(move || {
-                                    cas.read_bytes(&CasBlobKey::new(digest, false))
-                                })
-                                .await
-                                    && data.len() as u64 == meta.size_bytes
-                                    && data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
-                                {
-                                    let blob = encode_inline_blob(meta.digest.clone(), data);
-                                    if let Some(chunks) = hot_chunks_from_inline_blob(&blob) {
-                                        state.hot_cache.insert_with_level(
-                                            meta.digest.clone(),
-                                            chunks,
-                                            ZSTD_LEVEL_DEFAULT,
-                                        );
-                                    }
-                                    out_inline.push(blob);
-                                }
-                            }
-                        }
-                    }
-
-                    state.pin_digests_for_session_in(
+                    if !forward_pipelined_metadata(
+                        &state,
                         &caller_namespace,
-                        &req.session_id,
                         max_pin_bytes,
-                        [meta.digest.as_str()],
-                    );
-
-                    let inlined_digest = (!out_inline.is_empty()).then(|| meta.digest.clone());
-                    if !send_execute_event_with_blobs(
                         &tx,
-                        execute_event::Event::PipelinedMetadata(PipelinedMetadataEvent {
-                            metadata: Some(meta),
-                            json_artifact_line: pm.json_artifact_line,
-                        }),
-                        out_inline,
+                        &req,
+                        &action_key,
+                        &worker_id,
+                        worker_owner_token.as_deref(),
+                        pm,
+                        &mut pipelined_emitted,
+                        &mut pipelined_inlined_digests,
+                        &mut _pipelined_pins,
                     )
                     .await
                     {
                         state.cancel_job(&job_id, "client disconnected").await;
                         return;
                     }
-                    if let Some(digest) = inlined_digest {
-                        pipelined_inlined_digests.insert(digest);
-                    }
-                    pipelined_emitted = true;
                 }
                 Some(JobEvent::Completed {
                     mut result,
@@ -33474,5 +33488,287 @@ mod tests {
         assert!(confirm_resp.missing_digests.is_empty());
 
         srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn coordinator_pipelines_rmeta_with_embed_metadata_no() {
+        let coord = spawn_test_coordinator().await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let (w_tx, mut w_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-pipe-embed-no",
+            2,
+            4.0,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+
+        let mut req = sample_execute_request(Vec::new(), None);
+        req.normalized_args = vec![
+            "--crate-name".to_string(),
+            "pipe_no_embed".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "-Z".to_string(),
+            "embed-metadata=no".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "--json=artifacts".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
+        ];
+        let mut exec_stream = exec.execute(req).await.unwrap().into_inner();
+
+        let assign = recv_assign_job(&mut w_rx).await;
+        assert!(
+            !assign.disable_pipelining,
+            "-Z embed-metadata=no must keep disable_pipelining == false"
+        );
+
+        let rmeta_bytes = b"pipelined-rmeta-no-embed-bytes-".repeat(32);
+        let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
+        let json_line = b"{\"$message_type\":\"artifact\",\"artifact\":\"/__shardc__/emit/libpipe_no_embed.rmeta\",\"emit\":\"metadata\"}\n".to_vec();
+
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
+                JobPipelinedMetadata {
+                    job_id: assign.job_id.clone(),
+                    metadata: Some(OutputFile {
+                        rel_path: "libpipe_no_embed.rmeta".to_string(),
+                        digest: rmeta_digest.clone(),
+                        size_bytes: rmeta_bytes.len() as u64,
+                        is_executable: false,
+                    }),
+                    json_artifact_line: json_line.clone(),
+                    inline_blob: Some(encode_inline_blob(
+                        rmeta_digest.clone(),
+                        rmeta_bytes.clone(),
+                    )),
+                },
+            )),
+        })
+        .await
+        .unwrap();
+
+        let mut got_pipelined = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), exec_stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            match ev.event {
+                Some(execute_event::Event::AcceptedJobId(_)) => continue,
+                Some(execute_event::Event::PipelinedMetadata(pm)) => {
+                    got_pipelined = Some((pm, ev.inline_blobs));
+                    break;
+                }
+                other => panic!("expected PipelinedMetadata before Completed, got {other:?}"),
+            }
+        }
+        let (pm, pm_blobs) = got_pipelined.expect("expected PipelinedMetadata event");
+        assert_eq!(pm.metadata.unwrap().digest, rmeta_digest);
+        assert_eq!(pm_blobs.len(), 1);
+
+        let rlib_bytes = b"final-rlib-no-embed-bytes".to_vec();
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: assign.job_id,
+                result: Some(ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: json_line,
+                    outputs: vec![
+                        OutputFile {
+                            rel_path: "libpipe_no_embed.rmeta".to_string(),
+                            digest: rmeta_digest.clone(),
+                            size_bytes: rmeta_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                        OutputFile {
+                            rel_path: "libpipe_no_embed.rlib".to_string(),
+                            digest: rlib_digest.clone(),
+                            size_bytes: rlib_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                    ],
+                    linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
+                    embeds_canonical_src_path: false,
+                    embeds_canonical_out_path: false,
+                }),
+                duration_ms: 5,
+                inline_outputs: vec![encode_inline_blob(rlib_digest.clone(), rlib_bytes)],
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+            })),
+        })
+        .await
+        .unwrap();
+
+        let mut completed_ev = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), exec_stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            if matches!(ev.event, Some(execute_event::Event::Completed(_))) {
+                completed_ev = Some(ev);
+                break;
+            }
+        }
+        let completed_ev = completed_ev.expect("expected Completed event");
+        assert!(
+            !completed_ev
+                .inline_blobs
+                .iter()
+                .any(|b| b.digest == rmeta_digest),
+            "already-pipelined .rmeta must not be re-inlined on Completed"
+        );
+        assert_eq!(completed_ev.inline_blobs.len(), 1);
+        assert_eq!(completed_ev.inline_blobs[0].digest, rlib_digest);
+    }
+
+    #[tokio::test]
+    async fn coordinator_bitcode_shard0_disables_pipelining_even_with_embed_metadata_no() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.enable_bitcode_sharding = true;
+            cfg.coordinator.cgu_shard_min_duration_ms = 0;
+        })
+        .await;
+        let mut client = exec_client(coord.channel.clone());
+
+        let commit = "4d91de4e48198da2e33413efdcd9cd2cc0c46688".to_string();
+        let llvm_ver = "21.1".to_string();
+        let x86_tc = ToolchainInfo {
+            rustc_release: "1.99.0".to_string(),
+            commit_hash: commit.clone(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: llvm_ver.clone(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["x86_64".to_string()],
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
+            clippy_supported: false,
+            rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
+        };
+        let arm_tc = ToolchainInfo {
+            rustc_release: "1.99.0".to_string(),
+            commit_hash: commit.clone(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "aarch64-unknown-linux-gnu".to_string(),
+            llvm_version: llvm_ver.clone(),
+            target_triples: vec!["aarch64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["aarch64".to_string(), "x86_64".to_string()],
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+            supports_darwin_lld_linking: false,
+            supports_msvc_lld_linking: false,
+            clippy_supported: false,
+            rustdoc_supported: false,
+            supports_bundled_rust_lld: false,
+            supports_dtlto_leader: false,
+        };
+
+        let (x86_tx, mut x86_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-x86-bc-no-pipe",
+            2,
+            5.0,
+            false,
+            vec![x86_tc],
+            Some(GlibcVersion {
+                major: 2,
+                minor: 39,
+            }),
+        )
+        .await;
+        let (_arm_tx, _arm_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-arm-bc-no-pipe",
+            4,
+            20.0,
+            false,
+            vec![arm_tc],
+            None,
+        )
+        .await;
+
+        let mut req = sample_execute_request(vec![], None);
+        req.rustc_release = "1.99.0".to_string();
+        req.rustc_commit_hash = commit;
+        req.llvm_version = llvm_ver;
+        req.allow_cgu_sharding = true;
+        req.estimated_duration_ms = 5000;
+        req.normalized_args = vec![
+            "--crate-name".to_string(),
+            "bc_no_pipe".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "-C".to_string(),
+            "opt-level=2".to_string(),
+            "-Z".to_string(),
+            "embed-metadata=no".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "--json=artifacts".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
+        ];
+
+        let mut stream = client.execute(req).await.unwrap().into_inner();
+        let assign = recv_assign_job(&mut x86_rx).await;
+        assert!(assign.bitcode_shard_spec.is_some());
+        assert!(
+            assign.disable_pipelining,
+            "bitcode shard0 must receive disable_pipelining == true even with -Z embed-metadata=no"
+        );
+
+        let rlib_bytes = b"bitcode-shard0-final-rlib".to_vec();
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+        x86_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: assign.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "libbc_no_pipe.rlib".to_string(),
+                            digest: rlib_digest.clone(),
+                            size_bytes: rlib_bytes.len() as u64,
+                            is_executable: false,
+                        }],
+                        linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
+                        embeds_canonical_src_path: false,
+                        embeds_canonical_out_path: false,
+                    }),
+                    inline_outputs: vec![encode_inline_blob(rlib_digest, rlib_bytes)],
+                    duration_ms: 15,
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                })),
+            })
+            .await
+            .unwrap();
+
+        match recv_terminal_event(&mut stream).await {
+            execute_event::Event::Completed(res) => assert_eq!(res.exit_code, 0),
+            other => panic!("expected Completed, got {other:?}"),
+        }
     }
 }
