@@ -29,6 +29,7 @@ pub struct BwrapMountSpec<'a> {
     pub bc_lld_sock_host_path: Option<&'a Path>,
     pub lld_boost_sock_host_path: Option<&'a Path>,
     pub dtlto_host_dir: Option<&'a Path>,
+    pub dtlto_read_only: bool,
     pub dtlto_sock_host_path: Option<&'a Path>,
     pub mount_emit_dir: bool,
     pub doctest_capture_host_exe: Option<&'a Path>,
@@ -1707,7 +1708,11 @@ mod imp {
             args.push(OsString::from(format!("{CANONICAL_PREFIX}/lld_boost.sock")));
         }
         if let Some(dir) = spec.dtlto_host_dir {
-            args.push(OsString::from("--bind"));
+            args.push(OsString::from(if spec.dtlto_read_only {
+                "--ro-bind"
+            } else {
+                "--bind"
+            }));
             args.push(dir.as_os_str().to_os_string());
             args.push(OsString::from(crate::dtlto_validate::DTLTO_CANONICAL_DIR));
         }
@@ -2932,6 +2937,7 @@ exit 0
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
                 dtlto_host_dir: None,
+                dtlto_read_only: false,
                 dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
@@ -3221,6 +3227,7 @@ fn main() {
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
                 dtlto_host_dir: None,
+                dtlto_read_only: false,
                 dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
@@ -3551,6 +3558,7 @@ fn main() {{
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
                 dtlto_host_dir: None,
+                dtlto_read_only: false,
                 dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
@@ -3613,6 +3621,7 @@ fn main() {{
             bc_lld_sock_host_path: None,
             lld_boost_sock_host_path: None,
             dtlto_host_dir: None,
+            dtlto_read_only: false,
             dtlto_sock_host_path: None,
             mount_emit_dir: true,
             doctest_capture_host_exe: None,
@@ -3708,6 +3717,7 @@ fn main() {{
             bc_lld_sock_host_path: None,
             lld_boost_sock_host_path: None,
             dtlto_host_dir: None,
+            dtlto_read_only: false,
             dtlto_sock_host_path: None,
             mount_emit_dir: true,
             doctest_capture_host_exe: None,
@@ -3802,6 +3812,7 @@ fn main() {{
             bc_lld_sock_host_path: None,
             lld_boost_sock_host_path: None,
             dtlto_host_dir: None,
+            dtlto_read_only: false,
             dtlto_sock_host_path: None,
             mount_emit_dir: true,
             doctest_capture_host_exe: None,
@@ -3875,6 +3886,7 @@ fn main() {{
             bc_lld_sock_host_path: None,
             lld_boost_sock_host_path: None,
             dtlto_host_dir: None,
+            dtlto_read_only: false,
             dtlto_sock_host_path: None,
             mount_emit_dir: false,
             doctest_capture_host_exe: Some(&cap_exe),
@@ -4101,6 +4113,7 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
                 dtlto_host_dir: None,
+                dtlto_read_only: false,
                 dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
@@ -4185,6 +4198,7 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
                 dtlto_host_dir: None,
+                dtlto_read_only: false,
                 dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
@@ -4360,6 +4374,7 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
                 dtlto_host_dir: None,
+                dtlto_read_only: false,
                 dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
@@ -4517,6 +4532,7 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 bc_lld_sock_host_path: None,
                 lld_boost_sock_host_path: None,
                 dtlto_host_dir: None,
+                dtlto_read_only: false,
                 dtlto_sock_host_path: None,
                 mount_emit_dir: true,
                 doctest_capture_host_exe: None,
@@ -4868,6 +4884,7 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
             bc_lld_sock_host_path: None,
             lld_boost_sock_host_path: None,
             dtlto_host_dir: Some(&dtlto_dir),
+            dtlto_read_only: false,
             dtlto_sock_host_path: Some(&dtlto_sock),
             mount_emit_dir: true,
             doctest_capture_host_exe: None,
@@ -4914,5 +4931,126 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 .any(|w| w == ["--ro-bind", canon_driver_str.as_str(), "/__shardc__/bin/shardc-lld-driver"]),
             "expected --ro-bind <exe> /__shardc__/bin/shardc-lld-driver in {argv:?}"
         );
+
+        let ro_spec = BwrapMountSpec {
+            dtlto_read_only: true,
+            ..spec
+        };
+        let (ro_cmd, _, _) = build_bwrap_rustc_command(&ro_spec).unwrap();
+        let ro_argv: Vec<String> = ro_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            ro_argv
+                .windows(3)
+                .any(|w| w == ["--ro-bind", dtlto_dir_str.as_str(), "/__shardc__/dtlto"]),
+            "expected --ro-bind <dir> /__shardc__/dtlto in {ro_argv:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bwrap_dtlto_read_only_blocks_write_and_chmod_on_hardlinked_cache_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bwrap_bin = probe_bwrap_sandbox(None)
+            .expect("probe_bwrap_sandbox(None) must succeed on Linux with bwrap installed");
+
+        let dir = TempDir::new().unwrap();
+        let fake_tc = dir.path().join("fake-tc");
+        let rustc_sysroot = fake_tc.join("sysroot");
+        let rustc_bin_dir = fake_tc.join("bin");
+        let rustc_bin = rustc_bin_dir.join("rustc");
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&rustc_bin_dir).unwrap();
+        std::fs::write(
+            &rustc_bin,
+            r#"#!/bin/sh
+set -eu
+content=$(cat /__shardc__/dtlto/cached.bc)
+[ "$content" = "cached-bitcode-payload" ]
+if printf 'tamper' > /__shardc__/dtlto/new.bc 2>/dev/null; then
+  echo "write to ro dtlto dir unexpectedly succeeded" >&2
+  exit 10
+fi
+if chmod 0644 /__shardc__/dtlto/cached.bc 2>/dev/null; then
+  echo "chmod on ro dtlto file unexpectedly succeeded" >&2
+  exit 11
+fi
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&rustc_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let job_dir = dir.path().join("job");
+        for sub in ["src", "out", "emit", "tmp", "dtlto"] {
+            std::fs::create_dir_all(job_dir.join(sub)).unwrap();
+        }
+        let ctl_dir = dir.path().join("ctl");
+        std::fs::create_dir_all(&ctl_dir).unwrap();
+
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let cache_file = cache_dir.join("cached.bc");
+        std::fs::write(&cache_file, b"cached-bitcode-payload").unwrap();
+        std::fs::set_permissions(&cache_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let dtlto_dir = job_dir.join("dtlto");
+        let staged_file = dtlto_dir.join("cached.bc");
+        std::fs::hard_link(&cache_file, &staged_file).unwrap();
+
+        let dtlto_sock = dir.path().join("dtlto.sock");
+        std::fs::write(&dtlto_sock, b"").unwrap();
+
+        let args: Vec<String> = Vec::new();
+        let env: Vec<(String, String)> = Vec::new();
+        let spec = BwrapMountSpec {
+            bwrap_bin: &bwrap_bin,
+            job_dir: &job_dir,
+            ctl_dir: &ctl_dir,
+            rustc_bin: &rustc_bin,
+            rustc_sysroot: &rustc_sysroot,
+            lld_driver_host_exe: None,
+            lld_bin_host: None,
+            dsymutil_bin_host: None,
+            bc_objs_host_dir: None,
+            bc_lld_sock_host_path: None,
+            lld_boost_sock_host_path: None,
+            dtlto_host_dir: Some(&dtlto_dir),
+            dtlto_read_only: true,
+            dtlto_sock_host_path: Some(&dtlto_sock),
+            mount_emit_dir: true,
+            doctest_capture_host_exe: None,
+            doctest_capture_host_dir: None,
+            cargo_locate_host_exe: None,
+            env_vars: &env,
+            jobserver_fifo_in_sandbox: None,
+            in_sandbox_cwd: "/__shardc__/src",
+            in_sandbox_args: &args,
+            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            real_manifest_dir_mount: None,
+            real_out_dir_mount: None,
+            real_ws_manifest_root: None,
+            canonical_ws_rel_dir: None,
+            cpu_slots: 1,
+            min_memory_bytes: 0,
+            cgroup_cpu: &CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        };
+        let (mut cmd, _cg, _sec) = build_bwrap_rustc_command(&spec).unwrap();
+        let out = cmd.output().await.unwrap();
+        assert!(
+            out.status.success(),
+            "ro-bind dtlto bwrap check failed (status={:?}): stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let cache_mode = std::fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(cache_mode, 0o444, "host cache inode mode must stay 0o444");
+        assert_eq!(std::fs::read(&cache_file).unwrap(), b"cached-bitcode-payload");
+        assert!(!dtlto_dir.join("new.bc").exists());
     }
 }

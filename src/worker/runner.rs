@@ -9624,6 +9624,23 @@ async fn run_assigned_job(
     } else {
         None
     };
+    let linux_ns_input_rlib_digests: HashMap<String, String> =
+        if kvm_ctx.is_none() && link_mode == LinkMode::ClientVirtualSysroot {
+        req.input_manifest
+            .iter()
+            .filter(|f| {
+                f.kind == InputKind::Regular as i32 && f.canonical_path.ends_with(".rlib")
+            })
+            .map(|f| {
+                (
+                    format!("{CANONICAL_PREFIX}/{}", f.canonical_path),
+                    f.digest.clone(),
+                )
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
     let (sandbox, kvm_input_pins, input_manifest) = if kvm_ctx.is_some() {
         let (reg_pins, _tree_pins) = input_pins;
         (None, reg_pins, req.input_manifest)
@@ -10034,6 +10051,8 @@ async fn run_assigned_job(
                 local_clang_bin,
                 work_dir: sandbox_mgr.work_dir.clone(),
                 transparent_dtlto: is_transparent_dtlto && !requires_bundled_rust_lld,
+                rlib_unpack_cache: Some(Arc::clone(&sandbox_mgr.rlib_unpack_cache)),
+                input_rlib_digests: Arc::new(linux_ns_input_rlib_digests),
             }),
         )
     } else {

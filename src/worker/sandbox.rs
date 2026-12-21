@@ -20,6 +20,7 @@ use crate::worker::tree_cache::{TreePinGuard, WorkerTreeCache};
 pub struct SandboxManager {
     pub cas: Arc<CasStore>,
     pub tree_cache: Arc<WorkerTreeCache>,
+    pub rlib_unpack_cache: Arc<crate::worker::rlib_unpack::RlibUnpackCache>,
     pub cas_dir: PathBuf,
     pub work_dir: PathBuf,
     pub copy_mode: bool,
@@ -114,6 +115,17 @@ impl SandboxManager {
         let tree_cache = WorkerTreeCache::open(&cas_dir, cas_max_bytes).with_context(|| {
             format!("failed to open worker tree cache at {}", cas_dir.display())
         })?;
+        let rlib_cache_max = (cas_max_bytes / 4)
+            .min(crate::worker::rlib_unpack::DEFAULT_RLIB_UNPACK_CACHE_MAX_BYTES)
+            .max(cas_max_bytes.min(256 * 1024 * 1024));
+        let rlib_unpack_cache =
+            crate::worker::rlib_unpack::RlibUnpackCache::open(&cas_dir, rlib_cache_max)
+                .with_context(|| {
+                    format!(
+                        "failed to open worker rlib unpack cache at {}",
+                        cas_dir.display()
+                    )
+                })?;
 
         // Clean stale entries in work_dir left by prior crashes.
         for entry in fs::read_dir(&work_dir)
@@ -168,6 +180,7 @@ impl SandboxManager {
         Ok(Self {
             cas,
             tree_cache,
+            rlib_unpack_cache,
             cas_dir,
             work_dir,
             copy_mode,

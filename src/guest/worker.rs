@@ -2216,6 +2216,8 @@ async fn execute_rustc_job(
             local_clang_bin,
             work_dir: state.sandbox_mgr.work_dir.clone(),
             transparent_dtlto: thinlto_mode == ThinLtoMode::TransparentDtlto,
+            rlib_unpack_cache: None,
+            input_rlib_digests: Arc::new(HashMap::new()),
         })
     } else {
         None
