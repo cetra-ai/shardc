@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -35,6 +35,9 @@ const GIANT_BITCODE_SPLIT_TIMEOUT_SECS: u64 = 240;
 const MAX_CONCURRENT_GIANT_SPLITS: usize = 4;
 const MAX_PARALLEL_STAGE_RLIB_WORKERS: usize = 8;
 const SINGLEFLIGHT_WAIT_POLL_MS: u64 = 50;
+pub const PROACTIVE_RLIB_PREWARM_MIN_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
+const PROACTIVE_PREWARM_MAX_WORKERS: usize = 2;
+const PROACTIVE_PREWARM_MAX_QUEUE: usize = 32;
 pub const INTERNAL_UNIQUIFY_BC_SUBCOMMAND: &str = "__internal-uniquify-bc";
 
 /// Selects the `llvm-split` partition count for an eligible giant bitcode member:
@@ -3179,6 +3182,202 @@ impl RlibUnpackCache {
             },
             false,
         ))
+    }
+
+    pub(crate) fn contains_key(&self, key: &RlibUnpackCacheKey) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .contains_key(key)
+    }
+
+    pub(crate) fn is_in_flight(&self, key: &RlibUnpackCacheKey) -> bool {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(key)
+    }
+}
+
+#[derive(Debug)]
+pub struct ProactiveRlibUnpackJob {
+    pub rlib_path: PathBuf,
+    pub key: RlibUnpackCacheKey,
+    pub max_rlib_extract_bytes: u64,
+    pub split_tools: Option<crate::worker::clang::LlvmSplitTools>,
+    /// Keeps the source `.rlib` pinned in `CasStore` until unpack finishes or is cancelled.
+    pub _cas_pin: crate::cas::PinGuard,
+}
+
+#[derive(Debug)]
+struct ProactiveQueueState {
+    queue: VecDeque<ProactiveRlibUnpackJob>,
+    queued_keys: HashSet<RlibUnpackCacheKey>,
+    closed: bool,
+}
+
+#[derive(Debug)]
+struct ProactivePrewarmerState {
+    queue: Mutex<ProactiveQueueState>,
+    cvar: std::sync::Condvar,
+}
+
+#[derive(Debug)]
+pub struct ProactiveRlibPrewarmer {
+    cache: Arc<RlibUnpackCache>,
+    state: Arc<ProactivePrewarmerState>,
+    cancel: Arc<AtomicBool>,
+    max_workers: usize,
+    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+impl ProactiveRlibPrewarmer {
+    pub fn new(cache: Arc<RlibUnpackCache>) -> Arc<Self> {
+        Self::new_with_workers_inner(cache, PROACTIVE_PREWARM_MAX_WORKERS)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_workers(cache: Arc<RlibUnpackCache>, max_workers: usize) -> Arc<Self> {
+        Self::new_with_workers_inner(cache, max_workers)
+    }
+
+    fn new_with_workers_inner(cache: Arc<RlibUnpackCache>, max_workers: usize) -> Arc<Self> {
+        Arc::new(Self {
+            cache,
+            state: Arc::new(ProactivePrewarmerState {
+                queue: Mutex::new(ProactiveQueueState {
+                    queue: VecDeque::new(),
+                    queued_keys: HashSet::new(),
+                    closed: false,
+                }),
+                cvar: std::sync::Condvar::new(),
+            }),
+            cancel: Arc::new(AtomicBool::new(false)),
+            max_workers,
+            workers: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn ensure_workers_spawned(&self) {
+        let mut handles = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        if !handles.is_empty() || self.max_workers == 0 || self.cancel.load(Ordering::Acquire) {
+            return;
+        }
+        for worker_idx in 0..self.max_workers {
+            let cache = Arc::clone(&self.cache);
+            let state = Arc::clone(&self.state);
+            let cancel = Arc::clone(&self.cancel);
+            let name = format!("shardc-rlib-prewarm-{worker_idx}");
+            match std::thread::Builder::new().name(name).spawn(move || {
+                loop {
+                    let job = {
+                        let mut q = state.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.queue.is_empty() && !q.closed && !cancel.load(Ordering::Acquire) {
+                            q = state.cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if q.closed || cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Some(job) = q.queue.pop_front() else {
+                            continue;
+                        };
+                        q.queued_keys.remove(&job.key);
+                        job
+                    };
+                    let started = Instant::now();
+                    let res = cache.get_or_unpack_and_pin_with_split(
+                        &job.rlib_path,
+                        &job.key,
+                        job.max_rlib_extract_bytes,
+                        job.split_tools.as_ref(),
+                        &cancel,
+                    );
+                    let elapsed_ms = started.elapsed().as_millis();
+                    match res {
+                        Ok((_dir, _manifest, pin, cache_hit)) => {
+                            tracing::debug!(
+                                rlib_digest = %job.key.rlib_digest,
+                                cache_hit,
+                                elapsed_ms,
+                                "proactive rlib pre-unpack completed"
+                            );
+                            drop(pin);
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                rlib_digest = %job.key.rlib_digest,
+                                elapsed_ms,
+                                error = %err,
+                                "proactive rlib pre-unpack skipped or failed"
+                            );
+                        }
+                    }
+                    drop(job._cas_pin);
+                }
+            }) {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    tracing::warn!(
+                        worker_idx,
+                        error = %err,
+                        "failed spawning proactive rlib prewarm worker"
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn try_enqueue(&self, job: ProactiveRlibUnpackJob) -> bool {
+        if self.cancel.load(Ordering::Acquire)
+            || self.cache.contains_key(&job.key)
+            || self.cache.is_in_flight(&job.key)
+        {
+            return false;
+        }
+        let enqueued = {
+            let mut q = self.state.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if q.closed
+                || q.queue.len() >= PROACTIVE_PREWARM_MAX_QUEUE
+                || q.queued_keys.contains(&job.key)
+            {
+                false
+            } else {
+                q.queued_keys.insert(job.key.clone());
+                q.queue.push_back(job);
+                self.state.cvar.notify_one();
+                true
+            }
+        };
+        if !enqueued {
+            return false;
+        }
+        self.ensure_workers_spawned();
+        true
+    }
+
+    pub fn shutdown(&self) {
+        self.cancel.store(true, Ordering::Release);
+        let drained = {
+            let mut q = self.state.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.closed = true;
+            q.queued_keys.clear();
+            let drained = std::mem::take(&mut q.queue);
+            self.state.cvar.notify_all();
+            drained
+        };
+        drop(drained);
+        let handles =
+            std::mem::take(&mut *self.workers.lock().unwrap_or_else(|e| e.into_inner()));
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ProactiveRlibPrewarmer {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -6361,5 +6560,388 @@ cat "$in" > "$out"
             matches!(&err2, UnpackRlibsError::Fallback(msg) if msg.contains("unbalanced --pop-state")),
             "expected unbalanced --pop-state error, got: {err2}"
         );
+    }
+
+    #[test]
+    fn proactive_prewarmer_unpacks_pinned_rlib_and_deduplicates_queue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas_dir = tmp.path().join("cas");
+        let cas = CasStore::open(
+            cas_dir.clone(),
+            crate::cas::CasKeyMode::DigestOnly,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let cache = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+
+        let bc = make_bitcode(b"proactive-prewarm-cgu");
+        let mut rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut rlib, "prewarm.rcgu.o/", &bc);
+
+        // 1. Verify queue deduplication deterministically using 0 workers.
+        let (digest, pin_a) = cas
+            .put_bytes_and_pin(None, false, &rlib, Duration::ZERO)
+            .unwrap();
+        let (_digest_dup, pin_b) = cas
+            .put_bytes_and_pin(Some(&digest), false, &rlib, Duration::ZERO)
+            .unwrap();
+        let rlib_cas_path = pin_a.path().unwrap();
+        let key = RlibUnpackCacheKey {
+            rlib_digest: digest.clone(),
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 0,
+            split_uniquified: false,
+        };
+
+        let dedup_prewarmer = ProactiveRlibPrewarmer::new_with_workers(Arc::clone(&cache), 0);
+        assert!(dedup_prewarmer.try_enqueue(ProactiveRlibUnpackJob {
+            rlib_path: rlib_cas_path.clone(),
+            key: key.clone(),
+            max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            split_tools: None,
+            _cas_pin: pin_a,
+        }));
+        assert!(
+            !dedup_prewarmer.try_enqueue(ProactiveRlibUnpackJob {
+                rlib_path: rlib_cas_path.clone(),
+                key: key.clone(),
+                max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                split_tools: None,
+                _cas_pin: pin_b,
+            }),
+            "duplicate key already in queue must be rejected"
+        );
+        dedup_prewarmer.shutdown();
+        assert!(!cas.is_pinned(&digest));
+
+        // 2. Verify lazy-spawned pool unpacks into cache, releases CAS pin, and skips cached keys.
+        let prewarmer = ProactiveRlibPrewarmer::new(Arc::clone(&cache));
+        assert!(
+            prewarmer.workers.lock().unwrap().is_empty(),
+            "ProactiveRlibPrewarmer::new must spawn zero idle threads"
+        );
+
+        let (_d2, pin_worker) = cas
+            .put_bytes_and_pin(Some(&digest), false, &rlib, Duration::ZERO)
+            .unwrap();
+        assert!(cas.is_pinned(&digest));
+        assert!(prewarmer.try_enqueue(ProactiveRlibUnpackJob {
+            rlib_path: rlib_cas_path.clone(),
+            key: key.clone(),
+            max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            split_tools: None,
+            _cas_pin: pin_worker,
+        }));
+        assert_eq!(prewarmer.workers.lock().unwrap().len(), PROACTIVE_PREWARM_MAX_WORKERS);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (!cache.contains_key(&key) || cas.is_pinned(&digest)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cache.contains_key(&key), "prewarmer must unpack rlib into cache");
+        assert!(
+            !cas.is_pinned(&digest),
+            "prewarmer must drop _cas_pin immediately after unpacking"
+        );
+
+        let cancel = AtomicBool::new(false);
+        let (_dir, manifest, cache_pin, hit) = cache
+            .get_or_unpack_and_pin(&rlib_cas_path, &key, DEFAULT_MAX_DTLTO_STAGED_BYTES, &cancel)
+            .unwrap();
+        assert!(hit, "prewarmed entry must be a cache hit");
+        assert_eq!(manifest.members.len(), 1);
+        drop(cache_pin);
+
+        // Subsequent enqueue for already-cached key is fast-path skipped and drops its CAS pin.
+        let (_d3, pin_skip) = cas
+            .put_bytes_and_pin(Some(&digest), false, &rlib, Duration::ZERO)
+            .unwrap();
+        assert!(!prewarmer.try_enqueue(ProactiveRlibUnpackJob {
+            rlib_path: rlib_cas_path,
+            key,
+            max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            split_tools: None,
+            _cas_pin: pin_skip,
+        }));
+        assert!(!cas.is_pinned(&digest));
+        prewarmer.shutdown();
+    }
+
+    #[test]
+    fn proactive_prewarmer_bounds_queue_and_shuts_down_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas_dir = tmp.path().join("cas");
+        let cas = CasStore::open(
+            cas_dir.clone(),
+            crate::cas::CasKeyMode::DigestOnly,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let cache = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+
+        let prewarmer = ProactiveRlibPrewarmer::new_with_workers(Arc::clone(&cache), 0);
+        let mut accepted_digests = Vec::with_capacity(PROACTIVE_PREWARM_MAX_QUEUE);
+        for idx in 0..PROACTIVE_PREWARM_MAX_QUEUE {
+            let bc = make_bitcode(format!("bounded-queue-cgu-{idx}").as_bytes());
+            let mut rlib = b"!<arch>\n".to_vec();
+            push_ar_member(&mut rlib, "q.rcgu.o/", &bc);
+            let (digest, pin) = cas
+                .put_bytes_and_pin(None, false, &rlib, Duration::ZERO)
+                .unwrap();
+            let path = pin.path().unwrap();
+            assert!(
+                prewarmer.try_enqueue(ProactiveRlibUnpackJob {
+                    rlib_path: path,
+                    key: RlibUnpackCacheKey {
+                        rlib_digest: digest.clone(),
+                        extract_embedded_llvmbc: false,
+                        split_llvm_major: 0,
+                        split_uniquified: false,
+                    },
+                    max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                    split_tools: None,
+                    _cas_pin: pin,
+                }),
+                "job {idx} within queue capacity must be accepted"
+            );
+            assert!(cas.is_pinned(&digest));
+            accepted_digests.push(digest);
+        }
+        assert!(prewarmer.workers.lock().unwrap().is_empty());
+
+        // 33rd distinct job must be rejected and its CAS pin dropped immediately.
+        let bc_extra = make_bitcode(b"bounded-queue-overflow-33");
+        let mut rlib_extra = b"!<arch>\n".to_vec();
+        push_ar_member(&mut rlib_extra, "q33.rcgu.o/", &bc_extra);
+        let (digest_extra, pin_extra) = cas
+            .put_bytes_and_pin(None, false, &rlib_extra, Duration::ZERO)
+            .unwrap();
+        let path_extra = pin_extra.path().unwrap();
+        assert!(
+            !prewarmer.try_enqueue(ProactiveRlibUnpackJob {
+                rlib_path: path_extra.clone(),
+                key: RlibUnpackCacheKey {
+                    rlib_digest: digest_extra.clone(),
+                    extract_embedded_llvmbc: false,
+                    split_llvm_major: 0,
+                    split_uniquified: false,
+                },
+                max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                split_tools: None,
+                _cas_pin: pin_extra,
+            }),
+            "33rd job exceeding PROACTIVE_PREWARM_MAX_QUEUE must be rejected"
+        );
+        assert!(!cas.is_pinned(&digest_extra));
+
+        // Shutdown clears pending queue, drops all queued CAS pins, and rejects future enqueues.
+        prewarmer.shutdown();
+        {
+            let q = prewarmer.state.queue.lock().unwrap();
+            assert!(q.closed);
+            assert!(q.queue.is_empty());
+            assert!(q.queued_keys.is_empty());
+        }
+        for digest in &accepted_digests {
+            assert!(
+                !cas.is_pinned(digest),
+                "shutdown must drop queued CAS pin for {digest}"
+            );
+        }
+        let (_d, pin_after_close) = cas
+            .put_bytes_and_pin(Some(&digest_extra), false, &rlib_extra, Duration::ZERO)
+            .unwrap();
+        assert!(!prewarmer.try_enqueue(ProactiveRlibUnpackJob {
+            rlib_path: path_extra.clone(),
+            key: RlibUnpackCacheKey {
+                rlib_digest: digest_extra.clone(),
+                extract_embedded_llvmbc: false,
+                split_llvm_major: 0,
+                split_uniquified: false,
+            },
+            max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            split_tools: None,
+            _cas_pin: pin_after_close,
+        }));
+        assert!(!cas.is_pinned(&digest_extra));
+
+        // Also verify 2-worker pool spawns lazily on first enqueue and joins cleanly on shutdown.
+        let pool = ProactiveRlibPrewarmer::new_with_workers(Arc::clone(&cache), 2);
+        assert!(pool.workers.lock().unwrap().is_empty());
+        let (_d, pin_live) = cas
+            .put_bytes_and_pin(Some(&digest_extra), false, &rlib_extra, Duration::ZERO)
+            .unwrap();
+        assert!(pool.try_enqueue(ProactiveRlibUnpackJob {
+            rlib_path: path_extra,
+            key: RlibUnpackCacheKey {
+                rlib_digest: digest_extra,
+                extract_embedded_llvmbc: false,
+                split_llvm_major: 0,
+                split_uniquified: false,
+            },
+            max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            split_tools: None,
+            _cas_pin: pin_live,
+        }));
+        assert_eq!(pool.workers.lock().unwrap().len(), 2);
+        pool.shutdown();
+        assert!(pool.workers.lock().unwrap().is_empty());
+        pool.shutdown();
+    }
+
+    #[test]
+    fn proactive_prewarmer_singleflight_coalesces_with_foreground_stage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas_dir = tmp.path().join("cas");
+        let cas = CasStore::open(
+            cas_dir.clone(),
+            crate::cas::CasKeyMode::DigestOnly,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let cache = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+        let roots = make_test_roots(tmp.path());
+        let prewarmer = ProactiveRlibPrewarmer::new(Arc::clone(&cache));
+
+        // 1. When foreground holds the single-flight slot, try_enqueue sees is_in_flight() and skips.
+        let bc1 = make_bitcode(b"singleflight-fg-first-cgu");
+        let mut rlib1 = b"!<arch>\n".to_vec();
+        push_ar_member(&mut rlib1, "fg.rcgu.o/", &bc1);
+        let (digest1, pin1) = cas
+            .put_bytes_and_pin(None, false, &rlib1, Duration::ZERO)
+            .unwrap();
+        let cas_path1 = pin1.path().unwrap();
+        fs::write(roots.job_dir.join("deps/libfg_first-1111.rlib"), &rlib1).unwrap();
+        let key1 = RlibUnpackCacheKey {
+            rlib_digest: digest1.clone(),
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 0,
+            split_uniquified: false,
+        };
+
+        let leader_cancel = AtomicBool::new(false);
+        let leader_guard = cache
+            .acquire_in_flight_or_wait(&key1, &leader_cancel)
+            .unwrap()
+            .expect("leader must acquire in-flight slot");
+        assert!(
+            !prewarmer.try_enqueue(ProactiveRlibUnpackJob {
+                rlib_path: cas_path1,
+                key: key1.clone(),
+                max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                split_tools: None,
+                _cas_pin: pin1,
+            }),
+            "in-flight key must be skipped by try_enqueue"
+        );
+        assert!(!cas.is_pinned(&digest1));
+
+        let cache_fg = Arc::clone(&cache);
+        let roots_fg = roots.clone();
+        let dtlto_dir1 = tmp.path().join("dtlto_fg1");
+        let digests1 = HashMap::from([(
+            format!("{CANONICAL_PREFIX}/deps/libfg_first-1111.rlib"),
+            digest1,
+        )]);
+        let args1 = vec![format!("{CANONICAL_PREFIX}/deps/libfg_first-1111.rlib")];
+        let fg_handle = std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            stage_dtlto_inputs_with_cache(
+                &args1,
+                &format!("{CANONICAL_PREFIX}/emit"),
+                &dtlto_dir1,
+                "/__shardc__/dtlto",
+                DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                false,
+                &roots_fg,
+                &digests1,
+                &cache_fg,
+                &cancel,
+                None,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        drop(leader_guard);
+        let fg_out1 = fg_handle.join().unwrap().unwrap();
+        assert_eq!(fg_out1.cache_misses, 1);
+        assert_eq!(fg_out1.cache_hits, 0);
+        let d_bc1 = blake3::hash(&bc1).to_hex().to_string();
+        assert_eq!(
+            fg_out1.outcome.rewritten_args,
+            vec![
+                "--start-lib".to_string(),
+                format!("/__shardc__/dtlto/{d_bc1}.bc"),
+                "--end-lib".to_string(),
+            ]
+        );
+
+        // 2. Concurrent prewarm + foreground stage coalesce via single-flight with exact output.
+        let bc2 = make_bitcode(b"singleflight-bg-fg-coalesce-cgu");
+        let mut rlib2 = b"!<arch>\n".to_vec();
+        push_ar_member(&mut rlib2, "bgfg.rcgu.o/", &bc2);
+        let (digest2, pin2) = cas
+            .put_bytes_and_pin(None, false, &rlib2, Duration::ZERO)
+            .unwrap();
+        let cas_path2 = pin2.path().unwrap();
+        fs::write(roots.job_dir.join("deps/libbg_fg-2222.rlib"), &rlib2).unwrap();
+        let key2 = RlibUnpackCacheKey {
+            rlib_digest: digest2.clone(),
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 0,
+            split_uniquified: false,
+        };
+
+        assert!(prewarmer.try_enqueue(ProactiveRlibUnpackJob {
+            rlib_path: cas_path2,
+            key: key2.clone(),
+            max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            split_tools: None,
+            _cas_pin: pin2,
+        }));
+
+        let cancel2 = AtomicBool::new(false);
+        let digests2 = HashMap::from([(
+            format!("{CANONICAL_PREFIX}/deps/libbg_fg-2222.rlib"),
+            digest2.clone(),
+        )]);
+        let fg_out2 = stage_dtlto_inputs_with_cache(
+            &[format!("{CANONICAL_PREFIX}/deps/libbg_fg-2222.rlib")],
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &tmp.path().join("dtlto_fg2"),
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            false,
+            &roots,
+            &digests2,
+            &cache,
+            &cancel2,
+            None,
+        )
+        .unwrap();
+        assert_eq!(fg_out2.cache_hits + fg_out2.cache_misses, 1);
+        let d_bc2 = blake3::hash(&bc2).to_hex().to_string();
+        assert_eq!(
+            fg_out2.outcome.rewritten_args,
+            vec![
+                "--start-lib".to_string(),
+                format!("/__shardc__/dtlto/{d_bc2}.bc"),
+                "--end-lib".to_string(),
+            ]
+        );
+        assert_eq!(
+            fg_out2.staged_bc_digests,
+            HashMap::from([(format!("{d_bc2}.bc"), (d_bc2, bc2.len() as u64))])
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (!cache.contains_key(&key2) || cas.is_pinned(&digest2)) && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cache.contains_key(&key2));
+        assert!(!cas.is_pinned(&digest2));
+        assert!(cache.in_flight.lock().unwrap().is_empty());
+
+        prewarmer.shutdown();
     }
 }
