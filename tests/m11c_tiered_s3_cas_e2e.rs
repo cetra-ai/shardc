@@ -51,6 +51,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_JOBS",
     "SHARDC_DISABLE",
     "SHARDC_NO_CACHE",
+    "SHARDC_SPLIT_DEBUGINFO",
     "SHARDC_CONFIG",
     "SHARDC_WRAPPER_MODE",
     "SHARDC_COLOCATED_WORKER",
@@ -920,7 +921,7 @@ async fn e2e_s3_cas_worker_direct_put_and_get_bypassing_coordinator_grpc() {
 
     write_file(
         &ws.path().join("Cargo.toml"),
-        "[workspace]\nresolver = \"2\"\nmembers = [\"s3_lib\", \"s3_bin\"]\n",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"s3_lib\", \"s3_bin\"]\n\n[profile.dev]\nsplit-debuginfo = \"off\"\n",
     );
     write_file(
         &ws.path().join("s3_lib/Cargo.toml"),
