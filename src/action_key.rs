@@ -1053,6 +1053,32 @@ pub fn args_have_linker_plugin_lto(args: &[String]) -> bool {
     enabled
 }
 
+/// Determines `extract_embedded_llvmbc` for proactively pre-unpacking a compiled `.rlib`
+/// from the crate's normalized `rustc` args (stopping at `"--"`, last-flag-wins):
+/// - `Some(false)` when `-C linker-plugin-lto` is enabled (raw LLVM bitcode members),
+/// - `None` when `-C embed-bitcode=no|off|false|n` is set without `-C linker-plugin-lto`,
+/// - `Some(true)` otherwise (standard embedded `.llvmbc` inside ELF `.o` members).
+pub fn args_rlib_extract_embedded_llvmbc(args: &[String]) -> Option<bool> {
+    let mut linker_plugin_lto = false;
+    let mut embed_bitcode = true;
+    scan_codegen_flags_until_dashdash(args, |item| match item {
+        ScannedArg::Codegen("linker-plugin-lto", v) => {
+            linker_plugin_lto = v.is_none_or(|val| !is_off_value(val));
+        }
+        ScannedArg::Codegen("embed-bitcode", v) => {
+            embed_bitcode = v.is_none_or(|val| !is_off_value(val));
+        }
+        _ => {}
+    });
+    if linker_plugin_lto {
+        Some(false)
+    } else if embed_bitcode {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// Returns `true` when the execute request is a `ClientVirtualSysroot` link
 /// with `-C linker-plugin-lto` enabled, requiring toolchain-bundled `rust-lld`.
 pub fn request_requires_bundled_rust_lld(req: &ExecuteRequest) -> bool {
@@ -4648,6 +4674,116 @@ mod tests {
         assert_eq!(
             Some(k_bc),
             compute_bitcode_sharded_action_key(&req_bc_with_base)
+        );
+    }
+
+    #[test]
+    fn args_rlib_extract_embedded_llvmbc_handles_all_spellings_and_last_flag_wins() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // Default (no flags): standard embedded `.llvmbc` in ELF `.o` members.
+        assert_eq!(args_rlib_extract_embedded_llvmbc(&s(&["src/lib.rs"])), Some(true));
+
+        // `-C linker-plugin-lto` / `--codegen linker_plugin_lto=yes` -> raw bitcode members.
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&["-C", "linker-plugin-lto", "src/lib.rs"])),
+            Some(false)
+        );
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "--codegen",
+                "linker_plugin_lto=yes",
+                "src/lib.rs"
+            ])),
+            Some(false)
+        );
+        // Even with `-C embed-bitcode=no`, `-C linker-plugin-lto` produces raw bitcode members.
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "-C",
+                "embed-bitcode=no",
+                "-Clinker-plugin-lto",
+                "src/lib.rs"
+            ])),
+            Some(false)
+        );
+
+        // `-C embed-bitcode=no|off|false|n` without linker-plugin-lto -> None.
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&["-C", "embed-bitcode=no", "src/lib.rs"])),
+            None
+        );
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&["--codegen=embed_bitcode=off", "src/lib.rs"])),
+            None
+        );
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&["-Cembed-bitcode=FALSE", "src/lib.rs"])),
+            None
+        );
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&["-Cembed_bitcode=n", "src/lib.rs"])),
+            None
+        );
+
+        // Two-arg non-codegen flag (`--cfg`) must not swallow next arg as codegen, or rather
+        // `--cfg -Cembed-bitcode=no` treats `-Cembed-bitcode=no` as `--cfg`'s value? Wait:
+        // scan_codegen_flags_until_dashdash calls on_item(Flag("--cfg")) then skips i+2,
+        // so `-Cembed-bitcode=no` after `--cfg` is ignored as cfg value.
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "--cfg",
+                "-Cembed-bitcode=no",
+                "src/lib.rs"
+            ])),
+            Some(true)
+        );
+
+        // `--` stops codegen flag scanning.
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "src/lib.rs",
+                "--",
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "linker-plugin-lto"
+            ])),
+            Some(true)
+        );
+
+        // Last-flag-wins overrides.
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "embed_bitcode=yes",
+                "src/lib.rs"
+            ])),
+            Some(true)
+        );
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "linker-plugin-lto=no",
+                "src/lib.rs"
+            ])),
+            Some(true)
+        );
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "linker-plugin-lto=off",
+                "src/lib.rs"
+            ])),
+            None
         );
     }
 }

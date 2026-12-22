@@ -21,6 +21,7 @@ pub struct SandboxManager {
     pub cas: Arc<CasStore>,
     pub tree_cache: Arc<WorkerTreeCache>,
     pub rlib_unpack_cache: Arc<crate::worker::rlib_unpack::RlibUnpackCache>,
+    pub rlib_prewarmer: Arc<crate::worker::rlib_unpack::ProactiveRlibPrewarmer>,
     pub thinlto_prelink_cache: Arc<crate::worker::thinlto_prelink_cache::ThinLtoPrelinkCache>,
     pub delta_base_cache: Arc<crate::worker::delta_base_cache::DeltaBaseCache>,
     pub cas_dir: PathBuf,
@@ -140,6 +141,8 @@ impl SandboxManager {
                         cas_dir.display()
                     )
                 })?;
+        let rlib_prewarmer =
+            crate::worker::rlib_unpack::ProactiveRlibPrewarmer::new(Arc::clone(&rlib_unpack_cache));
         let thinlto_prelink_cache =
             crate::worker::thinlto_prelink_cache::ThinLtoPrelinkCache::open(&cas_dir)
                 .with_context(|| {
@@ -213,6 +216,7 @@ impl SandboxManager {
             cas,
             tree_cache,
             rlib_unpack_cache,
+            rlib_prewarmer,
             thinlto_prelink_cache,
             delta_base_cache,
             cas_dir,

@@ -980,6 +980,15 @@ impl Drop for DeltaPinGuard {
     }
 }
 
+#[derive(Clone)]
+struct ProactiveRlibUploadContext {
+    extract_embedded_llvmbc: bool,
+    llvm_major: u32,
+    local_clang_bin: Option<PathBuf>,
+    min_bytes: u64,
+    prewarmer: Arc<crate::worker::rlib_unpack::ProactiveRlibPrewarmer>,
+}
+
 struct GrpcOutputUploader {
     cas_pool: Arc<WorkerCasPool>,
     cas: Arc<CasStore>,
@@ -989,6 +998,8 @@ struct GrpcOutputUploader {
     local_cas_for_direct_fetch: Option<Arc<CasStore>>,
     binary_delta_ctx: Option<BinaryDeltaJobContext>,
     produced_binary_delta: std::sync::Mutex<Option<crate::proto::BinaryDeltaDelivery>>,
+    proactive_rlib_ctx: Option<ProactiveRlibUploadContext>,
+    produced_rlibs_for_prewarm: std::sync::Mutex<Vec<(PinGuard, PathBuf, String)>>,
 }
 
 impl GrpcOutputUploader {
@@ -997,6 +1008,23 @@ impl GrpcOutputUploader {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
+    }
+
+    fn take_produced_rlibs_for_prewarm(
+        &self,
+    ) -> Option<(ProactiveRlibUploadContext, Vec<(PinGuard, PathBuf, String)>)> {
+        let rlibs = std::mem::take(
+            &mut *self
+                .produced_rlibs_for_prewarm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let ctx = self.proactive_rlib_ctx.as_ref()?;
+        if rlibs.is_empty() {
+            None
+        } else {
+            Some((ctx.clone(), rlibs))
+        }
     }
 
     async fn try_upload_entries_presigned(
@@ -1955,6 +1983,67 @@ impl GrpcOutputUploader {
     ) -> anyhow::Result<()> {
         if entries.is_empty() {
             return Ok(());
+        }
+
+        if let Some(ref pctx) = self.proactive_rlib_ctx {
+            let cas_max_bytes = self.cas.max_bytes();
+            let candidates: Vec<(String, bool, PathBuf)> = entries
+                .iter()
+                .filter_map(|entry| {
+                    if !entry.is_linked_binary
+                        && entry.rel_path.ends_with(".rlib")
+                        && let OutputUploadPayload::File { path, size_bytes } = &entry.payload
+                        && *size_bytes >= pctx.min_bytes
+                        && *size_bytes <= cas_max_bytes
+                    {
+                        Some((entry.digest.clone(), entry.is_executable, path.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !candidates.is_empty() {
+                let cas = Arc::clone(&self.cas);
+                match tokio::task::spawn_blocking(move || {
+                    let mut pinned = Vec::with_capacity(candidates.len());
+                    for (digest, is_exec, path) in candidates {
+                        match cas.put_verified_file_and_pin(
+                            &digest,
+                            is_exec,
+                            &path,
+                            Duration::from_secs(600),
+                        ) {
+                            Ok((pin, cas_path, _)) => pinned.push((pin, cas_path, digest)),
+                            Err(err) => {
+                                tracing::warn!(
+                                    digest = %digest,
+                                    path = %path.display(),
+                                    error = %err,
+                                    "failed pinning compiled rlib into local CAS for proactive prewarm"
+                                );
+                            }
+                        }
+                    }
+                    pinned
+                })
+                .await
+                {
+                    Ok(pinned) => {
+                        if !pinned.is_empty() {
+                            self.produced_rlibs_for_prewarm
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .extend(pinned);
+                        }
+                    }
+                    Err(join_err) => {
+                        tracing::warn!(
+                            error = %join_err,
+                            "proactive rlib CAS pin blocking task panicked; skipping prewarm"
+                        );
+                    }
+                }
+            }
         }
 
         let Some(ctx) = self.binary_delta_ctx.as_ref() else {
@@ -7725,6 +7814,8 @@ async fn run_worker_inner(
     if let Some(ref kvm) = kvm_ctx {
         kvm.pool.shutdown_all().await;
     }
+    let prewarmer_c = Arc::clone(&sandbox_mgr.rlib_prewarmer);
+    let _ = tokio::task::spawn_blocking(move || prewarmer_c.shutdown()).await;
     session_res
 }
 
@@ -8717,6 +8808,8 @@ async fn run_bitcode_cgu_task(
             local_cas_for_direct_fetch: None,
             binary_delta_ctx: None,
             produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
         let upload_res = tokio::select! {
             biased;
@@ -8845,6 +8938,8 @@ async fn upload_dtlto_output_object(
                 local_cas_for_direct_fetch: None,
                 binary_delta_ctx: None,
                 produced_binary_delta: std::sync::Mutex::new(None),
+                proactive_rlib_ctx: None,
+                produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
             };
             uploader
                 .upload_blob(&digest, raw_obj)
@@ -9472,6 +9567,8 @@ async fn run_assigned_c_job(
         local_cas_for_direct_fetch: None,
         binary_delta_ctx: None,
         produced_binary_delta: std::sync::Mutex::new(None),
+        proactive_rlib_ctx: None,
+        produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
     };
 
     let preprocessed_bytes = if let Some(inline) = req.inline_preprocessed.clone() {
@@ -10397,6 +10494,37 @@ async fn run_assigned_job(
         0
     };
 
+    let parsed_llvm_major = crate::dtlto_validate::parse_llvm_major(&req.llvm_version);
+    let local_clang_bin_for_target = discovered_dtlto_clangs
+        .iter()
+        .find(|d| {
+            d.info.llvm_major == parsed_llvm_major
+                && d.info.supported_targets.iter().any(|t| t == &req.target_triple)
+        })
+        .map(|d| d.clang_bin.clone());
+    let proactive_rlib_ctx = if kvm_ctx.is_none()
+        && matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. })
+        && !sandbox_mgr.copy_mode
+        && is_rustc_driver
+        && rustdoc_test.is_none()
+        && validated_shard.is_none()
+        && validated_bitcode.is_none()
+        && parsed_llvm_major >= crate::worker::clang::MIN_DTLTO_CLANG_MAJOR
+        && crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&req.target_triple.as_str())
+        && let Some(extract_embedded_llvmbc) =
+            crate::action_key::args_rlib_extract_embedded_llvmbc(&req.normalized_args)
+    {
+        Some(ProactiveRlibUploadContext {
+            extract_embedded_llvmbc,
+            llvm_major: parsed_llvm_major,
+            local_clang_bin: local_clang_bin_for_target.clone(),
+            min_bytes: crate::worker::rlib_unpack::PROACTIVE_RLIB_PREWARM_MIN_BYTES,
+            prewarmer: Arc::clone(&sandbox_mgr.rlib_prewarmer),
+        })
+    } else {
+        None
+    };
+
     let grpc_uploader = Arc::new(GrpcOutputUploader {
         cas_pool: Arc::clone(&cas_pool),
         cas: Arc::clone(&sandbox_mgr.cas),
@@ -10406,6 +10534,8 @@ async fn run_assigned_job(
         local_cas_for_direct_fetch,
         binary_delta_ctx,
         produced_binary_delta: std::sync::Mutex::new(None),
+        proactive_rlib_ctx,
+        produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
     });
     let uploader: Arc<dyn OutputUploader> = Arc::clone(&grpc_uploader) as Arc<dyn OutputUploader>;
     let is_sharded = validated_shard.is_some() || validated_bitcode.is_some();
@@ -10670,7 +10800,6 @@ async fn run_assigned_job(
         (None, None, Some(permit))
     };
 
-    let parsed_llvm_major = crate::dtlto_validate::parse_llvm_major(&req.llvm_version);
     let dtlto_eligible = link_mode == LinkMode::ClientVirtualSysroot
         && (requires_bundled_rust_lld || is_transparent_dtlto || is_scoped_rlib_dtlto)
         && matched_supports_dtlto_leader
@@ -10703,13 +10832,7 @@ async fn run_assigned_job(
         && dtlto_eligible
         && let Some(client) = dtlto_client
     {
-        let local_clang_bin = discovered_dtlto_clangs
-            .iter()
-            .find(|d| {
-                d.info.llvm_major == parsed_llvm_major
-                    && d.info.supported_targets.iter().any(|t| t == &req.target_triple)
-            })
-            .map(|d| d.clang_bin.clone());
+        let local_clang_bin = local_clang_bin_for_target;
         let bridge: Arc<dyn DtltoHostBridge> = make_grpc_dtlto_bridge(client);
         (
             false,
@@ -10954,7 +11077,8 @@ async fn run_assigned_job(
                 if !is_sharded {
                     update_speed_score_completed(&speed_score, base_score);
                 }
-                let binary_delta = if result.exit_code == 0 {
+                let succeeded = result.exit_code == 0;
+                let binary_delta = if succeeded {
                     grpc_uploader.take_binary_delta()
                 } else {
                     None
@@ -10973,6 +11097,42 @@ async fn run_assigned_job(
                         })),
                     })
                     .await;
+                if succeeded {
+                    if let Some((pctx, pinned_rlibs)) =
+                        grpc_uploader.take_produced_rlibs_for_prewarm()
+                    {
+                        tokio::task::spawn_blocking(move || {
+                            let split_tools = crate::worker::clang::discover_llvm_split_tools(
+                                pctx.llvm_major,
+                                pctx.local_clang_bin.as_deref(),
+                            );
+                            let split_llvm_major =
+                                split_tools.as_ref().map_or(0, |t| t.llvm_major);
+                            let split_uniquified = split_tools
+                                .as_ref()
+                                .is_some_and(|t| t.llvm_major > 0 && t.libllvm_path.is_some());
+                            for (pin, cas_path, digest) in pinned_rlibs {
+                                pctx.prewarmer.try_enqueue(
+                                    crate::worker::rlib_unpack::ProactiveRlibUnpackJob {
+                                        rlib_path: cas_path,
+                                        key: crate::worker::rlib_unpack::RlibUnpackCacheKey {
+                                            rlib_digest: digest,
+                                            extract_embedded_llvmbc: pctx.extract_embedded_llvmbc,
+                                            split_llvm_major,
+                                            split_uniquified,
+                                        },
+                                        max_rlib_extract_bytes:
+                                            crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                                        split_tools: split_tools.clone(),
+                                        _cas_pin: pin,
+                                    },
+                                );
+                            }
+                        });
+                    }
+                } else {
+                    let _ = grpc_uploader.take_produced_rlibs_for_prewarm();
+                }
             }
             ExecutionOutcome::LinkFallback {
                 reason,
@@ -13881,6 +14041,8 @@ mod tests {
             local_cas_for_direct_fetch: None,
             binary_delta_ctx: None,
             produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
         let mut out_blobs = Vec::new();
         let mut expected_outputs = Vec::new();
@@ -16339,6 +16501,8 @@ mod tests {
             local_cas_for_direct_fetch: None,
             binary_delta_ctx: None,
             produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
 
         uploader
@@ -16749,6 +16913,8 @@ mod tests {
             local_cas_for_direct_fetch: None,
             binary_delta_ctx: None,
             produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
 
         uploader
@@ -16847,6 +17013,8 @@ mod tests {
             local_cas_for_direct_fetch: None,
             binary_delta_ctx: None,
             produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
 
         up_1.upload_blob_entries_live(vec![OutputUploadEntry {
@@ -16908,6 +17076,8 @@ mod tests {
             local_cas_for_direct_fetch: None,
             binary_delta_ctx: None,
             produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
 
         up_2.upload_blob_entries_live(vec![OutputUploadEntry {
@@ -16971,6 +17141,8 @@ mod tests {
             local_cas_for_direct_fetch: None,
             binary_delta_ctx: None,
             produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
 
         up_3.upload_blob_entries_live(vec![OutputUploadEntry {
@@ -17869,6 +18041,8 @@ mod tests {
             local_cas_for_direct_fetch: Some(Arc::clone(&local_cas)),
             binary_delta_ctx: None,
             produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
 
         // 1. Live upload with force_rename persists exec file BEFORE stage_file moves src away,
@@ -18119,6 +18293,8 @@ mod tests {
             local_cas_for_direct_fetch: None,
             binary_delta_ctx: None,
             produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
 
         // Conditional cap thresholds: < cap (false), == cap (false), > cap (true).
@@ -19983,6 +20159,8 @@ mod tests {
             local_cas_for_direct_fetch: Some(Arc::clone(&local_direct_cas)),
             binary_delta_ctx: None,
             produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
 
         // 1. upload_blob_entries: already_present + Bytes PUT + File PUT + 503 fallback + <threshold gRPC.
@@ -23204,6 +23382,8 @@ mod tests {
                 cpu_budget: 2,
             }),
             produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
 
         uploader
@@ -23402,6 +23582,8 @@ mod tests {
                 cpu_budget: 2,
             }),
             produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
         uploader
             .upload_blob_entries(vec![OutputUploadEntry {
@@ -23479,6 +23661,8 @@ mod tests {
                 cpu_budget: 2,
             }),
             produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
         uploader_unimpl
             .upload_blob_entries(vec![OutputUploadEntry {
@@ -23561,6 +23745,8 @@ mod tests {
                 cpu_budget: 2,
             }),
             produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
         uploader_rlib
             .upload_blob_entries(vec![OutputUploadEntry {
@@ -23604,6 +23790,8 @@ mod tests {
                 cpu_budget: 2,
             }),
             produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
         uploader_abort
             .upload_blob_entries(vec![OutputUploadEntry {
@@ -23726,6 +23914,8 @@ mod tests {
                 cpu_budget: 2,
             }),
             produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
 
         uploader
@@ -23784,6 +23974,137 @@ mod tests {
         assert_eq!(mock_cas.live_uploads.lock().unwrap().len(), 1);
 
         supervisor.shutdown().await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn grpc_output_uploader_pins_large_rlib_for_proactive_prewarm() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas_dir = dir.path().join("cas");
+        let cas = CasStore::open(
+            cas_dir.clone(),
+            crate::cas::CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let rlib_cache =
+            crate::worker::rlib_unpack::RlibUnpackCache::open(&cas_dir, 32 * 1024 * 1024).unwrap();
+        let prewarmer =
+            crate::worker::rlib_unpack::ProactiveRlibPrewarmer::new_with_workers(rlib_cache, 0);
+
+        let (_gate_tx, gate_rx) = tokio::sync::watch::channel(true);
+        let mock_cas = MockLiveCas::new(MockLiveUploadMode::AcceptWithCommitGate(gate_rx));
+        let (client, server_task) = spawn_mock_live_cas(mock_cas).await;
+        let cas_pool = Arc::new(WorkerCasPool::from_single(client));
+
+        let uploader = GrpcOutputUploader {
+            cas_pool,
+            cas: Arc::clone(&cas),
+            bg_uploads: None,
+            allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: Some(ProactiveRlibUploadContext {
+                extract_embedded_llvmbc: true,
+                llvm_major: 23,
+                local_clang_bin: None,
+                min_bytes: 16,
+                prewarmer: Arc::clone(&prewarmer),
+            }),
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
+        };
+
+        let big_rlib_bytes = vec![0xAAu8; 32];
+        let big_rlib_digest = blake3::hash(&big_rlib_bytes).to_hex().to_string();
+        let big_rlib_path = dir.path().join("libbig.rlib");
+        std::fs::write(&big_rlib_path, &big_rlib_bytes).unwrap();
+
+        let small_rlib_bytes = vec![0xBBu8; 8];
+        let small_rlib_digest = blake3::hash(&small_rlib_bytes).to_hex().to_string();
+        let small_rlib_path = dir.path().join("libsmall.rlib");
+        std::fs::write(&small_rlib_path, &small_rlib_bytes).unwrap();
+
+        let rmeta_bytes = vec![0xCCu8; 32];
+        let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
+        let rmeta_path = dir.path().join("libbig.rmeta");
+        std::fs::write(&rmeta_path, &rmeta_bytes).unwrap();
+
+        let linked_bytes = vec![0xDDu8; 32];
+        let linked_digest = blake3::hash(&linked_bytes).to_hex().to_string();
+        let linked_path = dir.path().join("linked.rlib");
+        std::fs::write(&linked_path, &linked_bytes).unwrap();
+
+        uploader
+            .upload_blob_entries(vec![
+                OutputUploadEntry {
+                    digest: big_rlib_digest.clone(),
+                    is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: "deps/libbig.rlib".to_string(),
+                    payload: OutputUploadPayload::File {
+                        path: big_rlib_path,
+                        size_bytes: big_rlib_bytes.len() as u64,
+                    },
+                },
+                OutputUploadEntry {
+                    digest: small_rlib_digest.clone(),
+                    is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: "deps/libsmall.rlib".to_string(),
+                    payload: OutputUploadPayload::File {
+                        path: small_rlib_path,
+                        size_bytes: small_rlib_bytes.len() as u64,
+                    },
+                },
+                OutputUploadEntry {
+                    digest: rmeta_digest.clone(),
+                    is_executable: false,
+                    is_linked_binary: false,
+                    rel_path: "deps/libbig.rmeta".to_string(),
+                    payload: OutputUploadPayload::File {
+                        path: rmeta_path,
+                        size_bytes: rmeta_bytes.len() as u64,
+                    },
+                },
+                OutputUploadEntry {
+                    digest: linked_digest.clone(),
+                    is_executable: true,
+                    is_linked_binary: true,
+                    rel_path: "deps/linked.rlib".to_string(),
+                    payload: OutputUploadPayload::File {
+                        path: linked_path,
+                        size_bytes: linked_bytes.len() as u64,
+                    },
+                },
+            ])
+            .await
+            .unwrap();
+
+        let (ctx, pinned) = uploader
+            .take_produced_rlibs_for_prewarm()
+            .expect("expected large non-linked .rlib to be pinned for proactive prewarm");
+        assert!(ctx.extract_embedded_llvmbc);
+        assert_eq!(ctx.llvm_major, 23);
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].2, big_rlib_digest);
+        assert!(pinned[0].1.is_file());
+        assert_eq!(
+            cas.read_bytes(&CasBlobKey::new(&big_rlib_digest, false))
+                .unwrap(),
+            big_rlib_bytes
+        );
+        assert!(cas.read_bytes(&CasBlobKey::new(&small_rlib_digest, false)).is_err());
+        assert!(cas.read_bytes(&CasBlobKey::new(&rmeta_digest, false)).is_err());
+        assert!(cas.read_bytes(&CasBlobKey::new(&linked_digest, true)).is_err());
+        assert!(
+            uploader.take_produced_rlibs_for_prewarm().is_none(),
+            "second take_produced_rlibs_for_prewarm call must be drained"
+        );
+
+        drop(pinned);
+        prewarmer.shutdown();
         server_task.abort();
     }
 }
