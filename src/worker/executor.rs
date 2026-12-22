@@ -408,6 +408,19 @@ pub trait DtltoHostBridge: Send + Sync {
 
     /// Best-effort cancel of an active batch and mailbox cleanup on timeout/error/fallback.
     async fn cancel_batch(&self, batch_id: &str, parent_job_id: &str, reason: &str);
+
+    /// Verifies and pins cached Split-DWARF `.dwo` blobs onto the parent job's coordinator lease
+    /// before accepting a `thinlto_prelink_v5` cache hit. Returns `Ok(true)` iff every requested
+    /// `(dwo_digest, dwo_raw_size)` exists, is tenant-authorized, and is pinned on the coordinator;
+    /// `Ok(false)` on any miss; `Err(msg)` on transport/RPC error or unsupported bridge.
+    async fn verify_and_pin_job_dwo_outputs(
+        &self,
+        parent_job_id: &str,
+        dwos: &[(String, u64)],
+    ) -> Result<bool, String> {
+        let _ = (parent_job_id, dwos);
+        Err("verify_and_pin_job_dwo_outputs not supported by bridge".to_string())
+    }
 }
 
 /// Armed DTLTO Split DWARF configuration for a `linux-ns` link leader.
@@ -2555,7 +2568,6 @@ async fn handle_dtlto_ipc_connection(
         }
     };
 
-    let split_dwarf_armed = dtlto_cfg.split_dwarf.is_some();
     let dist_file_path = match req {
         crate::worker::lld_driver::LldDtltoIpcRequest::CleanupForFallback { reason } => {
             let cleanup_res =
@@ -2653,11 +2665,11 @@ async fn handle_dtlto_ipc_connection(
             let cancel_c = Arc::clone(&cancel);
             let llvm_major_c = dtlto_cfg.llvm_major;
             let target_triple_c = dtlto_cfg.target_triple.clone();
-            let abort_state_c = Arc::clone(&abort_state);
-            let job_id_c = job_id.clone();
+            let cas_for_rewrite = ctx.cas.clone();
+            let split_dwarf_c = dtlto_cfg.split_dwarf.clone();
             let stage_handle = tokio::task::spawn_blocking(move || {
                 let _done_guard = DoneOnDrop(Some(done_tx));
-                let mut staged = crate::worker::rlib_unpack::stage_dtlto_inputs_with_cache(
+                let staged = crate::worker::rlib_unpack::stage_dtlto_inputs_with_cache(
                     &lld_args,
                     &cwd,
                     &dtlto_dir_c,
@@ -2670,91 +2682,32 @@ async fn handle_dtlto_ipc_connection(
                     &cancel_c,
                     ctx.split_tools.as_ref(),
                 )?;
-                let mut prelink_cache_hit = false;
-                if !split_dwarf_armed
-                    && staged.outcome.staged_bitcode_count > 0
+                let mut cand_opt = None;
+                let mut hit_opt = None;
+                if staged.outcome.staged_bitcode_count > 0
                     && let (Some(prelink_cache), Some(cas)) =
                         (ctx.prelink_cache.as_ref(), ctx.cas.as_ref())
                 {
-                    let prelink_started = std::time::Instant::now();
-                    if let Some(cand) =
-                        crate::worker::thinlto_prelink_cache::analyze_prelink_candidate(
-                            &staged.outcome.rewritten_args,
-                            &cwd,
-                            crate::dtlto_validate::DTLTO_CANONICAL_DIR,
-                            &dtlto_dir_c,
-                            llvm_major_c,
-                            &target_triple_c,
-                            &ctx.tenant_id,
-                            &ctx.lld_bin,
-                            &ctx.roots,
-                            &ctx.input_rlib_digests,
-                            &staged.staged_bc_digests,
-                            prelink_cache,
-                            None,
-                        )
-                    {
-                        if let Some(hit) = prelink_cache.lookup_and_pin(&cand, cas) {
-                            match crate::worker::thinlto_prelink_cache::rewrite_args_for_prelink_hit(
-                                &staged.outcome.rewritten_args,
-                                crate::dtlto_validate::DTLTO_CANONICAL_DIR,
-                                &dtlto_dir_c,
-                                &hit.entries,
-                                cas,
-                            ) {
-                                Ok(native_args) => {
-                                    tracing::debug!(
-                                        job_id = %job_id_c,
-                                        cached_objs = hit.entries.len(),
-                                        prelink_lookup_ms = prelink_started.elapsed().as_millis() as u64,
-                                        "dtlto thinlto prelink cache HIT"
-                                    );
-                                    staged.outcome.rewritten_args = native_args;
-                                    staged.outcome.staged_bitcode_count = 0;
-                                    prelink_cache_hit = true;
-                                    abort_state_c
-                                        .prelink_cas_pins
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .extend(hit.cas_pins);
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        job_id = %job_id_c,
-                                        error = %err,
-                                        "dtlto prelink cache rewrite failed; falling back to normal DTLTO"
-                                    );
-                                    *abort_state_c
-                                        .pending_prelink
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner()) = Some(cand);
-                                    crate::worker::thinlto_prelink_cache::stabilize_link_layout(
-                                        &mut staged.outcome.rewritten_args,
-                                    );
-                                }
-                            }
-                        } else {
-                            tracing::debug!(
-                                job_id = %job_id_c,
-                                static_key = %cand.static_key,
-                                prelink_lookup_ms = prelink_started.elapsed().as_millis() as u64,
-                                "dtlto thinlto prelink cache MISS"
-                            );
-                            *abort_state_c
-                                .pending_prelink
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner()) = Some(cand);
-                            crate::worker::thinlto_prelink_cache::stabilize_link_layout(
-                                &mut staged.outcome.rewritten_args,
-                            );
-                        }
-                    } else {
-                        crate::worker::thinlto_prelink_cache::stabilize_link_layout(
-                            &mut staged.outcome.rewritten_args,
-                        );
+                    cand_opt = crate::worker::thinlto_prelink_cache::analyze_prelink_candidate(
+                        &staged.outcome.rewritten_args,
+                        &cwd,
+                        crate::dtlto_validate::DTLTO_CANONICAL_DIR,
+                        &dtlto_dir_c,
+                        llvm_major_c,
+                        &target_triple_c,
+                        &ctx.tenant_id,
+                        &ctx.lld_bin,
+                        &ctx.roots,
+                        &ctx.input_rlib_digests,
+                        &staged.staged_bc_digests,
+                        prelink_cache,
+                        split_dwarf_c.as_ref(),
+                    );
+                    if let Some(ref cand) = cand_opt {
+                        hit_opt = prelink_cache.lookup_and_pin(cand, cas);
                     }
                 }
-                Ok::<_, crate::worker::rlib_unpack::UnpackRlibsError>((staged, prelink_cache_hit))
+                Ok::<_, crate::worker::rlib_unpack::UnpackRlibsError>((staged, cand_opt, hit_opt))
             });
 
             let stage_res: Result<(String, Vec<crate::worker::rlib_unpack::RlibUnpackPinGuard>), String> =
@@ -2784,40 +2737,230 @@ async fn handle_dtlto_ipc_connection(
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) = None;
                         match join_res {
-                            Ok(Ok((staged, prelink_cache_hit))) => {
-                                let resp = crate::worker::lld_driver::LldDtltoIpcResponse {
-                                    ok: true,
-                                    fallback_whole_link: false,
-                                    error: String::new(),
-                                    rewritten_args: staged.outcome.rewritten_args,
-                                    staged_bitcode_count: staged.outcome.staged_bitcode_count,
-                                    staged_native_count: staged.outcome.staged_native_count,
-                                    staged_total_bytes: staged.outcome.staged_total_bytes,
-                                    prelink_cache_hit,
-                                };
-                                match serde_json::to_string(&resp) {
-                                    Ok(mut serialized)
-                                        if serialized.len() + 1
-                                            <= crate::worker::lld_driver::MAX_DTLTO_IPC_RESPONSE_BYTES =>
-                                    {
-                                        serialized.push('\n');
-                                        Ok((serialized, staged.pins))
+                            Ok(Ok((mut staged, cand_opt, hit_opt))) => {
+                                async {
+                                    let mut prelink_cache_hit = false;
+                                    let mut pending_cas_pins = Vec::new();
+                                    let mut pending_remote_dwos = Vec::new();
+                                    if let Some(hit) = hit_opt {
+                                        let mut remote_dwo_outputs = Vec::new();
+                                        let mut dwo_specs: Vec<(String, u64)> = Vec::new();
+                                        let mut seen_dwo_digests: HashSet<String> = HashSet::new();
+                                        for entry in &hit.entries {
+                                            if let Some(ref dwo) = entry.dwo {
+                                                remote_dwo_outputs.push(crate::proto::OutputFile {
+                                                    rel_path: dwo.rel_path.clone(),
+                                                    digest: dwo.digest.clone(),
+                                                    size_bytes: dwo.raw_size,
+                                                    is_executable: false,
+                                                });
+                                                if seen_dwo_digests.insert(dwo.digest.clone()) {
+                                                    dwo_specs.push((dwo.digest.clone(), dwo.raw_size));
+                                                }
+                                            }
+                                        }
+                                        let mut dwo_verified = true;
+                                        if !dwo_specs.is_empty() {
+                                            let rpc_rem = remaining_timeout
+                                                .saturating_sub(stage_start.elapsed());
+                                            if rpc_rem.is_zero() {
+                                                drop(hit);
+                                                drop(staged.pins);
+                                                return Err("DTLTO host staging timed out".to_string());
+                                            }
+                                            match tokio::time::timeout(
+                                                rpc_rem.min(Duration::from_secs(30)),
+                                                dtlto_cfg.bridge.verify_and_pin_job_dwo_outputs(
+                                                    &job_id,
+                                                    &dwo_specs,
+                                                ),
+                                            )
+                                            .await
+                                            {
+                                                Ok(Ok(true)) => {
+                                                    dwo_verified = true;
+                                                }
+                                                Ok(Ok(false)) => {
+                                                    tracing::info!(
+                                                        job_id = %job_id,
+                                                        dwo_count = dwo_specs.len(),
+                                                        "dtlto prelink v5 hit rejected: cached .dwo missing/evicted on coordinator; falling back to DTLTO"
+                                                    );
+                                                    dwo_verified = false;
+                                                }
+                                                Ok(Err(err)) => {
+                                                    tracing::warn!(
+                                                        job_id = %job_id,
+                                                        error = %err,
+                                                        "dtlto prelink v5 .dwo verification failed (non-fatal fail-open); falling back to DTLTO"
+                                                    );
+                                                    dwo_verified = false;
+                                                }
+                                                Err(_elapsed) => {
+                                                    tracing::warn!(
+                                                        job_id = %job_id,
+                                                        "dtlto prelink v5 .dwo verification timed out (non-fatal fail-open); falling back to DTLTO"
+                                                    );
+                                                    dwo_verified = false;
+                                                }
+                                            }
+                                        }
+                                        if dwo_verified
+                                            && let Some(cas_rw) = cas_for_rewrite
+                                        {
+                                            let rw_rem = remaining_timeout
+                                                .saturating_sub(stage_start.elapsed());
+                                            if rw_rem.is_zero() {
+                                                drop(hit);
+                                                drop(staged.pins);
+                                                return Err("DTLTO host staging timed out".to_string());
+                                            }
+                                            let (rw_done_tx, rw_done_rx) =
+                                                tokio::sync::oneshot::channel();
+                                            {
+                                                let mut done_guard =
+                                                    abort_state.host_stage_done.lock().await;
+                                                *done_guard = Some(rw_done_rx);
+                                            }
+                                            let args_c = staged.outcome.rewritten_args.clone();
+                                            let dtlto_dir_c = dtlto_dir.clone();
+                                            let entries_c = hit.entries.clone();
+                                            let rw_handle = tokio::task::spawn_blocking(move || {
+                                                let _done_guard = DoneOnDrop(Some(rw_done_tx));
+                                                crate::worker::thinlto_prelink_cache::rewrite_args_for_prelink_hit(
+                                                    &args_c,
+                                                    crate::dtlto_validate::DTLTO_CANONICAL_DIR,
+                                                    &dtlto_dir_c,
+                                                    &entries_c,
+                                                    &cas_rw,
+                                                )
+                                            });
+                                            match tokio::time::timeout(rw_rem, rw_handle).await {
+                                                Err(_elapsed) => {
+                                                    {
+                                                        let mut done_guard = abort_state
+                                                            .host_stage_done
+                                                            .lock()
+                                                            .await;
+                                                        if let Some(rx) = done_guard.as_mut() {
+                                                            let _ = rx.await;
+                                                        }
+                                                        *done_guard = None;
+                                                    }
+                                                    drop(hit);
+                                                    drop(staged.pins);
+                                                    return Err("DTLTO host staging timed out".to_string());
+                                                }
+                                                Ok(rw_join_res) => {
+                                                    {
+                                                        let mut done_guard = abort_state
+                                                            .host_stage_done
+                                                            .lock()
+                                                            .await;
+                                                        *done_guard = None;
+                                                    }
+                                                    match rw_join_res {
+                                                        Ok(Ok(native_args)) => {
+                                                            tracing::debug!(
+                                                                job_id = %job_id,
+                                                                cached_objs = hit.entries.len(),
+                                                                cached_dwos = remote_dwo_outputs.len(),
+                                                                "dtlto thinlto prelink cache HIT"
+                                                            );
+                                                            staged.outcome.rewritten_args = native_args;
+                                                            staged.outcome.staged_bitcode_count = 0;
+                                                            prelink_cache_hit = true;
+                                                            pending_cas_pins = hit.cas_pins;
+                                                            pending_remote_dwos = remote_dwo_outputs;
+                                                        }
+                                                        Ok(Err(err)) => {
+                                                            tracing::warn!(
+                                                                job_id = %job_id,
+                                                                error = %err,
+                                                                "dtlto prelink cache rewrite failed; falling back to normal DTLTO"
+                                                            );
+                                                            drop(hit);
+                                                        }
+                                                        Err(join_err) => {
+                                                            tracing::warn!(
+                                                                job_id = %job_id,
+                                                                error = %join_err,
+                                                                "dtlto prelink cache rewrite task panicked; falling back to normal DTLTO"
+                                                            );
+                                                            drop(hit);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            drop(hit);
+                                        }
                                     }
-                                    Ok(serialized) => {
-                                        drop(staged.pins);
-                                        Err(format!(
-                                            "DTLTO StageInputs response size {} exceeds {} byte limit",
-                                            serialized.len() + 1,
-                                            crate::worker::lld_driver::MAX_DTLTO_IPC_RESPONSE_BYTES
-                                        ))
+                                    if !prelink_cache_hit {
+                                        if let Some(cand) = cand_opt {
+                                            tracing::debug!(
+                                                job_id = %job_id,
+                                                static_key = %cand.static_key,
+                                                "dtlto thinlto prelink cache MISS"
+                                            );
+                                            *abort_state
+                                                .pending_prelink
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner()) = Some(cand);
+                                        }
+                                        if staged.outcome.staged_bitcode_count > 0 {
+                                            crate::worker::thinlto_prelink_cache::stabilize_link_layout(
+                                                &mut staged.outcome.rewritten_args,
+                                            );
+                                        }
                                     }
-                                    Err(e) => {
-                                        drop(staged.pins);
-                                        Err(format!(
-                                            "failed serializing DTLTO StageInputs response: {e}"
-                                        ))
+                                    let resp = crate::worker::lld_driver::LldDtltoIpcResponse {
+                                        ok: true,
+                                        fallback_whole_link: false,
+                                        error: String::new(),
+                                        rewritten_args: staged.outcome.rewritten_args,
+                                        staged_bitcode_count: staged.outcome.staged_bitcode_count,
+                                        staged_native_count: staged.outcome.staged_native_count,
+                                        staged_total_bytes: staged.outcome.staged_total_bytes,
+                                        prelink_cache_hit,
+                                    };
+                                    match serde_json::to_string(&resp) {
+                                        Ok(mut serialized)
+                                            if serialized.len() + 1
+                                                <= crate::worker::lld_driver::MAX_DTLTO_IPC_RESPONSE_BYTES =>
+                                        {
+                                            if prelink_cache_hit {
+                                                abort_state
+                                                    .prelink_cas_pins
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .extend(pending_cas_pins);
+                                                *abort_state
+                                                    .remote_dwo_outputs
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner()) =
+                                                    pending_remote_dwos;
+                                            }
+                                            serialized.push('\n');
+                                            Ok((serialized, staged.pins))
+                                        }
+                                        Ok(serialized) => {
+                                            drop(staged.pins);
+                                            Err(format!(
+                                                "DTLTO StageInputs response size {} exceeds {} byte limit",
+                                                serialized.len() + 1,
+                                                crate::worker::lld_driver::MAX_DTLTO_IPC_RESPONSE_BYTES
+                                            ))
+                                        }
+                                        Err(e) => {
+                                            drop(staged.pins);
+                                            Err(format!(
+                                                "failed serializing DTLTO StageInputs response: {e}"
+                                            ))
+                                        }
                                     }
                                 }
+                                .await
                             }
                             Ok(Err(crate::worker::rlib_unpack::UnpackRlibsError::Fallback(
                                 reason,
@@ -3668,8 +3811,7 @@ async fn handle_dtlto_ipc_connection(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
-            if !split_dwarf_armed
-                && local_fallback_jobs == 0
+            if local_fallback_jobs == 0
                 && let Some(cas) = dtlto_cfg.cas.clone()
                 && let Some(cand) = pending_cand
             {
@@ -3683,7 +3825,13 @@ async fn handle_dtlto_ipc_connection(
                                 bc_name: parsed.submit.jobs[idx].primary_bc_name.clone(),
                                 obj_digest: digest.clone(),
                                 obj_raw_size: raw_size,
-                                dwo: None,
+                                dwo: job_remote_dwos[idx].as_ref().map(|o| {
+                                    crate::worker::thinlto_prelink_cache::PrelinkCachedDwo {
+                                        rel_path: o.rel_path.clone(),
+                                        digest: o.digest.clone(),
+                                        raw_size: o.size_bytes,
+                                    }
+                                }),
                             },
                         );
                         obj_persist_plan.push((digest, raw_size, parsed.job_out_rels[idx].clone()));
@@ -8013,7 +8161,6 @@ impl Executor for LocalProcessExecutor {
             .take();
         if let Some((cand, bc_name_to_obj)) = completed_prelink
             && let Some(dtlto_cfg) = dtlto_cfg_armed
-            && dtlto_cfg.split_dwarf.is_none()
             && let (Some(prelink_cache), Some(cas)) =
                 (dtlto_cfg.prelink_cache.clone(), dtlto_cfg.cas.clone())
         {
@@ -18504,7 +18651,7 @@ with open(out_dir + "/output.o", "wb") as f:
         let obj1_digest = blake3::hash(&obj1).to_hex().to_string();
         let dwo0_digest = blake3::hash(&dwo0).to_hex().to_string();
 
-        // 1. StageInputs with split_dwarf armed must bypass thinlto_prelink_v4 (pending_prelink stays None).
+        // 1. StageInputs with split_dwarf armed populates thinlto_prelink_v5 pending_prelink with scope_dir.
         let remote_bridge = Arc::new(SplitDwarfMockBridge {
             compile_locally: false,
             obj0: obj0.clone(),
@@ -18586,10 +18733,16 @@ with open(out_dir + "/output.o", "wb") as f:
         );
         assert!(resp_stage.ok, "StageInputs failed: {}", resp_stage.error);
         assert_eq!(resp_stage.staged_bitcode_count, 1);
-        assert!(
-            abort_remote.pending_prelink.lock().unwrap().is_none(),
-            "thinlto_prelink_v4 must be bypassed when split_dwarf is armed"
-        );
+        {
+            let pending_guard = abort_remote.pending_prelink.lock().unwrap();
+            let pending_cand = pending_guard
+                .as_ref()
+                .expect("thinlto_prelink_v5 must record pending_prelink when split_dwarf is armed");
+            assert_eq!(
+                pending_cand.split_dwarf_scope_dir.as_deref(),
+                Some("app_bin-1234")
+            );
+        }
 
         // 2. Distribute with split_dwarf armed:
         //    - sets ThinLtoJobSpec.dwo_file_name = <target_out_dir>/dwo/<scope>/<primary_bc_stem>.dwo
@@ -18720,6 +18873,33 @@ with open(out_dir + "/output.o", "wb") as f:
             }
         );
         drop(recorded_dwos);
+        {
+            let completed_guard = abort_remote.completed_prelink.lock().unwrap();
+            let (_cand, entries) = completed_guard
+                .as_ref()
+                .expect("Distribute must populate completed_prelink for v5 Split DWARF");
+            assert_eq!(
+                entries,
+                &vec![
+                    crate::worker::thinlto_prelink_cache::PrelinkCachedObject {
+                        bc_name: p0_name.clone(),
+                        obj_digest: obj0_digest.clone(),
+                        obj_raw_size: obj0.len() as u64,
+                        dwo: Some(crate::worker::thinlto_prelink_cache::PrelinkCachedDwo {
+                            rel_path: format!("dwo/app_bin-1234/{bc0_digest}.dwo"),
+                            digest: dwo0_digest.clone(),
+                            raw_size: dwo0.len() as u64,
+                        }),
+                    },
+                    crate::worker::thinlto_prelink_cache::PrelinkCachedObject {
+                        bc_name: p1_name.clone(),
+                        obj_digest: obj1_digest.clone(),
+                        obj_raw_size: obj1.len() as u64,
+                        dwo: None,
+                    },
+                ]
+            );
+        }
         assert!(emit_dir.join("m0.native.o").is_file());
         assert!(emit_dir.join("m1.native.o").is_file());
         assert!(!emit_dir.join("dwo").exists());

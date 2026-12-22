@@ -4672,6 +4672,32 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
     async fn cancel_batch(&self, batch_id: &str, parent_job_id: &str, reason: &str) {
         self.cancel_batch_inner(batch_id, parent_job_id, reason).await;
     }
+
+    async fn verify_and_pin_job_dwo_outputs(
+        &self,
+        parent_job_id: &str,
+        dwos: &[(String, u64)],
+    ) -> Result<bool, String> {
+        let req = crate::proto::VerifyAndPinJobDwoOutputsRequest {
+            parent_job_id: parent_job_id.to_string(),
+            dwos: dwos
+                .iter()
+                .map(|(dwo_digest, dwo_raw_size)| crate::proto::JobDwoOutputSpec {
+                    dwo_digest: dwo_digest.clone(),
+                    dwo_raw_size: *dwo_raw_size,
+                })
+                .collect(),
+        };
+        match self
+            .dtlto_client
+            .clone()
+            .verify_and_pin_job_dwo_outputs(req)
+            .await
+        {
+            Ok(resp) => Ok(resp.into_inner().ok),
+            Err(status) => Err(format!("VerifyAndPinJobDwoOutputs RPC failed: {status}")),
+        }
+    }
 }
 
 struct CancelKeyGuard {
