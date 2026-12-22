@@ -998,6 +998,127 @@ pub fn args_request_packed_split_debuginfo(args: &[String]) -> bool {
     packed
 }
 
+/// Returns `true` when `args` (stopping at `"--"`) set `-C`/`--codegen` `split-debuginfo=unpacked`
+/// (or `split_debuginfo=unpacked`, last flag wins, case-insensitive).
+pub fn args_request_unpacked_split_debuginfo(args: &[String]) -> bool {
+    let mut unpacked = false;
+    scan_codegen_flags_until_dashdash(args, |item| {
+        if let ScannedArg::Codegen("split-debuginfo", opt_val) = item {
+            unpacked = opt_val.is_some_and(|v| v.eq_ignore_ascii_case("unpacked"));
+        }
+    });
+    unpacked
+}
+
+/// Extracts the last `--remap-path-prefix` target for `/__shardc__/emit=<target>` (stopping at
+/// `"--"`), skipping values of `-C`/`--codegen` and `is_non_codegen_two_arg_flag` (guarding
+/// `next != "--"`) so flag values cannot spoof `--remap-path-prefix`.
+/// Handles both two-token `["--remap-path-prefix", "/__shardc__/emit=<target>"]` and single-token
+/// `"--remap-path-prefix=/__shardc__/emit=<target>"`. Last matching `/__shardc__/emit=` wins; an
+/// empty target resets the result to `None`.
+pub fn extract_emit_dir_remap_target(args: &[String]) -> Option<String> {
+    let prefix = format!("{}/emit=", crate::proto::CANONICAL_PREFIX);
+    let mut out: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--remap-path-prefix" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                if let Some(target) = val.strip_prefix(&prefix) {
+                    out = (!target.is_empty()).then(|| target.to_string());
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--remap-path-prefix=") {
+            if let Some(target) = val.strip_prefix(&prefix) {
+                out = (!target.is_empty()).then(|| target.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if (arg == "-C" || arg == "--codegen" || is_non_codegen_two_arg_flag(arg))
+            && args.get(i + 1).is_some_and(|next| next != "--")
+        {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Extracts the sanitized per-binary `.dwo` scope directory `<crate_name><extra_filename>` from
+/// `args` (stopping at `"--"`):
+/// - Reads last `--crate-name <v>` / `--crate-name=<v>` using the same two-arg skip loop
+///   (defaults to `"crate"` if absent).
+/// - Reads last `-C`/`--codegen` `extra-filename` (with `_` normalized to `-` by
+///   `scan_codegen_flags_until_dashdash`; `opt_val.unwrap_or("")`, defaults to `""`).
+/// - Returns `None` if the combined `<crate_name><extra_filename>` is empty, equals `"."` or
+///   `".."`, exceeds 255 bytes, or contains `/`, `\`, NUL, ASCII control characters, or
+///   whitespace.
+pub fn extract_dtlto_dwo_scope_dir(args: &[String]) -> Option<String> {
+    let mut crate_name = "crate".to_string();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--crate-name" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                crate_name = val.clone();
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--crate-name=") {
+            crate_name = val.to_string();
+            i += 1;
+            continue;
+        }
+        if (arg == "-C" || arg == "--codegen" || is_non_codegen_two_arg_flag(arg))
+            && args.get(i + 1).is_some_and(|next| next != "--")
+        {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    let mut extra_filename = String::new();
+    scan_codegen_flags_until_dashdash(args, |item| {
+        if let ScannedArg::Codegen("extra-filename", opt_val) = item {
+            extra_filename = opt_val.unwrap_or("").to_string();
+        }
+    });
+
+    let scope = format!("{crate_name}{extra_filename}");
+    if scope.is_empty()
+        || scope == "."
+        || scope == ".."
+        || scope.len() > 255
+        || scope.chars().any(|c| {
+            c == '/' || c == '\\' || c == '\0' || c.is_ascii_control() || c.is_whitespace()
+        })
+    {
+        return None;
+    }
+    Some(scope)
+}
+
 /// Returns `true` when `req` is a Darwin `ClientVirtualSysroot` link invocation requesting
 /// packed split-debuginfo WITH debuginfo enabled (`args_request_packed_split_debuginfo` &&
 /// `args_enable_debuginfo`), requiring a Linux worker with `dsymutil` installed
@@ -4783,6 +4904,167 @@ mod tests {
                 "linker-plugin-lto=off",
                 "src/lib.rs"
             ])),
+            None
+        );
+    }
+
+    #[test]
+    fn args_request_unpacked_split_debuginfo_handles_spellings_and_last_wins() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        assert!(!args_request_unpacked_split_debuginfo(&s(&["src/lib.rs"])));
+        assert!(args_request_unpacked_split_debuginfo(&s(&[
+            "-C",
+            "split-debuginfo=unpacked",
+            "src/lib.rs"
+        ])));
+        assert!(args_request_unpacked_split_debuginfo(&s(&[
+            "--codegen=split_debuginfo=UNPACKED",
+            "src/lib.rs"
+        ])));
+        assert!(args_request_unpacked_split_debuginfo(&s(&[
+            "-Csplit-debuginfo=off",
+            "-C",
+            "split-debuginfo=unpacked",
+            "src/lib.rs"
+        ])));
+        assert!(!args_request_unpacked_split_debuginfo(&s(&[
+            "-C",
+            "split-debuginfo=unpacked",
+            "-C",
+            "split-debuginfo=off",
+            "src/lib.rs"
+        ])));
+        assert!(!args_request_unpacked_split_debuginfo(&s(&[
+            "src/lib.rs",
+            "--",
+            "-C",
+            "split-debuginfo=unpacked"
+        ])));
+    }
+
+    #[test]
+    fn extract_emit_dir_remap_target_handles_forms_spoofing_and_reset() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            extract_emit_dir_remap_target(&s(&[
+                "--remap-path-prefix",
+                "/__shardc__/emit=/ws/target/release/deps",
+                "src/main.rs"
+            ])),
+            Some("/ws/target/release/deps".to_string())
+        );
+        assert_eq!(
+            extract_emit_dir_remap_target(&s(&[
+                "--remap-path-prefix=/__shardc__/emit=/first",
+                "--remap-path-prefix",
+                "/__shardc__/emit=/second",
+                "src/main.rs"
+            ])),
+            Some("/second".to_string())
+        );
+        // Empty target resets result to None.
+        assert_eq!(
+            extract_emit_dir_remap_target(&s(&[
+                "--remap-path-prefix=/__shardc__/emit=/first",
+                "--remap-path-prefix=/__shardc__/emit=",
+                "src/main.rs"
+            ])),
+            None
+        );
+        // Spoofed inside `--cfg` value is ignored; unrelated remaps are ignored.
+        assert_eq!(
+            extract_emit_dir_remap_target(&s(&[
+                "--cfg",
+                "--remap-path-prefix=/__shardc__/emit=/evil",
+                "--remap-path-prefix=/__shardc__/src=/ws",
+                "src/main.rs"
+            ])),
+            None
+        );
+        // Stops at `--`, including `["--remap-path-prefix", "--", ...]`.
+        assert_eq!(
+            extract_emit_dir_remap_target(&s(&[
+                "--remap-path-prefix",
+                "--",
+                "/__shardc__/emit=/after"
+            ])),
+            None
+        );
+        assert_eq!(
+            extract_emit_dir_remap_target(&s(&[
+                "src/main.rs",
+                "--",
+                "--remap-path-prefix=/__shardc__/emit=/after"
+            ])),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_dtlto_dwo_scope_dir_validates_and_combines_crate_and_extra() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&[
+                "--crate-name",
+                "my_bin",
+                "-C",
+                "extra-filename=-abc123",
+                "src/main.rs"
+            ])),
+            Some("my_bin-abc123".to_string())
+        );
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&["--crate-name=app", "src/main.rs"])),
+            Some("app".to_string())
+        );
+        // Defaults to "crate" if `--crate-name` is absent.
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&["-Cextra_filename=-123", "src/main.rs"])),
+            Some("crate-123".to_string())
+        );
+        // Bare `-C extra-filename` resets extra-filename to empty.
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&[
+                "--crate-name",
+                "app",
+                "-C",
+                "extra-filename=-abc",
+                "-C",
+                "extra-filename",
+                "src/main.rs"
+            ])),
+            Some("app".to_string())
+        );
+        // Spoofed `--cfg --crate-name=evil` is ignored.
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&[
+                "--cfg",
+                "--crate-name=evil",
+                "--crate-name",
+                "good",
+                "src/main.rs"
+            ])),
+            Some("good".to_string())
+        );
+        // Rejects unsafe scope names: `/`, `..`, whitespace, > 255 bytes.
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&["--crate-name=bad/name"])),
+            None
+        );
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&["--crate-name=.."])),
+            None
+        );
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&["--crate-name=has space"])),
+            None
+        );
+        let long_name = "a".repeat(256);
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&[format!("--crate-name={long_name}")]),
             None
         );
     }

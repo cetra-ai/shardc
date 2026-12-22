@@ -2306,6 +2306,25 @@ fn compute_remote_link_routing(
     }
 }
 
+fn compute_linux_unpacked_emit_remap(
+    is_metadata_only: bool,
+    target_triple: &str,
+    debuginfo_enabled: bool,
+    split_debuginfo: Option<&str>,
+    client_out_dir: &Path,
+    cwd: &Path,
+) -> Option<String> {
+    if !is_metadata_only
+        && target_triple.contains("linux")
+        && debuginfo_enabled
+        && split_debuginfo == Some("unpacked")
+    {
+        validated_linux_split_dwarf_emit_remap_target(client_out_dir, cwd)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_wrap_traced(
     config: &Config,
@@ -4059,22 +4078,14 @@ async fn run_wrap_traced(
         &toolchain.llvm_version,
         daemon_caps.as_ref(),
     );
-    let is_dtlto_eligible_link = is_remote_link
-        && (effective_linker_plugin_lto
-            || thinlto_mode != crate::proto::ThinLtoMode::Default as i32
-            || (daemon.is_none()
-                && config.client.transparent_thinlto
-                && classified.transparent_thinlto_eligible_args));
-    let candidate_emit_remap = if !classified.is_metadata_only
-        && target_triple.contains("linux")
-        && classified.debuginfo_enabled
-        && classified.split_debuginfo.as_deref() == Some("unpacked")
-        && !is_dtlto_eligible_link
-    {
-        validated_linux_split_dwarf_emit_remap_target(&classified.client_out_dir, cwd)
-    } else {
-        None
-    };
+    let candidate_emit_remap = compute_linux_unpacked_emit_remap(
+        classified.is_metadata_only,
+        &target_triple,
+        classified.debuginfo_enabled,
+        classified.split_debuginfo.as_deref(),
+        &classified.client_out_dir,
+        cwd,
+    );
     let allow_linux_unpacked = candidate_emit_remap.is_some();
 
     let allow_cgu_sharding = (!is_remote_link

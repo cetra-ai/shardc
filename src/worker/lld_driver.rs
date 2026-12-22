@@ -683,6 +683,19 @@ fn is_two_token_lto_flag(tok: &str) -> bool {
     matches!(tok, "-plugin-opt" | "--plugin-opt")
 }
 
+fn is_single_token_dwo_dir_flag(tok: &str) -> bool {
+    tok.strip_prefix("-plugin-opt=")
+        .or_else(|| tok.strip_prefix("--plugin-opt="))
+        .is_some_and(|v| v.starts_with("dwo_dir="))
+        || tok.starts_with("-lto-dwo-dir=")
+        || tok.starts_with("--lto-dwo-dir=")
+}
+
+fn is_two_token_dwo_dir_flag(flag: &str, val: &str) -> bool {
+    (is_two_token_lto_flag(flag) && val.starts_with("dwo_dir="))
+        || matches!(flag, "-lto-dwo-dir" | "--lto-dwo-dir")
+}
+
 fn is_darwin_single_token_lto_flag(tok: &str) -> bool {
     is_single_token_lto_flag(tok)
 }
@@ -1994,6 +2007,28 @@ pub fn translate_cc_args_to_lld_with_cwd(
             )));
         }
     }
+
+    let mut filtered_args = Vec::with_capacity(translated_args.len());
+    let mut k = 0;
+    while k < translated_args.len() {
+        if is_single_token_dwo_dir_flag(&translated_args[k]) {
+            k += 1;
+            continue;
+        }
+        if k + 1 < translated_args.len()
+            && is_two_token_dwo_dir_flag(&translated_args[k], &translated_args[k + 1])
+        {
+            k += 2;
+            continue;
+        }
+        if matches!(translated_args[k].as_str(), "-lto-dwo-dir" | "--lto-dwo-dir") {
+            k += 1;
+            continue;
+        }
+        filtered_args.push(std::mem::take(&mut translated_args[k]));
+        k += 1;
+    }
+    let translated_args = filtered_args;
 
     let prefix_args = if lld_bin.file_name().and_then(|n| n.to_str()) == Some("rust-lld") {
         vec!["-flavor".to_string(), "gnu".to_string()]
