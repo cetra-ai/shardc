@@ -22,6 +22,7 @@
 #include <memory>
 #include <string>
 #include <system_error>
+#include <type_traits>
 
 namespace {
 
@@ -174,6 +175,34 @@ void uniquifyRange(RangeT &&range, llvm::StringRef suffix,
   }
 }
 
+template <typename ModuleT>
+bool hasNonWhitespaceInlineAsmAndClear(ModuleT &M) {
+  const auto &inline_asm = M.getModuleInlineAsm();
+  if constexpr (std::is_same_v<std::decay_t<decltype(inline_asm)>,
+                               std::string>) {
+    if (!inline_asm.empty()) {
+      for (unsigned char c : inline_asm) {
+        if (!isAsciiWs(c)) {
+          return true;
+        }
+      }
+      M.setModuleInlineAsm("");
+    }
+  } else {
+    if (!inline_asm.empty()) {
+      for (const auto &frag : inline_asm) {
+        for (unsigned char c : frag.Asm) {
+          if (!isAsciiWs(c)) {
+            return true;
+          }
+        }
+      }
+      M.removeModuleInlineAsm();
+    }
+  }
+  return false;
+}
+
 void uniquifyInternalGlobals(llvm::Module &M, llvm::StringRef suffix) {
   std::size_t anon_idx = 0;
   uniquifyRange(M.functions(), suffix, anon_idx);
@@ -233,17 +262,11 @@ int main(int argc, char **argv) {
   }
   std::unique_ptr<llvm::Module> M = std::move(*mod_or_err);
 
-  const std::string &inline_asm = M->getModuleInlineAsm();
-  if (!inline_asm.empty()) {
-    for (unsigned char c : inline_asm) {
-      if (!isAsciiWs(c)) {
-        llvm::errs()
-            << "shardc-bc-split: module has non-empty inline assembly; "
-               "skipping split\n";
-        return 2;
-      }
-    }
-    M->setModuleInlineAsm("");
+  if (hasNonWhitespaceInlineAsmAndClear(*M)) {
+    llvm::errs()
+        << "shardc-bc-split: module has non-empty inline assembly; "
+           "skipping split\n";
+    return 2;
   }
 
   uniquifyInternalGlobals(*M, opts.suffix);
