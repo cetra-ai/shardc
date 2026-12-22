@@ -49,10 +49,10 @@ use crate::coordinator::singleflight::{
 };
 use crate::coordinator::state::{
     AdminWorkerSnapshot, AssignCJobOutcome, AssignDecision, AssignedCJob, AssignedJob, AssignedShard,
-    CAS_PIN_GRACE, ClientShardsAssignment, CoordinatorState, DispatchAccess, JobEvent,
-    LiveReadStep, LiveUploadEntry, LiveUploadRegistry, LiveUploadTerminal, QueueWaiterGuard,
-    ResumeDtltoResult, S3InflightGuard, SessionLeaseError, ShardedAssignment, WorkerDigestLease,
-    extract_crate_name_from_execute_request,
+    CAS_PIN_GRACE, ClientShardsAssignment, CoordinatorState, DispatchAccess, JobDwoOutputLease,
+    JobEvent, LiveReadStep, LiveUploadEntry, LiveUploadRegistry, LiveUploadTerminal,
+    QueueWaiterGuard, ResumeDtltoResult, S3InflightGuard, SessionLeaseError, ShardedAssignment,
+    WorkerDigestLease, extract_crate_name_from_execute_request,
 };
 use crate::coordinator::usage::UsageCounters;
 use crate::proto::admin_service_server::{AdminService, AdminServiceServer};
@@ -76,7 +76,8 @@ use crate::proto::{
     ConfirmPresignedUploadsResponse, CoordinatorToWorker, CratesIoHint, CreateTokenRequest,
     CreateTokenResponse, DeliverShardObjects, DirectBlobHint, DownloadBlobRequest,
     DrainWorkerRequest, DrainWorkerResponse, DrainWorkerSignal, DriverKind, DtltoLeaderParkAck,
-    DtltoLeaderResumeGrant, DtltoTransientChunk, DtltoTransientUploadResponse, ExecuteCRequest,
+    DtltoLeaderResumeGrant, DtltoOutputArtifactKind, DtltoTransientChunk,
+    DtltoTransientUploadResponse, ExecuteCRequest,
     ExecuteCResponse, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetAdminOverviewRequest, GetAdminOverviewResponse, GetBuildRequest,
@@ -606,10 +607,29 @@ fn verify_and_pin_outputs_or_live(
     outputs: &[OutputFile],
     allow_live: bool,
     is_linked_binary: bool,
+    authorized_dwos: Option<&HashMap<String, u64>>,
 ) -> Result<VerifiedOutputs, CasError> {
     let mut pins = Vec::with_capacity(outputs.len());
     let mut committed_outputs = Vec::with_capacity(outputs.len());
     for output in outputs {
+        if crate::stub::is_dwo_output(&output.rel_path)
+            && let Some(allowlist) = authorized_dwos
+            && let Some(&expected_size) = allowlist.get(&output.digest)
+        {
+            if output.size_bytes != expected_size {
+                return Err(CasError::NotFound(output.digest.clone()));
+            }
+            match state.pin_or_verify_blob_any_tier(&output.digest, CAS_PIN_GRACE) {
+                Ok((pin_opt, actual_size)) if actual_size == expected_size => {
+                    if let Some(pin) = pin_opt {
+                        pins.push(pin);
+                    }
+                    committed_outputs.push((output.digest.clone(), actual_size));
+                    continue;
+                }
+                Ok(_) | Err(_) => return Err(CasError::NotFound(output.digest.clone())),
+            }
+        }
         if state.verify_worker_output_provenance(
             worker_token_ids,
             caller_namespace,
@@ -1273,7 +1293,7 @@ async fn try_lookup_single_key_in(
             return Ok(None);
         }
     }
-    match verify_and_pin_outputs_or_live(state, hit_ns, &[], &result.outputs, false, false) {
+    match verify_and_pin_outputs_or_live(state, hit_ns, &[], &result.outputs, false, false, None) {
         Ok((_pins, _committed)) => {
             let cas = Arc::clone(&state.cas);
             let hot_cache = Arc::clone(&state.hot_cache);
@@ -5902,6 +5922,7 @@ async fn run_execute_shards_task(
                                     &shard_files,
                                     false,
                                     false,
+                                    None,
                                 ) {
                                     Ok((pins, committed)) => {
                                         shard_blob_pins.extend(pins);
@@ -6179,6 +6200,7 @@ async fn handle_w0_terminal_event(
             dtlto_fallback: _,
             dtlto_telemetry: _,
             binary_delta: _,
+            dwo_output_lease: _,
         }) => {
             cancel_remaining_shards(state, None, pending_remote_shards, "assembler completed")
                 .await;
@@ -6269,6 +6291,7 @@ async fn handle_w0_terminal_event(
                 &result.outputs,
                 false,
                 false,
+                None,
             ) {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -7076,6 +7099,7 @@ async fn run_bitcode_sharded_attempt(
                         dtlto_fallback: _,
                         dtlto_telemetry: _,
                         mut binary_delta,
+                        dwo_output_lease,
                     }) => {
                         let ice_under_parallel_frontend =
                             result.exit_code == 101 && shard0_parallel_frontend_threads >= 2;
@@ -7267,6 +7291,8 @@ async fn run_bitcode_sharded_attempt(
                             &result.outputs,
                             allow_live,
                             is_linked_bin,
+                            (!dwo_output_lease.authorized_dwos.is_empty())
+                                .then_some(&dwo_output_lease.authorized_dwos),
                         ) {
                             Ok(pair) => pair,
                             Err(err) => {
@@ -7446,6 +7472,7 @@ async fn run_bitcode_sharded_attempt(
                             binary_delta,
                         )
                         .await;
+                        drop(dwo_output_lease);
                         return ShardedAttemptOutcome::Done;
                     }
                     Some(JobEvent::LinkFallback {
@@ -7780,6 +7807,7 @@ async fn run_sharded_attempt(
                                     &shard_files,
                                     false,
                                     false,
+                                    None,
                                 ) {
                                     Ok((pins, committed)) => {
                                         shard_blob_pins.extend(pins);
@@ -9442,6 +9470,7 @@ async fn run_execute_dispatch_body(
                     dtlto_fallback,
                     dtlto_telemetry,
                     mut binary_delta,
+                    dwo_output_lease,
                 }) => {
                     if result.exit_code == 0 {
                         let is_linked_bin = request_is_linked_binary(&req);
@@ -9556,6 +9585,8 @@ async fn run_execute_dispatch_body(
                             &result.outputs,
                             allow_live,
                             is_linked_bin,
+                            (!dwo_output_lease.authorized_dwos.is_empty())
+                                .then_some(&dwo_output_lease.authorized_dwos),
                         ) {
                             Ok((_output_pins, committed_outputs)) => {
                                 let all_outputs_committed = {
@@ -9776,6 +9807,7 @@ async fn run_execute_dispatch_body(
                                     binary_delta,
                                 )
                                 .await;
+                                drop(dwo_output_lease);
                                 return;
                             }
                             Err(e) => {
@@ -10467,6 +10499,7 @@ impl WorkerService for WorkerServiceImpl {
                                             dtlto_fallback: done.dtlto_fallback,
                                             dtlto_telemetry: done.dtlto_telemetry,
                                             binary_delta: done.binary_delta,
+                                            dwo_output_lease: JobDwoOutputLease::default(),
                                         },
                                         None => JobEvent::Failed(
                                             "worker sent JobCompleted without result".to_string(),
@@ -12177,6 +12210,8 @@ impl DtltoService for DtltoServiceImpl {
             _ => return Err(Status::permission_denied("unauthorized caller")),
         };
         let req = request.into_inner();
+        let artifact_kind = DtltoOutputArtifactKind::try_from(req.artifact_kind)
+            .map_err(|_| Status::invalid_argument("invalid artifact_kind"))?;
         if !crate::dtlto_validate::is_valid_blake3_hex(&req.obj_digest) {
             return Err(Status::invalid_argument(format!(
                 "invalid obj_digest {:?}",
@@ -12202,6 +12237,11 @@ impl DtltoService for DtltoServiceImpl {
             req.job_index,
             caller_worker_token_id,
         )?;
+        if artifact_kind == DtltoOutputArtifactKind::Dwo && !ctx.job_has_dwo {
+            return Err(Status::invalid_argument(
+                "DTLTO task did not request split-debuginfo (.dwo)",
+            ));
+        }
 
         let spill_in_flight = self.state.is_s3_spill_in_flight(&req.obj_digest);
         let existing_meta = if spill_in_flight {
@@ -12231,6 +12271,11 @@ impl DtltoService for DtltoServiceImpl {
             }
         }
         if spill_in_flight || existing_meta.is_some() {
+            if artifact_kind == DtltoOutputArtifactKind::Dwo {
+                return Err(Status::failed_precondition(
+                    "DTLTO .dwo upload requires gRPC fallback on S3 collision",
+                ));
+            }
             if !ctx.leader_supports_s3_dtlto {
                 return Err(Status::failed_precondition(
                     "legacy DTLTO leader requires gRPC output upload",
@@ -12284,13 +12329,17 @@ impl DtltoService for DtltoServiceImpl {
             &req.parent_job_id,
             req.job_index,
             caller_worker_token_id,
+            artifact_kind as u8,
             &req.obj_digest,
             req.obj_raw_size,
             ticket_ttl,
         )?;
         let presigned = s3.presign_put(&req.obj_digest).map_err(|e| {
-            self.state
-                .remove_dtlto_persistent_output_ticket(&req.batch_id, &req.task_id);
+            self.state.remove_dtlto_persistent_output_ticket(
+                &req.batch_id,
+                &req.task_id,
+                artifact_kind as u8,
+            );
             let msg = format!(
                 "failed to presign DTLTO S3 PUT for {}: {e}",
                 req.obj_digest
@@ -12332,6 +12381,8 @@ impl DtltoService for DtltoServiceImpl {
             _ => return Err(Status::permission_denied("unauthorized caller")),
         };
         let req = request.into_inner();
+        let artifact_kind = DtltoOutputArtifactKind::try_from(req.artifact_kind)
+            .map_err(|_| Status::invalid_argument("invalid artifact_kind"))?;
         if !crate::dtlto_validate::is_valid_blake3_hex(&req.obj_digest) {
             return Err(Status::invalid_argument(format!(
                 "invalid obj_digest {:?}",
@@ -12357,6 +12408,16 @@ impl DtltoService for DtltoServiceImpl {
             req.job_index,
             caller_worker_token_id,
         )?;
+        if artifact_kind == DtltoOutputArtifactKind::Dwo && !ctx.job_has_dwo {
+            return Err(Status::invalid_argument(
+                "DTLTO task did not request split-debuginfo (.dwo)",
+            ));
+        }
+        if artifact_kind == DtltoOutputArtifactKind::Dwo && req.is_transient_fallback {
+            return Err(Status::invalid_argument(
+                "DTLTO .dwo upload cannot use transient S3 fallback",
+            ));
+        }
 
         if req.is_transient_fallback {
             let s3_key = match self.state.get_dtlto_transient_output_key(
@@ -12422,6 +12483,7 @@ impl DtltoService for DtltoServiceImpl {
             &req.parent_job_id,
             req.job_index,
             caller_worker_token_id,
+            artifact_kind as u8,
             &req.obj_digest,
             req.obj_raw_size,
         ) {
@@ -19175,6 +19237,7 @@ mod tests {
                 std::slice::from_ref(&live_out),
                 false,
                 false,
+                None,
             ),
             Err(CasError::NotFound(_))
         ));
@@ -19187,6 +19250,7 @@ mod tests {
                 std::slice::from_ref(&live_out),
                 true,
                 false,
+                None,
             )
             .is_ok()
         );
@@ -19201,6 +19265,7 @@ mod tests {
                 &[bad_size_out],
                 true,
                 false,
+                None,
             ),
             Err(CasError::NotFound(_))
         ));
@@ -19225,6 +19290,7 @@ mod tests {
             &[live_out],
             true,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(pins.len(), 1);
@@ -19258,6 +19324,7 @@ mod tests {
                 &[abort_out],
                 true,
                 false,
+                None,
             ),
             Err(CasError::NotFound(_))
         ));
@@ -35610,6 +35677,7 @@ mod tests {
             &live_outputs,
             true,
             true,
+            None,
         )
         .unwrap();
         assert_eq!(

@@ -533,6 +533,7 @@ pub enum JobEvent {
         dtlto_fallback: bool,
         dtlto_telemetry: Option<DtltoJobTelemetry>,
         binary_delta: Option<BinaryDeltaDelivery>,
+        dwo_output_lease: JobDwoOutputLease,
     },
     CCompleted {
         result: crate::proto::CObjectResult,
@@ -705,6 +706,7 @@ struct WorkerSessionEntry {
     supports_darwin_dsymutil: bool,
     supports_darwin_llvm_ar: bool,
     supports_binary_delta: bool,
+    supports_dtlto_split_debuginfo: bool,
     dtlto_clang_backends: Vec<crate::proto::DtltoClangBackend>,
     cas_advertise_url: Option<String>,
     direct_fetch_hmac_secret: Option<DirectFetchSecret>,
@@ -924,6 +926,67 @@ pub(crate) fn max_client_dtlto_zstd_bound(
 }
 
 #[derive(Debug, Default)]
+pub struct JobDwoOutputLease {
+    /// Verified `(dwo_digest -> dwo_raw_size)` allowlist produced by DTLTO tasks or cache hits
+    /// for this parent link job.
+    pub authorized_dwos: HashMap<String, u64>,
+    pub local_pins: Vec<PinGuard>,
+    s3_pinned_digests: Vec<String>,
+    s3_pins_store: Option<Arc<Mutex<HashMap<String, usize>>>>,
+}
+
+impl JobDwoOutputLease {
+    pub(crate) fn new(s3_pins_store: Arc<Mutex<HashMap<String, usize>>>) -> Self {
+        Self {
+            authorized_dwos: HashMap::new(),
+            local_pins: Vec::new(),
+            s3_pinned_digests: Vec::new(),
+            s3_pins_store: Some(s3_pins_store),
+        }
+    }
+
+    pub(crate) fn attach(
+        &mut self,
+        dwo_digest: String,
+        dwo_raw_size: u64,
+        local_pin: Option<PinGuard>,
+        s3_pin: Option<String>,
+    ) {
+        self.authorized_dwos.insert(dwo_digest, dwo_raw_size);
+        if let Some(pin) = local_pin {
+            self.local_pins.push(pin);
+        }
+        if let Some(d) = s3_pin {
+            self.s3_pinned_digests.push(d);
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.authorized_dwos.is_empty()
+            && self.local_pins.is_empty()
+            && self.s3_pinned_digests.is_empty()
+    }
+}
+
+impl Drop for JobDwoOutputLease {
+    fn drop(&mut self) {
+        if let Some(store) = self.s3_pins_store.take()
+            && !self.s3_pinned_digests.is_empty()
+            && let Ok(mut pins) = store.lock()
+        {
+            for d in self.s3_pinned_digests.drain(..) {
+                if let Some(count) = pins.get_mut(&d) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        pins.remove(&d);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct DtltoLeaderOutputLease {
     pub(crate) output_pins: Vec<PinGuard>,
     pub(crate) s3_pinned_digests: Vec<String>,
@@ -1093,7 +1156,7 @@ struct DtltoBatchState {
     digest_to_s3_item_id: HashMap<String, String>,
     s3_input_cleanup_keys: Vec<String>,
     s3_transient_output_keys: HashMap<String, (u32, String, String, u64, bool)>,
-    s3_persistent_output_tickets: HashMap<String, (String, u64, Instant)>,
+    s3_persistent_output_tickets: HashMap<(String, u8), (String, u64, Instant)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1141,12 +1204,14 @@ struct DtltoCleanupWork {
     drop_output_pins: Vec<PinGuard>,
     release_s3_pins: Vec<String>,
     s3_delete_keys: Vec<String>,
+    drop_dwo_leases: Vec<JobDwoOutputLease>,
 }
 
 pub(crate) struct DtltoOutputTaskContext {
     pub batch_ns: String,
     pub leader_supports_s3_dtlto: bool,
     pub peer_token_id: Option<String>,
+    pub job_has_dwo: bool,
 }
 
 fn pending_resume_waiters_for_worker(
@@ -1670,6 +1735,7 @@ struct InFlightJob {
     require_microvm: bool,
     leader_token_id: Option<String>,
     dtlto_lease: DtltoLeaderOutputLease,
+    dwo_output_lease: JobDwoOutputLease,
     sticky_link_key: Option<StickyLinkLeaderKey>,
     delta_base_digest: Option<String>,
     pending_binary_delta_grant: Option<PendingBinaryDeltaGrant>,
@@ -2033,9 +2099,9 @@ pub struct CoordinatorState {
     inner: Mutex<RegistryInner>,
     worker_cas_auth: Mutex<WorkerCasAuthInner>,
     session_leases: Mutex<SessionLeaseInner>,
-    /// Refcounted S3-only `.o` pins held for active DTLTO parent jobs.
+    /// Refcounted S3-only `.o`/`.dwo` pins held for active DTLTO parent jobs.
     /// Lock order: acquired strictly AFTER `pin_evict_gate` or standalone; NEVER nested inside `self.inner.lock()`.
-    dtlto_s3_pins: Mutex<HashMap<String, usize>>,
+    dtlto_s3_pins: Arc<Mutex<HashMap<String, usize>>>,
     /// Outermost synchronization gate between `verify_and_pin_outputs_in` (shared read guard)
     /// and CAS/visibility/S3 evictors (`enforce_tenant_private_cas_quota`,
     /// `reclaim_evicted_binary_blobs`, `reclaim_evicted_dtlto_blobs`, `purge_tenant_cache`, exclusive write guard).
@@ -2393,7 +2459,7 @@ impl CoordinatorState {
             inner: Mutex::new(RegistryInner::default()),
             worker_cas_auth: Mutex::new(WorkerCasAuthInner::default()),
             session_leases: Mutex::new(SessionLeaseInner::default()),
-            dtlto_s3_pins: Mutex::new(HashMap::new()),
+            dtlto_s3_pins: Arc::new(Mutex::new(HashMap::new())),
             pin_evict_gate: std::sync::RwLock::new(()),
             tenant_cas_quotas: Mutex::new(initial_quotas),
             metrics_local_addr: OnceLock::new(),
@@ -3121,6 +3187,9 @@ impl CoordinatorState {
             let mut toolchains = reg.toolchains;
             clamp_toolchains_for_sandbox(&mut toolchains, &sandbox_mode);
             let dtlto_clang_backends = sanitize_dtlto_clang_backends(&reg.dtlto_clang_backends);
+            let supports_dtlto_split_debuginfo = reg.supports_dtlto_split_debuginfo
+                && sandbox_mode == crate::config::SANDBOX_MODE_LINUX_NS
+                && !dtlto_clang_backends.is_empty();
             let new_entry = WorkerSessionEntry {
                 worker_id: reg.worker_id.clone(),
                 session_id,
@@ -3156,6 +3225,7 @@ impl CoordinatorState {
                 supports_darwin_dsymutil: reg.supports_darwin_dsymutil,
                 supports_darwin_llvm_ar: reg.supports_darwin_llvm_ar,
                 supports_binary_delta: reg.supports_binary_delta,
+                supports_dtlto_split_debuginfo,
                 dtlto_clang_backends,
                 cas_advertise_url,
                 direct_fetch_hmac_secret,
@@ -4524,6 +4594,7 @@ impl CoordinatorState {
                 require_microvm: access.require_microvm,
                 leader_token_id: owner_token_id.clone(),
                 dtlto_lease: DtltoLeaderOutputLease::default(),
+                dwo_output_lease: JobDwoOutputLease::new(Arc::clone(&self.dtlto_s3_pins)),
                 sticky_link_key,
                 delta_base_digest,
                 pending_binary_delta_grant: None,
@@ -4747,6 +4818,7 @@ impl CoordinatorState {
                 require_microvm: access.require_microvm,
                 leader_token_id: owner_token_id.clone(),
                 dtlto_lease: DtltoLeaderOutputLease::default(),
+                dwo_output_lease: JobDwoOutputLease::new(Arc::clone(&self.dtlto_s3_pins)),
                 sticky_link_key: None,
                 delta_base_digest: None,
                 pending_binary_delta_grant: None,
@@ -4893,6 +4965,7 @@ impl CoordinatorState {
                     require_microvm: access.require_microvm,
                     leader_token_id: owner_token_id.clone(),
                     dtlto_lease: DtltoLeaderOutputLease::default(),
+                    dwo_output_lease: JobDwoOutputLease::new(Arc::clone(&self.dtlto_s3_pins)),
                     sticky_link_key: None,
                     delta_base_digest: None,
                     pending_binary_delta_grant: None,
@@ -5055,6 +5128,7 @@ impl CoordinatorState {
                     require_microvm: access.require_microvm,
                     leader_token_id: owner_token_id.clone(),
                     dtlto_lease: DtltoLeaderOutputLease::default(),
+                    dwo_output_lease: JobDwoOutputLease::new(Arc::clone(&self.dtlto_s3_pins)),
                     sticky_link_key: None,
                     delta_base_digest: None,
                     pending_binary_delta_grant: None,
@@ -5310,6 +5384,7 @@ impl CoordinatorState {
                 require_microvm: access.require_microvm,
                 leader_token_id: owner_token_id.clone(),
                 dtlto_lease: DtltoLeaderOutputLease::default(),
+                dwo_output_lease: JobDwoOutputLease::new(Arc::clone(&self.dtlto_s3_pins)),
                 sticky_link_key,
                 delta_base_digest,
                 pending_binary_delta_grant: None,
@@ -5955,6 +6030,7 @@ impl CoordinatorState {
             dtlto_counts,
             delta_base_digest,
             mut pending_grant,
+            dwo_output_lease,
         ) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let existing = inner.in_flight_jobs.get(job_id)?;
@@ -5962,6 +6038,7 @@ impl CoordinatorState {
                 return None;
             }
             let mut job = inner.in_flight_jobs.remove(job_id).expect("checked above");
+            let dwo_output_lease = std::mem::take(&mut job.dwo_output_lease);
             let dtlto_counts = (
                 job.dtlto_lease.dtlto_jobs,
                 job.dtlto_lease.dtlto_hits,
@@ -6018,6 +6095,7 @@ impl CoordinatorState {
                 dtlto_counts,
                 delta_base_digest,
                 pending_grant,
+                dwo_output_lease,
             )
         };
 
@@ -6029,6 +6107,7 @@ impl CoordinatorState {
                 dtlto_fallback,
                 dtlto_telemetry,
                 binary_delta,
+                dwo_output_lease: _,
             } => {
                 let validated_binary_delta = match binary_delta {
                     Some(mut bd) => {
@@ -6145,6 +6224,14 @@ impl CoordinatorState {
                 if let Some(grant) = pending_grant.take() {
                     cleanup.s3_delete_keys.push(grant.s3_key);
                 }
+                let handed_off_dwo_lease = if result.exit_code == 0 {
+                    dwo_output_lease
+                } else {
+                    if !dwo_output_lease.is_empty() {
+                        cleanup.drop_dwo_leases.push(dwo_output_lease);
+                    }
+                    JobDwoOutputLease::default()
+                };
                 JobEvent::Completed {
                     result,
                     inline_outputs,
@@ -6157,11 +6244,15 @@ impl CoordinatorState {
                         dtlto_telemetry,
                     ),
                     binary_delta: validated_binary_delta,
+                    dwo_output_lease: handed_off_dwo_lease,
                 }
             }
             other => {
                 if let Some(grant) = pending_grant.take() {
                     cleanup.s3_delete_keys.push(grant.s3_key);
+                }
+                if !dwo_output_lease.is_empty() {
+                    cleanup.drop_dwo_leases.push(dwo_output_lease);
                 }
                 other
             }
@@ -6416,6 +6507,7 @@ impl CoordinatorState {
             self.remove_dtlto_s3_pins(&cleanup.release_s3_pins);
         }
         drop(cleanup.drop_output_pins);
+        drop(cleanup.drop_dwo_leases);
         if !cleanup.s3_delete_keys.is_empty()
             && let Some(ref s3) = self.s3_cas
             && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -6544,6 +6636,7 @@ impl CoordinatorState {
         let hit_local_pins = lookup.hit_local_pins;
         let hit_s3_pins = lookup.hit_s3_pins;
         let hit_authed_digests = lookup.hit_authed_digests;
+        let hit_dwo_entries = lookup.hit_dwo_entries;
         let miss_jobs = lookup.miss_jobs;
 
         let leader_supports_s3_dtlto = !submit.input_sizes.is_empty();
@@ -6579,7 +6672,8 @@ impl CoordinatorState {
         let rollback_post_lookup = |batch_pins: HashMap<String, PinGuard>,
                                     hit_local_pins: Vec<PinGuard>,
                                     hit_s3_pins: Vec<String>,
-                                    hit_authed_digests: Vec<String>| {
+                                    hit_authed_digests: Vec<String>,
+                                    hit_dwo_entries: Vec<(String, u64, Option<PinGuard>, Option<String>)>| {
             if !batch_pins.is_empty() {
                 let pinned_digests: Vec<String> = batch_pins.keys().cloned().collect();
                 let pins: Vec<PinGuard> = batch_pins.into_values().collect();
@@ -6589,6 +6683,16 @@ impl CoordinatorState {
             drop(hit_local_pins);
             if !hit_s3_pins.is_empty() {
                 self.remove_dtlto_s3_pins(&hit_s3_pins);
+            }
+            let mut dwo_s3_pins = Vec::new();
+            for (_dwo_digest, _dwo_size, dwo_local_pin, dwo_s3_pin) in hit_dwo_entries {
+                drop(dwo_local_pin);
+                if let Some(d) = dwo_s3_pin {
+                    dwo_s3_pins.push(d);
+                }
+            }
+            if !dwo_s3_pins.is_empty() {
+                self.remove_dtlto_s3_pins(&dwo_s3_pins);
             }
             if let Some(ref tok) = leader_tok_owned
                 && !hit_authed_digests.is_empty()
@@ -6601,7 +6705,13 @@ impl CoordinatorState {
             && !missing_digests.is_empty()
             && self.dtlto_transient.max_bytes() == 0
         {
-            rollback_post_lookup(batch_pins, hit_local_pins, hit_s3_pins, hit_authed_digests);
+            rollback_post_lookup(
+                batch_pins,
+                hit_local_pins,
+                hit_s3_pins,
+                hit_authed_digests,
+                hit_dwo_entries,
+            );
             return reject(
                 "DTLTO transient store is disabled (dtlto_transient_cas_max_bytes=0)".to_string(),
             );
@@ -6626,6 +6736,7 @@ impl CoordinatorState {
                         hit_local_pins,
                         hit_s3_pins,
                         hit_authed_digests,
+                        hit_dwo_entries,
                     );
                     return reject(format!("missing input_size for digest {d}"));
                 };
@@ -6639,6 +6750,7 @@ impl CoordinatorState {
                         hit_local_pins,
                         hit_s3_pins,
                         hit_authed_digests,
+                        hit_dwo_entries,
                     );
                     return reject(format!("failed to plan DTLTO S3 items: {err}"));
                 }
@@ -6664,6 +6776,7 @@ impl CoordinatorState {
                             hit_local_pins,
                             hit_s3_pins,
                             hit_authed_digests,
+                            hit_dwo_entries,
                         );
                         return reject(format!("invalid DTLTO S3 transient key: {err}"));
                     }
@@ -6676,6 +6789,7 @@ impl CoordinatorState {
                             hit_local_pins,
                             hit_s3_pins,
                             hit_authed_digests,
+                            hit_dwo_entries,
                         );
                         return reject(format!("failed to presign DTLTO S3 upload: {err}"));
                     }
@@ -6720,6 +6834,7 @@ impl CoordinatorState {
                     hit_local_pins,
                     hit_s3_pins,
                     hit_authed_digests,
+                    hit_dwo_entries,
                 ))
             } else if inner.dtlto_batches.contains_key(&submit.batch_id) {
                 Some((
@@ -6728,6 +6843,7 @@ impl CoordinatorState {
                     hit_local_pins,
                     hit_s3_pins,
                     hit_authed_digests,
+                    hit_dwo_entries,
                 ))
             } else {
                 let lease = leader_lease_mut_locked(&mut inner, &leader).expect("checked above");
@@ -6739,6 +6855,20 @@ impl CoordinatorState {
                     hit_s3_pins,
                     hit_authed_digests,
                 );
+                if !hit_dwo_entries.is_empty() {
+                    let parent_job = inner
+                        .in_flight_jobs
+                        .get_mut(&submit.parent_job_id)
+                        .expect("checked above");
+                    for (dwo_digest, dwo_raw_size, dwo_local_pin, dwo_s3_pin) in hit_dwo_entries {
+                        parent_job.dwo_output_lease.attach(
+                            dwo_digest,
+                            dwo_raw_size,
+                            dwo_local_pin,
+                            dwo_s3_pin,
+                        );
+                    }
+                }
                 if hit_count > 0 {
                     self.dtlto_cache_hits_total
                         .fetch_add(hit_count, Ordering::Relaxed);
@@ -6783,8 +6913,16 @@ impl CoordinatorState {
             }
         };
 
-        if let Some((reason, stale_pins, local_pins, s3_pins, authed_digests)) = race_rejected {
-            rollback_post_lookup(stale_pins, local_pins, s3_pins, authed_digests);
+        if let Some((reason, stale_pins, local_pins, s3_pins, authed_digests, dwo_entries)) =
+            race_rejected
+        {
+            rollback_post_lookup(
+                stale_pins,
+                local_pins,
+                s3_pins,
+                authed_digests,
+                dwo_entries,
+            );
             return reject(reason);
         }
 
@@ -7068,6 +7206,7 @@ impl CoordinatorState {
             batch_ns: batch.namespace.clone(),
             leader_supports_s3_dtlto: batch.leader_supports_s3_dtlto,
             peer_token_id: task.peer_token_id.clone(),
+            job_has_dwo: !task.job_spec.dwo_file_name.is_empty(),
         })
     }
 
@@ -7204,6 +7343,7 @@ impl CoordinatorState {
         parent_job_id: &str,
         job_index: u32,
         caller_worker_token_id: Option<&str>,
+        artifact_kind: u8,
         obj_digest: &str,
         obj_raw_size: u64,
         ttl: Duration,
@@ -7233,24 +7373,33 @@ impl CoordinatorState {
         batch
             .s3_persistent_output_tickets
             .retain(|_, (_, _, exp)| *exp > now);
-        if batch.s3_persistent_output_tickets.len() >= crate::dtlto_validate::MAX_DTLTO_JOBS_PER_LINK
-            && !batch.s3_persistent_output_tickets.contains_key(task_id)
+        let ticket_key = (task_id.to_string(), artifact_kind);
+        if batch.s3_persistent_output_tickets.len()
+            >= 2 * crate::dtlto_validate::MAX_DTLTO_JOBS_PER_LINK
+            && !batch.s3_persistent_output_tickets.contains_key(&ticket_key)
         {
             return Err(Status::resource_exhausted(
                 "DTLTO persistent output upload ticket limit reached",
             ));
         }
         batch.s3_persistent_output_tickets.insert(
-            task_id.to_string(),
+            ticket_key,
             (obj_digest.to_string(), obj_raw_size, now + ttl),
         );
         Ok(())
     }
 
-    pub(crate) fn remove_dtlto_persistent_output_ticket(&self, batch_id: &str, task_id: &str) {
+    pub(crate) fn remove_dtlto_persistent_output_ticket(
+        &self,
+        batch_id: &str,
+        task_id: &str,
+        artifact_kind: u8,
+    ) {
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
         if let Some(batch) = inner.dtlto_batches.get_mut(batch_id) {
-            batch.s3_persistent_output_tickets.remove(task_id);
+            batch
+                .s3_persistent_output_tickets
+                .remove(&(task_id.to_string(), artifact_kind));
         }
     }
 
@@ -7261,6 +7410,7 @@ impl CoordinatorState {
         parent_job_id: &str,
         job_index: u32,
         caller_worker_token_id: Option<&str>,
+        artifact_kind: u8,
         obj_digest: &str,
         obj_raw_size: u64,
     ) -> Result<(), String> {
@@ -7283,8 +7433,9 @@ impl CoordinatorState {
         let Some(batch) = inner.dtlto_batches.get_mut(batch_id) else {
             return Err("DTLTO batch no longer active".to_string());
         };
-        let Some((exp_digest, exp_raw_size, expires_at)) =
-            batch.s3_persistent_output_tickets.remove(task_id)
+        let Some((exp_digest, exp_raw_size, expires_at)) = batch
+            .s3_persistent_output_tickets
+            .remove(&(task_id.to_string(), artifact_kind))
         else {
             return Err("missing or expired DTLTO persistent output upload ticket".to_string());
         };
@@ -7442,6 +7593,7 @@ impl CoordinatorState {
         let mut hit_local_pins: Vec<PinGuard> = Vec::new();
         let mut hit_s3_pins: Vec<String> = Vec::new();
         let mut hit_authed_digests: Vec<String> = Vec::new();
+        let mut hit_dwo_entries: Vec<(String, u64, Option<PinGuard>, Option<String>)> = Vec::new();
         let mut miss_jobs: Vec<(ThinLtoJobSpec, Option<String>)> = Vec::new();
 
         if !cache_active {
@@ -7451,6 +7603,7 @@ impl CoordinatorState {
                 hit_local_pins,
                 hit_s3_pins,
                 hit_authed_digests,
+                hit_dwo_entries,
                 miss_jobs,
             };
         }
@@ -7507,6 +7660,11 @@ impl CoordinatorState {
                     .as_ref()
                     .and_then(|k| cached_map.get(k).map(|obj| (k, obj)));
                 if let Some((key, cached_obj)) = hit_obj {
+                    if job.dwo_file_name.is_empty() && cached_obj.dwo_digest.is_some() {
+                        stale_keys.push(key.clone());
+                        miss_jobs.push((job, key_opt));
+                        continue;
+                    }
                     let vis_ok = self
                         .cas_visibility
                         .as_ref()
@@ -7516,31 +7674,74 @@ impl CoordinatorState {
                             .pin_or_verify_blob_any_tier(&cached_obj.obj_digest, Duration::ZERO)
                         && raw_size == cached_obj.obj_raw_size
                     {
-                        if let Some(pin) = maybe_local_pin {
-                            hit_local_pins.push(pin);
-                        } else {
-                            self.add_dtlto_s3_pins(std::slice::from_ref(&cached_obj.obj_digest));
-                            hit_s3_pins.push(cached_obj.obj_digest.clone());
+                        let mut dwo_ok = true;
+                        let mut verified_dwo: Option<(String, u64, Option<PinGuard>, Option<String>)> =
+                            None;
+                        if let Some(ref dwo_digest) = cached_obj.dwo_digest {
+                            let dwo_vis_ok = self
+                                .cas_visibility
+                                .as_ref()
+                                .is_none_or(|vis| vis.has_dtlto_blob(cache_ns, dwo_digest));
+                            if dwo_vis_ok
+                                && let Ok((maybe_dwo_pin, dwo_actual_size)) =
+                                    self.pin_or_verify_blob_any_tier(dwo_digest, Duration::ZERO)
+                                && dwo_actual_size == cached_obj.dwo_raw_size
+                            {
+                                let dwo_s3_pin = if maybe_dwo_pin.is_none() {
+                                    self.add_dtlto_s3_pins(std::slice::from_ref(dwo_digest));
+                                    Some(dwo_digest.clone())
+                                } else {
+                                    None
+                                };
+                                verified_dwo = Some((
+                                    dwo_digest.clone(),
+                                    cached_obj.dwo_raw_size,
+                                    maybe_dwo_pin,
+                                    dwo_s3_pin,
+                                ));
+                            } else {
+                                dwo_ok = false;
+                            }
                         }
-                        hit_digests.push(cached_obj.obj_digest.clone());
-                        if leader_token_id.is_some() {
-                            hit_authed_digests.push(cached_obj.obj_digest.clone());
+
+                        if dwo_ok {
+                            if let Some(pin) = maybe_local_pin {
+                                hit_local_pins.push(pin);
+                            } else {
+                                self.add_dtlto_s3_pins(std::slice::from_ref(
+                                    &cached_obj.obj_digest,
+                                ));
+                                hit_s3_pins.push(cached_obj.obj_digest.clone());
+                            }
+                            hit_digests.push(cached_obj.obj_digest.clone());
+                            if leader_token_id.is_some() {
+                                hit_authed_digests.push(cached_obj.obj_digest.clone());
+                            }
+                            let (dwo_digest, dwo_raw_size) =
+                                if let Some((dwo_d, dwo_sz, dwo_lpin, dwo_spin)) = verified_dwo {
+                                    hit_digests.push(dwo_d.clone());
+                                    hit_dwo_entries.push((dwo_d.clone(), dwo_sz, dwo_lpin, dwo_spin));
+                                    (dwo_d, dwo_sz)
+                                } else {
+                                    (String::new(), 0)
+                                };
+                            hit_results.push(ThinLtoJobResult {
+                                batch_id: batch_id.to_string(),
+                                parent_job_id: parent_job_id.to_string(),
+                                job_index: job.job_index,
+                                compile_locally: false,
+                                obj_digest: cached_obj.obj_digest.clone(),
+                                obj_raw_size: cached_obj.obj_raw_size,
+                                obj_zstd_inline: Vec::new(),
+                                error: String::new(),
+                                from_cache: true,
+                                transient_obj_presigned_get_url: String::new(),
+                                dwo_digest,
+                                dwo_raw_size,
+                            });
+                            continue;
                         }
-                        hit_results.push(ThinLtoJobResult {
-                            batch_id: batch_id.to_string(),
-                            parent_job_id: parent_job_id.to_string(),
-                            job_index: job.job_index,
-                            compile_locally: false,
-                            obj_digest: cached_obj.obj_digest.clone(),
-                            obj_raw_size: cached_obj.obj_raw_size,
-                            obj_zstd_inline: Vec::new(),
-                            error: String::new(),
-                            from_cache: true,
-                            transient_obj_presigned_get_url: String::new(),
-                            dwo_digest: String::new(),
-                            dwo_raw_size: 0,
-                        });
-                        continue;
+                        drop(maybe_local_pin);
                     }
                     stale_keys.push(key.clone());
                 }
@@ -7582,6 +7783,7 @@ impl CoordinatorState {
             hit_local_pins,
             hit_s3_pins,
             hit_authed_digests,
+            hit_dwo_entries,
             miss_jobs,
         }
     }
@@ -7767,7 +7969,20 @@ impl CoordinatorState {
         let hit_results = lookup.hit_results;
         let hit_local_pins = lookup.hit_local_pins;
         let hit_s3_pins = lookup.hit_s3_pins;
+        let hit_dwo_entries = lookup.hit_dwo_entries;
         let miss_jobs = lookup.miss_jobs;
+        if !hit_dwo_entries.is_empty() {
+            let mut dwo_s3_pins = Vec::new();
+            for (_dwo_digest, _dwo_size, dwo_local_pin, dwo_s3_pin) in hit_dwo_entries {
+                drop(dwo_local_pin);
+                if let Some(d) = dwo_s3_pin {
+                    dwo_s3_pins.push(d);
+                }
+            }
+            if !dwo_s3_pins.is_empty() {
+                self.remove_dtlto_s3_pins(&dwo_s3_pins);
+            }
+        }
 
         let mut miss_unique_set = BTreeSet::new();
         for (job, _) in &miss_jobs {
@@ -8334,7 +8549,10 @@ impl CoordinatorState {
                 .dtlto_batches
                 .get_mut(&task.batch_id)
                 .map(|b| {
-                    b.s3_persistent_output_tickets.remove(&done.task_id);
+                    b.s3_persistent_output_tickets
+                        .remove(&(done.task_id.clone(), 0));
+                    b.s3_persistent_output_tickets
+                        .remove(&(done.task_id.clone(), 1));
                     (b.leader.token_id().map(str::to_string), b.namespace.clone())
                 })
             {
@@ -8357,6 +8575,9 @@ impl CoordinatorState {
         let mut coord_error = String::new();
         let mut output_pin: Option<PinGuard> = None;
         let mut cas_s3_pin: Option<String> = None;
+        let mut dwo_pin: Option<PinGuard> = None;
+        let mut dwo_s3_pin: Option<String> = None;
+        let mut verified_dwo: Option<(String, u64)> = None;
         let mut authed_leader_cas_digest: Option<String> = None;
         let mut transient_s3_key: Option<String> = None;
         let mut transient_get_url = String::new();
@@ -8375,6 +8596,7 @@ impl CoordinatorState {
             && done.obj_raw_size <= self.config.dtlto_cache_max_bytes_per_tenant;
 
         if done.ok {
+            // 1. Basic `obj` header checks.
             if !crate::dtlto_validate::is_valid_blake3_hex(&done.obj_digest) {
                 effective_ok = false;
                 coord_error = format!("invalid DTLTO output digest {:?}", done.obj_digest);
@@ -8385,324 +8607,330 @@ impl CoordinatorState {
                 effective_ok = false;
                 coord_error =
                     "DTLTO transient S3 output must not include inline payload".to_string();
-            } else if done.obj_is_transient_s3 {
-                let removed = {
-                    let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-                    inner
-                        .dtlto_batches
-                        .get_mut(&task.batch_id)
-                        .and_then(|b| b.s3_transient_output_keys.remove(&done.task_id))
-                };
-                match removed {
-                    None => {
-                        effective_ok = false;
-                        coord_error = format!(
-                            "missing DTLTO transient S3 output registration for task {}",
-                            done.task_id
-                        );
-                    }
-                    Some((job_index, s3_key, expected_digest, expected_raw_size, confirmed)) => {
-                        if !confirmed
-                            || job_index != done.job_index
-                            || job_index != task.job_spec.job_index
-                            || expected_digest != done.obj_digest
-                            || expected_raw_size != done.obj_raw_size
-                        {
-                            orphan_s3_delete_key = Some(s3_key);
-                            effective_ok = false;
-                            coord_error = format!(
-                                "DTLTO transient S3 output verification failed for task {}",
-                                done.task_id
-                            );
-                        } else if let Some(ref s3) = self.s3_cas {
-                            match s3.presign_get_key(&s3_key) {
-                                Ok(presigned) => {
-                                    transient_s3_key = Some(s3_key);
-                                    transient_get_url = presigned.url;
-                                }
-                                Err(err) => {
-                                    orphan_s3_delete_key = Some(s3_key);
-                                    effective_ok = false;
-                                    coord_error = format!(
-                                        "failed to presign transient DTLTO S3 GET: {err}"
-                                    );
-                                }
-                            }
-                        } else {
-                            orphan_s3_delete_key = Some(s3_key);
-                            effective_ok = false;
-                            coord_error =
-                                "S3 CAS not configured for transient DTLTO output".to_string();
-                        }
-                    }
-                }
-            } else if !done.obj_zstd_inline.is_empty() {
-                let raw_ok =
-                    done.obj_raw_size <= crate::worker::bitcode::BITCODE_INLINE_MAX_RAW_BYTES as u64;
-                let wire_ok = raw_ok
-                    && done.obj_zstd_inline.len()
-                        <= crate::worker::bitcode::bitcode_inline_max_wire_bytes(
-                            done.obj_raw_size as usize,
-                        );
-                if !wire_ok {
+            }
+
+            // 2. `.dwo` validation, provenance & pinning (BEFORE `obj` transport branches).
+            if effective_ok && !done.dwo_digest.is_empty() {
+                if task.job_spec.dwo_file_name.is_empty() {
                     effective_ok = false;
-                    coord_error = format!(
-                        "DTLTO inline output exceeds size limits (raw={}, zstd={})",
-                        done.obj_raw_size,
-                        done.obj_zstd_inline.len()
-                    );
-                } else {
-                    match crate::worker::bitcode::decompress_bitcode_inline(
-                        &done.obj_zstd_inline,
-                        done.obj_raw_size as usize,
-                    ) {
-                        Ok(raw) => {
-                            let actual_digest = blake3::hash(&raw).to_hex().to_string();
-                            if raw.len() as u64 != done.obj_raw_size
-                                || actual_digest != done.obj_digest
-                            {
-                                effective_ok = false;
-                                coord_error = format!(
-                                    "DTLTO inline output integrity mismatch (expected {} bytes / {}, got {} bytes / {})",
-                                    done.obj_raw_size,
-                                    done.obj_digest,
-                                    raw.len(),
-                                    actual_digest
-                                );
-                            } else if can_cache {
-                                let cache_key = task.cache_key.as_deref().expect("checked above");
-                                match self.cas.put_bytes_and_pin(
-                                    Some(&done.obj_digest),
-                                    false,
-                                    &raw,
-                                    Duration::ZERO,
-                                ) {
-                                    Ok((_, temp_pin)) => {
-                                        let put_outcome = {
-                                            let _gate = self
-                                                .pin_evict_gate
-                                                .read()
-                                                .expect("pin_evict_gate poisoned");
-                                            let (had_vis, vis_ok) = match self.cas_visibility {
-                                                Some(ref vis) => {
-                                                    let had_vis = vis
-                                                        .has_dtlto_blob(cache_ns, &done.obj_digest);
-                                                    if let Err(err) = vis.record_dtlto_blob(
-                                                        cache_ns,
-                                                        &done.obj_digest,
-                                                        done.obj_raw_size,
-                                                    ) {
-                                                        tracing::warn!(
-                                                            namespace = cache_ns,
-                                                            digest = %done.obj_digest,
-                                                            error = %err,
-                                                            "failed to record inline DTLTO blob in cas_visibility"
-                                                        );
-                                                        (had_vis, false)
-                                                    } else {
-                                                        (had_vis, true)
-                                                    }
-                                                }
-                                                None => (false, true),
-                                            };
-                                            if vis_ok {
-                                                match self.action_cache.put_dtlto_object(
-                                                    cache_ns,
-                                                    cache_key,
-                                                    &done.obj_digest,
-                                                    done.obj_raw_size,
-                                                    None,
-                                                    self.config.dtlto_cache_max_entries_per_tenant,
-                                                    self.config.dtlto_cache_max_bytes_per_tenant,
-                                                ) {
-                                                    Ok(outcome) => {
-                                                        self.enqueue_s3_spill(
-                                                            done.obj_digest.clone(),
-                                                            done.obj_raw_size,
-                                                        );
-                                                        Some(outcome)
-                                                    }
-                                                    Err(err) => {
-                                                        if !had_vis
-                                                            && let Some(ref vis) =
-                                                                self.cas_visibility
-                                                        {
-                                                            let _ = vis
-                                                                .remove_dtlto_namespace_digest(
-                                                                    cache_ns,
-                                                                    &done.obj_digest,
-                                                                );
-                                                        }
-                                                        tracing::warn!(
-                                                            namespace = cache_ns,
-                                                            digest = %done.obj_digest,
-                                                            error = %err,
-                                                            "failed to store DTLTO object cache entry"
-                                                        );
-                                                        None
-                                                    }
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        };
-                                        drop(temp_pin);
-                                        if let Some(outcome) = put_outcome
-                                            && !outcome.unreferenced_evicted_digests.is_empty()
-                                            && self.cas_visibility.is_some()
-                                        {
-                                            s3_guards.extend(self.reclaim_evicted_dtlto_blobs(
-                                                cache_ns,
-                                                &outcome.unreferenced_evicted_digests,
-                                            ));
-                                        }
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            namespace = cache_ns,
-                                            digest = %done.obj_digest,
-                                            error = %err,
-                                            "failed to ingest inline DTLTO object into CAS; delivering inline only"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            effective_ok = false;
-                            coord_error = format!("DTLTO inline output decompression failed: {err}");
-                        }
-                    }
-                }
-            } else {
-                let peer_tok = peer_token_id.unwrap_or("");
-                if self.is_multi_tenant()
-                    && !self.verify_worker_output_provenance(
-                        &[peer_tok],
-                        &task.namespace,
-                        &done.obj_digest,
-                    )
-                    && !self
-                        .cas_visibility
-                        .as_ref()
-                        .is_some_and(|v| v.has_dtlto_blob(cache_ns, &done.obj_digest))
+                    coord_error =
+                        "unexpected DTLTO .dwo output for non-split-debuginfo task".to_string();
+                } else if !crate::dtlto_validate::is_valid_blake3_hex(&done.dwo_digest) {
+                    effective_ok = false;
+                    coord_error = format!("invalid DTLTO .dwo output digest {:?}", done.dwo_digest);
+                } else if done.dwo_raw_size == 0
+                    || done.dwo_raw_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
                 {
                     effective_ok = false;
                     coord_error = format!(
-                        "DTLTO output digest {} failed worker provenance check",
-                        done.obj_digest
+                        "DTLTO .dwo output size {} outside 1..={}",
+                        done.dwo_raw_size,
+                        crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES
                     );
                 } else {
-                    let put_outcome = {
+                    let peer_tok = peer_token_id.unwrap_or("");
+                    if self.is_multi_tenant()
+                        && !self.verify_worker_output_provenance(
+                            &[peer_tok],
+                            &task.namespace,
+                            &done.dwo_digest,
+                        )
+                        && !self
+                            .cas_visibility
+                            .as_ref()
+                            .is_some_and(|v| v.has_dtlto_blob(cache_ns, &done.dwo_digest))
+                    {
+                        effective_ok = false;
+                        coord_error = format!(
+                            "DTLTO .dwo output digest {} failed worker provenance check",
+                            done.dwo_digest
+                        );
+                    } else {
                         let _gate = self
                             .pin_evict_gate
                             .read()
                             .expect("pin_evict_gate poisoned");
-                        match self.pin_or_verify_blob_any_tier(&done.obj_digest, Duration::ZERO) {
+                        match self.pin_or_verify_blob_any_tier(&done.dwo_digest, Duration::ZERO) {
                             Ok((pin_opt, cas_size)) => {
-                                if cas_size != done.obj_raw_size {
+                                if cas_size != done.dwo_raw_size {
                                     drop(pin_opt);
                                     effective_ok = false;
                                     coord_error = format!(
-                                        "DTLTO output size mismatch: reported {}, cas {cas_size}",
-                                        done.obj_raw_size
+                                        "DTLTO .dwo output size mismatch: reported {}, cas {cas_size}",
+                                        done.dwo_raw_size
                                     );
-                                    None
                                 } else {
-                                    output_pin = pin_opt;
-                                    if output_pin.is_none() {
+                                    dwo_pin = pin_opt;
+                                    if dwo_pin.is_none() {
                                         self.add_dtlto_s3_pins(std::slice::from_ref(
-                                            &done.obj_digest,
+                                            &done.dwo_digest,
                                         ));
-                                        cas_s3_pin = Some(done.obj_digest.clone());
+                                        dwo_s3_pin = Some(done.dwo_digest.clone());
                                     }
-                                    if can_cache {
-                                        let cache_key =
-                                            task.cache_key.as_deref().expect("checked above");
-                                        let (had_vis, vis_ok) = match self.cas_visibility {
-                                            Some(ref vis) => {
-                                                let had_vis =
-                                                    vis.has_dtlto_blob(cache_ns, &done.obj_digest);
-                                                if let Err(err) = vis.record_dtlto_blob(
-                                                    cache_ns,
-                                                    &done.obj_digest,
-                                                    done.obj_raw_size,
-                                                ) {
-                                                    tracing::warn!(
-                                                        namespace = cache_ns,
-                                                        digest = %done.obj_digest,
-                                                        error = %err,
-                                                        "failed to record CAS DTLTO blob in cas_visibility"
-                                                    );
-                                                    (had_vis, false)
-                                                } else {
-                                                    (had_vis, true)
-                                                }
-                                            }
-                                            None => (false, true),
-                                        };
-                                        if vis_ok {
-                                            match self.action_cache.put_dtlto_object(
-                                                cache_ns,
-                                                cache_key,
-                                                &done.obj_digest,
-                                                done.obj_raw_size,
-                                                None,
-                                                self.config.dtlto_cache_max_entries_per_tenant,
-                                                self.config.dtlto_cache_max_bytes_per_tenant,
-                                            ) {
-                                                Ok(outcome) => Some(outcome),
-                                                Err(err) => {
-                                                    if !had_vis
-                                                        && let Some(ref vis) = self.cas_visibility
-                                                    {
-                                                        let _ = vis.remove_dtlto_namespace_digest(
-                                                            cache_ns,
-                                                            &done.obj_digest,
-                                                        );
-                                                    }
-                                                    tracing::warn!(
-                                                        namespace = cache_ns,
-                                                        digest = %done.obj_digest,
-                                                        error = %err,
-                                                        "failed to store CAS DTLTO object cache entry"
-                                                    );
-                                                    None
-                                                }
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
+                                    verified_dwo =
+                                        Some((done.dwo_digest.clone(), done.dwo_raw_size));
                                 }
                             }
                             Err(err) => {
                                 effective_ok = false;
                                 coord_error = format!(
-                                    "DTLTO output digest {} unavailable in CAS: {err}",
-                                    done.obj_digest
+                                    "DTLTO .dwo output digest {} unavailable in CAS: {err}",
+                                    done.dwo_digest
                                 );
-                                None
                             }
                         }
-                    };
-                    if effective_ok && let Some(ref leader_tok) = leader_token_id {
-                        self.add_worker_digest_auth(
-                            leader_tok,
-                            std::slice::from_ref(&done.obj_digest),
-                        );
-                        authed_leader_cas_digest = Some(done.obj_digest.clone());
                     }
-                    if let Some(outcome) = put_outcome
-                        && !outcome.unreferenced_evicted_digests.is_empty()
-                        && self.cas_visibility.is_some()
+                }
+            } else if effective_ok && done.dwo_raw_size != 0 {
+                effective_ok = false;
+                coord_error = "DTLTO dwo_raw_size must be 0 when dwo_digest is empty".to_string();
+            }
+
+            // 3. Combined cache eligibility.
+            let can_cache_entry = can_cache
+                && !done.obj_is_transient_s3
+                && done
+                    .obj_raw_size
+                    .checked_add(done.dwo_raw_size)
+                    .is_some_and(|tot| tot <= self.config.dtlto_cache_max_bytes_per_tenant);
+
+            // 4. `obj` transport branches ONLY when `effective_ok`.
+            if effective_ok {
+                if done.obj_is_transient_s3 {
+                    let removed = {
+                        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+                        inner
+                            .dtlto_batches
+                            .get_mut(&task.batch_id)
+                            .and_then(|b| b.s3_transient_output_keys.remove(&done.task_id))
+                    };
+                    match removed {
+                        None => {
+                            effective_ok = false;
+                            coord_error = format!(
+                                "missing DTLTO transient S3 output registration for task {}",
+                                done.task_id
+                            );
+                        }
+                        Some((
+                            job_index,
+                            s3_key,
+                            expected_digest,
+                            expected_raw_size,
+                            confirmed,
+                        )) => {
+                            if !confirmed
+                                || job_index != done.job_index
+                                || job_index != task.job_spec.job_index
+                                || expected_digest != done.obj_digest
+                                || expected_raw_size != done.obj_raw_size
+                            {
+                                orphan_s3_delete_key = Some(s3_key);
+                                effective_ok = false;
+                                coord_error = format!(
+                                    "DTLTO transient S3 output verification failed for task {}",
+                                    done.task_id
+                                );
+                            } else if let Some(ref s3) = self.s3_cas {
+                                match s3.presign_get_key(&s3_key) {
+                                    Ok(presigned) => {
+                                        transient_s3_key = Some(s3_key);
+                                        transient_get_url = presigned.url;
+                                    }
+                                    Err(err) => {
+                                        orphan_s3_delete_key = Some(s3_key);
+                                        effective_ok = false;
+                                        coord_error = format!(
+                                            "failed to presign transient DTLTO S3 GET: {err}"
+                                        );
+                                    }
+                                }
+                            } else {
+                                orphan_s3_delete_key = Some(s3_key);
+                                effective_ok = false;
+                                coord_error =
+                                    "S3 CAS not configured for transient DTLTO output".to_string();
+                            }
+                        }
+                    }
+                } else if !done.obj_zstd_inline.is_empty() {
+                    let raw_ok = done.obj_raw_size
+                        <= crate::worker::bitcode::BITCODE_INLINE_MAX_RAW_BYTES as u64;
+                    let wire_ok = raw_ok
+                        && done.obj_zstd_inline.len()
+                            <= crate::worker::bitcode::bitcode_inline_max_wire_bytes(
+                                done.obj_raw_size as usize,
+                            );
+                    if !wire_ok {
+                        effective_ok = false;
+                        coord_error = format!(
+                            "DTLTO inline output exceeds size limits (raw={}, zstd={})",
+                            done.obj_raw_size,
+                            done.obj_zstd_inline.len()
+                        );
+                    } else {
+                        match crate::worker::bitcode::decompress_bitcode_inline(
+                            &done.obj_zstd_inline,
+                            done.obj_raw_size as usize,
+                        ) {
+                            Ok(raw) => {
+                                let actual_digest = blake3::hash(&raw).to_hex().to_string();
+                                if raw.len() as u64 != done.obj_raw_size
+                                    || actual_digest != done.obj_digest
+                                {
+                                    effective_ok = false;
+                                    coord_error = format!(
+                                        "DTLTO inline output integrity mismatch (expected {} bytes / {}, got {} bytes / {})",
+                                        done.obj_raw_size,
+                                        done.obj_digest,
+                                        raw.len(),
+                                        actual_digest
+                                    );
+                                } else if can_cache_entry {
+                                    let cache_key = task.cache_key.as_deref().expect("checked above");
+                                    match self.cas.put_bytes_and_pin(
+                                        Some(&done.obj_digest),
+                                        false,
+                                        &raw,
+                                        Duration::ZERO,
+                                    ) {
+                                        Ok((_, temp_pin)) => {
+                                            let put_outcome = {
+                                                let _gate = self
+                                                    .pin_evict_gate
+                                                    .read()
+                                                    .expect("pin_evict_gate poisoned");
+                                                let outcome = self.store_dtlto_cache_entry_locked_gate(
+                                                    cache_ns,
+                                                    cache_key,
+                                                    &done.obj_digest,
+                                                    done.obj_raw_size,
+                                                    verified_dwo.as_ref(),
+                                                    "inline",
+                                                );
+                                                if outcome.is_some() {
+                                                    self.enqueue_s3_spill(
+                                                        done.obj_digest.clone(),
+                                                        done.obj_raw_size,
+                                                    );
+                                                }
+                                                outcome
+                                            };
+                                            drop(temp_pin);
+                                            if let Some(outcome) = put_outcome
+                                                && !outcome.unreferenced_evicted_digests.is_empty()
+                                                && self.cas_visibility.is_some()
+                                            {
+                                                s3_guards.extend(self.reclaim_evicted_dtlto_blobs(
+                                                    cache_ns,
+                                                    &outcome.unreferenced_evicted_digests,
+                                                ));
+                                            }
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                namespace = cache_ns,
+                                                digest = %done.obj_digest,
+                                                error = %err,
+                                                "failed to ingest inline DTLTO object into CAS; delivering inline only"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                effective_ok = false;
+                                coord_error =
+                                    format!("DTLTO inline output decompression failed: {err}");
+                            }
+                        }
+                    }
+                } else {
+                    let peer_tok = peer_token_id.unwrap_or("");
+                    if self.is_multi_tenant()
+                        && !self.verify_worker_output_provenance(
+                            &[peer_tok],
+                            &task.namespace,
+                            &done.obj_digest,
+                        )
+                        && !self
+                            .cas_visibility
+                            .as_ref()
+                            .is_some_and(|v| v.has_dtlto_blob(cache_ns, &done.obj_digest))
                     {
-                        s3_guards.extend(self.reclaim_evicted_dtlto_blobs(
-                            cache_ns,
-                            &outcome.unreferenced_evicted_digests,
-                        ));
+                        effective_ok = false;
+                        coord_error = format!(
+                            "DTLTO output digest {} failed worker provenance check",
+                            done.obj_digest
+                        );
+                    } else {
+                        let put_outcome = {
+                            let _gate = self
+                                .pin_evict_gate
+                                .read()
+                                .expect("pin_evict_gate poisoned");
+                            match self
+                                .pin_or_verify_blob_any_tier(&done.obj_digest, Duration::ZERO)
+                            {
+                                Ok((pin_opt, cas_size)) => {
+                                    if cas_size != done.obj_raw_size {
+                                        drop(pin_opt);
+                                        effective_ok = false;
+                                        coord_error = format!(
+                                            "DTLTO output size mismatch: reported {}, cas {cas_size}",
+                                            done.obj_raw_size
+                                        );
+                                        None
+                                    } else {
+                                        output_pin = pin_opt;
+                                        if output_pin.is_none() {
+                                            self.add_dtlto_s3_pins(std::slice::from_ref(
+                                                &done.obj_digest,
+                                            ));
+                                            cas_s3_pin = Some(done.obj_digest.clone());
+                                        }
+                                        if can_cache_entry {
+                                            let cache_key =
+                                                task.cache_key.as_deref().expect("checked above");
+                                            self.store_dtlto_cache_entry_locked_gate(
+                                                cache_ns,
+                                                cache_key,
+                                                &done.obj_digest,
+                                                done.obj_raw_size,
+                                                verified_dwo.as_ref(),
+                                                "CAS",
+                                            )
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    effective_ok = false;
+                                    coord_error = format!(
+                                        "DTLTO output digest {} unavailable in CAS: {err}",
+                                        done.obj_digest
+                                    );
+                                    None
+                                }
+                            }
+                        };
+                        if effective_ok && let Some(ref leader_tok) = leader_token_id {
+                            self.add_worker_digest_auth(
+                                leader_tok,
+                                std::slice::from_ref(&done.obj_digest),
+                            );
+                            authed_leader_cas_digest = Some(done.obj_digest.clone());
+                        }
+                        if let Some(outcome) = put_outcome
+                            && !outcome.unreferenced_evicted_digests.is_empty()
+                            && self.cas_visibility.is_some()
+                        {
+                            s3_guards.extend(self.reclaim_evicted_dtlto_blobs(
+                                cache_ns,
+                                &outcome.unreferenced_evicted_digests,
+                            ));
+                        }
                     }
                 }
             }
@@ -8730,19 +8958,29 @@ impl CoordinatorState {
             if let Some(k) = orphan_s3_delete_key {
                 cleanup.s3_delete_keys.push(k);
             }
-            if !parent_live {
-                if let Some(k) = transient_s3_key {
+            if !parent_live || !effective_ok {
+                if let Some(k) = transient_s3_key.take() {
                     cleanup.s3_delete_keys.push(k);
                 }
-                if let Some(pin) = output_pin {
+                if let Some(pin) = output_pin.take() {
                     cleanup.drop_output_pins.push(pin);
                 }
-                if let Some(d) = cas_s3_pin {
+                if let Some(pin) = dwo_pin.take() {
+                    cleanup.drop_output_pins.push(pin);
+                }
+                if let Some(d) = cas_s3_pin.take() {
                     cleanup.release_s3_pins.push(d);
                 }
-                if let (Some(leader_tok), Some(d)) = (leader_token_id, authed_leader_cas_digest) {
+                if let Some(d) = dwo_s3_pin.take() {
+                    cleanup.release_s3_pins.push(d);
+                }
+                if let (Some(leader_tok), Some(d)) = (leader_token_id, authed_leader_cas_digest.take())
+                {
                     cleanup.remove_worker_auths.push((leader_tok, vec![d]));
                 }
+            }
+            if !parent_live {
+                // Pins/auths/keys drained above.
             } else if effective_ok {
                 let (leader, leader_sink) = batch_leader.expect("checked above");
                 let lease = leader_lease_mut_locked(&mut inner, &leader).expect("checked above");
@@ -8752,6 +8990,33 @@ impl CoordinatorState {
                     authed_leader_cas_digest,
                     transient_s3_key,
                 );
+                let (dwo_digest, dwo_raw_size) = if let Some((dwo_d, dwo_sz)) = verified_dwo {
+                    match &leader {
+                        DtltoLeaderKind::Worker { parent_job_id, .. } => {
+                            let parent_job = inner
+                                .in_flight_jobs
+                                .get_mut(parent_job_id)
+                                .expect("checked above");
+                            parent_job.dwo_output_lease.attach(
+                                dwo_d.clone(),
+                                dwo_sz,
+                                dwo_pin,
+                                dwo_s3_pin,
+                            );
+                        }
+                        DtltoLeaderKind::Client { .. } => {
+                            if let Some(pin) = dwo_pin {
+                                cleanup.drop_output_pins.push(pin);
+                            }
+                            if let Some(d) = dwo_s3_pin {
+                                cleanup.release_s3_pins.push(d);
+                            }
+                        }
+                    }
+                    (dwo_d, dwo_sz)
+                } else {
+                    (String::new(), 0)
+                };
                 if !done.obj_is_transient_s3
                     && let Some(batch) = inner.dtlto_batches.get_mut(&task.batch_id)
                     && let Some((_, k, _, _, _)) =
@@ -8773,8 +9038,8 @@ impl CoordinatorState {
                         error: String::new(),
                         from_cache: false,
                         transient_obj_presigned_get_url: transient_get_url,
-                        dwo_digest: String::new(),
-                        dwo_raw_size: 0,
+                        dwo_digest,
+                        dwo_raw_size,
                     },
                 );
                 mark_dtlto_job_finished_locked(&mut inner, &task.batch_id, &mut cleanup);
@@ -8873,6 +9138,100 @@ impl CoordinatorState {
         s3_guards
     }
 
+    fn store_dtlto_cache_entry_locked_gate(
+        &self,
+        cache_ns: &str,
+        cache_key: &str,
+        obj_digest: &str,
+        obj_raw_size: u64,
+        verified_dwo: Option<&(String, u64)>,
+        context: &str,
+    ) -> Option<crate::action_cache::DtltoPutOutcome> {
+        let had_vis_obj = self
+            .cas_visibility
+            .as_ref()
+            .is_some_and(|vis| vis.has_dtlto_blob(cache_ns, obj_digest));
+        let had_vis_dwo = verified_dwo.is_some_and(|(dwo_d, _)| {
+            self.cas_visibility
+                .as_ref()
+                .is_some_and(|vis| vis.has_dtlto_blob(cache_ns, dwo_d))
+        });
+
+        if let Some(ref vis) = self.cas_visibility {
+            if let Err(err) = vis.record_dtlto_blob(cache_ns, obj_digest, obj_raw_size) {
+                tracing::warn!(
+                    namespace = cache_ns,
+                    digest = %obj_digest,
+                    error = %err,
+                    context,
+                    "failed to record DTLTO obj blob in cas_visibility"
+                );
+                return None;
+            }
+            if let Some((dwo_d, dwo_sz)) = verified_dwo
+                && let Err(err) = vis.record_dtlto_blob(cache_ns, dwo_d, *dwo_sz)
+            {
+                if !had_vis_obj
+                    && !self
+                        .action_cache
+                        .is_dtlto_digest_referenced(cache_ns, obj_digest)
+                        .unwrap_or(true)
+                {
+                    let _ = vis.remove_dtlto_namespace_digest(cache_ns, obj_digest);
+                }
+                tracing::warn!(
+                    namespace = cache_ns,
+                    digest = %dwo_d,
+                    error = %err,
+                    context,
+                    "failed to record DTLTO .dwo blob in cas_visibility"
+                );
+                return None;
+            }
+        }
+
+        match self.action_cache.put_dtlto_object(
+            cache_ns,
+            cache_key,
+            obj_digest,
+            obj_raw_size,
+            verified_dwo.map(|(d, sz)| (d.as_str(), *sz)),
+            self.config.dtlto_cache_max_entries_per_tenant,
+            self.config.dtlto_cache_max_bytes_per_tenant,
+        ) {
+            Ok(outcome) => Some(outcome),
+            Err(err) => {
+                if let Some(ref vis) = self.cas_visibility {
+                    if !had_vis_obj
+                        && !self
+                            .action_cache
+                            .is_dtlto_digest_referenced(cache_ns, obj_digest)
+                            .unwrap_or(true)
+                    {
+                        let _ = vis.remove_dtlto_namespace_digest(cache_ns, obj_digest);
+                    }
+                    if let Some((dwo_d, _)) = verified_dwo
+                        && !had_vis_dwo
+                        && !self
+                            .action_cache
+                            .is_dtlto_digest_referenced(cache_ns, dwo_d)
+                            .unwrap_or(true)
+                    {
+                        let _ = vis.remove_dtlto_namespace_digest(cache_ns, dwo_d);
+                    }
+                }
+                tracing::warn!(
+                    namespace = cache_ns,
+                    digest = %obj_digest,
+                    error = %err,
+                    context,
+                    "failed to store DTLTO object cache entry"
+                );
+                None
+            }
+        }
+    }
+
     pub fn pump_dtlto_scheduler(&self) {
         let mut skipped_peers: HashSet<String> = HashSet::new();
         let mut cleanup = DtltoCleanupWork::default();
@@ -8891,7 +9250,12 @@ impl CoordinatorState {
                     continue;
                 };
                 let has_compatible_peer = inner.workers.values().any(|w| {
-                    worker_compatible_for_dtlto(w, batch, task.required_min_memory_bytes)
+                    worker_compatible_for_dtlto(
+                        w,
+                        batch,
+                        task.required_min_memory_bytes,
+                        !task.job_spec.dwo_file_name.is_empty(),
+                    )
                 });
                 if has_compatible_peer {
                     inner.dtlto_task_queue.push_back(task);
@@ -9023,8 +9387,12 @@ impl CoordinatorState {
                     }
 
                     let has_non_excluded_compatible = inner.workers.values().any(|w| {
-                        worker_compatible_for_dtlto(w, batch, task.required_min_memory_bytes)
-                            && !task.excluded_workers.contains(&w.worker_id)
+                        worker_compatible_for_dtlto(
+                            w,
+                            batch,
+                            task.required_min_memory_bytes,
+                            !task.job_spec.dwo_file_name.is_empty(),
+                        ) && !task.excluded_workers.contains(&w.worker_id)
                     });
                     let free_candidates: Vec<&WorkerSessionEntry> = inner
                         .workers
@@ -9033,8 +9401,12 @@ impl CoordinatorState {
                             if !w.dtlto_dispatch_ready {
                                 return false;
                             }
-                            if !worker_compatible_for_dtlto(w, batch, task.required_min_memory_bytes)
-                            {
+                            if !worker_compatible_for_dtlto(
+                                w,
+                                batch,
+                                task.required_min_memory_bytes,
+                                !task.job_spec.dwo_file_name.is_empty(),
+                            ) {
                                 return false;
                             }
                             if has_non_excluded_compatible
@@ -9244,7 +9616,7 @@ impl CoordinatorState {
                             tenant_id: batch.namespace.clone(),
                             min_memory_bytes: task_min_memory,
                             s3_download_plans,
-                            dwo_file_name: String::new(),
+                            dwo_file_name: task.job_spec.dwo_file_name.clone(),
                         },
                     )),
                 };
@@ -9278,7 +9650,12 @@ impl CoordinatorState {
                     .filter(|w| {
                         w.dtlto_dispatch_ready
                             && !skipped_peers.contains(&w.worker_id)
-                            && worker_compatible_for_dtlto(w, batch, 0)
+                            && worker_compatible_for_dtlto(
+                                w,
+                                batch,
+                                0,
+                                !task.job_spec.dwo_file_name.is_empty(),
+                            )
                     })
                     .map(|w| free_counts.get(&w.worker_id).copied().unwrap_or(0))
                     .sum::<usize>()
@@ -13069,7 +13446,12 @@ fn drain_worker_orphans_locked(
                 credits.push(credit);
             }
             if let Some(batch) = inner.dtlto_batches.get_mut(&task.batch_id) {
-                batch.s3_persistent_output_tickets.remove(&task_id);
+                batch
+                    .s3_persistent_output_tickets
+                    .remove(&(task_id.clone(), 0));
+                batch
+                    .s3_persistent_output_tickets
+                    .remove(&(task_id.clone(), 1));
                 if let Some((_, s3_key, _, _, _)) = batch.s3_transient_output_keys.remove(&task_id)
                 {
                     dtlto_cleanup.s3_delete_keys.push(s3_key);
@@ -13127,6 +13509,7 @@ struct DtltoCacheLookupOutcome {
     hit_local_pins: Vec<PinGuard>,
     hit_s3_pins: Vec<String>,
     hit_authed_digests: Vec<String>,
+    hit_dwo_entries: Vec<(String, u64, Option<PinGuard>, Option<String>)>,
     miss_jobs: Vec<(ThinLtoJobSpec, Option<String>)>,
 }
 
@@ -13225,6 +13608,10 @@ fn cleanup_in_flight_job_dtlto_locked(
     }
     job.dtlto_lease
         .drain_into_cleanup(job.leader_token_id.as_deref(), cleanup);
+    let dwo_lease = std::mem::take(&mut job.dwo_output_lease);
+    if !dwo_lease.is_empty() {
+        cleanup.drop_dwo_leases.push(dwo_lease);
+    }
 }
 
 fn mark_dtlto_job_finished_locked(
@@ -13294,8 +13681,12 @@ fn worker_compatible_for_dtlto(
     w: &WorkerSessionEntry,
     batch: &DtltoBatchState,
     required_min_memory_bytes: u64,
+    requires_split_debuginfo: bool,
 ) -> bool {
     if w.draining || w.max_concurrent_jobs == 0 || !is_dtlto_sandbox_mode(&w.sandbox_mode) {
+        return false;
+    }
+    if requires_split_debuginfo && !w.supports_dtlto_split_debuginfo {
         return false;
     }
     if batch.require_microvm && !is_microvm_mode(&w.sandbox_mode) {
@@ -14520,6 +14911,7 @@ mod tests {
                 dtlto_fallback: false,
                 dtlto_telemetry: None,
                 binary_delta: None,
+                dwo_output_lease: JobDwoOutputLease::default(),
             },
         );
         state.finish_job(
@@ -16149,6 +16541,7 @@ mod tests {
                 supports_darwin_dsymutil: false,
                 supports_darwin_llvm_ar: false,
                 supports_binary_delta: false,
+                supports_dtlto_split_debuginfo: false,
                 dtlto_clang_backends: Vec::new(),
                 last_heartbeat: Instant::now(),
                 draining: false,
@@ -30132,6 +30525,7 @@ mod tests {
                 &leader_job.job_id,
                 task0.job_index,
                 Some(&tok_peer),
+                0,
                 &same_digest,
                 4096,
                 Duration::from_secs(60),
@@ -30144,6 +30538,7 @@ mod tests {
                 &leader_job.job_id,
                 task1.job_index,
                 Some(&tok_peer),
+                0,
                 &same_digest,
                 4096,
                 Duration::from_secs(60),
@@ -30158,6 +30553,7 @@ mod tests {
                 &leader_job.job_id,
                 task0.job_index,
                 Some(&tok_peer),
+                0,
                 &same_digest,
                 9999,
             )
@@ -30170,6 +30566,7 @@ mod tests {
                 &leader_job.job_id,
                 task0.job_index,
                 Some(&tok_peer),
+                0,
                 &same_digest,
                 4096,
                 Duration::ZERO,
@@ -30182,6 +30579,7 @@ mod tests {
                 &leader_job.job_id,
                 task0.job_index,
                 Some(&tok_peer),
+                0,
                 &same_digest,
                 4096,
             )
@@ -30196,12 +30594,13 @@ mod tests {
                 &leader_job.job_id,
                 task0.job_index,
                 Some(&tok_peer),
+                0,
                 &same_digest,
                 4096,
                 Duration::from_secs(60),
             )
             .unwrap();
-        state.remove_dtlto_persistent_output_ticket("batch-tkt-1", &task0.task_id);
+        state.remove_dtlto_persistent_output_ticket("batch-tkt-1", &task0.task_id, 0);
         assert!(
             state
                 .take_dtlto_persistent_output_ticket(
@@ -30210,6 +30609,7 @@ mod tests {
                     &leader_job.job_id,
                     task0.job_index,
                     Some(&tok_peer),
+                    0,
                     &same_digest,
                     4096,
                 )
@@ -30223,6 +30623,7 @@ mod tests {
                 &leader_job.job_id,
                 task1.job_index,
                 Some(&tok_peer),
+                0,
                 &same_digest,
                 4096,
             )
@@ -30237,6 +30638,7 @@ mod tests {
                 &leader_job.job_id,
                 task0.job_index,
                 Some(&tok_peer),
+                0,
                 &same_digest,
                 4096,
                 Duration::from_secs(60),
@@ -30273,7 +30675,8 @@ mod tests {
         {
             let inner = state.inner.lock().unwrap();
             let batch = inner.dtlto_batches.get("batch-tkt-1").unwrap();
-            assert!(!batch.s3_persistent_output_tickets.contains_key(&task0.task_id));
+            assert!(!batch.s3_persistent_output_tickets.contains_key(&(task0.task_id.clone(), 0)));
+            assert!(!batch.s3_persistent_output_tickets.contains_key(&(task0.task_id.clone(), 1)));
             assert!(!batch.s3_transient_output_keys.contains_key(&task1.task_id));
         }
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -30535,6 +30938,7 @@ mod tests {
                 dtlto_fallback: false,
                 dtlto_telemetry: None,
                 binary_delta: None,
+                dwo_output_lease: JobDwoOutputLease::default(),
             },
         );
 
@@ -30586,6 +30990,7 @@ mod tests {
                 dtlto_fallback: false,
                 dtlto_telemetry: None,
                 binary_delta: None,
+                dwo_output_lease: JobDwoOutputLease::default(),
             },
         );
         let excluded_fallback = assign_rust(&link_req, Some("w-b"), &acme_access);
@@ -32398,6 +32803,7 @@ mod tests {
                 dtlto_fallback: false,
                 dtlto_telemetry: None,
                 binary_delta: None,
+                dwo_output_lease: JobDwoOutputLease::default(),
             },
         );
 
@@ -32945,6 +33351,7 @@ mod tests {
                     dtlto_fallback: false,
                     dtlto_telemetry: None,
                     binary_delta: bd,
+                    dwo_output_lease: JobDwoOutputLease::default(),
                 },
             );
             match assigned.event_rx.try_recv().unwrap() {
@@ -33310,6 +33717,7 @@ mod tests {
                 dtlto_fallback: false,
                 dtlto_telemetry: None,
                 binary_delta: None,
+                dwo_output_lease: JobDwoOutputLease::default(),
             },
         );
         wait_deleted(key_no_delta).await;
@@ -34337,6 +34745,7 @@ mod tests {
                 dtlto_fallback: false,
                 dtlto_telemetry: None,
                 binary_delta: None,
+                dwo_output_lease: JobDwoOutputLease::default(),
             },
         );
 
