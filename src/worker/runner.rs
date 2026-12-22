@@ -25787,4 +25787,1277 @@ mod tests {
             "rejected future must not execute"
         );
     }
+
+    struct SharedCasTestCoord {
+        _dir: tempfile::TempDir,
+        state: Arc<crate::coordinator::state::CoordinatorState>,
+        channel: Channel,
+        shutdown_tx: Option<oneshot::Sender<()>>,
+        server_task: tokio::task::JoinHandle<()>,
+    }
+
+    impl SharedCasTestCoord {
+        async fn spawn(mutate: impl FnOnce(&mut Config)) -> Self {
+            use crate::coordinator::service::serve_coordinator_on_listener_with_shutdown;
+            use crate::coordinator::state::CoordinatorState;
+            use tokio::net::TcpListener;
+
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = Config {
+                data_dir: Some(dir.path().to_path_buf()),
+                ..Config::default()
+            };
+            cfg.coordinator.multi_tenant = false;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+            mutate(&mut cfg);
+
+            let state = CoordinatorState::open(&cfg).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_state = Arc::clone(&state);
+            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+            let server_task = tokio::spawn(async move {
+                let _ = serve_coordinator_on_listener_with_shutdown(
+                    listener,
+                    server_state,
+                    async move {
+                        let _ = shutdown_rx.await;
+                    },
+                )
+                .await;
+            });
+
+            let channel = Endpoint::from_shared(format!("http://{addr}"))
+                .unwrap()
+                .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+                .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
+                .tcp_nodelay(true)
+                .connect()
+                .await
+                .unwrap();
+
+            Self {
+                _dir: dir,
+                state,
+                channel,
+                shutdown_tx: Some(shutdown_tx),
+                server_task,
+            }
+        }
+
+        fn stage_placeholder_rlib_blob(&self, label: &str) -> String {
+            self.state
+                .cas
+                .put_bytes(
+                    None,
+                    false,
+                    format!("placeholder-128mib-rlib-{label}").as_bytes(),
+                    Duration::from_secs(60),
+                )
+                .unwrap()
+        }
+
+        async fn register_dtlto_leader_and_start_link_job(
+            &self,
+            worker_id: &str,
+            speed_score: f64,
+            rlib_digest: &str,
+        ) -> (
+            String,
+            mpsc::Sender<WorkerToCoordinator>,
+            tonic::Streaming<crate::proto::CoordinatorToWorker>,
+            tonic::Streaming<crate::proto::ExecuteEvent>,
+        ) {
+            use crate::proto::execution_service_client::ExecutionServiceClient;
+            use crate::proto::{DriverKind, LinkMode, PROTOCOL_VERSION, RustdocMergeMode, ThinLtoMode};
+
+            let mut wc = WorkerServiceClient::new(crate::transport::wrap_unauthenticated_channel(
+                self.channel.clone(),
+            ))
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+            let (tx, rx) = mpsc::channel(32);
+            let tc = ToolchainInfo {
+                rustc_release: "1.85.0".to_string(),
+                commit_hash: "4d91de4e48198da2e33413efdcd9cd2cc0c46688".to_string(),
+                commit_date: "2025-02-17".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "22.0".to_string(),
+                target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: true,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported: false,
+                supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
+                clippy_supported: false,
+                rustdoc_supported: false,
+                supports_bundled_rust_lld: true,
+                supports_dtlto_leader: true,
+            };
+            tx.send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: worker_id.to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![tc],
+                    glibc_version: Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    }),
+                    auto_install_toolchains: false,
+                    speed_score,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: false,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: true,
+                    supports_binary_delta: false,
+                    sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                    tenant_pool: "default".to_string(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+
+            let mut w_rx = wc
+                .worker_session(ReceiverStream::new(rx))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(matches!(
+                w_rx.message().await.unwrap().unwrap().msg,
+                Some(coordinator_to_worker::Msg::Registered(_))
+            ));
+
+            let sysroot_digest = self
+                .state
+                .cas
+                .put_bytes(
+                    None,
+                    false,
+                    b"test-sysroot-tree-bundle",
+                    Duration::from_secs(60),
+                )
+                .unwrap();
+            let mut exec = ExecutionServiceClient::new(
+                crate::transport::wrap_unauthenticated_channel(self.channel.clone()),
+            )
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+            let link_stream = exec
+                .execute(ExecuteRequest {
+                    protocol_version: PROTOCOL_VERSION,
+                    rustc_release: "1.85.0".to_string(),
+                    rustc_commit_hash: "4d91de4e48198da2e33413efdcd9cd2cc0c46688".to_string(),
+                    rustc_commit_date: "2025-02-17".to_string(),
+                    host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    llvm_version: "22.0".to_string(),
+                    normalized_args: vec![
+                        "--crate-name".to_string(),
+                        "my_bin".to_string(),
+                        "--crate-type".to_string(),
+                        "bin".to_string(),
+                        "src/main.rs".to_string(),
+                    ],
+                    normalized_env: Vec::new(),
+                    input_manifest: vec![
+                        InputFile {
+                            canonical_path: "deps/libhuge.rlib".to_string(),
+                            kind: InputKind::Regular as i32,
+                            digest: rlib_digest.to_string(),
+                            is_executable: false,
+                            symlink_target: String::new(),
+                        },
+                        InputFile {
+                            canonical_path: "sysroot".to_string(),
+                            kind: InputKind::TreeBundle as i32,
+                            digest: sysroot_digest,
+                            is_executable: false,
+                            symlink_target: String::new(),
+                        },
+                    ],
+                    no_cache: true,
+                    client_glibc: None,
+                    local_idle_slots: 0,
+                    rustup_toolchain_hint: None,
+                    local_speed_score: 0.0,
+                    inline_inputs: Vec::new(),
+                    estimated_duration_ms: 0,
+                    allow_cgu_sharding: false,
+                    crates_io_hints: Vec::new(),
+                    omit_output_blobs: false,
+                    session_id: String::new(),
+                    prefer_remote_queue: false,
+                    link_mode: LinkMode::ClientVirtualSysroot as i32,
+                    min_worker_glibc: None,
+                    max_worker_glibc: None,
+                    source_bytes: 0,
+                    is_workspace_crate: false,
+                    parallel_frontend_threads: 0,
+                    driver_kind: DriverKind::Rustc as i32,
+                    rustdoc_merge_mode: RustdocMergeMode::RustdocMergeDefault as i32,
+                    real_ws_manifest_root: String::new(),
+                    thinlto_mode: ThinLtoMode::ScopedRlibDtlto as i32,
+                    delta_base_digest: String::new(),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+
+            let link_job_id = match tokio::time::timeout(Duration::from_secs(3), w_rx.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .msg
+            {
+                Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+                other => panic!("expected AssignJob for {worker_id}, got {other:?}"),
+            };
+
+            (link_job_id, tx, w_rx, link_stream)
+        }
+
+        async fn wait_for_split_manifest(
+            &self,
+            cache_key: &str,
+            timeout: Duration,
+        ) -> crate::proto::RlibSplitManifestProto {
+            tokio::time::timeout(timeout, async {
+                loop {
+                    if let Some(m) = self
+                        .state
+                        .action_cache
+                        .get_rlib_split_manifest(crate::action_cache::LEGACY_NAMESPACE, cache_key)
+                        .unwrap()
+                    {
+                        return m;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("timed out waiting for rlib_split_cache manifest")
+        }
+
+        async fn shutdown(mut self) {
+            if let Some(tx) = self.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.server_task).await;
+        }
+    }
+
+    struct SharedCasMockS3 {
+        addr: std::net::SocketAddr,
+        requests: Arc<Mutex<Vec<(String, String)>>>,
+        fail_get_substr: Arc<Mutex<Option<String>>>,
+        hold_get: Arc<AtomicBool>,
+        get_seen_rx: watch::Receiver<bool>,
+        release_get_tx: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl SharedCasMockS3 {
+        async fn spawn() -> Self {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            use tokio::net::TcpListener;
+
+            let objects: Arc<Mutex<HashMap<String, Vec<u8>>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+            let fail_get_substr: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let hold_get = Arc::new(AtomicBool::new(false));
+            let (get_seen_tx, get_seen_rx) = watch::channel(false);
+            let (release_get_tx, release_get_rx) = watch::channel(false);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let objects_srv = Arc::clone(&objects);
+            let requests_srv = Arc::clone(&requests);
+            let fail_get_srv = Arc::clone(&fail_get_substr);
+            let hold_get_srv = Arc::clone(&hold_get);
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let objects_c = Arc::clone(&objects_srv);
+                    let requests_c = Arc::clone(&requests_srv);
+                    let fail_get_c = Arc::clone(&fail_get_srv);
+                    let hold_get_c = Arc::clone(&hold_get_srv);
+                    let get_seen_tx_c = get_seen_tx.clone();
+                    let mut release_get_rx_c = release_get_rx.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 8192];
+                        let header_end = loop {
+                            let n = sock.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut parts = header_str.lines().next().unwrap_or("").split_whitespace();
+                        let method = parts.next().unwrap_or("").to_string();
+                        let raw_path = parts.next().unwrap_or("");
+                        let key_path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
+                        let content_length = header_str
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        requests_c
+                            .lock()
+                            .unwrap()
+                            .push((method.clone(), key_path.clone()));
+
+                        match method.as_str() {
+                            "PUT" => {
+                                while buf.len() < header_end + content_length {
+                                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    buf.extend_from_slice(&tmp[..n]);
+                                }
+                                let body = buf[header_end..header_end + content_length].to_vec();
+                                objects_c.lock().unwrap().insert(key_path, body);
+                                let _ = sock
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                            }
+                            "HEAD" => {
+                                let len_opt =
+                                    objects_c.lock().unwrap().get(&key_path).map(Vec::len);
+                                if let Some(len) = len_opt {
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                                    );
+                                    let _ = sock.write_all(resp.as_bytes()).await;
+                                } else {
+                                    let _ = sock
+                                        .write_all(
+                                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        )
+                                        .await;
+                                }
+                            }
+                            "GET" => {
+                                if hold_get_c.load(Ordering::SeqCst) {
+                                    let _ = get_seen_tx_c.send(true);
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(15),
+                                        release_get_rx_c.wait_for(|&v| v),
+                                    )
+                                    .await;
+                                }
+                                let should_fail = fail_get_c
+                                    .lock()
+                                    .unwrap()
+                                    .as_ref()
+                                    .is_some_and(|sub| key_path.contains(sub));
+                                if should_fail {
+                                    let _ = sock
+                                        .write_all(
+                                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        )
+                                        .await;
+                                    return;
+                                }
+                                let data_opt = objects_c.lock().unwrap().get(&key_path).cloned();
+                                if let Some(data) = data_opt {
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        data.len()
+                                    );
+                                    let _ = sock.write_all(resp.as_bytes()).await;
+                                    let _ = sock.write_all(&data).await;
+                                } else {
+                                    let _ = sock
+                                        .write_all(
+                                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        )
+                                        .await;
+                                }
+                            }
+                            "DELETE" => {
+                                objects_c.lock().unwrap().remove(&key_path);
+                                let _ = sock
+                                    .write_all(
+                                        b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                            }
+                            _ => {
+                                let _ = sock
+                                    .write_all(
+                                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            Self {
+                addr,
+                requests,
+                fail_get_substr,
+                hold_get,
+                get_seen_rx,
+                release_get_tx,
+                task,
+            }
+        }
+
+        fn apply_s3_config(&self, cfg: &mut Config) {
+            cfg.coordinator.s3_bucket = Some("test-bucket".to_string());
+            cfg.coordinator.s3_region = "us-east-1".to_string();
+            cfg.coordinator.s3_endpoint_url = Some(format!("http://{}", self.addr));
+            cfg.coordinator.s3_prefix = "cas".to_string();
+            cfg.coordinator.s3_tier_threshold_bytes = 1;
+            cfg.coordinator.s3_access_key_id = Some("AKIAIOSFODNN7EXAMPLE".to_string());
+            cfg.coordinator.s3_secret_access_key = Some(
+                crate::transport::AuthTokenSecret::new(
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                )
+                .unwrap(),
+            );
+        }
+
+        fn count_method(&self, method: &str) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| m == method)
+                .count()
+        }
+    }
+
+    impl Drop for SharedCasMockS3 {
+        fn drop(&mut self) {
+            let _ = self.release_get_tx.send(true);
+            self.task.abort();
+        }
+    }
+
+    struct SharedCasSplitFixture {
+        _dir: tempfile::TempDir,
+        rlib_path: PathBuf,
+        tools_ok: crate::worker::clang::LlvmSplitTools,
+        tools_forbidden: crate::worker::clang::LlvmSplitTools,
+        split_ok_log: PathBuf,
+        forbidden_marker: PathBuf,
+    }
+
+    impl SharedCasSplitFixture {
+        fn new() -> Self {
+            use std::io::{Seek, SeekFrom, Write};
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let dir = tempfile::tempdir().unwrap();
+            let rlib_path = dir.path().join("libhuge.rlib");
+
+            // Build sparse 128 MiB .rlib fixture (< 64 KiB real disk blocks):
+            // member 0 = 128 MiB raw BC\xc0\xde, member 1 = 32B raw BC\xc0\xde, member 2 = 64B ELF64.
+            {
+                let mut f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&rlib_path)
+                    .unwrap();
+                f.write_all(b"!<arch>\n").unwrap();
+
+                let write_ar_hdr = |file: &mut std::fs::File, name: &str, len: u64| {
+                    let mut hdr = [b' '; 60];
+                    let nb = name.as_bytes();
+                    hdr[..nb.len()].copy_from_slice(nb);
+                    let len_str = format!("{len}");
+                    hdr[48..48 + len_str.len()].copy_from_slice(len_str.as_bytes());
+                    hdr[58..60].copy_from_slice(b"`\n");
+                    file.write_all(&hdr).unwrap();
+                };
+
+                let giant_len =
+                    crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_THRESHOLD_BYTES;
+                write_ar_hdr(&mut f, "giant.rcgu.o/", giant_len);
+                let giant_start = f.stream_position().unwrap();
+                f.write_all(&crate::worker::bitcode::LLVM_BITCODE_MAGIC)
+                    .unwrap();
+                let after_giant = giant_start + giant_len;
+                f.set_len(after_giant).unwrap();
+                f.seek(SeekFrom::Start(after_giant)).unwrap();
+
+                let mut small_bc = crate::worker::bitcode::LLVM_BITCODE_MAGIC.to_vec();
+                small_bc.extend_from_slice(&[b'S'; 28]); // 32 bytes total
+                write_ar_hdr(&mut f, "small.rcgu.o/", small_bc.len() as u64);
+                f.write_all(&small_bc).unwrap();
+
+                let mut native_elf = vec![0u8; 64];
+                native_elf[0..4].copy_from_slice(b"\x7fELF");
+                native_elf[4] = 2;
+                native_elf[5] = 1;
+                native_elf[6] = 1;
+                native_elf[16..18].copy_from_slice(&1u16.to_le_bytes());
+                native_elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+                write_ar_hdr(&mut f, "native.o/", native_elf.len() as u64);
+                f.write_all(&native_elf).unwrap();
+                f.flush().unwrap();
+            }
+
+            let write_script = |path: &Path, body: &str| {
+                let tmp = path
+                    .parent()
+                    .unwrap()
+                    .join(format!(".tmp.{}", Uuid::new_v4()));
+                {
+                    let mut f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp)
+                        .unwrap();
+                    f.write_all(body.as_bytes()).unwrap();
+                    f.flush().unwrap();
+                }
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::rename(&tmp, path).unwrap();
+            };
+
+            let tools_ok_dir = dir.path().join("tools_ok");
+            std::fs::create_dir_all(&tools_ok_dir).unwrap();
+            let split_ok_log = dir.path().join("split_ok.log");
+            let split_ok_bin = tools_ok_dir.join("llvm-split-22");
+            write_script(
+                &split_ok_bin,
+                &format!(
+                    r#"#!/bin/sh
+echo ran >> "{}"
+j=0; prefix=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in -j=*) j="${{1#-j=}}" ;; -o) shift; prefix="$1" ;; esac
+  shift
+done
+i=0
+while [ "$i" -lt "$j" ]; do
+  printf 'BC\300\336shared-cas-split-slice-%s' "$i" > "${{prefix}}${{i}}"
+  i=$((i + 1))
+done
+"#,
+                    split_ok_log.display()
+                ),
+            );
+            let opt_ok_bin = tools_ok_dir.join("opt-22");
+            write_script(
+                &opt_ok_bin,
+                r#"#!/bin/sh
+out=""; in=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in --thinlto-bc|-passes=*) ;; -o) shift; out="$1" ;; *) in="$1" ;; esac
+  shift
+done
+cat "$in" > "$out"
+"#,
+            );
+
+            let tools_bad_dir = dir.path().join("tools_forbidden");
+            std::fs::create_dir_all(&tools_bad_dir).unwrap();
+            let forbidden_marker = dir.path().join("forbidden_split.marker");
+            let split_bad_bin = tools_bad_dir.join("llvm-split-22");
+            write_script(
+                &split_bad_bin,
+                &format!(
+                    "#!/bin/sh\necho forbidden >> \"{}\"\nexit 1\n",
+                    forbidden_marker.display()
+                ),
+            );
+            let opt_bad_bin = tools_bad_dir.join("opt-22");
+            write_script(&opt_bad_bin, "#!/bin/sh\nexit 1\n");
+
+            Self {
+                _dir: dir,
+                rlib_path,
+                tools_ok: crate::worker::clang::LlvmSplitTools {
+                    llvm_major: 22,
+                    llvm_split_bin: split_ok_bin,
+                    opt_bin: opt_ok_bin,
+                    libllvm_path: None,
+                },
+                tools_forbidden: crate::worker::clang::LlvmSplitTools {
+                    llvm_major: 22,
+                    llvm_split_bin: split_bad_bin,
+                    opt_bin: opt_bad_bin,
+                    libllvm_path: None,
+                },
+                split_ok_log,
+                forbidden_marker,
+            }
+        }
+    }
+
+    struct SharedCasWorkerCtx {
+        _dir: tempfile::TempDir,
+        cache: Arc<crate::worker::rlib_unpack::RlibUnpackCache>,
+        cas: Arc<CasStore>,
+        cas_tmp_dir: PathBuf,
+        cas_pool: Arc<WorkerCasPool>,
+        dtlto_client: DtltoServiceClient<CoordinatorChannel>,
+        bg_uploads: Arc<BackgroundUploadSupervisor>,
+        roots: crate::worker::rlib_unpack::HostStagePathRoots,
+        stage_dir: PathBuf,
+    }
+
+    impl SharedCasWorkerCtx {
+        fn new(ch: Channel, fixture_rlib: &Path) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let cas_dir = dir.path().join("cas");
+            let cas_tmp_dir = dir.path().join("cas_tmp");
+            let job_dir = dir.path().join("job");
+            let rustc_sysroot = dir.path().join("rustc_sysroot");
+            let stage_dir = dir.path().join("dtlto_stage");
+            std::fs::create_dir_all(&cas_tmp_dir).unwrap();
+            std::fs::create_dir_all(&rustc_sysroot).unwrap();
+            for sub in ["deps", "native", "sysroot", "src", "out", "emit", "tmp", "ws_extra"] {
+                std::fs::create_dir_all(job_dir.join(sub)).unwrap();
+            }
+            let rlib_dst = job_dir.join("deps/libhuge.rlib");
+            if std::fs::hard_link(fixture_rlib, &rlib_dst).is_err() {
+                std::fs::copy(fixture_rlib, &rlib_dst).unwrap();
+            }
+
+            let cache = crate::worker::rlib_unpack::RlibUnpackCache::open(
+                &dir.path().join("unpack"),
+                512 * 1024 * 1024,
+            )
+            .unwrap();
+            let cas =
+                CasStore::open(cas_dir, crate::cas::CasKeyMode::DigestAndExec, 64 * 1024 * 1024)
+                    .unwrap();
+            let wrapped_cas = CasServiceClient::new(
+                crate::transport::wrap_unauthenticated_channel(ch.clone()),
+            )
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+            let cas_pool = Arc::new(WorkerCasPool::from_single(wrapped_cas));
+            let dtlto_client =
+                DtltoServiceClient::new(crate::transport::wrap_unauthenticated_channel(ch))
+                    .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                    .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+            let bg_uploads =
+                Arc::new(BackgroundUploadSupervisor::new(dir.path().join("bg_stage")));
+            let roots = crate::worker::rlib_unpack::HostStagePathRoots {
+                job_dir,
+                rustc_sysroot,
+                canonical_ws_rel_dir: None,
+                real_manifest_dir_mount: None,
+                real_out_dir_mount: None,
+            };
+
+            Self {
+                _dir: dir,
+                cache,
+                cas,
+                cas_tmp_dir,
+                cas_pool,
+                dtlto_client,
+                bg_uploads,
+                roots,
+                stage_dir,
+            }
+        }
+
+        fn publisher(
+            &self,
+            job_id: &str,
+        ) -> Arc<dyn crate::worker::rlib_unpack::RlibSplitPublisher> {
+            Arc::new(SessionRlibSplitPublisher {
+                job_id: job_id.to_string(),
+                dtlto_client: self.dtlto_client.clone(),
+                cas_pool: Arc::clone(&self.cas_pool),
+                cas_tmp_dir: self.cas_tmp_dir.clone(),
+                bg_uploads: Arc::clone(&self.bg_uploads),
+                rt_handle: tokio::runtime::Handle::current(),
+            })
+        }
+
+        fn fetcher(
+            &self,
+            link_job_id: &str,
+        ) -> Arc<dyn crate::worker::rlib_unpack::RlibSplitRemoteFetcher> {
+            Arc::new(SessionRlibSplitFetcher {
+                link_job_id: link_job_id.to_string(),
+                dtlto_client: self.dtlto_client.clone(),
+                cas_pool: Arc::clone(&self.cas_pool),
+                rt_handle: tokio::runtime::Handle::current(),
+            })
+        }
+
+        async fn stage_rlib_blocking(
+            &self,
+            rlib_digest: &str,
+            tools: crate::worker::clang::LlvmSplitTools,
+            fetcher: Option<Arc<dyn crate::worker::rlib_unpack::RlibSplitRemoteFetcher>>,
+            publisher: Option<Arc<dyn crate::worker::rlib_unpack::RlibSplitPublisher>>,
+            cancel: Arc<AtomicBool>,
+        ) -> Result<
+            crate::worker::rlib_unpack::HostStageOutcome,
+            crate::worker::rlib_unpack::UnpackRlibsError,
+        > {
+            let lld_args = vec![format!("{CANONICAL_PREFIX}/deps/libhuge.rlib")];
+            let sandbox_cwd = format!("{CANONICAL_PREFIX}/emit");
+            let stage_dir = self.stage_dir.clone();
+            let roots = self.roots.clone();
+            let input_rlib_digests = HashMap::from([(
+                format!("{CANONICAL_PREFIX}/deps/libhuge.rlib"),
+                rlib_digest.to_string(),
+            )]);
+            let cache = Arc::clone(&self.cache);
+
+            tokio::task::spawn_blocking(move || {
+                crate::worker::rlib_unpack::stage_dtlto_inputs_with_cache_and_remote(
+                    &lld_args,
+                    &sandbox_cwd,
+                    &stage_dir,
+                    crate::dtlto_validate::DTLTO_CANONICAL_DIR,
+                    crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                    false,
+                    &roots,
+                    &input_rlib_digests,
+                    &cache,
+                    &cancel,
+                    Some(&tools),
+                    fetcher.as_ref(),
+                    publisher.as_ref(),
+                )
+            })
+            .await
+            .expect("spawn_blocking stage_dtlto_inputs_with_cache_and_remote panicked")
+        }
+    }
+
+    fn shared_cas_split_key(rlib_digest: &str) -> crate::worker::rlib_unpack::RlibUnpackCacheKey {
+        crate::worker::rlib_unpack::RlibUnpackCacheKey {
+            rlib_digest: rlib_digest.to_string(),
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 22,
+            split_uniquified: false,
+        }
+    }
+
+    fn shared_cas_cache_key(rlib_digest: &str) -> String {
+        crate::dtlto_validate::compute_rlib_split_cache_key(
+            crate::action_cache::LEGACY_NAMESPACE,
+            rlib_digest,
+            false,
+            22,
+            false,
+            crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_cas_split_two_worker_grpc_e2e_worker_b_skips_llvm_split() {
+        let fixture = SharedCasSplitFixture::new();
+        let coord = SharedCasTestCoord::spawn(|_| {}).await;
+        let rlib_digest = coord.stage_placeholder_rlib_blob("grpc-e2e");
+        let key = shared_cas_split_key(&rlib_digest);
+        let cache_key = shared_cas_cache_key(&rlib_digest);
+
+        let worker_a = SharedCasWorkerCtx::new(coord.channel.clone(), &fixture.rlib_path);
+        let compile_job_id = "compile-grpc-e2e".to_string();
+        coord
+            .state
+            .record_rlib_split_publish_grant(&compile_job_id, &rlib_digest, None, "");
+
+        let prewarmer_a =
+            crate::worker::rlib_unpack::ProactiveRlibPrewarmer::new(Arc::clone(&worker_a.cache));
+        let (_, dummy_cas_pin) = worker_a
+            .cas
+            .put_bytes_and_pin(None, false, b"pin-placeholder", Duration::ZERO)
+            .unwrap();
+        assert!(
+            prewarmer_a.try_enqueue(crate::worker::rlib_unpack::ProactiveRlibUnpackJob {
+                rlib_path: fixture.rlib_path.clone(),
+                key: key.clone(),
+                max_rlib_extract_bytes: crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                split_tools: Some(fixture.tools_ok.clone()),
+                split_publisher: Some(worker_a.publisher(&compile_job_id)),
+                _cas_pin: dummy_cas_pin,
+            })
+        );
+
+        let remote_manifest = coord
+            .wait_for_split_manifest(&cache_key, Duration::from_secs(10))
+            .await;
+        assert_eq!(remote_manifest.members.len(), 1);
+        assert_eq!(
+            remote_manifest.members[0].slices.len(),
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS
+        );
+        assert!(
+            worker_a
+                .bg_uploads
+                .wait_drained_until(tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+        );
+        prewarmer_a.shutdown();
+
+        let (link_job_id, _wb_tx, _wb_rx, _link_stream) = coord
+            .register_dtlto_leader_and_start_link_job("worker-b-grpc", 200.0, &rlib_digest)
+            .await;
+        let worker_b = SharedCasWorkerCtx::new(coord.channel.clone(), &fixture.rlib_path);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outcome = worker_b
+            .stage_rlib_blocking(
+                &rlib_digest,
+                fixture.tools_forbidden.clone(),
+                Some(worker_b.fetcher(&link_job_id)),
+                None,
+                cancel,
+            )
+            .await
+            .expect("Worker B must stage from remote split cache without invoking llvm-split");
+
+        assert!(
+            !fixture.forbidden_marker.exists(),
+            "Worker B must NEVER invoke llvm-split on a shared-CAS hit"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&fixture.split_ok_log)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcome.outcome.staged_bitcode_count,
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS + 1
+        );
+        assert_eq!(outcome.outcome.staged_native_count, 1);
+
+        let (_dir_a, manifest_a, pin_a) = worker_a.cache.get_and_pin(&key).unwrap().unwrap();
+        let (_dir_b, manifest_b, pin_b) = worker_b.cache.get_and_pin(&key).unwrap().unwrap();
+        assert_eq!(manifest_b.split_members, manifest_a.split_members);
+        let member_key = |m: &crate::worker::rlib_unpack::CachedRlibMember| match m {
+            crate::worker::rlib_unpack::CachedRlibMember::Bitcode {
+                file_name,
+                digest,
+                size_bytes,
+            } => (true, file_name.clone(), digest.clone(), *size_bytes),
+            crate::worker::rlib_unpack::CachedRlibMember::Native {
+                file_name,
+                digest,
+                size_bytes,
+            } => (false, file_name.clone(), digest.clone(), *size_bytes),
+        };
+        let members_a: Vec<_> = manifest_a.members.iter().map(member_key).collect();
+        let members_b: Vec<_> = manifest_b.members.iter().map(member_key).collect();
+        assert_eq!(members_b, members_a);
+
+        drop(outcome);
+        drop(pin_a);
+        drop(pin_b);
+        worker_a.bg_uploads.shutdown().await;
+        worker_b.bg_uploads.shutdown().await;
+        coord.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_cas_split_two_worker_s3_presigned_and_grpc_fallback_e2e() {
+        let fixture = SharedCasSplitFixture::new();
+        let mock_s3 = SharedCasMockS3::spawn().await;
+        let coord = SharedCasTestCoord::spawn(|cfg| mock_s3.apply_s3_config(cfg)).await;
+        let rlib_digest = coord.stage_placeholder_rlib_blob("s3-e2e");
+        let key = shared_cas_split_key(&rlib_digest);
+        let cache_key = shared_cas_cache_key(&rlib_digest);
+
+        let worker_a = SharedCasWorkerCtx::new(coord.channel.clone(), &fixture.rlib_path);
+        let compile_job_id = "compile-s3-e2e".to_string();
+        coord
+            .state
+            .record_rlib_split_publish_grant(&compile_job_id, &rlib_digest, None, "");
+
+        let prewarmer_a =
+            crate::worker::rlib_unpack::ProactiveRlibPrewarmer::new(Arc::clone(&worker_a.cache));
+        let (_, dummy_cas_pin) = worker_a
+            .cas
+            .put_bytes_and_pin(None, false, b"pin-placeholder", Duration::ZERO)
+            .unwrap();
+        assert!(
+            prewarmer_a.try_enqueue(crate::worker::rlib_unpack::ProactiveRlibUnpackJob {
+                rlib_path: fixture.rlib_path.clone(),
+                key: key.clone(),
+                max_rlib_extract_bytes: crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                split_tools: Some(fixture.tools_ok.clone()),
+                split_publisher: Some(worker_a.publisher(&compile_job_id)),
+                _cas_pin: dummy_cas_pin,
+            })
+        );
+
+        let _ = coord
+            .wait_for_split_manifest(&cache_key, Duration::from_secs(10))
+            .await;
+        assert!(
+            worker_a
+                .bg_uploads
+                .wait_drained_until(tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+        );
+        prewarmer_a.shutdown();
+        assert_eq!(
+            mock_s3.count_method("PUT"),
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS
+        );
+        assert_eq!(
+            mock_s3.count_method("HEAD"),
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS
+        );
+
+        // Worker B fetches all 8 slices via S3 presigned GET with zero llvm-split calls.
+        let (link_job_id_b, _wb_tx, _wb_rx, _link_stream_b) = coord
+            .register_dtlto_leader_and_start_link_job("worker-b-s3", 200.0, &rlib_digest)
+            .await;
+        let worker_b = SharedCasWorkerCtx::new(coord.channel.clone(), &fixture.rlib_path);
+        let outcome_b = worker_b
+            .stage_rlib_blocking(
+                &rlib_digest,
+                fixture.tools_forbidden.clone(),
+                Some(worker_b.fetcher(&link_job_id_b)),
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("Worker B must fetch via S3 presigned GET without llvm-split");
+        assert!(!fixture.forbidden_marker.exists());
+        assert_eq!(
+            mock_s3.count_method("GET"),
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS
+        );
+        assert_eq!(
+            outcome_b.outcome.staged_bitcode_count,
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS + 1
+        );
+        assert_eq!(outcome_b.outcome.staged_native_count, 1);
+
+        // Inject HTTP 500 on one slice in mock S3 AND upload that slice to Coordinator local CAS.
+        // Worker C must fall back cleanly to gRPC DownloadBlob for that slice and still skip llvm-split.
+        let (dir_a, manifest_a, pin_a) = worker_a.cache.get_and_pin(&key).unwrap().unwrap();
+        let failing_slice = &manifest_a.split_members[0].slices[0];
+        let failing_bytes = std::fs::read(dir_a.join(&failing_slice.file_name)).unwrap();
+        coord
+            .state
+            .cas
+            .put_bytes(None, false, &failing_bytes, Duration::from_secs(60))
+            .unwrap();
+        *mock_s3.fail_get_substr.lock().unwrap() = Some(failing_slice.digest.clone());
+        drop(pin_a);
+
+        let (link_job_id_c, _wc_tx, _wc_rx, _link_stream_c) = coord
+            .register_dtlto_leader_and_start_link_job("worker-c-fallback", 400.0, &rlib_digest)
+            .await;
+        let worker_c = SharedCasWorkerCtx::new(coord.channel.clone(), &fixture.rlib_path);
+        let outcome_c = worker_c
+            .stage_rlib_blocking(
+                &rlib_digest,
+                fixture.tools_forbidden.clone(),
+                Some(worker_c.fetcher(&link_job_id_c)),
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("Worker C must fall back to gRPC DownloadBlob when S3 GET returns 500");
+
+        assert!(!fixture.forbidden_marker.exists());
+        assert_eq!(
+            outcome_c.outcome.staged_bitcode_count,
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS + 1
+        );
+        assert_eq!(outcome_c.outcome.staged_native_count, 1);
+        assert_eq!(
+            mock_s3.count_method("GET"),
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS * 2
+        );
+
+        drop(outcome_b);
+        drop(outcome_c);
+        worker_a.bg_uploads.shutdown().await;
+        worker_b.bg_uploads.shutdown().await;
+        worker_c.bg_uploads.shutdown().await;
+        coord.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_cas_split_fail_open_and_link_miss_publish_e2e() {
+        let fixture = SharedCasSplitFixture::new();
+        let coord = SharedCasTestCoord::spawn(|_| {}).await;
+        let rlib_digest = coord.stage_placeholder_rlib_blob("link-miss-e2e");
+        let cache_key = shared_cas_cache_key(&rlib_digest);
+
+        let (link_job_id_b, _wb_tx, _wb_rx, _link_stream_b) = coord
+            .register_dtlto_leader_and_start_link_job("worker-b-miss", 200.0, &rlib_digest)
+            .await;
+        let worker_b = SharedCasWorkerCtx::new(coord.channel.clone(), &fixture.rlib_path);
+
+        // Hold foreground link guard so DeferredPauseGate pauses background link-miss publish.
+        let fg_guard = worker_b.bg_uploads.acquire_foreground_link_guard();
+        let outcome_b = worker_b
+            .stage_rlib_blocking(
+                &rlib_digest,
+                fixture.tools_ok.clone(),
+                Some(worker_b.fetcher(&link_job_id_b)),
+                Some(worker_b.publisher(&link_job_id_b)),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("Worker B must fail open to local split on remote miss");
+
+        assert_eq!(
+            std::fs::read_to_string(&fixture.split_ok_log)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcome_b.outcome.staged_bitcode_count,
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS + 1
+        );
+        assert_eq!(outcome_b.outcome.staged_native_count, 1);
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            coord
+                .state
+                .action_cache
+                .get_rlib_split_manifest(crate::action_cache::LEGACY_NAMESPACE, &cache_key)
+                .unwrap()
+                .is_none(),
+            "rlib_split_cache must stay empty while DeferredPauseGate foreground guard is held"
+        );
+        assert!(
+            !worker_b
+                .bg_uploads
+                .wait_drained_until(tokio::time::Instant::now() + Duration::from_millis(50))
+                .await,
+            "background link-miss publish must remain paused while foreground link guard is held"
+        );
+
+        drop(fg_guard);
+        let _ = coord
+            .wait_for_split_manifest(&cache_key, Duration::from_secs(10))
+            .await;
+        assert!(
+            worker_b
+                .bg_uploads
+                .wait_drained_until(tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+        );
+
+        // Worker C hits Worker B's published split with zero llvm-split invocations.
+        let (link_job_id_c, _wc_tx, _wc_rx, _link_stream_c) = coord
+            .register_dtlto_leader_and_start_link_job("worker-c-hit", 400.0, &rlib_digest)
+            .await;
+        let worker_c = SharedCasWorkerCtx::new(coord.channel.clone(), &fixture.rlib_path);
+        let outcome_c = worker_c
+            .stage_rlib_blocking(
+                &rlib_digest,
+                fixture.tools_forbidden.clone(),
+                Some(worker_c.fetcher(&link_job_id_c)),
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("Worker C must hit Worker B's link-miss published split");
+
+        assert!(!fixture.forbidden_marker.exists());
+        assert_eq!(
+            outcome_c.outcome.staged_bitcode_count,
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS + 1
+        );
+        assert_eq!(outcome_c.outcome.staged_native_count, 1);
+
+        drop(outcome_b);
+        drop(outcome_c);
+        worker_b.bg_uploads.shutdown().await;
+        worker_c.bg_uploads.shutdown().await;
+        coord.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_cas_split_publisher_grant_race_retry_succeeds() {
+        let fixture = SharedCasSplitFixture::new();
+        let coord = SharedCasTestCoord::spawn(|_| {}).await;
+        let rlib_digest = coord.stage_placeholder_rlib_blob("grant-race");
+        let key = shared_cas_split_key(&rlib_digest);
+        let cache_key = shared_cas_cache_key(&rlib_digest);
+
+        let worker_a = SharedCasWorkerCtx::new(coord.channel.clone(), &fixture.rlib_path);
+        let cache_c = Arc::clone(&worker_a.cache);
+        let rlib_path_c = fixture.rlib_path.clone();
+        let key_c = key.clone();
+        let tools_c = fixture.tools_ok.clone();
+        let (entry_dir, manifest, pin, cache_hit) = tokio::task::spawn_blocking(move || {
+            let cancel = AtomicBool::new(false);
+            cache_c.get_or_unpack_and_pin_with_split(
+                &rlib_path_c,
+                &key_c,
+                crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                Some(&tools_c),
+                &cancel,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!cache_hit);
+
+        let compile_job_id = "compile-grant-race".to_string();
+        let publisher = worker_a.publisher(&compile_job_id);
+        publisher.publish_split(key, entry_dir, manifest, pin);
+
+        // Grant is recorded 25ms AFTER publish_split started; attempt 0 sees "no valid publish grant"
+        // and the backoff retry succeeds.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        coord
+            .state
+            .record_rlib_split_publish_grant(&compile_job_id, &rlib_digest, None, "");
+
+        assert!(
+            worker_a
+                .bg_uploads
+                .wait_drained_until(tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+        );
+        assert!(
+            coord
+                .state
+                .action_cache
+                .get_rlib_split_manifest(crate::action_cache::LEGACY_NAMESPACE, &cache_key)
+                .unwrap()
+                .is_some(),
+            "grant-race retry must populate rlib_split_cache"
+        );
+
+        worker_a.bg_uploads.shutdown().await;
+        coord.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_cas_split_fetcher_cancel_aborts_in_flight_download() {
+        let fixture = SharedCasSplitFixture::new();
+        let mut mock_s3 = SharedCasMockS3::spawn().await;
+        let coord = SharedCasTestCoord::spawn(|cfg| mock_s3.apply_s3_config(cfg)).await;
+        let rlib_digest = coord.stage_placeholder_rlib_blob("cancel-e2e");
+        let key = shared_cas_split_key(&rlib_digest);
+        let cache_key = shared_cas_cache_key(&rlib_digest);
+
+        let worker_a = SharedCasWorkerCtx::new(coord.channel.clone(), &fixture.rlib_path);
+        let compile_job_id = "compile-cancel-e2e".to_string();
+        coord
+            .state
+            .record_rlib_split_publish_grant(&compile_job_id, &rlib_digest, None, "");
+
+        let prewarmer_a =
+            crate::worker::rlib_unpack::ProactiveRlibPrewarmer::new(Arc::clone(&worker_a.cache));
+        let (_, dummy_cas_pin) = worker_a
+            .cas
+            .put_bytes_and_pin(None, false, b"pin-placeholder", Duration::ZERO)
+            .unwrap();
+        assert!(
+            prewarmer_a.try_enqueue(crate::worker::rlib_unpack::ProactiveRlibUnpackJob {
+                rlib_path: fixture.rlib_path.clone(),
+                key,
+                max_rlib_extract_bytes: crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                split_tools: Some(fixture.tools_ok.clone()),
+                split_publisher: Some(worker_a.publisher(&compile_job_id)),
+                _cas_pin: dummy_cas_pin,
+            })
+        );
+        let _ = coord
+            .wait_for_split_manifest(&cache_key, Duration::from_secs(10))
+            .await;
+        assert!(
+            worker_a
+                .bg_uploads
+                .wait_drained_until(tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+        );
+        prewarmer_a.shutdown();
+
+        // Hold S3 GET open so Worker B blocks in-flight inside download_split_slices.
+        mock_s3.hold_get.store(true, Ordering::SeqCst);
+        let (link_job_id_b, _wb_tx, _wb_rx, _link_stream_b) = coord
+            .register_dtlto_leader_and_start_link_job("worker-b-cancel", 200.0, &rlib_digest)
+            .await;
+        let worker_b = Arc::new(SharedCasWorkerCtx::new(
+            coord.channel.clone(),
+            &fixture.rlib_path,
+        ));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let worker_b_c = Arc::clone(&worker_b);
+        let fetcher_b = worker_b.fetcher(&link_job_id_b);
+        let tools_forbidden = fixture.tools_forbidden.clone();
+        let rlib_digest_c = rlib_digest.clone();
+        let cancel_c = Arc::clone(&cancel);
+        let stage_task = tokio::spawn(async move {
+            worker_b_c
+                .stage_rlib_blocking(&rlib_digest_c, tools_forbidden, Some(fetcher_b), None, cancel_c)
+                .await
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            mock_s3.get_seen_rx.wait_for(|&seen| seen),
+        )
+        .await
+        .expect("mock S3 did not receive GET in time")
+        .unwrap();
+
+        let cancel_started = Instant::now();
+        cancel.store(true, Ordering::Release);
+
+        let res = tokio::time::timeout(Duration::from_secs(2), stage_task)
+            .await
+            .expect("stage_dtlto_inputs_with_cache_and_remote did not abort within 2s on cancel")
+            .unwrap();
+        assert!(cancel_started.elapsed() < Duration::from_secs(2));
+        match res {
+            Err(crate::worker::rlib_unpack::UnpackRlibsError::Fallback(msg)) => {
+                assert!(
+                    msg.contains("cancelled"),
+                    "expected cancellation fallback message, got: {msg}"
+                );
+            }
+            other => panic!("expected cancelled Fallback error, got {other:?}"),
+        }
+        assert!(!fixture.forbidden_marker.exists());
+
+        let _ = mock_s3.release_get_tx.send(true);
+        worker_a.bg_uploads.shutdown().await;
+        worker_b.bg_uploads.shutdown().await;
+        coord.shutdown().await;
+    }
 }
