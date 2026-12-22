@@ -410,6 +410,53 @@ pub trait DtltoHostBridge: Send + Sync {
     async fn cancel_batch(&self, batch_id: &str, parent_job_id: &str, reason: &str);
 }
 
+/// Armed DTLTO Split DWARF configuration for a `linux-ns` link leader.
+/// Always `None` on KVM link leaders (v1 non-goal) and whenever the request does not
+/// enable Linux `-C split-debuginfo=unpacked` + debuginfo with a valid emit-dir remap target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DtltoSplitDwarfConfig {
+    /// Canonical absolute client `out_dir` with trailing `/` stripped (e.g. `/ws/target/release/deps`).
+    pub target_out_dir: String,
+    /// Per-binary isolated subdirectory under `dwo/` (e.g. `databend_query-a1b2c3d4`).
+    pub scope_dir: String,
+}
+
+/// Derives `Some(DtltoSplitDwarfConfig)` when `target_triple` is Linux, `args` enable debuginfo
+/// and `-C split-debuginfo=unpacked`, an emit-dir remap target and valid scope directory are
+/// present, and a probe path `<target_out_dir>/dwo/<scope_dir>/probe.dwo` passes
+/// `crate::dtlto_validate::validate_dtlto_dwo_file_name`.
+/// Returns `None` otherwise (graceful fallback to embedded DWARF for DTLTO modules).
+pub fn resolve_dtlto_split_dwarf_config(
+    target_triple: &str,
+    args: &[String],
+) -> Option<DtltoSplitDwarfConfig> {
+    if !target_triple.contains("linux")
+        || !crate::action_key::args_enable_debuginfo(args)
+        || !crate::action_key::args_request_unpacked_split_debuginfo(args)
+    {
+        return None;
+    }
+    let raw_target = crate::action_key::extract_emit_dir_remap_target(args)?;
+    let scope_dir = crate::action_key::extract_dtlto_dwo_scope_dir(args)?;
+    let target_out_dir = raw_target.trim_end_matches('/').to_string();
+    if !target_out_dir.starts_with('/') || target_out_dir.len() <= 1 {
+        return None;
+    }
+    let probe = format!("{target_out_dir}/dwo/{scope_dir}/probe.dwo");
+    if let Err(err) = crate::dtlto_validate::validate_dtlto_dwo_file_name(&probe) {
+        tracing::warn!(
+            probe = %probe,
+            error = %err,
+            "disabling DTLTO Split DWARF after probe path validation failure"
+        );
+        return None;
+    }
+    Some(DtltoSplitDwarfConfig {
+        target_out_dir,
+        scope_dir,
+    })
+}
+
 #[derive(Clone)]
 pub struct DtltoLinkLeaderConfig {
     pub llvm_major: u32,
@@ -425,6 +472,7 @@ pub struct DtltoLinkLeaderConfig {
     pub cas: Option<Arc<crate::cas::CasStore>>,
     pub mold_bin: Option<PathBuf>,
     pub input_rlib_digests: Arc<HashMap<String, String>>,
+    pub split_dwarf: Option<DtltoSplitDwarfConfig>,
 }
 
 pub struct ExecutionContext {
@@ -1767,6 +1815,7 @@ struct ParsedDistFile {
     validated_common_args: Vec<String>,
     digest_to_host_file: HashMap<String, ConfinedHostFile>,
     job_out_rels: Vec<PathBuf>,
+    job_dwo_rel_paths: Vec<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -1798,6 +1847,15 @@ struct DtltoAbortState {
         )>,
     >,
     prelink_cas_pins: std::sync::Mutex<Vec<crate::cas::PinGuard>>,
+    /// Zero-touch remote `.dwo` output descriptors returned by DTLTO peer workers / cache hits.
+    /// Cleared on fallback/error/retry/abort; attached directly to `ActionResult.outputs` on link
+    /// success WITHOUT downloading or re-uploading through `to_upload`.
+    remote_dwo_outputs: std::sync::Mutex<Vec<crate::proto::OutputFile>>,
+    /// Relative paths under `emit_dir` of `.dwo` files written locally by Tier-1 fallback.
+    /// NOT added to `tracked_emit_intermediates` (so `cleanup_dtlto_intermediates_async` on success
+    /// preserves them for `collect_emit_dir_entries`), and cleaned up asynchronously on
+    /// `CleanupForFallback`, `Distribute` error, or transparent DTLTO retry.
+    tier1_dwo_rels: std::sync::Mutex<Vec<PathBuf>>,
 }
 
 enum DtltoConnOutcome {
@@ -1925,6 +1983,7 @@ fn parse_and_validate_dist_file(
     llvm_major: u32,
     parent_job_id: &str,
     tracked_emit_intermediates: &std::sync::Mutex<HashSet<PathBuf>>,
+    split_dwarf: Option<&DtltoSplitDwarfConfig>,
 ) -> Result<ParsedDistFile, String> {
     let raw_path = Path::new(dist_file_path);
     let (dist_root, dist_rel) = if let Some(rel) =
@@ -1983,6 +2042,8 @@ fn parse_and_validate_dist_file(
     let mut digest_to_host_file: HashMap<String, ConfinedHostFile> = HashMap::new();
     let mut job_specs = Vec::with_capacity(dist.jobs.len());
     let mut job_out_rels = Vec::with_capacity(dist.jobs.len());
+    let mut seen_dwo_rels: HashSet<String> = HashSet::new();
+    let mut job_dwo_rel_paths: Vec<Option<String>> = Vec::with_capacity(dist.jobs.len());
 
     let mut hash_or_cached = |root_dir: &Path, rel_path: &Path| -> Result<(String, u64), String> {
         let cache_key = (root_dir.to_path_buf(), rel_path.to_path_buf());
@@ -2059,6 +2120,29 @@ fn parse_and_validate_dist_file(
             .to_str()
             .ok_or_else(|| format!("DTLTO job {idx} primary filename is not UTF-8"))?
             .to_string();
+        let dwo_file_name = if let Some(sd) = split_dwarf {
+            let stem = primary_bc_name
+                .strip_suffix(".bc")
+                .unwrap_or(&primary_bc_name);
+            if stem.is_empty() || stem.len().saturating_add(4) > 255 {
+                return Err(format!(
+                    "DTLTO job {idx} primary_bc_name {primary_bc_name:?} produces invalid .dwo stem"
+                ));
+            }
+            let dwo_rel_path = format!("dwo/{}/{stem}.dwo", sd.scope_dir);
+            if !seen_dwo_rels.insert(dwo_rel_path.clone()) {
+                return Err(format!(
+                    "DTLTO job {idx} duplicate .dwo rel_path {dwo_rel_path:?}"
+                ));
+            }
+            let dwo_file_name = format!("{}/{dwo_rel_path}", sd.target_out_dir);
+            crate::dtlto_validate::validate_dtlto_dwo_file_name(&dwo_file_name)?;
+            job_dwo_rel_paths.push(Some(dwo_rel_path));
+            dwo_file_name
+        } else {
+            job_dwo_rel_paths.push(None);
+            String::new()
+        };
         let (primary_bc_digest, primary_bc_raw_size) = hash_or_cached(dtlto_dir, &primary_rel)?;
 
         let (idx_root, idx_rel) = if let Some(rel) =
@@ -2134,7 +2218,7 @@ fn parse_and_validate_dist_file(
             imports,
             primary_bc_raw_size,
             cluster_affinity_digest,
-            dwo_file_name: String::new(),
+            dwo_file_name,
         });
     }
 
@@ -2163,6 +2247,7 @@ fn parse_and_validate_dist_file(
         validated_common_args,
         digest_to_host_file,
         job_out_rels,
+        job_dwo_rel_paths,
     })
 }
 
@@ -2253,6 +2338,59 @@ async fn cleanup_dtlto_intermediates_async(
     .map_err(|e| format!("DTLTO cleanup task failed: {e}"))?
 }
 
+async fn cleanup_tier1_dwo_files_async(
+    emit_dir: &Path,
+    abort_state: &Arc<DtltoAbortState>,
+) -> Result<(), String> {
+    abort_state
+        .remote_dwo_outputs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    let rels: Vec<PathBuf> = {
+        let mut guard = abort_state
+            .tier1_dwo_rels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    if rels.is_empty() {
+        return Ok(());
+    }
+    let emit_dir_c = emit_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut parent_dirs: HashSet<PathBuf> = HashSet::new();
+        for rel in &rels {
+            if let Err(e) = safe_fs::unlink_confined_file(&emit_dir_c, rel)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!(
+                    "failed unlinking Tier-1 DTLTO .dwo {}: {e}",
+                    rel.display()
+                ));
+            }
+            if let Some(parent) = rel.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                parent_dirs.insert(parent.to_path_buf());
+            }
+        }
+        for parent in parent_dirs {
+            safe_fs::remove_empty_confined_dir(&emit_dir_c, &parent).map_err(|e| {
+                format!(
+                    "failed removing Tier-1 DTLTO .dwo dir {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        safe_fs::remove_empty_confined_dir(&emit_dir_c, Path::new("dwo"))
+            .map_err(|e| format!("failed removing Tier-1 DTLTO dwo root dir: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Tier-1 DTLTO .dwo cleanup task panicked: {e}"))?
+}
+
 async fn cleanup_dtlto_abort_state(
     state: &DtltoAbortState,
     bridge: &Arc<dyn DtltoHostBridge>,
@@ -2295,6 +2433,16 @@ async fn cleanup_dtlto_abort_state(
     if !dirs.is_empty() {
         let _ = tokio::task::spawn_blocking(move || drop(dirs)).await;
     }
+    state
+        .remote_dwo_outputs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    state
+        .tier1_dwo_rels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     let batch_id = {
         let mut guard = state
             .active_batch_id
@@ -2407,14 +2555,22 @@ async fn handle_dtlto_ipc_connection(
         }
     };
 
+    let split_dwarf_armed = dtlto_cfg.split_dwarf.is_some();
     let dist_file_path = match req {
         crate::worker::lld_driver::LldDtltoIpcRequest::CleanupForFallback { reason } => {
             let cleanup_res =
                 cleanup_dtlto_intermediates_async(&dtlto_dir, &emit_dir, &tracked_emit_intermediates)
                     .await;
-            let resp = match cleanup_res {
-                Ok(()) => crate::worker::lld_driver::LldDtltoIpcResponse::ok_empty(),
-                Err(err) => crate::worker::lld_driver::LldDtltoIpcResponse::err(false, err),
+            let dwo_cleanup_res = cleanup_tier1_dwo_files_async(&emit_dir, &abort_state).await;
+            let resp = match (cleanup_res, dwo_cleanup_res) {
+                (Ok(()), Ok(())) => crate::worker::lld_driver::LldDtltoIpcResponse::ok_empty(),
+                (Err(err), Ok(())) | (Ok(()), Err(err)) => {
+                    crate::worker::lld_driver::LldDtltoIpcResponse::err(false, err)
+                }
+                (Err(e1), Err(e2)) => crate::worker::lld_driver::LldDtltoIpcResponse::err(
+                    false,
+                    format!("{e1}; {e2}"),
+                ),
             };
             send_dtlto_ipc_response(&mut stream, &resp).await;
             let trimmed = reason.trim();
@@ -2515,7 +2671,8 @@ async fn handle_dtlto_ipc_connection(
                     ctx.split_tools.as_ref(),
                 )?;
                 let mut prelink_cache_hit = false;
-                if staged.outcome.staged_bitcode_count > 0
+                if !split_dwarf_armed
+                    && staged.outcome.staged_bitcode_count > 0
                     && let (Some(prelink_cache), Some(cas)) =
                         (ctx.prelink_cache.as_ref(), ctx.cas.as_ref())
                 {
@@ -2752,6 +2909,7 @@ async fn handle_dtlto_ipc_connection(
         let llvm_major = dtlto_cfg.llvm_major;
         let job_id_c = job_id.clone();
         let tracked_c = Arc::clone(&tracked_emit_intermediates);
+        let split_dwarf_c = dtlto_cfg.split_dwarf.clone();
         tokio::task::spawn_blocking(move || {
             parse_and_validate_dist_file(
                 &dist_file_path,
@@ -2761,6 +2919,7 @@ async fn handle_dtlto_ipc_connection(
                 llvm_major,
                 &job_id_c,
                 &tracked_c,
+                split_dwarf_c.as_ref(),
             )
         })
         .await
@@ -2838,6 +2997,7 @@ async fn handle_dtlto_ipc_connection(
             &tracked_emit_intermediates,
         )
         .await;
+        let _ = cleanup_tier1_dwo_files_async(&emit_dir, &abort_state).await;
         send_dtlto_ipc_response(
             &mut stream,
             &crate::worker::lld_driver::LldDtltoIpcResponse::err(true, err.clone()),
@@ -2900,6 +3060,7 @@ async fn handle_dtlto_ipc_connection(
     let (result_tx, mut result_rx) = tokio::sync::mpsc::channel(DTLTO_RESULT_CHANNEL_CAP);
     let mut seen: Vec<bool> = vec![false; job_count];
     let mut job_obj_digests: Vec<Option<(String, u64)>> = vec![None; job_count];
+    let mut job_remote_dwos: Vec<Option<crate::proto::OutputFile>> = vec![None; job_count];
     let mut received_count: usize = 0;
     let mut local_jobs: Vec<usize> = Vec::new();
     let mut remote_tasks: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
@@ -2988,6 +3149,54 @@ async fn handle_dtlto_ipc_connection(
                                 continue;
                             }
                             job_obj_digests[idx] = Some((res.obj_digest.clone(), res.obj_raw_size));
+                            match parsed.job_dwo_rel_paths[idx].as_ref() {
+                                None => {
+                                    if !res.dwo_digest.is_empty() || res.dwo_raw_size != 0 {
+                                        first_err = Some(format!(
+                                            "DTLTO job {idx} returned unexpected .dwo output when Split DWARF is disabled"
+                                        ));
+                                        continue;
+                                    }
+                                }
+                                Some(dwo_rel_path) => {
+                                    if res.dwo_digest.is_empty() {
+                                        if res.dwo_raw_size != 0 {
+                                            first_err = Some(format!(
+                                                "DTLTO job {idx} returned empty dwo_digest with non-zero dwo_raw_size {}",
+                                                res.dwo_raw_size
+                                            ));
+                                            continue;
+                                        }
+                                    } else {
+                                        if !crate::dtlto_validate::is_valid_blake3_hex(
+                                            &res.dwo_digest,
+                                        ) {
+                                            first_err = Some(format!(
+                                                "DTLTO job {idx} returned invalid dwo_digest {:?}",
+                                                res.dwo_digest
+                                            ));
+                                            continue;
+                                        }
+                                        if res.dwo_raw_size == 0
+                                            || res.dwo_raw_size
+                                                > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES
+                                                    as u64
+                                        {
+                                            first_err = Some(format!(
+                                                "DTLTO job {idx} returned invalid dwo_raw_size {}",
+                                                res.dwo_raw_size
+                                            ));
+                                            continue;
+                                        }
+                                        job_remote_dwos[idx] = Some(crate::proto::OutputFile {
+                                            rel_path: dwo_rel_path.clone(),
+                                            digest: res.dwo_digest.clone(),
+                                            size_bytes: res.dwo_raw_size,
+                                            is_executable: false,
+                                        });
+                                    }
+                                }
+                            }
 
                             let bridge_c = Arc::clone(&dtlto_cfg.bridge);
                             let target_c = dtlto_cfg.target_triple.clone();
@@ -3098,6 +3307,7 @@ async fn handle_dtlto_ipc_connection(
             &tracked_emit_intermediates,
         )
         .await;
+        let _ = cleanup_tier1_dwo_files_async(&emit_dir, &abort_state).await;
         send_dtlto_ipc_response(
             &mut stream,
             &crate::worker::lld_driver::LldDtltoIpcResponse::err(true, err.clone()),
@@ -3265,6 +3475,10 @@ async fn handle_dtlto_ipc_connection(
                 for idx in local_jobs {
                     let job = parsed.submit.jobs[idx].clone();
                     let out_rel = parsed.job_out_rels[idx].clone();
+                    let dwo_rel_opt: Option<PathBuf> = parsed.job_dwo_rel_paths[idx]
+                        .as_deref()
+                        .map(PathBuf::from);
+                    let abort_state_c = Arc::clone(&abort_state);
                     let sem_c = Arc::clone(&tier1_sem);
                     let bwrap_bin_c = bwrap_bin.clone();
                     let clang_bin_c = clang_bin.clone();
@@ -3334,6 +3548,46 @@ async fn handle_dtlto_ipc_connection(
                                             out_rel.display()
                                         )
                                     })?;
+                                    if let (Some(dwo_bytes), Some(dwo_rel)) =
+                                        (out.dwo_bytes, dwo_rel_opt)
+                                    {
+                                        if !crate::worker::clang::is_valid_object_for_target(
+                                            &dwo_bytes,
+                                            &target_check,
+                                        ) {
+                                            return Err(format!(
+                                                "Tier-1 DTLTO job {idx} .dwo output is not a valid object for {target_check}"
+                                            ));
+                                        }
+                                        abort_state_c
+                                            .tier1_dwo_rels
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .push(dwo_rel.clone());
+                                        if let Some(parent) = dwo_rel.parent()
+                                            && !parent.as_os_str().is_empty()
+                                        {
+                                            safe_fs::ensure_confined_dir_all(&emit_dir_c, parent)
+                                                .map_err(|e| {
+                                                    format!(
+                                                        "Tier-1 DTLTO job {idx} failed creating .dwo dir {}: {e}",
+                                                        parent.display()
+                                                    )
+                                                })?;
+                                        }
+                                        safe_fs::write_confined_regular_file_atomic(
+                                            &emit_dir_c,
+                                            &dwo_rel,
+                                            &dwo_bytes,
+                                            0o644,
+                                        )
+                                        .map_err(|e| {
+                                            format!(
+                                                "Tier-1 DTLTO job {idx} failed atomic write to {}: {e}",
+                                                dwo_rel.display()
+                                            )
+                                        })?;
+                                    }
                                     Ok(())
                                 })
                                 .await
@@ -3413,7 +3667,8 @@ async fn handle_dtlto_ipc_connection(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
-            if local_fallback_jobs == 0
+            if !split_dwarf_armed
+                && local_fallback_jobs == 0
                 && let Some(cas) = dtlto_cfg.cas.clone()
                 && let Some(cand) = pending_cand
             {
@@ -3566,6 +3821,11 @@ async fn handle_dtlto_ipc_connection(
                     }
                 }
             }
+            *abort_state
+                .remote_dwo_outputs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                job_remote_dwos.into_iter().flatten().collect();
             send_dtlto_ipc_response(
                 &mut stream,
                 &crate::worker::lld_driver::LldDtltoIpcResponse::ok_empty(),
@@ -3580,6 +3840,7 @@ async fn handle_dtlto_ipc_connection(
                 &tracked_emit_intermediates,
             )
             .await;
+            let _ = cleanup_tier1_dwo_files_async(&emit_dir, &abort_state).await;
             send_dtlto_ipc_response(
                 &mut stream,
                 &crate::worker::lld_driver::LldDtltoIpcResponse::err(true, err.clone()),
@@ -7202,6 +7463,16 @@ impl Executor for LocalProcessExecutor {
                             }
                         }
 
+                        dtlto_abort_state
+                            .remote_dwo_outputs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear();
+                        dtlto_abort_state
+                            .tier1_dwo_rels
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear();
                         dtlto_rlib_pins.clear();
                         dtlto_cfg_armed = None;
                         dtlto_dir_opt = None;
@@ -7738,6 +8009,7 @@ impl Executor for LocalProcessExecutor {
             .take();
         if let Some((cand, bc_name_to_obj)) = completed_prelink
             && let Some(dtlto_cfg) = dtlto_cfg_armed
+            && dtlto_cfg.split_dwarf.is_none()
             && let (Some(prelink_cache), Some(cas)) =
                 (dtlto_cfg.prelink_cache.clone(), dtlto_cfg.cas.clone())
         {
@@ -8298,6 +8570,36 @@ impl Executor for LocalProcessExecutor {
                     });
                 }
             }
+        }
+
+        let remote_dwos: Vec<OutputFile> = dtlto_abort_state
+            .remote_dwo_outputs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        if !remote_dwos.is_empty() {
+            if outputs.len().saturating_add(remote_dwos.len())
+                > crate::proto::MAX_JOB_COMPLETED_OUTPUTS
+            {
+                return ExecutionOutcome::ExecutionError(format!(
+                    "DTLTO output count ({}) exceeds max ({})",
+                    outputs.len().saturating_add(remote_dwos.len()),
+                    crate::proto::MAX_JOB_COMPLETED_OUTPUTS
+                ));
+            }
+            let mut seen_rel_paths: HashSet<String> =
+                outputs.iter().map(|o| o.rel_path.clone()).collect();
+            for dwo in &remote_dwos {
+                if !seen_rel_paths.insert(dwo.rel_path.clone()) {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "DTLTO remote .dwo rel_path collision: {}",
+                        dwo.rel_path
+                    ));
+                }
+            }
+            outputs.extend(remote_dwos);
+            outputs.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         }
 
         if is_darwin_sysroot {
@@ -15856,6 +16158,7 @@ done
             22,
             "job-1",
             &tracked,
+            None,
         )
         .expect("valid dist-file.json must parse");
         assert_eq!(
@@ -15920,6 +16223,7 @@ done
                     22,
                     "job-1",
                     &tracked,
+                    None,
                 )
                 .is_err()
             );
@@ -15948,6 +16252,7 @@ done
                 22,
                 "job-1",
                 &tracked,
+                None,
             )
             .is_err()
         );
@@ -15978,6 +16283,7 @@ done
                 22,
                 "job-1",
                 &tracked,
+                None,
             )
             .is_err()
         );
@@ -16014,6 +16320,7 @@ done
             mold_bin: None,
             rlib_unpack_cache: None,
             input_rlib_digests: Arc::new(HashMap::new()),
+            split_dwarf: None,
         };
         let srv_fut = handle_dtlto_ipc_connection(
             server_stream,
@@ -16148,6 +16455,7 @@ with open(out_dir + "/output.o", "wb") as f:
             mold_bin: None,
             rlib_unpack_cache: None,
             input_rlib_digests: Arc::new(HashMap::new()),
+            split_dwarf: None,
         };
         let srv_fut2 = handle_dtlto_ipc_connection(
             server_stream2,
@@ -16511,6 +16819,7 @@ with open(out_dir + "/output.o", "wb") as f:
             22,
             "job-dist-hints",
             &tracked,
+            None,
         )
         .expect("dist-file.json must parse");
 
@@ -16780,6 +17089,7 @@ with open(out_dir + "/output.o", "wb") as f:
             mold_bin: None,
             rlib_unpack_cache: None,
             input_rlib_digests: Arc::new(HashMap::new()),
+            split_dwarf: None,
         };
         let srv_fut = handle_dtlto_ipc_connection(
             server_stream,
@@ -16973,6 +17283,7 @@ with open(out_dir + "/output.o", "wb") as f:
             mold_bin: None,
             rlib_unpack_cache: None,
             input_rlib_digests: Arc::new(HashMap::new()),
+            split_dwarf: None,
         };
         let srv_fut = handle_dtlto_ipc_connection(
             server_stream,
@@ -17217,6 +17528,7 @@ with open(out_dir + "/output.o", "wb") as f:
             mold_bin: None,
             rlib_unpack_cache: None,
             input_rlib_digests: Arc::new(HashMap::new()),
+            split_dwarf: None,
         };
         let srv_fut = handle_dtlto_ipc_connection(
             server_stream,
@@ -17415,6 +17727,7 @@ with open(out_dir + "/output.o", "wb") as f:
             mold_bin: None,
             rlib_unpack_cache: None,
             input_rlib_digests: Arc::new(HashMap::new()),
+            split_dwarf: None,
         };
         let srv_fut = handle_dtlto_ipc_connection(
             server_stream,
@@ -17579,6 +17892,7 @@ with open(out_dir + "/output.o", "wb") as f:
             mold_bin: None,
                     rlib_unpack_cache: Some(Arc::clone(&cache_c)),
                     input_rlib_digests: Arc::clone(&digests_c),
+                    split_dwarf: None,
                 };
                 let host_ctx = Some(DtltoHostStageContext {
                     roots: crate::worker::rlib_unpack::HostStagePathRoots {
@@ -17827,6 +18141,7 @@ with open(out_dir + "/output.o", "wb") as f:
             mold_bin: None,
             rlib_unpack_cache: Some(Arc::clone(&cache)),
             input_rlib_digests: Arc::new(HashMap::new()),
+            split_dwarf: None,
         };
         let host_ctx = Some(DtltoHostStageContext {
             roots: crate::worker::rlib_unpack::HostStagePathRoots {

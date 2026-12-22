@@ -11133,6 +11133,10 @@ async fn run_assigned_job(
                 cas: Some(Arc::clone(&sandbox_mgr.cas)),
                 mold_bin: discover_system_mold_bin(),
                 input_rlib_digests: Arc::new(linux_ns_input_rlib_digests),
+                split_dwarf: crate::worker::executor::resolve_dtlto_split_dwarf_config(
+                    &req.target_triple,
+                    &req.normalized_args,
+                ),
             }),
         )
     } else {
