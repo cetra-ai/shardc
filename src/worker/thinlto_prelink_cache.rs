@@ -990,7 +990,7 @@ fn bc_reader_has_thinlto_summary<R: Read + Seek>(mut src: R, total_len: u64) -> 
     const GLOBALVAL_SUMMARY_BLOCK_ID: u64 = 20;
     const STRTAB_BLOCK_ID: u64 = 23;
     const FULLLTO_GLOBALVAL_SUMMARY_BLOCK_ID: u64 = 24;
-    const MODULE_CODE_ASM: u64 = 2;
+    const MODULE_CODE_ASM: u64 = 4;
     const BUF_SIZE: usize = 64 * 1024;
 
     if total_len < 4 {
@@ -1090,13 +1090,15 @@ fn bc_reader_has_thinlto_summary<R: Read + Seek>(mut src: R, total_len: u64) -> 
             &mut self,
             start_byte: u64,
             len: u64,
+            seed_tail: &[u8],
         ) -> Option<bool> {
             let end_byte = start_byte.checked_add(len)?;
             if end_byte > self.stream_len {
                 return None;
             }
             let mut prev_tail = [0u8; 6];
-            let mut prev_len = 0usize;
+            let mut prev_len = seed_tail.len().min(6);
+            prev_tail[..prev_len].copy_from_slice(&seed_tail[seed_tail.len() - prev_len..]);
             let mut pos = start_byte;
             let mut scratch = vec![0u8; BUF_SIZE + 6];
             while pos < end_byte {
@@ -1310,33 +1312,32 @@ fn bc_reader_has_thinlto_summary<R: Read + Seek>(mut src: R, total_len: u64) -> 
                     {
                         return None;
                     }
-                    let mut arr_scanner = PromotedSuffixScanner::new();
                     for _ in 0..count {
                         match elem {
                             AbbrevOp::Fixed(w) => {
                                 let v = r.read_bits(w)?;
                                 if scan_this {
                                     let b = u8::try_from(v).ok()?;
-                                    arr_scanner.push_byte(b);
+                                    scalar_scanner.push_byte(b);
                                 }
                             }
                             AbbrevOp::Vbr(w) => {
                                 let v = r.read_vbr(w)?;
                                 if scan_this {
                                     let b = u8::try_from(v).ok()?;
-                                    arr_scanner.push_byte(b);
+                                    scalar_scanner.push_byte(b);
                                 }
                             }
                             AbbrevOp::Char6 => {
                                 let v = r.read_bits(6)?;
                                 if scan_this {
-                                    arr_scanner.push_byte(decode_bitcode_char6(v)?);
+                                    scalar_scanner.push_byte(decode_bitcode_char6(v)?);
                                 }
                             }
                             _ => return None,
                         }
                     }
-                    if scan_this && arr_scanner.matched {
+                    if scan_this && scalar_scanner.matched {
                         return Some(true);
                     }
                     i += 1;
@@ -1346,9 +1347,14 @@ fn bc_reader_has_thinlto_summary<R: Read + Seek>(mut src: R, total_len: u64) -> 
                     r.align32()?;
                     if scan_this {
                         let start_byte = r.bit_pos / 8;
-                        if r.range_contains_llvm_promoted_suffix(start_byte, len)? {
+                        if r.range_contains_llvm_promoted_suffix(
+                            start_byte,
+                            len,
+                            &scalar_scanner.tail[..scalar_scanner.len],
+                        )? {
                             return Some(true);
                         }
+                        scalar_scanner.reset();
                     }
                     r.skip_bytes(len)?;
                     r.align32()?;
@@ -5350,11 +5356,12 @@ mod tests {
         ]);
         assert!(!bc_bytes_have_thinlto_summary(&poisoned_unabbrev_strtab));
 
-        // 3. Unabbreviated MODULE_CODE_ASM containing `.llvm.<digit>` fails closed.
+        // 3. Unabbreviated MODULE_CODE_ASM (code 4) containing `.llvm.<digit>` fails closed,
+        // while MODULE_CODE_TRIPLE (code 2) is NOT treated as MODULE_CODE_ASM.
         let unabbrev_asm_mod = build_module_body(&|m| {
             let asm = b".globl x.llvm.42\n";
             m.push_bits(3, 3); // UNABBREV_RECORD
-            m.push_vbr(2, 6); // MODULE_CODE_ASM
+            m.push_vbr(4, 6); // MODULE_CODE_ASM = 4
             m.push_vbr(asm.len() as u64, 6);
             for &byte in asm {
                 m.push_vbr(u64::from(byte), 6);
@@ -5365,14 +5372,29 @@ mod tests {
             3,
             unabbrev_asm_mod,
         )])));
+        let unabbrev_triple_mod = build_module_body(&|m| {
+            let triple = b"x86_64-unknown-linux-gnu.llvm.42";
+            m.push_bits(3, 3); // UNABBREV_RECORD
+            m.push_vbr(2, 6); // MODULE_CODE_TRIPLE = 2 (not ASM)
+            m.push_vbr(triple.len() as u64, 6);
+            for &byte in triple {
+                m.push_vbr(u64::from(byte), 6);
+            }
+        });
+        assert!(bc_bytes_have_thinlto_summary(&wrap_top_level(&[(
+            8,
+            3,
+            unabbrev_triple_mod,
+        )])));
 
-        // 4. Abbreviated MODULE_CODE_ASM ([Literal(2), Array, Fixed(8)] and [Literal(2), Blob]).
+        // 4. Abbreviated MODULE_CODE_ASM ([Literal(4), Array, Fixed(8)], [Literal(4), Blob], and
+        // scalar-to-Array / scalar-to-Blob straddling).
         let abbrev_asm_arr_mod = build_module_body(&|m| {
-            // DEFINE_ABBREV id=4: Literal(2), Array(3), Fixed(8)
+            // DEFINE_ABBREV id=4: Literal(4), Array(3), Fixed(8)
             m.push_bits(2, 3);
             m.push_vbr(3, 5);
             m.push_bits(1, 1);
-            m.push_vbr(2, 8);
+            m.push_vbr(4, 8);
             m.push_bits(0, 1);
             m.push_bits(3, 3); // Array
             m.push_bits(0, 1);
@@ -5393,11 +5415,11 @@ mod tests {
         )])));
 
         let abbrev_asm_blob_mod = build_module_body(&|m| {
-            // DEFINE_ABBREV id=4: Literal(2), Blob(5)
+            // DEFINE_ABBREV id=4: Literal(4), Blob(5)
             m.push_bits(2, 3);
             m.push_vbr(2, 5);
             m.push_bits(1, 1);
-            m.push_vbr(2, 8);
+            m.push_vbr(4, 8);
             m.push_bits(0, 1);
             m.push_bits(5, 3); // Blob
             let asm = b"jmp bar.llvm.0\n";
@@ -5413,6 +5435,66 @@ mod tests {
             8,
             3,
             abbrev_asm_blob_mod,
+        )])));
+
+        // Scalar-to-Array and Scalar-to-Blob straddling (`.llvm.` in scalars, digit in Array/Blob).
+        let abbrev_asm_scalar_arr_straddle = build_module_body(&|m| {
+            // DEFINE_ABBREV id=4: Literal(4), Fixed(8), Fixed(8), Fixed(8), Fixed(8), Fixed(8), Fixed(8), Array, Fixed(8)
+            m.push_bits(2, 3);
+            m.push_vbr(9, 5);
+            m.push_bits(1, 1);
+            m.push_vbr(4, 8);
+            for _ in 0..6 {
+                m.push_bits(0, 1);
+                m.push_bits(1, 3);
+                m.push_vbr(8, 5);
+            }
+            m.push_bits(0, 1);
+            m.push_bits(3, 3); // Array
+            m.push_bits(0, 1);
+            m.push_bits(1, 3); // Fixed
+            m.push_vbr(8, 5);
+            m.push_bits(4, 3);
+            for &byte in b".llvm." {
+                m.push_bits(u64::from(byte), 8);
+            }
+            m.push_vbr(2, 6);
+            m.push_bits(u64::from(b'9'), 8);
+            m.push_bits(u64::from(b'\n'), 8);
+        });
+        assert!(!bc_bytes_have_thinlto_summary(&wrap_top_level(&[(
+            8,
+            3,
+            abbrev_asm_scalar_arr_straddle,
+        )])));
+
+        let abbrev_asm_scalar_blob_straddle = build_module_body(&|m| {
+            // DEFINE_ABBREV id=4: Literal(4), 6 x Fixed(8), Blob
+            m.push_bits(2, 3);
+            m.push_vbr(8, 5);
+            m.push_bits(1, 1);
+            m.push_vbr(4, 8);
+            for _ in 0..6 {
+                m.push_bits(0, 1);
+                m.push_bits(1, 3);
+                m.push_vbr(8, 5);
+            }
+            m.push_bits(0, 1);
+            m.push_bits(5, 3); // Blob
+            m.push_bits(4, 3);
+            for &byte in b".llvm." {
+                m.push_bits(u64::from(byte), 8);
+            }
+            m.push_vbr(2, 6);
+            m.align32();
+            m.push_bits(u64::from(b'8'), 8);
+            m.push_bits(u64::from(b'\n'), 8);
+            m.align32();
+        });
+        assert!(!bc_bytes_have_thinlto_summary(&wrap_top_level(&[(
+            8,
+            3,
+            abbrev_asm_scalar_blob_straddle,
         )])));
 
         // 5. VALUE_SYMTAB_BLOCK (block 14) with Char6-encoded VST_CODE_ENTRY (both inline and via
@@ -5520,5 +5602,146 @@ mod tests {
                 .unwrap(),
             "insert_from_completed_in_cas must accept clean ThinLTO STRTAB_BLOCK .bc"
         );
+
+        // 7. Chunk-boundary tests for `scan_opened_file_llvm_promoted_hashes` across 64 KiB
+        // BUF_SIZE: exact 64 KiB EOF, 20-digit u64::MAX straddling byte 65,536, and 21-digit
+        // overflow straddling byte 65,536.
+        let mut buf_exact_eof = vec![b'x'; 65_536 - 12];
+        buf_exact_eof.extend_from_slice(b"a.llvm.12345");
+        assert_eq!(buf_exact_eof.len(), 65_536);
+        let p_eof = tmp.path().join("exact_64k_eof.bin");
+        fs::write(&p_eof, &buf_exact_eof).unwrap();
+        let mut f_eof = File::open(&p_eof).unwrap();
+        assert_eq!(
+            scan_opened_file_llvm_promoted_hashes(&mut f_eof).unwrap(),
+            vec![12345]
+        );
+
+        let mut buf_straddle = vec![b'x'; 65_536 - 10];
+        // `.llvm.1844` before 65,536, `6744073709551615\0` after 65,536 -> u64::MAX!
+        buf_straddle.extend_from_slice(b".llvm.18446744073709551615\0");
+        // 21-digit overflow straddling a second 64 KiB boundary -> must NOT be inserted.
+        buf_straddle.resize(131_072 - 12, b'y');
+        buf_straddle.extend_from_slice(b".llvm.123456789012345678901\0");
+        let p_str = tmp.path().join("straddle_64k.bin");
+        fs::write(&p_str, &buf_straddle).unwrap();
+        let mut f_str = File::open(&p_str).unwrap();
+        assert_eq!(
+            scan_opened_file_llvm_promoted_hashes(&mut f_str).unwrap(),
+            vec![u64::MAX]
+        );
+
+        // 8. Real rustc ThinLTO `.bc` verification: clean `global_asm!("nop")` passes, and
+        // `global_asm!` referencing `.llvm.12345` fails closed (even when STRTAB_BLOCK is stripped).
+        if std::process::Command::new("rustc")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let clean_rs = tmp.path().join("clean_asm.rs");
+            let clean_bc = tmp.path().join("clean_asm.bc");
+            fs::write(
+                &clean_rs,
+                "core::arch::global_asm!(\"nop\");\npub fn f(x: u64) -> u64 { x.wrapping_add(1) }\n",
+            )
+            .unwrap();
+            let st_clean = std::process::Command::new("rustc")
+                .args([
+                    "--crate-type=rlib",
+                    "-C",
+                    "lto=thin",
+                    "-C",
+                    "embed-bitcode=yes",
+                    "--emit=llvm-bc",
+                    "-o",
+                ])
+                .arg(&clean_bc)
+                .arg(&clean_rs)
+                .status()
+                .unwrap();
+            assert!(st_clean.success());
+            assert!(
+                bc_file_has_thinlto_summary(&clean_bc),
+                "real rustc ThinLTO .bc with clean global_asm! must pass"
+            );
+
+            let bad_rs = tmp.path().join("bad_asm.rs");
+            let bad_bc = tmp.path().join("bad_asm.bc");
+            fs::write(
+                &bad_rs,
+                "core::arch::global_asm!(\".globl bad_sym.llvm.12345\\nbad_sym.llvm.12345:\\n\");\npub fn g(x: u64) -> u64 { x.wrapping_add(2) }\n",
+            )
+            .unwrap();
+            let st_bad = std::process::Command::new("rustc")
+                .args([
+                    "--crate-type=rlib",
+                    "-C",
+                    "lto=thin",
+                    "-C",
+                    "embed-bitcode=yes",
+                    "--emit=llvm-bc",
+                    "-o",
+                ])
+                .arg(&bad_bc)
+                .arg(&bad_rs)
+                .status()
+                .unwrap();
+            assert!(st_bad.success());
+            assert!(
+                !bc_file_has_thinlto_summary(&bad_bc),
+                "real rustc ThinLTO .bc with .llvm.12345 in global_asm! must fail closed"
+            );
+
+            // Also strip trailing SYMTAB/STRTAB blocks after MODULE_BLOCK so the test directly
+            // exercises MODULE_CODE_ASM (code 4) inside MODULE_BLOCK.
+            let raw_bad = fs::read(&bad_bc).unwrap();
+            assert_eq!(&raw_bad[..4], b"BC\xc0\xde");
+            // Walk top-level blocks and keep only blocks before STRTAB_BLOCK (23).
+            let mut stripped = raw_bad[..4].to_vec();
+            let mut bit_pos: usize = 32;
+            let read_u_bits = |data: &[u8], bp: &mut usize, n: usize| -> Option<u64> {
+                let mut v = 0u64;
+                for b in 0..n {
+                    let byte = *data.get(*bp / 8)?;
+                    v |= u64::from((byte >> (*bp % 8)) & 1) << b;
+                    *bp += 1;
+                }
+                Some(v)
+            };
+            let read_u_vbr = |data: &[u8], bp: &mut usize, w: usize| -> Option<u64> {
+                let cont = 1u64 << (w - 1);
+                let mask = cont - 1;
+                let mut res = 0u64;
+                let mut sh = 0usize;
+                loop {
+                    let p = read_u_bits(data, bp, w)?;
+                    res |= (p & mask) << sh;
+                    if (p & cont) == 0 {
+                        return Some(res);
+                    }
+                    sh += w - 1;
+                }
+            };
+            while bit_pos + 2 <= raw_bad.len() * 8 {
+                let blk_start_byte = bit_pos / 8;
+                let id = read_u_bits(&raw_bad, &mut bit_pos, 2).unwrap();
+                assert_eq!(id, 1);
+                let bid = read_u_vbr(&raw_bad, &mut bit_pos, 8).unwrap();
+                let _abw = read_u_vbr(&raw_bad, &mut bit_pos, 4).unwrap();
+                while !bit_pos.is_multiple_of(32) {
+                    bit_pos += 1;
+                }
+                let words = read_u_bits(&raw_bad, &mut bit_pos, 32).unwrap() as usize;
+                let blk_end_byte = (bit_pos / 8) + words * 4;
+                bit_pos = blk_end_byte * 8;
+                if bid != 23 {
+                    stripped.extend_from_slice(&raw_bad[blk_start_byte..blk_end_byte]);
+                }
+            }
+            assert!(
+                !bc_bytes_have_thinlto_summary(&stripped),
+                "real rustc MODULE_CODE_ASM (code 4) must reject .llvm.12345 even with STRTAB_BLOCK stripped"
+            );
+        }
     }
 }
