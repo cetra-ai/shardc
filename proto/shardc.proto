@@ -1153,10 +1153,27 @@ message ConfirmDtltoOutputUploadResponse {
   string error = 2;
 }
 
+message JobDwoOutputSpec {
+  string dwo_digest = 1;
+  uint64 dwo_raw_size = 2;
+}
+
+message VerifyAndPinJobDwoOutputsRequest {
+  string parent_job_id = 1;
+  repeated JobDwoOutputSpec dwos = 2;
+}
+
+message VerifyAndPinJobDwoOutputsResponse {
+  bool ok = 1;
+  repeated string missing_digests = 2;
+}
+
 service DtltoService {
   rpc UploadTransientBlobs(stream DtltoTransientChunk) returns (DtltoTransientUploadResponse);
   rpc RequestDtltoOutputUploadUrl(RequestDtltoOutputUploadUrlRequest) returns (RequestDtltoOutputUploadUrlResponse);
   rpc ConfirmDtltoOutputUpload(ConfirmDtltoOutputUploadRequest) returns (ConfirmDtltoOutputUploadResponse);
+  rpc VerifyAndPinJobDwoOutputs(VerifyAndPinJobDwoOutputsRequest)
+      returns (VerifyAndPinJobDwoOutputsResponse);
 }
 
 // --- Client-Led Hybrid DTLTO Service (M6b) ---

@@ -7249,6 +7249,222 @@ impl CoordinatorState {
         Ok(())
     }
 
+    pub fn verify_and_pin_job_dwo_outputs(
+        &self,
+        caller_worker_token_id: Option<&str>,
+        parent_job_id: &str,
+        dwos: &[(String, u64)],
+    ) -> Result<(bool, Vec<String>), Status> {
+        if parent_job_id.is_empty() {
+            return Err(Status::invalid_argument("parent_job_id must not be empty"));
+        }
+        if dwos.len() > crate::dtlto_validate::MAX_DTLTO_JOBS_PER_LINK {
+            return Err(Status::invalid_argument(format!(
+                "dwos count {} exceeds max {}",
+                dwos.len(),
+                crate::dtlto_validate::MAX_DTLTO_JOBS_PER_LINK
+            )));
+        }
+        let mut seen_sizes: HashMap<String, u64> = HashMap::with_capacity(dwos.len());
+        let mut deduped: Vec<(String, u64)> = Vec::with_capacity(dwos.len());
+        for (digest, raw_size) in dwos {
+            if !crate::dtlto_validate::is_valid_blake3_hex(digest) {
+                return Err(Status::invalid_argument(format!(
+                    "invalid dwo_digest {digest:?}"
+                )));
+            }
+            if *raw_size == 0
+                || *raw_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+            {
+                return Err(Status::invalid_argument(format!(
+                    "dwo_raw_size {raw_size} outside 1..={}",
+                    crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES
+                )));
+            }
+            match seen_sizes.get(digest) {
+                Some(&prev_size) => {
+                    if prev_size != *raw_size {
+                        return Err(Status::invalid_argument(
+                            "conflicting dwo_raw_size for duplicate dwo_digest",
+                        ));
+                    }
+                }
+                None => {
+                    seen_sizes.insert(digest.clone(), *raw_size);
+                    deduped.push((digest.clone(), *raw_size));
+                }
+            }
+        }
+
+        if self.is_multi_tenant() && caller_worker_token_id.is_none() {
+            return Err(Status::permission_denied(
+                "missing worker token in multi-tenant mode",
+            ));
+        }
+
+        let (namespace, session_id) = {
+            let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let job = inner
+                .in_flight_jobs
+                .get(parent_job_id)
+                .ok_or_else(|| Status::not_found("unknown or finished parent_job_id"))?;
+            match caller_worker_token_id {
+                Some(tid) => {
+                    if job.leader_token_id.as_deref() != Some(tid) {
+                        return Err(Status::permission_denied("job belongs to another worker"));
+                    }
+                }
+                None => {
+                    if job.leader_token_id.is_some() {
+                        return Err(Status::permission_denied(
+                            "job belongs to an authenticated worker",
+                        ));
+                    }
+                }
+            }
+            (job.namespace.clone(), job.session_id)
+        };
+
+        if deduped.is_empty() {
+            return Ok((true, Vec::new()));
+        }
+
+        let cache_ns = if namespace.is_empty() {
+            LEGACY_NAMESPACE
+        } else {
+            namespace.as_str()
+        };
+        let mut missing_digests: Vec<String> = Vec::new();
+        let mut from_dtlto_vis_set: HashSet<String> = HashSet::new();
+        let mut verified: Vec<(String, u64, Option<PinGuard>, Option<String>)> = Vec::new();
+        let mut dtlto_touch_digests: Vec<String> = Vec::new();
+
+        {
+            let _gate = self
+                .pin_evict_gate
+                .read()
+                .expect("pin_evict_gate poisoned");
+            let authorized: Vec<(String, u64)> = if let Some(ref vis) = self.cas_visibility {
+                let mut in_cas_vis_flags: Vec<bool> = Vec::with_capacity(deduped.len());
+                let mut dtlto_candidates: Vec<String> = Vec::new();
+                for (d, _) in &deduped {
+                    let in_cas = vis.is_visible(cache_ns, d);
+                    in_cas_vis_flags.push(in_cas);
+                    if !in_cas && vis.has_dtlto_blob(cache_ns, d) {
+                        dtlto_candidates.push(d.clone());
+                    }
+                }
+                let dtlto_dwo_hits = self
+                    .action_cache
+                    .filter_dtlto_dwo_digests_in_namespace(cache_ns, &dtlto_candidates)
+                    .map_err(|e| {
+                        Status::internal(format!("action_cache dwo visibility check failed: {e}"))
+                    })?;
+                let mut authed = Vec::with_capacity(deduped.len());
+                for ((d, sz), in_cas) in deduped.into_iter().zip(in_cas_vis_flags) {
+                    if in_cas {
+                        authed.push((d, sz));
+                    } else if dtlto_dwo_hits.contains(&d) {
+                        from_dtlto_vis_set.insert(d.clone());
+                        authed.push((d, sz));
+                    } else {
+                        missing_digests.push(d);
+                    }
+                }
+                authed
+            } else if self.is_multi_tenant() {
+                missing_digests.extend(deduped.into_iter().map(|(d, _)| d));
+                Vec::new()
+            } else {
+                deduped
+            };
+
+            if missing_digests.is_empty() {
+                for (digest, expected_size) in authorized {
+                    match self.pin_or_verify_blob_any_tier(&digest, Duration::ZERO) {
+                        Ok((maybe_local_pin, actual_size)) if actual_size == expected_size => {
+                            let s3_pin = if maybe_local_pin.is_none() {
+                                self.add_dtlto_s3_pins(std::slice::from_ref(&digest));
+                                Some(digest.clone())
+                            } else {
+                                None
+                            };
+                            if from_dtlto_vis_set.contains(&digest) {
+                                dtlto_touch_digests.push(digest.clone());
+                            }
+                            verified.push((digest, expected_size, maybe_local_pin, s3_pin));
+                        }
+                        Ok((maybe_local_pin, _)) => {
+                            drop(maybe_local_pin);
+                            missing_digests.push(digest);
+                        }
+                        Err(_) => {
+                            missing_digests.push(digest);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !missing_digests.is_empty() {
+            let s3_pins: Vec<String> = verified
+                .iter()
+                .filter_map(|(_, _, _, s3)| s3.clone())
+                .collect();
+            drop(verified);
+            self.remove_dtlto_s3_pins(&s3_pins);
+            return Ok((false, missing_digests));
+        }
+
+        if let Some(ref vis) = self.cas_visibility
+            && !dtlto_touch_digests.is_empty()
+        {
+            let _ = vis.touch_dtlto_blobs(cache_ns, &dtlto_touch_digests);
+        }
+
+        let mut extra_drop_local: Vec<PinGuard> = Vec::new();
+        let mut extra_release_s3: Vec<String> = Vec::new();
+        {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let job_matches = inner.in_flight_jobs.get(parent_job_id).is_some_and(|job| {
+                job.session_id == session_id
+                    && job.leader_token_id.as_deref() == caller_worker_token_id
+            });
+            if !job_matches {
+                drop(inner);
+                let s3_pins: Vec<String> = verified
+                    .iter()
+                    .filter_map(|(_, _, _, s3)| s3.clone())
+                    .collect();
+                drop(verified);
+                self.remove_dtlto_s3_pins(&s3_pins);
+                return Err(Status::not_found("parent job no longer active"));
+            }
+            let job = inner
+                .in_flight_jobs
+                .get_mut(parent_job_id)
+                .expect("checked above");
+            for (dwo_digest, dwo_raw_size, local_pin, s3_pin) in verified {
+                if job.dwo_output_lease.authorized_dwos.get(&dwo_digest) == Some(&dwo_raw_size) {
+                    if let Some(pin) = local_pin {
+                        extra_drop_local.push(pin);
+                    }
+                    if let Some(s3) = s3_pin {
+                        extra_release_s3.push(s3);
+                    }
+                } else {
+                    job.dwo_output_lease
+                        .attach(dwo_digest, dwo_raw_size, local_pin, s3_pin);
+                }
+            }
+        }
+        drop(extra_drop_local);
+        if !extra_release_s3.is_empty() {
+            self.remove_dtlto_s3_pins(&extra_release_s3);
+        }
+        Ok((true, Vec::new()))
+    }
+
     pub(crate) fn get_dtlto_transient_output_key(
         &self,
         task_id: &str,
@@ -35745,5 +35961,363 @@ mod tests {
         assert!(!state.is_dtlto_s3_pinned(&c_dwo_d));
         assert!(!state.can_worker_download_digest(&tok_leader, &c_obj_d));
         state.finish_job(sid_leader, &j6.job_id, JobEvent::Failed("done".to_string()));
+    }
+
+    #[tokio::test]
+    async fn dtlto_verify_and_pin_job_dwo_outputs_auth_isolation_and_rollback() {
+        use crate::coordinator::auth::AuthRole;
+        use crate::s3_cas::{S3CasConfig, S3CasStore};
+        use crate::transport::AuthTokenSecret;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                dtlto_transient_cas_max_bytes: 16 * 1024 * 1024,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let cas = CasStore::open(
+            cfg.coordinator_cas_dir(),
+            CasKeyMode::DigestOnly,
+            cfg.coordinator.cas_max_bytes,
+        )
+        .unwrap();
+        let ac = Arc::new(
+            ActionCache::open(
+                &cfg.coordinator_action_cache_path(),
+                cfg.coordinator.action_cache_max_entries,
+                cfg.coordinator.action_cache_max_bytes,
+            )
+            .unwrap(),
+        );
+        let auth_store = Some(TokenStore::open(&cfg.coordinator_auth_db_path()).unwrap());
+        let vis = CasVisibilityStore::open(&cfg.coordinator_cas_visibility_path()).unwrap();
+        let s3_cfg = S3CasConfig {
+            bucket: "test-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint_url: Some("http://127.0.0.1:9".to_string()),
+            prefix: "cas/".to_string(),
+            tier_threshold_bytes: 100,
+            presign_ttl_secs: 300,
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+            secret_access_key: AuthTokenSecret::new(
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            )
+            .unwrap(),
+            session_token: None,
+        };
+        let s3 = S3CasStore::open(&dir.path().join("s3_cas_index.db"), s3_cfg).unwrap();
+        let dtlto_transient = DtltoTransientStore::open_wiped(
+            &cfg.coordinator_dtlto_transient_cas_dir(),
+            cfg.coordinator.dtlto_transient_cas_max_bytes,
+        )
+        .unwrap();
+
+        let state = CoordinatorState::with_auth_visibility_usage_builds_prewarm_s3_and_dtlto(
+            cas,
+            dtlto_transient,
+            ac,
+            cfg.coordinator.clone(),
+            None,
+            auth_store.clone(),
+            Some(Arc::clone(&vis)),
+            UsageStore::in_memory(),
+            BuildStore::in_memory(),
+            PrewarmQueueStore::in_memory(16, 3),
+            Some(Arc::clone(&s3)),
+        );
+
+        let auth_store_ref = auth_store.as_ref().unwrap();
+        let issue_worker = |label: &str| {
+            auth_store_ref
+                .create_token(crate::coordinator::auth::CreateTokenParams {
+                    role: AuthRole::Worker,
+                    tenant_id: None,
+                    allowed_pools: vec!["pool-a".to_string()],
+                    worker_id_prefix: None,
+                    quotas: None,
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap()
+                .record
+                .token_id
+        };
+        let tok_leader = issue_worker("leader");
+        let tok_other = issue_worker("other");
+
+        let sid_leader = state.alloc_session_id();
+        let (tx, _rx) = mpsc::channel(32);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        let mut tc = sharding_toolchain(true);
+        tc.supports_bundled_rust_lld = true;
+        tc.supports_sysroot_lld_linking = true;
+        tc.supports_dtlto_leader = true;
+        state
+            .register_worker_for_principal(
+                &AuthPrincipal::Worker {
+                    token_id: tok_leader.clone(),
+                    allowed_pools: vec!["pool-a".to_string()],
+                    worker_id_prefix: None,
+                },
+                sid_leader,
+                WorkerRegister {
+                    worker_id: "w-vpin-leader".to_string(),
+                    tenant_pool: "pool-a".to_string(),
+                    sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![tc],
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            )
+            .unwrap();
+
+        let acme_access = DispatchAccess {
+            allowed_pools: Some(vec!["pool-a".to_string()]),
+            require_sandboxed: true,
+            require_microvm: false,
+            allow_auto_install: false,
+            auto_install_daily_limit: None,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+        let mut req = sharding_request();
+        req.allow_cgu_sharding = false;
+        let job = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            None,
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+
+        // Seed 3 blobs:
+        // 1) local CAS .dwo authorized via cas_visibility for acme
+        let dwo_local = b"local-dwo-payload";
+        let dwo_local_d = blake3::hash(dwo_local).to_hex().to_string();
+        state
+            .cas
+            .put_bytes(Some(&dwo_local_d), false, dwo_local, Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob("acme", &dwo_local_d, dwo_local.len() as u64)
+            .unwrap();
+
+        // 2) S3-only .dwo authorized via dtlto_cas_visibility + dtlto_object_cache.dwo_digest
+        let dwo_s3 = b"s3-dwo-payload";
+        let dwo_s3_d = blake3::hash(dwo_s3).to_hex().to_string();
+        s3.record_uploaded(&dwo_s3_d, dwo_s3.len() as u64, 12)
+            .unwrap();
+        vis.record_dtlto_blob("acme", &dwo_s3_d, dwo_s3.len() as u64)
+            .unwrap();
+        state
+            .action_cache
+            .put_dtlto_object(
+                "acme",
+                "k-dwo-s3",
+                &blake3::hash(b"some-obj").to_hex(),
+                8,
+                Some((&dwo_s3_d, dwo_s3.len() as u64)),
+                100,
+                1024 * 1024,
+            )
+            .unwrap();
+
+        // 3) .o-only blob in acme's dtlto_cas_visibility (NOT a dwo_digest) -> MUST be rejected!
+        let obj_only = b"obj-only-payload";
+        let obj_only_d = blake3::hash(obj_only).to_hex().to_string();
+        state
+            .cas
+            .put_bytes(Some(&obj_only_d), false, obj_only, Duration::from_secs(60))
+            .unwrap();
+        vis.record_dtlto_blob("acme", &obj_only_d, obj_only.len() as u64)
+            .unwrap();
+        state
+            .action_cache
+            .put_dtlto_object(
+                "acme",
+                "k-obj-only",
+                &obj_only_d,
+                obj_only.len() as u64,
+                None,
+                100,
+                1024 * 1024,
+            )
+            .unwrap();
+
+        // 4) Other-tenant .dwo in CAS/S3 + globex namespace -> MUST NOT leak existence!
+        let dwo_globex = b"globex-secret-dwo";
+        let dwo_globex_d = blake3::hash(dwo_globex).to_hex().to_string();
+        s3.record_uploaded(&dwo_globex_d, dwo_globex.len() as u64, 15)
+            .unwrap();
+        vis.record_blob("globex", &dwo_globex_d, dwo_globex.len() as u64)
+            .unwrap();
+
+        // Input validation & auth checks:
+        assert_eq!(
+            state
+                .verify_and_pin_job_dwo_outputs(Some(&tok_leader), "", &[])
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            state
+                .verify_and_pin_job_dwo_outputs(
+                    Some(&tok_leader),
+                    &job.job_id,
+                    &[("bad".to_string(), 10)]
+                )
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            state
+                .verify_and_pin_job_dwo_outputs(
+                    Some(&tok_leader),
+                    &job.job_id,
+                    &[(dwo_local_d.clone(), 0)]
+                )
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            state
+                .verify_and_pin_job_dwo_outputs(
+                    Some(&tok_leader),
+                    &job.job_id,
+                    &[(dwo_local_d.clone(), 10), (dwo_local_d.clone(), 11)]
+                )
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            state
+                .verify_and_pin_job_dwo_outputs(None, &job.job_id, &[])
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            state
+                .verify_and_pin_job_dwo_outputs(Some(&tok_other), &job.job_id, &[])
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        // Partial miss with .o-only digest rolls back S3 & local pins atomically:
+        let (ok_obj, miss_obj) = state
+            .verify_and_pin_job_dwo_outputs(
+                Some(&tok_leader),
+                &job.job_id,
+                &[
+                    (dwo_s3_d.clone(), dwo_s3.len() as u64),
+                    (obj_only_d.clone(), obj_only.len() as u64),
+                ],
+            )
+            .unwrap();
+        assert!(!ok_obj);
+        assert_eq!(miss_obj, vec![obj_only_d]);
+        assert!(!state.is_dtlto_s3_pinned(&dwo_s3_d));
+
+        // Cross-tenant .dwo fails closed with missing_digests and leaks no pins:
+        let (ok_cross, miss_cross) = state
+            .verify_and_pin_job_dwo_outputs(
+                Some(&tok_leader),
+                &job.job_id,
+                &[
+                    (dwo_local_d.clone(), dwo_local.len() as u64),
+                    (dwo_globex_d.clone(), dwo_globex.len() as u64),
+                ],
+            )
+            .unwrap();
+        assert!(!ok_cross);
+        assert_eq!(miss_cross, vec![dwo_globex_d]);
+
+        // Size mismatch on authorized digest returns ok=false and rolls back S3 pin:
+        let (ok_sz, miss_sz) = state
+            .verify_and_pin_job_dwo_outputs(
+                Some(&tok_leader),
+                &job.job_id,
+                &[
+                    (dwo_s3_d.clone(), dwo_s3.len() as u64),
+                    (dwo_local_d.clone(), dwo_local.len() as u64 + 1),
+                ],
+            )
+            .unwrap();
+        assert!(!ok_sz);
+        assert_eq!(miss_sz, vec![dwo_local_d.clone()]);
+        assert!(!state.is_dtlto_s3_pinned(&dwo_s3_d));
+
+        // Full hit (including duplicate identical entry) succeeds and pins local + S3 onto job lease:
+        let req_dwos = vec![
+            (dwo_local_d.clone(), dwo_local.len() as u64),
+            (dwo_s3_d.clone(), dwo_s3.len() as u64),
+            (dwo_s3_d.clone(), dwo_s3.len() as u64),
+        ];
+        let (ok_hit, miss_hit) = state
+            .verify_and_pin_job_dwo_outputs(Some(&tok_leader), &job.job_id, &req_dwos)
+            .unwrap();
+        assert!(ok_hit);
+        assert!(miss_hit.is_empty());
+        assert!(state.is_dtlto_s3_pinned(&dwo_s3_d));
+
+        // Repeated call does not accumulate duplicate pins:
+        let (ok_repeat, miss_repeat) = state
+            .verify_and_pin_job_dwo_outputs(Some(&tok_leader), &job.job_id, &req_dwos)
+            .unwrap();
+        assert!(ok_repeat);
+        assert!(miss_repeat.is_empty());
+        assert_eq!(
+            state
+                .dtlto_s3_pins
+                .lock()
+                .unwrap()
+                .get(&dwo_s3_d)
+                .copied(),
+            Some(1)
+        );
+
+        {
+            let inner = state.inner.lock().unwrap();
+            let j = inner.in_flight_jobs.get(&job.job_id).unwrap();
+            assert_eq!(
+                j.dwo_output_lease.authorized_dwos.get(&dwo_local_d),
+                Some(&(dwo_local.len() as u64))
+            );
+            assert_eq!(
+                j.dwo_output_lease.authorized_dwos.get(&dwo_s3_d),
+                Some(&(dwo_s3.len() as u64))
+            );
+            assert_eq!(j.dwo_output_lease.local_pins.len(), 1);
+        }
+
+        // Finishing the job drops the lease and releases all S3 pins:
+        state.finish_job(
+            sid_leader,
+            &job.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        assert!(!state.is_dtlto_s3_pinned(&dwo_s3_d));
+        assert_eq!(
+            state
+                .verify_and_pin_job_dwo_outputs(Some(&tok_leader), &job.job_id, &req_dwos)
+                .unwrap_err()
+                .code(),
+            tonic::Code::NotFound
+        );
     }
 }

@@ -34,7 +34,8 @@ use shardc::proto::{
     PutCObjectResultRequest, PutCObjectResultResponse, ReleaseSessionLeaseRequest,
     ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
     RequestDtltoOutputUploadUrlRequest, RequestDtltoOutputUploadUrlResponse, UploadBlobLiveAck,
-    UploadBlobResponse, VerifyAndPinOutputsRequest, VerifyAndPinOutputsResponse, WorkerSummary,
+    UploadBlobResponse, VerifyAndPinJobDwoOutputsRequest, VerifyAndPinJobDwoOutputsResponse,
+    VerifyAndPinOutputsRequest, VerifyAndPinOutputsResponse, WorkerSummary,
     WorkerToCoordinator, coordinator_to_worker, worker_to_coordinator,
 };
 use shardc::stub::STUB_FILE_LEN;
@@ -1532,6 +1533,18 @@ impl DtltoService for ProxyWorkerDtltoService {
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         client
             .confirm_dtlto_output_upload(forward_request(request))
+            .await
+    }
+
+    async fn verify_and_pin_job_dwo_outputs(
+        &self,
+        request: Request<VerifyAndPinJobDwoOutputsRequest>,
+    ) -> Result<Response<VerifyAndPinJobDwoOutputsResponse>, Status> {
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client
+            .verify_and_pin_job_dwo_outputs(forward_request(request))
             .await
     }
 }

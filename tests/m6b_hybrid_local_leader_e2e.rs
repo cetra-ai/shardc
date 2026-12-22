@@ -34,7 +34,8 @@ use shardc::proto::{
     RequestDtltoOutputUploadUrlResponse, RequestPresignedUploadUrlsRequest,
     RequestPresignedUploadUrlsResponse, ThinLtoBackendDone, ThinLtoBackendTask,
     ThinLtoBatchInputsReady, ThinLtoBatchSubmit, ThinLtoJobResult, ThinLtoRequestBlobs,
-    UploadBlobLiveAck, UploadBlobResponse, WorkerToCoordinator, coordinator_to_worker,
+    UploadBlobLiveAck, UploadBlobResponse, VerifyAndPinJobDwoOutputsRequest,
+    VerifyAndPinJobDwoOutputsResponse, WorkerToCoordinator, coordinator_to_worker,
     worker_to_coordinator,
 };
 use shardc::stub::STUB_MAGIC;
@@ -1297,6 +1298,21 @@ impl DtltoService for ProxyDtltoService {
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         client.confirm_dtlto_output_upload(out).await
+    }
+
+    async fn verify_and_pin_job_dwo_outputs(
+        &self,
+        request: Request<VerifyAndPinJobDwoOutputsRequest>,
+    ) -> Result<Response<VerifyAndPinJobDwoOutputsResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.verify_and_pin_job_dwo_outputs(out).await
     }
 }
 

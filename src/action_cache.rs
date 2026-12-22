@@ -1126,6 +1126,39 @@ impl ActionCache {
         Ok(exists != 0)
     }
 
+    /// Returns the subset of `dwo_digests` that appear as a non-empty `dwo_digest` in
+    /// `dtlto_object_cache` for `namespace` (using `idx_dtlto_obj_ns_dwo_digest`).
+    /// Never matches `.o`-only `obj_digest` rows, and returns empty for empty or `PUBLIC_NAMESPACE`.
+    pub fn filter_dtlto_dwo_digests_in_namespace(
+        &self,
+        namespace: &str,
+        dwo_digests: &[String],
+    ) -> anyhow::Result<HashSet<String>> {
+        if dwo_digests.is_empty() || namespace.is_empty() || namespace == PUBLIC_NAMESPACE {
+            return Ok(HashSet::new());
+        }
+        let inner = self.inner.lock().expect("action cache mutex poisoned");
+        let mut stmt = inner.conn.prepare(
+            "SELECT 1 FROM dtlto_object_cache
+             WHERE namespace = ?1 AND dwo_digest = ?2 AND dwo_digest != ''
+             LIMIT 1",
+        )?;
+        let mut out = HashSet::new();
+        for digest in dwo_digests {
+            if digest.is_empty() || out.contains(digest) {
+                continue;
+            }
+            if stmt
+                .query_row(params![namespace, digest], |_| Ok(()))
+                .optional()?
+                .is_some()
+            {
+                out.insert(digest.clone());
+            }
+        }
+        Ok(out)
+    }
+
     /// Inserts/updates `(namespace, cache_key) -> (obj_digest, obj_raw_size, dwo_digest, dwo_raw_size)`
     /// and enforces dedicated `max_entries_per_tenant` and `max_bytes_per_tenant` LRU limits for `namespace`.
     #[allow(clippy::too_many_arguments)]
@@ -2883,5 +2916,64 @@ mod tests {
         );
         assert!(!ac.is_dtlto_digest_referenced("acme", "dwo_shared").unwrap());
         assert!(ac.is_dtlto_digest_referenced("acme", "dwo_v2").unwrap());
+    }
+
+    #[test]
+    fn dtlto_filter_dwo_digests_in_namespace_excludes_obj_only_and_isolates_tenants() {
+        let dir = TempDir::new().unwrap();
+        let ac = ActionCache::open(&dir.path().join("ac.db"), 100, 1024 * 1024).unwrap();
+        ac.put_dtlto_object("acme", "k1", "obj_only_1", 50, None, 10, 1024)
+            .unwrap();
+        ac.put_dtlto_object(
+            "acme",
+            "k2",
+            "obj_2",
+            60,
+            Some(("dwo_acme", 40)),
+            10,
+            1024,
+        )
+        .unwrap();
+        ac.put_dtlto_object(
+            "globex",
+            "k3",
+            "obj_3",
+            60,
+            Some(("dwo_globex", 40)),
+            10,
+            1024,
+        )
+        .unwrap();
+
+        assert!(
+            ac.filter_dtlto_dwo_digests_in_namespace("acme", &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            ac.filter_dtlto_dwo_digests_in_namespace("", &["dwo_acme".to_string()])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            ac.filter_dtlto_dwo_digests_in_namespace(PUBLIC_NAMESPACE, &["dwo_acme".to_string()])
+                .unwrap()
+                .is_empty()
+        );
+
+        let hits = ac
+            .filter_dtlto_dwo_digests_in_namespace(
+                "acme",
+                &[
+                    "obj_only_1".to_string(),
+                    "obj_2".to_string(),
+                    "dwo_acme".to_string(),
+                    "dwo_globex".to_string(),
+                    "".to_string(),
+                    "dwo_acme".to_string(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(hits, HashSet::from(["dwo_acme".to_string()]));
     }
 }

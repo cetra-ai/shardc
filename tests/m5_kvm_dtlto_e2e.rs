@@ -56,8 +56,9 @@ use shardc::proto::{
     RequestPresignedUploadUrlsResponse, ThinLtoBackendDone, ThinLtoBackendTask,
     ThinLtoBatchInputsReady, ThinLtoBatchSubmit, ThinLtoImportInput,
     ThinLtoJobResult, ThinLtoJobSpec, ThinLtoMode, ThinLtoRequestBlobs, UploadBlobLiveAck,
-    UploadBlobResponse, VerifyAndPinOutputsRequest, VerifyAndPinOutputsResponse, WorkerRegister,
-    WorkerToCoordinator, coordinator_to_worker, execute_event, worker_to_coordinator,
+    UploadBlobResponse, VerifyAndPinJobDwoOutputsRequest, VerifyAndPinJobDwoOutputsResponse,
+    VerifyAndPinOutputsRequest, VerifyAndPinOutputsResponse, WorkerRegister, WorkerToCoordinator,
+    coordinator_to_worker, execute_event, worker_to_coordinator,
 };
 use shardc::transport::{AuthTokenSecret, BearerAuthInterceptor};
 use shardc::worker::bwrap::{BwrapDtltoError, WorkerSandboxMode, probe_bwrap_sandbox_with_seccomp};
@@ -1548,6 +1549,21 @@ impl DtltoService for ProxyDtltoService {
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         client.confirm_dtlto_output_upload(out).await
+    }
+
+    async fn verify_and_pin_job_dwo_outputs(
+        &self,
+        request: Request<VerifyAndPinJobDwoOutputsRequest>,
+    ) -> Result<Response<VerifyAndPinJobDwoOutputsResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.verify_and_pin_job_dwo_outputs(out).await
     }
 }
 
