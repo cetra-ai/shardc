@@ -1136,6 +1136,147 @@ mod imp {
         })
     }
 
+    /// Returns `true` if `bytes` has any `.debug_*` / `.zdebug_*` ELF section, or fail-safely
+    /// returns `true` when the ELF header, section table, or `.shstrtab` cannot be parsed cleanly
+    /// (e.g. non-ELF inputs, extended `SHN_XINDEX` tables, or truncated/corrupt headers).
+    /// Returns `false` ONLY when an ELF32/ELF64 section table parses cleanly with zero debug sections
+    /// (such as `clang`'s 208-byte `[NULL, .strtab]` stub on `-g0` bitcode).
+    pub(super) fn elf_dwo_has_debug_sections(bytes: &[u8]) -> bool {
+        if bytes.len() < 16 || &bytes[0..4] != b"\x7fELF" {
+            return true;
+        }
+        let ei_class = bytes[4];
+        let ei_data = bytes[5];
+        let is_le = match ei_data {
+            1 => true,
+            2 => false,
+            _ => return true,
+        };
+        let read_u16 = |off: usize| -> Option<u16> {
+            let s: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+            Some(if is_le {
+                u16::from_le_bytes(s)
+            } else {
+                u16::from_be_bytes(s)
+            })
+        };
+        let read_u32 = |off: usize| -> Option<u32> {
+            let s: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+            Some(if is_le {
+                u32::from_le_bytes(s)
+            } else {
+                u32::from_be_bytes(s)
+            })
+        };
+        let read_u64 = |off: usize| -> Option<u64> {
+            let s: [u8; 8] = bytes.get(off..off + 8)?.try_into().ok()?;
+            Some(if is_le {
+                u64::from_le_bytes(s)
+            } else {
+                u64::from_be_bytes(s)
+            })
+        };
+
+        let (e_shoff, e_shentsize, e_shnum, e_shstrndx, min_shentsize) = match ei_class {
+            1 => {
+                if bytes.len() < 52 {
+                    return true;
+                }
+                let Some(shoff) = read_u32(32).map(u64::from) else {
+                    return true;
+                };
+                let (Some(shentsize), Some(shnum), Some(shstrndx)) =
+                    (read_u16(46), read_u16(48), read_u16(50))
+                else {
+                    return true;
+                };
+                (shoff, shentsize, shnum, shstrndx, 40u16)
+            }
+            2 => {
+                if bytes.len() < 64 {
+                    return true;
+                }
+                let Some(shoff) = read_u64(40) else {
+                    return true;
+                };
+                let (Some(shentsize), Some(shnum), Some(shstrndx)) =
+                    (read_u16(58), read_u16(60), read_u16(62))
+                else {
+                    return true;
+                };
+                (shoff, shentsize, shnum, shstrndx, 64u16)
+            }
+            _ => return true,
+        };
+
+        if e_shoff == 0
+            || e_shnum == 0
+            || e_shnum >= 0xff00
+            || e_shstrndx == 0
+            || e_shstrndx >= e_shnum
+            || e_shstrndx >= 0xff00
+            || e_shentsize < min_shentsize
+        {
+            return true;
+        }
+        let Some(table_bytes) = u64::from(e_shnum).checked_mul(u64::from(e_shentsize)) else {
+            return true;
+        };
+        let Some(table_end) = e_shoff.checked_add(table_bytes) else {
+            return true;
+        };
+        let Ok(table_end_usize) = usize::try_from(table_end) else {
+            return true;
+        };
+        if table_end_usize > bytes.len() {
+            return true;
+        }
+
+        let sh_range = |idx: u16| -> Option<(usize, u64, u64)> {
+            let off = e_shoff
+                .checked_add(u64::from(idx).checked_mul(u64::from(e_shentsize))?)?;
+            let off = usize::try_from(off).ok()?;
+            let sh_name = usize::try_from(read_u32(off)?).ok()?;
+            let (sh_offset, sh_size) = if ei_class == 1 {
+                (u64::from(read_u32(off + 16)?), u64::from(read_u32(off + 20)?))
+            } else {
+                (read_u64(off + 24)?, read_u64(off + 32)?)
+            };
+            Some((sh_name, sh_offset, sh_size))
+        };
+
+        let Some((_, shstr_off, shstr_size)) = sh_range(e_shstrndx) else {
+            return true;
+        };
+        let Some(shstr_end) = shstr_off.checked_add(shstr_size) else {
+            return true;
+        };
+        let (Ok(s_start), Ok(s_end)) = (usize::try_from(shstr_off), usize::try_from(shstr_end))
+        else {
+            return true;
+        };
+        let Some(shstrtab) = bytes.get(s_start..s_end) else {
+            return true;
+        };
+
+        for idx in 0..e_shnum {
+            let Some((sh_name, _, _)) = sh_range(idx) else {
+                return true;
+            };
+            let Some(tail) = shstrtab.get(sh_name..) else {
+                return true;
+            };
+            let Some(nul_pos) = tail.iter().position(|&b| b == 0) else {
+                return true;
+            };
+            let name = &tail[..nul_pos];
+            if name.starts_with(b".debug_") || name.starts_with(b".zdebug_") {
+                return true;
+            }
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn run_bwrap_dtlto_compile_with_cgroup(
         bwrap_bin: &Path,
@@ -1493,7 +1634,11 @@ mod imp {
                                 target_triple_owned,
                                 bytes.len()
                             );
-                            Some(bytes)
+                            if elf_dwo_has_debug_sections(&bytes) {
+                                Some(bytes)
+                            } else {
+                                None
+                            }
                         }
                     }
                 } else {
@@ -4680,18 +4825,13 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
         assert!(run_bwrap(&job_dangling, None, None, None).is_err());
     }
 
-    #[tokio::test]
-    async fn run_bwrap_dtlto_compile_compiles_real_thinlto_bitcode_in_single_ro_bind_mount() {
-        let Ok(bwrap_bin) = probe_bwrap_sandbox(None) else {
-            return;
-        };
-        #[cfg(target_arch = "x86_64")]
-        let host_triple = "x86_64-unknown-linux-gnu";
-        #[cfg(target_arch = "aarch64")]
-        let host_triple = "aarch64-unknown-linux-gnu";
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        return;
-
+    fn discover_host_dtlto_clang_and_lld(
+        host_triple: &str,
+    ) -> Option<(
+        crate::worker::clang::DiscoveredDtltoClang,
+        PathBuf,
+        Option<PathBuf>,
+    )> {
         let lld_matches_major = |lld_bin: &Path, major: u32| -> bool {
             let Ok(out) = std::process::Command::new(lld_bin)
                 .args(["-flavor", "gnu", "--version"])
@@ -4709,11 +4849,6 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
         let clangs = crate::worker::clang::discover_dtlto_clang_backends();
         let toolchains = discover_toolchains();
 
-        let mut selected: Option<(
-            crate::worker::clang::DiscoveredDtltoClang,
-            PathBuf,
-            Option<PathBuf>,
-        )> = None;
         for clang in clangs {
             if !clang.info.supported_targets.iter().any(|t| t == host_triple) {
                 continue;
@@ -4736,23 +4871,121 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                     None
                 }
             }) {
-                selected = Some((clang, tc_lld.0, tc_lld.1));
-                break;
+                return Some((clang, tc_lld.0, tc_lld.1));
             }
             let candidate_names = [format!("ld.lld-{major}"), "ld.lld".to_string()];
             for name in &candidate_names {
                 if let Some(lld) = imp::find_executable_in_path(Path::new(name))
                     && lld_matches_major(&lld, major)
                 {
-                    selected = Some((clang, lld, None));
-                    break;
+                    return Some((clang, lld, None));
                 }
             }
-            if selected.is_some() {
-                break;
+        }
+        None
+    }
+
+    fn run_bwrap_thinlink_in_dir(
+        bwrap_bin: &Path,
+        lld_bin: &Path,
+        maybe_sysroot: Option<&Path>,
+        bc_dir: &Path,
+        bc_names: &[&str],
+    ) {
+        let canon_bc_dir = std::fs::canonicalize(bc_dir).unwrap();
+        let canon_lld = std::fs::canonicalize(lld_bin).unwrap_or_else(|_| lld_bin.to_path_buf());
+        let mut lld_args = vec![
+            std::ffi::OsString::from("--unshare-all"),
+            std::ffi::OsString::from("--cap-drop"),
+            std::ffi::OsString::from("ALL"),
+            std::ffi::OsString::from("--hostname"),
+            std::ffi::OsString::from("shardc"),
+            std::ffi::OsString::from("--die-with-parent"),
+            std::ffi::OsString::from("--new-session"),
+            std::ffi::OsString::from("--clearenv"),
+        ];
+        imp::append_base_system_ro_mounts(&mut lld_args).unwrap();
+        imp::push_tmpfs_tmp_mount(&mut lld_args, bwrap_bin, 64 * 1024 * 1024);
+        lld_args.extend([
+            std::ffi::OsString::from("--proc"),
+            std::ffi::OsString::from("/proc"),
+            std::ffi::OsString::from("--dev"),
+            std::ffi::OsString::from("/dev"),
+        ]);
+        let mut mounted_ro = imp::seed_base_mounted_ro();
+        if let Some(sysroot) = maybe_sysroot {
+            let canon_sysroot = std::fs::canonicalize(sysroot).unwrap_or_else(|_| sysroot.to_path_buf());
+            if !imp::is_forbidden_clang_mount_root(sysroot)
+                && !imp::is_forbidden_clang_mount_root(&canon_sysroot)
+            {
+                imp::maybe_mount_ro_dir(&mut lld_args, &mut mounted_ro, sysroot).unwrap();
+                if canon_sysroot != sysroot {
+                    imp::maybe_mount_ro_dir(&mut lld_args, &mut mounted_ro, &canon_sysroot).unwrap();
+                }
             }
         }
-        let Some((clang, lld_bin, maybe_sysroot)) = selected else {
+        for dir in [lld_bin.parent(), canon_lld.parent()].into_iter().flatten() {
+            let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            if !imp::is_forbidden_clang_mount_root(dir)
+                && !imp::is_forbidden_clang_mount_root(&canon_dir)
+            {
+                imp::maybe_mount_ro_dir(&mut lld_args, &mut mounted_ro, dir).unwrap();
+            }
+        }
+        lld_args.extend([
+            std::ffi::OsString::from("--dir"),
+            std::ffi::OsString::from(CANONICAL_PREFIX),
+            std::ffi::OsString::from("--bind"),
+            canon_bc_dir.into_os_string(),
+            std::ffi::OsString::from(crate::dtlto_validate::DTLTO_CANONICAL_DIR),
+            std::ffi::OsString::from("--chdir"),
+            std::ffi::OsString::from(crate::dtlto_validate::DTLTO_CANONICAL_DIR),
+            std::ffi::OsString::from("--setenv"),
+            std::ffi::OsString::from("TMPDIR"),
+            std::ffi::OsString::from("/tmp"),
+            std::ffi::OsString::from("--setenv"),
+            std::ffi::OsString::from("PATH"),
+            std::ffi::OsString::from("/usr/bin:/bin"),
+            std::ffi::OsString::from("--"),
+            lld_bin.as_os_str().to_os_string(),
+            std::ffi::OsString::from("-flavor"),
+            std::ffi::OsString::from("gnu"),
+            std::ffi::OsString::from("-r"),
+            std::ffi::OsString::from("--thinlto-index-only"),
+        ]);
+        for bc in bc_names {
+            lld_args.push(std::ffi::OsString::from(format!(
+                "{}/{bc}",
+                crate::dtlto_validate::DTLTO_CANONICAL_DIR
+            )));
+        }
+        let thinlink_out = std::process::Command::new(bwrap_bin)
+            .args(&lld_args)
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(
+            thinlink_out.status.success(),
+            "bwrap ThinLink failed ({}): {}",
+            thinlink_out.status,
+            String::from_utf8_lossy(&thinlink_out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn run_bwrap_dtlto_compile_compiles_real_thinlto_bitcode_in_single_ro_bind_mount() {
+        let Ok(bwrap_bin) = probe_bwrap_sandbox(None) else {
+            return;
+        };
+        #[cfg(target_arch = "x86_64")]
+        let host_triple = "x86_64-unknown-linux-gnu";
+        #[cfg(target_arch = "aarch64")]
+        let host_triple = "aarch64-unknown-linux-gnu";
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        return;
+
+        let Some((clang, lld_bin, maybe_sysroot)) = discover_host_dtlto_clang_and_lld(host_triple)
+        else {
             return;
         };
 
@@ -4789,81 +5022,12 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
             );
         }
 
-        // Run ThinLink inside bwrap with a writable --bind <bc_dir> /__shardc__/dtlto
-        // over bwrap's default tmpfs `/` (via append_base_system_ro_mounts).
-        let canon_bc_dir = std::fs::canonicalize(bc_dir.path()).unwrap();
-        let canon_lld = std::fs::canonicalize(&lld_bin).unwrap_or_else(|_| lld_bin.clone());
-        let mut lld_args = vec![
-            std::ffi::OsString::from("--unshare-all"),
-            std::ffi::OsString::from("--cap-drop"),
-            std::ffi::OsString::from("ALL"),
-            std::ffi::OsString::from("--hostname"),
-            std::ffi::OsString::from("shardc"),
-            std::ffi::OsString::from("--die-with-parent"),
-            std::ffi::OsString::from("--new-session"),
-            std::ffi::OsString::from("--clearenv"),
-        ];
-        imp::append_base_system_ro_mounts(&mut lld_args).unwrap();
-        imp::push_tmpfs_tmp_mount(&mut lld_args, &bwrap_bin, 64 * 1024 * 1024);
-        lld_args.extend([
-            std::ffi::OsString::from("--proc"),
-            std::ffi::OsString::from("/proc"),
-            std::ffi::OsString::from("--dev"),
-            std::ffi::OsString::from("/dev"),
-        ]);
-        let mut mounted_ro = imp::seed_base_mounted_ro();
-        if let Some(sysroot) = &maybe_sysroot {
-            let canon_sysroot = std::fs::canonicalize(sysroot).unwrap_or_else(|_| sysroot.clone());
-            if !imp::is_forbidden_clang_mount_root(sysroot)
-                && !imp::is_forbidden_clang_mount_root(&canon_sysroot)
-            {
-                imp::maybe_mount_ro_dir(&mut lld_args, &mut mounted_ro, sysroot).unwrap();
-                if canon_sysroot != *sysroot {
-                    imp::maybe_mount_ro_dir(&mut lld_args, &mut mounted_ro, &canon_sysroot).unwrap();
-                }
-            }
-        }
-        for dir in [lld_bin.parent(), canon_lld.parent()].into_iter().flatten() {
-            let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-            if !imp::is_forbidden_clang_mount_root(dir)
-                && !imp::is_forbidden_clang_mount_root(&canon_dir)
-            {
-                imp::maybe_mount_ro_dir(&mut lld_args, &mut mounted_ro, dir).unwrap();
-            }
-        }
-        lld_args.extend([
-            std::ffi::OsString::from("--dir"),
-            std::ffi::OsString::from(CANONICAL_PREFIX),
-            std::ffi::OsString::from("--bind"),
-            canon_bc_dir.into_os_string(),
-            std::ffi::OsString::from(crate::dtlto_validate::DTLTO_CANONICAL_DIR),
-            std::ffi::OsString::from("--chdir"),
-            std::ffi::OsString::from(crate::dtlto_validate::DTLTO_CANONICAL_DIR),
-            std::ffi::OsString::from("--setenv"),
-            std::ffi::OsString::from("TMPDIR"),
-            std::ffi::OsString::from("/tmp"),
-            std::ffi::OsString::from("--setenv"),
-            std::ffi::OsString::from("PATH"),
-            std::ffi::OsString::from("/usr/bin:/bin"),
-            std::ffi::OsString::from("--"),
-            lld_bin.into_os_string(),
-            std::ffi::OsString::from("-flavor"),
-            std::ffi::OsString::from("gnu"),
-            std::ffi::OsString::from("-r"),
-            std::ffi::OsString::from("--thinlto-index-only"),
-            std::ffi::OsString::from(format!("{}/a.bc", crate::dtlto_validate::DTLTO_CANONICAL_DIR)),
-            std::ffi::OsString::from(format!("{}/b.bc", crate::dtlto_validate::DTLTO_CANONICAL_DIR)),
-        ]);
-        let thinlink_out = std::process::Command::new(&bwrap_bin)
-            .args(&lld_args)
-            .env_clear()
-            .output()
-            .unwrap();
-        assert!(
-            thinlink_out.status.success(),
-            "bwrap ThinLink failed ({}): {}",
-            thinlink_out.status,
-            String::from_utf8_lossy(&thinlink_out.stderr)
+        run_bwrap_thinlink_in_dir(
+            &bwrap_bin,
+            &lld_bin,
+            maybe_sysroot.as_deref(),
+            bc_dir.path(),
+            &["a.bc", "b.bc"],
         );
 
         let stage_dir = tempfile::tempdir().unwrap();
@@ -4900,6 +5064,276 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
             "expected valid ET_REL ELF64 object for {host_triple} ({} bytes)",
             out.obj_bytes.len()
         );
+    }
+
+    #[tokio::test]
+    async fn run_bwrap_dtlto_compile_split_debuginfo_produces_obj_and_dwo_and_handles_no_debuginfo()
+    {
+        let Ok(bwrap_bin) = probe_bwrap_sandbox(None) else {
+            return;
+        };
+        #[cfg(target_arch = "x86_64")]
+        let host_triple = "x86_64-unknown-linux-gnu";
+        #[cfg(target_arch = "aarch64")]
+        let host_triple = "aarch64-unknown-linux-gnu";
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        return;
+
+        let Some((clang, lld_bin, maybe_sysroot)) = discover_host_dtlto_clang_and_lld(host_triple)
+        else {
+            return;
+        };
+
+        // 1. ThinLTO bitcode WITH DWARF debug info -> produces both valid output.o and output.dwo,
+        //    and embeds dwo_file_name (DW_AT_GNU_dwo_name) inside output.o.
+        let bc_dir = tempfile::tempdir().unwrap();
+        let a_c = bc_dir.path().join("a.c");
+        let b_c = bc_dir.path().join("b.c");
+        let a_bc = bc_dir.path().join("a.bc");
+        let b_bc = bc_dir.path().join("b.bc");
+        std::fs::write(
+            &a_c,
+            b"extern int helper(int x);\nint entry(int x) { return helper(x) * 2; }\n",
+        )
+        .unwrap();
+        std::fs::write(&b_c, b"int helper(int x) { return x + 1; }\n").unwrap();
+
+        for (src, dst) in [(&a_c, &a_bc), (&b_c, &b_bc)] {
+            let st = std::process::Command::new(&clang.clang_bin)
+                .args([
+                    "-flto=thin",
+                    "-c",
+                    "-O2",
+                    "-fpic",
+                    "-g",
+                    &format!("--target={host_triple}"),
+                ])
+                .arg(src)
+                .arg("-o")
+                .arg(dst)
+                .output()
+                .unwrap();
+            assert!(
+                st.status.success(),
+                "clang -flto=thin -g failed: {}",
+                String::from_utf8_lossy(&st.stderr)
+            );
+        }
+
+        run_bwrap_thinlink_in_dir(
+            &bwrap_bin,
+            &lld_bin,
+            maybe_sysroot.as_deref(),
+            bc_dir.path(),
+            &["a.bc", "b.bc"],
+        );
+
+        let stage_dir = tempfile::tempdir().unwrap();
+        for fname in ["a.bc", "b.bc", "a.bc.thinlto.bc", "b.bc.thinlto.bc"] {
+            std::fs::hard_link(bc_dir.path().join(fname), stage_dir.path().join(fname)).unwrap();
+        }
+
+        let common_args = vec![
+            format!("--target={host_triple}"),
+            "-O2".to_string(),
+            "-fpic".to_string(),
+        ];
+        let dwo_name = "/abs/out/dwo/test/mod.dwo";
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let out = run_bwrap_dtlto_compile_with_cgroup(
+            &bwrap_bin,
+            crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            &clang.clang_bin,
+            stage_dir.path(),
+            "a.bc",
+            "a.bc.thinlto.bc",
+            host_triple,
+            &common_args,
+            Some(dwo_name),
+            0,
+            Duration::from_secs(30),
+            &CgroupCpuController::Disabled,
+            crate::worker::seccomp::SeccompMode::Enforce,
+            cancel_rx,
+        )
+        .await
+        .expect("run_bwrap_dtlto_compile_with_cgroup with dwo_file_name must succeed");
+        assert!(
+            crate::worker::clang::is_valid_object_for_target(&out.obj_bytes, host_triple),
+            "expected valid ET_REL ELF64 object for {host_triple} ({} bytes)",
+            out.obj_bytes.len()
+        );
+        let dwo_bytes = out
+            .dwo_bytes
+            .as_ref()
+            .expect("expected Some(dwo_bytes) for debuginfo-enabled ThinLTO bitcode");
+        assert!(
+            crate::worker::clang::is_valid_object_for_target(dwo_bytes, host_triple),
+            "expected valid ET_REL ELF64 .dwo object for {host_triple} ({} bytes)",
+            dwo_bytes.len()
+        );
+        assert!(
+            out.obj_bytes
+                .windows(dwo_name.len())
+                .any(|w| w == dwo_name.as_bytes()),
+            "expected obj_bytes to contain DW_AT_GNU_dwo_name {dwo_name:?}"
+        );
+
+        // 2. Debuginfo-free ThinLTO bitcode with non-empty dwo_file_name -> dwo_bytes is cleanly None.
+        let nodebug_dir = tempfile::tempdir().unwrap();
+        let nd_c = nodebug_dir.path().join("nd.c");
+        let nd_bc = nodebug_dir.path().join("nd.bc");
+        std::fs::write(&nd_c, b"int nodebug_fn(int x) { return x + 7; }\n").unwrap();
+        let st_nd = std::process::Command::new(&clang.clang_bin)
+            .args([
+                "-flto=thin",
+                "-c",
+                "-O2",
+                "-fpic",
+                "-g0",
+                &format!("--target={host_triple}"),
+            ])
+            .arg(&nd_c)
+            .arg("-o")
+            .arg(&nd_bc)
+            .output()
+            .unwrap();
+        assert!(
+            st_nd.status.success(),
+            "clang -flto=thin -g0 failed: {}",
+            String::from_utf8_lossy(&st_nd.stderr)
+        );
+        run_bwrap_thinlink_in_dir(
+            &bwrap_bin,
+            &lld_bin,
+            maybe_sysroot.as_deref(),
+            nodebug_dir.path(),
+            &["nd.bc"],
+        );
+        let nd_stage = tempfile::tempdir().unwrap();
+        for fname in ["nd.bc", "nd.bc.thinlto.bc"] {
+            std::fs::hard_link(nodebug_dir.path().join(fname), nd_stage.path().join(fname))
+                .unwrap();
+        }
+        let (_cancel_tx2, cancel_rx2) = tokio::sync::oneshot::channel();
+        let out_nd = run_bwrap_dtlto_compile_with_cgroup(
+            &bwrap_bin,
+            crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            &clang.clang_bin,
+            nd_stage.path(),
+            "nd.bc",
+            "nd.bc.thinlto.bc",
+            host_triple,
+            &common_args,
+            Some("/abs/out/dwo/test/nodebug.dwo"),
+            0,
+            Duration::from_secs(30),
+            &CgroupCpuController::Disabled,
+            crate::worker::seccomp::SeccompMode::Enforce,
+            cancel_rx2,
+        )
+        .await
+        .expect("run_bwrap_dtlto_compile_with_cgroup on debuginfo-free bitcode must succeed");
+        assert!(
+            crate::worker::clang::is_valid_object_for_target(&out_nd.obj_bytes, host_triple),
+            "expected valid ET_REL ELF64 object for debuginfo-free bitcode"
+        );
+        assert!(
+            out_nd.dwo_bytes.is_none(),
+            "expected dwo_bytes to be None for debuginfo-free bitcode, got {} bytes",
+            out_nd.dwo_bytes.as_ref().map_or(0, Vec::len)
+        );
+        assert!(
+            !out_nd
+                .obj_bytes
+                .windows(b"nodebug.dwo".len())
+                .any(|w| w == b"nodebug.dwo"),
+            "debuginfo-free obj_bytes must not embed dangling nodebug.dwo reference"
+        );
+    }
+
+    #[test]
+    fn elf_dwo_has_debug_sections_filters_empty_stubs_and_fails_safe() {
+        let build_elf = |is_64: bool, is_le: bool, section_names: &[&[u8]]| -> Vec<u8> {
+            let ehdr_len = if is_64 { 64usize } else { 52usize };
+            let sh_len = if is_64 { 64usize } else { 40usize };
+            let mut strtab = Vec::new();
+            let mut offsets = Vec::with_capacity(section_names.len());
+            for name in section_names {
+                offsets.push(strtab.len() as u32);
+                strtab.extend_from_slice(name);
+                strtab.push(0);
+            }
+            let strtab_off = ehdr_len;
+            let shoff = strtab_off + strtab.len();
+            let mut buf = vec![0u8; shoff + section_names.len() * sh_len];
+            buf[0..4].copy_from_slice(b"\x7fELF");
+            buf[4] = if is_64 { 2 } else { 1 };
+            buf[5] = if is_le { 1 } else { 2 };
+            let put_u16 = |b: &mut [u8], o: usize, v: u16| {
+                b[o..o + 2].copy_from_slice(&if is_le { v.to_le_bytes() } else { v.to_be_bytes() });
+            };
+            let put_u32 = |b: &mut [u8], o: usize, v: u32| {
+                b[o..o + 4].copy_from_slice(&if is_le { v.to_le_bytes() } else { v.to_be_bytes() });
+            };
+            let put_u64 = |b: &mut [u8], o: usize, v: u64| {
+                b[o..o + 8].copy_from_slice(&if is_le { v.to_le_bytes() } else { v.to_be_bytes() });
+            };
+            let shstrndx = (section_names.len() - 1) as u16;
+            if is_64 {
+                put_u64(&mut buf, 40, shoff as u64);
+                put_u16(&mut buf, 58, 64);
+                put_u16(&mut buf, 60, section_names.len() as u16);
+                put_u16(&mut buf, 62, shstrndx);
+            } else {
+                put_u32(&mut buf, 32, shoff as u32);
+                put_u16(&mut buf, 46, 40);
+                put_u16(&mut buf, 48, section_names.len() as u16);
+                put_u16(&mut buf, 50, shstrndx);
+            }
+            buf[strtab_off..strtab_off + strtab.len()].copy_from_slice(&strtab);
+            for (i, &name_off) in offsets.iter().enumerate() {
+                let off = shoff + i * sh_len;
+                put_u32(&mut buf, off, name_off);
+                if i == shstrndx as usize {
+                    if is_64 {
+                        put_u64(&mut buf, off + 24, strtab_off as u64);
+                        put_u64(&mut buf, off + 32, strtab.len() as u64);
+                    } else {
+                        put_u32(&mut buf, off + 16, strtab_off as u32);
+                        put_u32(&mut buf, off + 20, strtab.len() as u32);
+                    }
+                }
+            }
+            buf
+        };
+
+        for (is_64, is_le) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert!(!imp::elf_dwo_has_debug_sections(&build_elf(
+                is_64,
+                is_le,
+                &[b"", b".strtab"]
+            )));
+            assert!(imp::elf_dwo_has_debug_sections(&build_elf(
+                is_64,
+                is_le,
+                &[b"", b".debug_info.dwo", b".shstrtab"]
+            )));
+            assert!(imp::elf_dwo_has_debug_sections(&build_elf(
+                is_64,
+                is_le,
+                &[b"", b".zdebug_abbrev.dwo", b".shstrtab"]
+            )));
+        }
+
+        // Fail-safe cases must return true.
+        assert!(imp::elf_dwo_has_debug_sections(b"not-elf"));
+        let mut xindex = build_elf(true, true, &[b"", b".strtab"]);
+        xindex[60..62].copy_from_slice(&0xff00u16.to_le_bytes());
+        assert!(imp::elf_dwo_has_debug_sections(&xindex));
+        let mut truncated = build_elf(true, true, &[b"", b".strtab"]);
+        truncated.pop();
+        assert!(imp::elf_dwo_has_debug_sections(&truncated));
     }
 
     #[test]

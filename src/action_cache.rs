@@ -2718,4 +2718,170 @@ mod tests {
         assert!(!reopened.is_dtlto_digest_referenced("acme", "d4").unwrap());
         assert!(reopened.is_dtlto_digest_referenced("globex", "d_g").unwrap());
     }
+
+    #[test]
+    fn dtlto_object_cache_migrates_legacy_schema_and_accounts_paired_dwo_bytes() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy-dtlto.db");
+
+        // 1. Seed a legacy 5-column dtlto_object_cache table (pre-M2a schema).
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE dtlto_object_cache (
+                     namespace TEXT NOT NULL,
+                     cache_key TEXT NOT NULL,
+                     obj_digest TEXT NOT NULL,
+                     obj_raw_size INTEGER NOT NULL,
+                     last_accessed_ns INTEGER NOT NULL,
+                     PRIMARY KEY (namespace, cache_key)
+                 );
+                 CREATE INDEX idx_dtlto_obj_ns_lru
+                     ON dtlto_object_cache(namespace, last_accessed_ns ASC);
+                 CREATE INDEX idx_dtlto_obj_ns_digest
+                     ON dtlto_object_cache(namespace, obj_digest);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO dtlto_object_cache
+                 (namespace, cache_key, obj_digest, obj_raw_size, last_accessed_ns)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params!["legacy-ns", "k-legacy", "d_legacy_obj", 100i64, 500i64],
+            )
+            .unwrap();
+        }
+
+        // 2. Reopen via ActionCache::open -> migrates idempotently, adding dwo_digest, dwo_raw_size,
+        //    and partial index idx_dtlto_obj_ns_dwo_digest.
+        let ac = ActionCache::open(&db_path, 100, 1024 * 1024).unwrap();
+        {
+            let inner = ac.inner.lock().unwrap();
+            let mut stmt = inner
+                .conn
+                .prepare("PRAGMA table_info(dtlto_object_cache)")
+                .unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(cols.iter().any(|c| c == "dwo_digest"));
+            assert!(cols.iter().any(|c| c == "dwo_raw_size"));
+
+            let mut idx_stmt = inner
+                .conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+                .unwrap();
+            let indexes: Vec<String> = idx_stmt
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(indexes.iter().any(|n| n == "idx_dtlto_obj_ns_dwo_digest"));
+        }
+
+        let legacy_hit = ac
+            .get_dtlto_objects_batch("legacy-ns", &["k-legacy".to_string()])
+            .unwrap();
+        assert_eq!(
+            legacy_hit.get("k-legacy"),
+            Some(&DtltoCachedObject {
+                obj_digest: "d_legacy_obj".to_string(),
+                obj_raw_size: 100,
+                dwo_digest: None,
+                dwo_raw_size: 0,
+            })
+        );
+
+        // 3. Combined obj_raw_size + dwo_raw_size enforces max_bytes_per_tenant = 200.
+        let oversized_pair = ac
+            .put_dtlto_object("acme", "k_over", "obj_over", 150, Some(("dwo_over", 60)), 10, 200)
+            .unwrap();
+        assert_eq!(oversized_pair.evicted_entries, 0);
+        assert!(oversized_pair.unreferenced_evicted_digests.is_empty());
+        assert!(
+            ac.get_dtlto_objects_batch("acme", &["k_over".to_string()])
+                .unwrap()
+                .is_empty()
+        );
+
+        // Rejects malformed Some(("", _)) or Some((_, 0)).
+        assert!(
+            ac.put_dtlto_object("acme", "k_bad", "obj1", 10, Some(("", 10)), 10, 200)
+                .is_err()
+        );
+        assert!(
+            ac.put_dtlto_object("acme", "k_bad", "obj1", 10, Some(("dwo1", 0)), 10, 200)
+                .is_err()
+        );
+
+        // 4. Paired inserts & is_dtlto_digest_referenced for dwo_digest + LRU eviction preserving shared .dwo.
+        ac.put_dtlto_object("acme", "k1", "obj1", 50, Some(("dwo_shared", 30)), 10, 200)
+            .unwrap(); // sum = 80
+        ac.put_dtlto_object("acme", "k2", "obj2", 50, Some(("dwo_unique", 40)), 10, 200)
+            .unwrap(); // sum = 80 + 90 = 170
+
+        assert!(ac.is_dtlto_digest_referenced("acme", "obj1").unwrap());
+        assert!(ac.is_dtlto_digest_referenced("acme", "dwo_shared").unwrap());
+        assert!(ac.is_dtlto_digest_referenced("acme", "dwo_unique").unwrap());
+        assert!(!ac.is_dtlto_digest_referenced("acme", "").unwrap());
+        assert!(!ac.is_dtlto_digest_referenced("globex", "dwo_shared").unwrap());
+
+        let paired = ac
+            .get_dtlto_objects_batch("acme", &["k1".to_string()])
+            .unwrap();
+        assert_eq!(
+            paired.get("k1"),
+            Some(&DtltoCachedObject {
+                obj_digest: "obj1".to_string(),
+                obj_raw_size: 50,
+                dwo_digest: Some("dwo_shared".to_string()),
+                dwo_raw_size: 30,
+            })
+        );
+        // k1 was just touched; touch k2 so k1 is oldest again before inserting k3.
+        let _ = ac
+            .get_dtlto_objects_batch("acme", &["k2".to_string()])
+            .unwrap();
+
+        // Insert k3 (50 + 30 = 80 -> total 250 > 200): evicts k1 (oldest).
+        // obj1 becomes unreferenced, while dwo_shared remains referenced by k3!
+        let evict_1 = ac
+            .put_dtlto_object("acme", "k3", "obj3", 50, Some(("dwo_shared", 30)), 10, 200)
+            .unwrap();
+        assert_eq!(evict_1.evicted_entries, 1);
+        assert_eq!(
+            evict_1.unreferenced_evicted_digests,
+            vec!["obj1".to_string()]
+        );
+        assert!(!ac.is_dtlto_digest_referenced("acme", "obj1").unwrap());
+        assert!(ac.is_dtlto_digest_referenced("acme", "dwo_shared").unwrap());
+
+        // Insert k4 (120 + 0 = 120 -> total 90 + 80 + 120 = 290 > 200): evicts k2 (oldest),
+        // leaving k3 (80) + k4 (120) = 200 <= 200. Both obj2 and dwo_unique become unreferenced!
+        let evict_2 = ac
+            .put_dtlto_object("acme", "k4", "obj4", 120, None, 10, 200)
+            .unwrap();
+        assert_eq!(evict_2.evicted_entries, 1);
+        let mut unref_2 = evict_2.unreferenced_evicted_digests;
+        unref_2.sort();
+        assert_eq!(
+            unref_2,
+            vec!["dwo_unique".to_string(), "obj2".to_string()]
+        );
+        assert!(!ac.is_dtlto_digest_referenced("acme", "obj2").unwrap());
+        assert!(!ac.is_dtlto_digest_referenced("acme", "dwo_unique").unwrap());
+        assert!(ac.is_dtlto_digest_referenced("acme", "dwo_shared").unwrap());
+
+        // Overwriting k3 with a different .dwo returns the old unreferenced dwo_shared.
+        let overwrite = ac
+            .put_dtlto_object("acme", "k3", "obj3", 50, Some(("dwo_v2", 30)), 10, 200)
+            .unwrap();
+        assert_eq!(
+            overwrite.unreferenced_evicted_digests,
+            vec!["dwo_shared".to_string()]
+        );
+        assert!(!ac.is_dtlto_digest_referenced("acme", "dwo_shared").unwrap());
+        assert!(ac.is_dtlto_digest_referenced("acme", "dwo_v2").unwrap());
+    }
 }

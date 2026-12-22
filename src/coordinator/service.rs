@@ -35689,4 +35689,657 @@ mod tests {
             vec![(ns.to_string(), false)]
         );
     }
+
+    #[tokio::test]
+    async fn dtlto_dwo_output_upload_persistent_only_and_collision_grpc_fallback() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::proto::{
+            ConfirmDtltoOutputUploadRequest, DtltoClangBackend, DtltoInputSize,
+            DtltoOutputArtifactKind, RequestDtltoOutputUploadUrlRequest, ThinLtoBatchInputsReady,
+            ThinLtoBatchSubmit, ThinLtoJobSpec,
+        };
+        use crate::transport::BearerAuthInterceptor;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tonic::service::interceptor::InterceptedService;
+
+        let objects: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let objects_srv = Arc::clone(&objects);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let objects_conn = Arc::clone(&objects_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut parts = header_str.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let raw_path = parts.next().unwrap_or("");
+                    let key_path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
+                    let content_length = header_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if method == "PUT" {
+                        while buf.len() < header_end + content_length {
+                            let n = sock.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        let body = buf[header_end..header_end + content_length].to_vec();
+                        objects_conn.lock().unwrap().insert(key_path, body);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if method == "HEAD" {
+                        let len_opt = objects_conn.lock().unwrap().get(&key_path).map(Vec::len);
+                        if let Some(len) = len_opt {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                        }
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+            cfg.coordinator.dtlto_transient_cas_max_bytes = 64 * 1024 * 1024;
+            cfg.coordinator.s3_bucket = Some("test-bucket".to_string());
+            cfg.coordinator.s3_region = "us-east-1".to_string();
+            cfg.coordinator.s3_endpoint_url = Some(format!("http://{addr}"));
+            cfg.coordinator.s3_prefix = "cas".to_string();
+            cfg.coordinator.s3_tier_threshold_bytes = 1024 * 1024;
+            cfg.coordinator.s3_access_key_id = Some("AKIAIOSFODNN7EXAMPLE".to_string());
+            cfg.coordinator.s3_secret_access_key = Some(
+                crate::transport::AuthTokenSecret::new(
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                )
+                .unwrap(),
+            );
+        })
+        .await;
+
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let make_token = |role: AuthRole, tenant_id: Option<&str>, label: &str| {
+            let c = store
+                .create_token(CreateTokenParams {
+                    role,
+                    tenant_id: tenant_id.map(str::to_string),
+                    allowed_pools: vec!["default".to_string()],
+                    worker_id_prefix: None,
+                    quotas: tenant_id.map(|_| TenantQuotas::pro()),
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap();
+            (c.record.token_id, c.plaintext_token)
+        };
+        let (_, tenant_b) = make_token(AuthRole::Tenant, Some("tenant-b"), "b");
+        let (_, leader_secret) = make_token(AuthRole::Worker, None, "leader");
+        let (peer_tok_id, peer_secret) = make_token(AuthRole::Worker, None, "peer");
+        let ic_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let mut tc_leader = sample_toolchain();
+        tc_leader.supports_dtlto_leader = true;
+        let connect_worker = |id: &str,
+                              secret: &crate::transport::AuthTokenSecret,
+                              speed_score: f64,
+                              tc: ToolchainInfo,
+                              backends: Vec<DtltoClangBackend>,
+                              supports_split: bool| {
+            let ch = coord.channel.clone();
+            let ic = ic_for(secret);
+            let id = id.to_string();
+            async move {
+                let mut wc = WorkerServiceClient::new(InterceptedService::new(ch, ic));
+                let (tx, rx) = mpsc::channel(32);
+                tx.send(WorkerToCoordinator {
+                    msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                        worker_id: id,
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![tc],
+                        speed_score,
+                        sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                        tenant_pool: "default".to_string(),
+                        dtlto_clang_backends: backends,
+                        supports_dtlto_split_debuginfo: supports_split,
+                        ..Default::default()
+                    })),
+                })
+                .await
+                .unwrap();
+                let mut stream = wc
+                    .worker_session(ReceiverStream::new(rx))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert!(matches!(
+                    stream.message().await.unwrap().unwrap().msg,
+                    Some(coordinator_to_worker::Msg::Registered(_))
+                ));
+                (tx, stream)
+            }
+        };
+
+        let (leader_tx, mut leader_rx) = connect_worker(
+            "w-dwo-leader",
+            &leader_secret,
+            100.0,
+            tc_leader,
+            Vec::new(),
+            false,
+        )
+        .await;
+        let (_peer_tx, mut peer_rx) = connect_worker(
+            "w-dwo-peer",
+            &peer_secret,
+            1.0,
+            sample_toolchain(),
+            vec![DtltoClangBackend {
+                llvm_major: 22,
+                supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            }],
+            true,
+        )
+        .await;
+
+        let mut exec_b = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_b),
+        ));
+        let _stream_b = exec_b
+            .execute(sample_execute_request(Vec::new(), None))
+            .await
+            .unwrap()
+            .into_inner();
+        let parent_b = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob b, got {other:?}"),
+        };
+
+        let bc = vec![b'B'; 512];
+        let idx = vec![b'I'; 256];
+        let bc_d = blake3::hash(&bc).to_hex().to_string();
+        let idx_d = blake3::hash(&idx).to_hex().to_string();
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(
+                    ThinLtoBatchSubmit {
+                        batch_id: "batch-dwo-rpc".to_string(),
+                        parent_job_id: parent_b.clone(),
+                        llvm_major: 22,
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        common_backend_args: vec!["-O2".to_string()],
+                        jobs: vec![
+                            ThinLtoJobSpec {
+                                job_index: 0,
+                                primary_bc_name: format!("{bc_d}.0.bc"),
+                                primary_bc_digest: bc_d.clone(),
+                                index_bc_name: format!("{idx_d}.0.thinlto.bc"),
+                                index_bc_digest: idx_d.clone(),
+                                imports: Vec::new(),
+                                primary_bc_raw_size: 512,
+                                cluster_affinity_digest: String::new(),
+                                dwo_file_name: "/abs/out/dwo/app/mod0.dwo".to_string(),
+                            },
+                            ThinLtoJobSpec {
+                                job_index: 1,
+                                primary_bc_name: format!("{bc_d}.1.bc"),
+                                primary_bc_digest: bc_d.clone(),
+                                index_bc_name: format!("{idx_d}.1.thinlto.bc"),
+                                index_bc_digest: idx_d.clone(),
+                                imports: Vec::new(),
+                                primary_bc_raw_size: 512,
+                                cluster_affinity_digest: String::new(),
+                                dwo_file_name: String::new(),
+                            },
+                        ],
+                        input_sizes: vec![
+                            DtltoInputSize {
+                                digest: bc_d,
+                                raw_size: 512,
+                            },
+                            DtltoInputSize {
+                                digest: idx_d,
+                                raw_size: 256,
+                            },
+                        ],
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let req_blobs = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(r)) => r,
+            other => panic!("expected ThinLtoRequestBlobs, got {other:?}"),
+        };
+        reqwest::Client::new()
+            .put(&req_blobs.s3_upload_plans[0].presigned_put_url)
+            .body(b"pack".to_vec())
+            .send()
+            .await
+            .unwrap();
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(
+                    ThinLtoBatchInputsReady {
+                        batch_id: "batch-dwo-rpc".to_string(),
+                        parent_job_id: parent_b.clone(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+
+        let task0 = match tokio::time::timeout(Duration::from_secs(3), peer_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoBackendTask(t)) => t,
+            other => panic!("expected ThinLtoBackendTask 0, got {other:?}"),
+        };
+        let task1 = match tokio::time::timeout(Duration::from_secs(3), peer_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoBackendTask(t)) => t,
+            other => panic!("expected ThinLtoBackendTask 1, got {other:?}"),
+        };
+        let (split_task, nonsplit_task) = if task0.job_index == 0 {
+            (task0, task1)
+        } else {
+            (task1, task0)
+        };
+
+        let mut peer_dtlto = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&peer_secret),
+        ));
+
+        // 1. Non-split task rejects Dwo upload URL request.
+        let non_split_raw = vec![0x11; 64 * 1024];
+        let non_split_d = blake3::hash(&non_split_raw).to_hex().to_string();
+        let err_nonsplit = peer_dtlto
+            .request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
+                batch_id: "batch-dwo-rpc".to_string(),
+                parent_job_id: parent_b.clone(),
+                job_index: nonsplit_task.job_index,
+                obj_digest: non_split_d,
+                obj_raw_size: non_split_raw.len() as u64,
+                task_id: nonsplit_task.task_id.clone(),
+                artifact_kind: DtltoOutputArtifactKind::Dwo as i32,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_nonsplit.code(), Code::InvalidArgument);
+
+        // 2. Independent (task_id, Obj) and (task_id, Dwo) tickets coexist for the same task_id.
+        let obj_raw = vec![0x22; 64 * 1024];
+        let obj_digest = blake3::hash(&obj_raw).to_hex().to_string();
+        let obj_zst = zstd::bulk::compress(&obj_raw, crate::cas::ZSTD_LEVEL_DEFAULT).unwrap();
+
+        let dwo_raw = vec![0x33; 64 * 1024];
+        let dwo_digest = blake3::hash(&dwo_raw).to_hex().to_string();
+        let dwo_zst = zstd::bulk::compress(&dwo_raw, crate::cas::ZSTD_LEVEL_DEFAULT).unwrap();
+
+        let obj_url = peer_dtlto
+            .request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
+                batch_id: "batch-dwo-rpc".to_string(),
+                parent_job_id: parent_b.clone(),
+                job_index: split_task.job_index,
+                obj_digest: obj_digest.clone(),
+                obj_raw_size: obj_raw.len() as u64,
+                task_id: split_task.task_id.clone(),
+                artifact_kind: DtltoOutputArtifactKind::Obj as i32,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!obj_url.already_present && !obj_url.is_transient_fallback);
+
+        let dwo_url = peer_dtlto
+            .request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
+                batch_id: "batch-dwo-rpc".to_string(),
+                parent_job_id: parent_b.clone(),
+                job_index: split_task.job_index,
+                obj_digest: dwo_digest.clone(),
+                obj_raw_size: dwo_raw.len() as u64,
+                task_id: split_task.task_id.clone(),
+                artifact_kind: DtltoOutputArtifactKind::Dwo as i32,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!dwo_url.already_present && !dwo_url.is_transient_fallback);
+
+        reqwest::Client::new()
+            .put(&obj_url.presigned_put_url)
+            .body(obj_zst)
+            .send()
+            .await
+            .unwrap();
+        reqwest::Client::new()
+            .put(&dwo_url.presigned_put_url)
+            .body(dwo_zst)
+            .send()
+            .await
+            .unwrap();
+
+        let conf_obj = peer_dtlto
+            .confirm_dtlto_output_upload(ConfirmDtltoOutputUploadRequest {
+                batch_id: "batch-dwo-rpc".to_string(),
+                parent_job_id: parent_b.clone(),
+                job_index: split_task.job_index,
+                obj_digest: obj_digest.clone(),
+                obj_raw_size: obj_raw.len() as u64,
+                is_transient_fallback: false,
+                task_id: split_task.task_id.clone(),
+                artifact_kind: DtltoOutputArtifactKind::Obj as i32,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(conf_obj.confirmed, "conf_obj failed: {}", conf_obj.error);
+
+        let conf_dwo = peer_dtlto
+            .confirm_dtlto_output_upload(ConfirmDtltoOutputUploadRequest {
+                batch_id: "batch-dwo-rpc".to_string(),
+                parent_job_id: parent_b.clone(),
+                job_index: split_task.job_index,
+                obj_digest: dwo_digest.clone(),
+                obj_raw_size: dwo_raw.len() as u64,
+                is_transient_fallback: false,
+                task_id: split_task.task_id.clone(),
+                artifact_kind: DtltoOutputArtifactKind::Dwo as i32,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(conf_dwo.confirmed, "conf_dwo failed: {}", conf_dwo.error);
+        assert!(
+            coord
+                .state
+                .verify_worker_output_provenance(&[&peer_tok_id], "tenant-b", &dwo_digest)
+        );
+
+        // 3. Cross-tenant S3 collision on .dwo returns FailedPrecondition (NEVER is_transient_fallback = true).
+        let col_raw = vec![0x44; 64 * 1024];
+        let col_digest = blake3::hash(&col_raw).to_hex().to_string();
+        let col_zst = zstd::bulk::compress(&col_raw, crate::cas::ZSTD_LEVEL_DEFAULT).unwrap();
+        coord
+            .state
+            .s3_cas
+            .as_ref()
+            .unwrap()
+            .record_uploaded(&col_digest, col_raw.len() as u64, col_zst.len() as u64)
+            .unwrap();
+        coord
+            .state
+            .cas_visibility
+            .as_ref()
+            .unwrap()
+            .record_dtlto_blob("tenant-a", &col_digest, col_raw.len() as u64)
+            .unwrap();
+
+        let dwo_col_err = peer_dtlto
+            .request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
+                batch_id: "batch-dwo-rpc".to_string(),
+                parent_job_id: parent_b.clone(),
+                job_index: split_task.job_index,
+                obj_digest: col_digest.clone(),
+                obj_raw_size: col_raw.len() as u64,
+                task_id: split_task.task_id.clone(),
+                artifact_kind: DtltoOutputArtifactKind::Dwo as i32,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(dwo_col_err.code(), Code::FailedPrecondition);
+
+        // Contrast: Obj collision on the same digest uses transient S3 fallback.
+        let obj_col_resp = peer_dtlto
+            .request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
+                batch_id: "batch-dwo-rpc".to_string(),
+                parent_job_id: parent_b.clone(),
+                job_index: nonsplit_task.job_index,
+                obj_digest: col_digest.clone(),
+                obj_raw_size: col_raw.len() as u64,
+                task_id: nonsplit_task.task_id.clone(),
+                artifact_kind: DtltoOutputArtifactKind::Obj as i32,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(obj_col_resp.is_transient_fallback);
+
+        // 4. ConfirmDtltoOutputUpload rejects Dwo with is_transient_fallback = true.
+        let err_confirm_tr_dwo = peer_dtlto
+            .confirm_dtlto_output_upload(ConfirmDtltoOutputUploadRequest {
+                batch_id: "batch-dwo-rpc".to_string(),
+                parent_job_id: parent_b,
+                job_index: split_task.job_index,
+                obj_digest: col_digest,
+                obj_raw_size: col_raw.len() as u64,
+                is_transient_fallback: true,
+                task_id: split_task.task_id,
+                artifact_kind: DtltoOutputArtifactKind::Dwo as i32,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_confirm_tr_dwo.code(), Code::InvalidArgument);
+
+        // 5. verify_and_pin_outputs_or_live accepts allowlisted .dwo (recording is_linked_binary = false)
+        //    and rejects forged/unallowlisted .dwo, size-mismatched .dwo, and .o-only digests.
+        let allowlisted_dwo = b"allowlisted-dwo-payload".to_vec();
+        let allowlisted_dwo_digest = blake3::hash(&allowlisted_dwo).to_hex().to_string();
+        let _allow_pin = coord
+            .state
+            .cas
+            .put_bytes_and_pin(
+                Some(&allowlisted_dwo_digest),
+                false,
+                &allowlisted_dwo,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let forged_dwo = b"forged-dwo-payload".to_vec();
+        let forged_dwo_digest = blake3::hash(&forged_dwo).to_hex().to_string();
+        let _forged_pin = coord
+            .state
+            .cas
+            .put_bytes_and_pin(
+                Some(&forged_dwo_digest),
+                false,
+                &forged_dwo,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let obj_only = b"obj-only-payload".to_vec();
+        let obj_only_digest = blake3::hash(&obj_only).to_hex().to_string();
+        let _obj_only_pin = coord
+            .state
+            .cas
+            .put_bytes_and_pin(
+                Some(&obj_only_digest),
+                false,
+                &obj_only,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let authorized_dwos = HashMap::from([(
+            allowlisted_dwo_digest.clone(),
+            allowlisted_dwo.len() as u64,
+        )]);
+
+        // .o-only rel_path cannot leverage authorized_dwos allowlist (checked before recording visibility).
+        assert!(matches!(
+            verify_and_pin_outputs_or_live(
+                &coord.state,
+                "tenant-b",
+                &[],
+                &[OutputFile {
+                    rel_path: "deps/foo.o".to_string(),
+                    digest: allowlisted_dwo_digest.clone(),
+                    size_bytes: allowlisted_dwo.len() as u64,
+                    is_executable: false,
+                }],
+                false,
+                true,
+                Some(&authorized_dwos),
+            ),
+            Err(CasError::NotFound(_))
+        ));
+
+        let valid_dwo_out = vec![OutputFile {
+            rel_path: "deps/app.0.dwo".to_string(),
+            digest: allowlisted_dwo_digest.clone(),
+            size_bytes: allowlisted_dwo.len() as u64,
+            is_executable: false,
+        }];
+        let (_pins, committed) = verify_and_pin_outputs_or_live(
+            &coord.state,
+            "tenant-b",
+            &[],
+            &valid_dwo_out,
+            false,
+            true,
+            Some(&authorized_dwos),
+        )
+        .expect("allowlisted .dwo must pass verify_and_pin_outputs_or_live without worker provenance");
+        assert_eq!(
+            committed,
+            vec![(allowlisted_dwo_digest.clone(), allowlisted_dwo.len() as u64)]
+        );
+        record_output_visibility_for_job(&coord.state, "tenant-b", &valid_dwo_out, &committed, true)
+            .unwrap();
+        let vis = coord.state.cas_visibility.as_ref().unwrap();
+        assert!(vis.is_visible("tenant-b", &allowlisted_dwo_digest));
+        assert!(
+            vis.remove_namespace_digest_if_linked_binary("tenant-b", &allowlisted_dwo_digest)
+                .unwrap()
+                .is_none(),
+            "allowlisted .dwo must be recorded with is_linked_binary = false"
+        );
+
+        // Forged / unallowlisted .dwo rejected.
+        assert!(matches!(
+            verify_and_pin_outputs_or_live(
+                &coord.state,
+                "tenant-b",
+                &[],
+                &[OutputFile {
+                    rel_path: "deps/forged.0.dwo".to_string(),
+                    digest: forged_dwo_digest,
+                    size_bytes: forged_dwo.len() as u64,
+                    is_executable: false,
+                }],
+                false,
+                true,
+                Some(&authorized_dwos),
+            ),
+            Err(CasError::NotFound(_))
+        ));
+
+        // Size-mismatched .dwo rejected even though tenant-b now has cas_visibility for allowlisted_dwo_digest.
+        assert!(matches!(
+            verify_and_pin_outputs_or_live(
+                &coord.state,
+                "tenant-b",
+                &[],
+                &[OutputFile {
+                    rel_path: "deps/app.0.dwo".to_string(),
+                    digest: allowlisted_dwo_digest,
+                    size_bytes: (allowlisted_dwo.len() as u64) + 1,
+                    is_executable: false,
+                }],
+                false,
+                true,
+                Some(&authorized_dwos),
+            ),
+            Err(CasError::NotFound(_))
+        ));
+
+        // .o-only digest not in authorized_dwos rejected even with .dwo rel_path.
+        assert!(matches!(
+            verify_and_pin_outputs_or_live(
+                &coord.state,
+                "tenant-b",
+                &[],
+                &[OutputFile {
+                    rel_path: "deps/spoof.0.dwo".to_string(),
+                    digest: obj_only_digest,
+                    size_bytes: obj_only.len() as u64,
+                    is_executable: false,
+                }],
+                false,
+                true,
+                Some(&authorized_dwos),
+            ),
+            Err(CasError::NotFound(_))
+        ));
+
+        srv_handle.abort();
+    }
 }

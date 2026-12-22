@@ -1205,4 +1205,159 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn validate_dtlto_dwo_file_name_accepts_safe_and_rejects_unsafe() {
+        assert!(validate_dtlto_dwo_file_name("").is_ok());
+        assert!(validate_dtlto_dwo_file_name("/abs/path/dwo/app/mod.dwo").is_ok());
+        assert!(validate_dtlto_dwo_file_name("dwo/app_0.dwo").is_ok());
+
+        let exact_max = format!("{}.dwo", "a".repeat(MAX_DTLTO_DWO_FILE_NAME_BYTES - 4));
+        assert_eq!(exact_max.len(), MAX_DTLTO_DWO_FILE_NAME_BYTES);
+        assert!(validate_dtlto_dwo_file_name(&exact_max).is_ok());
+
+        let over_max = format!("{}.dwo", "a".repeat(MAX_DTLTO_DWO_FILE_NAME_BYTES - 3));
+        assert_eq!(over_max.len(), MAX_DTLTO_DWO_FILE_NAME_BYTES + 1);
+
+        for bad in [
+            "-split.dwo",
+            "@rsp.dwo",
+            "/abs/path/mod.o",
+            "/abs/path/mod",
+            "mod.dwo.tmp",
+            "../mod.dwo",
+            "/abs/../mod.dwo",
+            "a/b/..//mod.dwo",
+            "mod\0.dwo",
+            "mod\n.dwo",
+            "mod\x1f.dwo",
+            "mod 1.dwo",
+            "mod\t.dwo",
+            "a\\mod.dwo",
+            "/__shardc__/emit/mod.dwo",
+            "__shardc__/mod.dwo",
+            &over_max,
+        ] {
+            assert!(
+                validate_dtlto_dwo_file_name(bad).is_err(),
+                "expected rejection for dwo_file_name {bad:?}"
+            );
+        }
+
+        // Also verified end-to-end inside validate_dtlto_batch_submit and validate_dtlto_backend_task.
+        let mut ok_job = sample_job(0, 'c');
+        ok_job.dwo_file_name = "/abs/path/dwo/app/mod.dwo".to_string();
+        let ok_submit = ThinLtoBatchSubmit {
+            batch_id: "batch-dwo".to_string(),
+            parent_job_id: "job-dwo".to_string(),
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            common_backend_args: vec!["-O2".to_string()],
+            jobs: vec![ok_job.clone()],
+            input_sizes: Vec::new(),
+        };
+        assert!(validate_dtlto_batch_submit(&ok_submit).is_ok());
+
+        let mut bad_submit = ok_submit;
+        bad_submit.jobs[0].dwo_file_name = "/abs/../escape.dwo".to_string();
+        assert!(validate_dtlto_batch_submit(&bad_submit).is_err());
+
+        let mut task = ThinLtoBackendTask {
+            task_id: "task-dwo".to_string(),
+            batch_id: "batch-dwo".to_string(),
+            parent_job_id: "job-dwo".to_string(),
+            job_index: 0,
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            common_backend_args: vec!["-O2".to_string()],
+            primary_bc_name: "mod0.bc".to_string(),
+            primary_bc_digest: digest('a'),
+            index_bc_name: "mod0.thinlto.bc".to_string(),
+            index_bc_digest: digest('b'),
+            imports: Vec::new(),
+            tenant_id: "acme".to_string(),
+            min_memory_bytes: 0,
+            s3_download_plans: Vec::new(),
+            dwo_file_name: "/abs/path/dwo/app/mod.dwo".to_string(),
+        };
+        assert!(validate_dtlto_backend_task(&task).is_ok());
+        task.dwo_file_name = "/__shardc__/emit/mod.dwo".to_string();
+        assert!(validate_dtlto_backend_task(&task).is_err());
+    }
+
+    #[test]
+    fn compute_dtlto_object_cache_key_binds_dwo_file_name_preserving_empty_parity() {
+        let mut job_empty = sample_job(0, 'c');
+        job_empty.imports.push(ThinLtoImportInput {
+            name: "imp_a.bc".to_string(),
+            digest: digest('d'),
+        });
+        let args = vec![
+            "--target=x86_64-unknown-linux-gnu".to_string(),
+            "-O2".to_string(),
+        ];
+
+        // Compute the exact pre-M2a digest independently (no DTLTO_DWO_CACHE_KEY_TAG).
+        let expected_pre_m2a = {
+            let mut h = blake3::Hasher::new();
+            feed_len_prefixed_bytes(&mut h, DTLTO_OBJECT_CACHE_KEY_DOMAIN);
+            feed_len_prefixed_str(&mut h, "acme");
+            h.update(&22u32.to_le_bytes());
+            feed_len_prefixed_str(&mut h, "x86_64-unknown-linux-gnu");
+            h.update(&(args.len() as u64).to_le_bytes());
+            for a in &args {
+                feed_len_prefixed_str(&mut h, a);
+            }
+            feed_len_prefixed_str(&mut h, &job_empty.primary_bc_name);
+            feed_len_prefixed_str(&mut h, &job_empty.primary_bc_digest);
+            feed_len_prefixed_str(&mut h, &job_empty.index_bc_digest);
+            let sorted: BTreeSet<(&str, &str)> = job_empty
+                .imports
+                .iter()
+                .map(|i| (i.name.as_str(), i.digest.as_str()))
+                .collect();
+            h.update(&(sorted.len() as u64).to_le_bytes());
+            for (n, d) in sorted {
+                feed_len_prefixed_str(&mut h, n);
+                feed_len_prefixed_str(&mut h, d);
+            }
+            h.finalize().to_hex().to_string()
+        };
+
+        let k_empty = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &job_empty,
+        )
+        .unwrap();
+        assert_eq!(k_empty, expected_pre_m2a);
+
+        let mut job_dwo_a = job_empty.clone();
+        job_dwo_a.dwo_file_name = "/abs/out/dwo/app/mod0.dwo".to_string();
+        let k_dwo_a = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &job_dwo_a,
+        )
+        .unwrap();
+
+        let mut job_dwo_b = job_empty;
+        job_dwo_b.dwo_file_name = "/abs/out/dwo/app/mod1.dwo".to_string();
+        let k_dwo_b = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &job_dwo_b,
+        )
+        .unwrap();
+
+        assert_ne!(k_empty, k_dwo_a);
+        assert_ne!(k_empty, k_dwo_b);
+        assert_ne!(k_dwo_a, k_dwo_b);
+    }
 }

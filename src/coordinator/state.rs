@@ -34774,4 +34774,976 @@ mod tests {
         );
         assert_eq!(assign_and_abort(&tier1_req, None), "w-a");
     }
+
+    #[tokio::test]
+    async fn dtlto_split_debuginfo_capability_gates_peer_dispatch() {
+        use crate::proto::{DtltoClangBackend, ThinLtoBatchSubmit, ThinLtoJobSpec};
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                dtlto_transient_cas_max_bytes: 16 * 1024 * 1024,
+                dtlto_max_parked_leaders_per_worker: 4,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let tok = "tok-split-cap";
+        let reg = |id: &str,
+                   sandbox_mode: &str,
+                   speed_score: f64,
+                   has_clang: bool,
+                   supports_split: bool| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(64);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let principal = AuthPrincipal::Worker {
+                token_id: tok.to_string(),
+                allowed_pools: vec!["pool-a".to_string()],
+                worker_id_prefix: None,
+            };
+            let backends = if has_clang {
+                vec![DtltoClangBackend {
+                    llvm_major: 22,
+                    supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut tc = sharding_toolchain(true);
+            tc.supports_bundled_rust_lld = true;
+            tc.supports_sysroot_lld_linking = true;
+            tc.supports_dtlto_leader = !has_clang;
+            state
+                .register_worker_for_principal(
+                    &principal,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        tenant_pool: "pool-a".to_string(),
+                        sandbox_mode: sandbox_mode.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        speed_score,
+                        toolchains: vec![tc],
+                        dtlto_clang_backends: backends,
+                        supports_dtlto_split_debuginfo: supports_split,
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            (sid, rx)
+        };
+
+        let (sid_leader, mut rx_leader) =
+            reg("w-leader", SANDBOX_MODE_LINUX_NS, 1000.0, false, false);
+        // Faster peer, has clang backend, but supports_dtlto_split_debuginfo = false.
+        let (_sid_nosplit, mut rx_nosplit) =
+            reg("w-peer-nosplit", SANDBOX_MODE_LINUX_NS, 100.0, true, false);
+        // Spoofed KVM worker claiming supports_dtlto_split_debuginfo = true -> must be clamped to false!
+        let (_sid_kvm, mut rx_kvm) = reg(
+            "w-peer-kvm",
+            crate::config::SANDBOX_MODE_KVM_MICROVM,
+            200.0,
+            true,
+            true,
+        );
+        // Slower linux-ns peer with supports_dtlto_split_debuginfo = true -> ONLY eligible peer.
+        let (_sid_split, mut rx_split) =
+            reg("w-peer-split", SANDBOX_MODE_LINUX_NS, 5.0, true, true);
+
+        {
+            let inner = state.inner.lock().unwrap();
+            assert!(!inner.workers.get("w-peer-nosplit").unwrap().supports_dtlto_split_debuginfo);
+            assert!(
+                !inner.workers.get("w-peer-kvm").unwrap().supports_dtlto_split_debuginfo,
+                "KVM worker registration must clamp supports_dtlto_split_debuginfo to false"
+            );
+            assert!(inner.workers.get("w-peer-split").unwrap().supports_dtlto_split_debuginfo);
+        }
+
+        let acme_access = DispatchAccess {
+            allowed_pools: Some(vec!["pool-a".to_string()]),
+            require_sandboxed: true,
+            require_microvm: false,
+            allow_auto_install: false,
+            auto_install_daily_limit: None,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+        let mut req = sharding_request();
+        req.allow_cgu_sharding = false;
+        let leader_job = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            Some("w-peer-split"),
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned leader, got {other:?}"),
+        };
+        state
+            .park_dtlto_leader_job("w-leader", sid_leader, &leader_job.job_id)
+            .unwrap();
+
+        let bc = b"split-cap-bc";
+        let idx = b"split-cap-idx";
+        let bc_d = blake3::hash(bc).to_hex().to_string();
+        let idx_d = blake3::hash(idx).to_hex().to_string();
+        let (req_blobs, _) = state.submit_dtlto_batch(
+            "w-leader",
+            sid_leader,
+            Some(tok),
+            ThinLtoBatchSubmit {
+                batch_id: "b-split-cap".to_string(),
+                parent_job_id: leader_job.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![ThinLtoJobSpec {
+                    job_index: 0,
+                    primary_bc_name: "mod0.bc".to_string(),
+                    primary_bc_digest: bc_d.clone(),
+                    index_bc_name: "mod0.thinlto.bc".to_string(),
+                    index_bc_digest: idx_d.clone(),
+                    imports: Vec::new(),
+                    primary_bc_raw_size: 1024,
+                    cluster_affinity_digest: String::new(),
+                    dwo_file_name: "/abs/out/dwo/app/mod0.dwo".to_string(),
+                }],
+                input_sizes: Vec::new(),
+            },
+        );
+        assert!(req_blobs.rejected_reason.is_empty());
+
+        for (d, payload) in [(&bc_d, bc.as_slice()), (&idx_d, idx.as_slice())] {
+            let reserve = state
+                .dtlto_transient
+                .reserve_upload_bytes(payload.len() as u64)
+                .unwrap();
+            let mut writer = state.dtlto_transient.begin_write(d).unwrap();
+            writer.write_chunk(payload).unwrap();
+            let pin = state
+                .dtlto_transient
+                .commit_and_pin(writer, reserve, d, "acme", tok)
+                .unwrap();
+            state
+                .record_dtlto_transient_blob_pinned("b-split-cap", d, pin)
+                .unwrap();
+        }
+        state
+            .mark_dtlto_batch_inputs_ready("w-leader", sid_leader, "b-split-cap", &leader_job.job_id)
+            .unwrap();
+
+        assert!(
+            rx_nosplit.try_recv().is_err(),
+            "non-split-debuginfo peer must be skipped"
+        );
+        assert!(
+            rx_kvm.try_recv().is_err(),
+            "KVM peer must be skipped for split-debuginfo task"
+        );
+        let dispatched = match rx_split.try_recv().unwrap().unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask on w-peer-split, got {other:?}"),
+        };
+        assert_eq!(dispatched.dwo_file_name, "/abs/out/dwo/app/mod0.dwo");
+
+        // If w-peer-split disconnects, a new split-debuginfo task fast-fails instead of
+        // falling back to w-peer-nosplit or w-peer-kvm!
+        state.finish_job(sid_leader, &leader_job.job_id, JobEvent::Failed("done".to_string()));
+        while rx_leader.try_recv().is_ok() {}
+        state.unregister_worker_session("w-peer-split", _sid_split);
+
+        let leader_job_2 = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            None,
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned leader 2, got {other:?}"),
+        };
+        state
+            .park_dtlto_leader_job("w-leader", sid_leader, &leader_job_2.job_id)
+            .unwrap();
+        let (req_blobs_2, _) = state.submit_dtlto_batch(
+            "w-leader",
+            sid_leader,
+            Some(tok),
+            ThinLtoBatchSubmit {
+                batch_id: "b-split-cap-2".to_string(),
+                parent_job_id: leader_job_2.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![ThinLtoJobSpec {
+                    job_index: 0,
+                    primary_bc_name: "mod0.bc".to_string(),
+                    primary_bc_digest: bc_d.clone(),
+                    index_bc_name: "mod0.thinlto.bc".to_string(),
+                    index_bc_digest: idx_d.clone(),
+                    imports: Vec::new(),
+                    primary_bc_raw_size: 1024,
+                    cluster_affinity_digest: String::new(),
+                    dwo_file_name: "/abs/out/dwo/app/mod0.dwo".to_string(),
+                }],
+                input_sizes: Vec::new(),
+            },
+        );
+        assert!(req_blobs_2.rejected_reason.is_empty());
+        for (d, payload) in [(&bc_d, bc.as_slice()), (&idx_d, idx.as_slice())] {
+            let reserve = state
+                .dtlto_transient
+                .reserve_upload_bytes(payload.len() as u64)
+                .unwrap();
+            let mut writer = state.dtlto_transient.begin_write(d).unwrap();
+            writer.write_chunk(payload).unwrap();
+            let pin = state
+                .dtlto_transient
+                .commit_and_pin(writer, reserve, d, "acme", tok)
+                .unwrap();
+            state
+                .record_dtlto_transient_blob_pinned("b-split-cap-2", d, pin)
+                .unwrap();
+        }
+        state
+            .mark_dtlto_batch_inputs_ready(
+                "w-leader",
+                sid_leader,
+                "b-split-cap-2",
+                &leader_job_2.job_id,
+            )
+            .unwrap();
+        assert!(rx_nosplit.try_recv().is_err());
+        assert!(rx_kvm.try_recv().is_err());
+        let fallback_res = match rx_leader.try_recv().unwrap().unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoJobResult(r) => r,
+            other => panic!("expected ThinLtoJobResult fast-fail, got {other:?}"),
+        };
+        assert!(fallback_res.compile_locally);
+        state.finish_job(
+            sid_leader,
+            &leader_job_2.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+    }
+
+    #[test]
+    fn dtlto_client_submit_rejects_non_empty_dwo_file_name() {
+        use crate::proto::{ClientDtltoSubmit, DtltoInputSize, ThinLtoJobSpec};
+        use crate::s3_cas::{S3CasConfig, S3CasStore};
+        use crate::transport::AuthTokenSecret;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                max_client_dtlto_streams_per_tenant: 4,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let cas = CasStore::open(
+            cfg.coordinator_cas_dir(),
+            CasKeyMode::DigestOnly,
+            cfg.coordinator.cas_max_bytes,
+        )
+        .unwrap();
+        let ac = Arc::new(
+            ActionCache::open(
+                &cfg.coordinator_action_cache_path(),
+                cfg.coordinator.action_cache_max_entries,
+                cfg.coordinator.action_cache_max_bytes,
+            )
+            .unwrap(),
+        );
+        let s3_cfg = S3CasConfig {
+            bucket: "test-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint_url: Some("http://127.0.0.1:9".to_string()),
+            prefix: "cas/".to_string(),
+            tier_threshold_bytes: 100,
+            presign_ttl_secs: 300,
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+            secret_access_key: AuthTokenSecret::new(
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            )
+            .unwrap(),
+            session_token: None,
+        };
+        let s3 = S3CasStore::open(&dir.path().join("s3_cas_index.db"), s3_cfg).unwrap();
+        let dtlto_transient = DtltoTransientStore::open_wiped(
+            &cfg.coordinator_dtlto_transient_cas_dir(),
+            cfg.coordinator.dtlto_transient_cas_max_bytes,
+        )
+        .unwrap();
+        let state = CoordinatorState::with_auth_visibility_usage_builds_prewarm_s3_and_dtlto(
+            cas,
+            dtlto_transient,
+            ac,
+            cfg.coordinator.clone(),
+            None,
+            None,
+            None,
+            UsageStore::in_memory(),
+            BuildStore::in_memory(),
+            PrewarmQueueStore::in_memory(16, 3),
+            Some(s3),
+        );
+
+        let csess = state.open_client_dtlto_session("acme").unwrap();
+        let bc_d = blake3::hash(b"client-bc").to_hex().to_string();
+        let idx_d = blake3::hash(b"client-idx").to_hex().to_string();
+        let (result_tx, _result_rx) = mpsc::unbounded_channel();
+        let access = DispatchAccess {
+            allowed_pools: None,
+            require_sandboxed: true,
+            require_microvm: false,
+            allow_auto_install: false,
+            auto_install_daily_limit: None,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+        let (plan, hits) = state.submit_client_dtlto_batch(
+            &csess,
+            access,
+            result_tx,
+            ClientDtltoSubmit {
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![ThinLtoJobSpec {
+                    job_index: 0,
+                    primary_bc_name: "mod0.bc".to_string(),
+                    primary_bc_digest: bc_d.clone(),
+                    index_bc_name: "mod0.thinlto.bc".to_string(),
+                    index_bc_digest: idx_d.clone(),
+                    imports: Vec::new(),
+                    primary_bc_raw_size: 128,
+                    cluster_affinity_digest: String::new(),
+                    dwo_file_name: "/abs/out/dwo/app/mod0.dwo".to_string(),
+                }],
+                input_sizes: vec![
+                    DtltoInputSize {
+                        digest: bc_d,
+                        raw_size: 128,
+                    },
+                    DtltoInputSize {
+                        digest: idx_d,
+                        raw_size: 64,
+                    },
+                ],
+            },
+        );
+        assert!(hits.is_empty());
+        assert_eq!(
+            plan.rejected_reason,
+            "client-led DTLTO does not support split-debuginfo (.dwo) outputs"
+        );
+    }
+
+    #[tokio::test]
+    async fn dtlto_split_debuginfo_complete_task_and_lease_handoff_and_stale_partial_hit() {
+        use crate::coordinator::auth::AuthRole;
+        use crate::proto::{
+            DtltoClangBackend, ThinLtoBackendDone, ThinLtoBatchSubmit, ThinLtoJobSpec,
+        };
+        use crate::s3_cas::{S3CasConfig, S3CasStore};
+        use crate::transport::AuthTokenSecret;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                dtlto_transient_cas_max_bytes: 16 * 1024 * 1024,
+                dtlto_max_parked_leaders_per_worker: 4,
+                dtlto_cache_max_entries_per_tenant: 16,
+                dtlto_cache_max_bytes_per_tenant: 500,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let cas = CasStore::open(
+            cfg.coordinator_cas_dir(),
+            CasKeyMode::DigestOnly,
+            cfg.coordinator.cas_max_bytes,
+        )
+        .unwrap();
+        let ac = Arc::new(
+            ActionCache::open(
+                &cfg.coordinator_action_cache_path(),
+                cfg.coordinator.action_cache_max_entries,
+                cfg.coordinator.action_cache_max_bytes,
+            )
+            .unwrap(),
+        );
+        let auth_store = Some(TokenStore::open(&cfg.coordinator_auth_db_path()).unwrap());
+        let vis = CasVisibilityStore::open(&cfg.coordinator_cas_visibility_path()).unwrap();
+        let s3_cfg = S3CasConfig {
+            bucket: "test-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint_url: Some("http://127.0.0.1:9".to_string()),
+            prefix: "cas/".to_string(),
+            tier_threshold_bytes: 100,
+            presign_ttl_secs: 300,
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+            secret_access_key: AuthTokenSecret::new(
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            )
+            .unwrap(),
+            session_token: None,
+        };
+        let s3 = S3CasStore::open(&dir.path().join("s3_cas_index.db"), s3_cfg).unwrap();
+        let dtlto_transient = DtltoTransientStore::open_wiped(
+            &cfg.coordinator_dtlto_transient_cas_dir(),
+            cfg.coordinator.dtlto_transient_cas_max_bytes,
+        )
+        .unwrap();
+
+        let state = CoordinatorState::with_auth_visibility_usage_builds_prewarm_s3_and_dtlto(
+            cas,
+            dtlto_transient,
+            ac,
+            cfg.coordinator.clone(),
+            None,
+            auth_store.clone(),
+            Some(Arc::clone(&vis)),
+            UsageStore::in_memory(),
+            BuildStore::in_memory(),
+            PrewarmQueueStore::in_memory(16, 3),
+            Some(Arc::clone(&s3)),
+        );
+
+        let auth_store_ref = auth_store.as_ref().unwrap();
+        let issue_worker_token = |label: &str| {
+            auth_store_ref
+                .create_token(crate::coordinator::auth::CreateTokenParams {
+                    role: AuthRole::Worker,
+                    tenant_id: None,
+                    allowed_pools: vec!["pool-a".to_string()],
+                    worker_id_prefix: None,
+                    quotas: None,
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap()
+                .record
+                .token_id
+        };
+        let tok_leader = issue_worker_token("leader");
+        let tok_peer = issue_worker_token("peer");
+
+        let reg_worker = |id: &str, tok: &str, has_clang: bool| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(64);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let principal = AuthPrincipal::Worker {
+                token_id: tok.to_string(),
+                allowed_pools: vec!["pool-a".to_string()],
+                worker_id_prefix: None,
+            };
+            let backends = if has_clang {
+                vec![DtltoClangBackend {
+                    llvm_major: 22,
+                    supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut tc = sharding_toolchain(true);
+            tc.supports_bundled_rust_lld = true;
+            tc.supports_sysroot_lld_linking = true;
+            tc.supports_dtlto_leader = true;
+            state
+                .register_worker_for_principal(
+                    &principal,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        tenant_pool: "pool-a".to_string(),
+                        sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![tc],
+                        dtlto_clang_backends: backends,
+                        supports_dtlto_split_debuginfo: has_clang,
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            (sid, rx)
+        };
+        let (sid_leader, mut rx_leader) = reg_worker("w-sd-leader", &tok_leader, false);
+        let (sid_peer, mut rx_peer) = reg_worker("w-sd-peer", &tok_peer, true);
+
+        let acme_access = DispatchAccess {
+            allowed_pools: Some(vec!["pool-a".to_string()]),
+            require_sandboxed: true,
+            require_microvm: false,
+            allow_auto_install: false,
+            auto_install_daily_limit: None,
+            namespace: "acme".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+        let mut req = sharding_request();
+        req.allow_cgu_sharding = false;
+
+        let assign_leader = || {
+            let j = match state.try_assign_job_for_waiter_with_access(
+                &req,
+                Some("w-sd-peer"),
+                None,
+                false,
+                &acme_access,
+            ) {
+                AssignDecision::Assigned(j) => j,
+                other => panic!("expected Assigned, got {other:?}"),
+            };
+            state
+                .park_dtlto_leader_job("w-sd-leader", sid_leader, &j.job_id)
+                .unwrap();
+            j
+        };
+        let stage_inputs = |batch_id: &str, items: &[(&str, &[u8])]| {
+            for (d, payload) in items {
+                let reserve = state
+                    .dtlto_transient
+                    .reserve_upload_bytes(payload.len() as u64)
+                    .unwrap();
+                let mut writer = state.dtlto_transient.begin_write(d).unwrap();
+                writer.write_chunk(payload).unwrap();
+                let pin = state
+                    .dtlto_transient
+                    .commit_and_pin(writer, reserve, d, "acme", &tok_leader)
+                    .unwrap();
+                state
+                    .record_dtlto_transient_blob_pinned(batch_id, d, pin)
+                    .unwrap();
+            }
+        };
+        let mk_dwo_spec = |job_index: u32, bc_d: &str, idx_d: &str, dwo_name: &str| ThinLtoJobSpec {
+            job_index,
+            primary_bc_name: format!("mod{job_index}.bc"),
+            primary_bc_digest: bc_d.to_string(),
+            index_bc_name: format!("mod{job_index}.thinlto.bc"),
+            index_bc_digest: idx_d.to_string(),
+            imports: Vec::new(),
+            primary_bc_raw_size: 0,
+            cluster_affinity_digest: String::new(),
+            dwo_file_name: dwo_name.to_string(),
+        };
+
+        let bc0 = b"sd-bc-0";
+        let idx0 = b"sd-idx-0";
+        let bc0_d = blake3::hash(bc0).to_hex().to_string();
+        let idx0_d = blake3::hash(idx0).to_hex().to_string();
+        let dwo_name = "/abs/out/dwo/app/mod0.dwo";
+
+        // 1. obj_is_transient_s3 == true: .dwo is still pinned & allowlisted independently!
+        let j1 = assign_leader();
+        let spec_tr = mk_dwo_spec(0, &bc0_d, &idx0_d, "/abs/out/dwo/app/tr.dwo");
+        let (req1, hits1) = state.submit_dtlto_batch(
+            "w-sd-leader",
+            sid_leader,
+            Some(&tok_leader),
+            ThinLtoBatchSubmit {
+                batch_id: "b-sd-transient".to_string(),
+                parent_job_id: j1.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![spec_tr],
+                input_sizes: Vec::new(),
+            },
+        );
+        assert!(req1.rejected_reason.is_empty());
+        assert!(hits1.is_empty());
+        stage_inputs("b-sd-transient", &[(&bc0_d, bc0), (&idx0_d, idx0)]);
+        state
+            .mark_dtlto_batch_inputs_ready("w-sd-leader", sid_leader, "b-sd-transient", &j1.job_id)
+            .unwrap();
+        let t_tr = match rx_peer.try_recv().unwrap().unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        let tr_obj = b"transient-obj-payload";
+        let tr_obj_d = blake3::hash(tr_obj).to_hex().to_string();
+        let tr_s3_key = crate::s3_cas::dtlto_transient_s3_key(
+            s3.prefix(),
+            "acme",
+            "b-sd-transient",
+            "out",
+            &format!("0-{}.zst", t_tr.task_id),
+        )
+        .unwrap();
+        state
+            .register_dtlto_transient_output_key(
+                &t_tr.task_id,
+                "b-sd-transient",
+                &j1.job_id,
+                0,
+                Some(&tok_peer),
+                tr_s3_key,
+                tr_obj_d.clone(),
+                tr_obj.len() as u64,
+            )
+            .unwrap();
+        state
+            .confirm_dtlto_transient_output_key(
+                &t_tr.task_id,
+                "b-sd-transient",
+                &j1.job_id,
+                0,
+                Some(&tok_peer),
+                &tr_obj_d,
+                tr_obj.len() as u64,
+            )
+            .unwrap();
+        let tr_dwo = b"\x7fELF-tr-dwo".repeat(14); // 154 bytes in S3
+        let tr_dwo_d = blake3::hash(&tr_dwo).to_hex().to_string();
+        s3.record_uploaded(&tr_dwo_d, tr_dwo.len() as u64, 120)
+            .unwrap();
+        state.record_worker_uploaded_digest(&tok_peer, &tr_dwo_d);
+
+        state.complete_dtlto_backend_task(
+            "w-sd-peer",
+            sid_peer,
+            Some(&tok_peer),
+            ThinLtoBackendDone {
+                task_id: t_tr.task_id,
+                batch_id: "b-sd-transient".to_string(),
+                parent_job_id: j1.job_id.clone(),
+                job_index: 0,
+                ok: true,
+                obj_digest: tr_obj_d,
+                obj_raw_size: tr_obj.len() as u64,
+                obj_is_transient_s3: true,
+                dwo_digest: tr_dwo_d.clone(),
+                dwo_raw_size: tr_dwo.len() as u64,
+                ..Default::default()
+            },
+        );
+        let res_tr = match rx_leader.try_recv().unwrap().unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoJobResult(r) => r,
+            other => panic!("expected ThinLtoJobResult, got {other:?}"),
+        };
+        assert!(!res_tr.transient_obj_presigned_get_url.is_empty());
+        assert_eq!(res_tr.dwo_digest, tr_dwo_d);
+        assert_eq!(res_tr.dwo_raw_size, tr_dwo.len() as u64);
+        assert!(state.is_dtlto_s3_pinned(&tr_dwo_d));
+        {
+            let inner = state.inner.lock().unwrap();
+            let job = inner.in_flight_jobs.get(&j1.job_id).unwrap();
+            assert_eq!(
+                job.dwo_output_lease.authorized_dwos.get(&tr_dwo_d),
+                Some(&(tr_dwo.len() as u64))
+            );
+        }
+        state.finish_job(sid_leader, &j1.job_id, JobEvent::Failed("done".to_string()));
+        assert!(!state.is_dtlto_s3_pinned(&tr_dwo_d));
+
+        // 2. can_cache == false (combined obj + dwo exceeds dtlto_cache_max_bytes_per_tenant = 500):
+        //    .dwo is STILL pinned & allowlisted on job.dwo_output_lease even though cache is bypassed!
+        let j2 = assign_leader();
+        let spec_nocache = mk_dwo_spec(0, &bc0_d, &idx0_d, "/abs/out/dwo/app/nc.dwo");
+        let (req2, _) = state.submit_dtlto_batch(
+            "w-sd-leader",
+            sid_leader,
+            Some(&tok_leader),
+            ThinLtoBatchSubmit {
+                batch_id: "b-sd-nocache".to_string(),
+                parent_job_id: j2.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![spec_nocache.clone()],
+                input_sizes: Vec::new(),
+            },
+        );
+        assert!(req2.rejected_reason.is_empty());
+        stage_inputs("b-sd-nocache", &[(&bc0_d, bc0), (&idx0_d, idx0)]);
+        state
+            .mark_dtlto_batch_inputs_ready("w-sd-leader", sid_leader, "b-sd-nocache", &j2.job_id)
+            .unwrap();
+        let t_nc = match rx_peer.try_recv().unwrap().unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        let nc_obj = vec![0x7f; 600]; // > 500 cap => can_cache = false
+        let nc_obj_d = blake3::hash(&nc_obj).to_hex().to_string();
+        let nc_obj_inline = zstd::bulk::compress(&nc_obj, crate::cas::ZSTD_LEVEL_DEFAULT).unwrap();
+        let nc_dwo = b"\x7fELF-nc-dwo".repeat(16); // 176 bytes in S3
+        let nc_dwo_d = blake3::hash(&nc_dwo).to_hex().to_string();
+        s3.record_uploaded(&nc_dwo_d, nc_dwo.len() as u64, 140)
+            .unwrap();
+        state.record_worker_uploaded_digest(&tok_peer, &nc_dwo_d);
+
+        state.complete_dtlto_backend_task(
+            "w-sd-peer",
+            sid_peer,
+            Some(&tok_peer),
+            ThinLtoBackendDone {
+                task_id: t_nc.task_id,
+                batch_id: "b-sd-nocache".to_string(),
+                parent_job_id: j2.job_id.clone(),
+                job_index: 0,
+                ok: true,
+                obj_digest: nc_obj_d.clone(),
+                obj_raw_size: nc_obj.len() as u64,
+                obj_zstd_inline: nc_obj_inline,
+                dwo_digest: nc_dwo_d.clone(),
+                dwo_raw_size: nc_dwo.len() as u64,
+                ..Default::default()
+            },
+        );
+        let _ = rx_leader.try_recv();
+        assert!(!vis.has_dtlto_blob("acme", &nc_obj_d));
+        assert!(state.is_dtlto_s3_pinned(&nc_dwo_d));
+        {
+            let inner = state.inner.lock().unwrap();
+            let job = inner.in_flight_jobs.get(&j2.job_id).unwrap();
+            assert_eq!(
+                job.dwo_output_lease.authorized_dwos.get(&nc_dwo_d),
+                Some(&(nc_dwo.len() as u64))
+            );
+        }
+        state.finish_job(sid_leader, &j2.job_id, JobEvent::Failed("done".to_string()));
+        assert!(!state.is_dtlto_s3_pinned(&nc_dwo_d));
+
+        // 3. Cacheable paired (obj in local CAS, dwo in S3): cold miss populates cache & vis;
+        //    next submit hits paired cache, populates ThinLtoJobResult.dwo_digest & dwo_output_lease,
+        //    and finish_job(exit_code=0) hands lease into JobEvent::Completed keeping S3 pin alive until drop!
+        let j3 = assign_leader();
+        let spec_cached = mk_dwo_spec(0, &bc0_d, &idx0_d, dwo_name);
+        let (req3, _) = state.submit_dtlto_batch(
+            "w-sd-leader",
+            sid_leader,
+            Some(&tok_leader),
+            ThinLtoBatchSubmit {
+                batch_id: "b-sd-cold".to_string(),
+                parent_job_id: j3.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![spec_cached.clone()],
+                input_sizes: Vec::new(),
+            },
+        );
+        assert!(req3.rejected_reason.is_empty());
+        stage_inputs("b-sd-cold", &[(&bc0_d, bc0), (&idx0_d, idx0)]);
+        state
+            .mark_dtlto_batch_inputs_ready("w-sd-leader", sid_leader, "b-sd-cold", &j3.job_id)
+            .unwrap();
+        let t_cold = match rx_peer.try_recv().unwrap().unwrap().msg.unwrap() {
+            coordinator_to_worker::Msg::ThinLtoBackendTask(t) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+        let c_obj = b"\x7fELF-c-obj".repeat(12); // 120 bytes (inline -> local CAS)
+        let c_obj_d = blake3::hash(&c_obj).to_hex().to_string();
+        let c_obj_inline = zstd::bulk::compress(&c_obj, crate::cas::ZSTD_LEVEL_DEFAULT).unwrap();
+        let c_dwo = b"\x7fELF-c-dwo".repeat(16); // 160 bytes (S3 -> combined 280 <= 500)
+        let c_dwo_d = blake3::hash(&c_dwo).to_hex().to_string();
+        s3.record_uploaded(&c_dwo_d, c_dwo.len() as u64, 130)
+            .unwrap();
+        state.record_worker_uploaded_digest(&tok_peer, &c_dwo_d);
+
+        state.complete_dtlto_backend_task(
+            "w-sd-peer",
+            sid_peer,
+            Some(&tok_peer),
+            ThinLtoBackendDone {
+                task_id: t_cold.task_id,
+                batch_id: "b-sd-cold".to_string(),
+                parent_job_id: j3.job_id.clone(),
+                job_index: 0,
+                ok: true,
+                obj_digest: c_obj_d.clone(),
+                obj_raw_size: c_obj.len() as u64,
+                obj_zstd_inline: c_obj_inline,
+                dwo_digest: c_dwo_d.clone(),
+                dwo_raw_size: c_dwo.len() as u64,
+                ..Default::default()
+            },
+        );
+        let _ = rx_leader.try_recv();
+        assert!(vis.has_dtlto_blob("acme", &c_obj_d));
+        assert!(vis.has_dtlto_blob("acme", &c_dwo_d));
+        state.finish_job(sid_leader, &j3.job_id, JobEvent::Failed("done".to_string()));
+        assert!(!state.is_dtlto_s3_pinned(&c_dwo_d));
+
+        // Paired cache hit on j4 -> finish_job(exit_code == 0) moves lease into JobEvent::Completed.
+        let mut j4 = assign_leader();
+        let (req4, hits4) = state.submit_dtlto_batch(
+            "w-sd-leader",
+            sid_leader,
+            Some(&tok_leader),
+            ThinLtoBatchSubmit {
+                batch_id: "b-sd-hit".to_string(),
+                parent_job_id: j4.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![spec_cached.clone()],
+                input_sizes: Vec::new(),
+            },
+        );
+        assert!(req4.rejected_reason.is_empty());
+        assert!(req4.missing_digests.is_empty());
+        assert_eq!(hits4.len(), 1);
+        assert!(hits4[0].from_cache);
+        assert_eq!(hits4[0].obj_digest, c_obj_d);
+        assert_eq!(hits4[0].dwo_digest, c_dwo_d);
+        assert_eq!(hits4[0].dwo_raw_size, c_dwo.len() as u64);
+        assert!(state.can_worker_download_digest(&tok_leader, &c_obj_d));
+        assert!(
+            !state.can_worker_download_digest(&tok_leader, &c_dwo_d),
+            "leader is zero-touch and must not receive download auth for .dwo"
+        );
+        assert!(state.is_dtlto_s3_pinned(&c_dwo_d));
+        {
+            let inner = state.inner.lock().unwrap();
+            let job = inner.in_flight_jobs.get(&j4.job_id).unwrap();
+            assert_eq!(
+                job.dwo_output_lease.authorized_dwos.get(&c_dwo_d),
+                Some(&(c_dwo.len() as u64))
+            );
+        }
+
+        state.finish_job(
+            sid_leader,
+            &j4.job_id,
+            JobEvent::Completed {
+                result: ActionResult {
+                    exit_code: 0,
+                    ..Default::default()
+                },
+                inline_outputs: Vec::new(),
+                duration_ms: 42,
+                dtlto_fallback: false,
+                dtlto_telemetry: None,
+                binary_delta: None,
+                dwo_output_lease: JobDwoOutputLease::default(),
+            },
+        );
+        let handed_off_lease = match j4.event_rx.recv().await.unwrap() {
+            JobEvent::Completed {
+                dwo_output_lease, ..
+            } => dwo_output_lease,
+            other => panic!("expected JobEvent::Completed, got {other:?}"),
+        };
+        assert_eq!(
+            handed_off_lease.authorized_dwos.get(&c_dwo_d),
+            Some(&(c_dwo.len() as u64))
+        );
+        assert!(
+            state.is_dtlto_s3_pinned(&c_dwo_d),
+            "S3 pin must remain alive while JobEvent::Completed lease is held"
+        );
+        drop(handed_off_lease);
+        assert!(
+            !state.is_dtlto_s3_pinned(&c_dwo_d),
+            "S3 pin must release when JobDwoOutputLease drops"
+        );
+
+        // Non-zero exit_code must drop S3 pins immediately inside finish_job (outside inner lock).
+        let mut j5 = assign_leader();
+        let (req5, hits5) = state.submit_dtlto_batch(
+            "w-sd-leader",
+            sid_leader,
+            Some(&tok_leader),
+            ThinLtoBatchSubmit {
+                batch_id: "b-sd-hit-nonzero".to_string(),
+                parent_job_id: j5.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![spec_cached.clone()],
+                input_sizes: Vec::new(),
+            },
+        );
+        assert!(req5.rejected_reason.is_empty());
+        assert_eq!(hits5.len(), 1);
+        assert!(state.is_dtlto_s3_pinned(&c_dwo_d));
+        state.finish_job(
+            sid_leader,
+            &j5.job_id,
+            JobEvent::Completed {
+                result: ActionResult {
+                    exit_code: 1,
+                    ..Default::default()
+                },
+                inline_outputs: Vec::new(),
+                duration_ms: 10,
+                dtlto_fallback: false,
+                dtlto_telemetry: None,
+                binary_delta: None,
+                dwo_output_lease: JobDwoOutputLease::default(),
+            },
+        );
+        let nonzero_lease = match j5.event_rx.recv().await.unwrap() {
+            JobEvent::Completed {
+                dwo_output_lease, ..
+            } => dwo_output_lease,
+            other => panic!("expected JobEvent::Completed, got {other:?}"),
+        };
+        assert!(nonzero_lease.authorized_dwos.is_empty());
+        assert!(!state.is_dtlto_s3_pinned(&c_dwo_d));
+
+        // 4. Stale partial hit (.o present in CAS, .dwo deleted from CAS/S3):
+        //    self-heals as cache miss, deletes the stale row, and leaks zero pins!
+        s3.remove_digest(&c_dwo_d).unwrap();
+        let cache_key = crate::dtlto_validate::compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &["-O2".to_string()],
+            &spec_cached,
+        )
+        .unwrap();
+        let j6 = assign_leader();
+        let (req6, hits6) = state.submit_dtlto_batch(
+            "w-sd-leader",
+            sid_leader,
+            Some(&tok_leader),
+            ThinLtoBatchSubmit {
+                batch_id: "b-sd-partial-stale".to_string(),
+                parent_job_id: j6.job_id.clone(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![spec_cached],
+                input_sizes: Vec::new(),
+            },
+        );
+        assert!(req6.rejected_reason.is_empty());
+        assert!(hits6.is_empty(), "partial hit without .dwo must miss");
+        assert_eq!(req6.missing_digests.len(), 2);
+        assert!(
+            state
+                .action_cache
+                .get_dtlto_objects_batch("acme", std::slice::from_ref(&cache_key))
+                .unwrap()
+                .is_empty(),
+            "stale row must be deleted from dtlto_object_cache"
+        );
+        assert!(!state.is_dtlto_s3_pinned(&c_obj_d));
+        assert!(!state.is_dtlto_s3_pinned(&c_dwo_d));
+        assert!(!state.can_worker_download_digest(&tok_leader, &c_obj_d));
+        state.finish_job(sid_leader, &j6.job_id, JobEvent::Failed("done".to_string()));
+    }
 }
