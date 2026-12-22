@@ -1000,6 +1000,17 @@ async fn linux_split_debuginfo_unpacked_and_packed_build_and_cache_remotely() {
 
         assert_is_elf64_executable_0755(&bin_path);
         assert_eq!(run_binary_stdout(&bin_path).await, format!("{tag}:42"));
+        if mode == "unpacked" {
+            let dwo_count = std::fs::read_dir(ws.path().join("target/shardc/debug/deps"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("dwo"))
+                .count();
+            assert!(
+                dwo_count > 0,
+                "expected at least one .dwo file materialized after AC hit under target/shardc/debug/deps"
+            );
+        }
 
         let recs1 = parse_trace_jsonl(&trace1);
         for rec in &recs1 {
@@ -1033,16 +1044,51 @@ async fn linux_split_debuginfo_unpacked_and_packed_build_and_cache_remotely() {
             exec_args.len()
         );
         for args in &exec_args {
+            if mode == "packed" {
+                assert!(
+                    !args.iter().any(|a| a.contains(mode)),
+                    "expected {mode} stripped from ExecuteRequest.normalized_args: {args:?}"
+                );
+                let off_pos = args
+                    .windows(2)
+                    .position(|w| w[0] == "-C" && w[1] == "split-debuginfo=off");
+                assert!(
+                    off_pos.is_some(),
+                    "expected `-C split-debuginfo=off` in ExecuteRequest.normalized_args for {mode}: {args:?}"
+                );
+            } else {
+                let has_unpacked = args
+                    .windows(2)
+                    .any(|w| w[0] == "-C" && w[1] == "split-debuginfo=unpacked")
+                    || args.iter().any(|a| {
+                        a == "-Csplit-debuginfo=unpacked" || a == "--codegen=split-debuginfo=unpacked"
+                    });
+                assert!(
+                    has_unpacked,
+                    "expected `-C split-debuginfo=unpacked` preserved in ExecuteRequest.normalized_args: {args:?}"
+                );
+                let expected_emit_remap = format!(
+                    "/__shardc__/emit={}",
+                    ws.path().join("target/shardc/debug/deps").display()
+                );
+                let has_emit_remap = args
+                    .windows(2)
+                    .any(|w| w[0] == "--remap-path-prefix" && w[1] == expected_emit_remap);
+                assert!(
+                    has_emit_remap,
+                    "expected `--remap-path-prefix {expected_emit_remap}` in ExecuteRequest.normalized_args: {args:?}"
+                );
+            }
+        }
+        if mode == "unpacked" {
+            let dwo_count = std::fs::read_dir(ws.path().join("target/shardc/debug/deps"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("dwo"))
+                .count();
             assert!(
-                !args.iter().any(|a| a.contains(mode)),
-                "expected {mode} stripped from ExecuteRequest.normalized_args: {args:?}"
-            );
-            let off_pos = args
-                .windows(2)
-                .position(|w| w[0] == "-C" && w[1] == "split-debuginfo=off");
-            assert!(
-                off_pos.is_some(),
-                "expected `-C split-debuginfo=off` in ExecuteRequest.normalized_args for {mode}: {args:?}"
+                dwo_count > 0,
+                "expected at least one .dwo file materialized under target/shardc/debug/deps"
             );
         }
 
@@ -1061,6 +1107,17 @@ async fn linux_split_debuginfo_unpacked_and_packed_build_and_cache_remotely() {
 
         assert_is_elf64_executable_0755(&bin_path);
         assert_eq!(run_binary_stdout(&bin_path).await, format!("{tag}:42"));
+        if mode == "unpacked" {
+            let dwo_count = std::fs::read_dir(ws.path().join("target/shardc/debug/deps"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("dwo"))
+                .count();
+            assert!(
+                dwo_count > 0,
+                "expected at least one .dwo file materialized after AC hit under target/shardc/debug/deps"
+            );
+        }
 
         let recs2 = parse_trace_jsonl(&trace2);
         let lib_rec2 = find_crate_trace(&recs2, "math_lib");

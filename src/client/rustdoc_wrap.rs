@@ -2026,6 +2026,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
         false,
         false,
         remote.debuginfo_enabled,
+        false,
     );
 
     let mut fallback_reason = String::from("daemon_execute_error");
@@ -3649,6 +3650,7 @@ mod tests {
                 false,
                 false,
                 c.remote.debuginfo_enabled,
+                false,
             );
             assert_eq!(forced, Some("off"));
             let normalized = build_rustdoc_normalized_args(

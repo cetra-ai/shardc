@@ -1914,6 +1914,16 @@ pub(crate) fn portable_canonical_remap_args(
     args
 }
 
+pub(crate) fn append_emit_dir_remap_arg(
+    remap_args: &mut Vec<String>,
+    emit_remap_target: Option<&str>,
+) {
+    if let Some(target) = emit_remap_target {
+        remap_args.push("--remap-path-prefix".to_string());
+        remap_args.push(format!("{CANONICAL_PREFIX}/emit={target}"));
+    }
+}
+
 fn is_split_debuginfo_codegen_kv(val: &str) -> bool {
     let key = match val.split_once('=') {
         Some((k, _)) => k,
@@ -2029,6 +2039,7 @@ pub(crate) struct DirectManifestEnvCtx<'a> {
     pub(crate) ws_extra_files: &'a [WorkspaceExtraFile],
     pub(crate) transparent_thinlto_eligible_args: bool,
     pub(crate) stripped_linker_plugin_lto: bool,
+    pub(crate) emit_remap_target: Option<&'a str>,
 }
 
 /// Returns `Some(real_ws_root_string)` iff `wm.host_path.parent()` is a valid strict
@@ -2176,7 +2187,7 @@ fn apply_direct_layout_and_env(
         manifest_env_ctx.clippy_env_options,
     )
     .env_vars;
-    let remap_args = portable_canonical_remap_args(
+    let mut remap_args = portable_canonical_remap_args(
         manifest_dir,
         manifest_env_ctx.input_rs_is_relative,
         manifest_env_ctx.is_workspace_crate,
@@ -2185,6 +2196,7 @@ fn apply_direct_layout_and_env(
         ws_rel.is_some(),
         manifest_env_ctx.out_dir_env.is_some() && !preserve_out_dir_env_path,
     );
+    append_emit_dir_remap_arg(&mut remap_args, manifest_env_ctx.emit_remap_target);
     req.normalized_args = finalize_remote_normalized_args(
         manifest_env_ctx.base_normalized_args.to_vec(),
         manifest_env_ctx.input_rs_arg_idx,

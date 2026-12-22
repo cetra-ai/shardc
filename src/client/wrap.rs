@@ -97,10 +97,10 @@ pub use crate::client::wrap_common::WrapOutput;
 pub(crate) use crate::client::wrap_common::resolve_local_program;
 use crate::client::remote_exec::{
     DirectManifestEnvCtx, EmittedPipelinedMetadata, FinalizeRemoteOutcome, MaterializedOutputInfo,
-    PipelinedLearnedHints, RemoteExecuteOutcome, canonical_manifest_dir_for_ws_rel,
-    connect_coordinator_channel, finalize_remote_normalized_args, handle_pipelined_metadata,
-    host_equivalent_remap_args, portable_canonical_remap_args, record_emitted_rmeta_pairs,
-    try_finalize_remote, try_remote_execute, workspace_relative_subdir,
+    PipelinedLearnedHints, RemoteExecuteOutcome, append_emit_dir_remap_arg,
+    canonical_manifest_dir_for_ws_rel, connect_coordinator_channel, finalize_remote_normalized_args,
+    handle_pipelined_metadata, host_equivalent_remap_args, portable_canonical_remap_args,
+    record_emitted_rmeta_pairs, try_finalize_remote, try_remote_execute, workspace_relative_subdir,
 };
 use crate::client::remote_link::{
     DaemonSysrootRequest, LocalDtltoDecision, SysrootManifestDigests, build_extra_dep_args,
@@ -111,6 +111,7 @@ use crate::client::remote_link::{
     resolve_transitive_deps, rewrite_direct_extern_args, should_allow_cgu_sharding,
     should_prefer_remote_queue, should_set_no_cache_for_remote_link,
     try_reactive_daemon_sysroot_upgrade, upsert_sysroot_manifest_entries,
+    validated_linux_split_dwarf_emit_remap_target,
 };
 use crate::client::wrap_common::{
     ProbedToolchain, error_wrap_output, exit_code_from_status, finish_trace_and_upload_span,
@@ -3551,12 +3552,16 @@ async fn run_wrap_traced(
             None
         };
 
+        let linux_split_debuginfo_unpacked = target_triple.contains("linux")
+            && classified.debuginfo_enabled
+            && classified.split_debuginfo.as_deref() == Some("unpacked");
         match decide_local_dtlto_leader(
             effective_leader_mode,
             cfg!(target_os = "linux"),
             is_remote_link,
             classified.is_proc_macro_crate,
             effective_linker_plugin_lto,
+            linux_split_debuginfo_unpacked,
             &toolchain.host_triple,
             &target_triple,
             &toolchain.llvm_version,
@@ -4045,11 +4050,39 @@ async fn run_wrap_traced(
         )
     });
 
+    let thinlto_mode = crate::client::remote_link::select_request_thinlto_mode(
+        config.client.transparent_thinlto,
+        classified.transparent_thinlto_eligible_args,
+        stripped_linker_plugin_lto,
+        selected_link_mode,
+        &target_triple,
+        &toolchain.llvm_version,
+        daemon_caps.as_ref(),
+    );
+    let is_dtlto_eligible_link = is_remote_link
+        && (effective_linker_plugin_lto
+            || thinlto_mode != crate::proto::ThinLtoMode::Default as i32
+            || (daemon.is_none()
+                && config.client.transparent_thinlto
+                && classified.transparent_thinlto_eligible_args));
+    let candidate_emit_remap = if !classified.is_metadata_only
+        && target_triple.contains("linux")
+        && classified.debuginfo_enabled
+        && classified.split_debuginfo.as_deref() == Some("unpacked")
+        && !is_dtlto_eligible_link
+    {
+        validated_linux_split_dwarf_emit_remap_target(&classified.client_out_dir, cwd)
+    } else {
+        None
+    };
+    let allow_linux_unpacked = candidate_emit_remap.is_some();
+
     let allow_cgu_sharding = (!is_remote_link
         || (selected_link_mode == Some(LinkMode::ClientVirtualSysroot)
             && !classified.is_proc_macro_crate
             && (!crate::toolchain::is_darwin_target(&target_triple)
                 || !classified.debuginfo_enabled)))
+        && !allow_linux_unpacked
         && should_allow_cgu_sharding(config.client.cgu_sharding, classified.is_metadata_only);
     let forced_split_debuginfo = forced_remote_split_debuginfo_mode(
         classified.split_debuginfo.as_deref(),
@@ -4057,6 +4090,7 @@ async fn run_wrap_traced(
         classified.is_metadata_only,
         is_remote_link,
         classified.debuginfo_enabled,
+        allow_linux_unpacked,
     );
 
     let rustup_toolchain_hint = client_env
@@ -4132,16 +4166,6 @@ async fn run_wrap_traced(
         config.client.thin_target_local_overflow,
         stub_bytes_to_hydrate,
         config.client.thin_target_max_local_hydrate_bytes,
-    );
-
-    let thinlto_mode = crate::client::remote_link::select_request_thinlto_mode(
-        config.client.transparent_thinlto,
-        classified.transparent_thinlto_eligible_args,
-        stripped_linker_plugin_lto,
-        selected_link_mode,
-        &target_triple,
-        &toolchain.llvm_version,
-        daemon_caps.as_ref(),
     );
 
     if let Some(dc) = daemon {
@@ -4421,6 +4445,7 @@ async fn run_wrap_traced(
                 ws_rel.is_some(),
                 out_dir_env.is_some() && !preserve_out_dir_env_path,
             );
+            append_emit_dir_remap_arg(&mut current_remap_args, candidate_emit_remap.as_deref());
             let normalized_args = finalize_remote_normalized_args(
                 base_normalized_args.clone(),
                 classified.input_rs_arg_idx,
@@ -5234,6 +5259,10 @@ async fn run_wrap_traced(
                                 false,
                                 out_dir_env.is_some() && !preserve_out_dir_env_path,
                             );
+                            append_emit_dir_remap_arg(
+                                &mut current_remap_args,
+                                candidate_emit_remap.as_deref(),
+                            );
                             req.normalized_args = finalize_remote_normalized_args(
                                 base_normalized_args.clone(),
                                 classified.input_rs_arg_idx,
@@ -5344,6 +5373,10 @@ async fn run_wrap_traced(
                                 ws_rel.is_some(),
                                 out_dir_env.is_some() && !preserve_out_dir_env_path,
                             );
+                            append_emit_dir_remap_arg(
+                                &mut current_remap_args,
+                                candidate_emit_remap.as_deref(),
+                            );
                             req.normalized_args = finalize_remote_normalized_args(
                                 base_normalized_args.clone(),
                                 classified.input_rs_arg_idx,
@@ -5448,6 +5481,10 @@ async fn run_wrap_traced(
                                 cwd,
                                 false,
                                 out_dir_env.is_some() && !preserve_out_dir_env_path,
+                            );
+                            append_emit_dir_remap_arg(
+                                &mut current_remap_args,
+                                candidate_emit_remap.as_deref(),
                             );
                             req.normalized_args = finalize_remote_normalized_args(
                                 base_normalized_args.clone(),
@@ -5834,7 +5871,7 @@ async fn run_wrap_traced(
         t.set_input_files(collected.input_manifest.len() as u32);
     }
 
-    let initial_direct_remap_args = portable_canonical_remap_args(
+    let mut initial_direct_remap_args = portable_canonical_remap_args(
         manifest_dir,
         classified.input_rs_is_relative,
         is_workspace_crate,
@@ -5842,6 +5879,10 @@ async fn run_wrap_traced(
         cwd,
         false,
         out_dir_env.is_some(),
+    );
+    append_emit_dir_remap_arg(
+        &mut initial_direct_remap_args,
+        candidate_emit_remap.as_deref(),
     );
     let normalized_args = finalize_remote_normalized_args(
         base_normalized_args.clone(),
@@ -5973,6 +6014,7 @@ async fn run_wrap_traced(
         ws_extra_files: &ws_extra_files,
         transparent_thinlto_eligible_args: classified.transparent_thinlto_eligible_args,
         stripped_linker_plugin_lto,
+        emit_remap_target: candidate_emit_remap.as_deref(),
     };
 
     match try_remote_execute(
@@ -12320,6 +12362,29 @@ mod tests {
                 false,
                 false,
                 true,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            forced_remote_split_debuginfo_mode(
+                Some("unpacked"),
+                "x86_64-unknown-linux-gnu",
+                false,
+                false,
+                true,
+                false,
+            ),
+            Some("off")
+        );
+        assert_eq!(
+            forced_remote_split_debuginfo_mode(
+                Some("unpacked"),
+                "x86_64-unknown-linux-gnu",
+                false,
+                false,
+                false,
+                true,
             ),
             Some("off")
         );
@@ -12328,6 +12393,7 @@ mod tests {
                 Some("packed"),
                 "x86_64-unknown-linux-gnu",
                 false,
+                true,
                 true,
                 true,
             ),
@@ -12340,6 +12406,7 @@ mod tests {
                 false,
                 true,
                 true,
+                false,
             ),
             None
         );
@@ -12350,6 +12417,7 @@ mod tests {
                 false,
                 true,
                 true,
+                false,
             ),
             None
         );
@@ -12360,6 +12428,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
             ),
             None
         );
@@ -12370,6 +12439,7 @@ mod tests {
                 false,
                 true,
                 true,
+                false,
             ),
             Some("packed")
         );
@@ -12379,6 +12449,7 @@ mod tests {
                 "aarch64-apple-darwin",
                 false,
                 true,
+                false,
                 false,
             ),
             None
@@ -22701,6 +22772,7 @@ exit 0
                                 true,
                                 false,
                                 routing.effective_linker_plugin_lto,
+                                false,
                                 linux_target,
                                 linux_target,
                                 "22.1.0",

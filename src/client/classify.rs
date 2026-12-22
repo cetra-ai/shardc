@@ -2634,12 +2634,16 @@ pub fn classify_driver_args_for_host_with_sysroot(
             local_only!("missing bundling static library in target native search dirs");
         };
         let mut strip_indices = linker_only_codegen_indices;
-        let stripped_extra_filename = if crate_name.is_some() {
-            strip_indices.extend_from_slice(&extra_filename_indices);
-            last_extra_filename
-        } else {
-            None
-        };
+        let preserve_extra_filename_for_split_dwarf = effective_target.contains("linux")
+            && debuginfo_enabled
+            && split_debuginfo.as_deref() == Some("unpacked");
+        let stripped_extra_filename =
+            if crate_name.is_some() && !preserve_extra_filename_for_split_dwarf {
+                strip_indices.extend_from_slice(&extra_filename_indices);
+                last_extra_filename
+            } else {
+                None
+            };
         normalized_args = strip_indices_and_remap(
             &normalized_args,
             &strip_indices,
@@ -2705,12 +2709,16 @@ pub fn classify_driver_args_for_host_with_sysroot(
             local_only!("missing bundling static library in target native search dirs");
         };
         let mut strip_indices = linker_only_codegen_indices;
-        let stripped_extra_filename = if crate_name.is_some() {
-            strip_indices.extend_from_slice(&extra_filename_indices);
-            last_extra_filename
-        } else {
-            None
-        };
+        let preserve_extra_filename_for_split_dwarf = effective_target.contains("linux")
+            && debuginfo_enabled
+            && split_debuginfo.as_deref() == Some("unpacked");
+        let stripped_extra_filename =
+            if crate_name.is_some() && !preserve_extra_filename_for_split_dwarf {
+                strip_indices.extend_from_slice(&extra_filename_indices);
+                last_extra_filename
+            } else {
+                None
+            };
         normalized_args = strip_indices_and_remap(
             &normalized_args,
             &strip_indices,
@@ -6041,6 +6049,87 @@ mod tests {
                 );
             }
             other => panic!("expected RemoteLinkable for bin, got {other:?}"),
+        }
+
+        // 5. Linux rlib with debuginfo enabled + split-debuginfo=unpacked preserves `-C extra-filename`
+        //    and sets extra_filename == None, whereas debuginfo=0 or split-debuginfo=off strips it.
+        let unpacked_rlib_args = s(&[
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "debuginfo=2",
+            "-C",
+            "split-debuginfo=unpacked",
+            "-C",
+            "extra-filename=-abc123",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&unpacked_rlib_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteEligible(remote) => {
+                assert_eq!(remote.extra_filename, None);
+                assert!(
+                    remote
+                        .normalized_args
+                        .windows(2)
+                        .any(|w| w == ["-C", "extra-filename=-abc123"]),
+                    "expected Linux unpacked rlib with debuginfo to preserve -C extra-filename: {:?}",
+                    remote.normalized_args
+                );
+            }
+            other => panic!("expected RemoteEligible for unpacked Linux rlib, got {other:?}"),
+        }
+
+        for extra_args in [
+            vec![
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "debuginfo=0",
+                "-C",
+                "split-debuginfo=unpacked",
+                "-C",
+                "extra-filename=-abc123",
+                "src/lib.rs",
+            ],
+            vec![
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "debuginfo=2",
+                "-C",
+                "split-debuginfo=off",
+                "-C",
+                "extra-filename=-abc123",
+                "src/lib.rs",
+            ],
+        ] {
+            let args_vec = s(&extra_args);
+            match classify_rustc_args(&args_vec, cwd, Some(cwd), None, None, &[]) {
+                Classification::RemoteEligible(remote) => {
+                    assert_eq!(remote.extra_filename.as_deref(), Some("-abc123"));
+                    assert!(
+                        !remote
+                            .normalized_args
+                            .iter()
+                            .any(|a| a.contains("extra-filename")),
+                        "expected -C extra-filename stripped for {extra_args:?}: {:?}",
+                        remote.normalized_args
+                    );
+                }
+                other => panic!("expected RemoteEligible for {extra_args:?}, got {other:?}"),
+            }
         }
     }
 
