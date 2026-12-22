@@ -25,6 +25,7 @@ pub const DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES: u64 = 512 * 1024;
 pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 8;
+pub const DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS: u32 = 8;
 pub const DEFAULT_TENANT_POOL: &str = "default";
 pub const DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const SANDBOX_MODE_NONE: &str = "none";
@@ -305,7 +306,7 @@ impl Default for ClientConfig {
             direct_fetch_connect_timeout_ms:
                 crate::direct_fetch::DEFAULT_DIRECT_FETCH_CONNECT_TIMEOUT_MS,
             cache_linked_binaries: true,
-            parallel_frontend_threads: 0,
+            parallel_frontend_threads: DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS,
             wan_rtt_threshold_ms: 10,
             wan_zstd_level: 5,
             cache_c_compiles: true,
@@ -415,6 +416,7 @@ pub struct CoordinatorConfig {
     pub cold_shard_min_workspace_source_bytes: u64,
     pub cold_shard_min_registry_source_bytes: u64,
     pub parallel_frontend_threads: u32,
+    pub disable_parallel_frontend: bool,
     pub max_cached_c_object_bytes: u64,
     pub allow_client_c_cache_writes: bool,
     pub max_cached_build_script_bytes: u64,
@@ -490,6 +492,7 @@ impl Default for CoordinatorConfig {
             cold_shard_min_workspace_source_bytes: DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES,
             cold_shard_min_registry_source_bytes: DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES,
             parallel_frontend_threads: 0,
+            disable_parallel_frontend: false,
             max_cached_c_object_bytes: DEFAULT_MAX_CACHED_C_OBJECT_BYTES,
             allow_client_c_cache_writes: true,
             max_cached_build_script_bytes: DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES,
@@ -891,6 +894,12 @@ impl Config {
         if let Some(val) = env("SHARDC_COORDINATOR_PARALLEL_FRONTEND_THREADS") {
             config.coordinator.parallel_frontend_threads = parse_env_int(
                 "SHARDC_COORDINATOR_PARALLEL_FRONTEND_THREADS",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_DISABLE_PARALLEL_FRONTEND") {
+            config.coordinator.disable_parallel_frontend = parse_env_bool(
+                "SHARDC_COORDINATOR_DISABLE_PARALLEL_FRONTEND",
                 &val,
             )?;
         }
@@ -2604,7 +2613,10 @@ mod tests {
             524_288
         );
         assert_eq!(cfg.coordinator.parallel_frontend_threads, 0);
-        assert_eq!(cfg.client.parallel_frontend_threads, 0);
+        assert_eq!(
+            cfg.client.parallel_frontend_threads,
+            DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS
+        );
         assert_eq!(cfg.client.wan_rtt_threshold_ms, 10);
         assert_eq!(cfg.client.wan_zstd_level, 5);
         assert_eq!(

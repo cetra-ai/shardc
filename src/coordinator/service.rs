@@ -595,6 +595,79 @@ fn verify_and_pin_outputs_or_live(
     Ok((pins, committed_outputs))
 }
 
+/// Verifies provenance, pins in local CAS, and records tenant visibility for a non-S3
+/// `CasBlobDigest` binary delta. Returns `Some((PinGuard, digest))` if verified and pinned;
+/// clears `*binary_delta = None` and returns `None` if verification, pinning, size check, or
+/// visibility persistence fails. Leaves non-`CasBlobDigest` deltas untouched.
+fn verify_and_pin_cas_binary_delta(
+    state: &CoordinatorState,
+    caller_namespace: &str,
+    worker_tids: &[&str],
+    log_context: &str,
+    worker_id: &str,
+    binary_delta: &mut Option<crate::proto::BinaryDeltaDelivery>,
+) -> Option<(PinGuard, String)> {
+    let Some(crate::proto::BinaryDeltaDelivery {
+        delta_size,
+        payload:
+            Some(crate::proto::binary_delta_delivery::Payload::CasBlobDigest(cas_digest)),
+        ..
+    }) = binary_delta.as_ref()
+    else {
+        return None;
+    };
+    let cas_digest = cas_digest.clone();
+    let delta_size = *delta_size;
+
+    if !state.verify_worker_output_provenance(worker_tids, caller_namespace, &cas_digest) {
+        tracing::warn!(
+            context = log_context,
+            worker_id,
+            cas_digest = %cas_digest,
+            delta_size,
+            "dropping CasBlobDigest binary delta without worker output provenance"
+        );
+        *binary_delta = None;
+        return None;
+    }
+
+    let key = CasBlobKey::new(cas_digest.clone(), false);
+    match state.cas.pin_with_size(&key, CAS_PIN_GRACE) {
+        Ok((pin, actual_size)) if actual_size == delta_size => {
+            if let Err(err) = record_visibility_blobs_batch_with_kind_anyhow(
+                state,
+                caller_namespace,
+                &[(cas_digest.clone(), delta_size)],
+                true,
+            ) {
+                tracing::warn!(
+                    context = log_context,
+                    worker_id,
+                    cas_digest = %cas_digest,
+                    error = %err,
+                    "failed recording CAS visibility for binary delta; dropping delta"
+                );
+                *binary_delta = None;
+                None
+            } else {
+                Some((pin, cas_digest))
+            }
+        }
+        pin_res => {
+            tracing::warn!(
+                context = log_context,
+                worker_id,
+                cas_digest = %cas_digest,
+                pin_ok = pin_res.is_ok(),
+                delta_size,
+                "dropping missing or size-mismatched CasBlobDigest binary delta"
+            );
+            *binary_delta = None;
+            None
+        }
+    }
+}
+
 fn spawn_s3_delete_guards(state: &Arc<CoordinatorState>, s3_guards: Vec<S3InflightGuard>) {
     if s3_guards.is_empty() {
         return;
@@ -6934,7 +7007,7 @@ async fn run_bitcode_sharded_attempt(
                         duration_ms,
                         dtlto_fallback: _,
                         dtlto_telemetry: _,
-                        binary_delta,
+                        mut binary_delta,
                     }) => {
                         let ice_under_parallel_frontend =
                             result.exit_code == 101 && shard0_parallel_frontend_threads >= 2;
@@ -7097,6 +7170,15 @@ async fn run_bitcode_sharded_attempt(
                             state.config.max_cached_binary_bytes,
                             &result.outputs,
                         );
+                        // Workers may defer large linked-binary uploads via `UploadBlobLive` when
+                        // `delta_base_digest` was requested, even if `binary_delta` is subsequently
+                        // dropped during validation; `verify_and_pin_outputs_or_live` enforces
+                        // provenance/size and `all_outputs_committed` gates AC writes.
+                        let allow_live = allow_live
+                            || (is_linked_bin
+                                && !req.omit_output_blobs
+                                && (binary_delta.is_some()
+                                    || CasStore::validate_digest(&req.delta_base_digest).is_ok()));
                         let mut worker_tids_owned: Vec<String> = participating_peer_token_ids
                             .lock()
                             .expect("participating_peer_token_ids lock")
@@ -7129,6 +7211,17 @@ async fn run_bitcode_sharded_attempt(
                                 };
                             }
                         };
+                        let all_outputs_committed = {
+                            let committed_digests: HashSet<&str> = committed_outputs
+                                .iter()
+                                .map(|(d, _)| d.as_str())
+                                .collect();
+                            result
+                                .outputs
+                                .iter()
+                                .all(|o| committed_digests.contains(o.digest.as_str()))
+                        };
+                        let should_write_ac = should_write_ac && all_outputs_committed;
                         if let Err(err) = record_visibility_blobs_batch_with_kind_anyhow(
                             state,
                             caller_namespace,
@@ -7193,6 +7286,20 @@ async fn run_bitcode_sharded_attempt(
                         };
                         maybe_record_prewarm_miss(state, is_tenant, req, total_cpu_ms);
 
+                        let shard0_tids: Vec<&str> =
+                            shard0_owner_token.as_deref().into_iter().collect();
+                        let cas_delta_pin_and_digest = verify_and_pin_cas_binary_delta(
+                            state,
+                            caller_namespace,
+                            &shard0_tids,
+                            bitcode_key.unwrap_or("bitcode_sharded"),
+                            &shard0_worker_id,
+                            &mut binary_delta,
+                        );
+                        let _cas_delta_pin = cas_delta_pin_and_digest.as_ref().map(|(p, _)| p);
+                        let cas_delta_digest_opt =
+                            cas_delta_pin_and_digest.as_ref().map(|(_, d)| d.as_str());
+
                         let committed_set: HashSet<&str> = committed_outputs
                             .iter()
                             .map(|(d, _)| d.as_str())
@@ -7201,10 +7308,16 @@ async fn run_bitcode_sharded_attempt(
                             caller_namespace,
                             &req.session_id,
                             max_pin_bytes,
-                            committed_outputs.iter().map(|(d, _)| d.as_str()),
+                            committed_outputs
+                                .iter()
+                                .map(|(d, _)| d.as_str())
+                                .chain(cas_delta_digest_opt),
                         );
-                        let committed_skip: Vec<String> =
+                        let mut committed_skip: Vec<String> =
                             committed_outputs.iter().map(|(d, _)| d.clone()).collect();
+                        if let Some(d) = cas_delta_digest_opt {
+                            committed_skip.push(d.to_string());
+                        }
                         post_record_visibility_quota_check(state, caller_namespace, committed_skip)
                             .await;
 
@@ -7962,11 +8075,53 @@ async fn drive_rust_singleflight_follower(
                             }
                             return RustFollowerOutcome::Fallback;
                         }
+                        let mut follower_delta =
+                            filter_binary_delta_for_subscriber(req, comp.binary_delta.as_ref());
+                        let follower_cas_delta_pin: Option<(PinGuard, String)> =
+                            if let Some(crate::proto::BinaryDeltaDelivery {
+                                delta_size,
+                                payload:
+                                    Some(
+                                        crate::proto::binary_delta_delivery::Payload::CasBlobDigest(
+                                            ref cas_digest,
+                                        ),
+                                    ),
+                                ..
+                            }) = follower_delta
+                            {
+                                let key = CasBlobKey::new(cas_digest.clone(), false);
+                                match state.cas.pin_with_size(&key, CAS_PIN_GRACE) {
+                                    Ok((pin, actual_size))
+                                        if actual_size == delta_size
+                                            && is_digest_visible_to(
+                                                state,
+                                                caller_namespace,
+                                                cas_digest,
+                                            ) =>
+                                    {
+                                        Some((pin, cas_digest.clone()))
+                                    }
+                                    _ => {
+                                        follower_delta = None;
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                        let _follower_cas_delta_pin_guard =
+                            follower_cas_delta_pin.as_ref().map(|(p, _)| p);
+                        let follower_cas_delta_digest =
+                            follower_cas_delta_pin.as_ref().map(|(_, d)| d.as_str());
                         state.pin_digests_for_session_in(
                             caller_namespace,
                             &req.session_id,
                             max_pin_bytes,
-                            comp.result.outputs.iter().map(|o| o.digest.as_str()),
+                            comp.result
+                                .outputs
+                                .iter()
+                                .map(|o| o.digest.as_str())
+                                .chain(follower_cas_delta_digest),
                         );
                         let cas = Arc::clone(&state.cas);
                         let hot_cache = Arc::clone(&state.hot_cache);
@@ -7990,8 +8145,6 @@ async fn drive_rust_singleflight_follower(
                         state
                             .usage
                             .record_ac_hit(caller_namespace, caller_namespace == PUBLIC_NAMESPACE);
-                        let follower_delta =
-                            filter_binary_delta_for_subscriber(req, comp.binary_delta.as_ref());
                         let _ = send_completed_event(
                             tx,
                             comp.result,
@@ -9209,7 +9362,7 @@ async fn run_execute_dispatch_body(
                     duration_ms,
                     dtlto_fallback,
                     dtlto_telemetry,
-                    binary_delta,
+                    mut binary_delta,
                 }) => {
                     if result.exit_code == 0 {
                         let is_linked_bin = request_is_linked_binary(&req);
@@ -9305,6 +9458,15 @@ async fn run_execute_dispatch_body(
                             state.config.max_cached_binary_bytes,
                             &result.outputs,
                         );
+                        // Workers may defer large linked-binary uploads via `UploadBlobLive` when
+                        // `delta_base_digest` was requested, even if `binary_delta` is subsequently
+                        // dropped during validation; `verify_and_pin_outputs_or_live` enforces
+                        // provenance/size and `all_outputs_committed` gates AC writes.
+                        let allow_live = allow_live
+                            || (is_linked_bin
+                                && !req.omit_output_blobs
+                                && (binary_delta.is_some()
+                                    || CasStore::validate_digest(&req.delta_base_digest).is_ok()));
                         let should_write_ac = should_write_ac && !dtlto_fallback;
                         let worker_tids: Vec<&str> =
                             worker_owner_token.as_deref().into_iter().collect();
@@ -9317,6 +9479,16 @@ async fn run_execute_dispatch_body(
                             is_linked_bin,
                         ) {
                             Ok((_output_pins, committed_outputs)) => {
+                                let all_outputs_committed = {
+                                    let committed_digests: HashSet<&str> = committed_outputs
+                                        .iter()
+                                        .map(|(d, _)| d.as_str())
+                                        .collect();
+                                    result.outputs.iter().all(|o| {
+                                        committed_digests.contains(o.digest.as_str())
+                                    })
+                                };
+                                let should_write_ac = should_write_ac && all_outputs_committed;
                                 if let Err(err) = record_visibility_blobs_batch_with_kind_anyhow(
                                     &state,
                                     &caller_namespace,
@@ -9408,6 +9580,21 @@ async fn run_execute_dispatch_body(
                                 } else {
                                     None
                                 };
+                                // Verify provenance, pin in CAS, and record tenant visibility for
+                                // non-S3 `CasBlobDigest` binary deltas only after output provenance
+                                // passes; hold the pin guard until `send_completed_event` returns.
+                                let cas_delta_pin_and_digest = verify_and_pin_cas_binary_delta(
+                                    &state,
+                                    &caller_namespace,
+                                    &worker_tids,
+                                    &action_key,
+                                    &worker_id,
+                                    &mut binary_delta,
+                                );
+                                let _cas_delta_pin = cas_delta_pin_and_digest.as_ref().map(|(p, _)| p);
+                                let cas_delta_digest_opt =
+                                    cas_delta_pin_and_digest.as_ref().map(|(_, d)| d.as_str());
+
                                 let committed_set: HashSet<&str> = committed_outputs
                                     .iter()
                                     .map(|(d, _)| d.as_str())
@@ -9416,12 +9603,18 @@ async fn run_execute_dispatch_body(
                                     &caller_namespace,
                                     &req.session_id,
                                     max_pin_bytes,
-                                    committed_outputs.iter().map(|(d, _)| d.as_str()),
+                                    committed_outputs
+                                        .iter()
+                                        .map(|(d, _)| d.as_str())
+                                        .chain(cas_delta_digest_opt),
                                 );
-                                let committed_skip: Vec<String> = committed_outputs
+                                let mut committed_skip: Vec<String> = committed_outputs
                                     .iter()
                                     .map(|(d, _)| d.clone())
                                     .collect();
+                                if let Some(d) = cas_delta_digest_opt {
+                                    committed_skip.push(d.to_string());
+                                }
                                 post_record_visibility_quota_check(
                                     &state,
                                     &caller_namespace,

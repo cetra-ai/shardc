@@ -29,7 +29,22 @@ pub const MAX_BSD_LONG_NAME_BYTES: usize = 4_096;
 pub const DEFAULT_MAX_DTLTO_STAGED_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
 pub const GIANT_BITCODE_SPLIT_THRESHOLD_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
 pub const GIANT_BITCODE_SPLIT_WAYS: usize = 8;
-const GIANT_BITCODE_SPLIT_TIMEOUT_SECS: u64 = 60;
+pub const MEGA_BITCODE_SPLIT_THRESHOLD_BYTES: u64 = 384 * 1024 * 1024; // 384 MiB
+pub const MEGA_BITCODE_SPLIT_WAYS: usize = 16;
+const GIANT_BITCODE_SPLIT_TIMEOUT_SECS: u64 = 240;
+const MAX_CONCURRENT_GIANT_SPLITS: usize = 4;
+pub const INTERNAL_UNIQUIFY_BC_SUBCOMMAND: &str = "__internal-uniquify-bc";
+
+/// Selects the `llvm-split` partition count for an eligible giant bitcode member:
+/// `16` slices for monoliths `>= 384 MiB` (e.g. `databend_common_functions` 587 MiB cgu.00),
+/// `8` slices for `128..384 MiB`.
+pub(crate) fn giant_bitcode_split_ways(member_bytes: u64) -> usize {
+    if member_bytes >= MEGA_BITCODE_SPLIT_THRESHOLD_BYTES {
+        MEGA_BITCODE_SPLIT_WAYS
+    } else {
+        GIANT_BITCODE_SPLIT_WAYS
+    }
+}
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
@@ -1095,19 +1110,29 @@ pub fn unpack_rlibs_for_dtlto(
 pub struct RlibUnpackCacheKey {
     pub rlib_digest: String,
     pub extract_embedded_llvmbc: bool,
-    /// `0` = unsplit (legacy `_e{0|1}` leaf); `> 0` = split using LLVM `<major>` (`_e{0|1}_s{major}` leaf).
+    /// `0` = unsplit (legacy `_e{0|1}` leaf); `> 0` = split using LLVM `<major>`
+    /// (`_e{0|1}_s{major}_u{0|1}` leaf).
     pub split_llvm_major: u32,
+    /// When `split_llvm_major > 0`, distinguishes `libLLVM` uniquified splits (`_u1`) from
+    /// `--preserve-locals` fallback splits (`_u0`). Always `false` when `split_llvm_major == 0`.
+    pub split_uniquified: bool,
 }
 
 impl RlibUnpackCacheKey {
     /// Returns safe directory name `{rlib_digest}_e{0|1}` (when `split_llvm_major == 0`)
-    /// or `{rlib_digest}_e{0|1}_s{major}` (when `split_llvm_major > 0`).
+    /// or `{rlib_digest}_e{0|1}_s{major}_u{0|1}` (when `split_llvm_major > 0`).
     pub fn dir_name(&self) -> String {
         let emb = u8::from(self.extract_embedded_llvmbc);
         if self.split_llvm_major == 0 {
             format!("{}_e{}", self.rlib_digest, emb)
         } else {
-            format!("{}_e{}_s{}", self.rlib_digest, emb, self.split_llvm_major)
+            format!(
+                "{}_e{}_s{}_u{}",
+                self.rlib_digest,
+                emb,
+                self.split_llvm_major,
+                u8::from(self.split_uniquified)
+            )
         }
     }
 }
@@ -1127,10 +1152,17 @@ pub enum CachedRlibMember {
     },
 }
 
+pub const CACHED_RLIB_MANIFEST_VERSION_UNSPLIT: u32 = 1;
+pub const CACHED_RLIB_MANIFEST_VERSION_SPLIT: u32 = 2;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CachedRlibManifest {
-    pub version: u32, // must be 1
+    /// `1` for unsplit entries (`split_llvm_major == 0`), `2` for split entries
+    /// (uniquified + adaptive 8/16-way split schema, invalidating legacy v1 split entries).
+    pub version: u32,
     pub pure_native: bool,
+    #[serde(default)]
+    pub split_uniquified: bool,
     pub members: Vec<CachedRlibMember>,
 }
 
@@ -1214,12 +1246,76 @@ struct PersistedRlibStatCache {
 }
 
 #[derive(Debug)]
+pub(crate) struct OptPermitPool {
+    state: Mutex<usize>,
+    cvar: std::sync::Condvar,
+}
+
+impl OptPermitPool {
+    fn new(limit: usize) -> Self {
+        Self {
+            state: Mutex::new(limit.max(1)),
+            cvar: std::sync::Condvar::new(),
+        }
+    }
+
+    fn acquire(
+        self: &Arc<Self>,
+        cancel: &AtomicBool,
+        local_abort: &AtomicBool,
+        deadline: Instant,
+    ) -> Option<OptPermitGuard> {
+        if cancel.load(Ordering::Acquire)
+            || local_abort.load(Ordering::Acquire)
+            || Instant::now() >= deadline
+        {
+            return None;
+        }
+        let mut avail = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while *avail == 0 {
+            let now = Instant::now();
+            if cancel.load(Ordering::Acquire)
+                || local_abort.load(Ordering::Acquire)
+                || now >= deadline
+            {
+                return None;
+            }
+            let wait_for = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(50));
+            let (guard, _) = self
+                .cvar
+                .wait_timeout(avail, wait_for)
+                .unwrap_or_else(|e| e.into_inner());
+            avail = guard;
+        }
+        *avail -= 1;
+        Some(OptPermitGuard {
+            pool: Arc::clone(self),
+        })
+    }
+}
+
+struct OptPermitGuard {
+    pool: Arc<OptPermitPool>,
+}
+
+impl Drop for OptPermitGuard {
+    fn drop(&mut self) {
+        let mut avail = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        *avail += 1;
+        self.pool.cvar.notify_one();
+    }
+}
+
+#[derive(Debug)]
 pub struct RlibUnpackCache {
     inner: Mutex<RlibUnpackCacheIndex>,
     root_dir: PathBuf, // <cas_dir>/rlib_unpack
     tmp_dir: PathBuf,  // <cas_dir>/rlib_unpack_tmp
     max_bytes: u64,
     pin_grace: Duration,
+    opt_pool: Arc<OptPermitPool>,
     /// Memoizes `(dev, ino, ctime, mtime, len) -> blake3_digest`
     /// for immutable host-mounted .rlib files not directly listed in `input_manifest`
     /// (e.g. Rust toolchain sysroot `libstd-*.rlib` / `libcore-*.rlib` or TreeBundle `.rlib`s).
@@ -1357,7 +1453,267 @@ fn wait_split_child(
     }
 }
 
+/// Hidden internal subprocess entrypoint:
+/// `shardc __internal-uniquify-bc <in_bc> <out_bc> <suffix> <libllvm_path>`
+///
+/// Loads the matching `libLLVM` shared library via `dlopen` in an isolated short-lived process,
+/// suffixes all defined `internal` (`8`) and `private` (`9`) functions, globals, aliases, and
+/// ifuncs (skipping `llvm.*` intrinsic globals) with `.shardc_s.<suffix>` (or
+/// `.shardc_anon_<n>.<suffix>` for unnamed locals), and writes the resulting bitcode to `out_bc`.
+/// Fails open (non-zero exit) if the module contains non-empty module-level inline assembly or
+/// on any LLVM error.
+pub fn run_internal_uniquify_bc_cli(raw_args: &[std::ffi::OsString]) -> anyhow::Result<i32> {
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    if raw_args.len() != 6 {
+        anyhow::bail!(
+            "usage: {} {} <in_bc> <out_bc> <suffix> <libllvm_path>",
+            raw_args
+                .first()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default(),
+            INTERNAL_UNIQUIFY_BC_SUBCOMMAND
+        );
+    }
+    let in_bc = &raw_args[2];
+    let out_bc = &raw_args[3];
+    let suffix = raw_args[4].as_bytes();
+    let libllvm_path = &raw_args[5];
+    anyhow::ensure!(
+        !suffix.is_empty() && !suffix.contains(&0),
+        "invalid uniquify suffix"
+    );
+
+    let c_in = CString::new(in_bc.as_bytes())
+        .map_err(|_| anyhow::anyhow!("in_bc path contains interior NUL"))?;
+    let c_out = CString::new(out_bc.as_bytes())
+        .map_err(|_| anyhow::anyhow!("out_bc path contains interior NUL"))?;
+    let c_lib = CString::new(libllvm_path.as_bytes())
+        .map_err(|_| anyhow::anyhow!("libllvm path contains interior NUL"))?;
+
+    struct DlGuard(*mut c_void);
+    impl Drop for DlGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    libc::dlclose(self.0);
+                }
+            }
+        }
+    }
+
+    let handle = unsafe { libc::dlopen(c_lib.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if handle.is_null() {
+        let err_msg = unsafe {
+            let p = libc::dlerror();
+            if p.is_null() {
+                "unknown dlopen error".to_string()
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        };
+        anyhow::bail!("dlopen({}) failed: {err_msg}", libllvm_path.to_string_lossy());
+    }
+    let _dl = DlGuard(handle);
+
+    unsafe fn load_sym<T>(handle: *mut c_void, name: &'static [u8]) -> anyhow::Result<T> {
+        let sym = unsafe { libc::dlsym(handle, name.as_ptr() as *const c_char) };
+        if sym.is_null() {
+            let s = CStr::from_bytes_with_nul(name)
+                .map(|c| c.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            anyhow::bail!("missing required LLVM-C symbol {s}");
+        }
+        Ok(unsafe { std::mem::transmute_copy(&sym) })
+    }
+
+    unsafe fn load_opt_sym<T>(handle: *mut c_void, name: &'static [u8]) -> Option<T> {
+        let sym = unsafe { libc::dlsym(handle, name.as_ptr() as *const c_char) };
+        if sym.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute_copy(&sym) })
+        }
+    }
+
+    type FnCtxCreate = unsafe extern "C" fn() -> *mut c_void;
+    type FnCtxDispose = unsafe extern "C" fn(*mut c_void);
+    type FnCreateMemBuf =
+        unsafe extern "C" fn(*const c_char, *mut *mut c_void, *mut *mut c_char) -> c_int;
+    type FnDisposeMsg = unsafe extern "C" fn(*mut c_char);
+    type FnDisposeMemBuf = unsafe extern "C" fn(*mut c_void);
+    type FnParseBc = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> c_int;
+    type FnDisposeMod = unsafe extern "C" fn(*mut c_void);
+    type FnWriteBc = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
+    type FnGetInlineAsm = unsafe extern "C" fn(*mut c_void, *mut usize) -> *const c_char;
+    type FnIterGv = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type FnIsDecl = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type FnGetLinkage = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type FnGetName2 = unsafe extern "C" fn(*mut c_void, *mut usize) -> *const c_char;
+    type FnSetName2 = unsafe extern "C" fn(*mut c_void, *const c_char, usize);
+
+    let llvm_context_create: FnCtxCreate = unsafe { load_sym(handle, b"LLVMContextCreate\0")? };
+    let llvm_context_dispose: FnCtxDispose = unsafe { load_sym(handle, b"LLVMContextDispose\0")? };
+    let llvm_create_mem_buf: FnCreateMemBuf =
+        unsafe { load_sym(handle, b"LLVMCreateMemoryBufferWithContentsOfFile\0")? };
+    let llvm_dispose_message: FnDisposeMsg = unsafe { load_sym(handle, b"LLVMDisposeMessage\0")? };
+    let llvm_dispose_mem_buf: FnDisposeMemBuf =
+        unsafe { load_sym(handle, b"LLVMDisposeMemoryBuffer\0")? };
+    let llvm_parse_bc: FnParseBc =
+        unsafe { load_sym(handle, b"LLVMParseBitcodeInContext2\0")? };
+    let llvm_dispose_mod: FnDisposeMod = unsafe { load_sym(handle, b"LLVMDisposeModule\0")? };
+    let llvm_write_bc: FnWriteBc = unsafe { load_sym(handle, b"LLVMWriteBitcodeToFile\0")? };
+    let llvm_get_inline_asm: FnGetInlineAsm =
+        unsafe { load_sym(handle, b"LLVMGetModuleInlineAsm\0")? };
+    let llvm_first_fn: FnIterGv = unsafe { load_sym(handle, b"LLVMGetFirstFunction\0")? };
+    let llvm_next_fn: FnIterGv = unsafe { load_sym(handle, b"LLVMGetNextFunction\0")? };
+    let llvm_first_global: FnIterGv = unsafe { load_sym(handle, b"LLVMGetFirstGlobal\0")? };
+    let llvm_next_global: FnIterGv = unsafe { load_sym(handle, b"LLVMGetNextGlobal\0")? };
+    let llvm_first_alias: FnIterGv = unsafe { load_sym(handle, b"LLVMGetFirstGlobalAlias\0")? };
+    let llvm_next_alias: FnIterGv = unsafe { load_sym(handle, b"LLVMGetNextGlobalAlias\0")? };
+    let llvm_first_ifunc: Option<FnIterGv> =
+        unsafe { load_opt_sym(handle, b"LLVMGetFirstGlobalIFunc\0") };
+    let llvm_next_ifunc: Option<FnIterGv> =
+        unsafe { load_opt_sym(handle, b"LLVMGetNextGlobalIFunc\0") };
+    let llvm_is_decl: FnIsDecl = unsafe { load_sym(handle, b"LLVMIsDeclaration\0")? };
+    let llvm_get_linkage: FnGetLinkage = unsafe { load_sym(handle, b"LLVMGetLinkage\0")? };
+    let llvm_get_name2: FnGetName2 = unsafe { load_sym(handle, b"LLVMGetValueName2\0")? };
+    let llvm_set_name2: FnSetName2 = unsafe { load_sym(handle, b"LLVMSetValueName2\0")? };
+
+    struct CtxGuard {
+        ptr: *mut c_void,
+        dispose: FnCtxDispose,
+    }
+    impl Drop for CtxGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe { (self.dispose)(self.ptr) };
+            }
+        }
+    }
+    struct ModGuard {
+        ptr: *mut c_void,
+        dispose: FnDisposeMod,
+    }
+    impl Drop for ModGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe { (self.dispose)(self.ptr) };
+            }
+        }
+    }
+
+    let ctx = unsafe { llvm_context_create() };
+    anyhow::ensure!(!ctx.is_null(), "LLVMContextCreate returned null");
+    let _ctx_guard = CtxGuard {
+        ptr: ctx,
+        dispose: llvm_context_dispose,
+    };
+
+    let mut mem_buf: *mut c_void = std::ptr::null_mut();
+    let mut err_ptr: *mut c_char = std::ptr::null_mut();
+    let read_rc = unsafe { llvm_create_mem_buf(c_in.as_ptr(), &mut mem_buf, &mut err_ptr) };
+    if read_rc != 0 || mem_buf.is_null() {
+        let msg = if err_ptr.is_null() {
+            "unknown error".to_string()
+        } else {
+            let s = unsafe { CStr::from_ptr(err_ptr) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { llvm_dispose_message(err_ptr) };
+            s
+        };
+        anyhow::bail!("LLVMCreateMemoryBufferWithContentsOfFile failed: {msg}");
+    }
+
+    let mut module: *mut c_void = std::ptr::null_mut();
+    let parse_rc = unsafe { llvm_parse_bc(ctx, mem_buf, &mut module) };
+    unsafe { llvm_dispose_mem_buf(mem_buf) };
+    anyhow::ensure!(
+        parse_rc == 0 && !module.is_null(),
+        "LLVMParseBitcodeInContext2 failed"
+    );
+    let _mod_guard = ModGuard {
+        ptr: module,
+        dispose: llvm_dispose_mod,
+    };
+
+    let mut asm_len: usize = 0;
+    let asm_ptr = unsafe { llvm_get_inline_asm(module, &mut asm_len) };
+    if !asm_ptr.is_null() && asm_len > 0 {
+        let asm_bytes = unsafe { std::slice::from_raw_parts(asm_ptr as *const u8, asm_len) };
+        if asm_bytes.iter().any(|b| !b.is_ascii_whitespace()) {
+            anyhow::bail!("module has non-empty inline assembly; skipping split");
+        }
+    }
+
+    // LLVM-C `LLVMLinkage`: `LLVMInternalLinkage = 8`, `LLVMPrivateLinkage = 9`.
+    const LLVM_INTERNAL_LINKAGE: c_int = 8;
+    const LLVM_PRIVATE_LINKAGE: c_int = 9;
+
+    let mut anon_idx: usize = 0;
+    let mut new_name_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut rename_list = |first_fn: FnIterGv, next_fn: FnIterGv| {
+        let mut gv = unsafe { first_fn(module) };
+        while !gv.is_null() {
+            let next = unsafe { next_fn(gv) };
+            let is_decl = unsafe { llvm_is_decl(gv) } != 0;
+            if !is_decl {
+                let linkage = unsafe { llvm_get_linkage(gv) };
+                if linkage == LLVM_INTERNAL_LINKAGE || linkage == LLVM_PRIVATE_LINKAGE {
+                    let mut nlen: usize = 0;
+                    let nptr = unsafe { llvm_get_name2(gv, &mut nlen) };
+                    let name: &[u8] = if nptr.is_null() || nlen == 0 {
+                        &[]
+                    } else {
+                        unsafe { std::slice::from_raw_parts(nptr as *const u8, nlen) }
+                    };
+                    if !name.starts_with(b"llvm.") {
+                        new_name_buf.clear();
+                        if name.is_empty() {
+                            use std::io::Write as _;
+                            let _ = write!(new_name_buf, "__shardc_anon_{anon_idx}.");
+                            new_name_buf.extend_from_slice(suffix);
+                            anon_idx += 1;
+                        } else if let Some(rest) = name.strip_prefix(b".L") {
+                            new_name_buf.extend_from_slice(b"shardc_p_");
+                            new_name_buf.extend_from_slice(rest);
+                            new_name_buf.extend_from_slice(b".shardc_s.");
+                            new_name_buf.extend_from_slice(suffix);
+                        } else {
+                            new_name_buf.extend_from_slice(name);
+                            new_name_buf.extend_from_slice(b".shardc_s.");
+                            new_name_buf.extend_from_slice(suffix);
+                        }
+                        unsafe {
+                            llvm_set_name2(
+                                gv,
+                                new_name_buf.as_ptr() as *const c_char,
+                                new_name_buf.len(),
+                            );
+                        }
+                    }
+                }
+            }
+            gv = next;
+        }
+    };
+
+    rename_list(llvm_first_fn, llvm_next_fn);
+    rename_list(llvm_first_global, llvm_next_global);
+    rename_list(llvm_first_alias, llvm_next_alias);
+    if let (Some(f), Some(n)) = (llvm_first_ifunc, llvm_next_ifunc) {
+        rename_list(f, n);
+    }
+
+    let write_rc = unsafe { llvm_write_bc(module, c_out.as_ptr()) };
+    anyhow::ensure!(write_rc == 0, "LLVMWriteBitcodeToFile failed");
+    Ok(0)
+}
+
 fn cleanup_raw_splits(temp_dir: &Path, member_idx: usize, split_ways: usize) {
+    let _ = fs::remove_file(temp_dir.join(format!("split_uniq_{member_idx}.bc")));
     for p in 0..split_ways {
         let _ = fs::remove_file(temp_dir.join(format!("split_raw_{member_idx}_{p}")));
     }
@@ -1371,7 +1727,11 @@ fn cleanup_split_artifacts(temp_dir: &Path, member_idx: usize, split_ways: usize
 }
 
 /// Fail-open splits `bc_path` into `split_ways` ThinLTO bitcode files (`m{member_idx}_p0.bc ..`)
-/// inside `temp_dir` using `llvm-split -j={split_ways}` followed by parallel `opt --thinlto-bc -passes=""`.
+/// inside `temp_dir`. When `tools.libllvm_path` is present, runs an isolated
+/// `shardc __internal-uniquify-bc` subprocess first to suffix `internal`/`private` definitions
+/// with `unique_suffix` so `llvm-split -j={split_ways}` produces balanced slices without
+/// cross-module duplicate-symbol collisions; otherwise passes `--preserve-locals` to `llvm-split`.
+/// Followed by parallel `opt --thinlto-bc -passes=""`.
 /// Returns `Ok(None)` immediately if `split_ways < 2`.
 /// Honors `cancel` and bounded timeout (`GIANT_BITCODE_SPLIT_TIMEOUT_SECS`).
 /// Uses `Stdio::null()` for stdin/stdout/stderr and reaps children with `kill() + wait()` on cancel/timeout.
@@ -1379,14 +1739,17 @@ fn cleanup_split_artifacts(temp_dir: &Path, member_idx: usize, split_ways: usize
 /// raw split files), or `Ok(None)` on any tool failure/timeout (cleaning up all partial split files
 /// and leaving `bc_path` intact so the caller keeps the unsplit member!).
 /// Returns `Err(UnpackRlibsError::Fallback("DTLTO input staging cancelled"))` ONLY if `cancel` fired
-/// (after cleaning up partial `split_raw_*` and `m{member_idx}_p*.bc` files).
+/// (after cleaning up partial `split_uniq_*`, `split_raw_*`, and `m{member_idx}_p*.bc` files).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_split_giant_bitcode_member(
     bc_path: &Path,
     temp_dir: &Path,
     member_idx: usize,
+    unique_suffix: &str,
     tools: &crate::worker::clang::LlvmSplitTools,
     split_ways: usize,
     remaining_budget_bytes: u64,
+    opt_pool: &Arc<OptPermitPool>,
     cancel: &AtomicBool,
 ) -> Result<Option<Vec<CachedRlibMember>>, UnpackRlibsError> {
     if split_ways < 2 {
@@ -1399,12 +1762,109 @@ pub(crate) fn try_split_giant_bitcode_member(
     }
 
     let deadline = Instant::now() + Duration::from_secs(GIANT_BITCODE_SPLIT_TIMEOUT_SECS);
+    let uniq_bc = temp_dir.join(format!("split_uniq_{member_idx}.bc"));
+    let (split_input_path, use_preserve_locals) = if let Some(ref libllvm_path) = tools.libllvm_path
+    {
+        let self_exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    bc_path = %bc_path.display(),
+                    error = %e,
+                    "failed locating current_exe for bitcode uniquify; failing open"
+                );
+                cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+                return Ok(None);
+            }
+        };
+        let mut uniq_child = match std::process::Command::new(&self_exe)
+            .arg(INTERNAL_UNIQUIFY_BC_SUBCOMMAND)
+            .arg(bc_path)
+            .arg(&uniq_bc)
+            .arg(unique_suffix)
+            .arg(libllvm_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(
+                    bc_path = %bc_path.display(),
+                    error = %e,
+                    "failed spawning __internal-uniquify-bc; failing open"
+                );
+                cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+                return Ok(None);
+            }
+        };
+        match wait_split_child(&mut uniq_child, cancel, None, deadline) {
+            SplitChildWaitOutcome::Exited(status) if status.success() => {
+                if !fs::symlink_metadata(&uniq_bc)
+                    .is_ok_and(|m| m.file_type().is_file() && m.len() > 0)
+                {
+                    tracing::warn!(
+                        bc_path = %bc_path.display(),
+                        "__internal-uniquify-bc produced missing or empty output; failing open"
+                    );
+                    cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+                    return Ok(None);
+                }
+                (uniq_bc.as_path(), false)
+            }
+            SplitChildWaitOutcome::Cancelled => {
+                cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+                return Err(UnpackRlibsError::Fallback(
+                    "DTLTO input staging cancelled".to_string(),
+                ));
+            }
+            SplitChildWaitOutcome::Exited(status) => {
+                tracing::warn!(
+                    bc_path = %bc_path.display(),
+                    exit_status = ?status.code(),
+                    "__internal-uniquify-bc failed on giant bitcode member; failing open"
+                );
+                cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+                return Ok(None);
+            }
+            SplitChildWaitOutcome::TimedOut => {
+                tracing::warn!(
+                    bc_path = %bc_path.display(),
+                    timeout_secs = GIANT_BITCODE_SPLIT_TIMEOUT_SECS,
+                    "__internal-uniquify-bc timed out on giant bitcode member; failing open"
+                );
+                cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+                return Ok(None);
+            }
+            SplitChildWaitOutcome::Aborted => {
+                cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+                return Ok(None);
+            }
+            SplitChildWaitOutcome::Error(e) => {
+                tracing::warn!(
+                    bc_path = %bc_path.display(),
+                    error = %e,
+                    "failed waiting on __internal-uniquify-bc; failing open"
+                );
+                cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+                return Ok(None);
+            }
+        }
+    } else {
+        (bc_path, true)
+    };
+
     let raw_prefix = temp_dir.join(format!("split_raw_{member_idx}_"));
-    let mut split_child = match std::process::Command::new(&tools.llvm_split_bin)
+    let mut split_cmd = std::process::Command::new(&tools.llvm_split_bin);
+    if use_preserve_locals {
+        split_cmd.arg("--preserve-locals");
+    }
+    let mut split_child = match split_cmd
         .arg(format!("-j={split_ways}"))
         .arg("-o")
         .arg(&raw_prefix)
-        .arg(bc_path)
+        .arg(split_input_path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1423,7 +1883,9 @@ pub(crate) fn try_split_giant_bitcode_member(
         }
     };
 
-    match wait_split_child(&mut split_child, cancel, None, deadline) {
+    let split_wait = wait_split_child(&mut split_child, cancel, None, deadline);
+    let _ = fs::remove_file(&uniq_bc);
+    match split_wait {
         SplitChildWaitOutcome::Exited(status) if status.success() => {}
         SplitChildWaitOutcome::Cancelled => {
             cleanup_split_artifacts(temp_dir, member_idx, split_ways);
@@ -1489,6 +1951,15 @@ pub(crate) fn try_split_giant_bitcode_member(
             let slot = &slots[p];
             let local_abort = &local_abort;
             s.spawn(move || {
+                if cancel.load(Ordering::Acquire) || local_abort.load(Ordering::Acquire) {
+                    return;
+                }
+                let Some(_opt_permit) = opt_pool.acquire(cancel, local_abort, deadline) else {
+                    if !cancel.load(Ordering::Acquire) {
+                        local_abort.store(true, Ordering::Release);
+                    }
+                    return;
+                };
                 if cancel.load(Ordering::Acquire) || local_abort.load(Ordering::Acquire) {
                     return;
                 }
@@ -1719,7 +2190,8 @@ impl RlibUnpackCache {
                 let _ = fs::remove_dir_all(entry.path());
                 continue;
             };
-            let Some((_manifest, size_bytes)) = Self::load_and_validate_manifest(entry.path())
+            let Some((_manifest, size_bytes)) =
+                Self::load_and_validate_manifest(entry.path(), key.split_llvm_major > 0)
             else {
                 make_dirs_writable(entry.path());
                 let _ = fs::remove_dir_all(entry.path());
@@ -1775,12 +2247,17 @@ impl RlibUnpackCache {
             }
         }
 
+        let opt_limit = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(4, 16);
         Ok(Arc::new(Self {
             inner: Mutex::new(index),
             root_dir,
             tmp_dir,
             max_bytes,
             pin_grace,
+            opt_pool: Arc::new(OptPermitPool::new(opt_limit)),
             host_file_digests: Mutex::new(loaded_host_digests),
             host_file_digests_dirty: AtomicBool::new(false),
             stat_cache_path,
@@ -1808,12 +2285,19 @@ impl RlibUnpackCache {
         if components.next().is_some() {
             return None;
         }
-        let (digest, extract_embedded_llvmbc, split_llvm_major) =
+        let (digest, extract_embedded_llvmbc, split_llvm_major, split_uniquified) =
             if let Some(d) = leaf.strip_suffix("_e0") {
-                (d, false, 0)
+                (d, false, 0, false)
             } else if let Some(d) = leaf.strip_suffix("_e1") {
-                (d, true, 0)
-            } else if let Some((prefix, major_str)) = leaf.rsplit_once("_s") {
+                (d, true, 0, false)
+            } else if let Some((rest, uniq_flag)) = leaf
+                .strip_suffix("_u0")
+                .map(|r| (r, false))
+                .or_else(|| leaf.strip_suffix("_u1").map(|r| (r, true)))
+            {
+                let Some((prefix, major_str)) = rest.rsplit_once("_s") else {
+                    return None;
+                };
                 let (d, extract_emb) = if let Some(d) = prefix.strip_suffix("_e0") {
                     (d, false)
                 } else if let Some(d) = prefix.strip_suffix("_e1") {
@@ -1827,7 +2311,7 @@ impl RlibUnpackCache {
                 {
                     return None;
                 }
-                (d, extract_emb, major)
+                (d, extract_emb, major, uniq_flag)
             } else {
                 return None;
             };
@@ -1839,10 +2323,14 @@ impl RlibUnpackCache {
             rlib_digest: digest.to_string(),
             extract_embedded_llvmbc,
             split_llvm_major,
+            split_uniquified,
         })
     }
 
-    fn load_and_validate_manifest(entry_dir: &Path) -> Option<(CachedRlibManifest, u64)> {
+    fn load_and_validate_manifest(
+        entry_dir: &Path,
+        is_split_entry: bool,
+    ) -> Option<(CachedRlibManifest, u64)> {
         let dir_meta = fs::symlink_metadata(entry_dir).ok()?;
         if !dir_meta.file_type().is_dir() {
             return None;
@@ -1854,7 +2342,12 @@ impl RlibUnpackCache {
         }
         let manifest_bytes = fs::read(&manifest_path).ok()?;
         let manifest: CachedRlibManifest = serde_json::from_slice(&manifest_bytes).ok()?;
-        if manifest.version != 1 {
+        let expected_version = if is_split_entry {
+            CACHED_RLIB_MANIFEST_VERSION_SPLIT
+        } else {
+            CACHED_RLIB_MANIFEST_VERSION_UNSPLIT
+        };
+        if manifest.version != expected_version {
             return None;
         }
         if manifest.pure_native && !manifest.members.is_empty() {
@@ -2116,7 +2609,9 @@ impl RlibUnpackCache {
                 .lock()
                 .expect("rlib unpack cache mutex poisoned");
             if inner.entries.contains_key(key) {
-                if let Some((manifest, _)) = Self::load_and_validate_manifest(&final_dir) {
+                if let Some((manifest, _)) =
+                    Self::load_and_validate_manifest(&final_dir, key.split_llvm_major > 0)
+                {
                     let now = Instant::now();
                     let seq = inner.alloc_seq();
                     if let Some(entry) = inner.entries.get_mut(key) {
@@ -2246,15 +2741,29 @@ impl RlibUnpackCache {
             Some(cancel),
         )?;
 
+        let manifest_version = if key.split_llvm_major > 0 {
+            CACHED_RLIB_MANIFEST_VERSION_SPLIT
+        } else {
+            CACHED_RLIB_MANIFEST_VERSION_UNSPLIT
+        };
         let mut extracted_bytes: u64 = 0;
         let manifest = if bitcode_members == 0 {
             CachedRlibManifest {
-                version: 1,
+                version: manifest_version,
                 pure_native: true,
+                split_uniquified: key.split_uniquified,
                 members: Vec::new(),
             }
         } else {
-            let mut members = Vec::with_capacity(cached_members.len());
+            struct ExtractedEntry {
+                member_idx: usize,
+                dst: PathBuf,
+                member: CachedRlibMember,
+                written_bytes: u64,
+                eligible_for_split: bool,
+            }
+            let mut entries: Vec<ExtractedEntry> = Vec::with_capacity(cached_members.len());
+            let mut raw_extracted_bytes: u64 = 0;
             for (cur_member_idx, (kind, payload_offset, payload_len)) in
                 cached_members.into_iter().enumerate()
             {
@@ -2280,7 +2789,7 @@ impl RlibUnpackCache {
                     src_offset,
                     src_len,
                     &temp_dir,
-                    extracted_bytes,
+                    raw_extracted_bytes,
                     max_rlib_extract_bytes,
                     Some(cancel),
                 )?;
@@ -2295,19 +2804,101 @@ impl RlibUnpackCache {
                     ))
                 })?;
                 file_guard.disarm();
-                if is_bitcode
-                    && written_bytes >= split_threshold_bytes
-                    && let Some(tools) = split_tools
-                    && let Some(split_members) = try_split_giant_bitcode_member(
-                        &dst,
-                        &temp_dir,
-                        cur_member_idx,
-                        tools,
-                        GIANT_BITCODE_SPLIT_WAYS,
-                        max_rlib_extract_bytes.saturating_sub(extracted_bytes),
-                        cancel,
-                    )?
-                {
+                raw_extracted_bytes =
+                    raw_extracted_bytes.checked_add(written_bytes).ok_or_else(|| {
+                        UnpackRlibsError::Fallback("rlib unpack byte overflow".to_string())
+                    })?;
+                let eligible_for_split =
+                    is_bitcode && written_bytes >= split_threshold_bytes && split_tools.is_some();
+                let member = if is_bitcode {
+                    CachedRlibMember::Bitcode {
+                        file_name,
+                        digest,
+                        size_bytes: written_bytes,
+                    }
+                } else {
+                    CachedRlibMember::Native {
+                        file_name,
+                        digest,
+                        size_bytes: written_bytes,
+                    }
+                };
+                entries.push(ExtractedEntry {
+                    member_idx: cur_member_idx,
+                    dst,
+                    member,
+                    written_bytes,
+                    eligible_for_split,
+                });
+            }
+
+            let giant_indices: Vec<usize> = entries
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, e)| e.eligible_for_split.then_some(pos))
+                .collect();
+
+            let mut split_results: Vec<Option<Vec<CachedRlibMember>>> = vec![None; entries.len()];
+            if let Some(tools) = split_tools
+                && !giant_indices.is_empty()
+            {
+                let digest_prefix = &key.rlib_digest[..key.rlib_digest.len().min(16)];
+                // Reserve room for all non-split members plus other unsplit giant members, and
+                // grant each giant member its fair share of any extra headroom (always at least
+                // its own written_bytes + headroom / giant_count).
+                let extra_headroom = max_rlib_extract_bytes.saturating_sub(raw_extracted_bytes);
+                let per_giant_extra = extra_headroom / (giant_indices.len() as u64);
+                let next_job = AtomicUsize::new(0);
+                let worker_count = giant_indices.len().min(MAX_CONCURRENT_GIANT_SPLITS);
+                let results_slots: Vec<Mutex<Option<Result<Option<Vec<CachedRlibMember>>, UnpackRlibsError>>>> =
+                    (0..giant_indices.len()).map(|_| Mutex::new(None)).collect();
+
+                std::thread::scope(|s| {
+                    for _ in 0..worker_count {
+                        let next_job = &next_job;
+                        let giant_indices = &giant_indices;
+                        let entries = &entries;
+                        let results_slots = &results_slots;
+                        let temp_dir = &temp_dir;
+                        s.spawn(move || {
+                            loop {
+                                let slot_idx = next_job.fetch_add(1, Ordering::Relaxed);
+                                if slot_idx >= giant_indices.len() {
+                                    break;
+                                }
+                                let entry = &entries[giant_indices[slot_idx]];
+                                let budget = entry.written_bytes.saturating_add(per_giant_extra);
+                                let unique_suffix =
+                                    format!("{digest_prefix}_{}", entry.member_idx);
+                                let res = try_split_giant_bitcode_member(
+                                    &entry.dst,
+                                    temp_dir,
+                                    entry.member_idx,
+                                    &unique_suffix,
+                                    tools,
+                                    giant_bitcode_split_ways(entry.written_bytes),
+                                    budget,
+                                    &self.opt_pool,
+                                    cancel,
+                                );
+                                *results_slots[slot_idx]
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = Some(res);
+                            }
+                        });
+                    }
+                });
+
+                for (slot_idx, slot) in results_slots.into_iter().enumerate() {
+                    if let Some(res) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        split_results[giant_indices[slot_idx]] = res?;
+                    }
+                }
+            }
+
+            let mut members = Vec::with_capacity(entries.len());
+            for (entry, maybe_split) in entries.into_iter().zip(split_results.into_iter()) {
+                if let Some(split_members) = maybe_split {
                     let split_total: u64 = split_members
                         .iter()
                         .try_fold(0u64, |acc, m| match m {
@@ -2326,27 +2917,17 @@ impl RlibUnpackCache {
                     })?;
                     members.extend(split_members);
                 } else {
-                    extracted_bytes = extracted_bytes.checked_add(written_bytes).ok_or_else(|| {
-                        UnpackRlibsError::Fallback("rlib unpack byte overflow".to_string())
-                    })?;
-                    members.push(if is_bitcode {
-                        CachedRlibMember::Bitcode {
-                            file_name,
-                            digest,
-                            size_bytes: written_bytes,
-                        }
-                    } else {
-                        CachedRlibMember::Native {
-                            file_name,
-                            digest,
-                            size_bytes: written_bytes,
-                        }
-                    });
+                    extracted_bytes =
+                        extracted_bytes.checked_add(entry.written_bytes).ok_or_else(|| {
+                            UnpackRlibsError::Fallback("rlib unpack byte overflow".to_string())
+                        })?;
+                    members.push(entry.member);
                 }
             }
             CachedRlibManifest {
-                version: 1,
+                version: manifest_version,
                 pure_native: false,
+                split_uniquified: key.split_uniquified,
                 members,
             }
         };
@@ -2402,7 +2983,8 @@ impl RlibUnpackCache {
                 .lock()
                 .expect("rlib unpack cache mutex poisoned");
             if inner.entries.contains_key(key) {
-                if let Some((existing_manifest, _)) = Self::load_and_validate_manifest(&final_dir)
+                if let Some((existing_manifest, _)) =
+                    Self::load_and_validate_manifest(&final_dir, key.split_llvm_major > 0)
                 {
                     let now = Instant::now();
                     let seq = inner.alloc_seq();
@@ -2507,7 +3089,7 @@ impl RlibUnpackCache {
 }
 
 #[derive(Debug)]
-enum ResolvedSandboxFile {
+pub(crate) enum ResolvedSandboxFile {
     ReadOnly {
         host_path: PathBuf,
         canonical_manifest_key: Option<String>,
@@ -2569,7 +3151,7 @@ fn confine_readonly_subroot(
     })
 }
 
-fn resolve_sandbox_arg_to_host_file(
+pub(crate) fn resolve_sandbox_arg_to_host_file(
     raw_arg: &str,
     sandbox_cwd: &str,
     roots: &HostStagePathRoots,
@@ -2904,6 +3486,8 @@ pub fn stage_dtlto_inputs_with_cache(
                         rlib_digest,
                         extract_embedded_llvmbc,
                         split_llvm_major: split_tools.map_or(0, |t| t.llvm_major),
+                        split_uniquified: split_tools
+                            .is_some_and(|t| t.llvm_major > 0 && t.libllvm_path.is_some()),
                     };
                     let (entry_dir, manifest, pin, cache_hit) = cache
                         .get_or_unpack_and_pin_with_split(
@@ -3096,6 +3680,7 @@ fn resolve_single_local_rlib(
         rlib_digest,
         extract_embedded_llvmbc: false,
         split_llvm_major: split_tools.map_or(0, |t| t.llvm_major),
+        split_uniquified: split_tools.is_some_and(|t| t.llvm_major > 0 && t.libllvm_path.is_some()),
     };
     let (entry_dir, manifest, pin, cache_hit) = cache.get_or_unpack_and_pin_with_split(
         abs_path,
@@ -3926,6 +4511,7 @@ mod tests {
                 rlib_digest: mixed_digest.clone(),
                 extract_embedded_llvmbc: false,
                 split_llvm_major: 0,
+                split_uniquified: false,
             })
             .unwrap();
         let cache_bc_meta = fs::metadata(mixed_cache_dir.join("m0.bc")).unwrap();
@@ -4015,6 +4601,7 @@ mod tests {
                     rlib_digest: emb_digest.clone(),
                     extract_embedded_llvmbc: false,
                     split_llvm_major: 0,
+                    split_uniquified: false,
                 })
                 .unwrap()
                 .exists()
@@ -4025,6 +4612,7 @@ mod tests {
                     rlib_digest: emb_digest,
                     extract_embedded_llvmbc: true,
                     split_llvm_major: 0,
+                    split_uniquified: false,
                 })
                 .unwrap()
                 .exists()
@@ -4097,6 +4685,7 @@ mod tests {
                     rlib_digest: digest,
                     extract_embedded_llvmbc: false,
                     split_llvm_major: 0,
+                    split_uniquified: false,
                 },
             )
         };
@@ -4151,6 +4740,7 @@ mod tests {
             rlib_digest: "a".repeat(64),
             extract_embedded_llvmbc: false,
             split_llvm_major: 0,
+            split_uniquified: false,
         };
         let corrupt_dir = cache.entry_dir_path(&corrupt_key).unwrap();
         fs::create_dir_all(&corrupt_dir).unwrap();
@@ -4495,6 +5085,7 @@ mod tests {
                 rlib_digest: mixed_digest,
                 extract_embedded_llvmbc: false,
                 split_llvm_major: 0,
+                split_uniquified: false,
             })
             .unwrap();
         let cache_meta = fs::metadata(cache_dir.join("m0.bc")).unwrap();
@@ -4724,6 +5315,7 @@ mod tests {
                     rlib_digest: digest.clone(),
                     extract_embedded_llvmbc: false,
                     split_llvm_major: 0,
+                    split_uniquified: false,
                 },
                 format!("{digest}_e0"),
             ),
@@ -4732,6 +5324,7 @@ mod tests {
                     rlib_digest: digest.clone(),
                     extract_embedded_llvmbc: true,
                     split_llvm_major: 0,
+                    split_uniquified: false,
                 },
                 format!("{digest}_e1"),
             ),
@@ -4740,16 +5333,18 @@ mod tests {
                     rlib_digest: digest.clone(),
                     extract_embedded_llvmbc: false,
                     split_llvm_major: 23,
+                    split_uniquified: false,
                 },
-                format!("{digest}_e0_s23"),
+                format!("{digest}_e0_s23_u0"),
             ),
             (
                 RlibUnpackCacheKey {
                     rlib_digest: digest.clone(),
                     extract_embedded_llvmbc: true,
                     split_llvm_major: 23,
+                    split_uniquified: true,
                 },
-                format!("{digest}_e1_s23"),
+                format!("{digest}_e1_s23_u1"),
             ),
         ];
 
@@ -4891,11 +5486,13 @@ cat "$in" > "$out"
             rlib_digest: rlib_digest.clone(),
             extract_embedded_llvmbc: false,
             split_llvm_major: 23,
+            split_uniquified: false,
         };
         let tools_ok = crate::worker::clang::LlvmSplitTools {
             llvm_major: 23,
             llvm_split_bin: fake_split.clone(),
             opt_bin: fake_opt_ok,
+            libllvm_path: None,
         };
 
         // (a) Successful 8-way split removes unsplit m0.bc and split_raw_*, persists manifest.json.
@@ -4934,6 +5531,23 @@ cat "$in" > "$out"
         drop(pin);
         drop(cache_ok);
 
+        // Reopen validates persisted split manifest cleanly.
+        assert_eq!(
+            giant_bitcode_split_ways(GIANT_BITCODE_SPLIT_THRESHOLD_BYTES),
+            GIANT_BITCODE_SPLIT_WAYS
+        );
+        assert_eq!(
+            giant_bitcode_split_ways(MEGA_BITCODE_SPLIT_THRESHOLD_BYTES - 1),
+            GIANT_BITCODE_SPLIT_WAYS
+        );
+        assert_eq!(
+            giant_bitcode_split_ways(MEGA_BITCODE_SPLIT_THRESHOLD_BYTES),
+            MEGA_BITCODE_SPLIT_WAYS
+        );
+        assert_eq!(
+            giant_bitcode_split_ways(587 * 1024 * 1024),
+            MEGA_BITCODE_SPLIT_WAYS
+        );
         // Cache reopen loads and validates the _e0_s23 manifest cleanly.
         let reopened = RlibUnpackCache::open(&cas_ok, 64 * 1024 * 1024).unwrap();
         let (reopened_dir, reopened_manifest, reopened_pin) = reopened
@@ -4951,6 +5565,7 @@ cat "$in" > "$out"
             llvm_major: 23,
             llvm_split_bin: fake_split,
             opt_bin: fake_opt_fail,
+            libllvm_path: None,
         };
         let (fail_dir, fail_manifest, fail_pin, fail_hit) = cache_fail
             .get_or_unpack_and_pin_inner(

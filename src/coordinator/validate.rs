@@ -337,6 +337,36 @@ pub fn validate_execute_request_args_and_env_with_inline_limits(
                     .to_string(),
             );
         }
+    } else if thinlto_mode == ThinLtoMode::ScopedRlibDtlto {
+        if driver_kind != DriverKind::Rustc {
+            return Err(
+                "THIN_LTO_MODE_SCOPED_RLIB_DTLTO is only allowed for DRIVER_KIND_RUSTC"
+                    .to_string(),
+            );
+        }
+        if link_mode != LinkMode::ClientVirtualSysroot {
+            return Err(
+                "THIN_LTO_MODE_SCOPED_RLIB_DTLTO requires LINK_MODE_CLIENT_VIRTUAL_SYSROOT"
+                    .to_string(),
+            );
+        }
+        if !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&req.target_triple.as_str()) {
+            return Err(format!(
+                "THIN_LTO_MODE_SCOPED_RLIB_DTLTO is only supported for Linux DTLTO targets, got {:?}",
+                req.target_triple
+            ));
+        }
+        if crate::action_key::request_is_proc_macro(req) {
+            return Err(
+                "THIN_LTO_MODE_SCOPED_RLIB_DTLTO is not allowed for proc-macro crates".to_string(),
+            );
+        }
+        if crate::action_key::args_have_linker_plugin_lto(&req.normalized_args) {
+            return Err(
+                "THIN_LTO_MODE_SCOPED_RLIB_DTLTO requires -C linker-plugin-lto to be stripped from final link args"
+                    .to_string(),
+            );
+        }
     }
 
     validate_clippy_conf_manifest(&req.input_manifest, driver_kind)?;
@@ -5431,6 +5461,36 @@ mod tests {
             LinkMode::WorkerNativeLibc,
         );
         assert!(validate_execute_request_args_and_env(&native_req).is_err());
+
+        // ScopedRlibDtlto: accepts stripped -C embed-bitcode=no bin on ClientVirtualSysroot,
+        // rejects proc-macro or -C linker-plugin-lto still present.
+        let mut scoped_ok = make_dtlto_req(
+            &[
+                "--crate-name",
+                "app",
+                "--crate-type",
+                "bin",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-C",
+                "embed-bitcode=no",
+                "/__shardc__/src/main.rs",
+            ],
+            LinkMode::ClientVirtualSysroot,
+        );
+        scoped_ok.thinlto_mode = ThinLtoMode::ScopedRlibDtlto as i32;
+        assert!(validate_execute_request_args_and_env(&scoped_ok).is_ok());
+
+        let mut scoped_lplto = scoped_ok.clone();
+        scoped_lplto.normalized_args.extend([
+            "-C".to_string(),
+            "linker-plugin-lto".to_string(),
+        ]);
+        assert!(validate_execute_request_args_and_env(&scoped_lplto).is_err());
+
+        let mut scoped_pm = scoped_ok.clone();
+        scoped_pm.normalized_args[3] = "proc-macro".to_string();
+        assert!(validate_execute_request_args_and_env(&scoped_pm).is_err());
 
         // Reject unsupported target triple.
         for bad_target in ["aarch64-apple-darwin", "x86_64-unknown-linux-musl"] {

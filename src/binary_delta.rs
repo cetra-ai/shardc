@@ -1,13 +1,14 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use zstd::zstd_safe::{CCtx, CParameter, DCtx, DParameter, compress_bound, get_error_name};
 
 pub const DELTA_MAGIC: &[u8; 8] = b"SHDCBD01";
+pub const DELTA_MAGIC_V2: &[u8; 8] = b"SHDCBD02";
 pub const DELTA_HEADER_BYTES: usize = 8 + 32 + 32 + 8 + 8 + 4 + 4 + 1 + 3 + 4; // 104 bytes (3 reserved zero bytes for alignment)
 pub const STRIPE_ENTRY_BYTES: usize = 8; // compressed_len: u32 + raw_len: u32
 
@@ -27,9 +28,120 @@ pub const MAX_DELTA_STRIPES: u32 = 4_096;
 pub const MAX_DELTA_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 pub const DEFAULT_COMPRESSION_LEVEL: i32 = 1;
 pub const DEFAULT_MAX_ENCODE_THREADS: usize = 16;
-pub const DEFAULT_MAX_DECODE_THREADS: usize = 8;
+pub const DEFAULT_MAX_DECODE_THREADS: usize = 16;
 
-const VERIFY_HASH_CHUNK_BYTES: usize = 256 * 1024;
+const VERIFY_HASH_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const IDENTICAL_CHECK_CHUNK_BYTES: usize = 512 * 1024;
+const IDENTICAL_COPY_HASH_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const PARALLEL_FILE_HASH_SUBTREE_BYTES: u64 = 16 * 1024 * 1024;
+const PARALLEL_FILE_HASH_CHUNK_BYTES: usize = 512 * 1024;
+
+fn merge_blake3_subtree_cvs_non_root(cvs: &[[u8; 32]]) -> [u8; 32] {
+    if cvs.len() == 1 {
+        return cvs[0];
+    }
+    let left_len = 1usize << (usize::BITS - 1 - (cvs.len() - 1).leading_zeros());
+    let left = merge_blake3_subtree_cvs_non_root(&cvs[..left_len]);
+    let right = merge_blake3_subtree_cvs_non_root(&cvs[left_len..]);
+    blake3::hazmat::merge_subtrees_non_root(&left, &right, blake3::hazmat::Mode::Hash)
+}
+
+/// Reduces `>= 2` BLAKE3 subtree chaining values (each covering an equal power-of-two
+/// byte range `S = 2^k * 1024`, with the final subtree permitted to be shorter `1..=S`)
+/// into the exact cryptographic BLAKE3 root hash.
+pub(crate) fn merge_blake3_subtree_cvs_root(cvs: &[[u8; 32]]) -> blake3::Hash {
+    assert!(cvs.len() >= 2, "merge_blake3_subtree_cvs_root requires >= 2 subtrees");
+    let left_len = 1usize << (usize::BITS - 1 - (cvs.len() - 1).leading_zeros());
+    let left = merge_blake3_subtree_cvs_non_root(&cvs[..left_len]);
+    let right = merge_blake3_subtree_cvs_non_root(&cvs[left_len..]);
+    blake3::hazmat::merge_subtrees_root(&left, &right, blake3::hazmat::Mode::Hash)
+}
+
+/// Computes the exact BLAKE3 hash of an immutable regular file of length `total_len`
+/// using parallel `pread` across `16 MiB` power-of-two subtrees (no `mmap`, fd-confined,
+/// L3-cache-friendly `512 KiB` read buffers).
+pub(crate) fn hash_file_parallel_pread(
+    file: &File,
+    total_len: u64,
+    max_threads: usize,
+) -> io::Result<blake3::Hash> {
+    if total_len == 0 {
+        return Ok(blake3::Hasher::new().finalize());
+    }
+    let subtree_size = PARALLEL_FILE_HASH_SUBTREE_BYTES;
+    let subtree_count = total_len.div_ceil(subtree_size) as usize;
+    if subtree_count <= 1 || max_threads <= 1 {
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = vec![0u8; PARALLEL_FILE_HASH_CHUNK_BYTES];
+        let mut offset = 0u64;
+        while offset < total_len {
+            let to_read = (total_len - offset).min(buf.len() as u64) as usize;
+            crate::platform::file_read_exact_at(file, &mut buf[..to_read], offset)?;
+            hasher.update(&buf[..to_read]);
+            offset += to_read as u64;
+        }
+        return Ok(hasher.finalize());
+    }
+
+    let available = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let worker_count = max_threads.min(available).min(subtree_count).max(1);
+    let next_idx = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
+    let cvs: Vec<Mutex<[u8; 32]>> = (0..subtree_count).map(|_| Mutex::new([0u8; 32])).collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                use blake3::hazmat::HasherExt as _;
+                let mut buf = vec![0u8; PARALLEL_FILE_HASH_CHUNK_BYTES];
+                loop {
+                    if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= subtree_count {
+                        break;
+                    }
+                    let start = (idx as u64) * subtree_size;
+                    let end = (start + subtree_size).min(total_len);
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.set_input_offset(start);
+                    let mut pos = start;
+                    while pos < end {
+                        let to_read = (end - pos).min(buf.len() as u64) as usize;
+                        if let Err(e) =
+                            crate::platform::file_read_exact_at(file, &mut buf[..to_read], pos)
+                        {
+                            let mut guard = first_err.lock().unwrap_or_else(|p| p.into_inner());
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            failed.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        hasher.update(&buf[..to_read]);
+                        pos += to_read as u64;
+                    }
+                    let cv = hasher.finalize_non_root();
+                    *cvs[idx].lock().unwrap_or_else(|p| p.into_inner()) = cv;
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
+
+    let collected: Vec<[u8; 32]> = cvs
+        .into_iter()
+        .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+        .collect();
+    Ok(merge_blake3_subtree_cvs_root(&collected))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeltaHeader {
@@ -77,12 +189,34 @@ impl Default for DeltaEncodeOptions {
 #[derive(Debug, Clone)]
 pub struct DeltaDecodeOptions {
     pub max_threads: usize,
+    /// Optional path to a disposable `EmitFile` base binary on the same filesystem as
+    /// `output_target_path`. When set on Linux and `FICLONE` is unavailable (e.g., ext4),
+    /// `decode_delta_from_file` may atomically rename this file to `output_target_path` and
+    /// patch only the changed stripes in place after verifying the full BLAKE3 target digest in
+    /// a read-only Phase A pass. Never set for immutable `LocalCas` bases.
+    pub in_place_base_path: Option<PathBuf>,
+    /// Optional single Cargo-uplifted hardlink peer (`target/<profile>/<bin>`) that shares the
+    /// exact same `(dev, ino)` as `in_place_base_path` (`nlink == 2`). Kept untouched throughout
+    /// Phase A and unlinked immediately before Phase B (only after BLAKE3 verification and
+    /// verifying `nlink` drops to `1`). Ignored if `nlink > 2` or inode does not match.
+    pub in_place_cargo_peer_path: Option<PathBuf>,
+    /// Minimum target size in bytes before attempting atomic in-place patching (defaults to
+    /// 64 MiB; exposed for unit testing).
+    pub in_place_min_bytes: u64,
+    /// Optional cooperative cancellation flag (e.g., flipped when the client UDS disconnects).
+    /// Checked during Phase A and immediately before unlinking any Cargo peer or starting Phase B
+    /// so cancelled builds restore the untouched base cleanly.
+    pub cancel: Option<std::sync::Arc<AtomicBool>>,
 }
 
 impl Default for DeltaDecodeOptions {
     fn default() -> Self {
         Self {
             max_threads: DEFAULT_MAX_DECODE_THREADS,
+            in_place_base_path: None,
+            in_place_cargo_peer_path: None,
+            in_place_min_bytes: 64 * 1024 * 1024,
+            cancel: None,
         }
     }
 }
@@ -180,10 +314,14 @@ pub fn format_hex_digest(bytes: &[u8; 32]) -> String {
     out
 }
 
-/// Serializes a `DeltaHeader` into its fixed 104-byte little-endian wire representation.
+/// Serializes a `DeltaHeader` into its fixed 104-byte little-endian wire representation (v1 magic).
 pub fn encode_header(header: &DeltaHeader) -> [u8; DELTA_HEADER_BYTES] {
+    encode_header_with_magic(header, DELTA_MAGIC)
+}
+
+fn encode_header_with_magic(header: &DeltaHeader, magic: &[u8; 8]) -> [u8; DELTA_HEADER_BYTES] {
     let mut buf = [0u8; DELTA_HEADER_BYTES];
-    buf[0..8].copy_from_slice(DELTA_MAGIC);
+    buf[0..8].copy_from_slice(magic);
     buf[8..40].copy_from_slice(&header.base_digest);
     buf[40..72].copy_from_slice(&header.target_digest);
     buf[72..80].copy_from_slice(&header.base_size.to_le_bytes());
@@ -196,19 +334,22 @@ pub fn encode_header(header: &DeltaHeader) -> [u8; DELTA_HEADER_BYTES] {
     buf
 }
 
-/// Parses and validates a `DeltaHeader` from a byte slice of at least `DELTA_HEADER_BYTES`.
-pub fn decode_header(bytes: &[u8]) -> Result<DeltaHeader, DeltaError> {
+fn decode_header_with_version(bytes: &[u8]) -> Result<(DeltaHeader, bool), DeltaError> {
     if bytes.len() < DELTA_HEADER_BYTES {
         return Err(DeltaError::InvalidHeader(format!(
             "header too short: {} bytes (expected at least {DELTA_HEADER_BYTES})",
             bytes.len()
         )));
     }
-    if &bytes[0..8] != DELTA_MAGIC {
+    let allow_identical_stripes = if &bytes[0..8] == DELTA_MAGIC {
+        false
+    } else if &bytes[0..8] == DELTA_MAGIC_V2 {
+        true
+    } else {
         return Err(DeltaError::InvalidHeader(
-            "magic mismatch (expected SHDCBD01)".to_string(),
+            "magic mismatch (expected SHDCBD01 or SHDCBD02)".to_string(),
         ));
-    }
+    };
     if bytes[97..100] != [0, 0, 0] {
         return Err(DeltaError::InvalidHeader(
             "non-zero reserved header bytes".to_string(),
@@ -231,7 +372,12 @@ pub fn decode_header(bytes: &[u8]) -> Result<DeltaHeader, DeltaError> {
         stripe_count: u32::from_le_bytes(bytes[100..104].try_into().expect("4 bytes")),
     };
     validate_header(&header)?;
-    Ok(header)
+    Ok((header, allow_identical_stripes))
+}
+
+/// Parses and validates a `DeltaHeader` from a byte slice of at least `DELTA_HEADER_BYTES`.
+pub fn decode_header(bytes: &[u8]) -> Result<DeltaHeader, DeltaError> {
+    decode_header_with_version(bytes).map(|(h, _)| h)
 }
 
 /// Validates all size, stripe, overlap, and window bounds of a `DeltaHeader`.
@@ -479,10 +625,11 @@ pub fn encode_delta_to_file(
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
             scope.spawn(|| {
+                let mut cmp_target_buf = vec![0u8; IDENTICAL_CHECK_CHUNK_BYTES];
+                let mut cmp_base_buf = vec![0u8; IDENTICAL_CHECK_CHUNK_BYTES];
                 let mut target_buf = Vec::<u8>::new();
                 let mut ref_buf = Vec::<u8>::new();
-                let mut comp_scratch =
-                    Vec::<u8>::with_capacity(compress_bound(options.stripe_size as usize));
+                let mut comp_scratch = Vec::<u8>::new();
 
                 loop {
                     if aborted.load(Ordering::Relaxed) {
@@ -495,15 +642,58 @@ pub fn encode_delta_to_file(
 
                     let target_start = u64::from(idx) * u64::from(options.stripe_size);
                     let raw_len = expected_raw_len_for_stripe(idx, options.stripe_size, target_size);
-                    let (ref_start, ref_end) = stripe_reference_window(
-                        idx,
-                        options.stripe_size,
-                        options.overlap_bytes,
-                        base_size,
-                    );
-                    let ref_len = (ref_end - ref_start) as usize;
+                    let raw_len_usize = raw_len as usize;
 
-                    target_buf.resize(raw_len as usize, 0);
+                    // Fast L3-cache-friendly identical-stripe check: stream-compare in 512 KiB
+                    // chunks before allocating any 64 MiB stripe/reference buffers. On in-place
+                    // edits where ~98% of stripes are unchanged, this avoids ~1.5 GiB of heap
+                    // zeroing + page faults across worker threads.
+                    let exact_fits_in_base = target_start
+                        .checked_add(u64::from(raw_len))
+                        .is_some_and(|end| end <= base_size);
+                    if exact_fits_in_base {
+                        let mut identical = true;
+                        let mut checked = 0usize;
+                        while checked < raw_len_usize {
+                            let step = (raw_len_usize - checked).min(IDENTICAL_CHECK_CHUNK_BYTES);
+                            let off = target_start + checked as u64;
+                            if let Err(e) = crate::platform::file_read_exact_at(
+                                &target_file,
+                                &mut cmp_target_buf[..step],
+                                off,
+                            ) {
+                                record_first_err(&first_err, DeltaError::Io(e));
+                                aborted.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            if let Err(e) = crate::platform::file_read_exact_at(
+                                &base_file,
+                                &mut cmp_base_buf[..step],
+                                off,
+                            ) {
+                                record_first_err(&first_err, DeltaError::Io(e));
+                                aborted.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            if cmp_target_buf[..step] != cmp_base_buf[..step] {
+                                identical = false;
+                                break;
+                            }
+                            checked += step;
+                        }
+                        if aborted.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if identical {
+                            let mut slot = stripes[idx as usize]
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            *slot = Some((Box::new([]), raw_len));
+                            continue;
+                        }
+                    }
+
+                    target_buf.resize(raw_len_usize, 0);
                     if let Err(e) =
                         crate::platform::file_read_exact_at(&target_file, &mut target_buf, target_start)
                     {
@@ -511,6 +701,14 @@ pub fn encode_delta_to_file(
                         aborted.store(true, Ordering::Relaxed);
                         break;
                     }
+
+                    let (ref_start, ref_end) = stripe_reference_window(
+                        idx,
+                        options.stripe_size,
+                        options.overlap_bytes,
+                        base_size,
+                    );
+                    let ref_len = (ref_end - ref_start) as usize;
 
                     ref_buf.resize(ref_len, 0);
                     if ref_len > 0
@@ -523,8 +721,7 @@ pub fn encode_delta_to_file(
                     }
 
                     let comp_len_res: Result<(), DeltaError> = (|| {
-                        // Fresh CCtx per iteration: `CCtx<'a>` borrows `&ref_buf` until drop, so it
-                        // must be dropped before `ref_buf.resize(...)` on the next stripe.
+                        // Fresh CCtx per changed stripe: `CCtx<'a>` borrows `&ref_buf` until drop.
                         let mut cctx = CCtx::create();
                         cctx.set_parameter(CParameter::CompressionLevel(options.compression_level))
                             .map_err(|code| zstd_err(idx, code))?;
@@ -577,6 +774,7 @@ pub fn encode_delta_to_file(
     }
 
     let mut owned_stripes = Vec::with_capacity(stripe_count as usize);
+    let mut has_identical_stripe = false;
     for (idx, mutex_slot) in stripes.into_iter().enumerate() {
         let entry = mutex_slot
             .into_inner()
@@ -585,13 +783,21 @@ pub fn encode_delta_to_file(
                 stripe_index: idx as u32,
                 message: "missing encoded stripe output".to_string(),
             })?;
+        if entry.0.is_empty() {
+            has_identical_stripe = true;
+        }
         owned_stripes.push(entry);
     }
 
     let out_file = File::create(output_delta_path)?;
     let mut writer = HashingWriter::new(BufWriter::new(out_file));
 
-    writer.write_all(&encode_header(&header))?;
+    let magic = if has_identical_stripe {
+        DELTA_MAGIC_V2
+    } else {
+        DELTA_MAGIC
+    };
+    writer.write_all(&encode_header_with_magic(&header, magic))?;
     for (idx, (comp_bytes, raw_len)) in owned_stripes.iter().enumerate() {
         let comp_len = u32::try_from(comp_bytes.len()).map_err(|_| DeltaError::Codec {
             stripe_index: idx as u32,
@@ -696,7 +902,7 @@ pub fn decode_delta_from_file(
         (DeltaSource::File(_), None) => unreachable!(),
     }
 
-    let header = decode_header(&header_buf)?;
+    let (header, allow_identical_stripes) = decode_header_with_version(&header_buf)?;
 
     if header.base_digest != expected_base_digest {
         return Err(DeltaError::BaseDigestMismatch {
@@ -761,9 +967,20 @@ pub fn decode_delta_from_file(
             )));
         }
         if compressed_len == 0 {
-            return Err(DeltaError::InvalidHeader(format!(
-                "stripe {i} has zero compressed_len"
-            )));
+            if !allow_identical_stripes {
+                return Err(DeltaError::InvalidHeader(format!(
+                    "stripe {i} has zero compressed_len"
+                )));
+            }
+            if cur_target_offset
+                .checked_add(u64::from(raw_len))
+                .is_none_or(|end| end > header.base_size)
+            {
+                return Err(DeltaError::InvalidHeader(format!(
+                    "identical stripe {i} exceeds base_size {}",
+                    header.base_size
+                )));
+            }
         }
 
         let next_delta_offset = cur_delta_offset
@@ -811,13 +1028,142 @@ pub fn decode_delta_from_file(
         )));
     }
 
-    let mut out_file = OpenOptions::new()
+    // Avoid passing O_TRUNC on newly created staging files: on Linux ext4 (`auto_da_alloc`),
+    // opening an existing file with O_TRUNC causes `close()` to synchronously flush gigabytes
+    // of dirty pages. Prefer `create_new(true)`; if already present, open without O_TRUNC and
+    // shrink via `f.set_len(0)` on the opened fd only when non-empty.
+    let mut out_file = match OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
-        .truncate(true)
-        .open(output_target_path)?;
-    out_file.set_len(header.target_size)?;
+        .create_new(true)
+        .open(output_target_path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(output_target_path)?;
+            if f.metadata()?.len() > 0 {
+                f.set_len(0)?;
+            }
+            f
+        }
+        Err(e) => return Err(DeltaError::Io(e)),
+    };
+
+    let identical_stripes = stripe_plans.iter().filter(|p| p.compressed_len == 0).count();
+    let zstd_stripes = stripe_plans.len() - identical_stripes;
+    // Power-of-two stripe sizes >= 1024 align every stripe boundary to a BLAKE3 Merkle subtree,
+    // allowing all decode workers to compute per-stripe chaining values in a single L3-warm pass
+    // instead of re-reading the entire multi-gigabyte output file afterwards.
+    let can_inline_blake3 = header.stripe_size.is_power_of_two()
+        && (header.stripe_size as usize) >= blake3::CHUNK_LEN;
+
+    // On CoW filesystems (Btrfs/XFS), FICLONE clones the entire base file in ~0.1ms with zero
+    // data writes; only changed stripes are written afterwards. Returns false in ~1us on ext4.
+    #[cfg(target_os = "linux")]
+    let ficloned = if identical_stripes > 0
+        && header.target_size == header.base_size
+        && header.target_size >= 64 * 1024 * 1024
+    {
+        try_ficlone(base_file, &out_file)
+    } else {
+        false
+    };
+    #[cfg(not(target_os = "linux"))]
+    let ficloned = false;
+
+    // On non-CoW filesystems (e.g., Linux ext4) when most stripes are identical and only a small
+    // number of stripes changed (bounded <= 256 MiB in RAM), atomically rename a verified
+    // disposable base binary (`nlink == 1`, or `nlink == 2` with a verified Cargo uplifted peer)
+    // into `output_target_path`, run a strictly read-only Phase A pass that verifies the exact
+    // full BLAKE3 target digest BEFORE writing a single byte, and then `pwrite` only the changed
+    // stripes in Phase B (eliminating multi-GiB copies).
+    #[cfg(target_os = "linux")]
+    let (in_place_patched, in_place_meta): (bool, Option<InPlaceAcquiredMeta>) = {
+        const MAX_IN_PLACE_ZSTD_STRIPES: usize = 4;
+        const MAX_IN_PLACE_BUFFER_BYTES: u64 = 256 * 1024 * 1024;
+        let zstd_raw_bytes: u64 = stripe_plans
+            .iter()
+            .filter(|p| p.compressed_len > 0)
+            .map(|p| u64::from(p.raw_len))
+            .sum();
+        if !ficloned
+            && can_inline_blake3
+            && identical_stripes > 0
+            && identical_stripes.saturating_mul(2) >= stripe_plans.len()
+            && zstd_stripes <= MAX_IN_PLACE_ZSTD_STRIPES
+            && zstd_raw_bytes <= MAX_IN_PLACE_BUFFER_BYTES
+            && header.target_size >= options.in_place_min_bytes
+            && !options
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+            && let Some(in_place_path) = options.in_place_base_path.as_deref()
+            && in_place_path != output_target_path
+        {
+            match try_acquire_in_place_base(
+                base_file,
+                in_place_path,
+                options.in_place_cargo_peer_path.as_deref(),
+                output_target_path,
+                header.base_size,
+            ) {
+                InPlaceAcquire::Acquired { file: rw_file, meta } => {
+                    out_file = rw_file;
+                    (true, Some(meta))
+                }
+                InPlaceAcquire::FallbackOriginalIntact => (false, None),
+                InPlaceAcquire::RolledBackNeedsRecreate => {
+                    out_file = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .open(output_target_path)?;
+                    (false, None)
+                }
+            }
+        } else {
+            (false, None)
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let in_place_patched = false;
+
+    // RAII rollback guard: any error or early return before Phase B restores the untouched
+    // in-place base without clobbering any concurrently recreated file at `in_place_path`.
+    struct InPlaceRollbackGuard<'a> {
+        output_target_path: &'a Path,
+        in_place_path: Option<&'a Path>,
+    }
+    impl InPlaceRollbackGuard<'_> {
+        fn disarm(&mut self) {
+            self.in_place_path = None;
+        }
+    }
+    impl Drop for InPlaceRollbackGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(in_place_path) = self.in_place_path.take() {
+                restore_untouched_in_place_base(self.output_target_path, in_place_path);
+            }
+        }
+    }
+    let mut in_place_rollback = InPlaceRollbackGuard {
+        output_target_path,
+        in_place_path: if in_place_patched {
+            options.in_place_base_path.as_deref()
+        } else {
+            None
+        },
+    };
+
+    let skip_identical_writes = ficloned || in_place_patched;
+
+    if !skip_identical_writes {
+        preallocate_output_file(&out_file, header.target_size)?;
+    }
 
     let available_parallelism = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -827,6 +1173,21 @@ pub fn decode_delta_from_file(
         .min(available_parallelism)
         .min(header.stripe_count as usize)
         .max(1);
+
+    let decode_started = Instant::now();
+    let stripe_cvs: Vec<Mutex<[u8; 32]>> = if can_inline_blake3 {
+        (0..header.stripe_count)
+            .map(|_| Mutex::new([0u8; 32]))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let single_stripe_root: Mutex<Option<blake3::Hash>> = Mutex::new(None);
+    let pending_in_place_writes: Vec<Mutex<Option<(u64, Vec<u8>)>>> = if in_place_patched {
+        (0..header.stripe_count).map(|_| Mutex::new(None)).collect()
+    } else {
+        Vec::new()
+    };
 
     let next_stripe = AtomicU32::new(0);
     let failed = AtomicBool::new(false);
@@ -841,12 +1202,29 @@ pub fn decode_delta_from_file(
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
             scope.spawn(|| {
+                use blake3::hazmat::HasherExt as _;
                 let mut comp_buf = Vec::<u8>::new();
                 let mut ref_buf = Vec::<u8>::new();
                 let mut raw_buf = Vec::<u8>::new();
+                let mut io_chunk_buf = Vec::<u8>::new();
 
                 loop {
                     if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if options
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::Acquire))
+                    {
+                        record_first_err(
+                            &first_err,
+                            DeltaError::Io(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "binary delta decode cancelled",
+                            )),
+                        );
+                        failed.store(true, Ordering::Relaxed);
                         break;
                     }
                     let idx = next_stripe.fetch_add(1, Ordering::Relaxed);
@@ -855,6 +1233,111 @@ pub fn decode_delta_from_file(
                     }
 
                     let plan = plans_ref[idx as usize];
+                    if plan.compressed_len == 0 {
+                        if can_inline_blake3 {
+                            // Single-pass L3-warm read + BLAKE3 subtree hash (+ pwrite unless
+                            // FICLONE already cloned identical extents in kernel).
+                            let raw_len = plan.raw_len as usize;
+                            let chunk_cap = raw_len.min(IDENTICAL_COPY_HASH_CHUNK_BYTES);
+                            if io_chunk_buf.len() < chunk_cap {
+                                io_chunk_buf.resize(chunk_cap, 0);
+                            }
+                            let mut stripe_hasher = blake3::Hasher::new();
+                            if header.stripe_count > 1 && plan.target_offset > 0 {
+                                stripe_hasher.set_input_offset(plan.target_offset);
+                            }
+                            let mut done = 0usize;
+                            while done < raw_len {
+                                let step = (raw_len - done).min(chunk_cap);
+                                let off = plan.target_offset + done as u64;
+                                let read_src = if skip_identical_writes {
+                                    &out_file
+                                } else {
+                                    base_file
+                                };
+                                if let Err(e) = crate::platform::file_read_exact_at(
+                                    read_src,
+                                    &mut io_chunk_buf[..step],
+                                    off,
+                                ) {
+                                    record_first_err(&first_err, DeltaError::Io(e));
+                                    failed.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                                stripe_hasher.update(&io_chunk_buf[..step]);
+                                if !skip_identical_writes
+                                    && let Err(e) = write_all_at_portable(
+                                        &out_file,
+                                        off,
+                                        &io_chunk_buf[..step],
+                                    )
+                                {
+                                    record_first_err(&first_err, DeltaError::Io(e));
+                                    failed.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                                done += step;
+                            }
+                            if failed.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if header.stripe_count == 1 {
+                                *single_stripe_root.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(stripe_hasher.finalize());
+                            } else {
+                                *stripe_cvs[idx as usize]
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner()) =
+                                    stripe_hasher.finalize_non_root();
+                            }
+                            continue;
+                        }
+
+                        if ficloned {
+                            continue;
+                        }
+
+                        // Fallback for non-power-of-two stripe sizes: copy in kernel or userspace,
+                        // verified by the full-file post-pass below.
+                        #[cfg(target_os = "linux")]
+                        let copied_in_kernel = copy_file_range_exact(
+                            base_file,
+                            plan.target_offset,
+                            &out_file,
+                            plan.target_offset,
+                            plan.raw_len as usize,
+                        );
+                        #[cfg(not(target_os = "linux"))]
+                        let copied_in_kernel = Ok(false);
+
+                        match copied_in_kernel {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(e) => {
+                                record_first_err(&first_err, DeltaError::Io(e));
+                                failed.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+
+                        raw_buf.resize(plan.raw_len as usize, 0);
+                        if let Err(e) = crate::platform::file_read_exact_at(
+                            base_file,
+                            &mut raw_buf,
+                            plan.target_offset,
+                        ) {
+                            record_first_err(&first_err, DeltaError::Io(e));
+                            failed.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        if let Err(e) = write_all_at_portable(&out_file, plan.target_offset, &raw_buf)
+                        {
+                            record_first_err(&first_err, DeltaError::Io(e));
+                            failed.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        continue;
+                    }
                     let comp_slice: &[u8] = if let Some(all_bytes) = delta_bytes_opt {
                         let start = plan.delta_offset as usize;
                         let end = start + plan.compressed_len as usize;
@@ -927,7 +1410,34 @@ pub fn decode_delta_from_file(
                         break;
                     }
 
-                    if let Err(e) = write_all_at_portable(&out_file, plan.target_offset, &raw_buf) {
+                    if can_inline_blake3 {
+                        let mut stripe_hasher = blake3::Hasher::new();
+                        if header.stripe_count > 1 && plan.target_offset > 0 {
+                            stripe_hasher.set_input_offset(plan.target_offset);
+                        }
+                        stripe_hasher.update(&raw_buf);
+                        if header.stripe_count == 1 {
+                            *single_stripe_root.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(stripe_hasher.finalize());
+                        } else {
+                            *stripe_cvs[idx as usize]
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner()) =
+                                stripe_hasher.finalize_non_root();
+                        }
+                    }
+
+                    if in_place_patched {
+                        // Phase A is strictly read-only on `out_file` (unmodified base): buffer
+                        // the decoded stripe until after all threads finish reading AND the full
+                        // BLAKE3 target digest is verified.
+                        let owned = std::mem::take(&mut raw_buf);
+                        *pending_in_place_writes[idx as usize]
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = Some((plan.target_offset, owned));
+                    } else if let Err(e) =
+                        write_all_at_portable(&out_file, plan.target_offset, &raw_buf)
+                    {
                         record_first_err(&first_err, DeltaError::Io(e));
                         failed.store(true, Ordering::Relaxed);
                         break;
@@ -941,29 +1451,66 @@ pub fn decode_delta_from_file(
         return Err(err);
     }
 
-    out_file.flush()?;
-    out_file.seek(SeekFrom::Start(0))?;
+    let stripes_ms = decode_started.elapsed().as_millis() as u64;
+    let verify_started = Instant::now();
 
-    let mut hasher = blake3::Hasher::new();
-    let mut chunk = vec![0u8; VERIFY_HASH_CHUNK_BYTES];
-    let mut total_hashed = 0u64;
-    loop {
-        let n = out_file.read(&mut chunk)?;
-        if n == 0 {
-            break;
+    let actual_digest_hash = if can_inline_blake3 {
+        if !in_place_patched {
+            out_file.flush()?;
+            let actual_len = out_file.metadata()?.len();
+            if actual_len != expected_target_size {
+                return Err(DeltaError::TargetSizeMismatch {
+                    expected: expected_target_size,
+                    actual: actual_len,
+                });
+            }
         }
-        hasher.update(&chunk[..n]);
-        total_hashed = total_hashed.saturating_add(n as u64);
-    }
+        if header.stripe_count == 1 {
+            single_stripe_root
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .ok_or_else(|| DeltaError::Codec {
+                    stripe_index: 0,
+                    message: "missing single-stripe BLAKE3 hash".to_string(),
+                })?
+        } else {
+            let cvs: Vec<[u8; 32]> = stripe_cvs
+                .into_iter()
+                .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+                .collect();
+            merge_blake3_subtree_cvs_root(&cvs)
+        }
+    } else {
+        out_file.flush()?;
+        out_file.seek(SeekFrom::Start(0))?;
+        let mut hasher = blake3::Hasher::new();
+        let mut chunk = vec![0u8; VERIFY_HASH_CHUNK_BYTES];
+        let mut total_hashed = 0u64;
+        loop {
+            let mut filled = 0usize;
+            while filled < chunk.len() {
+                match out_file.read(&mut chunk[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(DeltaError::Io(e)),
+                }
+            }
+            if filled == 0 {
+                break;
+            }
+            hasher.update_rayon(&chunk[..filled]);
+            total_hashed = total_hashed.saturating_add(filled as u64);
+        }
+        if total_hashed != expected_target_size {
+            return Err(DeltaError::TargetSizeMismatch {
+                expected: expected_target_size,
+                actual: total_hashed,
+            });
+        }
+        hasher.finalize()
+    };
 
-    if total_hashed != expected_target_size {
-        return Err(DeltaError::TargetSizeMismatch {
-            expected: expected_target_size,
-            actual: total_hashed,
-        });
-    }
-
-    let actual_digest_hash = hasher.finalize();
     if actual_digest_hash.as_bytes() != &expected_target_digest {
         return Err(DeltaError::TargetDigestMismatch {
             expected: expected_target_digest_hex.to_string(),
@@ -971,7 +1518,373 @@ pub fn decode_delta_from_file(
         });
     }
 
+    if options
+        .cancel
+        .as_ref()
+        .is_some_and(|c| c.load(Ordering::Acquire))
+    {
+        return Err(DeltaError::Io(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "binary delta decode cancelled",
+        )));
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some(meta) = in_place_meta {
+        use std::os::unix::fs::MetadataExt;
+        let expected_dev = meta.expected_dev;
+        let expected_ino = meta.expected_ino;
+        let base_mtime = meta.base_mtime;
+        let base_mtime_nsec = meta.base_mtime_nsec;
+        let verify_fstat_and_lstat = |expected_nlink: u64| -> bool {
+            match (
+                out_file.metadata(),
+                std::fs::symlink_metadata(output_target_path),
+            ) {
+                (Ok(fm), Ok(om)) => {
+                    fm.nlink() == expected_nlink
+                        && fm.dev() == expected_dev
+                        && fm.ino() == expected_ino
+                        && fm.len() == header.base_size
+                        && fm.mtime() == base_mtime
+                        && fm.mtime_nsec() == base_mtime_nsec
+                        && om.is_file()
+                        && om.dev() == expected_dev
+                        && om.ino() == expected_ino
+                }
+                _ => false,
+            }
+        };
+        // Final ownership gate right before Phase B writes:
+        // - If acquired with a Cargo uplifted hardlink peer (`nlink == 2`), verify both paths
+        //   still reference the exact `(dev, ino)` with `nlink == 2` and unchanged size/mtime,
+        //   unlink the uplifted peer (note: POSIX lacks an atomic `unlink_if_inode`, so under
+        //   normal Cargo builds this relies on Cargo's target lock and the cancellation check
+        //   above), and re-verify `fstat` + `lstat(output_target_path)` with `nlink == 1`.
+        // - If acquired as `nlink == 1`, re-verify `fstat` + `lstat(output_target_path)` with
+        //   `nlink == 1` and unchanged size/mtime before writing a single byte.
+        if let Some(peer_path) = meta.peer_to_unlink {
+            let peer_ok = std::fs::symlink_metadata(&peer_path).is_ok_and(|pm| {
+                pm.is_file() && pm.dev() == expected_dev && pm.ino() == expected_ino
+            });
+            if !peer_ok || !verify_fstat_and_lstat(2) {
+                return Err(DeltaError::Io(io::Error::other(
+                    "in-place delta base hardlink peer changed before Phase B",
+                )));
+            }
+            std::fs::remove_file(&peer_path)?;
+            if !verify_fstat_and_lstat(1) {
+                if std::fs::symlink_metadata(output_target_path).is_ok_and(|om| {
+                    om.is_file() && om.dev() == expected_dev && om.ino() == expected_ino
+                }) {
+                    let _ = std::fs::hard_link(output_target_path, &peer_path);
+                }
+                return Err(DeltaError::Io(io::Error::other(
+                    "in-place delta base gained external hardlink before Phase B",
+                )));
+            }
+        } else if !verify_fstat_and_lstat(1) {
+            return Err(DeltaError::Io(io::Error::other(
+                "in-place delta base changed or gained external hardlink during Phase A",
+            )));
+        }
+    }
+
+    in_place_rollback.disarm();
+
+    if in_place_patched {
+        // Phase B: BLAKE3 target digest is already verified. Resize if needed and pwrite ONLY
+        // the buffered changed stripes into `out_file`.
+        let mut mutated = false;
+        if expected_target_size > header.base_size {
+            preallocate_output_file(&out_file, expected_target_size)?;
+            mutated = true;
+        } else if expected_target_size < header.base_size {
+            out_file.set_len(expected_target_size)?;
+            mutated = true;
+        }
+        for slot in pending_in_place_writes {
+            if let Some((off, buf)) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                write_all_at_portable(&out_file, off, &buf)?;
+                mutated = true;
+            }
+        }
+        if !mutated {
+            let _ = out_file.set_modified(std::time::SystemTime::now());
+        }
+        out_file.flush()?;
+        let actual_len = out_file.metadata()?.len();
+        if actual_len != expected_target_size {
+            return Err(DeltaError::TargetSizeMismatch {
+                expected: expected_target_size,
+                actual: actual_len,
+            });
+        }
+    }
+
+    if expected_target_size >= 64 * 1024 * 1024 {
+        tracing::debug!(
+            target_size = expected_target_size,
+            worker_count,
+            identical_stripes,
+            zstd_stripes,
+            ficloned,
+            in_place_patched,
+            can_inline_blake3,
+            stripes_ms,
+            verify_ms = verify_started.elapsed().as_millis() as u64,
+            "binary_delta decode_delta_from_file timing"
+        );
+    }
+
     Ok(())
+}
+
+fn preallocate_output_file(out_file: &File, target_size: u64) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if target_size > 0 && target_size <= libc::off_t::MAX as u64 {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            let rc = unsafe { libc::fallocate(out_file.as_raw_fd(), 0, 0, target_size as libc::off_t) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+            ) {
+                break;
+            }
+            return Err(err);
+        }
+    }
+    out_file.set_len(target_size)
+}
+
+#[cfg(target_os = "linux")]
+fn try_ficlone(src: &File, dst: &File) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let rc = unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONE as _, src.as_raw_fd()) };
+    rc == 0
+}
+
+fn restore_untouched_in_place_base(output_target_path: &Path, in_place_path: &Path) {
+    // Non-clobbering restore: `hard_link` fails with EEXIST if another process recreated
+    // `in_place_path`, avoiding overwriting it while still removing `output_target_path` so
+    // any fallback `create_new` open succeeds cleanly.
+    match std::fs::hard_link(output_target_path, in_place_path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(output_target_path);
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(output_target_path);
+        }
+        Err(_) => {
+            #[cfg(target_os = "linux")]
+            {
+                use std::ffi::CString;
+                use std::os::unix::ffi::OsStrExt;
+                if let (Ok(src_c), Ok(dst_c)) = (
+                    CString::new(output_target_path.as_os_str().as_bytes()),
+                    CString::new(in_place_path.as_os_str().as_bytes()),
+                ) {
+                    let rc = unsafe {
+                        libc::syscall(
+                            libc::SYS_renameat2,
+                            libc::AT_FDCWD,
+                            src_c.as_ptr(),
+                            libc::AT_FDCWD,
+                            dst_c.as_ptr(),
+                            libc::RENAME_NOREPLACE,
+                        )
+                    };
+                    if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+                        let _ = std::fs::remove_file(output_target_path);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct InPlaceAcquiredMeta {
+    peer_to_unlink: Option<PathBuf>,
+    expected_dev: u64,
+    expected_ino: u64,
+    base_mtime: i64,
+    base_mtime_nsec: i64,
+}
+
+#[cfg(target_os = "linux")]
+enum InPlaceAcquire {
+    Acquired {
+        file: File,
+        meta: InPlaceAcquiredMeta,
+    },
+    FallbackOriginalIntact,
+    RolledBackNeedsRecreate,
+}
+
+#[cfg(target_os = "linux")]
+fn try_acquire_in_place_base(
+    base_file: &File,
+    in_place_path: &Path,
+    cargo_peer_path: Option<&Path>,
+    output_target_path: &Path,
+    expected_base_size: u64,
+) -> InPlaceAcquire {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let Ok(base_meta) = base_file.metadata() else {
+        return InPlaceAcquire::FallbackOriginalIntact;
+    };
+    let my_uid = unsafe { libc::geteuid() };
+    if !base_meta.is_file()
+        || base_meta.len() != expected_base_size
+        || base_meta.uid() != my_uid
+    {
+        return InPlaceAcquire::FallbackOriginalIntact;
+    }
+
+    let (expected_nlink, verified_peer): (u64, Option<&Path>) = match base_meta.nlink() {
+        1 => (1, None),
+        2 => {
+            let Some(peer) = cargo_peer_path else {
+                return InPlaceAcquire::FallbackOriginalIntact;
+            };
+            if peer == in_place_path || peer == output_target_path {
+                return InPlaceAcquire::FallbackOriginalIntact;
+            }
+            let Ok(peer_meta) = std::fs::symlink_metadata(peer) else {
+                return InPlaceAcquire::FallbackOriginalIntact;
+            };
+            if !peer_meta.is_file()
+                || peer_meta.dev() != base_meta.dev()
+                || peer_meta.ino() != base_meta.ino()
+                || peer_meta.uid() != my_uid
+            {
+                return InPlaceAcquire::FallbackOriginalIntact;
+            }
+            (2, Some(peer))
+        }
+        _ => return InPlaceAcquire::FallbackOriginalIntact,
+    };
+
+    let Ok(rw_file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(in_place_path)
+    else {
+        return InPlaceAcquire::FallbackOriginalIntact;
+    };
+    let Ok(rw_meta) = rw_file.metadata() else {
+        return InPlaceAcquire::FallbackOriginalIntact;
+    };
+    if !rw_meta.is_file()
+        || rw_meta.dev() != base_meta.dev()
+        || rw_meta.ino() != base_meta.ino()
+        || rw_meta.len() != expected_base_size
+        || rw_meta.mtime() != base_meta.mtime()
+        || rw_meta.mtime_nsec() != base_meta.mtime_nsec()
+        || rw_meta.nlink() != expected_nlink
+        || rw_meta.uid() != my_uid
+    {
+        return InPlaceAcquire::FallbackOriginalIntact;
+    }
+
+    // Atomically move `in_place_path` to the private `output_target_path` (replacing the empty
+    // staging file on the same filesystem; fails with EXDEV across filesystems without mutating
+    // `in_place_path`).
+    if std::fs::rename(in_place_path, output_target_path).is_err() {
+        return InPlaceAcquire::FallbackOriginalIntact;
+    }
+
+    // Re-verify after rename that `output_target_path` itself (via lstat) is a regular file
+    // pointing to `rw_file`'s exact `(dev, ino)` AND (when `nlink == 2`) that `verified_peer`
+    // also points to `(dev, ino)`, AND that `rw_file` still has `nlink == expected_nlink` and
+    // identical size/mtime. Proving this mathematically guarantees no external hardlink exists.
+    let peer_still_ok = match verified_peer {
+        None => true,
+        Some(peer) => std::fs::symlink_metadata(peer).is_ok_and(|pm| {
+            pm.is_file() && pm.dev() == rw_meta.dev() && pm.ino() == rw_meta.ino()
+        }),
+    };
+    match (rw_file.metadata(), std::fs::symlink_metadata(output_target_path)) {
+        (Ok(after_meta), Ok(out_meta))
+            if peer_still_ok
+                && out_meta.is_file()
+                && out_meta.dev() == rw_meta.dev()
+                && out_meta.ino() == rw_meta.ino()
+                && after_meta.nlink() == expected_nlink
+                && after_meta.len() == expected_base_size
+                && after_meta.mtime() == base_meta.mtime()
+                && after_meta.mtime_nsec() == base_meta.mtime_nsec() =>
+        {
+            InPlaceAcquire::Acquired {
+                file: rw_file,
+                meta: InPlaceAcquiredMeta {
+                    peer_to_unlink: verified_peer.map(Path::to_path_buf),
+                    expected_dev: rw_meta.dev(),
+                    expected_ino: rw_meta.ino(),
+                    base_mtime: base_meta.mtime(),
+                    base_mtime_nsec: base_meta.mtime_nsec(),
+                },
+            }
+        }
+        _ => {
+            restore_untouched_in_place_base(output_target_path, in_place_path);
+            InPlaceAcquire::RolledBackNeedsRecreate
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn copy_file_range_exact(
+    src: &File,
+    src_off: u64,
+    dst: &File,
+    dst_off: u64,
+    len: usize,
+) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    let src_fd = src.as_raw_fd();
+    let dst_fd = dst.as_raw_fd();
+    let mut in_off = src_off as libc::off64_t;
+    let mut out_off = dst_off as libc::off64_t;
+    let mut remaining = len;
+    while remaining > 0 {
+        let n = unsafe {
+            libc::copy_file_range(src_fd, &mut in_off, dst_fd, &mut out_off, remaining, 0)
+        };
+        if n > 0 {
+            remaining -= n as usize;
+        } else if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "copy_file_range hit unexpected EOF",
+            ));
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EXDEV | libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL)
+            ) && remaining == len
+            {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1108,7 +2021,10 @@ mod tests {
             max_threads: 4,
             max_delta_bytes: MAX_DELTA_PAYLOAD_BYTES,
         };
-        let dec_opts = DeltaDecodeOptions { max_threads: 4 };
+        let dec_opts = DeltaDecodeOptions {
+            max_threads: 4,
+            ..Default::default()
+        };
 
         // (a) Identical files
         {
@@ -1298,7 +2214,10 @@ mod tests {
             max_threads: 4,
             max_delta_bytes: MAX_DELTA_PAYLOAD_BYTES,
         };
-        let dec_opts = DeltaDecodeOptions { max_threads: 4 };
+        let dec_opts = DeltaDecodeOptions {
+            max_threads: 4,
+            ..Default::default()
+        };
 
         // Growing > 2 stripes past base (tail stripes have ref_start == ref_end == base_size)
         let small_base = make_deterministic_bytes(1_200_000, 7);
@@ -1439,7 +2358,10 @@ mod tests {
             max_threads: 2,
             max_delta_bytes: MAX_DELTA_PAYLOAD_BYTES,
         };
-        let dec_opts = DeltaDecodeOptions { max_threads: 2 };
+        let dec_opts = DeltaDecodeOptions {
+            max_threads: 2,
+            ..Default::default()
+        };
 
         assert!(matches!(
             encode_delta_to_file(
@@ -1675,7 +2597,10 @@ mod tests {
             max_threads: 2,
             max_delta_bytes: MAX_DELTA_PAYLOAD_BYTES,
         };
-        let dec_opts = DeltaDecodeOptions { max_threads: 2 };
+        let dec_opts = DeltaDecodeOptions {
+            max_threads: 2,
+            ..Default::default()
+        };
         assert!(matches!(
             encode_delta_to_file(
                 &base_path,
@@ -1721,5 +2646,407 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(&out_file_path).unwrap(), target_bytes);
+    }
+
+    #[test]
+    fn blake3_subtree_merge_and_parallel_pread_match_reference() {
+        use blake3::hazmat::HasherExt as _;
+
+        // Test merge_blake3_subtree_cvs_root across many subtree counts (2..=45)
+        // including powers of two, odd counts, and tiny final subtrees.
+        let subtree_size = 4096usize; // 4 chunks (power of 2)
+        for &len in &[
+            subtree_size + 1,
+            subtree_size * 2 - 1,
+            subtree_size * 2,
+            subtree_size * 2 + 1,
+            subtree_size * 3 + 42,
+            subtree_size * 7 + 17,
+            subtree_size * 16,
+            subtree_size * 44 + 123,
+        ] {
+            let data = make_deterministic_bytes(len, len as u64);
+            let expected = blake3::hash(&data);
+            let mut cvs = Vec::new();
+            let mut off = 0usize;
+            while off < data.len() {
+                let end = (off + subtree_size).min(data.len());
+                let mut h = blake3::Hasher::new();
+                if off > 0 {
+                    h.set_input_offset(off as u64);
+                }
+                h.update(&data[off..end]);
+                cvs.push(h.finalize_non_root());
+                off = end;
+            }
+            let merged = merge_blake3_subtree_cvs_root(&cvs);
+            assert_eq!(merged, expected, "subtree merge mismatch for len={len}");
+        }
+
+        // Test hash_file_parallel_pread across 0, small, and multi-16MiB sizes.
+        let tmp = TempDir::new().unwrap();
+        for &len in &[
+            0usize,
+            1,
+            1023,
+            1024,
+            1025,
+            65_536,
+            16 * 1024 * 1024 - 1,
+            16 * 1024 * 1024,
+            16 * 1024 * 1024 + 1,
+            33 * 1024 * 1024 + 7,
+        ] {
+            let data = make_deterministic_bytes(len, (len as u64) ^ 0x55AA);
+            let expected = blake3::hash(&data);
+            let p = tmp.path().join(format!("f_{len}.bin"));
+            fs::write(&p, &data).unwrap();
+            let f = File::open(&p).unwrap();
+            let actual = hash_file_parallel_pread(&f, len as u64, 4).unwrap();
+            assert_eq!(actual, expected, "parallel pread hash mismatch for len={len}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn atomic_in_place_patch_handles_same_grow_shrink_hardlink_and_corrupt_restore() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = TempDir::new().unwrap();
+        let stripe_size = 1024 * 1024u32;
+        let base_bytes = make_deterministic_bytes(4 * stripe_size as usize, 0x1234);
+        let base_digest = blake3::hash(&base_bytes).to_hex().to_string();
+
+        // 1. Same-size in-place edit (3/4 identical stripes, 1 changed stripe) reuses inode.
+        let mut target_same = base_bytes.clone();
+        target_same[2 * stripe_size as usize + 100..2 * stripe_size as usize + 200].fill(0xEE);
+        let target_same_digest = blake3::hash(&target_same).to_hex().to_string();
+        let base_p1 = tmp.path().join("base1.bin");
+        let target_p1 = tmp.path().join("target1.bin");
+        let delta_p1 = tmp.path().join("delta1.bin");
+        let out_p1 = tmp.path().join("out1.bin");
+        fs::write(&base_p1, &base_bytes).unwrap();
+        fs::write(&target_p1, &target_same).unwrap();
+        let orig_ino1 = fs::metadata(&base_p1).unwrap().ino();
+        let enc_opts = DeltaEncodeOptions {
+            stripe_size,
+            overlap_bytes: 8 * 1024,
+            window_log: 20,
+            compression_level: 1,
+            max_threads: 2,
+            max_delta_bytes: 16 * 1024 * 1024,
+        };
+        let DeltaEncodeOutcome::Encoded(_) = encode_delta_to_file(
+            &base_p1,
+            &base_digest,
+            &target_p1,
+            &target_same_digest,
+            &enc_opts,
+            &delta_p1,
+        )
+        .unwrap() else {
+            panic!("expected encoded delta");
+        };
+        let delta_bytes1 = fs::read(&delta_p1).unwrap();
+        let base_f1 = File::open(&base_p1).unwrap();
+        decode_delta_from_file(
+            &base_f1,
+            &base_digest,
+            &target_same_digest,
+            target_same.len() as u64,
+            DeltaSource::Bytes(&delta_bytes1),
+            &DeltaDecodeOptions {
+                max_threads: 2,
+                in_place_base_path: Some(base_p1.clone()),
+                in_place_cargo_peer_path: None,
+                in_place_min_bytes: 1024,
+                cancel: None,
+            },
+            &out_p1,
+        )
+        .unwrap();
+        drop(base_f1);
+        assert_eq!(fs::read(&out_p1).unwrap(), target_same);
+        assert_eq!(fs::metadata(&out_p1).unwrap().ino(), orig_ino1);
+        assert!(!base_p1.exists(), "in-place base was atomically renamed to out_p1");
+
+        // 2. Growing & shrinking targets (including shrinking with a modified final partial
+        // stripe so Phase B exercises both `set_len` shrink AND `pwrite`!).
+        let mut target_grow = base_bytes.clone();
+        target_grow.extend_from_slice(&[0xAB; 4096]);
+        let mut target_shrink_modified = base_bytes[..base_bytes.len() - 4096].to_vec();
+        let shrink_len = target_shrink_modified.len();
+        target_shrink_modified[shrink_len - 256..shrink_len].fill(0xCD);
+        for (idx, target) in [target_grow, target_shrink_modified].into_iter().enumerate() {
+            let bp = tmp.path().join(format!("base_sz_{idx}.bin"));
+            let tp = tmp.path().join(format!("target_sz_{idx}.bin"));
+            let dp = tmp.path().join(format!("delta_sz_{idx}.bin"));
+            let op = tmp.path().join(format!("out_sz_{idx}.bin"));
+            fs::write(&bp, &base_bytes).unwrap();
+            fs::write(&tp, &target).unwrap();
+            let td = blake3::hash(&target).to_hex().to_string();
+            let orig_ino = fs::metadata(&bp).unwrap().ino();
+            encode_delta_to_file(&bp, &base_digest, &tp, &td, &enc_opts, &dp).unwrap();
+            let bf = File::open(&bp).unwrap();
+            decode_delta_from_file(
+                &bf,
+                &base_digest,
+                &td,
+                target.len() as u64,
+                DeltaSource::File(&dp),
+                &DeltaDecodeOptions {
+                    max_threads: 2,
+                    in_place_base_path: Some(bp.clone()),
+                    in_place_cargo_peer_path: None,
+                    in_place_min_bytes: 1024,
+                    cancel: None,
+                },
+                &op,
+            )
+            .unwrap();
+            assert_eq!(fs::read(&op).unwrap(), target);
+            assert_eq!(fs::metadata(&op).unwrap().ino(), orig_ino);
+        }
+
+        // 3. Hardlinked base (`nlink == 2`) refuses in-place patching and leaves both links untouched.
+        let bp_hl = tmp.path().join("base_hl.bin");
+        let hl_peer = tmp.path().join("base_hl_peer.bin");
+        let op_hl = tmp.path().join("out_hl.bin");
+        fs::write(&bp_hl, &base_bytes).unwrap();
+        fs::hard_link(&bp_hl, &hl_peer).unwrap();
+        let hl_ino = fs::metadata(&bp_hl).unwrap().ino();
+        let bf_hl = File::open(&bp_hl).unwrap();
+        decode_delta_from_file(
+            &bf_hl,
+            &base_digest,
+            &target_same_digest,
+            target_same.len() as u64,
+            DeltaSource::Bytes(&delta_bytes1),
+            &DeltaDecodeOptions {
+                max_threads: 2,
+                in_place_base_path: Some(bp_hl.clone()),
+                in_place_cargo_peer_path: None,
+                in_place_min_bytes: 1024,
+                cancel: None,
+            },
+            &op_hl,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&op_hl).unwrap(), target_same);
+        assert_ne!(fs::metadata(&op_hl).unwrap().ino(), hl_ino);
+        assert_eq!(fs::read(&hl_peer).unwrap(), base_bytes);
+
+        // 4. Corrupt delta in Phase A fails BEFORE writing any byte and restores untouched base.
+        let bp_corrupt = tmp.path().join("base_corrupt.bin");
+        let op_corrupt = tmp.path().join("out_corrupt.bin");
+        fs::write(&bp_corrupt, &base_bytes).unwrap();
+        let mut bad_delta = delta_bytes1.clone();
+        let last = bad_delta.len() - 1;
+        bad_delta[last] ^= 0xFF;
+        let bf_c = File::open(&bp_corrupt).unwrap();
+        let err = decode_delta_from_file(
+            &bf_c,
+            &base_digest,
+            &target_same_digest,
+            target_same.len() as u64,
+            DeltaSource::Bytes(&bad_delta),
+            &DeltaDecodeOptions {
+                max_threads: 2,
+                in_place_base_path: Some(bp_corrupt.clone()),
+                in_place_cargo_peer_path: None,
+                in_place_min_bytes: 1024,
+                cancel: None,
+            },
+            &op_corrupt,
+        );
+        assert!(err.is_err());
+        assert_eq!(fs::read(&bp_corrupt).unwrap(), base_bytes);
+
+        // 5. TargetDigestMismatch AFTER Phase A (patch header target_digest bytes 40..72 so
+        // header validation succeeds, in-place acquisition & Phase A actually run, and Phase A
+        // BLAKE3 mismatch triggers InPlaceRollbackGuard!).
+        let bp_mismatch = tmp.path().join("base_mismatch.bin");
+        let op_mismatch = tmp.path().join("out_mismatch.bin");
+        fs::write(&bp_mismatch, &base_bytes).unwrap();
+        let mismatch_orig_ino = fs::metadata(&bp_mismatch).unwrap().ino();
+        let wrong_target_digest = "00".repeat(32);
+        let mut mismatch_delta = delta_bytes1.clone();
+        mismatch_delta[40..72].fill(0x00);
+        let bf_m = File::open(&bp_mismatch).unwrap();
+        let err_m = decode_delta_from_file(
+            &bf_m,
+            &base_digest,
+            &wrong_target_digest,
+            target_same.len() as u64,
+            DeltaSource::Bytes(&mismatch_delta),
+            &DeltaDecodeOptions {
+                max_threads: 2,
+                in_place_base_path: Some(bp_mismatch.clone()),
+                in_place_cargo_peer_path: None,
+                in_place_min_bytes: 1024,
+                cancel: None,
+            },
+            &op_mismatch,
+        );
+        assert!(matches!(err_m, Err(DeltaError::TargetDigestMismatch { .. })));
+        assert!(!op_mismatch.exists());
+        assert_eq!(fs::metadata(&bp_mismatch).unwrap().ino(), mismatch_orig_ino);
+        assert_eq!(fs::read(&bp_mismatch).unwrap(), base_bytes);
+
+        // 6. Symlink base (`O_NOFOLLOW`) refuses in-place patching and leaves target untouched.
+        let bp_real = tmp.path().join("base_sym_real.bin");
+        let bp_sym = tmp.path().join("base_sym_link.bin");
+        let op_sym = tmp.path().join("out_sym.bin");
+        fs::write(&bp_real, &base_bytes).unwrap();
+        std::os::unix::fs::symlink(&bp_real, &bp_sym).unwrap();
+        let real_ino = fs::metadata(&bp_real).unwrap().ino();
+        let bf_sym = File::open(&bp_real).unwrap();
+        decode_delta_from_file(
+            &bf_sym,
+            &base_digest,
+            &target_same_digest,
+            target_same.len() as u64,
+            DeltaSource::Bytes(&delta_bytes1),
+            &DeltaDecodeOptions {
+                max_threads: 2,
+                in_place_base_path: Some(bp_sym.clone()),
+                in_place_cargo_peer_path: None,
+                in_place_min_bytes: 1024,
+                cancel: None,
+            },
+            &op_sym,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&op_sym).unwrap(), target_same);
+        assert_ne!(fs::metadata(&op_sym).unwrap().ino(), real_ino);
+        assert_eq!(fs::read(&bp_real).unwrap(), base_bytes);
+
+        // 7. Non-clobbering restore when `in_place_path` was recreated preserves new file
+        // AND removes `output_target_path` so a fallback `create_new` succeeds.
+        let staged_p = tmp.path().join("staged_restore.bin");
+        let existing_p = tmp.path().join("existing_in_place.bin");
+        fs::write(&staged_p, b"old-base").unwrap();
+        fs::write(&existing_p, b"new-concurrent-file").unwrap();
+        restore_untouched_in_place_base(&staged_p, &existing_p);
+        assert_eq!(fs::read(&existing_p).unwrap(), b"new-concurrent-file");
+        assert!(!staged_p.exists());
+
+        // 8. Cargo uplifted hardlink peer (`nlink == 2`):
+        // (a) succeeds in-place, unlinks uplifted peer right before Phase B, reuses inode.
+        let bp_peer = tmp.path().join("emit_peer.bin");
+        let uplifted_peer = tmp.path().join("uplifted_peer.bin");
+        let op_peer = tmp.path().join("out_peer.bin");
+        fs::write(&bp_peer, &base_bytes).unwrap();
+        fs::hard_link(&bp_peer, &uplifted_peer).unwrap();
+        let peer_ino = fs::metadata(&bp_peer).unwrap().ino();
+        let bf_peer = File::open(&bp_peer).unwrap();
+        decode_delta_from_file(
+            &bf_peer,
+            &base_digest,
+            &target_same_digest,
+            target_same.len() as u64,
+            DeltaSource::Bytes(&delta_bytes1),
+            &DeltaDecodeOptions {
+                max_threads: 2,
+                in_place_base_path: Some(bp_peer.clone()),
+                in_place_cargo_peer_path: Some(uplifted_peer.clone()),
+                in_place_min_bytes: 1024,
+                cancel: None,
+            },
+            &op_peer,
+        )
+        .unwrap();
+        drop(bf_peer);
+        assert_eq!(fs::read(&op_peer).unwrap(), target_same);
+        assert_eq!(fs::metadata(&op_peer).unwrap().ino(), peer_ino);
+        assert_eq!(fs::metadata(&op_peer).unwrap().nlink(), 1);
+        assert!(!bp_peer.exists());
+        assert!(!uplifted_peer.exists());
+
+        // (b) `nlink == 3` (an external 3rd hardlink exists) refuses in-place patching and
+        // leaves all 3 links completely untouched.
+        let bp_n3 = tmp.path().join("emit_n3.bin");
+        let peer_n3 = tmp.path().join("uplifted_n3.bin");
+        let ext_n3 = tmp.path().join("external_backup_n3.bin");
+        let op_n3 = tmp.path().join("out_n3.bin");
+        fs::write(&bp_n3, &base_bytes).unwrap();
+        fs::hard_link(&bp_n3, &peer_n3).unwrap();
+        fs::hard_link(&bp_n3, &ext_n3).unwrap();
+        let n3_ino = fs::metadata(&bp_n3).unwrap().ino();
+        let bf_n3 = File::open(&bp_n3).unwrap();
+        decode_delta_from_file(
+            &bf_n3,
+            &base_digest,
+            &target_same_digest,
+            target_same.len() as u64,
+            DeltaSource::Bytes(&delta_bytes1),
+            &DeltaDecodeOptions {
+                max_threads: 2,
+                in_place_base_path: Some(bp_n3.clone()),
+                in_place_cargo_peer_path: Some(peer_n3.clone()),
+                in_place_min_bytes: 1024,
+                cancel: None,
+            },
+            &op_n3,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&op_n3).unwrap(), target_same);
+        assert_ne!(fs::metadata(&op_n3).unwrap().ino(), n3_ino);
+        assert_eq!(fs::read(&ext_n3).unwrap(), base_bytes);
+        assert_eq!(fs::read(&peer_n3).unwrap(), base_bytes);
+
+        // (c) `nlink == 2` with Phase A TargetDigestMismatch (actually running Phase A!)
+        // restores `emit`, leaves `uplifted_peer` intact (`nlink == 2`), and removes `out`.
+        let bp_p2_err = tmp.path().join("emit_p2_err.bin");
+        let peer_p2_err = tmp.path().join("uplifted_p2_err.bin");
+        let op_p2_err = tmp.path().join("out_p2_err.bin");
+        fs::write(&bp_p2_err, &base_bytes).unwrap();
+        fs::hard_link(&bp_p2_err, &peer_p2_err).unwrap();
+        let p2_orig_ino = fs::metadata(&bp_p2_err).unwrap().ino();
+        let bf_p2_err = File::open(&bp_p2_err).unwrap();
+        let err_p2 = decode_delta_from_file(
+            &bf_p2_err,
+            &base_digest,
+            &wrong_target_digest,
+            target_same.len() as u64,
+            DeltaSource::Bytes(&mismatch_delta),
+            &DeltaDecodeOptions {
+                max_threads: 2,
+                in_place_base_path: Some(bp_p2_err.clone()),
+                in_place_cargo_peer_path: Some(peer_p2_err.clone()),
+                in_place_min_bytes: 1024,
+                cancel: None,
+            },
+            &op_p2_err,
+        );
+        assert!(matches!(err_p2, Err(DeltaError::TargetDigestMismatch { .. })));
+        assert!(!op_p2_err.exists());
+        assert_eq!(fs::metadata(&bp_p2_err).unwrap().ino(), p2_orig_ino);
+        assert_eq!(fs::metadata(&bp_p2_err).unwrap().nlink(), 2);
+        assert_eq!(fs::read(&bp_p2_err).unwrap(), base_bytes);
+        assert_eq!(fs::read(&peer_p2_err).unwrap(), base_bytes);
+
+        // (d) Cooperative cancellation aborts without touching `in_place_path` or `peer_path`.
+        let cancel_flag = std::sync::Arc::new(AtomicBool::new(true));
+        let op_cancel = tmp.path().join("out_p2_cancel.bin");
+        let err_cancel = decode_delta_from_file(
+            &bf_p2_err,
+            &base_digest,
+            &target_same_digest,
+            target_same.len() as u64,
+            DeltaSource::Bytes(&delta_bytes1),
+            &DeltaDecodeOptions {
+                max_threads: 2,
+                in_place_base_path: Some(bp_p2_err.clone()),
+                in_place_cargo_peer_path: Some(peer_p2_err.clone()),
+                in_place_min_bytes: 1024,
+                cancel: Some(cancel_flag),
+            },
+            &op_cancel,
+        );
+        assert!(matches!(err_cancel, Err(DeltaError::Io(_))));
+        assert_eq!(fs::metadata(&bp_p2_err).unwrap().nlink(), 2);
+        assert_eq!(fs::read(&bp_p2_err).unwrap(), base_bytes);
+        assert_eq!(fs::read(&peer_p2_err).unwrap(), base_bytes);
     }
 }

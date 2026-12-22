@@ -1196,7 +1196,9 @@ pub(crate) fn effective_requested_parallel_frontend_threads(
     config: &CoordinatorConfig,
     req: &ExecuteRequest,
 ) -> u32 {
-    if req.driver_kind != crate::proto::DriverKind::Rustc as i32 {
+    if config.disable_parallel_frontend
+        || req.driver_kind != crate::proto::DriverKind::Rustc as i32
+    {
         return 0;
     }
     let coord = if (2..=crate::config::MAX_PARALLEL_FRONTEND_THREADS)
@@ -5928,6 +5930,25 @@ impl CoordinatorState {
                                         tracing::warn!(
                                             %job_id,
                                             "dropping JobCompleted.binary_delta TransientUploaded without S3 CAS"
+                                        );
+                                        None
+                                    }
+                                }
+                                Some(Payload::CasBlobDigest(ref cas_digest)) => {
+                                    // Structural check only here; worker provenance, CAS pin+size
+                                    // verification, and tenant visibility recording run in
+                                    // `coordinator::service` after output provenance passes.
+                                    let size_ok = bd.delta_size > 0
+                                        && bd.delta_size <= crate::proto::MAX_DELTA_PAYLOAD_BYTES;
+                                    if cas_digest == &bd.delta_digest && size_ok {
+                                        Some(bd)
+                                    } else {
+                                        tracing::warn!(
+                                            %job_id,
+                                            cas_digest,
+                                            delta_digest = %bd.delta_digest,
+                                            delta_size = bd.delta_size,
+                                            "dropping malformed JobCompleted.binary_delta CasBlobDigest"
                                         );
                                         None
                                     }

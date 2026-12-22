@@ -2028,6 +2028,7 @@ pub(crate) struct DirectManifestEnvCtx<'a> {
     pub(crate) ws_manifest: Option<&'a WorkspaceRootManifest>,
     pub(crate) ws_extra_files: &'a [WorkspaceExtraFile],
     pub(crate) transparent_thinlto_eligible_args: bool,
+    pub(crate) stripped_linker_plugin_lto: bool,
 }
 
 /// Returns `Some(real_ws_root_string)` iff `wm.host_path.parent()` is a valid strict
@@ -2592,6 +2593,7 @@ pub(crate) async fn try_remote_execute(
             req.thinlto_mode = crate::client::remote_link::select_request_thinlto_mode(
                 config.client.transparent_thinlto,
                 manifest_env_ctx.transparent_thinlto_eligible_args,
+                manifest_env_ctx.stripped_linker_plugin_lto,
                 selected_mode,
                 &req.target_triple,
                 &req.llvm_version,
@@ -3111,8 +3113,11 @@ pub(crate) async fn try_remote_execute(
                         });
                     }
                     Some(execute_event::Event::UnavailableReason(reason)) => {
-                        if req.thinlto_mode == crate::proto::ThinLtoMode::TransparentDtlto as i32
-                            && !transparent_dtlto_retry_done
+                        if matches!(
+                            req.thinlto_mode,
+                            x if x == crate::proto::ThinLtoMode::TransparentDtlto as i32
+                                || x == crate::proto::ThinLtoMode::ScopedRlibDtlto as i32
+                        ) && !transparent_dtlto_retry_done
                             && reason.to_ascii_lowercase().contains("no eligible")
                         {
                             tracing::debug!(

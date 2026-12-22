@@ -163,6 +163,12 @@ fn run() -> anyhow::Result<i32> {
     {
         return shardc::client::exec_stub::run_exec_stub_cli(&raw_os_args[1..]);
     }
+    #[cfg(unix)]
+    if raw_os_args.get(1).is_some_and(|a| {
+        a == std::ffi::OsStr::new(shardc::worker::rlib_unpack::INTERNAL_UNIQUIFY_BC_SUBCOMMAND)
+    }) {
+        return shardc::worker::rlib_unpack::run_internal_uniquify_bc_cli(&raw_os_args);
+    }
 
     let raw_args: Vec<String> = std::env::args().collect();
     let wrapper_mode_env = std::env::var("SHARDC_WRAPPER_MODE").ok().as_deref() == Some("1");

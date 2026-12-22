@@ -387,6 +387,92 @@ impl InMemoryBlobCache {
     }
 }
 
+const MAX_AUGMENTED_SYSROOT_CACHE_ENTRIES: usize = 16;
+const MAX_AUGMENTED_SYSROOT_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AugmentedSysrootCacheKey {
+    target_triple: String,
+    base_digest: String,
+    external_search_dirs: Vec<PathBuf>,
+    external_framework_search_dirs: Vec<PathBuf>,
+    in_target_native_dirs: Vec<PathBuf>,
+    libs: Vec<crate::client::sysroot::ExternalLibRequest>,
+    allow_external_dylibs: bool,
+    max_external_static_bytes: u64,
+    min_macos_version: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct AugmentedSysrootCacheEntry {
+    watched: Vec<(PathBuf, crate::client::sysroot::WatchedPathStat)>,
+    meta: CachedBaseSysrootMeta,
+    blobs: Vec<(String, Arc<Vec<u8>>)>,
+    blob_bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct AugmentedSysrootCache {
+    entries: HashMap<AugmentedSysrootCacheKey, AugmentedSysrootCacheEntry>,
+    order: VecDeque<AugmentedSysrootCacheKey>,
+    total_bytes: usize,
+}
+
+impl AugmentedSysrootCache {
+    fn get_cloned(&self, key: &AugmentedSysrootCacheKey) -> Option<AugmentedSysrootCacheEntry> {
+        self.entries.get(key).cloned()
+    }
+
+    fn remove(&mut self, key: &AugmentedSysrootCacheKey) {
+        if let Some(prev) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.blob_bytes);
+            self.order.retain(|k| k != key);
+        }
+    }
+
+    fn insert(&mut self, key: AugmentedSysrootCacheKey, entry: AugmentedSysrootCacheEntry) {
+        self.remove(&key);
+        if entry.blob_bytes > MAX_AUGMENTED_SYSROOT_CACHE_BYTES {
+            return;
+        }
+        while self.entries.len() >= MAX_AUGMENTED_SYSROOT_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(entry.blob_bytes) > MAX_AUGMENTED_SYSROOT_CACHE_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.blob_bytes);
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry.blob_bytes);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, entry);
+    }
+}
+
+fn snapshot_watched_dirs(
+    dirs: impl IntoIterator<Item = PathBuf>,
+) -> Option<std::collections::BTreeMap<PathBuf, crate::client::sysroot::WatchedPathStat>> {
+    let mut map = std::collections::BTreeMap::new();
+    for dir in dirs {
+        if map.contains_key(&dir) {
+            continue;
+        }
+        let st = crate::client::sysroot::snapshot_watched_path_stat(&dir)?;
+        map.insert(dir, st);
+    }
+    Some(map)
+}
+
+fn verify_watched_paths_unchanged(
+    watched: &[(PathBuf, crate::client::sysroot::WatchedPathStat)],
+) -> bool {
+    watched
+        .iter()
+        .all(|(path, expected)| crate::client::sysroot::snapshot_watched_path_stat(path) == Some(*expected))
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PackedTreeMeta {
     pub digest: String,
@@ -3003,21 +3089,31 @@ struct SharedStagedInner {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct SharedStagedTracker(Arc<std::sync::Mutex<SharedStagedInner>>);
+pub(crate) struct SharedStagedTracker {
+    inner: Arc<std::sync::Mutex<SharedStagedInner>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl SharedStagedTracker {
     fn new() -> Self {
-        Self(Arc::new(std::sync::Mutex::new(SharedStagedInner {
-            closed: false,
-            paths: Vec::new(),
-        })))
+        Self {
+            inner: Arc::new(std::sync::Mutex::new(SharedStagedInner {
+                closed: false,
+                paths: Vec::new(),
+            })),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn cancel_token(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.cancel)
     }
 
     /// Records a finalized staged path. Returns `false` if `StagedFilesGuard` has already
     /// dropped (e.g. UDS disconnected while a blocking writer was finishing), signaling the
     /// writer to keep its local unlink guard armed and delete the file immediately.
     fn record(&self, path: PathBuf) -> bool {
-        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if guard.closed {
             return false;
         }
@@ -3032,8 +3128,11 @@ struct StagedFilesGuard {
 
 impl Drop for StagedFilesGuard {
     fn drop(&mut self) {
+        self.tracker
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Release);
         let paths = {
-            let mut guard = self.tracker.0.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = self.tracker.inner.lock().unwrap_or_else(|p| p.into_inner());
             guard.closed = true;
             std::mem::take(&mut guard.paths)
         };
@@ -4074,6 +4173,7 @@ struct DaemonState {
     base_sysroots: Mutex<HashMap<String, Option<Arc<crate::client::sysroot::BaseSysrootCacheData>>>>,
     base_sysroot_bytes: std::sync::RwLock<HashMap<String, Arc<Vec<u8>>>>,
     elf_stub_cache: Arc<std::sync::Mutex<crate::client::sysroot::ElfStubCache>>,
+    augmented_sysroot_cache: Arc<std::sync::Mutex<AugmentedSysrootCache>>,
     in_memory_blobs: std::sync::RwLock<InMemoryBlobCache>,
     staging_dir: PathBuf,
     swept_staging_dirs: std::sync::Mutex<HashSet<PathBuf>>,
@@ -5103,13 +5203,17 @@ impl DaemonState {
         }
     }
 
-    fn cache_augmented_blob_if_unpinned(&self, digest: String, bytes: Vec<u8>) {
+    fn cache_augmented_blob_arc_if_unpinned(&self, digest: String, bytes: Arc<Vec<u8>>) {
         if self.get_base_sysroot_bytes(&digest).is_none() {
             self.in_memory_blobs
                 .write()
                 .unwrap_or_else(|p| p.into_inner())
-                .insert(digest, Arc::new(bytes));
+                .insert(digest, bytes);
         }
+    }
+
+    fn cache_augmented_blob_if_unpinned(&self, digest: String, bytes: Vec<u8>) {
+        self.cache_augmented_blob_arc_if_unpinned(digest, Arc::new(bytes));
     }
 
     async fn get_or_build_base_sysroot_data(
@@ -6351,6 +6455,7 @@ pub async fn run_daemon_with_shutdown(
         elf_stub_cache: Arc::new(std::sync::Mutex::new(
             crate::client::sysroot::ElfStubCache::new(),
         )),
+        augmented_sysroot_cache: Arc::new(std::sync::Mutex::new(AugmentedSysrootCache::default())),
         in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
         staging_dir: staging_dir.clone(),
         swept_staging_dirs: std::sync::Mutex::new(HashSet::from([staging_dir])),
@@ -7760,7 +7865,47 @@ async fn handle_connection_with_guard(
                 None => Err("client base sysroot unavailable".to_string()),
                 Some(base_data) => {
                     let stub_cache = Arc::clone(&state.elf_stub_cache);
+                    let aug_cache = Arc::clone(&state.augmented_sysroot_cache);
+                    let cache_key = AugmentedSysrootCacheKey {
+                        target_triple: target_triple.clone(),
+                        base_digest: base_data.bundle.digest.clone(),
+                        external_search_dirs: external_search_dirs.clone(),
+                        external_framework_search_dirs: external_framework_search_dirs.clone(),
+                        in_target_native_dirs: in_target_native_dirs.clone(),
+                        libs: libs.clone(),
+                        allow_external_dylibs,
+                        max_external_static_bytes,
+                        min_macos_version: min_macos_version.clone(),
+                    };
                     match tokio::task::spawn_blocking(move || {
+                        let cached_candidate = aug_cache
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get_cloned(&cache_key);
+                        if let Some(entry) = cached_candidate {
+                            if verify_watched_paths_unchanged(&entry.watched) {
+                                tracing::debug!(
+                                    target_triple = %cache_key.target_triple,
+                                    digest = %entry.meta.digest,
+                                    watched_paths = entry.watched.len(),
+                                    "augmented sysroot daemon cache hit"
+                                );
+                                return Ok((entry.meta, entry.blobs, None));
+                            }
+                            aug_cache
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .remove(&cache_key);
+                        }
+
+                        let dirs_before = snapshot_watched_dirs(
+                            external_search_dirs
+                                .iter()
+                                .chain(in_target_native_dirs.iter())
+                                .chain(base_data.cc_lib_dirs.iter())
+                                .cloned(),
+                        );
+
                         let req = crate::client::sysroot::AugmentedSysrootRequest {
                             external_search_dirs: &external_search_dirs,
                             external_framework_search_dirs: &external_framework_search_dirs,
@@ -7770,39 +7915,89 @@ async fn handle_connection_with_guard(
                             max_external_static_bytes,
                             min_macos_version: min_macos_version.as_deref(),
                         };
-                        let mut guard = stub_cache.lock().unwrap_or_else(|p| p.into_inner());
-                        crate::client::sysroot::build_augmented_sysroot(
-                            &base_data,
-                            &req,
-                            &mut guard,
-                        )
-                        .map_err(|e| e.to_string())
+                        let bundle = {
+                            let mut guard = stub_cache.lock().unwrap_or_else(|p| p.into_inner());
+                            crate::client::sysroot::build_augmented_sysroot(
+                                &base_data,
+                                &req,
+                                &mut guard,
+                            )
+                            .map_err(|e| e.to_string())?
+                        };
+
+                        let mut blobs: Vec<(String, Arc<Vec<u8>>)> = Vec::with_capacity(3);
+                        blobs.push((bundle.digest.clone(), Arc::new(bundle.bytes)));
+                        if let (Some(md), Some(mb)) =
+                            (bundle.metadata_digest.as_ref(), bundle.metadata_bytes)
+                        {
+                            blobs.push((md.clone(), Arc::new(mb)));
+                        }
+                        if let (Some(ed), Some(eb)) = (bundle.ext_digest.as_ref(), bundle.ext_bytes)
+                        {
+                            blobs.push((ed.clone(), Arc::new(eb)));
+                        }
+
+                        let meta = CachedBaseSysrootMeta {
+                            digest: bundle.digest,
+                            byte_len: bundle.byte_len,
+                            metadata: bundle.metadata,
+                            metadata_digest: bundle.metadata_digest,
+                            ext_digest: bundle.ext_digest,
+                            ext_byte_len: bundle.ext_byte_len,
+                        };
+
+                        let cache_insert = if let (Some(mut combined), Some(watched_files)) =
+                            (dirs_before, bundle.watched_files)
+                        {
+                            for (p, st) in watched_files {
+                                combined.entry(p).or_insert(st);
+                            }
+                            let watched: Vec<_> = combined.into_iter().collect();
+                            if verify_watched_paths_unchanged(&watched) {
+                                Some((cache_key, watched))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        Ok((meta, blobs, cache_insert))
                     })
                     .await
                     {
-                        Ok(Ok(bundle)) => {
-                            state.cache_augmented_blob_if_unpinned(
-                                bundle.digest.clone(),
-                                bundle.bytes,
-                            );
-                            if let (Some(md), Some(mb)) =
-                                (bundle.metadata_digest.as_ref(), bundle.metadata_bytes)
-                            {
-                                state.cache_augmented_blob_if_unpinned(md.clone(), mb);
+                        Ok(Ok((meta, blobs, cache_insert))) => {
+                            let mut unpinned_blobs: Vec<(String, Arc<Vec<u8>>)> =
+                                Vec::with_capacity(blobs.len());
+                            for (digest, bytes) in blobs {
+                                if state.get_base_sysroot_bytes(&digest).is_none() {
+                                    state.cache_augmented_blob_arc_if_unpinned(
+                                        digest.clone(),
+                                        Arc::clone(&bytes),
+                                    );
+                                    unpinned_blobs.push((digest, bytes));
+                                }
                             }
-                            if let (Some(ed), Some(eb)) =
-                                (bundle.ext_digest.as_ref(), bundle.ext_bytes)
-                            {
-                                state.cache_augmented_blob_if_unpinned(ed.clone(), eb);
+                            if let Some((cache_key, watched)) = cache_insert {
+                                let blob_bytes = unpinned_blobs
+                                    .iter()
+                                    .map(|(_, b)| b.len())
+                                    .fold(0usize, usize::saturating_add);
+                                state
+                                    .augmented_sysroot_cache
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .insert(
+                                        cache_key,
+                                        AugmentedSysrootCacheEntry {
+                                            watched,
+                                            meta: meta.clone(),
+                                            blobs: unpinned_blobs,
+                                            blob_bytes,
+                                        },
+                                    );
                             }
-                            Ok(CachedBaseSysrootMeta {
-                                digest: bundle.digest,
-                                byte_len: bundle.byte_len,
-                                metadata: bundle.metadata,
-                                metadata_digest: bundle.metadata_digest,
-                                ext_digest: bundle.ext_digest,
-                                ext_byte_len: bundle.ext_byte_len,
-                            })
+                            Ok(meta)
                         }
                         Ok(Err(msg)) => Err(msg),
                         Err(err) => Err(format!("augmented sysroot build task failed: {err}")),
@@ -11806,6 +12001,12 @@ enum ResolvedDeltaBase {
         digest: String,
         path: PathBuf,
         expected_identity: BinaryFileIdentity,
+        /// True ONLY when `path == cand.emit_path` (the exact output path Cargo is replacing in
+        /// this invocation), preventing cross-hash artifact theft of older fingerprinted binaries.
+        allow_in_place: bool,
+        /// Optional Cargo-uplifted hardlink peer (`target/<profile>/<bin>`) sharing the exact
+        /// same `(dev, ino)` as `path` when `path == cand.emit_path` and `crate_type == "bin"`.
+        cargo_peer_path: Option<PathBuf>,
     },
 }
 
@@ -11821,6 +12022,78 @@ impl ResolvedDeltaBase {
             Self::LocalCas { path, .. } | Self::EmitFile { path, .. } => path,
         }
     }
+}
+
+/// Derives Cargo's uplifted binary paths (`<profile>/<bin>` / `<profile>/lib<crate>.so`) from
+/// an emitted artifact path in either classic `deps/` or Cargo 1.101 `build/<pkg>/<hash>/out/`.
+/// Cargo unlinks the `deps/` or `build/.../out/` file right before invoking `rustc` on rebuilds,
+/// while the uplifted hardlink in `<profile>/` survives with identical `(dev, ino, mtime, size)`.
+fn candidate_uplifted_binary_paths(entry: &BinaryBaseStatEntry) -> Vec<PathBuf> {
+    let emit_dir = entry.emit_path.parent().unwrap_or(&entry.logical_key.emit_dir);
+    let profile_dir: Option<&Path> = if emit_dir.file_name().is_some_and(|n| n == "deps") {
+        emit_dir.parent()
+    } else if emit_dir.file_name().is_some_and(|n| n == "out")
+        && emit_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .is_some_and(|p| p.file_name().is_some_and(|n| n == "build"))
+    {
+        emit_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+    } else {
+        None
+    };
+
+    let Some(profile_dir) = profile_dir else {
+        return Vec::new();
+    };
+
+    let mut names: Vec<String> = Vec::with_capacity(4);
+    let mut push_unique = |name: String| {
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    };
+
+    let crate_name = &entry.logical_key.crate_name;
+    let target = &entry.logical_key.target_triple;
+    if !crate_name.is_empty() {
+        let hyphen_name = crate_name.replace('_', "-");
+        match entry.logical_key.crate_type.as_str() {
+            "bin" => {
+                for base in [crate_name.as_str(), hyphen_name.as_str()] {
+                    if target.contains("-windows-") {
+                        push_unique(format!("{base}.exe"));
+                    } else if crate::toolchain::is_self_contained_wasm_target(target) {
+                        push_unique(format!("{base}.wasm"));
+                    } else {
+                        push_unique(base.to_string());
+                    }
+                }
+            }
+            "cdylib" => {
+                if crate::toolchain::is_darwin_target(target) {
+                    push_unique(format!("lib{crate_name}.dylib"));
+                } else if target.contains("-windows-") {
+                    push_unique(format!("{crate_name}.dll"));
+                } else {
+                    push_unique(format!("lib{crate_name}.so"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(fname) = entry.emit_path.file_name().and_then(|s| s.to_str()) {
+        push_unique(fname.to_string());
+        push_unique(fname.replace('_', "-"));
+    }
+
+    names.into_iter().map(|n| profile_dir.join(n)).collect()
 }
 
 fn resolve_delta_base_for_request(
@@ -11858,16 +12131,46 @@ fn resolve_delta_base_for_request(
         }
     }
 
-    // Tier 2: unmutated on-disk emit file fallback (verified via symlink-free lstat).
-    if !entry.mutated_by_postprocess
-        && let Ok(Some(id)) = BinaryFileIdentity::from_path_no_follow(&entry.emit_path)
-        && id == entry.identity
-    {
-        return Some(ResolvedDeltaBase::EmitFile {
-            digest: entry.digest,
-            path: entry.emit_path,
-            expected_identity: entry.identity,
-        });
+    // Tier 2: unmutated on-disk emit file (or Cargo-uplifted hardlink copy) verified via
+    // symlink-free lstat matching the exact `(dev, ino, mtime, size)` identity.
+    if !entry.mutated_by_postprocess {
+        let uplifted_paths = candidate_uplifted_binary_paths(&entry);
+        if let Ok(Some(id)) = BinaryFileIdentity::from_path_no_follow(&entry.emit_path)
+            && id == entry.identity
+        {
+            let same_emit_path = entry.emit_path == cand.emit_path;
+            let cargo_peer_path = if same_emit_path && entry.logical_key.crate_type == "bin" {
+                uplifted_paths.into_iter().find(|p| {
+                    p != &entry.emit_path
+                        && BinaryFileIdentity::from_path_no_follow(p)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|pid| pid == entry.identity)
+                })
+            } else {
+                None
+            };
+            return Some(ResolvedDeltaBase::EmitFile {
+                digest: entry.digest,
+                path: entry.emit_path,
+                expected_identity: entry.identity,
+                allow_in_place: same_emit_path,
+                cargo_peer_path,
+            });
+        }
+        for path in uplifted_paths {
+            if let Ok(Some(id)) = BinaryFileIdentity::from_path_no_follow(&path)
+                && id == entry.identity
+            {
+                return Some(ResolvedDeltaBase::EmitFile {
+                    digest: entry.digest,
+                    path,
+                    expected_identity: entry.identity,
+                    allow_in_place: false,
+                    cargo_peer_path: None,
+                });
+            }
+        }
     }
 
     None
@@ -11876,6 +12179,7 @@ fn resolve_delta_base_for_request(
 #[allow(clippy::too_many_arguments)]
 async fn apply_binary_delta_to_staged(
     state: &DaemonState,
+    cas_client: &CasServiceClient<CoordinatorChannel>,
     http_client: &reqwest::Client,
     bd: &mut crate::proto::BinaryDeltaDelivery,
     base: ResolvedDeltaBase,
@@ -11884,6 +12188,7 @@ async fn apply_binary_delta_to_staged(
     output_staging_dir: &Path,
     tracker: &SharedStagedTracker,
     may_mutate_on_materialize: bool,
+    allow_in_place_patch: bool,
 ) -> anyhow::Result<(Option<PinGuard>, PathBuf, u64)> {
     enum StagedDeltaPayload {
         Inline(Vec<u8>),
@@ -11975,6 +12280,98 @@ async fn apply_binary_delta_to_staged(
             );
             StagedDeltaPayload::File(tmp_delta_path)
         }
+        Some(crate::proto::binary_delta_delivery::Payload::CasBlobDigest(cas_digest)) => {
+            anyhow::ensure!(
+                cas_digest == bd.delta_digest
+                    && bd.delta_size > 0
+                    && bd.delta_size <= crate::proto::MAX_DELTA_PAYLOAD_BYTES,
+                "CAS binary delta metadata mismatch: cas_digest={cas_digest}, delta_digest={}, delta_size={}",
+                bd.delta_digest,
+                bd.delta_size
+            );
+            let mut stream = open_download_blob_stream(cas_client, &cas_digest, None, None, 0)
+                .await
+                .map_err(|e| anyhow::anyhow!("CAS binary delta DownloadBlob failed: {e:?}"))?;
+            tokio::fs::create_dir_all(&state.staging_dir)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to create client staging directory {}",
+                        state.staging_dir.display()
+                    )
+                })?;
+            let (std_file, tmp_delta_path) = tempfile::Builder::new()
+                .prefix(&format!("{STAGING_FILE_PREFIX}{}-", std::process::id()))
+                .tempfile_in(&state.staging_dir)
+                .context("failed to create temp file for CAS binary delta payload")?
+                .into_parts();
+            let mut hasher = blake3::Hasher::new();
+            let mut written: u64 = 0;
+            let mut chunk_idx: usize = 0;
+            {
+                let mut async_file = tokio::fs::File::from_std(std_file);
+                while let Some(chunk) = stream
+                    .message()
+                    .await
+                    .context("CAS binary delta DownloadBlob stream read failed")?
+                {
+                    if chunk_idx == 0 {
+                        anyhow::ensure!(
+                            chunk.digest == cas_digest
+                                && chunk.offset == 0
+                                && chunk.total_size == bd.delta_size,
+                            "CAS binary delta chunk 0 framing mismatch (digest={}, offset={}, total_size={}, expected_size={})",
+                            chunk.digest,
+                            chunk.offset,
+                            chunk.total_size,
+                            bd.delta_size
+                        );
+                    } else {
+                        anyhow::ensure!(
+                            (chunk.digest.is_empty() || chunk.digest == cas_digest)
+                                && (chunk.total_size == 0 || chunk.total_size == bd.delta_size),
+                            "CAS binary delta chunk {chunk_idx} header mismatch"
+                        );
+                    }
+                    anyhow::ensure!(
+                        chunk.offset == written && chunk.raw_len > 0,
+                        "CAS binary delta chunk {chunk_idx} invalid offset {} (expected {written}) or zero raw_len {}",
+                        chunk.offset,
+                        chunk.raw_len
+                    );
+                    let raw_len = usize::try_from(chunk.raw_len)
+                        .context("CAS binary delta chunk raw_len overflow")?;
+                    let raw = decompress_chunk(&chunk.zstd_data, raw_len)
+                        .context("CAS binary delta chunk decompress failed")?;
+                    let next_written = written
+                        .checked_add(raw.len() as u64)
+                        .ok_or_else(|| anyhow::anyhow!("CAS binary delta size overflow"))?;
+                    anyhow::ensure!(
+                        next_written <= bd.delta_size
+                            && next_written <= crate::proto::MAX_DELTA_PAYLOAD_BYTES,
+                        "CAS binary delta payload exceeded expected size ({next_written} > {})",
+                        bd.delta_size
+                    );
+                    async_file.write_all(&raw).await?;
+                    hasher.update(&raw);
+                    written = next_written;
+                    chunk_idx += 1;
+                }
+                async_file.flush().await?;
+            }
+            anyhow::ensure!(
+                written == bd.delta_size,
+                "CAS binary delta payload size mismatch: expected {}, got {written}",
+                bd.delta_size
+            );
+            let actual_digest = hasher.finalize().to_hex();
+            anyhow::ensure!(
+                actual_digest.as_str() == bd.delta_digest,
+                "CAS binary delta payload BLAKE3 mismatch: expected {}, got {actual_digest}",
+                bd.delta_digest
+            );
+            StagedDeltaPayload::File(tmp_delta_path)
+        }
         None | Some(crate::proto::binary_delta_delivery::Payload::TransientUploaded(_)) => {
             anyhow::bail!("unsupported_delta_payload");
         }
@@ -12010,7 +12407,8 @@ async fn apply_binary_delta_to_staged(
         enum DecodeOutTarget {
             CasWriteback {
                 cas: Arc<CasStore>,
-                tmp_path: tempfile::TempPath,
+                tmp_path: PathBuf,
+                unlink_guard: UnlinkOnDrop,
             },
             DirectStaging {
                 staging_path: PathBuf,
@@ -12025,10 +12423,21 @@ async fn apply_binary_delta_to_staged(
                     cas.temp_dir().display()
                 )
             })?;
-            let tmp_path = tempfile::NamedTempFile::new_in(cas.temp_dir())
-                .context("failed to create local CAS delta decode temp file")?
-                .into_temp_path();
-            DecodeOutTarget::CasWriteback { cas, tmp_path }
+            // Use a fresh non-existent path so `decode_delta_from_file` opens with O_CREAT|O_EXCL
+            // (avoiding ext4 `auto_da_alloc` O_TRUNC close() flush stalls on multi-GiB binaries).
+            let tmp_path = cas.temp_dir().join(format!(
+                "delta-decode-{}-{}",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            let unlink_guard = UnlinkOnDrop {
+                path: Some(tmp_path.clone()),
+            };
+            DecodeOutTarget::CasWriteback {
+                cas,
+                tmp_path,
+                unlink_guard,
+            }
         } else {
             std::fs::create_dir_all(&output_staging_dir_c).with_context(|| {
                 format!(
@@ -12041,17 +12450,6 @@ async fn apply_binary_delta_to_staged(
                 std::process::id(),
                 Uuid::new_v4()
             ));
-            let tmp_handle = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staging_path)
-                .with_context(|| {
-                    format!(
-                        "failed to create delta staging file {}",
-                        staging_path.display()
-                    )
-                })?;
-            drop(tmp_handle);
             let unlink_guard = UnlinkOnDrop {
                 path: Some(staging_path.clone()),
             };
@@ -12111,6 +12509,33 @@ async fn apply_binary_delta_to_staged(
             StagedDeltaPayload::File(tmp_path) => DeltaSource::File(tmp_path.as_ref()),
         };
 
+        let decode_opts = DeltaDecodeOptions {
+            in_place_base_path: match (&base, &out_target) {
+                (
+                    ResolvedDeltaBase::EmitFile {
+                        path,
+                        allow_in_place: true,
+                        ..
+                    },
+                    DecodeOutTarget::DirectStaging { .. },
+                ) if allow_in_place_patch && !may_mutate_on_materialize => Some(path.clone()),
+                _ => None,
+            },
+            in_place_cargo_peer_path: match (&base, &out_target) {
+                (
+                    ResolvedDeltaBase::EmitFile {
+                        allow_in_place: true,
+                        cargo_peer_path: Some(peer),
+                        ..
+                    },
+                    DecodeOutTarget::DirectStaging { .. },
+                ) if allow_in_place_patch && !may_mutate_on_materialize => Some(peer.clone()),
+                _ => None,
+            },
+            cancel: Some(tracker_c.cancel_token()),
+            ..Default::default()
+        };
+
         let apply_started = Instant::now();
         crate::binary_delta::decode_delta_from_file(
             &base_file,
@@ -12118,7 +12543,7 @@ async fn apply_binary_delta_to_staged(
             &target_digest_owned,
             target_size,
             delta_source,
-            &DeltaDecodeOptions::default(),
+            &decode_opts,
             decode_out_path,
         )
         .context("binary delta decode failed")?;
@@ -12129,18 +12554,23 @@ async fn apply_binary_delta_to_staged(
         drop(delta_payload);
 
         match out_target {
-            DecodeOutTarget::CasWriteback { cas, tmp_path } => {
+            DecodeOutTarget::CasWriteback {
+                cas,
+                tmp_path,
+                unlink_guard: _unlink_guard,
+            } => {
                 let (pin, cas_path, ingested_size) = cas.put_verified_file_and_pin(
                     &target_digest_owned,
                     target_is_exec,
-                    tmp_path.as_ref(),
+                    tmp_path.as_path(),
                     CLIENT_CAS_PIN_GRACE,
                 )?;
                 anyhow::ensure!(
                     ingested_size == target_size,
                     "local CAS ingested size mismatch: expected {target_size}, got {ingested_size}"
                 );
-                drop(tmp_path);
+                // `_unlink_guard` drops here and removes the temporary decode file (CAS now owns
+                // its own hardlinked/ingested entry).
                 Ok((Some(pin), cas_path, delta_apply_ms))
             }
             DecodeOutTarget::DirectStaging {
@@ -13515,11 +13945,21 @@ async fn execute_remote_pipeline_with_delta(
                                 } else {
                                     let may_mutate = binary_delta_candidate
                                         .is_some_and(|c| c.may_mutate_on_materialize);
+                                    // Restrict in-place patching to executable binaries (`bin`/`test`)
+                                    // protected by Linux `ETXTBSY`; never mutate `cdylib` `.so` files
+                                    // that may be `dlopen`/`mmap`-ed by running processes.
+                                    let allow_in_place_patch = target_is_exec
+                                        && !may_mutate
+                                        && binary_delta_candidate.is_some_and(|c| {
+                                            matches!(c.logical_key.crate_type.as_str(), "bin" | "test")
+                                        });
                                     let target_digest = bd.target_digest.clone();
                                     let delta_size = bd.delta_size;
                                     let encode_ms = bd.encode_ms;
+                                    let cas_client = cas_pool.next_client();
                                     match apply_binary_delta_to_staged(
                                         state,
+                                        &cas_client,
                                         &cas_pool.http_client,
                                         &mut bd,
                                         base,
@@ -13528,6 +13968,7 @@ async fn execute_remote_pipeline_with_delta(
                                         output_staging_dir,
                                         tracker,
                                         may_mutate,
+                                        allow_in_place_patch,
                                     )
                                     .await
                                     {
@@ -20747,6 +21188,9 @@ esac
             elf_stub_cache: Arc::new(std::sync::Mutex::new(
                 crate::client::sysroot::ElfStubCache::new(),
             )),
+            augmented_sysroot_cache: Arc::new(std::sync::Mutex::new(
+                AugmentedSysrootCache::default(),
+            )),
             in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
             staging_dir: dir.path().join("staging"),
             swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
@@ -20884,6 +21328,9 @@ esac
             base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
             elf_stub_cache: Arc::new(std::sync::Mutex::new(
                 crate::client::sysroot::ElfStubCache::new(),
+            )),
+            augmented_sysroot_cache: Arc::new(std::sync::Mutex::new(
+                AugmentedSysrootCache::default(),
             )),
             in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
             staging_dir: dir.path().join("staging"),
@@ -21096,6 +21543,9 @@ esac
             base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
             elf_stub_cache: Arc::new(std::sync::Mutex::new(
                 crate::client::sysroot::ElfStubCache::new(),
+            )),
+            augmented_sysroot_cache: Arc::new(std::sync::Mutex::new(
+                AugmentedSysrootCache::default(),
             )),
             in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
             staging_dir: dir.path().join("staging"),
@@ -22261,6 +22711,9 @@ esac
             base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
             elf_stub_cache: Arc::new(std::sync::Mutex::new(
                 crate::client::sysroot::ElfStubCache::new(),
+            )),
+            augmented_sysroot_cache: Arc::new(std::sync::Mutex::new(
+                AugmentedSysrootCache::default(),
             )),
             in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
             staging_dir: dir.join("staging"),
@@ -45020,6 +45473,9 @@ esac
             elf_stub_cache: Arc::new(std::sync::Mutex::new(
                 crate::client::sysroot::ElfStubCache::new(),
             )),
+            augmented_sysroot_cache: Arc::new(std::sync::Mutex::new(
+                AugmentedSysrootCache::default(),
+            )),
             in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
             staging_dir: dir.path().join("staging"),
             swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
@@ -45322,6 +45778,7 @@ esac
                 base_sysroots: Mutex::new(HashMap::new()),
                 base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
                 elf_stub_cache: Arc::clone(&base_state.elf_stub_cache),
+                augmented_sysroot_cache: Arc::clone(&base_state.augmented_sysroot_cache),
                 in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
                 staging_dir: sub_dir.join("staging"),
                 swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
@@ -45733,6 +46190,7 @@ esac
                 base_sysroots: Mutex::new(HashMap::new()),
                 base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
                 elf_stub_cache: Arc::clone(&base_state.elf_stub_cache),
+                augmented_sysroot_cache: Arc::clone(&base_state.augmented_sysroot_cache),
                 in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
                 staging_dir: sub_dir.join("staging"),
                 swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
@@ -46351,6 +46809,7 @@ esac
                 base_sysroots: Mutex::new(HashMap::new()),
                 base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
                 elf_stub_cache: Arc::clone(&base_state.elf_stub_cache),
+                augmented_sysroot_cache: Arc::clone(&base_state.augmented_sysroot_cache),
                 in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
                 staging_dir: sub_dir.join("staging"),
                 swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
@@ -48762,6 +49221,272 @@ esac
         accept_task.abort();
         coord_task.abort();
         s3_task.abort();
+    }
+
+    #[test]
+    fn binary_delta_daemon_candidate_uplifted_binary_paths_handles_classic_and_cargo_1_101() {
+        let dummy_id = BinaryFileIdentity {
+            dev: 1,
+            ino: 2,
+            mtime_sec: 3,
+            mtime_nsec: 4,
+            size_bytes: 20 * 1024 * 1024,
+        };
+        let digest = "a".repeat(64);
+
+        // Cargo 1.101 `build/<pkg>/<hash>/out/<bin>` layout with hyphenated binary name.
+        let cargo_101_entry = BinaryBaseStatEntry {
+            emit_path: PathBuf::from(
+                "/ws/target/shardc-ws/x86_64-unknown-linux-gnu/release/build/databend-binaries/9f855addf5b86089/out/databend_query",
+            ),
+            logical_key: BinaryBaseLogicalKey {
+                emit_dir: PathBuf::from(
+                    "/ws/target/shardc-ws/x86_64-unknown-linux-gnu/release/build/databend-binaries/9f855addf5b86089/out",
+                ),
+                crate_name: "databend_query".to_string(),
+                crate_type: "bin".to_string(),
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            },
+            identity: dummy_id,
+            digest: digest.clone(),
+            size_bytes: dummy_id.size_bytes,
+            mutated_by_postprocess: false,
+            is_executable: true,
+            last_used_seq: 1,
+        };
+        let cands_101 = candidate_uplifted_binary_paths(&cargo_101_entry);
+        assert!(cands_101.contains(&PathBuf::from(
+            "/ws/target/shardc-ws/x86_64-unknown-linux-gnu/release/databend_query"
+        )));
+        assert!(cands_101.contains(&PathBuf::from(
+            "/ws/target/shardc-ws/x86_64-unknown-linux-gnu/release/databend-query"
+        )));
+
+        // Classic `deps/<bin>-<hash>` layout.
+        let classic_entry = BinaryBaseStatEntry {
+            emit_path: PathBuf::from(
+                "/ws/target/release/deps/my_app-0123456789abcdef",
+            ),
+            logical_key: BinaryBaseLogicalKey {
+                emit_dir: PathBuf::from("/ws/target/release/deps"),
+                crate_name: "my_app".to_string(),
+                crate_type: "bin".to_string(),
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            },
+            identity: dummy_id,
+            digest,
+            size_bytes: dummy_id.size_bytes,
+            mutated_by_postprocess: false,
+            is_executable: true,
+            last_used_seq: 1,
+        };
+        let cands_classic = candidate_uplifted_binary_paths(&classic_entry);
+        assert!(cands_classic.contains(&PathBuf::from("/ws/target/release/my_app")));
+        assert!(cands_classic.contains(&PathBuf::from("/ws/target/release/my-app")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn augmented_sysroot_daemon_cache_hits_repopulates_blobs_and_invalidates() {
+        use crate::client::sysroot::{
+            BaseSysrootBundle, BaseSysrootCacheData, ExternalLibKind, ExternalLibRequest,
+            SysrootFlavor, SysrootMetadata,
+        };
+        use crate::tree_bundle::{TreeEntry, TreeEntryKind, encode_tree_bundle};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ext_a = dir.path().join("ext_a");
+        let ext_b = dir.path().join("ext_b");
+        let sym_target_dir = dir.path().join("sym_targets");
+        std::fs::create_dir_all(&ext_a).unwrap();
+        std::fs::create_dir_all(&ext_b).unwrap();
+        std::fs::create_dir_all(&sym_target_dir).unwrap();
+
+        let make_ar = |body: &[u8]| {
+            let mut v = b"!<arch>\n".to_vec();
+            v.extend_from_slice(body);
+            v
+        };
+        let lib_b_path = ext_b.join("libfoo.a");
+        std::fs::write(&lib_b_path, make_ar(b"archive-v1")).unwrap();
+        // Dangling symlink in `ext_a` pointing to a file in `sym_target_dir` that does not
+        // yet exist; creating that target later without touching `ext_a` must invalidate cache.
+        let sym_real = sym_target_dir.join("libfoo_real.a");
+        let sym_in_ext_a = ext_a.join("libfoo.a");
+        std::os::unix::fs::symlink(&sym_real, &sym_in_ext_a).unwrap();
+
+        let metadata = SysrootMetadata {
+            version: crate::client::sysroot::SYSROOT_METADATA_VERSION,
+            flavor: SysrootFlavor::Linux,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            client_glibc: Some((2, 35)),
+            pt_interp: Some("/lib64/ld-linux-x86-64.so.2".to_string()),
+            has_pie_crt: true,
+            has_non_pie_crt: false,
+            sdk_version: None,
+            min_macos_version: None,
+            arch: None,
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
+            ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
+        };
+        let meta_bytes = serde_json::to_vec_pretty(&metadata).unwrap();
+        let mut base_entries = vec![TreeEntry {
+            rel_path: crate::client::sysroot::SYSROOT_METADATA_REL_PATH.to_string(),
+            kind: TreeEntryKind::Regular {
+                is_executable: false,
+                data: meta_bytes,
+            },
+        }];
+        let base_bytes = encode_tree_bundle(&mut base_entries).unwrap();
+        let base_digest = blake3::hash(&base_bytes).to_hex().to_string();
+        let base_data = Arc::new(BaseSysrootCacheData {
+            bundle: BaseSysrootBundle {
+                digest: base_digest.clone(),
+                byte_len: base_bytes.len() as u64,
+                bytes: base_bytes,
+                metadata,
+                metadata_digest: None,
+                metadata_bytes: None,
+                ext_digest: None,
+                ext_bytes: None,
+                ext_byte_len: None,
+                watched_files: None,
+            },
+            entries: base_entries,
+            cc_lib_dirs: Vec::new(),
+        });
+
+        let state = make_daemon_state_for_test(dir.path());
+        state.pin_base_sysroot_bytes(&base_data.bundle);
+        state
+            .base_sysroots
+            .lock()
+            .await
+            .insert("x86_64-unknown-linux-gnu".to_string(), Some(base_data));
+
+        let sock_path = dir.path().join("daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = uds_listener.accept().await else {
+                    break;
+                };
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+        let client = DaemonClient::for_socket(&sock_path);
+
+        let libs = vec![ExternalLibRequest {
+            kind: ExternalLibKind::Static,
+            name: "foo".to_string(),
+            verbatim: false,
+        }];
+
+        // 1. First build populates the daemon cache.
+        let m1 = client
+            .build_augmented_sysroot_with_options(
+                "x86_64-unknown-linux-gnu",
+                vec![ext_a.clone(), ext_b.clone()],
+                vec![],
+                vec![],
+                libs.clone(),
+                true,
+                1024 * 1024,
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("first build");
+        assert_eq!(m1.metadata.ext_dirs, vec!["ext/1".to_string()]);
+        assert_eq!(state.augmented_sysroot_cache.lock().unwrap().entries.len(), 1);
+        assert!(state.get_in_memory_blob_bytes(&m1.digest).is_some());
+
+        // 2. Evict in-memory blobs; cache hit must return identical meta AND repopulate blobs
+        // zero-copy directly from the daemon's `augmented_sysroot_cache` Arc.
+        let cached_arc = state
+            .augmented_sysroot_cache
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .next()
+            .expect("cached entry")
+            .blobs
+            .iter()
+            .find(|(d, _)| d == &m1.digest)
+            .map(|(_, b)| Arc::clone(b))
+            .expect("cached blob arc");
+        *state.in_memory_blobs.write().unwrap() = InMemoryBlobCache::default();
+        assert!(state.get_in_memory_blob_bytes(&m1.digest).is_none());
+        let m2 = client
+            .build_augmented_sysroot_with_options(
+                "x86_64-unknown-linux-gnu",
+                vec![ext_a.clone(), ext_b.clone()],
+                vec![],
+                vec![],
+                libs.clone(),
+                true,
+                1024 * 1024,
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("cached build");
+        assert_eq!(m2, m1);
+        let repopulated = state
+            .get_in_memory_blob_bytes(&m1.digest)
+            .expect("cache hit must re-insert unpinned blobs into in_memory_blobs");
+        assert!(
+            Arc::ptr_eq(&cached_arc, &repopulated),
+            "cache hit must reuse cached Arc zero-copy without rebuilding"
+        );
+
+        // 3. Mutating libfoo.a in place invalidates cache and yields a new digest.
+        std::fs::write(&lib_b_path, make_ar(b"archive-v2-longer")).unwrap();
+        let m3 = client
+            .build_augmented_sysroot_with_options(
+                "x86_64-unknown-linux-gnu",
+                vec![ext_a.clone(), ext_b.clone()],
+                vec![],
+                vec![],
+                libs.clone(),
+                true,
+                1024 * 1024,
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("rebuilt after in-place file edit");
+        assert_ne!(m3.digest, m1.digest);
+        assert_eq!(m3.metadata.ext_dirs, vec!["ext/1".to_string()]);
+
+        // 4. Materializing the dangling symlink target outside `ext_a` (without touching `ext_a`
+        // mtime) invalidates cache and resolves from higher-priority slot `ext/0`.
+        std::fs::write(&sym_real, make_ar(b"archive-from-symlink-target")).unwrap();
+        let m4 = client
+            .build_augmented_sysroot_with_options(
+                "x86_64-unknown-linux-gnu",
+                vec![ext_a.clone(), ext_b.clone()],
+                vec![],
+                vec![],
+                libs.clone(),
+                true,
+                1024 * 1024,
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("rebuilt after dangling symlink resolved");
+        assert_ne!(m4.digest, m3.digest);
+        assert_eq!(m4.metadata.ext_dirs, vec!["ext/0".to_string()]);
+
+        server_task.abort();
     }
 }
 

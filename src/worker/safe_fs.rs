@@ -398,6 +398,39 @@ mod imp {
         }
     }
 
+    pub(super) fn is_confined_dir_empty_nofollow(
+        root_dir: &Path,
+        parts: &[&OsStr],
+    ) -> io::Result<bool> {
+        let dir_fd = open_confined_dir_nofollow(root_dir, parts)?;
+        let raw_dir_fd = dir_fd.into_raw_fd();
+        let dir_ptr = unsafe { libc::fdopendir(raw_dir_fd) };
+        if dir_ptr.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe {
+                libc::close(raw_dir_fd);
+            }
+            return Err(err);
+        }
+        let dir_guard = DirGuard(dir_ptr);
+        loop {
+            unsafe { clear_errno() };
+            let entry = unsafe { libc::readdir(dir_guard.0) };
+            if entry.is_null() {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error().unwrap_or(0) != 0 {
+                    return Err(err);
+                }
+                return Ok(true);
+            }
+            let entry_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let bytes = entry_name.to_bytes();
+            if bytes != b"." && bytes != b".." {
+                return Ok(false);
+            }
+        }
+    }
+
     pub(super) fn remove_dir_all_confined(root_dir: &Path, parts: &[&OsStr]) -> io::Result<()> {
         let (leaf, parents) = parts
             .split_last()
@@ -807,6 +840,18 @@ pub fn open_confined_dir_nofollow(
     imp::open_confined_dir_nofollow(root_dir, &parts)
 }
 
+/// Checks whether `rel_path` strictly beneath `root_dir` is an empty directory without following
+/// symlinks at any component (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`).
+/// Supports `rel_path == Path::new("")` (checking `root_dir` itself).
+#[cfg(unix)]
+pub fn is_confined_dir_empty_nofollow(root_dir: &Path, rel_path: &Path) -> io::Result<bool> {
+    if rel_path.as_os_str().is_empty() {
+        return imp::is_confined_dir_empty_nofollow(root_dir, &[]);
+    }
+    let parts = validate_rel_components(rel_path)?;
+    imp::is_confined_dir_empty_nofollow(root_dir, &parts)
+}
+
 /// Verifies `src_rel` under `src_root` is a regular file (`open_confined_regular_file`: `O_NOFOLLOW`, `S_IFREG`)
 /// on the exact same filesystem (`st_dev`) as `dst_root`'s parent dir (returning `EXDEV` if mismatched).
 /// Parent directory of `dst_rel` under `dst_root` MUST already exist (opened via `open_confined_dir_nofollow`).
@@ -955,21 +1000,63 @@ pub fn read_confined_string_capped(
 }
 
 /// Streams BLAKE3 hash + exact byte count strictly from an already-opened verified `File` fd
-/// (rewinding to 0 first).
+/// (rewinding to 0 first). Uses parallel `pread` subtree hashing (`blake3::hazmat`) for files
+/// `> 16 MiB`, rayon-parallel BLAKE3 (`update_rayon`) on `2 MiB` chunks for `2..=16 MiB`, and
+/// a `64 KiB` buffer for small files.
 pub fn hash_opened_file_streaming(file: &mut File) -> anyhow::Result<(String, u64)> {
+    const PARALLEL_PREAD_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+    const PARALLEL_HASH_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+    const PARALLEL_HASH_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+    let hint_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if hint_len > PARALLEL_PREAD_THRESHOLD_BYTES {
+        let max_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(16);
+        if max_threads > 1 {
+            let hash = crate::binary_delta::hash_file_parallel_pread(file, hint_len, max_threads)?;
+            // Re-verify immutable regular file length after hashing.
+            if file.metadata().map(|m| m.len()).unwrap_or(0) == hint_len {
+                return Ok((hash.to_hex().to_string(), hint_len));
+            }
+        }
+    }
+
     file.seek(io::SeekFrom::Start(0))?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 64 * 1024];
     let mut total_bytes = 0u64;
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                hasher.update(&buf[..n]);
-                total_bytes = total_bytes.saturating_add(n as u64);
+
+    if hint_len >= PARALLEL_HASH_THRESHOLD_BYTES {
+        let mut buf = vec![0u8; PARALLEL_HASH_CHUNK_BYTES];
+        loop {
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                match file.read(&mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
+            if filled == 0 {
+                break;
+            }
+            hasher.update_rayon(&buf[..filled]);
+            total_bytes = total_bytes.saturating_add(filled as u64);
+        }
+    } else {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                    total_bytes = total_bytes.saturating_add(n as u64);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
     }
     Ok((hasher.finalize().to_hex().to_string(), total_bytes))

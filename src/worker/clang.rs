@@ -507,6 +507,10 @@ pub struct LlvmSplitTools {
     pub llvm_major: u32,
     pub llvm_split_bin: PathBuf,
     pub opt_bin: PathBuf,
+    /// Optional path to `libLLVM.so.<major>*` / `libLLVM-<major>.so` used by the isolated
+    /// `__internal-uniquify-bc` subprocess to suffix `internal`/`private` definitions before
+    /// `llvm-split` so promoted locals never collide across crates or CGUs.
+    pub libllvm_path: Option<PathBuf>,
 }
 
 /// Parses an LLVM tool `--version` banner (e.g. `LLVM version 23.1.4`, multi-line
@@ -572,18 +576,84 @@ fn dir_has_llvm_major_segment(dir: &Path, llvm_major: u32) -> bool {
         .any(|c| c.as_os_str() == target_seg.as_str())
 }
 
+fn find_libllvm_in_dir(dir: &Path, llvm_major: u32) -> Option<PathBuf> {
+    let exact_candidates = [
+        format!("libLLVM-{llvm_major}.so"),
+        format!("libLLVM-{llvm_major}.so.1"),
+        format!("libLLVM.so.{llvm_major}"),
+        format!("libLLVM.so.{llvm_major}.1"),
+    ];
+    for name in &exact_candidates {
+        let p = dir.join(name);
+        if std::fs::metadata(&p).is_ok_and(|m| m.is_file()) {
+            return Some(p);
+        }
+    }
+    let prefix_a = format!("libLLVM.so.{llvm_major}.");
+    let prefix_b = format!("libLLVM-{llvm_major}.so.");
+    let mut matches: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let file_name = entry.file_name();
+            let s = file_name.to_str()?;
+            if (s.starts_with(&prefix_a) || s.starts_with(&prefix_b))
+                && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_file())
+            {
+                Some(entry.path())
+            } else {
+                None
+            }
+        })
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
+}
+
+fn discover_libllvm_for_tool(
+    llvm_major: u32,
+    llvm_split_bin: &Path,
+    extra_lib_dirs: &[&Path],
+) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(2 + extra_lib_dirs.len());
+    if let Ok(canon) = std::fs::canonicalize(llvm_split_bin)
+        && let Some(parent) = canon.parent().and_then(|p| p.parent())
+    {
+        dirs.push(parent.join("lib"));
+    }
+    if let Some(parent) = llvm_split_bin.parent().and_then(|p| p.parent()) {
+        dirs.push(parent.join("lib"));
+    }
+    for &d in extra_lib_dirs {
+        dirs.push(d.to_path_buf());
+    }
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for dir in dirs {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        if let Some(found) = find_libllvm_in_dir(&dir, llvm_major) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn check_split_tools_dir(
     dir: &Path,
     llvm_major: u32,
     allow_unversioned_probe: bool,
+    extra_lib_dirs: &[&Path],
 ) -> Option<LlvmSplitTools> {
     let split_versioned = dir.join(format!("llvm-split-{llvm_major}"));
     let opt_versioned = dir.join(format!("opt-{llvm_major}"));
     if is_executable_file(&split_versioned) && is_executable_file(&opt_versioned) {
+        let libllvm_path = discover_libllvm_for_tool(llvm_major, &split_versioned, extra_lib_dirs);
         return Some(LlvmSplitTools {
             llvm_major,
             llvm_split_bin: split_versioned,
             opt_bin: opt_versioned,
+            libllvm_path,
         });
     }
 
@@ -597,10 +667,13 @@ fn check_split_tools_dir(
                 || (probe_llvm_tool_major_version(&split_unversioned) == Some(llvm_major)
                     && probe_llvm_tool_major_version(&opt_unversioned) == Some(llvm_major)))
         {
+            let libllvm_path =
+                discover_libllvm_for_tool(llvm_major, &split_unversioned, extra_lib_dirs);
             return Some(LlvmSplitTools {
                 llvm_major,
                 llvm_split_bin: split_unversioned,
                 opt_bin: opt_unversioned,
+                libllvm_path,
             });
         }
     }
@@ -619,11 +692,22 @@ fn check_split_tools_dir(
 ///    `llvm-split` + `opt` inside `/llvm-{major}/`).
 /// 3. `path_env` entries (`std::env::split_paths`) for `llvm-split-{major}` + `opt-{major}`.
 /// Returns `None` if either binary is missing or unexecutable (caller fails open cleanly).
+#[cfg(test)]
 pub(crate) fn discover_llvm_split_tools_in_dirs(
     llvm_major: u32,
     clang_bin: Option<&Path>,
     system_dirs: &[&Path],
     path_env: Option<&std::ffi::OsStr>,
+) -> Option<LlvmSplitTools> {
+    discover_llvm_split_tools_in_dirs_with_libs(llvm_major, clang_bin, system_dirs, path_env, &[])
+}
+
+fn discover_llvm_split_tools_in_dirs_with_libs(
+    llvm_major: u32,
+    clang_bin: Option<&Path>,
+    system_dirs: &[&Path],
+    path_env: Option<&std::ffi::OsStr>,
+    extra_lib_dirs: &[&Path],
 ) -> Option<LlvmSplitTools> {
     if llvm_major < MIN_DTLTO_CLANG_MAJOR {
         return None;
@@ -645,7 +729,7 @@ pub(crate) fn discover_llvm_split_tools_in_dirs(
             if !seen_dirs.insert(dir.clone()) {
                 continue;
             }
-            if let Some(tools) = check_split_tools_dir(&dir, llvm_major, true) {
+            if let Some(tools) = check_split_tools_dir(&dir, llvm_major, true, extra_lib_dirs) {
                 return Some(tools);
             }
         }
@@ -655,7 +739,7 @@ pub(crate) fn discover_llvm_split_tools_in_dirs(
         if !seen_dirs.insert(dir.to_path_buf()) {
             continue;
         }
-        if let Some(tools) = check_split_tools_dir(dir, llvm_major, false) {
+        if let Some(tools) = check_split_tools_dir(dir, llvm_major, false, extra_lib_dirs) {
             return Some(tools);
         }
     }
@@ -670,10 +754,13 @@ pub(crate) fn discover_llvm_split_tools_in_dirs(
             let split_bin = dir.join(&split_name);
             let opt_bin = dir.join(&opt_name);
             if is_executable_file(&split_bin) && is_executable_file(&opt_bin) {
+                let libllvm_path =
+                    discover_libllvm_for_tool(llvm_major, &split_bin, extra_lib_dirs);
                 return Some(LlvmSplitTools {
                     llvm_major,
                     llvm_split_bin: split_bin,
                     opt_bin,
+                    libllvm_path,
                 });
             }
         }
@@ -688,13 +775,27 @@ pub fn discover_llvm_split_tools(
     clang_bin: Option<&Path>,
 ) -> Option<LlvmSplitTools> {
     let llvm_dir = PathBuf::from(format!("/usr/lib/llvm-{llvm_major}/bin"));
+    let llvm_lib_dir = PathBuf::from(format!("/usr/lib/llvm-{llvm_major}/lib"));
     let mut system_dirs: Vec<&Path> = Vec::with_capacity(1 + DEFAULT_CLANG_DIRS.len());
     system_dirs.push(llvm_dir.as_path());
     for &d in DEFAULT_CLANG_DIRS {
         system_dirs.push(Path::new(d));
     }
+    let extra_lib_dirs: [&Path; 5] = [
+        llvm_lib_dir.as_path(),
+        Path::new("/usr/lib/x86_64-linux-gnu"),
+        Path::new("/usr/lib/aarch64-linux-gnu"),
+        Path::new("/usr/lib64"),
+        Path::new("/usr/lib"),
+    ];
     let path_env = std::env::var_os("PATH");
-    discover_llvm_split_tools_in_dirs(llvm_major, clang_bin, &system_dirs, path_env.as_deref())
+    discover_llvm_split_tools_in_dirs_with_libs(
+        llvm_major,
+        clang_bin,
+        &system_dirs,
+        path_env.as_deref(),
+        &extra_lib_dirs,
+    )
 }
 
 /// Builds the exact `clang` argv for compiling `input_path` to `output_path`.
@@ -1936,6 +2037,7 @@ exit 0
                 llvm_major: 23,
                 llvm_split_bin: split_23.clone(),
                 opt_bin: opt_23.clone(),
+                libllvm_path: None,
             })
         );
 
@@ -1978,6 +2080,7 @@ exit 0
                 llvm_major: 23,
                 llvm_split_bin: unversioned_dir.join("llvm-split"),
                 opt_bin: unversioned_dir.join("opt"),
+                libllvm_path: None,
             })
         );
 
@@ -1994,6 +2097,7 @@ exit 0
                 llvm_major: 23,
                 llvm_split_bin: llvm23_bin_dir.join("llvm-split"),
                 opt_bin: llvm23_bin_dir.join("opt"),
+                libllvm_path: None,
             })
         );
 
@@ -2006,6 +2110,7 @@ exit 0
                 llvm_major: 23,
                 llvm_split_bin: sys_dir.join("llvm-split-23"),
                 opt_bin: sys_dir.join("opt-23"),
+                libllvm_path: None,
             })
         );
 
@@ -2017,7 +2122,17 @@ exit 0
                 llvm_major: 23,
                 llvm_split_bin: path_dir.join("llvm-split-23"),
                 opt_bin: path_dir.join("opt-23"),
+                libllvm_path: None,
             })
         );
+
+        // 6. Sibling `../lib/libLLVM.so.23.1` is discovered automatically alongside `/llvm-23/bin`.
+        let llvm23_lib_dir = dir.path().join("usr/lib/llvm-23/lib");
+        std::fs::create_dir_all(&llvm23_lib_dir).unwrap();
+        let fake_libllvm = llvm23_lib_dir.join("libLLVM.so.23.1");
+        std::fs::write(&fake_libllvm, b"fake-so").unwrap();
+        let found = discover_llvm_split_tools_in_dirs(23, Some(&symlink_clang), &[], None)
+            .expect("should find tools with sibling libLLVM");
+        assert_eq!(found.libllvm_path, Some(fake_libllvm));
     }
 }

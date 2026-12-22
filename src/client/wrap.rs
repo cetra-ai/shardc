@@ -2002,7 +2002,13 @@ fn compute_remote_link_routing(
             remote_link_kind,
             RemoteLinkKind::Bin | RemoteLinkKind::Test | RemoteLinkKind::Cdylib
         );
-    let allow_remote_link_fallback = want_remote_link && !stripped_linker_plugin_lto;
+    let allow_remote_link_fallback = want_remote_link
+        && (!stripped_linker_plugin_lto
+            || (is_linux
+                && matches!(
+                    remote_link_kind,
+                    RemoteLinkKind::Bin | RemoteLinkKind::Test | RemoteLinkKind::Cdylib
+                )));
     let effective_leader_mode =
         if !allow_remote_link_fallback && leader_mode == ThinLtoLeaderMode::Auto {
             ThinLtoLeaderMode::Local
@@ -3852,6 +3858,7 @@ async fn run_wrap_traced(
     let thinlto_mode = crate::client::remote_link::select_request_thinlto_mode(
         config.client.transparent_thinlto,
         classified.transparent_thinlto_eligible_args,
+        stripped_linker_plugin_lto,
         selected_link_mode,
         &target_triple,
         &toolchain.llvm_version,
@@ -5326,8 +5333,11 @@ async fn run_wrap_traced(
                             reactive_retry_count = 1;
                             continue 'reactive;
                         }
-                        if req.thinlto_mode == crate::proto::ThinLtoMode::TransparentDtlto as i32
-                            && !transparent_dtlto_retry_done
+                        if matches!(
+                            req.thinlto_mode,
+                            x if x == crate::proto::ThinLtoMode::TransparentDtlto as i32
+                                || x == crate::proto::ThinLtoMode::ScopedRlibDtlto as i32
+                        ) && !transparent_dtlto_retry_done
                             && pipelined_emitted.is_none()
                             && reason
                                 .as_deref()
@@ -5683,6 +5693,7 @@ async fn run_wrap_traced(
         ws_manifest: ws_manifest.as_ref(),
         ws_extra_files: &ws_extra_files,
         transparent_thinlto_eligible_args: classified.transparent_thinlto_eligible_args,
+        stripped_linker_plugin_lto,
     };
 
     match try_remote_execute(
@@ -22034,7 +22045,7 @@ exit 0
                         assert!(routing.effective_linker_plugin_lto);
                         assert_eq!(
                             routing.allow_remote_link_fallback,
-                            want_remote_link && !stripped_linker_plugin_lto
+                            want_remote_link && (!stripped_linker_plugin_lto || is_linux)
                         );
                         assert_eq!(
                             routing.want_local_dtlto_candidate,

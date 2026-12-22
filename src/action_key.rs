@@ -121,9 +121,13 @@ pub fn request_is_transparent_dtlto(req: &ExecuteRequest) -> bool {
     request_thinlto_mode(req) == crate::proto::ThinLtoMode::TransparentDtlto
 }
 
+pub fn request_is_scoped_rlib_dtlto(req: &ExecuteRequest) -> bool {
+    request_thinlto_mode(req) == crate::proto::ThinLtoMode::ScopedRlibDtlto
+}
+
 pub fn request_requires_dtlto_leader(req: &ExecuteRequest) -> bool {
     req.link_mode == crate::proto::LinkMode::ClientVirtualSysroot as i32
-        && request_is_transparent_dtlto(req)
+        && (request_is_transparent_dtlto(req) || request_is_scoped_rlib_dtlto(req))
 }
 
 fn parse_rustc_major_minor(rustc_release: &str) -> Option<(u32, u32)> {
@@ -4402,6 +4406,19 @@ mod tests {
         );
         assert!(request_is_transparent_dtlto(&req_dtlto));
         assert!(request_requires_dtlto_leader(&req_dtlto));
+
+        let mut req_scoped = req_default.clone();
+        req_scoped.thinlto_mode = crate::proto::ThinLtoMode::ScopedRlibDtlto as i32;
+        let key_scoped = compute_action_key(&req_scoped);
+        assert_ne!(key_default, key_scoped);
+        assert_ne!(key_dtlto, key_scoped);
+        assert_eq!(
+            request_thinlto_mode(&req_scoped),
+            crate::proto::ThinLtoMode::ScopedRlibDtlto
+        );
+        assert!(!request_is_transparent_dtlto(&req_scoped));
+        assert!(request_is_scoped_rlib_dtlto(&req_scoped));
+        assert!(request_requires_dtlto_leader(&req_scoped));
 
         let mut req_none_link = req_dtlto.clone();
         req_none_link.link_mode = crate::proto::LinkMode::None as i32;

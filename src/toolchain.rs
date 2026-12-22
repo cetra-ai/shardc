@@ -921,13 +921,25 @@ fn llvm_version_supports_bitcode_sharding(llvm_version: &str) -> bool {
 }
 
 /// Returns true when `rustc -Z help` stdout advertises `-Z threads`.
+///
+/// Real `rustc -Z help` right-aligns option names with spaces after `-Z` (for example,
+/// `    -Z                                       threads=val -- ...`), so we strip `-Z`
+/// and any intervening whitespace before matching `threads=` / `threads `. Lines without a
+/// leading `-Z` must contain the `--` help separator so wrapped description lines starting
+/// with `"threads "` cannot false-positive.
 pub(crate) fn parse_z_help_supports_threads(stdout: &str) -> bool {
     stdout.lines().any(|line| {
         let trimmed = line.trim_start();
-        trimmed.starts_with("-Z threads=")
-            || trimmed.starts_with("-Z threads ")
-            || trimmed.starts_with("threads=")
-            || trimmed.starts_with("threads ")
+        if let Some(after_z) = trimmed.strip_prefix("-Z") {
+            if !after_z.starts_with(char::is_whitespace) {
+                return false;
+            }
+            let rest = after_z.trim_start();
+            rest.starts_with("threads=") || rest.starts_with("threads ")
+        } else {
+            trimmed.contains(" -- ")
+                && (trimmed.starts_with("threads=") || trimmed.starts_with("threads "))
+        }
     })
 }
 
@@ -2825,10 +2837,16 @@ Available unstable options:
     -Z threads=val            -- use a thread pool with N threads
 ";
         assert!(parse_z_help_supports_threads(nightly_help));
+        assert!(parse_z_help_supports_threads(
+            "    -Z                                       threads=val -- use `--jobs-frontend` instead\n"
+        ));
         assert!(parse_z_help_supports_threads("    -Z threads val -- docs\n"));
         assert!(parse_z_help_supports_threads("  threads=val -- use a thread pool\n"));
         assert!(parse_z_help_supports_threads("  threads val -- use a thread pool\n"));
 
+        assert!(!parse_z_help_supports_threads(
+            "    -Z                              has-thread-local=val -- docs\n"
+        ));
         assert!(!parse_z_help_supports_threads("    -Z thinlto -- enable ThinLTO\n"));
         assert!(!parse_z_help_supports_threads("    -Z thread-pool=4\n"));
         assert!(!parse_z_help_supports_threads(""));

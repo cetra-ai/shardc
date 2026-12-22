@@ -22,8 +22,9 @@ pub const ENV_LLD_DTLTO_HELPER: &str = "SHARDC_LLD_DTLTO_HELPER";
 pub const ENV_LLD_DTLTO_FALLBACK_SENTINEL: &str = "SHARDC_LLD_DTLTO_FALLBACK_SENTINEL";
 pub const ENV_LLD_DTLTO_TRANSPARENT: &str = "SHARDC_LLD_DTLTO_TRANSPARENT";
 pub const ENV_LLD_DTLTO_HOST_STAGE: &str = "SHARDC_LLD_DTLTO_HOST_STAGE";
+pub const ENV_LLD_MOLD_BIN: &str = "SHARDC_LLD_MOLD_BIN";
 pub const DTLTO_REMOTE_COMPILER_MARKER: &str = "/__shardc__/dtlto-clang";
-pub const DEFAULT_LINK_BOOST_SLOTS: u32 = 8;
+pub const DEFAULT_LINK_BOOST_SLOTS: u32 = 32;
 pub const LLD_DRIVER_BIN_NAME: &str = "shardc-lld-driver";
 
 const MAX_RSP_DEPTH: usize = 8;
@@ -60,6 +61,8 @@ pub struct LldDtltoIpcResponse {
     pub staged_native_count: usize,
     #[serde(default)]
     pub staged_total_bytes: u64,
+    #[serde(default)]
+    pub prelink_cache_hit: bool,
 }
 
 impl LldDtltoIpcResponse {
@@ -72,6 +75,7 @@ impl LldDtltoIpcResponse {
             staged_bitcode_count: 0,
             staged_native_count: 0,
             staged_total_bytes: 0,
+            prelink_cache_hit: false,
         }
     }
 
@@ -84,6 +88,7 @@ impl LldDtltoIpcResponse {
             staged_bitcode_count: 0,
             staged_native_count: 0,
             staged_total_bytes: 0,
+            prelink_cache_hit: false,
         }
     }
 }
@@ -96,6 +101,7 @@ struct DtltoDriverConfig<'a> {
     fallback_sentinel: Option<&'a Path>,
     transparent_dtlto: bool,
     host_stage: bool,
+    mold_bin: Option<&'a Path>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -2461,7 +2467,7 @@ fn stage_inputs_over_uds(
     lld_args: &[String],
     cwd: &Path,
     extract_embedded_llvmbc: bool,
-) -> Result<crate::worker::rlib_unpack::UnpackRlibsOutcome, crate::worker::rlib_unpack::UnpackRlibsError>
+) -> Result<(crate::worker::rlib_unpack::UnpackRlibsOutcome, bool), crate::worker::rlib_unpack::UnpackRlibsError>
 {
     use crate::worker::rlib_unpack::{UnpackRlibsError, UnpackRlibsOutcome};
 
@@ -2523,12 +2529,79 @@ fn stage_inputs_over_uds(
         };
         return Err(UnpackRlibsError::Fallback(msg));
     }
-    Ok(UnpackRlibsOutcome {
-        rewritten_args: resp.rewritten_args,
-        staged_bitcode_count: resp.staged_bitcode_count,
-        staged_native_count: resp.staged_native_count,
-        staged_total_bytes: resp.staged_total_bytes,
-    })
+    Ok((
+        UnpackRlibsOutcome {
+            rewritten_args: resp.rewritten_args,
+            staged_bitcode_count: resp.staged_bitcode_count,
+            staged_native_count: resp.staged_native_count,
+            staged_total_bytes: resp.staged_total_bytes,
+        },
+        resp.prelink_cache_hit,
+    ))
+}
+
+fn prepare_mold_args_for_native_link(args: &[String], max_threads: Option<usize>) -> Option<Vec<String>> {
+    let mut out = Vec::with_capacity(args.len() + 3);
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if matches!(
+            a.as_str(),
+            "-T" | "-script"
+                | "--script"
+                | "-r"
+                | "--relocatable"
+                | "-default-script"
+                | "--default-script"
+                | "-dT"
+        ) || a.starts_with("-T")
+            || a.starts_with("-script=")
+            || a.starts_with("--script=")
+            || a.starts_with("-default-script=")
+            || a.starts_with("--default-script=")
+        {
+            return None;
+        }
+        if matches!(
+            a.as_str(),
+            "-mllvm" | "--mllvm" | "-plugin-opt" | "--plugin-opt" | "--thread-count" | "-thread-count"
+        ) {
+            i += 2;
+            continue;
+        }
+        if matches!(a.as_str(), "--threads" | "-threads") {
+            let next_is_count = args.get(i + 1).is_some_and(|v| {
+                matches!(v.as_str(), "all" | "true" | "false")
+                    || (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            });
+            i += if next_is_count { 2 } else { 1 };
+            continue;
+        }
+        if a.starts_with("-plugin-opt=")
+            || a.starts_with("--plugin-opt=")
+            || a.starts_with("-mllvm=")
+            || a.starts_with("--mllvm=")
+            || a.starts_with("--lto-")
+            || a.starts_with("-lto-")
+            || a.starts_with("--thinlto-")
+            || a.starts_with("-thinlto-")
+            || a.starts_with("--threads=")
+            || a.starts_with("-threads=")
+            || a.starts_with("--thread-count=")
+            || a.starts_with("-thread-count=")
+            || matches!(a.as_str(), "--no-threads" | "-no-threads")
+        {
+            i += 1;
+            continue;
+        }
+        out.push(a.clone());
+        i += 1;
+    }
+    out.push("--no-fork".to_string());
+    if let Some(threads) = max_threads {
+        out.push(format!("--threads={threads}"));
+    }
+    Some(out)
 }
 
 fn spawn_lld_with_optional_rsp(
@@ -2823,9 +2896,45 @@ fn run_lld_driver_inner(
                 &orig_cwd,
                 dtlto_cfg.transparent_dtlto,
             )
+            .map(|o| (o, false))
         };
         match stage_res {
-            Ok(outcome) if outcome.staged_bitcode_count > 0 => {
+            Ok((outcome, true)) => {
+                // Sound ThinLTO pre-link cache hit: all bitcode inputs were replaced with cached
+                // native ELF `.o` objects. Link directly with mold (if available) or rust-lld!
+                if let Some(mold_bin) = dtlto_cfg.mold_bin
+                    && let Some(mold_args) =
+                        prepare_mold_args_for_native_link(&outcome.rewritten_args, max_threads)
+                {
+                    let code = spawn_lld_with_optional_rsp(
+                        mold_bin,
+                        &[],
+                        &mold_args,
+                        &tmp_dir,
+                        meta.flavor,
+                        None,
+                    );
+                    if code == 0 {
+                        return 0;
+                    }
+                    eprintln!(
+                        "{LLD_DRIVER_BIN_NAME} (prelink-cache): mold exited {code}; falling back to rust-lld"
+                    );
+                }
+                let mut native_args = outcome.rewritten_args;
+                if let Some(threads) = max_threads {
+                    apply_lld_thread_limit(&mut native_args, threads, meta.flavor);
+                }
+                return spawn_lld_with_optional_rsp(
+                    lld_bin,
+                    &prefix_args,
+                    &native_args,
+                    &tmp_dir,
+                    meta.flavor,
+                    fallback_ref,
+                );
+            }
+            Ok((outcome, false)) if outcome.staged_bitcode_count > 0 => {
                 let mut dtlto_args = outcome.rewritten_args;
                 dtlto_args.push(format!(
                     "--thinlto-distributor={}",
@@ -2911,7 +3020,7 @@ fn run_lld_driver_inner(
                     fallback_ref,
                 );
             }
-            Ok(_outcome) => {
+            Ok((_outcome, false)) => {
                 if dtlto_cfg.transparent_dtlto {
                     let reason = "transparent DTLTO staged 0 bitcode objects".to_string();
                     eprintln!("{LLD_DRIVER_BIN_NAME} (dtlto): {reason}");
@@ -3084,6 +3193,9 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
         .map(PathBuf::from);
     let dtlto_transparent = std::env::var_os(ENV_LLD_DTLTO_TRANSPARENT).is_some_and(|v| v == "1");
     let dtlto_host_stage = std::env::var_os(ENV_LLD_DTLTO_HOST_STAGE).is_some_and(|v| v == "1");
+    let dtlto_mold_bin = std::env::var_os(ENV_LLD_MOLD_BIN)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let dtlto_cfg = match (dtlto_ipc_sock.as_deref(), dtlto_dir.as_deref(), dtlto_helper.as_deref())
     {
         (Some(ipc_sock), Some(dtlto_dir), Some(helper)) => Some(DtltoDriverConfig {
@@ -3093,6 +3205,7 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
             fallback_sentinel: dtlto_fallback_sentinel.as_deref(),
             transparent_dtlto: dtlto_transparent,
             host_stage: dtlto_host_stage,
+            mold_bin: dtlto_mold_bin.as_deref(),
         }),
         _ => None,
     };
@@ -5449,6 +5562,7 @@ exit 0
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: false,
                 host_stage: false,
+                mold_bin: None,
             }),
         );
         assert_eq!(code_a, 0);
@@ -5510,6 +5624,7 @@ exit 0
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: false,
                 host_stage: false,
+                mold_bin: None,
             }),
         );
         assert_eq!(code_b, 0);
@@ -5634,6 +5749,7 @@ exit 1
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: true,
                 host_stage: false,
+                mold_bin: None,
             }),
         );
         assert_eq!(code1, 1);
@@ -5668,6 +5784,7 @@ exit 1
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: true,
                 host_stage: false,
+                mold_bin: None,
             }),
         );
         assert_eq!(code2, 1);
@@ -5699,6 +5816,7 @@ exit 1
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: true,
                 host_stage: false,
+                mold_bin: None,
             }),
         );
         assert_eq!(code3, 1);
@@ -5818,6 +5936,7 @@ exit 0
                         staged_bitcode_count: 1,
                         staged_native_count: 0,
                         staged_total_bytes: 64,
+                        prelink_cache_hit: false,
                     }
                 }
                 other => panic!("expected StageInputs, got {other:?}"),
@@ -5866,6 +5985,7 @@ exit 0
                 fallback_sentinel: Some(&sentinel),
                 transparent_dtlto: true,
                 host_stage: true,
+                mold_bin: None,
             }),
         );
         server.join().unwrap();
@@ -5882,5 +6002,29 @@ exit 0
         assert!(lld_args.contains(&"/__shardc__/dtlto/deadbeef.bc".to_string()));
         assert!(!lld_args.contains(&dep_rlib.to_string_lossy().into_owned()));
         assert!(lld_args.iter().any(|a| a.starts_with("--thinlto-distributor=")));
+    }
+
+    #[test]
+    fn prepare_mold_args_handles_boolean_and_counted_threads_flags() {
+        let args = vec![
+            "--threads".to_string(),
+            "main.o".to_string(),
+            "--threads".to_string(),
+            "8".to_string(),
+            "--thread-count".to_string(),
+            "16".to_string(),
+            "--no-threads".to_string(),
+            "-lc".to_string(),
+        ];
+        let prepared = prepare_mold_args_for_native_link(&args, Some(12)).unwrap();
+        assert_eq!(
+            prepared,
+            vec![
+                "main.o".to_string(),
+                "-lc".to_string(),
+                "--no-fork".to_string(),
+                "--threads=12".to_string(),
+            ]
+        );
     }
 }

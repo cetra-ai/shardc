@@ -134,6 +134,74 @@ pub struct BaseSysrootBundle {
     pub ext_bytes: Option<Vec<u8>>,
     /// Darwin-only: encoded `"sysroot/ext"` TreeBundle byte length.
     pub ext_byte_len: Option<u64>,
+    /// Optional stat snapshots of every filesystem path probed during an augmented sysroot
+    /// build (populated on Linux when all probed paths could be snapshotted cleanly; `None`
+    /// disables caching fail-closed).
+    pub watched_files: Option<Vec<(PathBuf, WatchedPathStat)>>,
+}
+
+/// Platform stat fingerprint for validating cached augmented sysroot inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatFingerprint {
+    pub len: u64,
+    pub mtime_secs: i64,
+    pub mtime_nanos: i64,
+    pub ctime_secs: i64,
+    pub ctime_nanos: i64,
+    pub dev: u64,
+    pub ino: u64,
+    pub mode: u32,
+}
+
+/// Paired `lstat` + `stat` snapshot for a watched file or directory.
+/// Captures creation/deletion (`None` vs `Some`), symlink retargeting (`lstat` + `stat`),
+/// in-place mutation (`mtime`/`ctime`/`len`), and inode replacement (`dev`/`ino`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchedPathStat {
+    pub lstat: Option<StatFingerprint>,
+    pub stat: Option<StatFingerprint>,
+}
+
+/// Captures a fail-closed paired `lstat` + `stat` snapshot for `path`.
+/// Returns `None` on non-Unix platforms or on any I/O error other than `NotFound`
+/// (e.g. `EACCES`, `ELOOP`), signaling callers to skip caching / treat as a cache miss.
+pub fn snapshot_watched_path_stat(path: &Path) -> Option<WatchedPathStat> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::MetadataExt;
+
+        let fp = |meta: &fs::Metadata| StatFingerprint {
+            len: meta.len(),
+            mtime_secs: meta.mtime(),
+            mtime_nanos: meta.mtime_nsec(),
+            ctime_secs: meta.ctime(),
+            ctime_nanos: meta.ctime_nsec(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mode: meta.mode(),
+        };
+
+        let lstat = match fs::symlink_metadata(path) {
+            Ok(m) => Some(fp(&m)),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(_) => return None,
+        };
+        let stat = match fs::metadata(path) {
+            Ok(m) => Some(fp(&m)),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(_) => return None,
+        };
+        Some(WatchedPathStat { lstat, stat })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// Cached unpacked client base sysroot data held in memory (e.g. by the client daemon)
@@ -988,10 +1056,11 @@ mod linux {
         AugmentedSysrootRequest, BaseSysrootBundle, BaseSysrootCacheData, ElfStubCache,
         ExternalLibKind, ExternalLibRequest, ExternalSysrootError, InTargetNativeEntry,
         MAX_SYSROOT_EXT_DIRS, MAX_SYSROOT_METADATA_BYTES, SYSROOT_METADATA_REL_PATH,
-        SYSROOT_METADATA_VERSION, StaticBudget, SysrootFlavor, SysrootMetadata,
+        SYSROOT_METADATA_VERSION, StaticBudget, SysrootFlavor, SysrootMetadata, WatchedPathStat,
         can_capture_sibling_static_within_budget, deduplicate_entries, file_starts_with_ar_magic,
-        is_shared_library_filename, make_stub_cache_key, read_magic_prefix, validate_pt_interp,
-        validate_single_filename, validate_static_archive,
+        is_shared_library_filename, make_stub_cache_key, read_magic_prefix,
+        snapshot_watched_path_stat, validate_pt_interp, validate_single_filename,
+        validate_static_archive,
     };
     use crate::client::linker_script::{
         MAX_LINKER_SCRIPT_BYTES, looks_like_gnu_linker_script, parse_gnu_linker_script,
@@ -1371,10 +1440,65 @@ mod linux {
                 ext_digest: None,
                 ext_bytes: None,
                 ext_byte_len: None,
+                watched_files: None,
             },
             entries: deduped,
             cc_lib_dirs,
         })
+    }
+
+    fn record_watched_path(
+        path: &Path,
+        watched: &mut BTreeMap<PathBuf, WatchedPathStat>,
+        watch_incomplete: &mut bool,
+    ) {
+        if *watch_incomplete || watched.contains_key(path) {
+            return;
+        }
+        match snapshot_watched_path_stat(path) {
+            Some(st) => {
+                watched.insert(path.to_path_buf(), st);
+            }
+            None => {
+                *watch_incomplete = true;
+            }
+        }
+    }
+
+    fn is_file_watched(
+        path: &Path,
+        watched: &mut BTreeMap<PathBuf, WatchedPathStat>,
+        watch_incomplete: &mut bool,
+    ) -> bool {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Ok(_) => {
+                record_watched_path(path, watched, watch_incomplete);
+                path.is_file()
+            }
+            Err(_) => {
+                *watch_incomplete = true;
+                path.is_file()
+            }
+        }
+    }
+
+    fn file_starts_with_ar_magic_watched(
+        path: &Path,
+        watched: &mut BTreeMap<PathBuf, WatchedPathStat>,
+        watch_incomplete: &mut bool,
+    ) -> bool {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Ok(_) => {
+                record_watched_path(path, watched, watch_incomplete);
+                file_starts_with_ar_magic(path)
+            }
+            Err(_) => {
+                *watch_incomplete = true;
+                file_starts_with_ar_magic(path)
+            }
+        }
     }
 
     fn resolve_external_lib_file(
@@ -1382,6 +1506,8 @@ mod linux {
         script_dir: Option<&Path>,
         external_search_dirs: &[PathBuf],
         cc_lib_dirs: &[PathBuf],
+        watched: &mut BTreeMap<PathBuf, WatchedPathStat>,
+        watch_incomplete: &mut bool,
     ) -> Option<PathBuf> {
         let raw = raw.strip_prefix('=').unwrap_or(raw);
         if raw.is_empty() {
@@ -1389,26 +1515,30 @@ mod linux {
         }
         let p = Path::new(raw);
         if p.is_absolute() {
-            return p.is_file().then(|| p.to_path_buf());
+            return is_file_watched(p, watched, watch_incomplete).then(|| p.to_path_buf());
+        }
+        if p.parent().is_some_and(|par| !par.as_os_str().is_empty()) {
+            *watch_incomplete = true;
         }
         if let Some(dir) = script_dir {
             let candidate = dir.join(p);
-            if candidate.is_file() {
+            if is_file_watched(&candidate, watched, watch_incomplete) {
                 return Some(candidate);
             }
         }
         for dir in external_search_dirs {
             let candidate = dir.join(p);
-            if candidate.is_file() {
+            if is_file_watched(&candidate, watched, watch_incomplete) {
                 return Some(candidate);
             }
         }
         for dir in cc_lib_dirs {
             let candidate = dir.join(p);
-            if candidate.is_file() {
+            if is_file_watched(&candidate, watched, watch_incomplete) {
                 return Some(candidate);
             }
         }
+        *watch_incomplete = true;
         cc_print_file_name(raw)
     }
 
@@ -1457,6 +1587,8 @@ mod linux {
         entries: &mut Vec<TreeEntry>,
         stub_cache: &mut ElfStubCache,
         followups: &mut Vec<ExternalLibRequest>,
+        watched: &mut BTreeMap<PathBuf, WatchedPathStat>,
+        watch_incomplete: &mut bool,
     ) -> Result<(), ExternalSysrootError> {
         validate_single_filename(entry_basename, "library entry").map_err(|e| {
             ExternalSysrootError::InvalidLibrary {
@@ -1464,11 +1596,13 @@ mod linux {
                 reason: e.to_string(),
             }
         })?;
+        record_watched_path(path, watched, watch_incomplete);
         let canonical =
             fs::canonicalize(path).map_err(|e| ExternalSysrootError::InvalidLibrary {
                 path: path.display().to_string(),
                 reason: format!("failed to canonicalize library path: {e}"),
             })?;
+        record_watched_path(&canonical, watched, watch_incomplete);
         let visit_key = (
             dest_subdir.to_string(),
             canonical.clone(),
@@ -1586,6 +1720,9 @@ mod linux {
                 }
             })?;
             let script_dir = path.parent();
+            if let Some(sd) = script_dir {
+                record_watched_path(sd, watched, watch_incomplete);
+            }
             let mut local_followups = Vec::new();
             let rewritten = rewrite_gnu_linker_script(
                 &parsed,
@@ -1595,6 +1732,8 @@ mod linux {
                         script_dir,
                         external_search_dirs,
                         cc_lib_dirs,
+                        watched,
+                        watch_incomplete,
                     )
                     .ok_or_else(|| ExternalSysrootError::InvalidLibrary {
                         path: path.display().to_string(),
@@ -1626,6 +1765,8 @@ mod linux {
                         entries,
                         stub_cache,
                         followups,
+                        watched,
+                        watch_incomplete,
                     )?;
                     Ok(format!("=/{dest_subdir}/{ref_base}"))
                 },
@@ -1674,6 +1815,8 @@ mod linux {
         lib: &ExternalLibRequest,
         in_target_native_dirs: &[PathBuf],
         allow_external_dylibs: bool,
+        watched: &mut BTreeMap<PathBuf, WatchedPathStat>,
+        watch_incomplete: &mut bool,
     ) -> bool {
         for dir in in_target_native_dirs {
             match lib.kind {
@@ -1684,19 +1827,26 @@ mod linux {
                     } else {
                         format!("lib{}.a", lib.name)
                     };
-                    if file_starts_with_ar_magic(&dir.join(&fname)) {
+                    if file_starts_with_ar_magic_watched(&dir.join(&fname), watched, watch_incomplete)
+                    {
                         return true;
                     }
                 }
                 ExternalLibKind::Dylib | ExternalLibKind::AnyHint => {
                     if allow_external_dylibs {
                         if lib.verbatim {
-                            if dir.join(&lib.name).is_file() {
+                            if is_file_watched(&dir.join(&lib.name), watched, watch_incomplete) {
                                 return true;
                             }
-                        } else if dir.join(format!("lib{}.so", lib.name)).is_file()
-                            || file_starts_with_ar_magic(&dir.join(format!("lib{}.a", lib.name)))
-                        {
+                        } else if is_file_watched(
+                            &dir.join(format!("lib{}.so", lib.name)),
+                            watched,
+                            watch_incomplete,
+                        ) || file_starts_with_ar_magic_watched(
+                            &dir.join(format!("lib{}.a", lib.name)),
+                            watched,
+                            watch_incomplete,
+                        ) {
                             return true;
                         }
                     } else {
@@ -1705,7 +1855,11 @@ mod linux {
                         } else {
                             format!("lib{}.a", lib.name)
                         };
-                        if file_starts_with_ar_magic(&dir.join(&fname)) {
+                        if file_starts_with_ar_magic_watched(
+                            &dir.join(&fname),
+                            watched,
+                            watch_incomplete,
+                        ) {
                             return true;
                         }
                     }
@@ -1739,6 +1893,8 @@ mod linux {
         let mut visited: HashSet<(String, PathBuf, String)> = HashSet::new();
         let mut ext_entries: Vec<TreeEntry> = Vec::new();
         let mut populated_slots: BTreeSet<usize> = BTreeSet::new();
+        let mut watched_paths: BTreeMap<PathBuf, WatchedPathStat> = BTreeMap::new();
+        let mut watch_incomplete = false;
 
         let n_ext = req.external_search_dirs.len();
         let base_cc_canon_dirs: HashSet<PathBuf> = base
@@ -1771,9 +1927,9 @@ mod linux {
                 let expected_a_rel = format!("lib/{a_name}");
                 let in_base_archive = base.entries.iter().any(|e| e.rel_path == expected_a_rel);
                 if lib.kind == ExternalLibKind::Static {
-                    let in_ext_dirs = non_system_ext_dirs
-                        .iter()
-                        .any(|d| d.join(&a_name).is_file());
+                    let in_ext_dirs = non_system_ext_dirs.iter().any(|d| {
+                        is_file_watched(&d.join(&a_name), &mut watched_paths, &mut watch_incomplete)
+                    });
                     if in_base_archive && !in_ext_dirs {
                         continue;
                     }
@@ -1781,9 +1937,17 @@ mod linux {
                     || in_base_archive
                 {
                     let so_name = format!("lib{}.so", lib.name);
-                    let in_ext_dirs = non_system_ext_dirs
-                        .iter()
-                        .any(|d| d.join(&so_name).is_file() || d.join(&a_name).is_file());
+                    let in_ext_dirs = non_system_ext_dirs.iter().any(|d| {
+                        is_file_watched(
+                            &d.join(&so_name),
+                            &mut watched_paths,
+                            &mut watch_incomplete,
+                        ) || is_file_watched(
+                            &d.join(&a_name),
+                            &mut watched_paths,
+                            &mut watch_incomplete,
+                        )
+                    });
                     if !in_ext_dirs {
                         continue;
                     }
@@ -1791,7 +1955,13 @@ mod linux {
             }
 
             // 3. Skip libs already satisfied inside in_target_native_dirs.
-            if is_satisfied_in_target(&lib, req.in_target_native_dirs, req.allow_external_dylibs) {
+            if is_satisfied_in_target(
+                &lib,
+                req.in_target_native_dirs,
+                req.allow_external_dylibs,
+                &mut watched_paths,
+                &mut watch_incomplete,
+            ) {
                 continue;
             }
 
@@ -1823,7 +1993,8 @@ mod linux {
                                 format!("lib{}.a", lib.name)
                             };
                             let candidate = dir.join(&fname);
-                            if candidate.is_file() {
+                            if is_file_watched(&candidate, &mut watched_paths, &mut watch_incomplete)
+                            {
                                 capture_library_file_into(
                                     &candidate,
                                     &fname,
@@ -1838,6 +2009,8 @@ mod linux {
                                     &mut ext_entries,
                                     stub_cache,
                                     &mut followups,
+                                    &mut watched_paths,
+                                    &mut watch_incomplete,
                                 )?;
                                 populated_slots.insert(slot_idx);
                                 resolved_any = true;
@@ -1847,7 +2020,11 @@ mod linux {
                         ExternalLibKind::Dylib => {
                             if lib.verbatim {
                                 let candidate = dir.join(&lib.name);
-                                if candidate.is_file() {
+                                if is_file_watched(
+                                    &candidate,
+                                    &mut watched_paths,
+                                    &mut watch_incomplete,
+                                ) {
                                     capture_library_file_into(
                                         &candidate,
                                         &lib.name,
@@ -1862,6 +2039,8 @@ mod linux {
                                         &mut ext_entries,
                                         stub_cache,
                                         &mut followups,
+                                        &mut watched_paths,
+                                        &mut watch_incomplete,
                                     )?;
                                     populated_slots.insert(slot_idx);
                                     resolved_any = true;
@@ -1870,7 +2049,11 @@ mod linux {
                             } else {
                                 let so_name = format!("lib{}.so", lib.name);
                                 let so_path = dir.join(&so_name);
-                                if so_path.is_file() {
+                                if is_file_watched(
+                                    &so_path,
+                                    &mut watched_paths,
+                                    &mut watch_incomplete,
+                                ) {
                                     if !req.allow_external_dylibs {
                                         return Err(
                                             ExternalSysrootError::DisallowedDylibForProcMacro {
@@ -1892,6 +2075,8 @@ mod linux {
                                         &mut ext_entries,
                                         stub_cache,
                                         &mut followups,
+                                        &mut watched_paths,
+                                        &mut watch_incomplete,
                                     )?;
                                     populated_slots.insert(slot_idx);
                                     resolved_any = true;
@@ -1899,7 +2084,11 @@ mod linux {
                                 }
                                 let a_name = format!("lib{}.a", lib.name);
                                 let a_path = dir.join(&a_name);
-                                if a_path.is_file() {
+                                if is_file_watched(
+                                    &a_path,
+                                    &mut watched_paths,
+                                    &mut watch_incomplete,
+                                ) {
                                     capture_library_file_into(
                                         &a_path,
                                         &a_name,
@@ -1914,6 +2103,8 @@ mod linux {
                                         &mut ext_entries,
                                         stub_cache,
                                         &mut followups,
+                                        &mut watched_paths,
+                                        &mut watch_incomplete,
                                     )?;
                                     populated_slots.insert(slot_idx);
                                     resolved_any = true;
@@ -1924,7 +2115,11 @@ mod linux {
                         ExternalLibKind::AnyHint => {
                             if lib.verbatim {
                                 let candidate = dir.join(&lib.name);
-                                if candidate.is_file() {
+                                if is_file_watched(
+                                    &candidate,
+                                    &mut watched_paths,
+                                    &mut watch_incomplete,
+                                ) {
                                     capture_library_file_into(
                                         &candidate,
                                         &lib.name,
@@ -1939,6 +2134,8 @@ mod linux {
                                         &mut ext_entries,
                                         stub_cache,
                                         &mut followups,
+                                        &mut watched_paths,
+                                        &mut watch_incomplete,
                                     )?;
                                     populated_slots.insert(slot_idx);
                                     resolved_any = true;
@@ -1949,7 +2146,11 @@ mod linux {
                                 let a_name = format!("lib{}.a", lib.name);
                                 let so_path = dir.join(&so_name);
                                 let a_path = dir.join(&a_name);
-                                if so_path.is_file() {
+                                if is_file_watched(
+                                    &so_path,
+                                    &mut watched_paths,
+                                    &mut watch_incomplete,
+                                ) {
                                     capture_library_file_into(
                                         &so_path,
                                         &so_name,
@@ -1964,13 +2165,17 @@ mod linux {
                                         &mut ext_entries,
                                         stub_cache,
                                         &mut followups,
+                                        &mut watched_paths,
+                                        &mut watch_incomplete,
                                     )?;
-                                    if a_path.is_file()
-                                        && can_capture_sibling_static_within_budget(
-                                            &a_path,
-                                            &static_budget,
-                                        )
-                                    {
+                                    if is_file_watched(
+                                        &a_path,
+                                        &mut watched_paths,
+                                        &mut watch_incomplete,
+                                    ) && can_capture_sibling_static_within_budget(
+                                        &a_path,
+                                        &static_budget,
+                                    ) {
                                         capture_library_file_into(
                                             &a_path,
                                             &a_name,
@@ -1985,12 +2190,18 @@ mod linux {
                                             &mut ext_entries,
                                             stub_cache,
                                             &mut followups,
+                                            &mut watched_paths,
+                                            &mut watch_incomplete,
                                         )?;
                                     }
                                     populated_slots.insert(slot_idx);
                                     resolved_any = true;
                                     break 'search;
-                                } else if a_path.is_file() {
+                                } else if is_file_watched(
+                                    &a_path,
+                                    &mut watched_paths,
+                                    &mut watch_incomplete,
+                                ) {
                                     capture_library_file_into(
                                         &a_path,
                                         &a_name,
@@ -2005,6 +2216,8 @@ mod linux {
                                         &mut ext_entries,
                                         stub_cache,
                                         &mut followups,
+                                        &mut watched_paths,
+                                        &mut watch_incomplete,
                                     )?;
                                     populated_slots.insert(slot_idx);
                                     resolved_any = true;
@@ -2012,12 +2225,20 @@ mod linux {
                                 }
                             } else {
                                 let so_name = format!("lib{}.so", lib.name);
-                                if dir.join(&so_name).is_file() {
+                                if is_file_watched(
+                                    &dir.join(&so_name),
+                                    &mut watched_paths,
+                                    &mut watch_incomplete,
+                                ) {
                                     saw_disallowed_dylib_for_hint = true;
                                 }
                                 let a_name = format!("lib{}.a", lib.name);
                                 let a_path = dir.join(&a_name);
-                                if a_path.is_file() {
+                                if is_file_watched(
+                                    &a_path,
+                                    &mut watched_paths,
+                                    &mut watch_incomplete,
+                                ) {
                                     capture_library_file_into(
                                         &a_path,
                                         &a_name,
@@ -2032,6 +2253,8 @@ mod linux {
                                         &mut ext_entries,
                                         stub_cache,
                                         &mut followups,
+                                        &mut watched_paths,
+                                        &mut watch_incomplete,
                                     )?;
                                     populated_slots.insert(slot_idx);
                                     resolved_any = true;
@@ -2059,9 +2282,13 @@ mod linux {
             }
         }
 
+        let watched_files = (!watch_incomplete).then(|| watched_paths.into_iter().collect());
+
         // 5. Fast path: zero ext/ entries added.
         if ext_entries.is_empty() {
-            return Ok(base.bundle.clone());
+            let mut out = base.bundle.clone();
+            out.watched_files = watched_files;
+            return Ok(out);
         }
 
         // 6. Collect populated ext_dirs in strictly ascending numeric order.
@@ -2121,6 +2348,7 @@ mod linux {
             ext_digest: None,
             ext_bytes: None,
             ext_byte_len: None,
+            watched_files,
         })
     }
 
@@ -2949,6 +3177,7 @@ pub mod darwin {
                 ext_digest: None,
                 ext_bytes: None,
                 ext_byte_len: None,
+                watched_files: None,
             },
             entries: deduped,
             cc_lib_dirs: Vec::new(),
@@ -3744,6 +3973,7 @@ pub mod darwin {
             ext_digest,
             ext_bytes,
             ext_byte_len,
+            watched_files: None,
         })
     }
 
@@ -4642,6 +4872,7 @@ pub mod windows_msvc {
                 ext_digest: None,
                 ext_bytes: None,
                 ext_byte_len: None,
+                watched_files: None,
             },
             entries: deduped,
             cc_lib_dirs: vec![
@@ -4974,6 +5205,7 @@ pub mod windows_msvc {
             ext_digest,
             ext_bytes,
             ext_byte_len,
+            watched_files: None,
         })
     }
 

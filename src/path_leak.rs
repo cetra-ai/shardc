@@ -1184,6 +1184,89 @@ fn scan_ar_archive(
     }
 }
 
+fn common_needle_prefix(needles: &PathLeakNeedles) -> &[u8] {
+    let mut iter = needles
+        .src_needles
+        .iter()
+        .chain(needles.out_needles.iter())
+        .filter(|n| !n.is_empty());
+    let Some(first) = iter.next() else {
+        return &[];
+    };
+    let mut prefix = first.as_slice();
+    for n in iter {
+        let common = prefix
+            .iter()
+            .zip(n.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        prefix = &prefix[..common];
+        if prefix.is_empty() {
+            break;
+        }
+    }
+    prefix
+}
+
+#[inline]
+fn byte_rarity_rank(b: u8) -> u8 {
+    match b {
+        0x00 => 0,
+        b' ' | b'/' | b'.' | b'-' => 1,
+        b'e' | b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' => 2,
+        b'0'..=b'9' => 3,
+        b'l' | b'd' | b'u' | b'c' | b'm' | b'p' | b'_' => 4,
+        b'h' | b'g' | b'b' | b'f' | b'y' | b'w' | b'k' | b'v' => 5,
+        b'x' | b'z' | b'j' | b'q' => 7,
+        _ => 6,
+    }
+}
+
+#[inline]
+fn pick_anchor_index(needle: &[u8]) -> usize {
+    let mut best_idx = 0usize;
+    let mut best_rank = 0u8;
+    for (idx, &b) in needle.iter().enumerate() {
+        let rank = byte_rarity_rank(b);
+        if rank > best_rank {
+            best_rank = rank;
+            best_idx = idx;
+        }
+    }
+    best_idx
+}
+
+#[inline]
+fn find_byte_simd(haystack: &[u8], byte: u8) -> Option<usize> {
+    if haystack.is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `haystack.as_ptr()` is valid for `haystack.len()` bytes; `memchr` only reads
+        // within `[ptr, ptr + len)` and returns either null or a pointer inside that slice.
+        let ptr = unsafe {
+            libc::memchr(
+                haystack.as_ptr().cast::<libc::c_void>(),
+                libc::c_int::from(byte),
+                haystack.len(),
+            )
+        };
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `libc::memchr` guarantees `ptr` points within `[haystack.as_ptr(),
+            // haystack.as_ptr() + haystack.len())`, both are in the same Rust slice allocation
+            // (`len <= isize::MAX`), and `ptr >= haystack.as_ptr()`.
+            Some(unsafe { ptr.cast::<u8>().offset_from(haystack.as_ptr()) as usize })
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        haystack.iter().position(|&b| b == byte)
+    }
+}
+
 fn scan_range_streaming(
     reader: &dyn RandomRead,
     start: u64,
@@ -1203,6 +1286,11 @@ fn scan_range_streaming(
         return true;
     }
 
+    // When all needles share a prefix >= 4 bytes (e.g., `/__shardc__/` in linux-ns bwrap mode),
+    // one SIMD prefilter scan per chunk skips all individual needle checks on 99.99%+ of chunks.
+    let shared_prefix = common_needle_prefix(needles);
+    let use_shared_prefix = shared_prefix.len() >= 4;
+
     let overlap = max_needle - 1;
     let mut buf = vec![0u8; overlap + CHUNK_SIZE];
     let mut carry = 0usize;
@@ -1219,21 +1307,23 @@ fn scan_range_streaming(
         let window_len = carry + to_read;
         let window = &buf[..window_len];
 
-        if !out.embeds_src
-            && needles
-                .src_needles
-                .iter()
-                .any(|n| !n.is_empty() && contains_subslice(window, n))
-        {
-            out.embeds_src = true;
-        }
-        if !out.embeds_out
-            && needles
-                .out_needles
-                .iter()
-                .any(|n| !n.is_empty() && contains_subslice(window, n))
-        {
-            out.embeds_out = true;
+        if !use_shared_prefix || contains_subslice(window, shared_prefix) {
+            if !out.embeds_src
+                && needles
+                    .src_needles
+                    .iter()
+                    .any(|n| !n.is_empty() && contains_subslice(window, n))
+            {
+                out.embeds_src = true;
+            }
+            if !out.embeds_out
+                && needles
+                    .out_needles
+                    .iter()
+                    .any(|n| !n.is_empty() && contains_subslice(window, n))
+            {
+                out.embeds_out = true;
+            }
         }
 
         let new_carry = window_len.min(overlap);
@@ -1246,21 +1336,25 @@ fn scan_range_streaming(
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    let Some((&first, rest)) = needle.split_first() else {
+    if needle.is_empty() {
         return true;
-    };
+    }
     if needle.len() > haystack.len() {
         return false;
     }
-    let limit = haystack.len() - rest.len();
-    let mut i = 0;
-    while i < limit {
-        if let Some(rel) = haystack[i..limit].iter().position(|&b| b == first) {
-            let idx = i + rel;
-            if &haystack[idx + 1..idx + 1 + rest.len()] == rest {
+    let anchor_idx = pick_anchor_index(needle);
+    let anchor = needle[anchor_idx];
+    let tail_after_anchor = needle.len() - 1 - anchor_idx;
+    let mut start = 0usize;
+    while start + needle.len() <= haystack.len() {
+        let search_start = start + anchor_idx;
+        let search_end = haystack.len() - tail_after_anchor;
+        if let Some(rel) = find_byte_simd(&haystack[search_start..search_end], anchor) {
+            let cand = start + rel;
+            if &haystack[cand..cand + needle.len()] == needle {
                 return true;
             }
-            i = idx + 1;
+            start = cand + 1;
         } else {
             break;
         }
@@ -2940,5 +3034,20 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn simd_contains_subslice_handles_boundaries_and_repeated_anchors() {
+        assert!(contains_subslice(b"", b""));
+        assert!(contains_subslice(b"abc", b""));
+        assert!(!contains_subslice(b"", b"a"));
+        assert!(!contains_subslice(b"ab", b"abc"));
+        assert!(contains_subslice(b"/__shardc__/src", b"/__shardc__/src"));
+        assert!(contains_subslice(b"____/__shardc__/out", b"/__shardc__/out"));
+        assert!(contains_subslice(b"/__shardc__/ws____", b"/__shardc__/ws"));
+        assert!(!contains_subslice(b"____/__shardc__/x___", b"/__shardc__/src"));
+        assert!(contains_subslice(b"a", b"a"));
+        assert!(contains_subslice(b"___abc_", b"abc_"));
+        assert!(contains_subslice(b"\x00\x00\xff\xfe", b"\xff\xfe"));
     }
 }

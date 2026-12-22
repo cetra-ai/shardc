@@ -1281,6 +1281,7 @@ async fn handle_bridge_ipc_connection(
                             staged_bitcode_count: outcome.staged_bitcode_count,
                             staged_native_count: outcome.staged_native_count,
                             staged_total_bytes: outcome.staged_total_bytes,
+                            prelink_cache_hit: false,
                         },
                         staged_bc_digests,
                     ))

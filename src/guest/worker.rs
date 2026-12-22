@@ -2212,11 +2212,16 @@ async fn execute_rustc_job(
         Some(DtltoLinkLeaderConfig {
             llvm_major: req.dtlto_llvm_major,
             target_triple: req.target_triple.clone(),
+            tenant_id: String::new(),
             bridge,
             local_clang_bin,
             work_dir: state.sandbox_mgr.work_dir.clone(),
             transparent_dtlto: thinlto_mode == ThinLtoMode::TransparentDtlto,
+            scoped_rlib_dtlto: thinlto_mode == ThinLtoMode::ScopedRlibDtlto,
             rlib_unpack_cache: None,
+            prelink_cache: None,
+            cas: None,
+            mold_bin: None,
             input_rlib_digests: Arc::new(HashMap::new()),
         })
     } else {

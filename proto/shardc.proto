@@ -76,6 +76,7 @@ enum RustdocMergeMode {
 enum ThinLtoMode {
   THIN_LTO_MODE_DEFAULT = 0;
   THIN_LTO_MODE_TRANSPARENT_DTLTO = 1;
+  THIN_LTO_MODE_SCOPED_RLIB_DTLTO = 2;
 }
 
 message ActionResult {
@@ -464,6 +465,7 @@ message BinaryDeltaDelivery {
     bytes inline_bytes = 6;
     bool transient_uploaded = 7;
     string presigned_get_url = 8;
+    string cas_blob_digest = 9;
   }
 }
 
