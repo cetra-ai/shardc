@@ -17,6 +17,7 @@ use crate::platform::is_hardlink_fallback_error;
 pub const DELTA_BASES_DIR_NAME: &str = "delta_bases";
 const DELTA_BASES_TMP_DIR_NAME: &str = "tmp";
 const DELTA_BASES_NAMESPACES_DIR_NAME: &str = "namespaces";
+const MAX_PENDING_SUBTREE_CVS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DeltaBaseKey {
@@ -48,6 +49,7 @@ pub struct DeltaBasePin {
     key: DeltaBaseKey,
     path: PathBuf,
     size_bytes: u64,
+    subtree_cvs: Option<Arc<[[u8; 32]]>>,
 }
 
 impl std::fmt::Debug for DeltaBasePin {
@@ -56,6 +58,10 @@ impl std::fmt::Debug for DeltaBasePin {
             .field("key", &self.key)
             .field("path", &self.path)
             .field("size_bytes", &self.size_bytes)
+            .field(
+                "subtree_cvs_len",
+                &self.subtree_cvs.as_ref().map(|cvs| cvs.len()),
+            )
             .finish()
     }
 }
@@ -75,6 +81,10 @@ impl DeltaBasePin {
 
     pub fn tenant_namespace(&self) -> &str {
         &self.key.tenant_namespace
+    }
+
+    pub fn subtree_cvs(&self) -> Option<&[[u8; 32]]> {
+        self.subtree_cvs.as_deref()
     }
 }
 
@@ -148,11 +158,13 @@ struct CacheEntry {
     size_bytes: u64,
     pin_count: usize,
     last_used_seq: u64,
+    subtree_cvs: Option<Arc<[[u8; 32]]>>,
 }
 
 #[derive(Debug, Default)]
 struct CacheIndex {
     entries: HashMap<DeltaBaseKey, CacheEntry>,
+    pending_subtree_cvs: HashMap<DeltaBaseKey, (u64, Arc<[[u8; 32]]>)>,
     total_bytes: u64,
     next_seq: u64,
 }
@@ -305,6 +317,7 @@ impl DeltaBaseCache {
                     size_bytes,
                     pin_count: 0,
                     last_used_seq: seq,
+                    subtree_cvs: None,
                 },
             );
         }
@@ -352,6 +365,44 @@ impl DeltaBaseCache {
         }
     }
 
+    /// Stores precomputed `16 MiB` BLAKE3 subtree chaining values for `(tenant_id, digest)`
+    /// in memory so subsequent `pin` / `ingest_and_pin` calls can skip reading unchanged
+    /// stripes during binary delta encoding. No-op when disabled or when inputs are invalid
+    /// or `cvs.len() < 2`.
+    pub fn record_subtree_cvs(&self, tenant_id: &str, digest: &str, cvs: Arc<[[u8; 32]]>) {
+        if !self.enabled || cvs.len() < 2 {
+            return;
+        }
+        let Ok(tenant_ns) = normalize_delta_tenant_namespace(tenant_id) else {
+            return;
+        };
+        if validate_digest(digest).is_err() {
+            return;
+        }
+        let key = DeltaBaseKey {
+            tenant_namespace: tenant_ns.to_string(),
+            digest: digest.to_string(),
+        };
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = inner.entries.get_mut(&key) {
+            if entry.subtree_cvs.is_none() {
+                entry.subtree_cvs = Some(cvs);
+            }
+            return;
+        }
+        let seq = inner.alloc_seq();
+        inner.pending_subtree_cvs.insert(key, (seq, cvs));
+        if inner.pending_subtree_cvs.len() > MAX_PENDING_SUBTREE_CVS
+            && let Some(oldest_key) = inner
+                .pending_subtree_cvs
+                .iter()
+                .min_by_key(|(_, (s, _))| *s)
+                .map(|(k, _)| k.clone())
+        {
+            inner.pending_subtree_cvs.remove(&oldest_key);
+        }
+    }
+
     /// Pins an existing `(tenant_namespace, digest)` entry if present on disk.
     /// Returns `Ok(None)` immediately when disabled; when enabled, validates `tenant_id` and
     /// `digest` and returns `Ok(None)` if not present or `Err` on invalid namespace/digest.
@@ -384,17 +435,23 @@ impl DeltaBaseCache {
             return Ok(None);
         }
 
+        let pending = inner.pending_subtree_cvs.remove(&key).map(|(_, cvs)| cvs);
         let seq = inner.alloc_seq();
         let entry = inner.entries.get_mut(&key).expect("entry present");
         entry.pin_count += 1;
         entry.last_used_seq = seq;
+        if entry.subtree_cvs.is_none() {
+            entry.subtree_cvs = pending;
+        }
         let size_bytes = entry.size_bytes;
+        let subtree_cvs = entry.subtree_cvs.clone();
 
         Ok(Some(DeltaBasePin {
             cache: Arc::clone(self),
             key,
             path,
             size_bytes,
+            subtree_cvs,
         }))
     }
 
@@ -433,16 +490,22 @@ impl DeltaBaseCache {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = inner.entries.get(&key) {
                 if is_regular_file(&final_path) {
+                    let pending = inner.pending_subtree_cvs.remove(&key).map(|(_, cvs)| cvs);
                     let seq = inner.alloc_seq();
                     let entry = inner.entries.get_mut(&key).expect("entry present");
                     entry.pin_count += 1;
                     entry.last_used_seq = seq;
+                    if entry.subtree_cvs.is_none() {
+                        entry.subtree_cvs = pending;
+                    }
                     let existing_size = entry.size_bytes;
+                    let subtree_cvs = entry.subtree_cvs.clone();
                     return Ok(Some(DeltaBasePin {
                         cache: Arc::clone(self),
                         key,
                         path: final_path,
                         size_bytes: existing_size,
+                        subtree_cvs,
                     }));
                 } else if entry.pin_count == 0 {
                     let stale_size = entry.size_bytes;
@@ -512,17 +575,23 @@ impl DeltaBaseCache {
 
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if is_regular_file(&final_path) && inner.entries.contains_key(&key) {
+            let pending = inner.pending_subtree_cvs.remove(&key).map(|(_, cvs)| cvs);
             let seq = inner.alloc_seq();
             let existing = inner.entries.get_mut(&key).expect("entry present");
             existing.pin_count += 1;
             existing.last_used_seq = seq;
+            if existing.subtree_cvs.is_none() {
+                existing.subtree_cvs = pending;
+            }
             let existing_size = existing.size_bytes;
+            let subtree_cvs = existing.subtree_cvs.clone();
             drop(guard);
             return Ok(Some(DeltaBasePin {
                 cache: Arc::clone(self),
                 key,
                 path: final_path,
                 size_bytes: existing_size,
+                subtree_cvs,
             }));
         }
 
@@ -540,18 +609,27 @@ impl DeltaBaseCache {
         }
         guard.disarm();
 
+        let pending = inner.pending_subtree_cvs.remove(&key).map(|(_, cvs)| cvs);
         let seq = inner.alloc_seq();
         let new_entry = CacheEntry {
             size_bytes,
             pin_count: 1,
             last_used_seq: seq,
+            subtree_cvs: pending,
         };
         if let Some(old) = inner.entries.insert(key.clone(), new_entry) {
             inner.total_bytes = inner.total_bytes.saturating_sub(old.size_bytes);
             if let Some(inserted) = inner.entries.get_mut(&key) {
                 inserted.pin_count = inserted.pin_count.saturating_add(old.pin_count);
+                if inserted.subtree_cvs.is_none() {
+                    inserted.subtree_cvs = old.subtree_cvs;
+                }
             }
         }
+        let final_subtree_cvs = inner
+            .entries
+            .get(&key)
+            .and_then(|e| e.subtree_cvs.clone());
         inner.total_bytes = inner.total_bytes.saturating_add(size_bytes);
 
         self.evict_unpinned_locked(&mut inner);
@@ -561,6 +639,7 @@ impl DeltaBaseCache {
             key,
             path: final_path,
             size_bytes,
+            subtree_cvs: final_subtree_cvs,
         }))
     }
 
@@ -1050,5 +1129,119 @@ mod tests {
             sentinel.exists(),
             "symlink target contents must not be deleted"
         );
+    }
+
+    #[test]
+    fn subtree_cvs_record_before_and_after_ingest_tenant_isolated_and_bounded() {
+        let tmp = TempDir::new().unwrap();
+        let cache = DeltaBaseCache::open(tmp.path(), 20 * MIB).unwrap();
+
+        let d1 = test_digest(101);
+        let d2 = test_digest(102);
+        let d3 = test_digest(103);
+        let size_12m = (12 * MIB) as usize;
+        let src1 = tmp.path().join("bin1.bin");
+        let src2 = tmp.path().join("bin2.bin");
+        let src3 = tmp.path().join("bin3.bin");
+        write_sized_file(&src1, size_12m, 0x11, 0o755);
+        write_sized_file(&src2, size_12m, 0x22, 0o755);
+        write_sized_file(&src3, size_12m, 0x33, 0o755);
+
+        let cvs_a: Arc<[[u8; 32]]> = Arc::from(vec![[0xAA; 32], [0xBB; 32]]);
+        let cvs_b: Arc<[[u8; 32]]> = Arc::from(vec![[0xCC; 32], [0xDD; 32], [0xEE; 32]]);
+
+        // Single-CV slices are a no-op.
+        let single_cv: Arc<[[u8; 32]]> = Arc::from(vec![[0x99; 32]]);
+        cache.record_subtree_cvs("ten_a", &d3, single_cv);
+        assert!(cache.inner.lock().unwrap().pending_subtree_cvs.is_empty());
+
+        // 1. Record subtree_cvs BEFORE ingest_and_pin -> returned pin and subsequent pin() see it.
+        cache.record_subtree_cvs("ten_a", &d1, Arc::clone(&cvs_a));
+        let pin_a1 = cache
+            .ingest_and_pin("ten_a", &d1, &src1, size_12m as u64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pin_a1.subtree_cvs(), Some(cvs_a.as_ref()));
+        drop(pin_a1);
+        let pin_a1_again = cache.pin("ten_a", &d1).unwrap().unwrap();
+        assert_eq!(pin_a1_again.subtree_cvs(), Some(cvs_a.as_ref()));
+        drop(pin_a1_again);
+
+        // 2. Another tenant ("ten_b") with the same digest does NOT see "ten_a"'s subtree_cvs.
+        let pin_b1 = cache
+            .ingest_and_pin("ten_b", &d1, &src1, size_12m as u64)
+            .unwrap()
+            .unwrap();
+        assert!(pin_b1.subtree_cvs().is_none());
+        drop(pin_b1);
+
+        // 3. Record subtree_cvs AFTER ingest_and_pin -> subsequent pin() returns the recorded CVs.
+        let pin_a2 = cache
+            .ingest_and_pin("ten_a", &d2, &src2, size_12m as u64)
+            .unwrap()
+            .unwrap();
+        assert!(pin_a2.subtree_cvs().is_none());
+        drop(pin_a2);
+        cache.record_subtree_cvs("ten_a", &d2, Arc::clone(&cvs_b));
+        let pin_a2_after = cache.pin("ten_a", &d2).unwrap().unwrap();
+        assert_eq!(pin_a2_after.subtree_cvs(), Some(cvs_b.as_ref()));
+        drop(pin_a2_after);
+
+        // 4. Insert MAX_PENDING_SUBTREE_CVS + 5 pending digests -> bounded and oldest evicted.
+        let total_pending = MAX_PENDING_SUBTREE_CVS + 5;
+        let pending_digests: Vec<String> = (0..total_pending)
+            .map(|i| {
+                let mut h = blake3::Hasher::new();
+                h.update(&i.to_le_bytes());
+                h.finalize().to_hex().to_string()
+            })
+            .collect();
+        for (i, dig) in pending_digests.iter().enumerate() {
+            let cv: Arc<[[u8; 32]]> = Arc::from(vec![[i as u8; 32], [(i as u8).wrapping_add(1); 32]]);
+            cache.record_subtree_cvs("ten_a", dig, cv);
+        }
+        {
+            let inner = cache.inner.lock().unwrap();
+            assert!(inner.pending_subtree_cvs.len() <= MAX_PENDING_SUBTREE_CVS);
+            assert_eq!(inner.pending_subtree_cvs.len(), MAX_PENDING_SUBTREE_CVS);
+            for old_dig in &pending_digests[..5] {
+                let k = DeltaBaseKey {
+                    tenant_namespace: "ten_a".to_string(),
+                    digest: old_dig.clone(),
+                };
+                assert!(
+                    !inner.pending_subtree_cvs.contains_key(&k),
+                    "oldest pending subtree CV {old_dig} should have been evicted"
+                );
+            }
+            for recent_dig in &pending_digests[5..] {
+                let k = DeltaBaseKey {
+                    tenant_namespace: "ten_a".to_string(),
+                    digest: recent_dig.clone(),
+                };
+                assert!(
+                    inner.pending_subtree_cvs.contains_key(&k),
+                    "recent pending subtree CV {recent_dig} should remain"
+                );
+            }
+        }
+
+        // 5. When CacheEntry is LRU-evicted, re-ingesting without recording starts with None.
+        // Currently ("ten_a", d2) is the newest entry (12 MiB) and ("ten_b", d1) is older (12 MiB),
+        // wait: total_bytes is 24 MiB? No, ingesting d2 evicted d1 for ten_a; let's ingest d3 (12 MiB)
+        // which evicts ("ten_b", d1), and then ingest d1 again for ten_a (evicting d2), then
+        // re-ingest d2 without recording -> must have subtree_cvs().is_none().
+        let pin_a3 = cache
+            .ingest_and_pin("ten_a", &d3, &src3, size_12m as u64)
+            .unwrap()
+            .unwrap();
+        drop(pin_a3);
+        // d2 was 12 MiB and d3 is 12 MiB -> d2 was already evicted by d3 under 20 MiB cap!
+        assert!(cache.pin("ten_a", &d2).unwrap().is_none());
+        let pin_a2_reingested = cache
+            .ingest_and_pin("ten_a", &d2, &src2, size_12m as u64)
+            .unwrap()
+            .unwrap();
+        assert!(pin_a2_reingested.subtree_cvs().is_none());
     }
 }

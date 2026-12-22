@@ -126,6 +126,8 @@ pub trait OutputUploader: Send + Sync {
     ) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("download_blob_bytes not supported by this OutputUploader")
     }
+
+    fn record_large_output_subtree_cvs(&self, _digest: &str, _cvs: Arc<[[u8; 32]]>) {}
 }
 
 #[derive(Debug, Clone)]
@@ -4788,6 +4790,7 @@ enum CollectedEmitFile {
         is_valid_macho_exe: bool,
         is_valid_pe_image: bool,
         elf_glibc: ElfGlibcTracker,
+        subtree_cvs: Option<Arc<[[u8; 32]]>>,
     },
 }
 
@@ -7986,95 +7989,110 @@ impl Executor for LocalProcessExecutor {
                                     .unwrap_or(false));
                         let hash_started = std::time::Instant::now();
                         let hint_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-                        let (digest, actual_size, leaks, hash_ms, leak_ms) = if should_scan_leak
-                            && hint_len > 16 * 1024 * 1024
-                        {
-                            // Overlap parallel BLAKE3 `pread` hashing and `read_at`-based path
-                            // leak scanning on the same immutable `&File` fd (neither touches
-                            // the file offset), eliminating sequential leak-scan wall time on
-                            // multi-hundred-MiB `.rlib`s and multi-GiB linked binaries.
-                            let max_threads = std::thread::available_parallelism()
-                                .map(|n| n.get())
-                                .unwrap_or(1)
-                                .min(16);
-                            let (hash_res, hash_elapsed_ms, leaks, leak_elapsed_ms) =
-                                std::thread::scope(|scope| {
-                                    let file_ref = &file;
-                                    let needles_ref = &needles_c;
-                                    let leak_handle = scope.spawn(move || {
-                                        let t = std::time::Instant::now();
-                                        let l = crate::path_leak::scan_file_for_canonical_path_leaks(
+                        let (digest, actual_size, leaks, hash_ms, leak_ms, subtree_cvs) =
+                            if (should_scan_leak || is_linked_binary)
+                                && hint_len > crate::binary_delta::PARALLEL_FILE_HASH_SUBTREE_BYTES
+                            {
+                                // Overlap parallel BLAKE3 `pread` hashing and `read_at`-based path
+                                // leak scanning on the same immutable `&File` fd (neither touches
+                                // the file offset), eliminating sequential leak-scan wall time on
+                                // multi-hundred-MiB `.rlib`s and multi-GiB linked binaries.
+                                let max_threads = std::thread::available_parallelism()
+                                    .map(|n| n.get())
+                                    .unwrap_or(1)
+                                    .min(16);
+                                let (hash_res, hash_elapsed_ms, leaks, leak_elapsed_ms) =
+                                    std::thread::scope(|scope| {
+                                        let file_ref = &file;
+                                        let needles_ref = &needles_c;
+                                        let leak_handle = should_scan_leak.then(|| {
+                                            scope.spawn(move || {
+                                                let t = std::time::Instant::now();
+                                                let l = crate::path_leak::scan_file_for_canonical_path_leaks(
+                                                    file_ref,
+                                                    hint_len,
+                                                    needles_ref,
+                                                );
+                                                (l, t.elapsed().as_millis() as u64)
+                                            })
+                                        });
+                                        let h_res = crate::binary_delta::hash_file_parallel_pread_with_subtrees(
                                             file_ref,
                                             hint_len,
-                                            needles_ref,
+                                            max_threads,
                                         );
-                                        (l, t.elapsed().as_millis() as u64)
+                                        let h_ms = hash_started.elapsed().as_millis() as u64;
+                                        let (l, l_ms) = match leak_handle {
+                                            Some(handle) => handle.join().unwrap_or((
+                                                crate::path_leak::CanonicalPathLeaks {
+                                                    embeds_src: true,
+                                                    embeds_out: true,
+                                                },
+                                                0,
+                                            )),
+                                            None => {
+                                                (crate::path_leak::CanonicalPathLeaks::default(), 0)
+                                            }
+                                        };
+                                        (h_res, h_ms, l, l_ms)
                                     });
-                                    let h_res = crate::binary_delta::hash_file_parallel_pread(
-                                        file_ref,
+                                if let Ok((h, cvs)) = hash_res
+                                    && file.metadata().map(|m| m.len()).unwrap_or(0) == hint_len
+                                {
+                                    let subtree_cvs = (is_linked_binary && cvs.len() >= 2)
+                                        .then(|| Arc::<[[u8; 32]]>::from(cvs));
+                                    (
+                                        h.to_hex().to_string(),
                                         hint_len,
-                                        max_threads,
-                                    );
+                                        leaks,
+                                        hash_elapsed_ms,
+                                        leak_elapsed_ms,
+                                        subtree_cvs,
+                                    )
+                                } else {
+                                    let (d, sz) =
+                                        safe_fs::hash_opened_file_streaming(&mut file).map_err(
+                                            |e| {
+                                                ExecutionOutcome::ExecutionError(format!(
+                                                    "failed hashing output {}: {e}",
+                                                    full_c.display()
+                                                ))
+                                            },
+                                        )?;
                                     let h_ms = hash_started.elapsed().as_millis() as u64;
-                                    let (l, l_ms) = leak_handle.join().unwrap_or((
-                                        crate::path_leak::CanonicalPathLeaks {
-                                            embeds_src: true,
-                                            embeds_out: true,
-                                        },
-                                        0,
-                                    ));
-                                    (h_res, h_ms, l, l_ms)
-                                });
-                            if let Ok(h) = hash_res
-                                && file.metadata().map(|m| m.len()).unwrap_or(0) == hint_len
-                            {
-                                (
-                                    h.to_hex().to_string(),
-                                    hint_len,
-                                    leaks,
-                                    hash_elapsed_ms,
-                                    leak_elapsed_ms,
-                                )
+                                    let lt = std::time::Instant::now();
+                                    let l = if should_scan_leak {
+                                        crate::path_leak::scan_file_for_canonical_path_leaks(
+                                            &file,
+                                            sz,
+                                            &needles_c,
+                                        )
+                                    } else {
+                                        crate::path_leak::CanonicalPathLeaks::default()
+                                    };
+                                    (d, sz, l, h_ms, lt.elapsed().as_millis() as u64, None)
+                                }
                             } else {
                                 let (d, sz) =
-                                    safe_fs::hash_opened_file_streaming(&mut file).map_err(
-                                        |e| {
-                                            ExecutionOutcome::ExecutionError(format!(
-                                                "failed hashing output {}: {e}",
-                                                full_c.display()
-                                            ))
-                                        },
-                                    )?;
+                                    safe_fs::hash_opened_file_streaming(&mut file).map_err(|e| {
+                                        ExecutionOutcome::ExecutionError(format!(
+                                            "failed hashing output {}: {e}",
+                                            full_c.display()
+                                        ))
+                                    })?;
                                 let h_ms = hash_started.elapsed().as_millis() as u64;
-                                let lt = std::time::Instant::now();
-                                let l = crate::path_leak::scan_file_for_canonical_path_leaks(
-                                    &file,
-                                    sz,
-                                    &needles_c,
-                                );
-                                (d, sz, l, h_ms, lt.elapsed().as_millis() as u64)
-                            }
-                        } else {
-                            let (d, sz) =
-                                safe_fs::hash_opened_file_streaming(&mut file).map_err(|e| {
-                                    ExecutionOutcome::ExecutionError(format!(
-                                        "failed hashing output {}: {e}",
-                                        full_c.display()
-                                    ))
-                                })?;
-                            let h_ms = hash_started.elapsed().as_millis() as u64;
-                            let leak_started = std::time::Instant::now();
-                            let l = if should_scan_leak {
-                                crate::path_leak::scan_file_for_canonical_path_leaks(
-                                    &file,
-                                    sz,
-                                    &needles_c,
-                                )
-                            } else {
-                                crate::path_leak::CanonicalPathLeaks::default()
+                                let leak_started = std::time::Instant::now();
+                                let l = if should_scan_leak {
+                                    crate::path_leak::scan_file_for_canonical_path_leaks(
+                                        &file,
+                                        sz,
+                                        &needles_c,
+                                    )
+                                } else {
+                                    crate::path_leak::CanonicalPathLeaks::default()
+                                };
+                                (d, sz, l, h_ms, leak_started.elapsed().as_millis() as u64, None)
                             };
-                            (d, sz, l, h_ms, leak_started.elapsed().as_millis() as u64)
-                        };
                         if actual_size >= 10 * 1024 * 1024 {
                             tracing::debug!(
                                 rel = %rel_c,
@@ -8094,6 +8112,7 @@ impl Executor for LocalProcessExecutor {
                             is_valid_macho_exe,
                             is_valid_pe_image,
                             elf_glibc,
+                            subtree_cvs,
                         })
                     }
                 },
@@ -8240,6 +8259,7 @@ impl Executor for LocalProcessExecutor {
                     is_valid_macho_exe,
                     is_valid_pe_image,
                     elf_glibc,
+                    subtree_cvs,
                 } => {
                     elf_glibc_tracker.merge(elf_glibc);
                     if is_valid_macho_exe {
@@ -8250,6 +8270,11 @@ impl Executor for LocalProcessExecutor {
                         saw_valid_pe_image = true;
                     }
                     path_leaks.merge(leaks);
+                    if is_linked_binary
+                        && let Some(cvs) = subtree_cvs
+                    {
+                        cas_uploader.record_large_output_subtree_cvs(&digest, cvs);
+                    }
                     if seen_digests.insert(digest.clone()) && !already_uploaded.contains(&digest) {
                         to_upload.push(OutputUploadEntry {
                             digest: digest.clone(),

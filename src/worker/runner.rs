@@ -2210,11 +2210,13 @@ impl GrpcOutputUploader {
                         max_delta_bytes: static_binary_delta_budget(target_size),
                         ..Default::default()
                     };
-                    let outcome = crate::binary_delta::encode_delta_to_file(
+                    let outcome = crate::binary_delta::encode_delta_to_file_with_subtrees(
                         base_pin.path(),
                         base_pin.digest(),
                         target_pin.path(),
                         target_pin.digest(),
+                        base_pin.subtree_cvs(),
+                        target_pin.subtree_cvs(),
                         &opts,
                         tmp_delta.path(),
                     )?;
@@ -2588,6 +2590,13 @@ impl OutputUploader for GrpcOutputUploader {
 
     async fn upload_blob_entries_live(&self, entries: Vec<OutputUploadEntry>) -> anyhow::Result<()> {
         self.upload_entries_with_binary_delta(entries, true).await
+    }
+
+    fn record_large_output_subtree_cvs(&self, digest: &str, cvs: Arc<[[u8; 32]]>) {
+        if let Some(ref ctx) = self.binary_delta_ctx {
+            ctx.delta_base_cache
+                .record_subtree_cvs(&ctx.tenant_id, digest, cvs);
+        }
     }
 }
 
@@ -24106,5 +24115,185 @@ mod tests {
         drop(pinned);
         prewarmer.shutdown();
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn binary_delta_worker_uses_recorded_subtree_cvs_and_emits_v3_on_shift() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas_dir = dir.path().join("cas");
+        let cas = CasStore::open(
+            cas_dir.clone(),
+            crate::cas::CasKeyMode::DigestAndExec,
+            128 * 1024 * 1024,
+        )
+        .unwrap();
+        let delta_base_cache =
+            crate::worker::delta_base_cache::DeltaBaseCache::open(&cas_dir, 128 * 1024 * 1024)
+                .unwrap();
+        assert!(delta_base_cache.is_enabled());
+
+        let base_size = 34 * 1024 * 1024;
+        let base_bytes = make_prng_bytes(base_size, 0x55aa_1122_3344_7788);
+        let base_path = dir.path().join("base_34m");
+        std::fs::write(&base_path, &base_bytes).unwrap();
+        let base_file = std::fs::File::open(&base_path).unwrap();
+        let (base_hash, base_cvs) = crate::binary_delta::hash_file_parallel_pread_with_subtrees(
+            &base_file,
+            base_size as u64,
+            4,
+        )
+        .unwrap();
+        let base_digest = base_hash.to_hex().to_string();
+        assert_eq!(base_cvs.len(), 3);
+
+        let servers = spawn_delta_test_presigned_servers().await;
+        let cas_pool = Arc::new(WorkerCasPool::from_single(servers.cas_client));
+        let uploader = GrpcOutputUploader {
+            cas_pool,
+            cas,
+            bg_uploads: None,
+            allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: None,
+            binary_delta_ctx: Some(BinaryDeltaJobContext {
+                job_id: "job-subtrees-v3".to_string(),
+                tenant_id: String::new(),
+                delta_base_digest: Some(base_digest.clone()),
+                delta_base_cache: Arc::clone(&delta_base_cache),
+                worker_client: None,
+                cpu_budget: 2,
+            }),
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
+        };
+
+        uploader.record_large_output_subtree_cvs(&base_digest, Arc::from(base_cvs));
+        let initial_pin = delta_base_cache
+            .ingest_and_pin("", &base_digest, &base_path, base_size as u64)
+            .unwrap()
+            .expect("base should ingest");
+        assert!(initial_pin.subtree_cvs().is_some());
+        drop(initial_pin);
+
+        // 1. In-place 1-line edit in stripe 1 -> SHDCBD02 using cached subtree CVs.
+        let mut target_bytes = base_bytes.clone();
+        let patch = make_prng_bytes(4096, 0xfeed_face_cafe_beef);
+        target_bytes[17 * 1024 * 1024..17 * 1024 * 1024 + patch.len()].copy_from_slice(&patch);
+        let target_path = dir.path().join("target_34m");
+        std::fs::write(&target_path, &target_bytes).unwrap();
+        let target_file = std::fs::File::open(&target_path).unwrap();
+        let (target_hash, target_cvs) =
+            crate::binary_delta::hash_file_parallel_pread_with_subtrees(
+                &target_file,
+                target_bytes.len() as u64,
+                4,
+            )
+            .unwrap();
+        let target_digest = target_hash.to_hex().to_string();
+        assert_eq!(target_cvs.len(), 3);
+
+        uploader.record_large_output_subtree_cvs(&target_digest, Arc::from(target_cvs));
+        uploader
+            .upload_blob_entries(vec![OutputUploadEntry {
+                digest: target_digest.clone(),
+                is_executable: true,
+                is_linked_binary: true,
+                rel_path: "deps/app_bin".to_string(),
+                payload: OutputUploadPayload::File {
+                    path: target_path,
+                    size_bytes: target_bytes.len() as u64,
+                },
+            }])
+            .await
+            .unwrap();
+
+        let target_pin = delta_base_cache
+            .pin("", &target_digest)
+            .unwrap()
+            .expect("target should be cached in DeltaBaseCache");
+        assert!(target_pin.subtree_cvs().is_some());
+        drop(target_pin);
+
+        let delivery_v2 = uploader
+            .take_binary_delta()
+            .expect("expected inline BinaryDeltaDelivery for in-place edit");
+        let inline_v2 = match delivery_v2.payload {
+            Some(crate::proto::binary_delta_delivery::Payload::InlineBytes(bytes)) => bytes,
+            other => panic!("expected InlineBytes payload, got {other:?}"),
+        };
+        assert!(inline_v2.starts_with(crate::binary_delta::DELTA_MAGIC_V2));
+
+        let reconstructed_v2 = dir.path().join("reconstructed_v2");
+        crate::binary_delta::decode_delta_to_file(
+            &base_path,
+            &base_digest,
+            &target_digest,
+            target_bytes.len() as u64,
+            crate::binary_delta::DeltaSource::Bytes(&inline_v2),
+            &crate::binary_delta::DeltaDecodeOptions::default(),
+            &reconstructed_v2,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&reconstructed_v2).unwrap(), target_bytes);
+
+        // 2. Shifted target (+8 KiB inserted at offset 100 KiB of base) -> SHDCBD03.
+        let insert_off = 100 * 1024;
+        let insert_bytes = make_prng_bytes(8 * 1024, 0x9988_7766_5544_3322);
+        let mut shifted_bytes = Vec::with_capacity(base_bytes.len() + insert_bytes.len());
+        shifted_bytes.extend_from_slice(&base_bytes[..insert_off]);
+        shifted_bytes.extend_from_slice(&insert_bytes);
+        shifted_bytes.extend_from_slice(&base_bytes[insert_off..]);
+        let shifted_path = dir.path().join("shifted_target");
+        std::fs::write(&shifted_path, &shifted_bytes).unwrap();
+        let shifted_file = std::fs::File::open(&shifted_path).unwrap();
+        let (shifted_hash, shifted_cvs) =
+            crate::binary_delta::hash_file_parallel_pread_with_subtrees(
+                &shifted_file,
+                shifted_bytes.len() as u64,
+                4,
+            )
+            .unwrap();
+        let shifted_digest = shifted_hash.to_hex().to_string();
+
+        uploader.record_large_output_subtree_cvs(&shifted_digest, Arc::from(shifted_cvs));
+        uploader
+            .upload_blob_entries(vec![OutputUploadEntry {
+                digest: shifted_digest.clone(),
+                is_executable: true,
+                is_linked_binary: true,
+                rel_path: "deps/app_bin".to_string(),
+                payload: OutputUploadPayload::File {
+                    path: shifted_path,
+                    size_bytes: shifted_bytes.len() as u64,
+                },
+            }])
+            .await
+            .unwrap();
+
+        let delivery_v3 = uploader
+            .take_binary_delta()
+            .expect("expected inline BinaryDeltaDelivery for shifted edit");
+        let inline_v3 = match delivery_v3.payload {
+            Some(crate::proto::binary_delta_delivery::Payload::InlineBytes(bytes)) => bytes,
+            other => panic!("expected InlineBytes payload, got {other:?}"),
+        };
+        assert!(inline_v3.starts_with(crate::binary_delta::DELTA_MAGIC_V3));
+
+        let reconstructed_v3 = dir.path().join("reconstructed_v3");
+        crate::binary_delta::decode_delta_to_file(
+            &base_path,
+            &base_digest,
+            &shifted_digest,
+            shifted_bytes.len() as u64,
+            crate::binary_delta::DeltaSource::Bytes(&inline_v3),
+            &crate::binary_delta::DeltaDecodeOptions::default(),
+            &reconstructed_v3,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&reconstructed_v3).unwrap(), shifted_bytes);
+
+        servers.http_task.abort();
+        servers.grpc_task.abort();
     }
 }
