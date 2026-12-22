@@ -9,17 +9,19 @@ use zstd::zstd_safe::{CCtx, CParameter, DCtx, DParameter, compress_bound, get_er
 
 pub const DELTA_MAGIC: &[u8; 8] = b"SHDCBD01";
 pub const DELTA_MAGIC_V2: &[u8; 8] = b"SHDCBD02";
+pub const DELTA_MAGIC_V3: &[u8; 8] = b"SHDCBD03";
 pub const DELTA_HEADER_BYTES: usize = 8 + 32 + 32 + 8 + 8 + 4 + 4 + 1 + 3 + 4; // 104 bytes (3 reserved zero bytes for alignment)
-pub const STRIPE_ENTRY_BYTES: usize = 8; // compressed_len: u32 + raw_len: u32
+pub const STRIPE_ENTRY_BYTES: usize = 8; // v1/v2: compressed_len: u32 + raw_len: u32
+pub const STRIPE_ENTRY_V3_BYTES: usize = 16; // v3: compressed_len: u32 + raw_len: u32 + base_offset: u64
 
-pub const DEFAULT_STRIPE_SIZE: u32 = 64 * 1024 * 1024; // 64 MiB
+pub const DEFAULT_STRIPE_SIZE: u32 = 16 * 1024 * 1024; // 16 MiB
 pub const MIN_STRIPE_SIZE: u32 = 1024 * 1024; // 1 MiB
 pub const MAX_STRIPE_SIZE: u32 = 128 * 1024 * 1024; // 128 MiB
 
-pub const DEFAULT_OVERLAP_BYTES: u32 = 16 * 1024 * 1024; // 16 MiB
+pub const DEFAULT_OVERLAP_BYTES: u32 = 8 * 1024 * 1024; // 8 MiB
 pub const MAX_OVERLAP_BYTES: u32 = 64 * 1024 * 1024; // 64 MiB
 
-pub const DEFAULT_WINDOW_LOG: u8 = 27; // 128 MiB
+pub const DEFAULT_WINDOW_LOG: u8 = 26; // 64 MiB
 pub const MIN_WINDOW_LOG: u8 = 20; // 1 MiB
 pub const MAX_WINDOW_LOG: u8 = 27; // 128 MiB
 
@@ -34,7 +36,7 @@ pub const DEFAULT_IN_PLACE_MIN_BYTES: u64 = 64 * 1024 * 1024;
 const VERIFY_HASH_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const IDENTICAL_CHECK_CHUNK_BYTES: usize = 512 * 1024;
 const IDENTICAL_COPY_HASH_CHUNK_BYTES: usize = 2 * 1024 * 1024;
-const PARALLEL_FILE_HASH_SUBTREE_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const PARALLEL_FILE_HASH_SUBTREE_BYTES: u64 = 16 * 1024 * 1024;
 const PARALLEL_FILE_HASH_CHUNK_BYTES: usize = 512 * 1024;
 
 fn merge_blake3_subtree_cvs_non_root(cvs: &[[u8; 32]]) -> [u8; 32] {
@@ -66,12 +68,23 @@ pub(crate) fn hash_file_parallel_pread(
     total_len: u64,
     max_threads: usize,
 ) -> io::Result<blake3::Hash> {
+    hash_file_parallel_pread_with_subtrees(file, total_len, max_threads).map(|(h, _)| h)
+}
+
+/// Computes the exact BLAKE3 hash of an immutable regular file of length `total_len`
+/// together with its `16 MiB` subtree chaining values (populated whenever
+/// `total_len > PARALLEL_FILE_HASH_SUBTREE_BYTES`, i.e., `subtree_count >= 2`).
+pub(crate) fn hash_file_parallel_pread_with_subtrees(
+    file: &File,
+    total_len: u64,
+    max_threads: usize,
+) -> io::Result<(blake3::Hash, Vec<[u8; 32]>)> {
     if total_len == 0 {
-        return Ok(blake3::Hasher::new().finalize());
+        return Ok((blake3::Hasher::new().finalize(), Vec::new()));
     }
     let subtree_size = PARALLEL_FILE_HASH_SUBTREE_BYTES;
     let subtree_count = total_len.div_ceil(subtree_size) as usize;
-    if subtree_count <= 1 || max_threads <= 1 {
+    if subtree_count <= 1 {
         let mut hasher = blake3::Hasher::new();
         let mut buf = vec![0u8; PARALLEL_FILE_HASH_CHUNK_BYTES];
         let mut offset = 0u64;
@@ -81,7 +94,7 @@ pub(crate) fn hash_file_parallel_pread(
             hasher.update(&buf[..to_read]);
             offset += to_read as u64;
         }
-        return Ok(hasher.finalize());
+        return Ok((hasher.finalize(), Vec::new()));
     }
 
     let available = std::thread::available_parallelism()
@@ -141,7 +154,8 @@ pub(crate) fn hash_file_parallel_pread(
         .into_iter()
         .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
         .collect();
-    Ok(merge_blake3_subtree_cvs_root(&collected))
+    let root = merge_blake3_subtree_cvs_root(&collected);
+    Ok((root, collected))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,20 +349,29 @@ fn encode_header_with_magic(header: &DeltaHeader, magic: &[u8; 8]) -> [u8; DELTA
     buf
 }
 
-fn decode_header_with_version(bytes: &[u8]) -> Result<(DeltaHeader, bool), DeltaError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeltaFormatVersion {
+    V1,
+    V2,
+    V3,
+}
+
+fn decode_header_with_version(bytes: &[u8]) -> Result<(DeltaHeader, DeltaFormatVersion), DeltaError> {
     if bytes.len() < DELTA_HEADER_BYTES {
         return Err(DeltaError::InvalidHeader(format!(
             "header too short: {} bytes (expected at least {DELTA_HEADER_BYTES})",
             bytes.len()
         )));
     }
-    let allow_identical_stripes = if &bytes[0..8] == DELTA_MAGIC {
-        false
+    let format_version = if &bytes[0..8] == DELTA_MAGIC {
+        DeltaFormatVersion::V1
     } else if &bytes[0..8] == DELTA_MAGIC_V2 {
-        true
+        DeltaFormatVersion::V2
+    } else if &bytes[0..8] == DELTA_MAGIC_V3 {
+        DeltaFormatVersion::V3
     } else {
         return Err(DeltaError::InvalidHeader(
-            "magic mismatch (expected SHDCBD01 or SHDCBD02)".to_string(),
+            "magic mismatch (expected SHDCBD01, SHDCBD02, or SHDCBD03)".to_string(),
         ));
     };
     if bytes[97..100] != [0, 0, 0] {
@@ -373,7 +396,7 @@ fn decode_header_with_version(bytes: &[u8]) -> Result<(DeltaHeader, bool), Delta
         stripe_count: u32::from_le_bytes(bytes[100..104].try_into().expect("4 bytes")),
     };
     validate_header(&header)?;
-    Ok((header, allow_identical_stripes))
+    Ok((header, format_version))
 }
 
 /// Parses and validates a `DeltaHeader` from a byte slice of at least `DELTA_HEADER_BYTES`.
@@ -518,13 +541,74 @@ impl<W: Write> HashingWriter<W> {
     }
 }
 
+enum EncodedStripe {
+    IdenticalSameOffset { raw_len: u32 },
+    CopyShifted { base_offset: u64, raw_len: u32 },
+    Compressed { bytes: Box<[u8]>, raw_len: u32 },
+}
+
+fn streams_equal_at(
+    target_file: &File,
+    target_off: u64,
+    base_file: &File,
+    base_off: u64,
+    len: usize,
+    target_buf: &mut [u8],
+    base_buf: &mut [u8],
+) -> io::Result<bool> {
+    let mut checked = 0usize;
+    while checked < len {
+        let step = (len - checked).min(IDENTICAL_CHECK_CHUNK_BYTES);
+        crate::platform::file_read_exact_at(
+            target_file,
+            &mut target_buf[..step],
+            target_off + checked as u64,
+        )?;
+        crate::platform::file_read_exact_at(
+            base_file,
+            &mut base_buf[..step],
+            base_off + checked as u64,
+        )?;
+        if target_buf[..step] != base_buf[..step] {
+            return Ok(false);
+        }
+        checked += step;
+    }
+    Ok(true)
+}
+
 /// Encodes a binary delta from `base_path` to `target_path` using parallel striped Zstd prefix
-/// dictionaries, writing the `SHARDC_DELTA_V1` container to `output_delta_path`.
+/// dictionaries, writing the `SHDCBD01`/`SHDCBD02`/`SHDCBD03` container to `output_delta_path`.
 pub fn encode_delta_to_file(
     base_path: &Path,
     base_digest_hex: &str,
     target_path: &Path,
     target_digest_hex: &str,
+    options: &DeltaEncodeOptions,
+    output_delta_path: &Path,
+) -> Result<DeltaEncodeOutcome, DeltaError> {
+    encode_delta_to_file_with_subtrees(
+        base_path,
+        base_digest_hex,
+        target_path,
+        target_digest_hex,
+        None,
+        None,
+        options,
+        output_delta_path,
+    )
+}
+
+/// Same as `encode_delta_to_file`, optionally accepting precomputed `16 MiB` BLAKE3 subtree
+/// chaining values for `base_path` and `target_path` to skip disk reads for unchanged stripes.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_delta_to_file_with_subtrees(
+    base_path: &Path,
+    base_digest_hex: &str,
+    target_path: &Path,
+    target_digest_hex: &str,
+    base_subtree_cvs: Option<&[[u8; 32]]>,
+    target_subtree_cvs: Option<&[[u8; 32]]>,
     options: &DeltaEncodeOptions,
     output_delta_path: &Path,
 ) -> Result<DeltaEncodeOutcome, DeltaError> {
@@ -607,6 +691,29 @@ pub fn encode_delta_to_file(
         return Ok(DeltaEncodeOutcome::AbortedBudgetExceeded);
     }
 
+    let verified_subtrees: Option<(&[[u8; 32]], &[[u8; 32]])> =
+        if u64::from(options.stripe_size) == PARALLEL_FILE_HASH_SUBTREE_BYTES
+            && let (Some(b_cvs), Some(t_cvs)) = (base_subtree_cvs, target_subtree_cvs)
+        {
+            let expected_base_subtrees =
+                base_size.div_ceil(PARALLEL_FILE_HASH_SUBTREE_BYTES) as usize;
+            let expected_target_subtrees =
+                target_size.div_ceil(PARALLEL_FILE_HASH_SUBTREE_BYTES) as usize;
+            if b_cvs.len() >= 2
+                && t_cvs.len() >= 2
+                && b_cvs.len() == expected_base_subtrees
+                && t_cvs.len() == expected_target_subtrees
+                && merge_blake3_subtree_cvs_root(b_cvs).as_bytes() == &base_digest
+                && merge_blake3_subtree_cvs_root(t_cvs).as_bytes() == &target_digest
+            {
+                Some((b_cvs, t_cvs))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
     let available_parallelism = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -620,7 +727,7 @@ pub fn encode_delta_to_file(
     let cumulative_bytes = AtomicU64::new(metadata_overhead);
     let aborted = AtomicBool::new(false);
     let first_err: Mutex<Option<DeltaError>> = Mutex::new(None);
-    let stripes: Vec<Mutex<Option<(Box<[u8]>, u32)>>> =
+    let stripes: Vec<Mutex<Option<EncodedStripe>>> =
         (0..stripe_count).map(|_| Mutex::new(None)).collect();
 
     std::thread::scope(|scope| {
@@ -645,55 +752,92 @@ pub fn encode_delta_to_file(
                     let raw_len = expected_raw_len_for_stripe(idx, options.stripe_size, target_size);
                     let raw_len_usize = raw_len as usize;
 
-                    // Fast L3-cache-friendly identical-stripe check: stream-compare in 512 KiB
-                    // chunks before allocating any 64 MiB stripe/reference buffers. On in-place
-                    // edits where ~98% of stripes are unchanged, this avoids ~1.5 GiB of heap
-                    // zeroing + page faults across worker threads.
+                    // Step A: same-offset identical check (via verified BLAKE3 subtree CVs or
+                    // L3-cache-friendly 512 KiB streaming memcmp).
                     let exact_fits_in_base = target_start
                         .checked_add(u64::from(raw_len))
                         .is_some_and(|end| end <= base_size);
-                    if exact_fits_in_base {
-                        let mut identical = true;
-                        let mut checked = 0usize;
-                        while checked < raw_len_usize {
-                            let step = (raw_len_usize - checked).min(IDENTICAL_CHECK_CHUNK_BYTES);
-                            let off = target_start + checked as u64;
-                            if let Err(e) = crate::platform::file_read_exact_at(
-                                &target_file,
-                                &mut cmp_target_buf[..step],
-                                off,
-                            ) {
-                                record_first_err(&first_err, DeltaError::Io(e));
-                                aborted.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                            if let Err(e) = crate::platform::file_read_exact_at(
-                                &base_file,
-                                &mut cmp_base_buf[..step],
-                                off,
-                            ) {
-                                record_first_err(&first_err, DeltaError::Io(e));
-                                aborted.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                            if cmp_target_buf[..step] != cmp_base_buf[..step] {
-                                identical = false;
-                                break;
-                            }
-                            checked += step;
-                        }
-                        if aborted.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if identical {
+                    if let Some((b_cvs, t_cvs)) = verified_subtrees {
+                        let base_stripe_len = base_size
+                            .saturating_sub(target_start)
+                            .min(u64::from(options.stripe_size));
+                        if base_stripe_len == u64::from(raw_len)
+                            && b_cvs.get(idx as usize) == Some(&t_cvs[idx as usize])
+                        {
                             let mut slot = stripes[idx as usize]
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner());
-                            *slot = Some((Box::new([]), raw_len));
+                            *slot = Some(EncodedStripe::IdenticalSameOffset { raw_len });
                             continue;
+                        }
+                    } else if exact_fits_in_base {
+                        match streams_equal_at(
+                            &target_file,
+                            target_start,
+                            &base_file,
+                            target_start,
+                            raw_len_usize,
+                            &mut cmp_target_buf,
+                            &mut cmp_base_buf,
+                        ) {
+                            Ok(true) => {
+                                let mut slot = stripes[idx as usize]
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                *slot = Some(EncodedStripe::IdenticalSameOffset { raw_len });
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                record_first_err(&first_err, DeltaError::Io(e));
+                                aborted.store(true, Ordering::Relaxed);
+                                break;
+                            }
                         }
                     }
 
+                    // Step B: CopyShifted check when target_size != base_size.
+                    if target_size != base_size {
+                        let size_delta: i128 = i128::from(target_size) - i128::from(base_size);
+                        let shifted_base_i128: i128 = i128::from(target_start) - size_delta;
+                        if shifted_base_i128 >= 0 {
+                            let shifted_base = shifted_base_i128 as u64;
+                            if shifted_base != target_start
+                                && shifted_base
+                                    .checked_add(u64::from(raw_len))
+                                    .is_some_and(|end| end <= base_size)
+                            {
+                                match streams_equal_at(
+                                    &target_file,
+                                    target_start,
+                                    &base_file,
+                                    shifted_base,
+                                    raw_len_usize,
+                                    &mut cmp_target_buf,
+                                    &mut cmp_base_buf,
+                                ) {
+                                    Ok(true) => {
+                                        let mut slot = stripes[idx as usize]
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        *slot = Some(EncodedStripe::CopyShifted {
+                                            base_offset: shifted_base,
+                                            raw_len,
+                                        });
+                                        continue;
+                                    }
+                                    Ok(false) => {}
+                                    Err(e) => {
+                                        record_first_err(&first_err, DeltaError::Io(e));
+                                        aborted.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Step C: Zstd fallback.
                     target_buf.resize(raw_len_usize, 0);
                     if let Err(e) =
                         crate::platform::file_read_exact_at(&target_file, &mut target_buf, target_start)
@@ -761,7 +905,10 @@ pub fn encode_delta_to_file(
                     let mut slot = stripes[idx as usize]
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    *slot = Some((boxed, raw_len));
+                    *slot = Some(EncodedStripe::Compressed {
+                        bytes: boxed,
+                        raw_len,
+                    });
                 }
             });
         }
@@ -775,7 +922,9 @@ pub fn encode_delta_to_file(
     }
 
     let mut owned_stripes = Vec::with_capacity(stripe_count as usize);
-    let mut has_identical_stripe = false;
+    let mut has_shifted_copy = false;
+    let mut has_identical_same_offset = false;
+    let mut payload_bytes = 0u64;
     for (idx, mutex_slot) in stripes.into_iter().enumerate() {
         let entry = mutex_slot
             .into_inner()
@@ -784,31 +933,63 @@ pub fn encode_delta_to_file(
                 stripe_index: idx as u32,
                 message: "missing encoded stripe output".to_string(),
             })?;
-        if entry.0.is_empty() {
-            has_identical_stripe = true;
+        match &entry {
+            EncodedStripe::IdenticalSameOffset { .. } => has_identical_same_offset = true,
+            EncodedStripe::CopyShifted { .. } => has_shifted_copy = true,
+            EncodedStripe::Compressed { bytes, .. } => {
+                payload_bytes = payload_bytes.saturating_add(bytes.len() as u64);
+            }
         }
         owned_stripes.push(entry);
+    }
+
+    let (magic, entry_bytes) = if has_shifted_copy {
+        (DELTA_MAGIC_V3, STRIPE_ENTRY_V3_BYTES)
+    } else if has_identical_same_offset {
+        (DELTA_MAGIC_V2, STRIPE_ENTRY_BYTES)
+    } else {
+        (DELTA_MAGIC, STRIPE_ENTRY_BYTES)
+    };
+
+    let final_delta_size = DELTA_HEADER_BYTES as u64
+        + u64::from(stripe_count) * entry_bytes as u64
+        + payload_bytes;
+    if final_delta_size > options.max_delta_bytes {
+        return Ok(DeltaEncodeOutcome::AbortedBudgetExceeded);
     }
 
     let out_file = File::create(output_delta_path)?;
     let mut writer = HashingWriter::new(BufWriter::new(out_file));
 
-    let magic = if has_identical_stripe {
-        DELTA_MAGIC_V2
-    } else {
-        DELTA_MAGIC
-    };
     writer.write_all(&encode_header_with_magic(&header, magic))?;
-    for (idx, (comp_bytes, raw_len)) in owned_stripes.iter().enumerate() {
-        let comp_len = u32::try_from(comp_bytes.len()).map_err(|_| DeltaError::Codec {
-            stripe_index: idx as u32,
-            message: format!("compressed stripe length {} overflows u32", comp_bytes.len()),
-        })?;
+    for (idx, stripe) in owned_stripes.iter().enumerate() {
+        let (comp_len, raw_len, base_offset) = match stripe {
+            EncodedStripe::IdenticalSameOffset { raw_len } => {
+                let target_start = u64::from(idx as u32) * u64::from(options.stripe_size);
+                (0u32, *raw_len, target_start)
+            }
+            EncodedStripe::CopyShifted {
+                base_offset,
+                raw_len,
+            } => (0u32, *raw_len, *base_offset),
+            EncodedStripe::Compressed { bytes, raw_len } => {
+                let comp_len = u32::try_from(bytes.len()).map_err(|_| DeltaError::Codec {
+                    stripe_index: idx as u32,
+                    message: format!("compressed stripe length {} overflows u32", bytes.len()),
+                })?;
+                (comp_len, *raw_len, 0u64)
+            }
+        };
         writer.write_all(&comp_len.to_le_bytes())?;
         writer.write_all(&raw_len.to_le_bytes())?;
+        if magic == DELTA_MAGIC_V3 {
+            writer.write_all(&base_offset.to_le_bytes())?;
+        }
     }
-    for (comp_bytes, _) in &owned_stripes {
-        writer.write_all(comp_bytes)?;
+    for stripe in &owned_stripes {
+        if let EncodedStripe::Compressed { bytes, .. } = stripe {
+            writer.write_all(bytes)?;
+        }
     }
     writer.flush()?;
 
@@ -832,6 +1013,7 @@ struct DecodedStripePlan {
     compressed_len: u32,
     raw_len: u32,
     target_offset: u64,
+    base_offset: u64,
 }
 
 /// Decodes a `SHARDC_DELTA_V1` delta from `delta_source` against `base_path` into
@@ -903,7 +1085,7 @@ pub fn decode_delta_from_file(
         (DeltaSource::File(_), None) => unreachable!(),
     }
 
-    let (header, allow_identical_stripes) = decode_header_with_version(&header_buf)?;
+    let (header, format_version) = decode_header_with_version(&header_buf)?;
 
     if header.base_digest != expected_base_digest {
         return Err(DeltaError::BaseDigestMismatch {
@@ -930,7 +1112,12 @@ pub fn decode_delta_from_file(
         });
     }
 
-    let table_bytes = u64::from(header.stripe_count) * STRIPE_ENTRY_BYTES as u64;
+    let entry_bytes = if format_version == DeltaFormatVersion::V3 {
+        STRIPE_ENTRY_V3_BYTES
+    } else {
+        STRIPE_ENTRY_BYTES
+    };
+    let table_bytes = u64::from(header.stripe_count) * entry_bytes as u64;
     let table_end = DELTA_HEADER_BYTES as u64 + table_bytes;
     if table_end > total_len {
         return Err(DeltaError::InvalidHeader(format!(
@@ -954,11 +1141,18 @@ pub fn decode_delta_from_file(
     let mut cur_target_offset = 0u64;
 
     for i in 0..header.stripe_count {
-        let base = i as usize * STRIPE_ENTRY_BYTES;
+        let base = i as usize * entry_bytes;
         let compressed_len =
             u32::from_le_bytes(table_buf[base..base + 4].try_into().expect("4 bytes"));
         let raw_len =
             u32::from_le_bytes(table_buf[base + 4..base + 8].try_into().expect("4 bytes"));
+        let base_offset = if format_version == DeltaFormatVersion::V3 {
+            u64::from_le_bytes(table_buf[base + 8..base + 16].try_into().expect("8 bytes"))
+        } else if compressed_len == 0 {
+            cur_target_offset
+        } else {
+            0
+        };
 
         let expected_raw_len =
             expected_raw_len_for_stripe(i, header.stripe_size, header.target_size);
@@ -968,20 +1162,24 @@ pub fn decode_delta_from_file(
             )));
         }
         if compressed_len == 0 {
-            if !allow_identical_stripes {
+            if format_version == DeltaFormatVersion::V1 {
                 return Err(DeltaError::InvalidHeader(format!(
                     "stripe {i} has zero compressed_len"
                 )));
             }
-            if cur_target_offset
+            if base_offset
                 .checked_add(u64::from(raw_len))
                 .is_none_or(|end| end > header.base_size)
             {
                 return Err(DeltaError::InvalidHeader(format!(
-                    "identical stripe {i} exceeds base_size {}",
+                    "copy stripe {i} base range [{base_offset}..+{raw_len}) exceeds base_size {}",
                     header.base_size
                 )));
             }
+        } else if format_version == DeltaFormatVersion::V3 && base_offset != 0 {
+            return Err(DeltaError::InvalidHeader(format!(
+                "compressed stripe {i} has non-zero base_offset {base_offset}"
+            )));
         }
 
         let next_delta_offset = cur_delta_offset
@@ -1012,6 +1210,7 @@ pub fn decode_delta_from_file(
             compressed_len,
             raw_len,
             target_offset: cur_target_offset,
+            base_offset,
         });
         cur_delta_offset = next_delta_offset;
         cur_target_offset = next_target_offset;
@@ -1054,8 +1253,15 @@ pub fn decode_delta_from_file(
         Err(e) => return Err(DeltaError::Io(e)),
     };
 
-    let identical_stripes = stripe_plans.iter().filter(|p| p.compressed_len == 0).count();
-    let zstd_stripes = stripe_plans.len() - identical_stripes;
+    let identical_stripes = stripe_plans
+        .iter()
+        .filter(|p| p.compressed_len == 0 && p.base_offset == p.target_offset)
+        .count();
+    let shifted_copy_stripes = stripe_plans
+        .iter()
+        .filter(|p| p.compressed_len == 0 && p.base_offset != p.target_offset)
+        .count();
+    let zstd_stripes = stripe_plans.len() - identical_stripes - shifted_copy_stripes;
     // Power-of-two stripe sizes >= 1024 align every stripe boundary to a BLAKE3 Merkle subtree,
     // allowing all decode workers to compute per-stripe chaining values in a single L3-warm pass
     // instead of re-reading the entire multi-gigabyte output file afterwards.
@@ -1065,7 +1271,8 @@ pub fn decode_delta_from_file(
     // On CoW filesystems (Btrfs/XFS), FICLONE clones the entire base file in ~0.1ms with zero
     // data writes; only changed stripes are written afterwards. Returns false in ~1us on ext4.
     #[cfg(target_os = "linux")]
-    let ficloned = if identical_stripes > 0
+    let ficloned = if shifted_copy_stripes == 0
+        && identical_stripes > 0
         && header.target_size == header.base_size
         && header.target_size >= 64 * 1024 * 1024
     {
@@ -1084,7 +1291,7 @@ pub fn decode_delta_from_file(
     // stripes in Phase B (eliminating multi-GiB copies).
     #[cfg(target_os = "linux")]
     let (in_place_patched, in_place_meta): (bool, Option<InPlaceAcquiredMeta>) = {
-        const MAX_IN_PLACE_ZSTD_STRIPES: usize = 4;
+        const MAX_IN_PLACE_ZSTD_STRIPES: usize = 16;
         const MAX_IN_PLACE_BUFFER_BYTES: u64 = 256 * 1024 * 1024;
         let zstd_raw_bytes: u64 = stripe_plans
             .iter()
@@ -1092,6 +1299,7 @@ pub fn decode_delta_from_file(
             .map(|p| u64::from(p.raw_len))
             .sum();
         if !ficloned
+            && shifted_copy_stripes == 0
             && can_inline_blake3
             && identical_stripes > 0
             && identical_stripes.saturating_mul(2) >= stripe_plans.len()
@@ -1235,9 +1443,11 @@ pub fn decode_delta_from_file(
 
                     let plan = plans_ref[idx as usize];
                     if plan.compressed_len == 0 {
+                        let is_same_offset = plan.base_offset == plan.target_offset;
+                        let skip_write = skip_identical_writes && is_same_offset;
                         if can_inline_blake3 {
                             // Single-pass L3-warm read + BLAKE3 subtree hash (+ pwrite unless
-                            // FICLONE already cloned identical extents in kernel).
+                            // FICLONE/in-place already preserved identical same-offset bytes).
                             let raw_len = plan.raw_len as usize;
                             let chunk_cap = raw_len.min(IDENTICAL_COPY_HASH_CHUNK_BYTES);
                             if io_chunk_buf.len() < chunk_cap {
@@ -1247,29 +1457,30 @@ pub fn decode_delta_from_file(
                             if header.stripe_count > 1 && plan.target_offset > 0 {
                                 stripe_hasher.set_input_offset(plan.target_offset);
                             }
+                            let read_src = if skip_write {
+                                &out_file
+                            } else {
+                                base_file
+                            };
                             let mut done = 0usize;
                             while done < raw_len {
                                 let step = (raw_len - done).min(chunk_cap);
-                                let off = plan.target_offset + done as u64;
-                                let read_src = if skip_identical_writes {
-                                    &out_file
-                                } else {
-                                    base_file
-                                };
+                                let src_off = plan.base_offset + done as u64;
+                                let dst_off = plan.target_offset + done as u64;
                                 if let Err(e) = crate::platform::file_read_exact_at(
                                     read_src,
                                     &mut io_chunk_buf[..step],
-                                    off,
+                                    src_off,
                                 ) {
                                     record_first_err(&first_err, DeltaError::Io(e));
                                     failed.store(true, Ordering::Relaxed);
                                     break;
                                 }
                                 stripe_hasher.update(&io_chunk_buf[..step]);
-                                if !skip_identical_writes
+                                if !skip_write
                                     && let Err(e) = write_all_at_portable(
                                         &out_file,
-                                        off,
+                                        dst_off,
                                         &io_chunk_buf[..step],
                                     )
                                 {
@@ -1294,7 +1505,7 @@ pub fn decode_delta_from_file(
                             continue;
                         }
 
-                        if ficloned {
+                        if ficloned && is_same_offset {
                             continue;
                         }
 
@@ -1303,7 +1514,7 @@ pub fn decode_delta_from_file(
                         #[cfg(target_os = "linux")]
                         let copied_in_kernel = copy_file_range_exact(
                             base_file,
-                            plan.target_offset,
+                            plan.base_offset,
                             &out_file,
                             plan.target_offset,
                             plan.raw_len as usize,
@@ -1325,7 +1536,7 @@ pub fn decode_delta_from_file(
                         if let Err(e) = crate::platform::file_read_exact_at(
                             base_file,
                             &mut raw_buf,
-                            plan.target_offset,
+                            plan.base_offset,
                         ) {
                             record_first_err(&first_err, DeltaError::Io(e));
                             failed.store(true, Ordering::Relaxed);
@@ -1628,6 +1839,7 @@ pub fn decode_delta_from_file(
             target_size = expected_target_size,
             worker_count,
             identical_stripes,
+            shifted_copy_stripes,
             zstd_stripes,
             ficloned,
             in_place_patched,
@@ -3049,5 +3261,512 @@ mod tests {
         assert_eq!(fs::metadata(&bp_p2_err).unwrap().nlink(), 2);
         assert_eq!(fs::read(&bp_p2_err).unwrap(), base_bytes);
         assert_eq!(fs::read(&peer_p2_err).unwrap(), base_bytes);
+    }
+
+    #[test]
+    fn hash_file_parallel_pread_with_subtrees_matches_reference_and_cv_root() {
+        let tmp = TempDir::new().unwrap();
+        let cases: &[(usize, usize)] = &[
+            (0, 0),
+            (1024 * 1024, 0),
+            (16 * 1024 * 1024, 0),
+            (33 * 1024 * 1024, 3),
+        ];
+        for &(len, expected_cv_count) in cases {
+            let data = make_deterministic_bytes(len, (len as u64) ^ 0xA5A5);
+            let expected = blake3::hash(&data);
+            let path = tmp.path().join(format!("subtrees_{len}.bin"));
+            fs::write(&path, &data).unwrap();
+            let file = File::open(&path).unwrap();
+
+            for threads in [1usize, 4] {
+                let (actual, cvs) =
+                    hash_file_parallel_pread_with_subtrees(&file, len as u64, threads).unwrap();
+                assert_eq!(actual, expected, "hash mismatch len={len} threads={threads}");
+                assert_eq!(
+                    cvs.len(),
+                    expected_cv_count,
+                    "cv count mismatch len={len} threads={threads}"
+                );
+                if expected_cv_count >= 2 {
+                    assert_eq!(
+                        merge_blake3_subtree_cvs_root(&cvs),
+                        actual,
+                        "merged root mismatch len={len} threads={threads}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encode_decode_v3_copy_shifted_grow_shrink_and_blocks_in_place() {
+        let tmp = TempDir::new().unwrap();
+        let opts = DeltaEncodeOptions {
+            stripe_size: MIN_STRIPE_SIZE, // 1 MiB
+            overlap_bytes: 256 * 1024,
+            window_log: DEFAULT_WINDOW_LOG,
+            compression_level: DEFAULT_COMPRESSION_LEVEL,
+            max_threads: 4,
+            max_delta_bytes: MAX_DELTA_PAYLOAD_BYTES,
+        };
+        let dec_opts = DeltaDecodeOptions {
+            max_threads: 4,
+            ..Default::default()
+        };
+
+        // 1. Mixed same-offset + shifted Grow: 5 MiB base + 8 KiB insertion at 3 MiB + 100 KiB.
+        // Stripes 0..3: IdenticalSameOffset (3 >= 6/2), stripe 3: Compressed (1 <= 16),
+        // stripes 4..6: CopyShifted (2). Only `shifted_copy_stripes == 0` blocks in-place.
+        {
+            let base_bytes = make_deterministic_bytes(5 * 1024 * 1024, 0x3141);
+            let base_digest = hash_bytes(&base_bytes);
+            let base_path = tmp.path().join("base_5m.bin");
+            fs::write(&base_path, &base_bytes).unwrap();
+
+            let insert_off = 3 * 1024 * 1024 + 100 * 1024;
+            let insert_bytes = make_deterministic_bytes(8 * 1024, 0x2718);
+            let mut target_bytes = Vec::with_capacity(base_bytes.len() + insert_bytes.len());
+            target_bytes.extend_from_slice(&base_bytes[..insert_off]);
+            target_bytes.extend_from_slice(&insert_bytes);
+            target_bytes.extend_from_slice(&base_bytes[insert_off..]);
+            let target_digest = hash_bytes(&target_bytes);
+
+            let target_path = tmp.path().join("target_mixed_grow.bin");
+            let delta_path = tmp.path().join("delta_mixed_grow.shdcbd");
+            fs::write(&target_path, &target_bytes).unwrap();
+
+            let encoded = match encode_delta_to_file(
+                &base_path,
+                &base_digest,
+                &target_path,
+                &target_digest,
+                &opts,
+                &delta_path,
+            )
+            .unwrap()
+            {
+                DeltaEncodeOutcome::Encoded(e) => e,
+                DeltaEncodeOutcome::AbortedBudgetExceeded => panic!("unexpected abort"),
+            };
+            assert_eq!(encoded.stripe_count, 6);
+            assert!(
+                encoded.delta_size < 128 * 1024,
+                "expected tiny V3 delta, got {}",
+                encoded.delta_size
+            );
+
+            let delta_bytes = fs::read(&delta_path).unwrap();
+            assert_eq!(&delta_bytes[..8], DELTA_MAGIC_V3);
+
+            let out_bytes_path = tmp.path().join("out_mixed_bytes.bin");
+            let out_file_path = tmp.path().join("out_mixed_file.bin");
+            decode_delta_to_file(
+                &base_path,
+                &base_digest,
+                &target_digest,
+                target_bytes.len() as u64,
+                DeltaSource::Bytes(&delta_bytes),
+                &dec_opts,
+                &out_bytes_path,
+            )
+            .unwrap();
+            assert_eq!(fs::read(&out_bytes_path).unwrap(), target_bytes);
+
+            decode_delta_to_file(
+                &base_path,
+                &base_digest,
+                &target_digest,
+                target_bytes.len() as u64,
+                DeltaSource::File(&delta_path),
+                &dec_opts,
+                &out_file_path,
+            )
+            .unwrap();
+            assert_eq!(fs::read(&out_file_path).unwrap(), target_bytes);
+
+            // In-place patching MUST stay disabled when shifted_copy_stripes > 0.
+            let disposable_base_path = tmp.path().join("disposable_base_5m.bin");
+            let out_no_inplace_path = tmp.path().join("out_mixed_no_inplace.bin");
+            fs::write(&disposable_base_path, &base_bytes).unwrap();
+            let base_file = File::open(&disposable_base_path).unwrap();
+            decode_delta_from_file(
+                &base_file,
+                &base_digest,
+                &target_digest,
+                target_bytes.len() as u64,
+                DeltaSource::Bytes(&delta_bytes),
+                &DeltaDecodeOptions {
+                    max_threads: 4,
+                    in_place_base_path: Some(disposable_base_path.clone()),
+                    in_place_cargo_peer_path: None,
+                    in_place_min_bytes: 1,
+                    cancel: None,
+                },
+                &out_no_inplace_path,
+            )
+            .unwrap();
+            assert_eq!(fs::read(&out_no_inplace_path).unwrap(), target_bytes);
+            assert!(disposable_base_path.exists());
+            assert_eq!(fs::read(&disposable_base_path).unwrap(), base_bytes);
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_ne!(
+                    fs::metadata(&out_no_inplace_path).unwrap().ino(),
+                    fs::metadata(&disposable_base_path).unwrap().ino()
+                );
+            }
+        }
+
+        // 2. Early-offset Grow: 4 MiB base + 8 KiB insertion at 100 KiB.
+        {
+            let base_bytes = make_deterministic_bytes(4 * 1024 * 1024, 0x4444);
+            let base_digest = hash_bytes(&base_bytes);
+            let base_path = tmp.path().join("base_4m.bin");
+            fs::write(&base_path, &base_bytes).unwrap();
+
+            let insert_off = 100 * 1024;
+            let insert_bytes = make_deterministic_bytes(8 * 1024, 0x5555);
+            let mut target_bytes = Vec::with_capacity(base_bytes.len() + insert_bytes.len());
+            target_bytes.extend_from_slice(&base_bytes[..insert_off]);
+            target_bytes.extend_from_slice(&insert_bytes);
+            target_bytes.extend_from_slice(&base_bytes[insert_off..]);
+            let target_digest = hash_bytes(&target_bytes);
+
+            let target_path = tmp.path().join("target_early_grow.bin");
+            let delta_path = tmp.path().join("delta_early_grow.shdcbd");
+            let out_path = tmp.path().join("out_early_grow.bin");
+            fs::write(&target_path, &target_bytes).unwrap();
+
+            let encoded = match encode_delta_to_file(
+                &base_path,
+                &base_digest,
+                &target_path,
+                &target_digest,
+                &opts,
+                &delta_path,
+            )
+            .unwrap()
+            {
+                DeltaEncodeOutcome::Encoded(e) => e,
+                DeltaEncodeOutcome::AbortedBudgetExceeded => panic!("unexpected abort"),
+            };
+            assert!(
+                encoded.delta_size < 64 * 1024,
+                "expected < 64 KiB V3 delta, got {}",
+                encoded.delta_size
+            );
+            let delta_bytes = fs::read(&delta_path).unwrap();
+            assert_eq!(&delta_bytes[..8], DELTA_MAGIC_V3);
+
+            decode_delta_to_file(
+                &base_path,
+                &base_digest,
+                &target_digest,
+                target_bytes.len() as u64,
+                DeltaSource::Bytes(&delta_bytes),
+                &dec_opts,
+                &out_path,
+            )
+            .unwrap();
+            assert_eq!(fs::read(&out_path).unwrap(), target_bytes);
+        }
+
+        // 3. Shrink: 4 MiB base with 8 KiB deletion at 100 KiB.
+        {
+            let base_bytes = make_deterministic_bytes(4 * 1024 * 1024, 0x6666);
+            let base_digest = hash_bytes(&base_bytes);
+            let base_path = tmp.path().join("base_shrink_4m.bin");
+            fs::write(&base_path, &base_bytes).unwrap();
+
+            let del_off = 100 * 1024;
+            let del_len = 8 * 1024;
+            let mut target_bytes = Vec::with_capacity(base_bytes.len() - del_len);
+            target_bytes.extend_from_slice(&base_bytes[..del_off]);
+            target_bytes.extend_from_slice(&base_bytes[del_off + del_len..]);
+            let target_digest = hash_bytes(&target_bytes);
+
+            let target_path = tmp.path().join("target_shrink.bin");
+            let delta_path = tmp.path().join("delta_shrink.shdcbd");
+            let out_path = tmp.path().join("out_shrink_v3.bin");
+            fs::write(&target_path, &target_bytes).unwrap();
+
+            let encoded = match encode_delta_to_file(
+                &base_path,
+                &base_digest,
+                &target_path,
+                &target_digest,
+                &opts,
+                &delta_path,
+            )
+            .unwrap()
+            {
+                DeltaEncodeOutcome::Encoded(e) => e,
+                DeltaEncodeOutcome::AbortedBudgetExceeded => panic!("unexpected abort"),
+            };
+            assert!(
+                encoded.delta_size < 64 * 1024,
+                "expected < 64 KiB V3 shrink delta, got {}",
+                encoded.delta_size
+            );
+            let delta_bytes = fs::read(&delta_path).unwrap();
+            assert_eq!(&delta_bytes[..8], DELTA_MAGIC_V3);
+
+            decode_delta_to_file(
+                &base_path,
+                &base_digest,
+                &target_digest,
+                target_bytes.len() as u64,
+                DeltaSource::File(&delta_path),
+                &dec_opts,
+                &out_path,
+            )
+            .unwrap();
+            assert_eq!(fs::read(&out_path).unwrap(), target_bytes);
+        }
+    }
+
+    #[test]
+    fn decode_v3_rejects_corrupt_base_offset_and_truncated_table() {
+        let tmp = TempDir::new().unwrap();
+        let base_bytes = make_deterministic_bytes(3 * 1024 * 1024, 0x7777);
+        let base_digest = hash_bytes(&base_bytes);
+        let base_path = tmp.path().join("base.bin");
+        fs::write(&base_path, &base_bytes).unwrap();
+
+        let insert_off = 100 * 1024;
+        let insert_bytes = make_deterministic_bytes(8 * 1024, 0x8888);
+        let mut target_bytes = Vec::with_capacity(base_bytes.len() + insert_bytes.len());
+        target_bytes.extend_from_slice(&base_bytes[..insert_off]);
+        target_bytes.extend_from_slice(&insert_bytes);
+        target_bytes.extend_from_slice(&base_bytes[insert_off..]);
+        let target_digest = hash_bytes(&target_bytes);
+        let target_size = target_bytes.len() as u64;
+
+        let target_path = tmp.path().join("target.bin");
+        let delta_path = tmp.path().join("delta.shdcbd");
+        let out_path = tmp.path().join("out.bin");
+        fs::write(&target_path, &target_bytes).unwrap();
+
+        let opts = DeltaEncodeOptions {
+            stripe_size: MIN_STRIPE_SIZE,
+            overlap_bytes: 256 * 1024,
+            window_log: DEFAULT_WINDOW_LOG,
+            compression_level: DEFAULT_COMPRESSION_LEVEL,
+            max_threads: 2,
+            max_delta_bytes: MAX_DELTA_PAYLOAD_BYTES,
+        };
+        let dec_opts = DeltaDecodeOptions {
+            max_threads: 2,
+            ..Default::default()
+        };
+        assert!(matches!(
+            encode_delta_to_file(
+                &base_path,
+                &base_digest,
+                &target_path,
+                &target_digest,
+                &opts,
+                &delta_path,
+            )
+            .unwrap(),
+            DeltaEncodeOutcome::Encoded(_)
+        ));
+        let delta_bytes = fs::read(&delta_path).unwrap();
+        assert_eq!(&delta_bytes[..8], DELTA_MAGIC_V3);
+        let header = decode_header(&delta_bytes).unwrap();
+        assert_eq!(header.stripe_count, 4);
+
+        // (a) Copy stripe (stripe 1: compressed_len == 0) with base_offset + raw_len > base_size.
+        let mut bad_copy_offset = delta_bytes.clone();
+        let stripe1_off = DELTA_HEADER_BYTES + STRIPE_ENTRY_V3_BYTES;
+        let bad_off = (base_bytes.len() as u64) - 1024;
+        bad_copy_offset[stripe1_off + 8..stripe1_off + 16].copy_from_slice(&bad_off.to_le_bytes());
+        assert!(matches!(
+            decode_delta_to_file(
+                &base_path,
+                &base_digest,
+                &target_digest,
+                target_size,
+                DeltaSource::Bytes(&bad_copy_offset),
+                &dec_opts,
+                &out_path,
+            ),
+            Err(DeltaError::InvalidHeader(_))
+        ));
+
+        // (b) Compressed stripe (stripe 0: compressed_len > 0) with non-zero base_offset.
+        let mut bad_comp_offset = delta_bytes.clone();
+        let stripe0_off = DELTA_HEADER_BYTES;
+        bad_comp_offset[stripe0_off + 8..stripe0_off + 16].copy_from_slice(&1u64.to_le_bytes());
+        assert!(matches!(
+            decode_delta_to_file(
+                &base_path,
+                &base_digest,
+                &target_digest,
+                target_size,
+                DeltaSource::Bytes(&bad_comp_offset),
+                &dec_opts,
+                &out_path,
+            ),
+            Err(DeltaError::InvalidHeader(_))
+        ));
+
+        // (c) Truncated stripe table (< header + 16 * stripe_count).
+        let truncated_len = DELTA_HEADER_BYTES + STRIPE_ENTRY_V3_BYTES * 4 - 1;
+        assert!(matches!(
+            decode_delta_to_file(
+                &base_path,
+                &base_digest,
+                &target_digest,
+                target_size,
+                DeltaSource::Bytes(&delta_bytes[..truncated_len]),
+                &dec_opts,
+                &out_path,
+            ),
+            Err(DeltaError::InvalidHeader(_))
+        ));
+    }
+
+    #[test]
+    fn encode_with_subtrees_skips_unchanged_stripes_and_rejects_poisoned_cvs() {
+        let tmp = TempDir::new().unwrap();
+        let base_len = 34 * 1024 * 1024usize;
+        let base_bytes = make_deterministic_bytes(base_len, 0x9999);
+        let base_path = tmp.path().join("base_34m.bin");
+        fs::write(&base_path, &base_bytes).unwrap();
+        let base_file = File::open(&base_path).unwrap();
+        let (base_hash, base_cvs) =
+            hash_file_parallel_pread_with_subtrees(&base_file, base_len as u64, 4).unwrap();
+        let base_digest = format_hex_digest(base_hash.as_bytes());
+        assert_eq!(base_cvs.len(), 3);
+
+        // Mutate 1 byte in stripe 1 (offset 17 MiB).
+        let mut target_bytes = base_bytes.clone();
+        target_bytes[17 * 1024 * 1024] ^= 0x01;
+        let target_path = tmp.path().join("target_34m.bin");
+        fs::write(&target_path, &target_bytes).unwrap();
+        let target_file = File::open(&target_path).unwrap();
+        let (target_hash, target_cvs) =
+            hash_file_parallel_pread_with_subtrees(&target_file, target_bytes.len() as u64, 4)
+                .unwrap();
+        let target_digest = format_hex_digest(target_hash.as_bytes());
+        assert_eq!(target_cvs.len(), 3);
+
+        let opts = DeltaEncodeOptions::default();
+        assert_eq!(opts.stripe_size, DEFAULT_STRIPE_SIZE);
+        let dec_opts = DeltaDecodeOptions::default();
+
+        // 1. Valid subtree CVs produce SHDCBD02 with 2 identical stripes (0 and 2) and 1 compressed (1).
+        let delta_path = tmp.path().join("delta_subtree.shdcbd");
+        let encoded = match encode_delta_to_file_with_subtrees(
+            &base_path,
+            &base_digest,
+            &target_path,
+            &target_digest,
+            Some(&base_cvs),
+            Some(&target_cvs),
+            &opts,
+            &delta_path,
+        )
+        .unwrap()
+        {
+            DeltaEncodeOutcome::Encoded(e) => e,
+            DeltaEncodeOutcome::AbortedBudgetExceeded => panic!("unexpected abort"),
+        };
+        assert_eq!(encoded.stripe_count, 3);
+        let delta_bytes = fs::read(&delta_path).unwrap();
+        assert_eq!(&delta_bytes[..8], DELTA_MAGIC_V2);
+
+        let read_comp_len = |bytes: &[u8], idx: usize| -> u32 {
+            let off = DELTA_HEADER_BYTES + idx * STRIPE_ENTRY_BYTES;
+            u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+        };
+        assert_eq!(read_comp_len(&delta_bytes, 0), 0);
+        assert!(read_comp_len(&delta_bytes, 1) > 0);
+        assert_eq!(read_comp_len(&delta_bytes, 2), 0);
+
+        let out_path = tmp.path().join("out_subtree.bin");
+        decode_delta_to_file(
+            &base_path,
+            &base_digest,
+            &target_digest,
+            target_bytes.len() as u64,
+            DeltaSource::Bytes(&delta_bytes),
+            &dec_opts,
+            &out_path,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&out_path).unwrap(), target_bytes);
+
+        // 2. Poisoned CV (flip 1 byte in base_cvs[0]) falls back to streaming memcmp and produces
+        // the exact same valid delta.
+        let mut poisoned_base_cvs = base_cvs.clone();
+        poisoned_base_cvs[0][0] ^= 0xff;
+        let delta_poisoned_path = tmp.path().join("delta_poisoned.shdcbd");
+        assert!(matches!(
+            encode_delta_to_file_with_subtrees(
+                &base_path,
+                &base_digest,
+                &target_path,
+                &target_digest,
+                Some(&poisoned_base_cvs),
+                Some(&target_cvs),
+                &opts,
+                &delta_poisoned_path,
+            )
+            .unwrap(),
+            DeltaEncodeOutcome::Encoded(_)
+        ));
+        let delta_poisoned_bytes = fs::read(&delta_poisoned_path).unwrap();
+        assert_eq!(delta_poisoned_bytes, delta_bytes);
+
+        // 3. Truncated target (33 MiB vs 34 MiB base): final stripe length differs, so it must
+        // never be falsely marked identical even though stripes 0 and 1 match.
+        let trunc_target_bytes = base_bytes[..33 * 1024 * 1024].to_vec();
+        let trunc_target_path = tmp.path().join("target_33m.bin");
+        fs::write(&trunc_target_path, &trunc_target_bytes).unwrap();
+        let trunc_file = File::open(&trunc_target_path).unwrap();
+        let (trunc_hash, trunc_cvs) =
+            hash_file_parallel_pread_with_subtrees(&trunc_file, trunc_target_bytes.len() as u64, 4)
+                .unwrap();
+        let trunc_digest = format_hex_digest(trunc_hash.as_bytes());
+
+        let delta_trunc_path = tmp.path().join("delta_trunc_33m.shdcbd");
+        let encoded_trunc = match encode_delta_to_file_with_subtrees(
+            &base_path,
+            &base_digest,
+            &trunc_target_path,
+            &trunc_digest,
+            Some(&base_cvs),
+            Some(&trunc_cvs),
+            &opts,
+            &delta_trunc_path,
+        )
+        .unwrap()
+        {
+            DeltaEncodeOutcome::Encoded(e) => e,
+            DeltaEncodeOutcome::AbortedBudgetExceeded => panic!("unexpected abort"),
+        };
+        assert_eq!(encoded_trunc.stripe_count, 3);
+        let delta_trunc_bytes = fs::read(&delta_trunc_path).unwrap();
+        assert_eq!(&delta_trunc_bytes[..8], DELTA_MAGIC_V2);
+        assert_eq!(read_comp_len(&delta_trunc_bytes, 0), 0);
+        assert_eq!(read_comp_len(&delta_trunc_bytes, 1), 0);
+        assert!(read_comp_len(&delta_trunc_bytes, 2) > 0);
+
+        let out_trunc_path = tmp.path().join("out_trunc_33m.bin");
+        decode_delta_to_file(
+            &base_path,
+            &base_digest,
+            &trunc_digest,
+            trunc_target_bytes.len() as u64,
+            DeltaSource::Bytes(&delta_trunc_bytes),
+            &dec_opts,
+            &out_trunc_path,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&out_trunc_path).unwrap(), trunc_target_bytes);
     }
 }
