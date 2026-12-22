@@ -1762,8 +1762,273 @@ fn cleanup_split_artifacts(temp_dir: &Path, member_idx: usize, split_ways: usize
     }
 }
 
+enum FusedSplitOutcome {
+    Succeeded(Vec<CachedRlibMember>),
+    FallbackToThreeTool,
+    FailOpenUnsplit,
+}
+
+fn verify_and_hash_split_bitcode(
+    out_p: &Path,
+    check_bitcode_magic: bool,
+    cancel: &AtomicBool,
+    local_abort: &AtomicBool,
+) -> Option<(String, u64)> {
+    let Ok(meta) = fs::symlink_metadata(out_p) else {
+        local_abort.store(true, Ordering::Release);
+        return None;
+    };
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        local_abort.store(true, Ordering::Release);
+        return None;
+    }
+    let Ok(mut file) = File::open(out_p) else {
+        local_abort.store(true, Ordering::Release);
+        return None;
+    };
+    if check_bitcode_magic {
+        if !is_llvm_bitcode_reader(&mut file, 0, meta.len()).is_ok_and(|ok| ok) {
+            local_abort.store(true, Ordering::Release);
+            return None;
+        }
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            local_abort.store(true, Ordering::Release);
+            return None;
+        }
+    }
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; STREAM_CHUNK_BYTES];
+    let mut hashed_bytes: u64 = 0;
+    loop {
+        if cancel.load(Ordering::Acquire) || local_abort.load(Ordering::Acquire) {
+            return None;
+        }
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                hashed_bytes = match hashed_bytes.checked_add(n as u64) {
+                    Some(v) => v,
+                    None => {
+                        local_abort.store(true, Ordering::Release);
+                        return None;
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                local_abort.store(true, Ordering::Release);
+                return None;
+            }
+        }
+    }
+    if hashed_bytes == 0 || hashed_bytes != meta.len() {
+        local_abort.store(true, Ordering::Release);
+        return None;
+    }
+    Some((hasher.finalize().to_hex().to_string(), hashed_bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_run_fused_split_binary(
+    fused_bin: &Path,
+    bc_path: &Path,
+    temp_dir: &Path,
+    member_idx: usize,
+    unique_suffix: &str,
+    split_ways: usize,
+    remaining_budget_bytes: u64,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<FusedSplitOutcome, UnpackRlibsError> {
+    let out_prefix = temp_dir.join(format!("m{member_idx}_p"));
+    let mut child = match std::process::Command::new(fused_bin)
+        .arg("--ways")
+        .arg(split_ways.to_string())
+        .arg("--suffix")
+        .arg(unique_suffix)
+        .arg("--out-prefix")
+        .arg(&out_prefix)
+        .arg(bc_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(
+                bc_path = %bc_path.display(),
+                fused_bin = %fused_bin.display(),
+                error = %e,
+                "failed spawning shardc-bc-split; falling back to 3-tool split pipeline"
+            );
+            return Ok(FusedSplitOutcome::FallbackToThreeTool);
+        }
+    };
+
+    match wait_split_child(&mut child, cancel, None, deadline) {
+        SplitChildWaitOutcome::Exited(status) if status.success() => {}
+        SplitChildWaitOutcome::Cancelled => {
+            cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+            return Err(UnpackRlibsError::Fallback(
+                "DTLTO input staging cancelled".to_string(),
+            ));
+        }
+        SplitChildWaitOutcome::TimedOut => {
+            tracing::warn!(
+                bc_path = %bc_path.display(),
+                fused_bin = %fused_bin.display(),
+                timeout_secs = GIANT_BITCODE_SPLIT_TIMEOUT_SECS,
+                "shardc-bc-split timed out on giant bitcode member; failing open unsplit"
+            );
+            cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+            return Ok(FusedSplitOutcome::FailOpenUnsplit);
+        }
+        SplitChildWaitOutcome::Exited(status) if status.code() == Some(2) => {
+            tracing::debug!(
+                bc_path = %bc_path.display(),
+                fused_bin = %fused_bin.display(),
+                "shardc-bc-split detected non-empty module inline asm (exit 2); failing open unsplit"
+            );
+            cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+            return Ok(FusedSplitOutcome::FailOpenUnsplit);
+        }
+        SplitChildWaitOutcome::Exited(status) => {
+            tracing::warn!(
+                bc_path = %bc_path.display(),
+                fused_bin = %fused_bin.display(),
+                exit_status = ?status.code(),
+                "shardc-bc-split failed on giant bitcode member"
+            );
+            cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+            if Instant::now() >= deadline {
+                return Ok(FusedSplitOutcome::FailOpenUnsplit);
+            }
+            return Ok(FusedSplitOutcome::FallbackToThreeTool);
+        }
+        SplitChildWaitOutcome::Aborted => {
+            tracing::warn!(
+                bc_path = %bc_path.display(),
+                fused_bin = %fused_bin.display(),
+                "shardc-bc-split wait aborted; falling back to 3-tool split pipeline"
+            );
+            cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+            return Ok(FusedSplitOutcome::FallbackToThreeTool);
+        }
+        SplitChildWaitOutcome::Error(e) => {
+            tracing::warn!(
+                bc_path = %bc_path.display(),
+                fused_bin = %fused_bin.display(),
+                error = %e,
+                "failed waiting on shardc-bc-split; falling back to 3-tool split pipeline"
+            );
+            cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+            return Ok(FusedSplitOutcome::FallbackToThreeTool);
+        }
+    }
+
+    let local_abort = AtomicBool::new(false);
+    let slots: Vec<Mutex<Option<CachedRlibMember>>> =
+        (0..split_ways).map(|_| Mutex::new(None)).collect();
+
+    std::thread::scope(|s| {
+        for (p, slot) in slots.iter().enumerate() {
+            let local_abort = &local_abort;
+            s.spawn(move || {
+                if cancel.load(Ordering::Acquire) || local_abort.load(Ordering::Acquire) {
+                    return;
+                }
+                let out_name = format!("m{member_idx}_p{p}.bc");
+                let out_p = temp_dir.join(&out_name);
+                if let Some((digest, hashed_bytes)) =
+                    verify_and_hash_split_bitcode(&out_p, true, cancel, local_abort)
+                {
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(CachedRlibMember::Bitcode {
+                            file_name: out_name,
+                            digest,
+                            size_bytes: hashed_bytes,
+                        });
+                }
+            });
+        }
+    });
+
+    if cancel.load(Ordering::Acquire) {
+        cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+        return Err(UnpackRlibsError::Fallback(
+            "DTLTO input staging cancelled".to_string(),
+        ));
+    }
+
+    if local_abort.load(Ordering::Acquire) {
+        tracing::warn!(
+            bc_path = %bc_path.display(),
+            fused_bin = %fused_bin.display(),
+            "shardc-bc-split output verification failed; falling back to 3-tool split pipeline"
+        );
+        cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+        return Ok(FusedSplitOutcome::FallbackToThreeTool);
+    }
+
+    let mut members = Vec::with_capacity(split_ways);
+    let mut total_split_bytes: u64 = 0;
+    for slot in slots {
+        let Some(member) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            tracing::warn!(
+                bc_path = %bc_path.display(),
+                fused_bin = %fused_bin.display(),
+                "shardc-bc-split missed split partition output; falling back to 3-tool split pipeline"
+            );
+            cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+            return Ok(FusedSplitOutcome::FallbackToThreeTool);
+        };
+        let member_size = match &member {
+            CachedRlibMember::Bitcode { size_bytes, .. }
+            | CachedRlibMember::Native { size_bytes, .. } => *size_bytes,
+        };
+        let Some(next_total) = total_split_bytes.checked_add(member_size) else {
+            tracing::warn!(
+                bc_path = %bc_path.display(),
+                "fused split output size overflowed; failing open unsplit"
+            );
+            cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+            return Ok(FusedSplitOutcome::FailOpenUnsplit);
+        };
+        total_split_bytes = next_total;
+        members.push(member);
+    }
+
+    if total_split_bytes > remaining_budget_bytes {
+        tracing::warn!(
+            bc_path = %bc_path.display(),
+            total_split_bytes,
+            remaining_budget_bytes,
+            "giant bitcode fused split outputs exceed remaining unpack budget; failing open"
+        );
+        cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+        return Ok(FusedSplitOutcome::FailOpenUnsplit);
+    }
+
+    if let Err(e) = fs::remove_file(bc_path) {
+        tracing::warn!(
+            bc_path = %bc_path.display(),
+            error = %e,
+            "failed removing unsplit giant bitcode member after fused split; failing open"
+        );
+        cleanup_split_artifacts(temp_dir, member_idx, split_ways);
+        return Ok(FusedSplitOutcome::FailOpenUnsplit);
+    }
+
+    Ok(FusedSplitOutcome::Succeeded(members))
+}
+
 /// Fail-open splits `bc_path` into `split_ways` ThinLTO bitcode files (`m{member_idx}_p0.bc ..`)
-/// inside `temp_dir`. When `tools.libllvm_path` is present, runs an isolated
+/// inside `temp_dir`. When `tools.fused_split_bin` is present, prefers the single-process
+/// `shardc-bc-split` binary and falls back to the 3-tool pipeline on recoverable failures
+/// (or fails open unsplit on module inline assembly, timeout, or budget overflow).
+/// Otherwise, when `tools.libllvm_path` is present, runs an isolated
 /// `shardc __internal-uniquify-bc` subprocess first to suffix `internal`/`private` definitions
 /// with `unique_suffix` so `llvm-split -j={split_ways}` produces balanced slices without
 /// cross-module duplicate-symbol collisions; otherwise passes `--preserve-locals` to `llvm-split`.
@@ -1798,6 +2063,24 @@ pub(crate) fn try_split_giant_bitcode_member(
     }
 
     let deadline = Instant::now() + Duration::from_secs(GIANT_BITCODE_SPLIT_TIMEOUT_SECS);
+    if let Some(ref fused_bin) = tools.fused_split_bin {
+        match try_run_fused_split_binary(
+            fused_bin,
+            bc_path,
+            temp_dir,
+            member_idx,
+            unique_suffix,
+            split_ways,
+            remaining_budget_bytes,
+            deadline,
+            cancel,
+        )? {
+            FusedSplitOutcome::Succeeded(members) => return Ok(Some(members)),
+            FusedSplitOutcome::FailOpenUnsplit => return Ok(None),
+            FusedSplitOutcome::FallbackToThreeTool => {}
+        }
+    }
+
     let uniq_bc = temp_dir.join(format!("split_uniq_{member_idx}.bc"));
     let (split_input_path, use_preserve_locals) = if let Some(ref libllvm_path) = tools.libllvm_path
     {
@@ -2060,54 +2343,16 @@ pub(crate) fn try_split_giant_bitcode_member(
                     }
                 }
 
-                let Ok(meta) = fs::symlink_metadata(&out_p) else {
-                    local_abort.store(true, Ordering::Release);
-                    return;
-                };
-                if !meta.file_type().is_file() || meta.len() == 0 {
-                    local_abort.store(true, Ordering::Release);
-                    return;
+                if let Some((digest, hashed_bytes)) =
+                    verify_and_hash_split_bitcode(&out_p, false, cancel, local_abort)
+                {
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(CachedRlibMember::Bitcode {
+                            file_name: out_name,
+                            digest,
+                            size_bytes: hashed_bytes,
+                        });
                 }
-                let Ok(mut file) = File::open(&out_p) else {
-                    local_abort.store(true, Ordering::Release);
-                    return;
-                };
-                let mut hasher = blake3::Hasher::new();
-                let mut buf = [0u8; STREAM_CHUNK_BYTES];
-                let mut hashed_bytes: u64 = 0;
-                loop {
-                    if cancel.load(Ordering::Acquire) || local_abort.load(Ordering::Acquire) {
-                        return;
-                    }
-                    match file.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            hasher.update(&buf[..n]);
-                            hashed_bytes = match hashed_bytes.checked_add(n as u64) {
-                                Some(v) => v,
-                                None => {
-                                    local_abort.store(true, Ordering::Release);
-                                    return;
-                                }
-                            };
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => {
-                            local_abort.store(true, Ordering::Release);
-                            return;
-                        }
-                    }
-                }
-                if hashed_bytes == 0 || hashed_bytes != meta.len() {
-                    local_abort.store(true, Ordering::Release);
-                    return;
-                }
-                let digest = hasher.finalize().to_hex().to_string();
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedRlibMember::Bitcode {
-                    file_name: out_name,
-                    digest,
-                    size_bytes: hashed_bytes,
-                });
             });
         }
     });
@@ -3737,8 +3982,7 @@ pub fn stage_dtlto_inputs_with_cache(
     let mut pure_native_hits: usize = 0;
 
     let split_llvm_major = split_tools.map_or(0, |t| t.llvm_major);
-    let split_uniquified =
-        split_tools.is_some_and(|t| t.llvm_major > 0 && t.libllvm_path.is_some());
+    let split_uniquified = split_tools.is_some_and(|t| t.supports_uniquified_split());
 
     // Phase 1: pre-scan lld_args up to the first flag/resolution/digest error, deduplicate
     // read-only .rlib inputs by cache key, and unpack/split in parallel in LPT order.
@@ -4150,7 +4394,7 @@ fn resolve_single_local_rlib(
         rlib_digest,
         extract_embedded_llvmbc: false,
         split_llvm_major: split_tools.map_or(0, |t| t.llvm_major),
-        split_uniquified: split_tools.is_some_and(|t| t.llvm_major > 0 && t.libllvm_path.is_some()),
+        split_uniquified: split_tools.is_some_and(|t| t.supports_uniquified_split()),
     };
     let (entry_dir, manifest, pin, cache_hit) = cache.get_or_unpack_and_pin_with_split(
         abs_path,
@@ -5963,6 +6207,7 @@ cat "$in" > "$out"
             llvm_split_bin: fake_split.clone(),
             opt_bin: fake_opt_ok,
             libllvm_path: None,
+            fused_split_bin: None,
         };
 
         // (a) Successful 8-way split removes unsplit m0.bc and split_raw_*, persists manifest.json.
@@ -6036,6 +6281,7 @@ cat "$in" > "$out"
             llvm_split_bin: fake_split,
             opt_bin: fake_opt_fail,
             libllvm_path: None,
+            fused_split_bin: None,
         };
         let (fail_dir, fail_manifest, fail_pin, fail_hit) = cache_fail
             .get_or_unpack_and_pin_inner(
@@ -6181,6 +6427,7 @@ cat "$in" > "$out"
             llvm_split_bin: fake_split,
             opt_bin: fake_opt,
             libllvm_path: None,
+            fused_split_bin: None,
         });
 
         let barrier = Arc::new(Barrier::new(8));
@@ -6943,5 +7190,321 @@ cat "$in" > "$out"
         assert!(cache.in_flight.lock().unwrap().is_empty());
 
         prewarmer.shutdown();
+    }
+
+    #[test]
+    fn try_split_giant_bitcode_member_prefers_fused_split_bin_and_handles_fallback_and_inline_asm() {
+        let write_exec_script = |path: &Path, body: &str| {
+            let parent = path.parent().unwrap();
+            let tmp_path = parent.join(format!(
+                ".tmp.{}.{}",
+                path.file_name().unwrap().to_string_lossy(),
+                Uuid::new_v4()
+            ));
+            {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)
+                    .unwrap();
+                f.write_all(body.as_bytes()).unwrap();
+                f.flush().unwrap();
+            }
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::rename(&tmp_path, path).unwrap();
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tools_dir = tmp.path().join("tools");
+        fs::create_dir_all(&tools_dir).unwrap();
+        let opt_pool = Arc::new(OptPermitPool::new(8));
+
+        let sentinel_marker = tmp.path().join("llvm_split_invoked.marker");
+        let sentinel_split = tools_dir.join("llvm-split-sentinel");
+        write_exec_script(
+            &sentinel_split,
+            &format!(
+                "#!/bin/sh\ntouch \"{}\"\nexit 99\n",
+                sentinel_marker.display()
+            ),
+        );
+        let sentinel_opt = tools_dir.join("opt-sentinel");
+        write_exec_script(
+            &sentinel_opt,
+            &format!(
+                "#!/bin/sh\ntouch \"{}\"\nexit 99\n",
+                sentinel_marker.display()
+            ),
+        );
+
+        let working_split = tools_dir.join("llvm-split-23");
+        write_exec_script(
+            &working_split,
+            r#"#!/bin/sh
+j=0
+prefix=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -j=*) j="${1#-j=}" ;;
+    -o) shift; prefix="$1" ;;
+  esac
+  shift
+done
+i=0
+while [ "$i" -lt "$j" ]; do
+  printf 'BC\300\336three-tool-part-%s' "$i" > "${prefix}${i}"
+  i=$((i + 1))
+done
+"#,
+        );
+        let working_opt = tools_dir.join("opt-23");
+        write_exec_script(
+            &working_opt,
+            r#"#!/bin/sh
+out=""
+in=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --thinlto-bc|-passes=*) ;;
+    -o) shift; out="$1" ;;
+    *) in="$1" ;;
+  esac
+  shift
+done
+cat "$in" > "$out"
+"#,
+        );
+
+        // 1. Fused splitter succeeds without invoking llvm-split or opt, removes original bc_path,
+        //    and returns 8 CachedRlibMember::Bitcode entries with exact full-file BLAKE3 digests.
+        let fused_ok = tools_dir.join("shardc-bc-split-ok");
+        write_exec_script(
+            &fused_ok,
+            r#"#!/bin/sh
+ways=""
+suffix=""
+prefix=""
+while [ "$#" -gt 1 ]; do
+  case "$1" in
+    --ways) ways="$2"; shift 2 ;;
+    --suffix) suffix="$2"; shift 2 ;;
+    --out-prefix) prefix="$2"; shift 2 ;;
+    *) break ;;
+  esac
+done
+[ "$ways" = "8" ] || exit 11
+[ "$suffix" = "u_0" ] || exit 12
+[ -n "$prefix" ] || exit 13
+[ -f "$1" ] || exit 14
+i=0
+while [ "$i" -lt "$ways" ]; do
+  printf 'BC\300\336fused-part-%s-%s' "$i" "$suffix" > "${prefix}${i}.bc"
+  i=$((i + 1))
+done
+"#,
+        );
+        let case1_dir = tmp.path().join("case1");
+        fs::create_dir_all(&case1_dir).unwrap();
+        let bc1 = case1_dir.join("m0.bc");
+        let bc_payload = make_bitcode(b"fused-giant-input");
+        fs::write(&bc1, &bc_payload).unwrap();
+        let tools_fused_ok = crate::worker::clang::LlvmSplitTools {
+            llvm_major: 23,
+            llvm_split_bin: sentinel_split.clone(),
+            opt_bin: sentinel_opt.clone(),
+            libllvm_path: None,
+            fused_split_bin: Some(fused_ok.clone()),
+        };
+        let cancel = AtomicBool::new(false);
+        let members1 = try_split_giant_bitcode_member(
+            &bc1,
+            &case1_dir,
+            0,
+            "u_0",
+            &tools_fused_ok,
+            8,
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            &opt_pool,
+            &cancel,
+        )
+        .expect("fused split must not error")
+        .expect("fused split must return Some(members)");
+        assert!(!sentinel_marker.exists(), "llvm-split/opt must not run");
+        assert!(!bc1.exists(), "original bc_path must be removed");
+        assert_eq!(members1.len(), 8);
+        for (p, m) in members1.iter().enumerate() {
+            let mut expected = b"BC\xc0\xde".to_vec();
+            expected.extend_from_slice(format!("fused-part-{p}-u_0").as_bytes());
+            let expected_digest = blake3::hash(&expected).to_hex().to_string();
+            match m {
+                CachedRlibMember::Bitcode {
+                    file_name,
+                    digest,
+                    size_bytes,
+                } => {
+                    assert_eq!(file_name, &format!("m0_p{p}.bc"));
+                    assert_eq!(digest, &expected_digest);
+                    assert_eq!(*size_bytes, expected.len() as u64);
+                }
+                other => panic!("expected bitcode member, got {other:?}"),
+            }
+        }
+
+        // 2. Exit code 2 (module inline asm) -> Ok(None) immediately, bc_path intact, no 3-tool fallback.
+        let fused_asm = tools_dir.join("shardc-bc-split-asm");
+        write_exec_script(&fused_asm, "#!/bin/sh\nexit 2\n");
+        let case2_dir = tmp.path().join("case2");
+        fs::create_dir_all(&case2_dir).unwrap();
+        let bc2 = case2_dir.join("m0.bc");
+        fs::write(&bc2, &bc_payload).unwrap();
+        let tools_fused_asm = crate::worker::clang::LlvmSplitTools {
+            llvm_major: 23,
+            llvm_split_bin: sentinel_split.clone(),
+            opt_bin: sentinel_opt.clone(),
+            libllvm_path: None,
+            fused_split_bin: Some(fused_asm),
+        };
+        let res2 = try_split_giant_bitcode_member(
+            &bc2,
+            &case2_dir,
+            0,
+            "u_2",
+            &tools_fused_asm,
+            8,
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            &opt_pool,
+            &cancel,
+        )
+        .expect("inline-asm exit 2 must fail open");
+        assert!(res2.is_none());
+        assert!(bc2.is_file(), "bc_path must remain intact on inline-asm fail-open");
+        assert!(!sentinel_marker.exists(), "exit 2 must not fall back to llvm-split");
+
+        // 3. Exit code 1 -> cleans partial files and falls back transparently to 3-tool pipeline.
+        let fused_err = tools_dir.join("shardc-bc-split-err");
+        write_exec_script(
+            &fused_err,
+            r#"#!/bin/sh
+prefix=""
+while [ "$#" -gt 1 ]; do
+  case "$1" in
+    --out-prefix) prefix="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf 'partial' > "${prefix}0.bc"
+exit 1
+"#,
+        );
+        let case3_dir = tmp.path().join("case3");
+        fs::create_dir_all(&case3_dir).unwrap();
+        let bc3 = case3_dir.join("m0.bc");
+        fs::write(&bc3, &bc_payload).unwrap();
+        let tools_fallback = crate::worker::clang::LlvmSplitTools {
+            llvm_major: 23,
+            llvm_split_bin: working_split,
+            opt_bin: working_opt,
+            libllvm_path: None,
+            fused_split_bin: Some(fused_err),
+        };
+        let members3 = try_split_giant_bitcode_member(
+            &bc3,
+            &case3_dir,
+            0,
+            "u_3",
+            &tools_fallback,
+            8,
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            &opt_pool,
+            &cancel,
+        )
+        .expect("fallback to 3-tool pipeline must not error")
+        .expect("3-tool fallback must succeed");
+        assert!(!bc3.exists());
+        assert_eq!(members3.len(), 8);
+        let mut expected_p0 = b"BC\xc0\xde".to_vec();
+        expected_p0.extend_from_slice(b"three-tool-part-0");
+        assert_eq!(fs::read(case3_dir.join("m0_p0.bc")).unwrap(), expected_p0);
+
+        // 4. Over-budget fused output -> cleans partial files, returns Ok(None), bc_path intact, no 3-tool fallback.
+        let case4_dir = tmp.path().join("case4");
+        fs::create_dir_all(&case4_dir).unwrap();
+        let bc4 = case4_dir.join("m0.bc");
+        fs::write(&bc4, &bc_payload).unwrap();
+        let res4 = try_split_giant_bitcode_member(
+            &bc4,
+            &case4_dir,
+            0,
+            "u_0",
+            &tools_fused_ok,
+            8,
+            10,
+            &opt_pool,
+            &cancel,
+        )
+        .expect("over-budget fused split must fail open");
+        assert!(res4.is_none());
+        assert!(bc4.is_file());
+        assert!(!sentinel_marker.exists(), "over-budget must not fall back to llvm-split");
+        for p in 0..8 {
+            assert!(!case4_dir.join(format!("m0_p{p}.bc")).exists());
+        }
+
+        // 5. Cancelled while fused_split_bin sleeps -> kills child, cleans partial outputs, returns Fallback error.
+        let fused_sleep = tools_dir.join("shardc-bc-split-sleep");
+        write_exec_script(
+            &fused_sleep,
+            r#"#!/bin/sh
+prefix=""
+while [ "$#" -gt 1 ]; do
+  case "$1" in
+    --out-prefix) prefix="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf 'BC\300\336partial' > "${prefix}0.bc"
+exec sleep 30
+"#,
+        );
+        let case5_dir = tmp.path().join("case5");
+        fs::create_dir_all(&case5_dir).unwrap();
+        let bc5 = case5_dir.join("m0.bc");
+        fs::write(&bc5, &bc_payload).unwrap();
+        let tools_sleep = crate::worker::clang::LlvmSplitTools {
+            llvm_major: 23,
+            llvm_split_bin: sentinel_split,
+            opt_bin: sentinel_opt,
+            libllvm_path: None,
+            fused_split_bin: Some(fused_sleep),
+        };
+        let cancel5 = Arc::new(AtomicBool::new(false));
+        let cancel5_c = Arc::clone(&cancel5);
+        let partial_p0 = case5_dir.join("m0_p0.bc");
+        let killer = std::thread::spawn(move || {
+            let start = Instant::now();
+            while !partial_p0.exists() && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cancel5_c.store(true, Ordering::Release);
+        });
+        let err5 = try_split_giant_bitcode_member(
+            &bc5,
+            &case5_dir,
+            0,
+            "u_5",
+            &tools_sleep,
+            8,
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            &opt_pool,
+            &cancel5,
+        )
+        .expect_err("cancelled fused split must fail closed");
+        killer.join().unwrap();
+        assert!(
+            matches!(&err5, UnpackRlibsError::Fallback(msg) if msg.contains("cancelled")),
+            "unexpected error: {err5}"
+        );
+        assert!(!case5_dir.join("m0_p0.bc").exists());
+        assert!(bc5.is_file());
     }
 }

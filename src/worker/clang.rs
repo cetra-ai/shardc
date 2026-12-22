@@ -502,6 +502,8 @@ pub fn discover_dtlto_clang_backends() -> Vec<DiscoveredDtltoClang> {
     discover_dtlto_clang_backends_in_dirs(&dirs, DEFAULT_DTLTO_CLANG_NAMES)
 }
 
+pub const ENV_SHARDC_BC_SPLIT_BIN: &str = "SHARDC_BC_SPLIT_BIN";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlvmSplitTools {
     pub llvm_major: u32,
@@ -511,6 +513,17 @@ pub struct LlvmSplitTools {
     /// `__internal-uniquify-bc` subprocess to suffix `internal`/`private` definitions before
     /// `llvm-split` so promoted locals never collide across crates or CGUs.
     pub libllvm_path: Option<PathBuf>,
+    /// Optional fused C++ `shardc-bc-split-{major}` helper that performs uniquify + split +
+    /// dead-metadata pruning + ThinLTO summary emission in a single process.
+    pub fused_split_bin: Option<PathBuf>,
+}
+
+impl LlvmSplitTools {
+    /// Returns `true` when giant bitcode splitting can uniquify internal/private symbols
+    /// (via either the fused `shardc-bc-split` binary or `libLLVM` `__internal-uniquify-bc`).
+    pub fn supports_uniquified_split(&self) -> bool {
+        self.llvm_major > 0 && (self.fused_split_bin.is_some() || self.libllvm_path.is_some())
+    }
 }
 
 /// Parses an LLVM tool `--version` banner (e.g. `LLVM version 23.1.4`, multi-line
@@ -654,6 +667,7 @@ fn check_split_tools_dir(
             llvm_split_bin: split_versioned,
             opt_bin: opt_versioned,
             libllvm_path,
+            fused_split_bin: None,
         });
     }
 
@@ -674,7 +688,80 @@ fn check_split_tools_dir(
                 llvm_split_bin: split_unversioned,
                 opt_bin: opt_unversioned,
                 libllvm_path,
+                fused_split_bin: None,
             });
+        }
+    }
+
+    None
+}
+
+fn discover_fused_split_bin(
+    llvm_major: u32,
+    llvm_split_bin: &Path,
+    exe_dir: Option<&Path>,
+    system_dirs: &[&Path],
+    path_env: Option<&std::ffi::OsStr>,
+    env_override: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut seen_cands: HashSet<PathBuf> = HashSet::new();
+    let mut check_cand = |cand: &Path| -> Option<PathBuf> {
+        if !seen_cands.insert(cand.to_path_buf()) {
+            return None;
+        }
+        if is_executable_file(cand) && probe_llvm_tool_major_version(cand) == Some(llvm_major) {
+            Some(cand.to_path_buf())
+        } else {
+            None
+        }
+    };
+
+    if let Some(p) = env_override.filter(|p| !p.as_os_str().is_empty())
+        && let Some(found) = check_cand(p)
+    {
+        return Some(found);
+    }
+
+    let versioned_name = format!("shardc-bc-split-{llvm_major}");
+    if let Some(dir) = exe_dir.filter(|p| !p.as_os_str().is_empty())
+        && let Some(found) = check_cand(&dir.join(&versioned_name))
+    {
+        return Some(found);
+    }
+
+    let mut check_dir = |dir: &Path, allow_unversioned_in_llvm_dir: bool| -> Option<PathBuf> {
+        if let Some(found) = check_cand(&dir.join(&versioned_name)) {
+            return Some(found);
+        }
+        if allow_unversioned_in_llvm_dir && dir_has_llvm_major_segment(dir, llvm_major) {
+            return check_cand(&dir.join("shardc-bc-split"));
+        }
+        None
+    };
+
+    if let Some(parent) = llvm_split_bin.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Some(found) = check_dir(parent, true)
+    {
+        return Some(found);
+    }
+    if let Ok(canon) = std::fs::canonicalize(llvm_split_bin)
+        && let Some(parent) = canon.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Some(found) = check_dir(parent, true)
+    {
+        return Some(found);
+    }
+
+    for &dir in system_dirs {
+        if let Some(found) = check_dir(dir, true) {
+            return Some(found);
+        }
+    }
+
+    if let Some(path_os) = path_env {
+        for dir in std::env::split_paths(path_os) {
+            if let Some(found) = check_dir(&dir, false) {
+                return Some(found);
+            }
         }
     }
 
@@ -699,7 +786,15 @@ pub(crate) fn discover_llvm_split_tools_in_dirs(
     system_dirs: &[&Path],
     path_env: Option<&std::ffi::OsStr>,
 ) -> Option<LlvmSplitTools> {
-    discover_llvm_split_tools_in_dirs_with_libs(llvm_major, clang_bin, system_dirs, path_env, &[])
+    discover_llvm_split_tools_in_dirs_with_libs(
+        llvm_major,
+        clang_bin,
+        system_dirs,
+        path_env,
+        &[],
+        None,
+        None,
+    )
 }
 
 fn discover_llvm_split_tools_in_dirs_with_libs(
@@ -708,12 +803,15 @@ fn discover_llvm_split_tools_in_dirs_with_libs(
     system_dirs: &[&Path],
     path_env: Option<&std::ffi::OsStr>,
     extra_lib_dirs: &[&Path],
+    exe_dir: Option<&Path>,
+    fused_env_override: Option<&Path>,
 ) -> Option<LlvmSplitTools> {
     if llvm_major < MIN_DTLTO_CLANG_MAJOR {
         return None;
     }
 
     let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut found_tools: Option<LlvmSplitTools> = None;
 
     if let Some(clang) = clang_bin {
         let mut sibling_dirs: Vec<PathBuf> = Vec::with_capacity(2);
@@ -730,21 +828,27 @@ fn discover_llvm_split_tools_in_dirs_with_libs(
                 continue;
             }
             if let Some(tools) = check_split_tools_dir(&dir, llvm_major, true, extra_lib_dirs) {
-                return Some(tools);
+                found_tools = Some(tools);
+                break;
             }
         }
     }
 
-    for &dir in system_dirs {
-        if !seen_dirs.insert(dir.to_path_buf()) {
-            continue;
-        }
-        if let Some(tools) = check_split_tools_dir(dir, llvm_major, false, extra_lib_dirs) {
-            return Some(tools);
+    if found_tools.is_none() {
+        for &dir in system_dirs {
+            if !seen_dirs.insert(dir.to_path_buf()) {
+                continue;
+            }
+            if let Some(tools) = check_split_tools_dir(dir, llvm_major, false, extra_lib_dirs) {
+                found_tools = Some(tools);
+                break;
+            }
         }
     }
 
-    if let Some(path_os) = path_env {
+    if found_tools.is_none()
+        && let Some(path_os) = path_env
+    {
         let split_name = format!("llvm-split-{llvm_major}");
         let opt_name = format!("opt-{llvm_major}");
         for dir in std::env::split_paths(path_os) {
@@ -756,17 +860,28 @@ fn discover_llvm_split_tools_in_dirs_with_libs(
             if is_executable_file(&split_bin) && is_executable_file(&opt_bin) {
                 let libllvm_path =
                     discover_libllvm_for_tool(llvm_major, &split_bin, extra_lib_dirs);
-                return Some(LlvmSplitTools {
+                found_tools = Some(LlvmSplitTools {
                     llvm_major,
                     llvm_split_bin: split_bin,
                     opt_bin,
                     libllvm_path,
+                    fused_split_bin: None,
                 });
+                break;
             }
         }
     }
 
-    None
+    let mut tools = found_tools?;
+    tools.fused_split_bin = discover_fused_split_bin(
+        llvm_major,
+        &tools.llvm_split_bin,
+        exe_dir,
+        system_dirs,
+        path_env,
+        fused_env_override,
+    );
+    Some(tools)
 }
 
 /// Production wrapper passing `/usr/lib/llvm-{major}/bin` + `DEFAULT_CLANG_DIRS` and `std::env::var_os("PATH")`.
@@ -789,12 +904,20 @@ pub fn discover_llvm_split_tools(
         Path::new("/usr/lib"),
     ];
     let path_env = std::env::var_os("PATH");
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let fused_env_override = std::env::var_os(ENV_SHARDC_BC_SPLIT_BIN)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     discover_llvm_split_tools_in_dirs_with_libs(
         llvm_major,
         clang_bin,
         &system_dirs,
         path_env.as_deref(),
         &extra_lib_dirs,
+        exe_dir.as_deref(),
+        fused_env_override.as_deref(),
     )
 }
 
@@ -2038,6 +2161,7 @@ exit 0
                 llvm_split_bin: split_23.clone(),
                 opt_bin: opt_23.clone(),
                 libllvm_path: None,
+                fused_split_bin: None,
             })
         );
 
@@ -2081,6 +2205,7 @@ exit 0
                 llvm_split_bin: unversioned_dir.join("llvm-split"),
                 opt_bin: unversioned_dir.join("opt"),
                 libllvm_path: None,
+                fused_split_bin: None,
             })
         );
 
@@ -2098,6 +2223,7 @@ exit 0
                 llvm_split_bin: llvm23_bin_dir.join("llvm-split"),
                 opt_bin: llvm23_bin_dir.join("opt"),
                 libllvm_path: None,
+                fused_split_bin: None,
             })
         );
 
@@ -2111,6 +2237,7 @@ exit 0
                 llvm_split_bin: sys_dir.join("llvm-split-23"),
                 opt_bin: sys_dir.join("opt-23"),
                 libllvm_path: None,
+                fused_split_bin: None,
             })
         );
 
@@ -2123,6 +2250,7 @@ exit 0
                 llvm_split_bin: path_dir.join("llvm-split-23"),
                 opt_bin: path_dir.join("opt-23"),
                 libllvm_path: None,
+                fused_split_bin: None,
             })
         );
 
@@ -2134,5 +2262,129 @@ exit 0
         let found = discover_llvm_split_tools_in_dirs(23, Some(&symlink_clang), &[], None)
             .expect("should find tools with sibling libLLVM");
         assert_eq!(found.libllvm_path, Some(fake_libllvm));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_llvm_split_tools_discovers_version_matched_fused_split_bin_and_rejects_mismatch() {
+        let write_exec_script = |path: &Path, body: &str| {
+            let status = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "cat > \"$1\" && chmod 0755 \"$1\"",
+                    "sh",
+                    &path.to_string_lossy(),
+                ])
+                .stdin(Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    use std::io::Write as _;
+                    if let Some(mut stdin) = child.stdin.take() {
+                        stdin.write_all(body.as_bytes())?;
+                    }
+                    child.wait()
+                })
+                .expect("write exec script via sh");
+            assert!(status.success());
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let anchor_dir = dir.path().join("anchor");
+        let llvm23_bin = dir.path().join("opt/llvm-23/bin");
+        let override_dir = dir.path().join("override");
+        for d in [&anchor_dir, &llvm23_bin, &override_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        // 1. Version-matched shardc-bc-split-23 sets fused_split_bin and supports_uniquified_split()
+        //    even when libllvm_path is None.
+        let clang_anchor = anchor_dir.join("clang-23");
+        write_exec_script(&clang_anchor, "#!/bin/sh\nexit 0\n");
+        write_exec_script(&anchor_dir.join("llvm-split-23"), "#!/bin/sh\nexit 0\n");
+        write_exec_script(&anchor_dir.join("opt-23"), "#!/bin/sh\nexit 0\n");
+        let fused_anchor = anchor_dir.join("shardc-bc-split-23");
+        write_exec_script(
+            &fused_anchor,
+            "#!/bin/sh\nprintf 'shardc-bc-split LLVM version 23.1.8\\n'\n",
+        );
+
+        let tools = discover_llvm_split_tools_in_dirs(23, Some(&clang_anchor), &[], None)
+            .expect("should discover tools with fused_split_bin");
+        assert_eq!(tools.libllvm_path, None);
+        assert_eq!(tools.fused_split_bin, Some(fused_anchor.clone()));
+        assert!(tools.supports_uniquified_split());
+
+        // 2. Wrong-major shardc-bc-split-23 (22 vs 23) is rejected -> fused_split_bin == None.
+        write_exec_script(
+            &fused_anchor,
+            "#!/bin/sh\nprintf 'shardc-bc-split LLVM version 22.1.0\\n'\n",
+        );
+        let tools_mismatch = discover_llvm_split_tools_in_dirs(23, Some(&clang_anchor), &[], None)
+            .expect("should still discover 3-tool splitters");
+        assert_eq!(tools_mismatch.fused_split_bin, None);
+        assert!(!tools_mismatch.supports_uniquified_split());
+
+        // 3. Unversioned shardc-bc-split inside /llvm-23/bin/ with matching --version is discovered.
+        let clang_llvm23 = llvm23_bin.join("clang");
+        write_exec_script(&clang_llvm23, "#!/bin/sh\nexit 0\n");
+        write_exec_script(&llvm23_bin.join("llvm-split"), "#!/bin/sh\nexit 0\n");
+        write_exec_script(&llvm23_bin.join("opt"), "#!/bin/sh\nexit 0\n");
+        let unversioned_fused = llvm23_bin.join("shardc-bc-split");
+        write_exec_script(
+            &unversioned_fused,
+            "#!/bin/sh\nprintf 'shardc-bc-split LLVM version 23.1.8\\n'\n",
+        );
+        let tools_unver = discover_llvm_split_tools_in_dirs(23, Some(&clang_llvm23), &[], None)
+            .expect("should discover unversioned tools in /llvm-23/bin");
+        assert_eq!(tools_unver.fused_split_bin, Some(unversioned_fused.clone()));
+
+        // 4. Env override takes precedence when version matches, and falls through to anchor/unversioned
+        //    when env override has mismatched major (or None when anchor has none).
+        let override_bin = override_dir.join("custom-splitter");
+        write_exec_script(
+            &override_bin,
+            "#!/bin/sh\nprintf 'shardc-bc-split LLVM version 23.1.8\\n'\n",
+        );
+        let tools_override = discover_llvm_split_tools_in_dirs_with_libs(
+            23,
+            Some(&clang_llvm23),
+            &[],
+            None,
+            &[],
+            None,
+            Some(&override_bin),
+        )
+        .expect("should discover with matching override");
+        assert_eq!(tools_override.fused_split_bin, Some(override_bin.clone()));
+
+        // Mismatched override falls through to matching anchor (/llvm-23/bin/shardc-bc-split).
+        write_exec_script(
+            &override_bin,
+            "#!/bin/sh\nprintf 'shardc-bc-split LLVM version 22.1.0\\n'\n",
+        );
+        let tools_fallthrough = discover_llvm_split_tools_in_dirs_with_libs(
+            23,
+            Some(&clang_llvm23),
+            &[],
+            None,
+            &[],
+            None,
+            Some(&override_bin),
+        )
+        .expect("should fall through to matching anchor");
+        assert_eq!(tools_fallthrough.fused_split_bin, Some(unversioned_fused));
+
+        // Mismatched override with mismatched anchor -> None.
+        let tools_fallthrough_none = discover_llvm_split_tools_in_dirs_with_libs(
+            23,
+            Some(&clang_anchor),
+            &[],
+            None,
+            &[],
+            None,
+            Some(&override_bin),
+        )
+        .expect("should discover base tools even when no fused binary matches");
+        assert_eq!(tools_fallthrough_none.fused_split_bin, None);
     }
 }
