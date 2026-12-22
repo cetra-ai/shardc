@@ -259,10 +259,13 @@ idx=0
 for bc in "\$@"; do
     "${PREFIX}/bin/shardc-bc-split-${major}" --ways 8 --suffix "bolt_\${idx}" --out-prefix "${train_out_dir}/fused_\${idx}_p" "\${bc}" >/dev/null 2>&1 || true
     "${PREFIX}/bin/clang-${major}" -O2 -c -x ir "\${bc}" -o "${train_out_dir}/clang_\${idx}.o" >/dev/null 2>&1 || true
+    "${PREFIX}/bin/clang-${major}" -O3 -gsplit-dwarf -Xclang -split-dwarf-file -Xclang "bolt_\${idx}.dwo" -Xclang -split-dwarf-output -Xclang "${train_out_dir}/clang_o3_\${idx}.dwo" -c -x ir "\${bc}" -o "${train_out_dir}/clang_o3_\${idx}.o" >/dev/null 2>&1 || true
     "${PREFIX}/bin/opt-${major}" --thinlto-bc -passes="" "\${bc}" -o "${train_out_dir}/opt_\${idx}.bc" >/dev/null 2>&1 || true
     "${PREFIX}/bin/llvm-split-${major}" -j=4 "\${bc}" -o "${train_out_dir}/split_\${idx}_" >/dev/null 2>&1 || true
     rm -f "${train_out_dir}/fused_\${idx}_p"*.bc \
           "${train_out_dir}/clang_\${idx}.o" \
+          "${train_out_dir}/clang_o3_\${idx}.o" \
+          "${train_out_dir}/clang_o3_\${idx}.dwo" \
           "${train_out_dir}/opt_\${idx}.bc" \
           "${train_out_dir}/split_\${idx}_"*
     idx=\$((idx + 1))
@@ -392,11 +395,14 @@ main() {
     for bc in "${TRAIN_BC_FILES[@]}"; do
         run_train_step "${stage1_dir}/bin/shardc-bc-split" --ways 8 --suffix "train_${train_idx}" --out-prefix "${train_out_dir}/fused_${train_idx}_p" "${bc}"
         run_train_step "${stage1_dir}/bin/clang" -O2 -c -x ir "${bc}" -o "${train_out_dir}/clang_${train_idx}.o"
+        run_train_step "${stage1_dir}/bin/clang" -O3 -gsplit-dwarf -Xclang -split-dwarf-file -Xclang "train_${train_idx}.dwo" -Xclang -split-dwarf-output -Xclang "${train_out_dir}/clang_o3_${train_idx}.dwo" -c -x ir "${bc}" -o "${train_out_dir}/clang_o3_${train_idx}.o"
         run_train_step "${stage1_dir}/bin/opt" --thinlto-bc -passes="" "${bc}" -o "${train_out_dir}/opt_${train_idx}.bc"
         run_train_step "${stage1_dir}/bin/llvm-split" -j=4 "${bc}" -o "${train_out_dir}/split_${train_idx}_"
         if (( DRY_RUN == 0 )); then
             rm -f "${train_out_dir}/fused_${train_idx}_p"*.bc \
                   "${train_out_dir}/clang_${train_idx}.o" \
+                  "${train_out_dir}/clang_o3_${train_idx}.o" \
+                  "${train_out_dir}/clang_o3_${train_idx}.dwo" \
                   "${train_out_dir}/opt_${train_idx}.bc" \
                   "${train_out_dir}/split_${train_idx}_"*
         fi
