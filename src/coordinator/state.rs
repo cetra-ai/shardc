@@ -62,6 +62,7 @@ const S3_SPILL_MAX_CONCURRENCY: usize = 4;
 const PENDING_PRESIGNED_PRUNE_THRESHOLD: usize = 4096;
 const PENDING_PRESIGNED_MAX_ENTRIES: usize = 16_384;
 const MAX_BINARY_DELTA_BASE_ENTRIES: usize = 4_096;
+const MAX_PREWARMED_RLIB_ENTRIES: usize = 4_096;
 const MAX_DEFERRED_BINARY_DELTA_DELETES: usize = 4_096;
 
 #[derive(Debug, Clone, Copy)]
@@ -1509,6 +1510,141 @@ impl BinaryDeltaBaseLru {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PrewarmedRlibEntry {
+    worker_id: String,
+    size_bytes: u64,
+    seq: u64,
+}
+
+#[derive(Debug)]
+struct PrewarmedRlibAffinityLru {
+    entries: HashMap<String, HashMap<String, PrewarmedRlibEntry>>,
+    order: VecDeque<(u64, String, String)>,
+    total_entries: usize,
+    next_seq: u64,
+    max_entries: usize,
+}
+
+impl Default for PrewarmedRlibAffinityLru {
+    fn default() -> Self {
+        Self::with_capacity(MAX_PREWARMED_RLIB_ENTRIES)
+    }
+}
+
+impl PrewarmedRlibAffinityLru {
+    fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_entries: 0,
+            next_seq: 0,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn normalize_namespace(namespace: &str) -> &str {
+        if namespace.is_empty() {
+            crate::coordinator::auth::LEGACY_NAMESPACE
+        } else {
+            namespace
+        }
+    }
+
+    #[cfg(test)]
+    fn get(&self, namespace: &str, digest: &str) -> Option<&PrewarmedRlibEntry> {
+        let ns = Self::normalize_namespace(namespace);
+        self.entries.get(ns)?.get(digest)
+    }
+
+    fn record(&mut self, namespace: &str, digest: &str, size_bytes: u64, worker_id: String) {
+        let ns = Self::normalize_namespace(namespace).to_string();
+        let digest_key = digest.to_string();
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        let ns_map = self.entries.entry(ns.clone()).or_default();
+        let is_new = ns_map
+            .insert(
+                digest_key.clone(),
+                PrewarmedRlibEntry {
+                    worker_id,
+                    size_bytes,
+                    seq,
+                },
+            )
+            .is_none();
+        if is_new {
+            self.total_entries += 1;
+        }
+        self.order.push_back((seq, ns, digest_key));
+        while self.total_entries > self.max_entries {
+            let Some((old_seq, old_ns, old_digest)) = self.order.pop_front() else {
+                break;
+            };
+            let remove_ns = if let Some(map) = self.entries.get_mut(&old_ns) {
+                if map.get(&old_digest).is_some_and(|e| e.seq == old_seq) {
+                    map.remove(&old_digest);
+                    self.total_entries = self.total_entries.saturating_sub(1);
+                }
+                map.is_empty()
+            } else {
+                false
+            };
+            if remove_ns {
+                self.entries.remove(&old_ns);
+            }
+        }
+        if self.order.len() > self.max_entries.saturating_mul(4) {
+            self.order.retain(|(seq, ns, d)| {
+                self.entries
+                    .get(ns)
+                    .and_then(|m| m.get(d))
+                    .is_some_and(|e| e.seq == *seq)
+            });
+        }
+    }
+
+    fn best_candidate_worker<'a>(
+        &'a self,
+        namespace: &str,
+        digests: &[String],
+        candidates: &[&WorkerSessionEntry],
+    ) -> Option<&'a str> {
+        if digests.is_empty() || candidates.is_empty() {
+            return None;
+        }
+        let ns = Self::normalize_namespace(namespace);
+        let ns_map = self.entries.get(ns)?;
+        let mut seen_hits: HashSet<&str> = HashSet::new();
+        let mut totals: HashMap<&'a str, (u64, u64)> = HashMap::new();
+        for digest in digests {
+            let Some(entry) = ns_map.get(digest.as_str()) else {
+                continue;
+            };
+            if !seen_hits.insert(digest.as_str()) {
+                continue;
+            }
+            if candidates.iter().any(|w| {
+                w.worker_id == entry.worker_id
+                    && w.sandbox_mode == crate::config::SANDBOX_MODE_LINUX_NS
+            }) {
+                let slot = totals.entry(entry.worker_id.as_str()).or_insert((0, 0));
+                slot.0 = slot.0.saturating_add(entry.size_bytes);
+                slot.1 = slot.1.max(entry.seq);
+            }
+        }
+        totals
+            .into_iter()
+            .max_by(|(wa, (bytes_a, seq_a)), (wb, (bytes_b, seq_b))| {
+                bytes_a
+                    .cmp(bytes_b)
+                    .then_with(|| seq_a.cmp(seq_b))
+                    .then_with(|| wb.cmp(wa))
+            })
+            .map(|(wid, _)| wid)
+    }
+}
+
 #[derive(Debug)]
 struct PendingBinaryDeltaGrant {
     s3_key: String,
@@ -1570,6 +1706,7 @@ struct RustWaiterSpec {
     prefer_high_memory: bool,
     sticky_link_key: Option<StickyLinkLeaderKey>,
     delta_base_digest: Option<String>,
+    dtlto_input_rlib_digests: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -1660,6 +1797,7 @@ struct RegistryInner {
     last_cluster_activity_unix_secs: u64,
     sticky_link_leaders: StickyLinkLeaderLru,
     binary_delta_bases: BinaryDeltaBaseLru,
+    prewarmed_rlibs: PrewarmedRlibAffinityLru,
 }
 
 #[derive(Debug, Default)]
@@ -2701,6 +2839,7 @@ impl CoordinatorState {
             prefer_high_memory,
             sticky_link_key: extract_sticky_link_leader_key(&access.namespace, req),
             delta_base_digest: valid_delta_base_digest(req),
+            dtlto_input_rlib_digests: extract_dtlto_input_rlib_digests(req),
         }));
         self.insert_waiter_entry_locked(inner, kind, exclude_worker_id, clamped_est_ms, access)
     }
@@ -4040,6 +4179,7 @@ impl CoordinatorState {
         let require_clippy = request_requires_clippy(req);
         let sticky_link_key = extract_sticky_link_leader_key(&access.namespace, req);
         let delta_base_digest = valid_delta_base_digest(req);
+        let dtlto_input_rlib_digests = extract_dtlto_input_rlib_digests(req);
 
         let clamped_est_ms = req
             .estimated_duration_ms
@@ -4193,6 +4333,7 @@ impl CoordinatorState {
             &inner.dtlto_resume_waiters,
             &inner.sticky_link_leaders,
             &inner.binary_delta_bases,
+            &inner.prewarmed_rlibs,
             &free_candidates,
             access,
             clamped_est_ms,
@@ -4228,8 +4369,10 @@ impl CoordinatorState {
             &access.namespace,
             delta_base_digest.as_deref(),
             sticky_link_key.as_ref(),
+            &dtlto_input_rlib_digests,
             &inner.binary_delta_bases,
             &inner.sticky_link_leaders,
+            &inner.prewarmed_rlibs,
             &free_candidates,
         );
         let chosen_id = free_candidates
@@ -4514,6 +4657,7 @@ impl CoordinatorState {
             &inner.dtlto_resume_waiters,
             &inner.sticky_link_leaders,
             &inner.binary_delta_bases,
+            &inner.prewarmed_rlibs,
             &free_candidates,
             access,
             0,
@@ -5074,8 +5218,10 @@ impl CoordinatorState {
             &access.namespace,
             delta_base_digest.as_deref(),
             sticky_link_key.as_ref(),
+            &[],
             &inner.binary_delta_bases,
             &inner.sticky_link_leaders,
+            &inner.prewarmed_rlibs,
             &candidates,
         );
         let chosen_id = candidates
@@ -5627,6 +5773,37 @@ impl CoordinatorState {
         inner
             .binary_delta_bases
             .record(namespace, digest, worker_id.to_string());
+    }
+
+    /// Records `(normalized_namespace, digest) -> (worker_id, size_bytes)` in the bounded
+    /// prewarmed-rlib affinity LRU, ONLY if `size_bytes >= PROACTIVE_RLIB_PREWARM_MIN_BYTES`,
+    /// `digest` passes `CasStore::validate_digest`, and `worker_id` is still registered with
+    /// `sandbox_mode == SANDBOX_MODE_LINUX_NS`. Normalizes `""` -> `LEGACY_NAMESPACE`.
+    /// Must be called ONLY after output provenance (`verify_and_pin_outputs_or_live`) succeeds.
+    pub fn record_prewarmed_rlib(
+        &self,
+        namespace: &str,
+        digest: &str,
+        size_bytes: u64,
+        worker_id: &str,
+    ) {
+        if size_bytes < crate::worker::rlib_unpack::PROACTIVE_RLIB_PREWARM_MIN_BYTES {
+            return;
+        }
+        if CasStore::validate_digest(digest).is_err() {
+            return;
+        }
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let is_linux_ns = inner
+            .workers
+            .get(worker_id)
+            .is_some_and(|w| w.sandbox_mode == crate::config::SANDBOX_MODE_LINUX_NS);
+        if !is_linux_ns {
+            return;
+        }
+        inner
+            .prewarmed_rlibs
+            .record(namespace, digest, size_bytes, worker_id.to_string());
     }
 
     /// Authorizes a worker's `RequestBinaryDeltaUploadUrl` call for `job_id`:
@@ -8770,6 +8947,7 @@ impl CoordinatorState {
                     w,
                     &inner.sticky_link_leaders,
                     &inner.binary_delta_bases,
+                    &inner.prewarmed_rlibs,
                 );
                 if !w.access.namespace.is_empty() {
                     *sim_active.entry(w.access.namespace.clone()).or_insert(0) += 1;
@@ -12450,12 +12628,39 @@ fn valid_delta_base_digest(req: &ExecuteRequest) -> Option<String> {
     }
 }
 
+fn extract_dtlto_input_rlib_digests(req: &ExecuteRequest) -> Vec<String> {
+    let is_dtlto_link = req.driver_kind == crate::proto::DriverKind::Rustc as i32
+        && crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&req.target_triple.as_str())
+        && crate::dtlto_validate::parse_llvm_major(&req.llvm_version)
+            >= crate::worker::clang::MIN_DTLTO_CLANG_MAJOR
+        && (crate::action_key::request_requires_dtlto_leader(req)
+            || crate::action_key::request_requires_bundled_rust_lld(req));
+    if !is_dtlto_link {
+        return Vec::new();
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut digests = Vec::new();
+    for f in &req.input_manifest {
+        if f.kind == crate::proto::InputKind::Regular as i32
+            && f.canonical_path.ends_with(".rlib")
+            && !f.digest.is_empty()
+            && seen.insert(f.digest.as_str())
+        {
+            digests.push(f.digest.clone());
+        }
+    }
+    digests
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_preferred_link_worker<'a>(
     namespace: &str,
     delta_base_digest: Option<&str>,
     sticky_link_key: Option<&StickyLinkLeaderKey>,
+    dtlto_input_rlib_digests: &[String],
     binary_delta_bases: &'a BinaryDeltaBaseLru,
     sticky_link_leaders: &'a StickyLinkLeaderLru,
+    prewarmed_rlibs: &'a PrewarmedRlibAffinityLru,
     candidates: &[&WorkerSessionEntry],
 ) -> Option<&'a str> {
     if let Some(digest) = delta_base_digest
@@ -12466,7 +12671,13 @@ fn resolve_preferred_link_worker<'a>(
     {
         return Some(wid);
     }
-    sticky_link_key.and_then(|k| sticky_link_leaders.get(k))
+    if let Some(key) = sticky_link_key
+        && let Some(wid) = sticky_link_leaders.get(key)
+        && candidates.iter().any(|w| w.worker_id == wid)
+    {
+        return Some(wid);
+    }
+    prewarmed_rlibs.best_candidate_worker(namespace, dtlto_input_rlib_digests, candidates)
 }
 
 fn reserve_waiter_slot(
@@ -12476,6 +12687,7 @@ fn reserve_waiter_slot(
     waiter: &QueuedWaiter,
     sticky_link_leaders: &StickyLinkLeaderLru,
     binary_delta_bases: &BinaryDeltaBaseLru,
+    prewarmed_rlibs: &PrewarmedRlibAffinityLru,
 ) -> Option<String> {
     let matching: Vec<&WorkerSessionEntry> = workers
         .values()
@@ -12497,8 +12709,10 @@ fn reserve_waiter_slot(
             &waiter.access.namespace,
             spec.delta_base_digest.as_deref(),
             spec.sticky_link_key.as_ref(),
+            spec.dtlto_input_rlib_digests.as_slice(),
             binary_delta_bases,
             sticky_link_leaders,
+            prewarmed_rlibs,
             &matching,
         ),
         WaiterKind::C { .. } => None,
@@ -13515,6 +13729,7 @@ fn simulate_fair_share_for_candidate(
     resume_waiters: &VecDeque<DtltoResumeWaiter>,
     sticky_link_leaders: &StickyLinkLeaderLru,
     binary_delta_bases: &BinaryDeltaBaseLru,
+    prewarmed_rlibs: &PrewarmedRlibAffinityLru,
     free_candidates: &[&WorkerSessionEntry],
     access: &DispatchAccess,
     clamped_est_ms: u64,
@@ -13660,6 +13875,7 @@ fn simulate_fair_share_for_candidate(
                     w,
                     sticky_link_leaders,
                     binary_delta_bases,
+                    prewarmed_rlibs,
                 );
                 if !w.access.namespace.is_empty() {
                     *sim_active.entry(w.access.namespace.clone()).or_insert(0) += 1;
@@ -14022,6 +14238,7 @@ fn wake_eligible_waiters_locked(inner: &mut RegistryInner) {
         wait_queue,
         sticky_link_leaders,
         binary_delta_bases,
+        prewarmed_rlibs,
         ..
     } = inner;
 
@@ -14087,6 +14304,7 @@ fn wake_eligible_waiters_locked(inner: &mut RegistryInner) {
             waiter,
             sticky_link_leaders,
             binary_delta_bases,
+            prewarmed_rlibs,
         )
         .is_some()
         {
@@ -25525,6 +25743,7 @@ mod tests {
             prefer_high_memory: false,
             sticky_link_key: None,
             delta_base_digest: None,
+            dtlto_input_rlib_digests: Vec::new(),
         };
         let inner = state.inner.lock().unwrap();
         let w_gnu = inner.workers.get("w-gnu-only").unwrap();
@@ -26176,6 +26395,7 @@ mod tests {
             prefer_high_memory: false,
             sticky_link_key: None,
             delta_base_digest: None,
+            dtlto_input_rlib_digests: Vec::new(),
         };
 
         let inner = state.inner.lock().unwrap();
@@ -28211,6 +28431,7 @@ mod tests {
             prefer_high_memory: false,
             sticky_link_key: None,
             delta_base_digest: None,
+            dtlto_input_rlib_digests: Vec::new(),
         };
 
         let inner = state.inner.lock().unwrap();
@@ -32227,6 +32448,7 @@ mod tests {
                 waiter,
                 &inner.sticky_link_leaders,
                 &inner.binary_delta_bases,
+                &inner.prewarmed_rlibs,
             );
             assert_eq!(reserved.as_deref(), Some("w-a"));
             assert_eq!(free_counts["w-a"], 0);
@@ -33505,5 +33727,566 @@ mod tests {
             assert!(inner.workers["w-peer"].reserved_extra_slots.is_empty());
             assert_eq!(worker_active_load(&inner.workers["w-peer"]), 1);
         }
+    }
+
+    #[test]
+    fn prewarmed_rlib_affinity_lru_eviction_recency_namespace_isolation_and_dedup() {
+        let (_dir, state) = test_state();
+        let reg = |id: &str| {
+            let sid = state.alloc_session_id();
+            let (tx, _rx) = mpsc::channel(8);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state
+                .register_worker_for_principal(
+                    &AuthPrincipal::Legacy,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+        };
+        reg("w-a");
+        reg("w-b");
+        reg("w-c");
+        reg("w-z");
+
+        let inner = state.inner.lock().unwrap();
+        let w_a = &inner.workers["w-a"];
+        let w_b = &inner.workers["w-b"];
+        let w_c = &inner.workers["w-c"];
+        let w_z = &inner.workers["w-z"];
+        let candidates = [w_a, w_b, w_c];
+
+        let mut lru = PrewarmedRlibAffinityLru::with_capacity(2);
+        let d1 = blake3::hash(b"rlib-1").to_hex().to_string();
+        let d2 = blake3::hash(b"rlib-2").to_hex().to_string();
+        let d3 = blake3::hash(b"rlib-3").to_hex().to_string();
+
+        // 1. Capacity eviction and recency refresh without double-counting total_entries.
+        lru.record("acme", &d1, 100_000_000, "w-a".to_string());
+        lru.record("acme", &d2, 200_000_000, "w-b".to_string());
+        assert_eq!(lru.total_entries, 2);
+        assert!(lru.get("acme", &d1).is_some());
+        assert!(lru.get("acme", &d2).is_some());
+
+        // Refresh d1 (bumps recency & updates size without incrementing total_entries).
+        lru.record("acme", &d1, 150_000_000, "w-a".to_string());
+        assert_eq!(lru.total_entries, 2);
+        assert_eq!(lru.get("acme", &d1).unwrap().size_bytes, 150_000_000);
+
+        // Insert d3 -> evicts oldest (d2), keeps refreshed d1 and d3.
+        lru.record("acme", &d3, 300_000_000, "w-c".to_string());
+        assert_eq!(lru.total_entries, 2);
+        assert!(lru.get("acme", &d2).is_none());
+        assert!(lru.get("acme", &d1).is_some());
+        assert!(lru.get("acme", &d3).is_some());
+
+        // 2. Duplicate input digests in query are not double-counted (150M * 3 would beat 300M if not deduped).
+        assert_eq!(
+            lru.best_candidate_worker(
+                "acme",
+                &[d1.clone(), d1.clone(), d1.clone(), d3.clone()],
+                &candidates,
+            ),
+            Some("w-c")
+        );
+
+        // 3. Cross-tenant isolation: globex cannot see acme's entries.
+        assert_eq!(
+            lru.best_candidate_worker("globex", &[d1.clone(), d3.clone()], &candidates),
+            None
+        );
+
+        // 4. Empty namespace normalizes to LEGACY_NAMESPACE.
+        let mut legacy_lru = PrewarmedRlibAffinityLru::with_capacity(4);
+        legacy_lru.record("", &d1, 120_000_000, "w-a".to_string());
+        assert!(legacy_lru.get("", &d1).is_some());
+        assert!(legacy_lru.get(LEGACY_NAMESPACE, &d1).is_some());
+        assert_eq!(
+            legacy_lru.best_candidate_worker("", std::slice::from_ref(&d1), &candidates),
+            Some("w-a")
+        );
+        assert_eq!(
+            legacy_lru.best_candidate_worker(
+                LEGACY_NAMESPACE,
+                std::slice::from_ref(&d1),
+                &candidates,
+            ),
+            Some("w-a")
+        );
+
+        // 5. Equal (bytes, seq) tie-breaking picks lexicographically smallest worker_id.
+        let mut tie_lru = PrewarmedRlibAffinityLru::with_capacity(4);
+        let dz = blake3::hash(b"tie-z").to_hex().to_string();
+        let da = blake3::hash(b"tie-a").to_hex().to_string();
+        let ns_map = tie_lru.entries.entry("tie_ns".to_string()).or_default();
+        ns_map.insert(
+            dz.clone(),
+            PrewarmedRlibEntry {
+                worker_id: "w-z".to_string(),
+                size_bytes: 100_000_000,
+                seq: 42,
+            },
+        );
+        ns_map.insert(
+            da.clone(),
+            PrewarmedRlibEntry {
+                worker_id: "w-a".to_string(),
+                size_bytes: 100_000_000,
+                seq: 42,
+            },
+        );
+        assert_eq!(
+            tie_lru.best_candidate_worker("tie_ns", &[dz, da], &[w_z, w_a]),
+            Some("w-a")
+        );
+    }
+
+    #[tokio::test]
+    async fn prewarmed_rlib_affinity_routes_cold_dtlto_link_to_heaviest_holder_and_respects_tiers() {
+        let (_dir, state, auth_store, _s3) = build_binary_delta_test_state(true, None);
+        let auth = auth_store.as_ref().unwrap();
+        let tok_w = auth
+            .create_token(crate::coordinator::auth::CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "workers".to_string(),
+            })
+            .unwrap()
+            .record
+            .token_id;
+        let worker_principal = AuthPrincipal::Worker {
+            token_id: tok_w,
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let tenant_principal = AuthPrincipal::Tenant {
+            tenant_id: "acme".to_string(),
+            token_id: "tok_acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas {
+                fair_share_weight: 1,
+                max_concurrent_jobs: 16,
+                max_private_cas_bytes: 1024,
+                max_session_pin_bytes: 512,
+                max_active_compile_ms: None,
+                trial_expires_at_unix_secs: None,
+            },
+            suspended: false,
+        };
+        let acme_access = state.dispatch_access_for_principal(&tenant_principal);
+
+        let dtlto_tc = || ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: "abcdef1234567890".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "23.0".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            supports_sysroot_lld_linking: true,
+            supports_bundled_rust_lld: true,
+            supports_dtlto_leader: true,
+            ..Default::default()
+        };
+
+        let reg_worker =
+            |id: &str, rtt_ms: f64, sandbox_mode: &str, supports_binary_delta: bool| {
+                let (tx, _rx) = mpsc::channel(8);
+                let (sd_tx, _sd_rx) = oneshot::channel();
+                let sid = state.alloc_session_id();
+                state
+                    .register_worker_for_principal(
+                        &worker_principal,
+                        sid,
+                        WorkerRegister {
+                            worker_id: id.to_string(),
+                            cpu_cores: 1,
+                            max_concurrent_jobs: 1,
+                            toolchains: vec![dtlto_tc()],
+                            speed_score: 10.0,
+                            rtt_ms,
+                            tenant_pool: "default".to_string(),
+                            sandbox_mode: sandbox_mode.to_string(),
+                            supports_tree_bundles: true,
+                            supports_binary_delta,
+                            ..Default::default()
+                        },
+                        tx,
+                        sd_tx,
+                    )
+                    .unwrap();
+                sid
+            };
+
+        let sid_a = reg_worker("w-a", 50.0, SANDBOX_MODE_LINUX_NS, true);
+        let sid_b = reg_worker("w-b", 25.0, SANDBOX_MODE_LINUX_NS, false);
+        let sid_c = reg_worker("w-c", 1.0, SANDBOX_MODE_LINUX_NS, false);
+        let sid_kvm = reg_worker(
+            "w-kvm",
+            100.0,
+            crate::config::SANDBOX_MODE_KVM_MICROVM,
+            false,
+        );
+
+        let d_small = blake3::hash(b"small-rlib").to_hex().to_string();
+        let d_kvm = blake3::hash(b"kvm-rlib").to_hex().to_string();
+        let d_a1 = blake3::hash(b"a1-1800m").to_hex().to_string();
+        let d_a2 = blake3::hash(b"a2-200m").to_hex().to_string();
+        let d_b1 = blake3::hash(b"b1-700m").to_hex().to_string();
+        let d_b2 = blake3::hash(b"b2-600m").to_hex().to_string();
+        let d_b3 = blake3::hash(b"b3-700m").to_hex().to_string();
+        let d_b4 = blake3::hash(b"b4-500m").to_hex().to_string();
+
+        // 1. record_prewarmed_rlib ignores < 64 MiB, invalid digests, and non-linux-ns workers.
+        state.record_prewarmed_rlib(
+            &acme_access.namespace,
+            &d_small,
+            crate::worker::rlib_unpack::PROACTIVE_RLIB_PREWARM_MIN_BYTES - 1,
+            "w-a",
+        );
+        state.record_prewarmed_rlib(
+            &acme_access.namespace,
+            "not-a-valid-digest",
+            200 * 1024 * 1024,
+            "w-a",
+        );
+        state.record_prewarmed_rlib(&acme_access.namespace, &d_kvm, 200 * 1024 * 1024, "w-kvm");
+        {
+            let inner = state.inner.lock().unwrap();
+            assert!(inner
+                .prewarmed_rlibs
+                .get(&acme_access.namespace, &d_small)
+                .is_none());
+            assert!(inner
+                .prewarmed_rlibs
+                .get(&acme_access.namespace, "not-a-valid-digest")
+                .is_none());
+            assert!(inner
+                .prewarmed_rlibs
+                .get(&acme_access.namespace, &d_kvm)
+                .is_none());
+        }
+        state.unregister_worker_session("w-kvm", sid_kvm);
+
+        // 2. Record 1.8 GiB on w-a and 700 + 600 MiB = 1.3 GiB on w-b.
+        let mib = 1024 * 1024u64;
+        state.record_prewarmed_rlib(&acme_access.namespace, &d_a1, 1_800 * mib, "w-a");
+        state.record_prewarmed_rlib(&acme_access.namespace, &d_b1, 700 * mib, "w-b");
+        state.record_prewarmed_rlib(&acme_access.namespace, &d_b2, 600 * mib, "w-b");
+
+        let make_inputs = |digests: &[&str]| -> Vec<crate::proto::InputFile> {
+            digests
+                .iter()
+                .enumerate()
+                .map(|(i, d)| crate::proto::InputFile {
+                    canonical_path: format!("deps/libdep{i}.rlib"),
+                    kind: crate::proto::InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: (*d).to_string(),
+                    symlink_target: String::new(),
+                })
+                .collect()
+        };
+
+        let make_link_req =
+            |crate_name: &str,
+             thinlto_mode: crate::proto::ThinLtoMode,
+             extra_args: &[&str],
+             llvm_version: &str,
+             digests: &[&str],
+             delta_base: &str| {
+                let mut args = vec![
+                    "--crate-name".to_string(),
+                    crate_name.to_string(),
+                    "--crate-type".to_string(),
+                    "bin".to_string(),
+                ];
+                args.extend(extra_args.iter().map(|s| (*s).to_string()));
+                args.push("src/main.rs".to_string());
+                ExecuteRequest {
+                    protocol_version: PROTOCOL_VERSION,
+                    rustc_release: "1.99.0-nightly".to_string(),
+                    rustc_commit_hash: "abcdef1234567890".to_string(),
+                    rustc_commit_date: "2026-11-03".to_string(),
+                    host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    llvm_version: llvm_version.to_string(),
+                    normalized_args: args,
+                    estimated_duration_ms: 1000,
+                    link_mode: crate::proto::LinkMode::ClientVirtualSysroot as i32,
+                    driver_kind: crate::proto::DriverKind::Rustc as i32,
+                    thinlto_mode: thinlto_mode as i32,
+                    input_manifest: make_inputs(digests),
+                    delta_base_digest: delta_base.to_string(),
+                    ..Default::default()
+                }
+            };
+
+        let sid_for = |wid: &str| match wid {
+            "w-a" => sid_a,
+            "w-b" => sid_b,
+            "w-c" => sid_c,
+            other => panic!("unexpected worker {other}"),
+        };
+        let assign_and_abort = |req: &ExecuteRequest, exclude: Option<&str>| -> String {
+            let job = match state.try_assign_job_for_waiter_with_access(
+                req,
+                exclude,
+                None,
+                false,
+                &acme_access,
+            ) {
+                AssignDecision::Assigned(j) => j,
+                other => panic!("expected Assigned, got {other:?}"),
+            };
+            let wid = job.worker_id.clone();
+            state.finish_job(sid_for(&wid), &job.job_id, JobEvent::Failed("cleanup".to_string()));
+            wid
+        };
+
+        // 3. Cold ScopedRlibDtlto link routes to w-a (1.8 GiB) despite w-c having lowest RTT.
+        let cold_scoped_req = make_link_req(
+            "cold_scoped_bin",
+            crate::proto::ThinLtoMode::ScopedRlibDtlto,
+            &[],
+            "23.0",
+            &[&d_a1, &d_b1, &d_b2],
+            "",
+        );
+        assert_eq!(assign_and_abort(&cold_scoped_req, None), "w-a");
+
+        // 4. Explicit -C linker-plugin-lto (ThinLtoMode::Default) ALSO activates Tier-3 -> w-a.
+        let cold_lpl_req = make_link_req(
+            "cold_lpl_bin",
+            crate::proto::ThinLtoMode::Default,
+            &["-C", "linker-plugin-lto"],
+            "23.0",
+            &[&d_a1, &d_b1, &d_b2],
+            "",
+        );
+        assert_eq!(assign_and_abort(&cold_lpl_req, None), "w-a");
+
+        // 5. Excluding w-a falls back to w-b (1.3 GiB) rather than lowest-RTT w-c (0 GiB).
+        assert_eq!(assign_and_abort(&cold_scoped_req, Some("w-a")), "w-b");
+
+        // 6. Adding 700 MiB on w-b (2.0 GiB total) switches cold routing from w-a to w-b.
+        state.record_prewarmed_rlib(&acme_access.namespace, &d_b3, 700 * mib, "w-b");
+        let cold_scoped_b3 = make_link_req(
+            "cold_scoped_bin",
+            crate::proto::ThinLtoMode::ScopedRlibDtlto,
+            &[],
+            "23.0",
+            &[&d_a1, &d_b1, &d_b2, &d_b3],
+            "",
+        );
+        assert_eq!(assign_and_abort(&cold_scoped_b3, None), "w-b");
+
+        // 7. Equal-byte tie-breaking picks higher max_seq (200 MiB on w-a -> 2.0 GiB, newer seq).
+        state.record_prewarmed_rlib(&acme_access.namespace, &d_a2, 200 * mib, "w-a");
+        let cold_tie_req = make_link_req(
+            "cold_waiter_bin",
+            crate::proto::ThinLtoMode::ScopedRlibDtlto,
+            &[],
+            "23.0",
+            &[&d_a1, &d_a2, &d_b1, &d_b2, &d_b3],
+            "",
+        );
+        assert_eq!(assign_and_abort(&cold_tie_req, None), "w-a");
+
+        // 8. reserve_waiter_slot and queued waiter wakeup honor Tier-3 affinity (w-a).
+        let rlib_req = ExecuteRequest {
+            protocol_version: PROTOCOL_VERSION,
+            rustc_release: "1.99.0-nightly".to_string(),
+            rustc_commit_hash: "abcdef1234567890".to_string(),
+            rustc_commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "23.0".to_string(),
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "dep_rlib".to_string(),
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+                "--emit=metadata".to_string(),
+                "src/lib.rs".to_string(),
+            ],
+            estimated_duration_ms: 1000,
+            link_mode: crate::proto::LinkMode::None as i32,
+            driver_kind: crate::proto::DriverKind::Rustc as i32,
+            ..Default::default()
+        };
+        let busy_c = match state.try_assign_job_for_waiter_with_access(
+            &rlib_req,
+            None,
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected w-c busy, got {other:?}"),
+        };
+        assert_eq!(busy_c.worker_id, "w-c");
+        let busy_b = match state.try_assign_job_for_waiter_with_access(
+            &rlib_req,
+            None,
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected w-b busy, got {other:?}"),
+        };
+        assert_eq!(busy_b.worker_id, "w-b");
+        let busy_a = match state.try_assign_job_for_waiter_with_access(
+            &rlib_req,
+            None,
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected w-a busy, got {other:?}"),
+        };
+        assert_eq!(busy_a.worker_id, "w-a");
+
+        let waiter_guard = state
+            .try_register_queue_waiter_with_access(&cold_tie_req, None, acme_access.clone())
+            .expect("cold waiter queued");
+        {
+            let inner = state.inner.lock().unwrap();
+            let waiter = inner.wait_queue.values().next().unwrap();
+            let mut free_counts = HashMap::from([
+                ("w-a".to_string(), 1usize),
+                ("w-b".to_string(), 1usize),
+                ("w-c".to_string(), 1usize),
+            ]);
+            let reserved = reserve_waiter_slot(
+                &inner.workers,
+                &mut free_counts,
+                waiter.clamped_est_ms,
+                waiter,
+                &inner.sticky_link_leaders,
+                &inner.binary_delta_bases,
+                &inner.prewarmed_rlibs,
+            );
+            assert_eq!(reserved.as_deref(), Some("w-a"));
+            assert_eq!(free_counts["w-a"], 0);
+        }
+        let notified = waiter_guard.notified_owned();
+        state.finish_job(sid_a, &busy_a.job_id, JobEvent::Failed("free".to_string()));
+        notified.await;
+        let woken_assigned = match state.try_assign_job_for_waiter_with_access(
+            &cold_tie_req,
+            None,
+            Some(&waiter_guard),
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned on wakeup, got {other:?}"),
+        };
+        assert_eq!(woken_assigned.worker_id, "w-a");
+        state.finish_job(
+            sid_a,
+            &woken_assigned.job_id,
+            JobEvent::Failed("cleanup".to_string()),
+        );
+        state.finish_job(sid_b, &busy_b.job_id, JobEvent::Failed("cleanup".to_string()));
+        state.finish_job(sid_c, &busy_c.job_id, JobEvent::Failed("cleanup".to_string()));
+
+        // 9. Non-DTLTO requests & LLVM < 22 do NOT activate Tier-3 affinity.
+        let plain_req = make_link_req(
+            "plain_bin",
+            crate::proto::ThinLtoMode::Default,
+            &[],
+            "23.0",
+            &[&d_a1, &d_a2, &d_b1, &d_b2, &d_b3],
+            "",
+        );
+        assert!(extract_dtlto_input_rlib_digests(&plain_req).is_empty());
+        assert_eq!(assign_and_abort(&plain_req, None), "w-c");
+
+        let old_llvm_req = make_link_req(
+            "old_llvm_bin",
+            crate::proto::ThinLtoMode::ScopedRlibDtlto,
+            &[],
+            "21.1",
+            &[&d_a1, &d_a2],
+            "",
+        );
+        assert!(extract_dtlto_input_rlib_digests(&old_llvm_req).is_empty());
+
+        // 10. Tier 2 (sticky_link_leaders -> w-c) beats Tier 3 (w-a), and excluding w-c
+        //     falls through cleanly to Tier 3 (w-a, not w-b).
+        let seed_my_bin = make_link_req(
+            "my_bin",
+            crate::proto::ThinLtoMode::Default,
+            &[],
+            "23.0",
+            &[],
+            "",
+        );
+        let seed_job = match state.try_assign_job_for_waiter_with_access(
+            &seed_my_bin,
+            None,
+            None,
+            false,
+            &acme_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected seed Assigned on w-c, got {other:?}"),
+        };
+        assert_eq!(seed_job.worker_id, "w-c");
+        state.finish_job(
+            sid_c,
+            &seed_job.job_id,
+            JobEvent::Completed {
+                result: ActionResult {
+                    exit_code: 0,
+                    ..Default::default()
+                },
+                inline_outputs: Vec::new(),
+                duration_ms: 50,
+                dtlto_fallback: false,
+                dtlto_telemetry: None,
+                binary_delta: None,
+            },
+        );
+
+        let my_bin_dtlto = make_link_req(
+            "my_bin",
+            crate::proto::ThinLtoMode::ScopedRlibDtlto,
+            &[],
+            "23.0",
+            &[&d_a1, &d_a2, &d_b1, &d_b2, &d_b3],
+            "",
+        );
+        assert_eq!(assign_and_abort(&my_bin_dtlto, None), "w-c");
+        assert_eq!(assign_and_abort(&my_bin_dtlto, Some("w-c")), "w-a");
+
+        // 11. Tier 1 (binary_delta_bases -> w-a) beats Tier 2 (w-c) and Tier 3 (w-b with 2.5 GiB).
+        state.record_prewarmed_rlib(&acme_access.namespace, &d_b4, 500 * mib, "w-b");
+        let base_digest = blake3::hash(b"tier1-base").to_hex().to_string();
+        state.record_binary_delta_base(&acme_access.namespace, &base_digest, "w-a");
+        let tier1_req = make_link_req(
+            "my_bin",
+            crate::proto::ThinLtoMode::ScopedRlibDtlto,
+            &[],
+            "23.0",
+            &[&d_a1, &d_a2, &d_b1, &d_b2, &d_b3, &d_b4],
+            &base_digest,
+        );
+        assert_eq!(assign_and_abort(&tier1_req, None), "w-a");
     }
 }

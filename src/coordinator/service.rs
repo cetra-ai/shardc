@@ -7952,6 +7952,14 @@ async fn run_sharded_attempt(
     }
 }
 
+fn should_record_prewarmed_rlib_for_request(req: &ExecuteRequest) -> bool {
+    req.driver_kind == crate::proto::DriverKind::Rustc as i32
+        && crate::dtlto_validate::parse_llvm_major(&req.llvm_version)
+            >= crate::worker::clang::MIN_DTLTO_CLANG_MAJOR
+        && crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&req.target_triple.as_str())
+        && crate::action_key::args_rlib_extract_embedded_llvmbc(&req.normalized_args).is_some()
+}
+
 fn maybe_record_prewarm_miss(
     state: &Arc<CoordinatorState>,
     is_tenant: bool,
@@ -9514,6 +9522,28 @@ async fn run_execute_dispatch_body(
                                                 &out.digest,
                                                 &worker_id,
                                             );
+                                        }
+                                    }
+                                }
+                                if should_record_prewarmed_rlib_for_request(&req) {
+                                    for out in &result.outputs {
+                                        if out.rel_path.ends_with(".rlib") {
+                                            let verified_size = committed_outputs
+                                                .iter()
+                                                .find_map(|(d, sz)| {
+                                                    (d == &out.digest).then_some(*sz)
+                                                })
+                                                .unwrap_or(out.size_bytes);
+                                            if verified_size
+                                                >= crate::worker::rlib_unpack::PROACTIVE_RLIB_PREWARM_MIN_BYTES
+                                            {
+                                                state.record_prewarmed_rlib(
+                                                    &caller_namespace,
+                                                    &out.digest,
+                                                    verified_size,
+                                                    &worker_id,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -35169,5 +35199,84 @@ mod tests {
                 .is_err(),
             "expected no extra AssignJob for coalesced followers"
         );
+    }
+
+    #[test]
+    fn should_record_prewarmed_rlib_for_request_matches_worker_prewarmer_gate() {
+        let base_req = ExecuteRequest {
+            protocol_version: PROTOCOL_VERSION,
+            driver_kind: DriverKind::Rustc as i32,
+            llvm_version: "23.0".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "huge_rlib".to_string(),
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+                "-C".to_string(),
+                "linker-plugin-lto".to_string(),
+                "src/lib.rs".to_string(),
+            ],
+            omit_output_blobs: true,
+            ..Default::default()
+        };
+        assert!(
+            should_record_prewarmed_rlib_for_request(&base_req),
+            "expected true for LLVM 23 rustc -C linker-plugin-lto with omit_output_blobs=true"
+        );
+
+        let default_release_req = ExecuteRequest {
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "huge_rlib".to_string(),
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+                "src/lib.rs".to_string(),
+            ],
+            omit_output_blobs: false,
+            ..base_req.clone()
+        };
+        assert!(
+            should_record_prewarmed_rlib_for_request(&default_release_req),
+            "expected true for default release .rlib (implicit -C embed-bitcode=yes)"
+        );
+
+        let embed_no_req = ExecuteRequest {
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "huge_rlib".to_string(),
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+                "-C".to_string(),
+                "embed-bitcode=no".to_string(),
+                "src/lib.rs".to_string(),
+            ],
+            ..base_req.clone()
+        };
+        assert!(!should_record_prewarmed_rlib_for_request(&embed_no_req));
+
+        let rustdoc_req = ExecuteRequest {
+            driver_kind: DriverKind::RustdocTest as i32,
+            ..base_req.clone()
+        };
+        assert!(!should_record_prewarmed_rlib_for_request(&rustdoc_req));
+
+        let clippy_req = ExecuteRequest {
+            driver_kind: DriverKind::Clippy as i32,
+            ..base_req.clone()
+        };
+        assert!(!should_record_prewarmed_rlib_for_request(&clippy_req));
+
+        let darwin_req = ExecuteRequest {
+            target_triple: "aarch64-apple-darwin".to_string(),
+            ..base_req.clone()
+        };
+        assert!(!should_record_prewarmed_rlib_for_request(&darwin_req));
+
+        let old_llvm_req = ExecuteRequest {
+            llvm_version: format!("{}.0", crate::worker::clang::MIN_DTLTO_CLANG_MAJOR - 1),
+            ..base_req
+        };
+        assert!(!should_record_prewarmed_rlib_for_request(&old_llvm_req));
     }
 }
