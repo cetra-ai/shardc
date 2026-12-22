@@ -160,7 +160,8 @@ pub struct DtltoCachedObject {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DtltoPutOutcome {
     /// Deduplicated digests evicted/overwritten from `dtlto_object_cache` that are NO LONGER
-    /// referenced by ANY remaining row in `dtlto_object_cache` for this `namespace`.
+    /// referenced by ANY remaining row in `dtlto_object_cache` (`obj_digest` or `dwo_digest`)
+    /// or `rlib_split_slices` for this `namespace`.
     pub unreferenced_evicted_digests: Vec<String>,
     pub evicted_entries: u64,
 }

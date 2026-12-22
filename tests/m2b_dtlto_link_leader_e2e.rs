@@ -48,6 +48,7 @@ use shardc::proto::{
     RequestRlibSplitUploadPlanRequest, RequestRlibSplitUploadPlanResponse, ThinLtoBackendDone,
     ThinLtoBackendTask, ThinLtoBatchCancel, ThinLtoBatchInputsReady, ThinLtoBatchSubmit,
     ThinLtoJobResult, ThinLtoRequestBlobs, UploadBlobLiveAck, UploadBlobResponse,
+    VerifyAndPinJobDwoOutputsRequest, VerifyAndPinJobDwoOutputsResponse,
     VerifyAndPinOutputsRequest, VerifyAndPinOutputsResponse, WorkerRegister, WorkerToCoordinator,
     coordinator_to_worker, execute_event, worker_to_coordinator,
 };
@@ -1119,6 +1120,21 @@ impl DtltoService for ProxyDtltoService {
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         client.lookup_rlib_split_cache(out).await
+    }
+
+    async fn verify_and_pin_job_dwo_outputs(
+        &self,
+        request: Request<VerifyAndPinJobDwoOutputsRequest>,
+    ) -> Result<Response<VerifyAndPinJobDwoOutputsResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.verify_and_pin_job_dwo_outputs(out).await
     }
 }
 
@@ -2608,8 +2624,14 @@ fn main() {
                     local_clang_bin: None,
                     work_dir: sandbox_root.path().join("work"),
                     transparent_dtlto: false,
+                    tenant_id: String::new(),
+                    scoped_rlib_dtlto: false,
+                    prelink_cache: None,
+                    cas: None,
+                    mold_bin: None,
                     rlib_unpack_cache: None,
                     input_rlib_digests: Arc::new(HashMap::new()),
+                    split_dwarf: None,
                     rlib_split_fetcher: None,
                     rlib_split_publisher: None,
                 }),

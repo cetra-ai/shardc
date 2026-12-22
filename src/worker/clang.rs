@@ -450,8 +450,8 @@ pub(crate) fn discover_dtlto_clang_backends_in_dirs(
     let mut seen_majors = HashSet::new();
     let mut discovered = Vec::new();
 
-    for &name in names {
-        for &dir in dirs {
+    for &dir in dirs {
+        for &name in names {
             let candidate = dir.join(name);
             if !is_executable_file(&candidate) {
                 continue;
@@ -625,8 +625,11 @@ fn probe_llvm_tool_major_version(bin: &Path) -> Option<u32> {
 
 fn dir_has_llvm_major_segment(dir: &Path, llvm_major: u32) -> bool {
     let target_seg = format!("llvm-{llvm_major}");
-    dir.components()
-        .any(|c| c.as_os_str() == target_seg.as_str())
+    let shardc_seg = format!("shardc-llvm-{llvm_major}");
+    dir.components().any(|c| {
+        let s = c.as_os_str();
+        s == target_seg.as_str() || s == shardc_seg.as_str()
+    })
 }
 
 fn find_libllvm_in_dir(dir: &Path, llvm_major: u32) -> Option<PathBuf> {
@@ -924,30 +927,49 @@ fn discover_llvm_split_tools_in_dirs_with_libs(
     Some(tools)
 }
 
-/// Production wrapper passing `/opt/shardc-llvm-{major}/bin` + `/usr/lib/llvm-{major}/bin` +
-/// `DEFAULT_CLANG_DIRS` and `std::env::var_os("PATH")`.
+/// Production wrapper passing `SHARDC_DTLTO_CLANG_DIR` + `/opt/shardc-llvm-{major}/bin` +
+/// `/usr/lib/llvm-{major}/bin` + `DEFAULT_CLANG_DIRS` and `std::env::var_os("PATH")`.
 pub fn discover_llvm_split_tools(
     llvm_major: u32,
     clang_bin: Option<&Path>,
 ) -> Option<LlvmSplitTools> {
+    let env_dirs: Vec<PathBuf> = std::env::var_os(ENV_SHARDC_DTLTO_CLANG_DIR)
+        .map(|raw| {
+            std::env::split_paths(&raw)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let env_lib_dirs: Vec<PathBuf> = env_dirs
+        .iter()
+        .filter_map(|d| d.parent().map(|p| p.join("lib")))
+        .collect();
     let opt_llvm_dir = PathBuf::from(format!("/opt/shardc-llvm-{llvm_major}/bin"));
     let opt_llvm_lib_dir = PathBuf::from(format!("/opt/shardc-llvm-{llvm_major}/lib"));
     let llvm_dir = PathBuf::from(format!("/usr/lib/llvm-{llvm_major}/bin"));
     let llvm_lib_dir = PathBuf::from(format!("/usr/lib/llvm-{llvm_major}/lib"));
-    let mut system_dirs: Vec<&Path> = Vec::with_capacity(2 + DEFAULT_CLANG_DIRS.len());
+    let mut system_dirs: Vec<&Path> =
+        Vec::with_capacity(env_dirs.len() + 2 + DEFAULT_CLANG_DIRS.len());
+    for d in &env_dirs {
+        system_dirs.push(d.as_path());
+    }
     system_dirs.push(opt_llvm_dir.as_path());
     system_dirs.push(llvm_dir.as_path());
     for &d in DEFAULT_CLANG_DIRS {
         system_dirs.push(Path::new(d));
     }
-    let extra_lib_dirs: [&Path; 6] = [
+    let mut extra_lib_dirs: Vec<&Path> = Vec::with_capacity(env_lib_dirs.len() + 6);
+    for d in &env_lib_dirs {
+        extra_lib_dirs.push(d.as_path());
+    }
+    extra_lib_dirs.extend_from_slice(&[
         opt_llvm_lib_dir.as_path(),
         llvm_lib_dir.as_path(),
         Path::new("/usr/lib/x86_64-linux-gnu"),
         Path::new("/usr/lib/aarch64-linux-gnu"),
         Path::new("/usr/lib64"),
         Path::new("/usr/lib"),
-    ];
+    ]);
     let path_env = std::env::var_os("PATH");
     let exe_dir = std::env::current_exe()
         .ok()
@@ -2468,5 +2490,53 @@ exit 0
                 .count(),
             1
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_dtlto_clang_backends_prefers_earlier_dir_unversioned_over_later_dir_versioned() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let preferred_dir = tmp.path().join("preferred");
+        let fallback_dir = tmp.path().join("fallback");
+        std::fs::create_dir_all(&preferred_dir).unwrap();
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+
+        let write_fake_clang = |path: &Path, banner: &str| {
+            let script = format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"--version\" ]; then\n\
+                   printf '%s\\n' '{banner}'\n\
+                   exit 0\n\
+                 fi\n\
+                 out=''\n\
+                 prev=''\n\
+                 for a in \"$@\"; do\n\
+                   if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n\
+                   prev=\"$a\"\n\
+                 done\n\
+                 python3 -c 'import struct,sys; h=bytearray(64); h[0:4]=b\"\\x7fELF\"; h[4]=2; h[5]=1; h[6]=1; struct.pack_into(\"<HH\",h,16,1,62); open(sys.argv[1],\"wb\").write(h)' \"$out\"\n"
+            );
+            std::fs::write(path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let preferred_clang = preferred_dir.join("clang");
+        let fallback_clang_23 = fallback_dir.join("clang-23");
+        write_fake_clang(&preferred_clang, "clang version 23.1.4");
+        write_fake_clang(&fallback_clang_23, "Ubuntu clang version 23.1.8");
+
+        let found = discover_dtlto_clang_backends_in_dirs(
+            &[preferred_dir.as_path(), fallback_dir.as_path()],
+            &["clang-23", "clang"],
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].info.llvm_major, 23);
+        assert_eq!(found[0].clang_bin, preferred_clang);
+        assert!(dir_has_llvm_major_segment(
+            Path::new("/opt/shardc-llvm-23/bin"),
+            23
+        ));
     }
 }
