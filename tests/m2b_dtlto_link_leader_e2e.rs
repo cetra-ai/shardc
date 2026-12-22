@@ -2609,6 +2609,8 @@ fn main() {
                     transparent_dtlto: false,
                     rlib_unpack_cache: None,
                     input_rlib_digests: Arc::new(HashMap::new()),
+                    rlib_split_fetcher: None,
+                    rlib_split_publisher: None,
                 }),
                 real_ws_manifest_root: None,
             },

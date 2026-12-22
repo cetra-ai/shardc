@@ -2223,6 +2223,8 @@ async fn execute_rustc_job(
             cas: None,
             mold_bin: None,
             input_rlib_digests: Arc::new(HashMap::new()),
+            rlib_split_fetcher: None,
+            rlib_split_publisher: None,
         })
     } else {
         None

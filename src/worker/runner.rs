@@ -35,21 +35,23 @@ use crate::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BitcodeCguDone, BitcodeCguEmit,
     BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk, CANONICAL_PREFIX,
     CHUNK_SIZE_BYTES, CJobCompleted, CObjectResult, ConfirmDtltoOutputUploadRequest,
-    ConfirmPresignedUploadsRequest, DeliverShardObjects,
+    ConfirmPresignedUploadsRequest, ConfirmRlibSplitUploadRequest, DeliverShardObjects,
     DownloadBlobRequest, DtltoLeaderParkRequest, DtltoLeaderResumeRequest, DtltoS3DownloadPlan,
     DtltoS3UploadPlan, DtltoTransientChunk, ExecuteCRequest, ExecuteRequest,
     GetPresignedDownloadUrlsRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError,
     JobLinkFallback, JobPipelinedMetadata, JobSlotsReleased, JobSlotsRequest, LinkMode,
-    MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_BLOBS,
-    MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS,
-    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PresignedUploadItem,
-    RequestDtltoOutputUploadUrlRequest, RequestPresignedUploadUrlsRequest, ShardCompileError,
-    ShardCompleted, ShardRole, ShardSpec, ThinLtoBackendDone, ThinLtoBackendTask,
-    ThinLtoBatchCancel, ThinLtoBatchInputsReady, ThinLtoBatchSubmit, ThinLtoJobResult,
-    ThinLtoRequestBlobs, ToolchainInfo, UpdateToolchains, UploadBlobLiveAck, UploadBlobLiveStage,
-    WorkerDraining, WorkerHeartbeat, WorkerRegister, WorkerToCoordinator,
-    batch_download_blob_event, coordinator_to_worker, worker_to_coordinator,
+    LookupRlibSplitCacheRequest, MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES,
+    MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES,
+    MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
+    OutputFile, PresignedUploadItem, RequestDtltoOutputUploadUrlRequest,
+    RequestPresignedUploadUrlsRequest, RequestRlibSplitUploadPlanRequest,
+    RlibSplitSliceDisposition, RlibSplitSliceDownload, ShardCompileError, ShardCompleted,
+    ShardRole, ShardSpec, ThinLtoBackendDone, ThinLtoBackendTask, ThinLtoBatchCancel,
+    ThinLtoBatchInputsReady, ThinLtoBatchSubmit, ThinLtoJobResult, ThinLtoRequestBlobs,
+    ToolchainInfo, UpdateToolchains, UploadBlobLiveAck, UploadBlobLiveStage, WorkerDraining,
+    WorkerHeartbeat, WorkerRegister, WorkerToCoordinator, batch_download_blob_event,
+    coordinator_to_worker, worker_to_coordinator,
 };
 use crate::s3_cas::MAX_PRESIGNED_RPC_ITEMS;
 use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
@@ -409,12 +411,17 @@ impl DeferredPauseGate {
     }
 }
 
+struct BgUploadTaskList {
+    closed: bool,
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
 struct BackgroundUploadSupervisor {
     staging_dir: PathBuf,
     max_staged_bytes: u64,
     slot_sem: Arc<Semaphore>,
     staged_bytes: Arc<AtomicU64>,
-    tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    tasks: Arc<Mutex<BgUploadTaskList>>,
     staged_paths: Arc<Mutex<HashSet<PathBuf>>>,
     fg_link_tx: watch::Sender<usize>,
     max_deferred_pause: Mutex<Duration>,
@@ -430,7 +437,10 @@ impl BackgroundUploadSupervisor {
             max_staged_bytes: MAX_BG_UPLOAD_STAGED_BYTES,
             slot_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BG_UPLOADS)),
             staged_bytes: Arc::new(AtomicU64::new(0)),
-            tasks: Arc::new(Mutex::new(Vec::new())),
+            tasks: Arc::new(Mutex::new(BgUploadTaskList {
+                closed: false,
+                handles: Vec::new(),
+            })),
             staged_paths: Arc::new(Mutex::new(HashSet::new())),
             fg_link_tx,
             max_deferred_pause: Mutex::new(DEFERRED_BG_UPLOAD_MAX_PAUSE),
@@ -447,7 +457,10 @@ impl BackgroundUploadSupervisor {
             max_staged_bytes,
             slot_sem: Arc::new(Semaphore::new(max_concurrent)),
             staged_bytes: Arc::new(AtomicU64::new(0)),
-            tasks: Arc::new(Mutex::new(Vec::new())),
+            tasks: Arc::new(Mutex::new(BgUploadTaskList {
+                closed: false,
+                handles: Vec::new(),
+            })),
             staged_paths: Arc::new(Mutex::new(HashSet::new())),
             fg_link_tx,
             max_deferred_pause: Mutex::new(DEFERRED_BG_UPLOAD_MAX_PAUSE),
@@ -561,10 +574,26 @@ impl BackgroundUploadSupervisor {
         }))
     }
 
-    fn spawn_task(&self, fut: impl Future<Output = ()> + Send + 'static) {
+    fn spawn_task_on(
+        &self,
+        handle: &tokio::runtime::Handle,
+        fut: impl Future<Output = ()> + Send + 'static,
+    ) -> bool {
         let mut guard = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
-        guard.retain(|h| !h.is_finished());
-        guard.push(tokio::spawn(fut));
+        if guard.closed {
+            // Release tasks lock BEFORE dropping fut so dropping an owned RlibUnpackPinGuard
+            // never establishes a lock order from bg_uploads.tasks -> RlibUnpackCache.inner.
+            drop(guard);
+            drop(fut);
+            return false;
+        }
+        guard.handles.retain(|h| !h.is_finished());
+        guard.handles.push(handle.spawn(fut));
+        true
+    }
+
+    fn spawn_task(&self, fut: impl Future<Output = ()> + Send + 'static) {
+        let _ = self.spawn_task_on(&tokio::runtime::Handle::current(), fut);
     }
 
     /// Awaits all currently spawned background upload tasks until `deadline`.
@@ -572,7 +601,7 @@ impl BackgroundUploadSupervisor {
     /// (leaving any unfinished tasks for `shutdown()` to abort).
     async fn wait_drained_until(&self, deadline: tokio::time::Instant) -> bool {
         struct RestoreTasksOnDrop<'a> {
-            tasks: &'a Mutex<Vec<tokio::task::JoinHandle<()>>>,
+            tasks: &'a Mutex<BgUploadTaskList>,
             taken: Vec<tokio::task::JoinHandle<()>>,
         }
 
@@ -582,9 +611,15 @@ impl BackgroundUploadSupervisor {
                     return;
                 }
                 let mut guard = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.closed {
+                    for h in self.taken.drain(..) {
+                        h.abort();
+                    }
+                    return;
+                }
                 for h in self.taken.drain(..) {
                     if !h.is_finished() {
-                        guard.push(h);
+                        guard.handles.push(h);
                     }
                 }
             }
@@ -593,7 +628,7 @@ impl BackgroundUploadSupervisor {
         loop {
             let taken = {
                 let mut guard = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
-                std::mem::take(&mut *guard)
+                std::mem::take(&mut guard.handles)
                     .into_iter()
                     .filter(|h| !h.is_finished())
                     .collect::<Vec<_>>()
@@ -627,7 +662,8 @@ impl BackgroundUploadSupervisor {
     async fn shutdown(&self) {
         let handles: Vec<tokio::task::JoinHandle<()>> = {
             let mut guard = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
-            std::mem::take(&mut *guard)
+            guard.closed = true;
+            std::mem::take(&mut guard.handles)
         };
         for h in &handles {
             h.abort();
@@ -647,8 +683,9 @@ impl BackgroundUploadSupervisor {
 
 impl Drop for BackgroundUploadSupervisor {
     fn drop(&mut self) {
-        if let Ok(mut tasks) = self.tasks.lock() {
-            for h in tasks.drain(..) {
+        if let Ok(mut guard) = self.tasks.lock() {
+            guard.closed = true;
+            for h in guard.handles.drain(..) {
                 h.abort();
             }
         }
@@ -1071,6 +1108,41 @@ impl Drop for DeltaPinGuard {
     }
 }
 
+fn compress_file_to_zstd_temp(
+    src_path: &Path,
+    expected_size: u64,
+    tmp_dir: &Path,
+) -> anyhow::Result<(tempfile::TempPath, u64)> {
+    use std::io::Write as _;
+    std::fs::create_dir_all(tmp_dir)?;
+    let tmp = tempfile::NamedTempFile::new_in(tmp_dir)?;
+    let counting = CountingWriter {
+        inner: std::io::BufWriter::with_capacity(crate::cas::LARGE_IO_BUF_BYTES, tmp),
+        bytes_written: 0,
+    };
+    let level = adaptive_zstd_level(expected_size);
+    let mut encoder = zstd::stream::write::Encoder::new(counting, level)?;
+    crate::cas::configure_zstd_encoder_for_size(&mut encoder, expected_size)?;
+    let mut src = std::io::BufReader::with_capacity(
+        crate::cas::LARGE_IO_BUF_BYTES,
+        std::fs::File::open(src_path)?,
+    );
+    let bytes_copied = std::io::copy(&mut src, &mut encoder)?;
+    anyhow::ensure!(
+        bytes_copied == expected_size,
+        "output file {} size mismatch: copied {bytes_copied} != expected {expected_size}",
+        src_path.display()
+    );
+    let mut counting = encoder.finish()?;
+    counting.flush()?;
+    let zst_size = counting.bytes_written;
+    let tmp = counting
+        .inner
+        .into_inner()
+        .map_err(|e| anyhow::anyhow!("failed to flush zstd temp file: {}", e.error()))?;
+    Ok((tmp.into_temp_path(), zst_size))
+}
+
 #[derive(Clone)]
 struct ProactiveRlibUploadContext {
     extract_embedded_llvmbc: bool,
@@ -1078,6 +1150,7 @@ struct ProactiveRlibUploadContext {
     local_clang_bin: Option<PathBuf>,
     min_bytes: u64,
     prewarmer: Arc<crate::worker::rlib_unpack::ProactiveRlibPrewarmer>,
+    split_publisher: Option<Arc<dyn crate::worker::rlib_unpack::RlibSplitPublisher>>,
 }
 
 struct GrpcOutputUploader {
@@ -1316,47 +1389,9 @@ impl GrpcOutputUploader {
                         }
                         OutputUploadPayload::File { path, size_bytes } => {
                             let src_path = path.clone();
-                            let compress_res = tokio::task::spawn_blocking(
-                                move || -> anyhow::Result<(tempfile::TempPath, u64)> {
-                                    use std::io::Write as _;
-                                    std::fs::create_dir_all(&cas_tmp_dir)?;
-                                    let tmp = tempfile::NamedTempFile::new_in(&cas_tmp_dir)?;
-                                    let counting = CountingWriter {
-                                        inner: std::io::BufWriter::with_capacity(
-                                            crate::cas::LARGE_IO_BUF_BYTES,
-                                            tmp,
-                                        ),
-                                        bytes_written: 0,
-                                    };
-                                    let level = adaptive_zstd_level(size_bytes);
-                                    let mut encoder =
-                                        zstd::stream::write::Encoder::new(counting, level)?;
-                                    crate::cas::configure_zstd_encoder_for_size(
-                                        &mut encoder,
-                                        size_bytes,
-                                    )?;
-                                    let mut src = std::io::BufReader::with_capacity(
-                                        crate::cas::LARGE_IO_BUF_BYTES,
-                                        std::fs::File::open(&src_path)?,
-                                    );
-                                    let bytes_copied = std::io::copy(&mut src, &mut encoder)?;
-                                    anyhow::ensure!(
-                                        bytes_copied == size_bytes,
-                                        "output file {} size mismatch: copied {bytes_copied} != expected {size_bytes}",
-                                        src_path.display()
-                                    );
-                                    let mut counting = encoder.finish()?;
-                                    counting.flush()?;
-                                    let zst_size = counting.bytes_written;
-                                    let tmp = counting.inner.into_inner().map_err(|e| {
-                                        anyhow::anyhow!(
-                                            "failed to flush zstd temp file: {}",
-                                            e.error()
-                                        )
-                                    })?;
-                                    Ok((tmp.into_temp_path(), zst_size))
-                                },
-                            )
+                            let compress_res = tokio::task::spawn_blocking(move || {
+                                compress_file_to_zstd_temp(&src_path, size_bytes, &cas_tmp_dir)
+                            })
                             .await;
                             let (temp_path, zst_size) = match compress_res {
                                 Ok(Ok(pair)) => pair,
@@ -3442,6 +3477,1084 @@ async fn put_presigned_with_retry(
         }
     }
     Err(last_err)
+}
+
+const MAX_CONCURRENT_RLIB_SPLIT_UPLOADS: usize = 8;
+const RLIB_SPLIT_GRANT_RETRY_BACKOFFS_MS: &[u64] = &[50, 200];
+const MAX_CONCURRENT_RLIB_SPLIT_DOWNLOADS: usize = 16;
+const RLIB_SPLIT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+const RLIB_SPLIT_CANCEL_POLL_MS: u64 = 25;
+
+struct SessionRlibSplitPublisher {
+    job_id: String,
+    dtlto_client: DtltoServiceClient<CoordinatorChannel>,
+    cas_pool: Arc<WorkerCasPool>,
+    cas_tmp_dir: PathBuf,
+    bg_uploads: Arc<BackgroundUploadSupervisor>,
+    rt_handle: tokio::runtime::Handle,
+}
+
+impl std::fmt::Debug for SessionRlibSplitPublisher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionRlibSplitPublisher")
+            .field("job_id", &self.job_id)
+            .field("cas_tmp_dir", &self.cas_tmp_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl crate::worker::rlib_unpack::RlibSplitPublisher for SessionRlibSplitPublisher {
+    fn publish_split(
+        &self,
+        key: crate::worker::rlib_unpack::RlibUnpackCacheKey,
+        entry_dir: PathBuf,
+        manifest: crate::worker::rlib_unpack::CachedRlibManifest,
+        pin: crate::worker::rlib_unpack::RlibUnpackPinGuard,
+    ) {
+        let job_id = self.job_id.clone();
+        let dtlto_client = self.dtlto_client.clone();
+        let cas_pool = Arc::clone(&self.cas_pool);
+        let cas_tmp_dir = self.cas_tmp_dir.clone();
+        let bg_uploads = Arc::clone(&self.bg_uploads);
+        let _ = self.bg_uploads.spawn_task_on(
+            &self.rt_handle,
+            publish_rlib_split_async(
+                job_id,
+                dtlto_client,
+                cas_pool,
+                cas_tmp_dir,
+                bg_uploads,
+                key,
+                entry_dir,
+                manifest,
+                pin,
+            ),
+        );
+    }
+}
+
+async fn wait_pause_or_shutdown(
+    pause_gate: &mut DeferredPauseGate,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    if *shutdown_rx.borrow() {
+        return false;
+    }
+    let resumed = tokio::select! {
+        biased;
+        _ = shutdown_rx.wait_for(|&v| v) => false,
+        () = pause_gate.wait_if_paused() => true,
+    };
+    resumed && !*shutdown_rx.borrow()
+}
+
+async fn wait_upload_join_or_shutdown(
+    join_set: &mut JoinSet<anyhow::Result<()>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<Option<Result<anyhow::Result<()>, tokio::task::JoinError>>, ()> {
+    tokio::select! {
+        biased;
+        _ = shutdown_rx.wait_for(|&v| v) => Err(()),
+        res = join_set.join_next() => Ok(res),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_rlib_split_async(
+    job_id: String,
+    dtlto_client: DtltoServiceClient<CoordinatorChannel>,
+    cas_pool: Arc<WorkerCasPool>,
+    cas_tmp_dir: PathBuf,
+    bg_uploads: Arc<BackgroundUploadSupervisor>,
+    key: crate::worker::rlib_unpack::RlibUnpackCacheKey,
+    entry_dir: PathBuf,
+    manifest: crate::worker::rlib_unpack::CachedRlibManifest,
+    pin: crate::worker::rlib_unpack::RlibUnpackPinGuard,
+) {
+    let _pin = pin;
+    let Some(manifest_proto) = manifest.to_split_manifest_proto() else {
+        return;
+    };
+    let Ok(validated) = crate::dtlto_validate::validate_rlib_split_manifest(&manifest_proto)
+    else {
+        tracing::debug!(
+            job_id = %job_id,
+            rlib_digest = %key.rlib_digest,
+            "skipping rlib split publish: invalid split manifest"
+        );
+        return;
+    };
+
+    let mut slice_files: HashMap<String, (PathBuf, u64)> =
+        HashMap::with_capacity(validated.unique_slices.len());
+    for member in &manifest.split_members {
+        for slice in &member.slices {
+            slice_files
+                .entry(slice.digest.clone())
+                .or_insert_with(|| (entry_dir.join(&slice.file_name), slice.raw_size));
+        }
+    }
+
+    let mut shutdown_rx = cas_pool.subscribe_shutdown();
+    let mut pause_gate = bg_uploads.deferred_pause_gate();
+    if !wait_pause_or_shutdown(&mut pause_gate, &mut shutdown_rx).await {
+        return;
+    }
+
+    let mut plan_resp_opt = None;
+    for attempt in 0..=RLIB_SPLIT_GRANT_RETRY_BACKOFFS_MS.len() {
+        let req = RequestRlibSplitUploadPlanRequest {
+            job_id: job_id.clone(),
+            rlib_digest: key.rlib_digest.clone(),
+            extract_embedded_llvmbc: key.extract_embedded_llvmbc,
+            split_llvm_major: key.split_llvm_major,
+            split_uniquified: key.split_uniquified,
+            split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+            manifest: Some(manifest_proto.clone()),
+        };
+        let mut client = dtlto_client.clone();
+        let rpc_res = tokio::select! {
+            biased;
+            _ = shutdown_rx.wait_for(|&v| v) => return,
+            res = client.request_rlib_split_upload_plan(req) => res,
+        };
+        match rpc_res {
+            Ok(resp) => {
+                let inner = resp.into_inner();
+                if !inner.accepted
+                    && inner.rejected_reason.contains("no valid publish grant")
+                    && attempt < RLIB_SPLIT_GRANT_RETRY_BACKOFFS_MS.len()
+                {
+                    let backoff =
+                        Duration::from_millis(RLIB_SPLIT_GRANT_RETRY_BACKOFFS_MS[attempt]);
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.wait_for(|&v| v) => return,
+                        () = tokio::time::sleep(backoff) => {}
+                    }
+                    continue;
+                }
+                plan_resp_opt = Some(inner);
+                break;
+            }
+            Err(status) => {
+                tracing::debug!(
+                    job_id = %job_id,
+                    rlib_digest = %key.rlib_digest,
+                    %status,
+                    "RequestRlibSplitUploadPlan failed; skipping split publish"
+                );
+                return;
+            }
+        }
+    }
+
+    let Some(plan_resp) = plan_resp_opt else {
+        return;
+    };
+    if !plan_resp.accepted
+        || plan_resp.ticket_id.is_empty()
+        || plan_resp.planned_slices.len() != validated.unique_slices.len()
+    {
+        tracing::debug!(
+            job_id = %job_id,
+            rlib_digest = %key.rlib_digest,
+            accepted = plan_resp.accepted,
+            rejected_reason = %plan_resp.rejected_reason,
+            planned = plan_resp.planned_slices.len(),
+            expected = validated.unique_slices.len(),
+            "RequestRlibSplitUploadPlan rejected or mismatched; skipping split publish"
+        );
+        return;
+    }
+
+    if !wait_pause_or_shutdown(&mut pause_gate, &mut shutdown_rx).await {
+        return;
+    }
+
+    let mut join_set: JoinSet<anyhow::Result<()>> = JoinSet::new();
+    for planned in plan_resp.planned_slices {
+        while join_set.len() >= MAX_CONCURRENT_RLIB_SPLIT_UPLOADS {
+            let joined = match wait_upload_join_or_shutdown(&mut join_set, &mut shutdown_rx).await {
+                Ok(res) => res,
+                Err(()) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    tracing::debug!(
+                        job_id = %job_id,
+                        rlib_digest = %key.rlib_digest,
+                        "aborting rlib split slice upload on shutdown"
+                    );
+                    return;
+                }
+            };
+            match joined {
+                Some(Ok(Ok(()))) => {}
+                Some(Ok(Err(err))) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    tracing::debug!(
+                        job_id = %job_id,
+                        rlib_digest = %key.rlib_digest,
+                        error = %err,
+                        "rlib split slice upload failed; skipping confirm"
+                    );
+                    return;
+                }
+                Some(Err(err)) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    tracing::debug!(
+                        job_id = %job_id,
+                        rlib_digest = %key.rlib_digest,
+                        error = %err,
+                        "rlib split slice upload task panicked; skipping confirm"
+                    );
+                    return;
+                }
+                None => break,
+            }
+        }
+
+        if *shutdown_rx.borrow() {
+            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
+            return;
+        }
+
+        let disposition = match RlibSplitSliceDisposition::try_from(planned.disposition) {
+            Ok(d) => d,
+            Err(_) => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                tracing::debug!(
+                    job_id = %job_id,
+                    rlib_digest = %key.rlib_digest,
+                    digest = %planned.digest,
+                    disposition = planned.disposition,
+                    "unknown rlib split slice disposition; skipping confirm"
+                );
+                return;
+            }
+        };
+        match disposition {
+            RlibSplitSliceDisposition::AlreadyPresent => continue,
+            RlibSplitSliceDisposition::Unspecified => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                tracing::debug!(
+                    job_id = %job_id,
+                    rlib_digest = %key.rlib_digest,
+                    digest = %planned.digest,
+                    "unspecified rlib split slice disposition; skipping confirm"
+                );
+                return;
+            }
+            RlibSplitSliceDisposition::PresignedPut | RlibSplitSliceDisposition::GrpcUpload => {}
+        }
+
+        let Some((slice_path, raw_size)) = slice_files.get(&planned.digest).cloned() else {
+            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
+            tracing::debug!(
+                job_id = %job_id,
+                rlib_digest = %key.rlib_digest,
+                digest = %planned.digest,
+                "planned rlib split slice missing from manifest slice map; skipping confirm"
+            );
+            return;
+        };
+
+        let cas_pool_c = Arc::clone(&cas_pool);
+        let cas_tmp_c = cas_tmp_dir.clone();
+        let bg_uploads_c = Arc::clone(&bg_uploads);
+        let mut task_shutdown_rx = cas_pool.subscribe_shutdown();
+        join_set.spawn(async move {
+            match disposition {
+                RlibSplitSliceDisposition::PresignedPut => {
+                    let parsed_url = validate_presigned_url(&planned.presigned_put_url)?;
+                    if !wait_pause_or_shutdown(
+                        &mut bg_uploads_c.deferred_pause_gate(),
+                        &mut task_shutdown_rx,
+                    )
+                    .await
+                    {
+                        anyhow::bail!("worker CAS pool shutting down");
+                    }
+                    let src_path = slice_path.clone();
+                    let compress_fut = tokio::task::spawn_blocking(move || {
+                        compress_file_to_zstd_temp(&src_path, raw_size, &cas_tmp_c)
+                    });
+                    let (tmp_path, zst_size) = tokio::select! {
+                        biased;
+                        _ = task_shutdown_rx.wait_for(|&v| v) => {
+                            anyhow::bail!("worker CAS pool shutting down");
+                        }
+                        res = compress_fut => {
+                            res.map_err(|e| {
+                                anyhow::anyhow!(
+                                    "zstd compress task panicked for rlib split slice {}: {e}",
+                                    planned.digest
+                                )
+                            })??
+                        }
+                    };
+                    let put_res = tokio::select! {
+                        biased;
+                        _ = task_shutdown_rx.wait_for(|&v| v) => {
+                            Err(anyhow::anyhow!("worker CAS pool shutting down"))
+                        }
+                        res = put_presigned_with_retry(
+                            &cas_pool_c.http_client,
+                            &parsed_url,
+                            PresignedPutSource::TempFile {
+                                path: &tmp_path,
+                                size_bytes: zst_size,
+                            },
+                            "rlib-split-slice",
+                        ) => res.map_err(anyhow::Error::msg),
+                    };
+                    drop(tmp_path);
+                    put_res?;
+                    Ok(())
+                }
+                RlibSplitSliceDisposition::GrpcUpload => {
+                    if !wait_pause_or_shutdown(
+                        &mut bg_uploads_c.deferred_pause_gate(),
+                        &mut task_shutdown_rx,
+                    )
+                    .await
+                    {
+                        anyhow::bail!("worker CAS pool shutting down");
+                    }
+                    let (chunk_rx, enc_err, mut enc_guard, mut bridge_guard) =
+                        spawn_file_chunk_stream(
+                            planned.digest.clone(),
+                            slice_path,
+                            raw_size,
+                            Some(bg_uploads_c.deferred_pause_gate()),
+                        );
+                    let mut client = cas_pool_c.next_client();
+                    let rpc_res = tokio::select! {
+                        biased;
+                        _ = task_shutdown_rx.wait_for(|&v| v) => {
+                            anyhow::bail!("worker CAS pool shutting down");
+                        }
+                        res = client.upload_blob(ReceiverStream::new(chunk_rx)) => res,
+                    };
+                    if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                        anyhow::bail!("stream encode failed for {}: {err}", planned.digest);
+                    }
+                    rpc_res.map_err(|status| {
+                        anyhow::anyhow!("UploadBlob failed for {}: {status}", planned.digest)
+                    })?;
+                    let _ = (&mut bridge_guard.0).await;
+                    let _ = (&mut enc_guard.0).await;
+                    if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                        anyhow::bail!("stream encode failed for {}: {err}", planned.digest);
+                    }
+                    Ok(())
+                }
+                RlibSplitSliceDisposition::AlreadyPresent
+                | RlibSplitSliceDisposition::Unspecified => {
+                    anyhow::bail!("unexpected rlib split slice disposition")
+                }
+            }
+        });
+    }
+
+    while !join_set.is_empty() {
+        let joined = match wait_upload_join_or_shutdown(&mut join_set, &mut shutdown_rx).await {
+            Ok(res) => res,
+            Err(()) => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                tracing::debug!(
+                    job_id = %job_id,
+                    rlib_digest = %key.rlib_digest,
+                    "aborting rlib split slice upload on shutdown"
+                );
+                return;
+            }
+        };
+        match joined {
+            Some(Ok(Ok(()))) => {}
+            Some(Ok(Err(err))) => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                tracing::debug!(
+                    job_id = %job_id,
+                    rlib_digest = %key.rlib_digest,
+                    error = %err,
+                    "rlib split slice upload failed; skipping confirm"
+                );
+                return;
+            }
+            Some(Err(err)) => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                tracing::debug!(
+                    job_id = %job_id,
+                    rlib_digest = %key.rlib_digest,
+                    error = %err,
+                    "rlib split slice upload task panicked; skipping confirm"
+                );
+                return;
+            }
+            None => break,
+        }
+    }
+
+    let mut client = dtlto_client;
+    let confirm_res = tokio::select! {
+        biased;
+        _ = shutdown_rx.wait_for(|&v| v) => return,
+        res = client.confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+            ticket_id: plan_resp.ticket_id,
+        }) => res,
+    };
+    match confirm_res {
+        Ok(resp) => {
+            let inner = resp.into_inner();
+            tracing::debug!(
+                job_id = %job_id,
+                rlib_digest = %key.rlib_digest,
+                confirmed = inner.confirmed,
+                error = %inner.error,
+                "completed rlib split publish confirmation"
+            );
+        }
+        Err(status) => {
+            tracing::debug!(
+                job_id = %job_id,
+                rlib_digest = %key.rlib_digest,
+                %status,
+                "ConfirmRlibSplitUpload failed"
+            );
+        }
+    }
+}
+
+struct SessionRlibSplitFetcher {
+    link_job_id: String,
+    dtlto_client: DtltoServiceClient<CoordinatorChannel>,
+    cas_pool: Arc<WorkerCasPool>,
+    rt_handle: tokio::runtime::Handle,
+}
+
+impl std::fmt::Debug for SessionRlibSplitFetcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionRlibSplitFetcher")
+            .field("link_job_id", &self.link_job_id)
+            .finish_non_exhaustive()
+    }
+}
+
+async fn wait_atomic_cancel(cancel: &AtomicBool) {
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
+    loop {
+        tokio::time::sleep(Duration::from_millis(RLIB_SPLIT_CANCEL_POLL_MS)).await;
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+    }
+}
+
+async fn drain_split_downloads(
+    join_set: &mut JoinSet<Result<(String, PathBuf), bool>>,
+    cancel_token: &crate::worker::executor::DtltoCancelToken,
+    cancel: &AtomicBool,
+    task_cancelled: bool,
+) -> Result<HashMap<String, PathBuf>, bool> {
+    let is_cancelled = cancel.load(Ordering::Acquire) || task_cancelled;
+    cancel_token.cancel();
+    while join_set.join_next().await.is_some() {}
+    Err(is_cancelled)
+}
+
+async fn download_one_split_slice(
+    dl: RlibSplitSliceDownload,
+    dest_dir: PathBuf,
+    cas_pool: Arc<WorkerCasPool>,
+    cancel_tok: crate::worker::executor::DtltoCancelToken,
+    mut task_shutdown_rx: watch::Receiver<bool>,
+) -> Result<(String, PathBuf), bool> {
+    if cancel_tok.is_cancelled() {
+        return Err(true);
+    }
+    if *task_shutdown_rx.borrow()
+        || !crate::dtlto_validate::is_valid_blake3_hex(&dl.digest)
+        || dl.raw_size == 0
+    {
+        return Err(false);
+    }
+
+    let target_path = dest_dir.join(format!("dl_{}.bc", dl.digest));
+
+    if !dl.presigned_get_url.is_empty() {
+        let cancel_tok_c = cancel_tok.clone();
+        let dest_dir_c = dest_dir.clone();
+        let target_path_c = target_path.clone();
+        let expected_digest = dl.digest.clone();
+        let expected_raw_size = dl.raw_size;
+        let url_res = stream_presigned_get_to_blocking(
+            &cas_pool.http_client,
+            &dl.presigned_get_url,
+            task_shutdown_rx.clone(),
+            Some(&cancel_tok),
+            move |channel_reader| -> anyhow::Result<()> {
+                use std::io::{Read as _, Seek as _, Write as _};
+                let decoder = new_dtlto_zstd_decoder(channel_reader)?;
+                let cancel_reader = CancellableReader {
+                    inner: decoder,
+                    cancel: cancel_tok_c.clone(),
+                };
+                let mut limited = cancel_reader.take(expected_raw_size.saturating_add(1));
+                let mut tmp = tempfile::NamedTempFile::new_in(&dest_dir_c)?;
+                let mut hasher = blake3::Hasher::new();
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut total: u64 = 0;
+                loop {
+                    if cancel_tok_c.is_cancelled() {
+                        anyhow::bail!("DTLTO materialization cancelled");
+                    }
+                    let n = match limited.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            return Err(anyhow::Error::from(e).context(format!(
+                                "rlib split slice {expected_digest} zstd decode failed"
+                            )));
+                        }
+                    };
+                    total = total.checked_add(n as u64).ok_or_else(|| {
+                        anyhow::anyhow!("rlib split slice {expected_digest} size overflow")
+                    })?;
+                    anyhow::ensure!(
+                        total <= expected_raw_size,
+                        "rlib split slice {expected_digest} exceeded expected raw_size {expected_raw_size}"
+                    );
+                    hasher.update(&buf[..n]);
+                    tmp.write_all(&buf[..n])?;
+                }
+                anyhow::ensure!(
+                    total == expected_raw_size,
+                    "rlib split slice {expected_digest} size mismatch: expected {expected_raw_size}, got {total}"
+                );
+                let actual_digest = hasher.finalize();
+                anyhow::ensure!(
+                    actual_digest.to_hex().as_str() == expected_digest,
+                    "rlib split slice digest mismatch: expected {expected_digest}, got {}",
+                    actual_digest.to_hex()
+                );
+                tmp.as_file_mut().flush()?;
+                tmp.as_file_mut().seek(std::io::SeekFrom::Start(0))?;
+                let is_bc = crate::worker::bitcode::is_llvm_bitcode_reader(
+                    tmp.as_file_mut(),
+                    0,
+                    expected_raw_size,
+                )?;
+                anyhow::ensure!(
+                    is_bc,
+                    "rlib split slice {expected_digest} is not valid LLVM bitcode"
+                );
+                tmp.persist(&target_path_c).map_err(|e| {
+                    anyhow::anyhow!(
+                        "failed persisting rlib split slice {} to {}: {}",
+                        expected_digest,
+                        target_path_c.display(),
+                        e.error
+                    )
+                })?;
+                Ok(())
+            },
+        )
+        .await;
+        match url_res {
+            Ok(()) => return Ok((dl.digest, target_path)),
+            Err(err) => {
+                if cancel_tok.is_cancelled() {
+                    return Err(true);
+                }
+                if *task_shutdown_rx.borrow() {
+                    return Err(false);
+                }
+                tracing::debug!(
+                    digest = %dl.digest,
+                    error = %err,
+                    "rlib split presigned GET failed; falling back to gRPC DownloadBlob"
+                );
+            }
+        }
+    }
+
+    // Attempt 2: gRPC DownloadBlob fallback (or direct when presigned_get_url is empty).
+    let mut client = cas_pool.next_client();
+    let req = DownloadBlobRequest {
+        digest: dl.digest.clone(),
+        preferred_zstd_level: 0,
+    };
+    let mut stream = tokio::select! {
+        biased;
+        _ = cancel_tok.cancelled() => return Err(true),
+        _ = task_shutdown_rx.wait_for(|&v| v) => return Err(false),
+        res = client.download_blob(req) => match res {
+            Ok(resp) => resp.into_inner(),
+            Err(status) => {
+                tracing::debug!(
+                    digest = %dl.digest,
+                    %status,
+                    "DownloadBlob RPC failed for rlib split slice"
+                );
+                return Err(cancel_tok.is_cancelled());
+            }
+        }
+    };
+
+    let (chunk_tx, mut chunk_rx) = mpsc::channel::<Option<BlobChunk>>(4);
+    let cancel_tok_c = cancel_tok.clone();
+    let dest_dir_c = dest_dir;
+    let target_path_c = target_path.clone();
+    let expected_digest = dl.digest.clone();
+    let expected_raw_size = dl.raw_size;
+    let blocking_handle = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        use std::io::{Seek as _, Write as _};
+        let mut tmp = tempfile::NamedTempFile::new_in(&dest_dir_c)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut chunk_idx = 0usize;
+        let mut expected_total = 0u64;
+        let mut expected_offset = 0u64;
+
+        loop {
+            if cancel_tok_c.is_cancelled() {
+                anyhow::bail!("DTLTO materialization cancelled");
+            }
+            let chunk = match chunk_rx.blocking_recv() {
+                Some(Some(c)) => c,
+                Some(None) => break,
+                None => anyhow::bail!("DownloadBlob stream aborted for {expected_digest}"),
+            };
+            if cancel_tok_c.is_cancelled() {
+                anyhow::bail!("DTLTO materialization cancelled");
+            }
+
+            if chunk_idx == 0 {
+                if chunk.digest != expected_digest {
+                    anyhow::bail!(
+                        "DownloadBlob chunk 0 digest mismatch: expected {expected_digest}, got {}",
+                        chunk.digest
+                    );
+                }
+                if chunk.offset != 0 {
+                    anyhow::bail!("DownloadBlob chunk 0 offset must be 0, got {}", chunk.offset);
+                }
+                expected_total = chunk.total_size;
+                if expected_total != expected_raw_size {
+                    anyhow::bail!(
+                        "DownloadBlob chunk 0 total_size mismatch for {expected_digest}: expected {expected_raw_size}, got {expected_total}"
+                    );
+                }
+                if chunk.raw_len == 0 {
+                    anyhow::bail!(
+                        "DownloadBlob zero-progress chunk 0 for non-empty slice {expected_digest}"
+                    );
+                }
+            } else {
+                if !chunk.digest.is_empty() && chunk.digest != expected_digest {
+                    anyhow::bail!(
+                        "DownloadBlob chunk {chunk_idx} digest mismatch: expected {expected_digest}, got {}",
+                        chunk.digest
+                    );
+                }
+                if chunk.total_size != 0 && chunk.total_size != expected_total {
+                    anyhow::bail!(
+                        "DownloadBlob chunk {chunk_idx} total_size mismatch: expected {expected_total}, got {}",
+                        chunk.total_size
+                    );
+                }
+                if chunk.raw_len == 0 {
+                    anyhow::bail!(
+                        "DownloadBlob unexpected empty chunk {chunk_idx} for {expected_digest}"
+                    );
+                }
+            }
+
+            if chunk.offset != expected_offset {
+                anyhow::bail!(
+                    "DownloadBlob non-contiguous offset at chunk {chunk_idx}: expected {expected_offset}, got {}",
+                    chunk.offset
+                );
+            }
+
+            let raw_len = usize::try_from(chunk.raw_len)
+                .map_err(|_| anyhow::anyhow!("DownloadBlob chunk raw_len overflow"))?;
+            let raw = decompress_chunk(&chunk.zstd_data, raw_len)?;
+
+            let next_offset = expected_offset
+                .checked_add(raw.len() as u64)
+                .ok_or_else(|| anyhow::anyhow!("DownloadBlob size overflow for {expected_digest}"))?;
+            if next_offset > expected_total {
+                anyhow::bail!(
+                    "DownloadBlob chunk exceeds declared total_size {expected_total}: {next_offset} > {expected_total}"
+                );
+            }
+
+            hasher.update(&raw);
+            tmp.write_all(&raw)?;
+            expected_offset = next_offset;
+            chunk_idx += 1;
+        }
+
+        if chunk_idx == 0 {
+            anyhow::bail!("empty DownloadBlob stream for {expected_digest}");
+        }
+        if expected_offset != expected_total {
+            anyhow::bail!(
+                "DownloadBlob truncated for {expected_digest}: expected {expected_total} bytes, got {expected_offset}"
+            );
+        }
+        let actual_digest = hasher.finalize();
+        anyhow::ensure!(
+            actual_digest.to_hex().as_str() == expected_digest,
+            "rlib split slice digest mismatch: expected {expected_digest}, got {}",
+            actual_digest.to_hex()
+        );
+        tmp.as_file_mut().flush()?;
+        tmp.as_file_mut().seek(std::io::SeekFrom::Start(0))?;
+        let is_bc = crate::worker::bitcode::is_llvm_bitcode_reader(
+            tmp.as_file_mut(),
+            0,
+            expected_raw_size,
+        )?;
+        anyhow::ensure!(
+            is_bc,
+            "rlib split slice {expected_digest} is not valid LLVM bitcode"
+        );
+        tmp.persist(&target_path_c).map_err(|e| {
+            anyhow::anyhow!(
+                "failed persisting rlib split slice {} to {}: {}",
+                expected_digest,
+                target_path_c.display(),
+                e.error
+            )
+        })?;
+        Ok(())
+    });
+
+    enum PumpEv {
+        Cancelled,
+        Shutdown,
+        Msg(Result<Option<BlobChunk>, tonic::Status>),
+    }
+
+    loop {
+        let ev = tokio::select! {
+            biased;
+            _ = cancel_tok.cancelled() => PumpEv::Cancelled,
+            _ = task_shutdown_rx.wait_for(|&v| v) => PumpEv::Shutdown,
+            res = stream.message() => PumpEv::Msg(res),
+        };
+        match ev {
+            PumpEv::Cancelled => {
+                drop(chunk_tx);
+                let _ = blocking_handle.await;
+                return Err(true);
+            }
+            PumpEv::Shutdown => {
+                drop(chunk_tx);
+                let _ = blocking_handle.await;
+                return Err(false);
+            }
+            PumpEv::Msg(Ok(Some(chunk))) => {
+                enum SendEv {
+                    Cancelled,
+                    Shutdown,
+                    Sent(Result<(), mpsc::error::SendError<Option<BlobChunk>>>),
+                }
+                let sev = tokio::select! {
+                    biased;
+                    _ = cancel_tok.cancelled() => SendEv::Cancelled,
+                    _ = task_shutdown_rx.wait_for(|&v| v) => SendEv::Shutdown,
+                    res = chunk_tx.send(Some(chunk)) => SendEv::Sent(res),
+                };
+                match sev {
+                    SendEv::Cancelled => {
+                        drop(chunk_tx);
+                        let _ = blocking_handle.await;
+                        return Err(true);
+                    }
+                    SendEv::Shutdown => {
+                        drop(chunk_tx);
+                        let _ = blocking_handle.await;
+                        return Err(false);
+                    }
+                    SendEv::Sent(Ok(())) => {}
+                    SendEv::Sent(Err(_)) => break,
+                }
+            }
+            PumpEv::Msg(Ok(None)) => {
+                enum EofSendEv {
+                    Cancelled,
+                    Shutdown,
+                    Sent,
+                }
+                let eof_ev = tokio::select! {
+                    biased;
+                    _ = cancel_tok.cancelled() => EofSendEv::Cancelled,
+                    _ = task_shutdown_rx.wait_for(|&v| v) => EofSendEv::Shutdown,
+                    _ = chunk_tx.send(None) => EofSendEv::Sent,
+                };
+                match eof_ev {
+                    EofSendEv::Cancelled => {
+                        drop(chunk_tx);
+                        let _ = blocking_handle.await;
+                        return Err(true);
+                    }
+                    EofSendEv::Shutdown => {
+                        drop(chunk_tx);
+                        let _ = blocking_handle.await;
+                        return Err(false);
+                    }
+                    EofSendEv::Sent => break,
+                }
+            }
+            PumpEv::Msg(Err(status)) => {
+                drop(chunk_tx);
+                let _ = blocking_handle.await;
+                tracing::debug!(
+                    digest = %dl.digest,
+                    %status,
+                    "DownloadBlob stream failed for rlib split slice"
+                );
+                return Err(cancel_tok.is_cancelled());
+            }
+        }
+    }
+
+    drop(chunk_tx);
+    let blocking_res = blocking_handle.await;
+    match blocking_res {
+        Ok(Ok(())) => Ok((dl.digest, target_path)),
+        Ok(Err(err)) => {
+            tracing::debug!(
+                digest = %dl.digest,
+                error = %err,
+                "DownloadBlob verification/write failed for rlib split slice"
+            );
+            Err(cancel_tok.is_cancelled())
+        }
+        Err(err) => {
+            tracing::debug!(
+                digest = %dl.digest,
+                error = %err,
+                "DownloadBlob blocking task panicked for rlib split slice"
+            );
+            Err(cancel_tok.is_cancelled())
+        }
+    }
+}
+
+impl crate::worker::rlib_unpack::RlibSplitRemoteFetcher for SessionRlibSplitFetcher {
+    fn lookup_split_manifest(
+        &self,
+        key: &crate::worker::rlib_unpack::RlibUnpackCacheKey,
+        cancel: &AtomicBool,
+    ) -> crate::worker::rlib_unpack::RemoteRlibSplitLookup {
+        use crate::worker::rlib_unpack::RemoteRlibSplitLookup;
+        if cancel.load(Ordering::Acquire) {
+            return RemoteRlibSplitLookup::Cancelled;
+        }
+        if key.split_llvm_major == 0 {
+            return RemoteRlibSplitLookup::Miss {
+                grant_recorded: false,
+            };
+        }
+        let link_job_id = self.link_job_id.clone();
+        let mut client = self.dtlto_client.clone();
+        let mut shutdown_rx = self.cas_pool.subscribe_shutdown();
+        let req = LookupRlibSplitCacheRequest {
+            link_job_id,
+            rlib_digest: key.rlib_digest.clone(),
+            extract_embedded_llvmbc: key.extract_embedded_llvmbc,
+            split_llvm_major: key.split_llvm_major,
+            split_uniquified: key.split_uniquified,
+            split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+        };
+        self.rt_handle.block_on(async move {
+            if *shutdown_rx.borrow() {
+                return RemoteRlibSplitLookup::Miss {
+                    grant_recorded: false,
+                };
+            }
+            tokio::select! {
+                biased;
+                _ = wait_atomic_cancel(cancel) => RemoteRlibSplitLookup::Cancelled,
+                _ = shutdown_rx.wait_for(|&v| v) => RemoteRlibSplitLookup::Miss {
+                    grant_recorded: false,
+                },
+                res = tokio::time::timeout(
+                    RLIB_SPLIT_LOOKUP_TIMEOUT,
+                    client.lookup_rlib_split_cache(req),
+                ) => match res {
+                    Ok(Ok(resp)) => {
+                        let inner = resp.into_inner();
+                        if inner.hit
+                            && let Some(manifest) = inner.manifest
+                        {
+                            RemoteRlibSplitLookup::Hit(
+                                crate::worker::rlib_unpack::RemoteRlibSplitHit {
+                                    manifest,
+                                    downloads: inner.downloads,
+                                },
+                            )
+                        } else {
+                            RemoteRlibSplitLookup::Miss {
+                                grant_recorded: !inner.hit,
+                            }
+                        }
+                    }
+                    Ok(Err(status)) => {
+                        tracing::debug!(
+                            link_job_id = %self.link_job_id,
+                            rlib_digest = %key.rlib_digest,
+                            %status,
+                            "LookupRlibSplitCache RPC failed; failing open"
+                        );
+                        RemoteRlibSplitLookup::Miss {
+                            grant_recorded: false,
+                        }
+                    }
+                    Err(_elapsed) => {
+                        tracing::debug!(
+                            link_job_id = %self.link_job_id,
+                            rlib_digest = %key.rlib_digest,
+                            "LookupRlibSplitCache RPC timed out; failing open"
+                        );
+                        RemoteRlibSplitLookup::Miss {
+                            grant_recorded: false,
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn download_split_slices(
+        &self,
+        downloads: &[RlibSplitSliceDownload],
+        dest_dir: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<HashMap<String, PathBuf>, bool> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(true);
+        }
+        if downloads.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.rt_handle.block_on(async {
+            let cancel_token = crate::worker::executor::DtltoCancelToken::new();
+            let mut join_set: JoinSet<Result<(String, PathBuf), bool>> = JoinSet::new();
+            let mut shutdown_rx = self.cas_pool.subscribe_shutdown();
+            let mut out: HashMap<String, PathBuf> = HashMap::with_capacity(downloads.len());
+
+            enum StepEv {
+                Cancel,
+                Shutdown,
+                Joined(Option<Result<Result<(String, PathBuf), bool>, tokio::task::JoinError>>),
+            }
+
+            for dl in downloads {
+                while join_set.len() >= MAX_CONCURRENT_RLIB_SPLIT_DOWNLOADS {
+                    let ev = tokio::select! {
+                        biased;
+                        _ = wait_atomic_cancel(cancel) => StepEv::Cancel,
+                        _ = shutdown_rx.wait_for(|&v| v) => StepEv::Shutdown,
+                        res = join_set.join_next() => StepEv::Joined(res),
+                    };
+                    match ev {
+                        StepEv::Cancel | StepEv::Shutdown => {
+                            return drain_split_downloads(&mut join_set, &cancel_token, cancel, false)
+                                .await;
+                        }
+                        StepEv::Joined(Some(Ok(Ok((digest, path))))) => {
+                            out.insert(digest, path);
+                        }
+                        StepEv::Joined(Some(Ok(Err(task_cancelled)))) => {
+                            return drain_split_downloads(
+                                &mut join_set,
+                                &cancel_token,
+                                cancel,
+                                task_cancelled,
+                            )
+                            .await;
+                        }
+                        StepEv::Joined(Some(Err(_panic))) => {
+                            return drain_split_downloads(&mut join_set, &cancel_token, cancel, false)
+                                .await;
+                        }
+                        StepEv::Joined(None) => break,
+                    }
+                }
+
+                if cancel.load(Ordering::Acquire) || *shutdown_rx.borrow() {
+                    return drain_split_downloads(&mut join_set, &cancel_token, cancel, false).await;
+                }
+
+                let cancel_tok = cancel_token.clone();
+                let task_shutdown_rx = self.cas_pool.subscribe_shutdown();
+                let dest_dir_c = dest_dir.to_path_buf();
+                let dl_c = dl.clone();
+                let cas_pool_c = Arc::clone(&self.cas_pool);
+                join_set.spawn(download_one_split_slice(
+                    dl_c,
+                    dest_dir_c,
+                    cas_pool_c,
+                    cancel_tok,
+                    task_shutdown_rx,
+                ));
+            }
+
+            while !join_set.is_empty() {
+                let ev = tokio::select! {
+                    biased;
+                    _ = wait_atomic_cancel(cancel) => StepEv::Cancel,
+                    _ = shutdown_rx.wait_for(|&v| v) => StepEv::Shutdown,
+                    res = join_set.join_next() => StepEv::Joined(res),
+                };
+                match ev {
+                    StepEv::Cancel | StepEv::Shutdown => {
+                        return drain_split_downloads(&mut join_set, &cancel_token, cancel, false)
+                            .await;
+                    }
+                    StepEv::Joined(Some(Ok(Ok((digest, path))))) => {
+                        out.insert(digest, path);
+                    }
+                    StepEv::Joined(Some(Ok(Err(task_cancelled)))) => {
+                        return drain_split_downloads(
+                            &mut join_set,
+                            &cancel_token,
+                            cancel,
+                            task_cancelled,
+                        )
+                        .await;
+                    }
+                    StepEv::Joined(Some(Err(_panic))) => {
+                        return drain_split_downloads(&mut join_set, &cancel_token, cancel, false)
+                            .await;
+                    }
+                    StepEv::Joined(None) => break,
+                }
+            }
+
+            if cancel.load(Ordering::Acquire) {
+                return Err(true);
+            }
+            Ok(out)
+        })
+    }
 }
 
 fn validate_dtlto_s3_upload_plan(plan: &DtltoS3UploadPlan) -> Result<reqwest::Url, String> {
@@ -10612,6 +11725,7 @@ async fn run_assigned_job(
                 && d.info.supported_targets.iter().any(|t| t == &req.target_triple)
         })
         .map(|d| d.clang_bin.clone());
+    let bg_uploads_for_dtlto = bg_uploads.clone();
     let proactive_rlib_ctx = if kvm_ctx.is_none()
         && matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. })
         && !sandbox_mgr.copy_mode
@@ -10624,12 +11738,27 @@ async fn run_assigned_job(
         && let Some(extract_embedded_llvmbc) =
             crate::action_key::args_rlib_extract_embedded_llvmbc(&req.normalized_args)
     {
+        let split_publisher = if let (Some(client), Some(sup)) =
+            (dtlto_client.as_ref(), bg_uploads.as_ref())
+        {
+            Some(Arc::new(SessionRlibSplitPublisher {
+                job_id: job_id.clone(),
+                dtlto_client: client.clone(),
+                cas_pool: Arc::clone(&cas_pool),
+                cas_tmp_dir: sandbox_mgr.cas.temp_dir(),
+                bg_uploads: Arc::clone(sup),
+                rt_handle: tokio::runtime::Handle::current(),
+            }) as Arc<dyn crate::worker::rlib_unpack::RlibSplitPublisher>)
+        } else {
+            None
+        };
         Some(ProactiveRlibUploadContext {
             extract_embedded_llvmbc,
             llvm_major: parsed_llvm_major,
             local_clang_bin: local_clang_bin_for_target.clone(),
             min_bytes: crate::worker::rlib_unpack::PROACTIVE_RLIB_PREWARM_MIN_BYTES,
             prewarmer: Arc::clone(&sandbox_mgr.rlib_prewarmer),
+            split_publisher,
         })
     } else {
         None
@@ -10943,7 +12072,25 @@ async fn run_assigned_job(
         && let Some(client) = dtlto_client
     {
         let local_clang_bin = local_clang_bin_for_target;
+        let client_for_split = client.clone();
         let bridge: Arc<dyn DtltoHostBridge> = make_grpc_dtlto_bridge(client);
+        let rlib_split_fetcher: Arc<dyn crate::worker::rlib_unpack::RlibSplitRemoteFetcher> =
+            Arc::new(SessionRlibSplitFetcher {
+                link_job_id: job_id.clone(),
+                dtlto_client: client_for_split.clone(),
+                cas_pool: Arc::clone(&cas_pool),
+                rt_handle: tokio::runtime::Handle::current(),
+            });
+        let rlib_split_publisher = bg_uploads_for_dtlto.map(|sup| {
+            Arc::new(SessionRlibSplitPublisher {
+                job_id: job_id.clone(),
+                dtlto_client: client_for_split,
+                cas_pool: Arc::clone(&cas_pool),
+                cas_tmp_dir: sandbox_mgr.cas.temp_dir(),
+                bg_uploads: sup,
+                rt_handle: tokio::runtime::Handle::current(),
+            }) as Arc<dyn crate::worker::rlib_unpack::RlibSplitPublisher>
+        });
         (
             false,
             None,
@@ -10961,6 +12108,8 @@ async fn run_assigned_job(
                 cas: Some(Arc::clone(&sandbox_mgr.cas)),
                 mold_bin: discover_system_mold_bin(),
                 input_rlib_digests: Arc::new(linux_ns_input_rlib_digests),
+                rlib_split_fetcher: Some(rlib_split_fetcher),
+                rlib_split_publisher,
             }),
         )
     } else {
@@ -11234,7 +12383,7 @@ async fn run_assigned_job(
                                         max_rlib_extract_bytes:
                                             crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
                                         split_tools: split_tools.clone(),
-                                        split_publisher: None,
+                                        split_publisher: pctx.split_publisher.clone(),
                                         _cas_pin: pin,
                                     },
                                 );
@@ -24328,6 +25477,7 @@ mod tests {
                 local_clang_bin: None,
                 min_bytes: 16,
                 prewarmer: Arc::clone(&prewarmer),
+                split_publisher: None,
             }),
             produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
         };
@@ -24602,5 +25752,39 @@ mod tests {
 
         servers.http_task.abort();
         servers.grpc_task.abort();
+    }
+
+    #[tokio::test]
+    async fn bg_upload_supervisor_spawn_task_on_after_shutdown_drops_future_without_spawning() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = BackgroundUploadSupervisor::new(dir.path().join("staging"));
+        supervisor.shutdown().await;
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let executed = Arc::new(AtomicBool::new(false));
+        let drop_guard = DropFlag(Arc::clone(&dropped));
+        let executed_c = Arc::clone(&executed);
+        let spawned = supervisor.spawn_task_on(&tokio::runtime::Handle::current(), async move {
+            let _g = drop_guard;
+            executed_c.store(true, Ordering::SeqCst);
+        });
+
+        assert!(!spawned, "spawn_task_on must return false after shutdown");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "future and captured guard must be dropped immediately when rejected"
+        );
+        tokio::task::yield_now().await;
+        assert!(
+            !executed.load(Ordering::SeqCst),
+            "rejected future must not execute"
+        );
     }
 }

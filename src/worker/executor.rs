@@ -425,6 +425,8 @@ pub struct DtltoLinkLeaderConfig {
     pub cas: Option<Arc<crate::cas::CasStore>>,
     pub mold_bin: Option<PathBuf>,
     pub input_rlib_digests: Arc<HashMap<String, String>>,
+    pub rlib_split_fetcher: Option<Arc<dyn crate::worker::rlib_unpack::RlibSplitRemoteFetcher>>,
+    pub rlib_split_publisher: Option<Arc<dyn crate::worker::rlib_unpack::RlibSplitPublisher>>,
 }
 
 pub struct ExecutionContext {
@@ -1779,6 +1781,8 @@ struct DtltoHostStageContext {
     lld_bin: PathBuf,
     prelink_cache: Option<Arc<crate::worker::thinlto_prelink_cache::ThinLtoPrelinkCache>>,
     cas: Option<Arc<crate::cas::CasStore>>,
+    rlib_split_fetcher: Option<Arc<dyn crate::worker::rlib_unpack::RlibSplitRemoteFetcher>>,
+    rlib_split_publisher: Option<Arc<dyn crate::worker::rlib_unpack::RlibSplitPublisher>>,
 }
 
 #[derive(Default)]
@@ -2500,7 +2504,7 @@ async fn handle_dtlto_ipc_connection(
             let job_id_c = job_id.clone();
             let stage_handle = tokio::task::spawn_blocking(move || {
                 let _done_guard = DoneOnDrop(Some(done_tx));
-                let mut staged = crate::worker::rlib_unpack::stage_dtlto_inputs_with_cache(
+                let mut staged = crate::worker::rlib_unpack::stage_dtlto_inputs_with_cache_and_remote(
                     &lld_args,
                     &cwd,
                     &dtlto_dir_c,
@@ -2512,6 +2516,8 @@ async fn handle_dtlto_ipc_connection(
                     &ctx.cache,
                     &cancel_c,
                     ctx.split_tools.as_ref(),
+                    ctx.rlib_split_fetcher.as_ref(),
+                    ctx.rlib_split_publisher.as_ref(),
                 )?;
                 let mut prelink_cache_hit = false;
                 if staged.outcome.staged_bitcode_count > 0
@@ -5758,6 +5764,8 @@ impl Executor for LocalProcessExecutor {
                                 .unwrap_or_default(),
                             prelink_cache: dtlto_cfg.prelink_cache.clone(),
                             cas: dtlto_cfg.cas.clone(),
+                            rlib_split_fetcher: dtlto_cfg.rlib_split_fetcher.clone(),
+                            rlib_split_publisher: dtlto_cfg.rlib_split_publisher.clone(),
                         });
                     }
                 }
@@ -15938,6 +15946,8 @@ done
             mold_bin: None,
             rlib_unpack_cache: None,
             input_rlib_digests: Arc::new(HashMap::new()),
+            rlib_split_fetcher: None,
+            rlib_split_publisher: None,
         };
         let srv_fut = handle_dtlto_ipc_connection(
             server_stream,
@@ -16072,6 +16082,8 @@ with open(out_dir + "/output.o", "wb") as f:
             mold_bin: None,
             rlib_unpack_cache: None,
             input_rlib_digests: Arc::new(HashMap::new()),
+            rlib_split_fetcher: None,
+            rlib_split_publisher: None,
         };
         let srv_fut2 = handle_dtlto_ipc_connection(
             server_stream2,
@@ -16700,6 +16712,8 @@ with open(out_dir + "/output.o", "wb") as f:
             mold_bin: None,
             rlib_unpack_cache: None,
             input_rlib_digests: Arc::new(HashMap::new()),
+            rlib_split_fetcher: None,
+            rlib_split_publisher: None,
         };
         let srv_fut = handle_dtlto_ipc_connection(
             server_stream,
@@ -16891,6 +16905,8 @@ with open(out_dir + "/output.o", "wb") as f:
             mold_bin: None,
             rlib_unpack_cache: None,
             input_rlib_digests: Arc::new(HashMap::new()),
+            rlib_split_fetcher: None,
+            rlib_split_publisher: None,
         };
         let srv_fut = handle_dtlto_ipc_connection(
             server_stream,
@@ -17131,6 +17147,8 @@ with open(out_dir + "/output.o", "wb") as f:
             mold_bin: None,
             rlib_unpack_cache: None,
             input_rlib_digests: Arc::new(HashMap::new()),
+            rlib_split_fetcher: None,
+            rlib_split_publisher: None,
         };
         let srv_fut = handle_dtlto_ipc_connection(
             server_stream,
@@ -17327,6 +17345,8 @@ with open(out_dir + "/output.o", "wb") as f:
             mold_bin: None,
             rlib_unpack_cache: None,
             input_rlib_digests: Arc::new(HashMap::new()),
+            rlib_split_fetcher: None,
+            rlib_split_publisher: None,
         };
         let srv_fut = handle_dtlto_ipc_connection(
             server_stream,
@@ -17491,6 +17511,8 @@ with open(out_dir + "/output.o", "wb") as f:
             mold_bin: None,
                     rlib_unpack_cache: Some(Arc::clone(&cache_c)),
                     input_rlib_digests: Arc::clone(&digests_c),
+                    rlib_split_fetcher: None,
+                    rlib_split_publisher: None,
                 };
                 let host_ctx = Some(DtltoHostStageContext {
                     roots: crate::worker::rlib_unpack::HostStagePathRoots {
@@ -17507,6 +17529,8 @@ with open(out_dir + "/output.o", "wb") as f:
                     lld_bin: PathBuf::new(),
                     prelink_cache: None,
                     cas: None,
+                    rlib_split_fetcher: None,
+                    rlib_split_publisher: None,
                 });
                 let srv_fut = handle_dtlto_ipc_connection(
                     server_stream,
@@ -17739,6 +17763,8 @@ with open(out_dir + "/output.o", "wb") as f:
             mold_bin: None,
             rlib_unpack_cache: Some(Arc::clone(&cache)),
             input_rlib_digests: Arc::new(HashMap::new()),
+            rlib_split_fetcher: None,
+            rlib_split_publisher: None,
         };
         let host_ctx = Some(DtltoHostStageContext {
             roots: crate::worker::rlib_unpack::HostStagePathRoots {
@@ -17755,6 +17781,8 @@ with open(out_dir + "/output.o", "wb") as f:
             lld_bin: PathBuf::new(),
             prelink_cache: None,
             cas: None,
+            rlib_split_fetcher: None,
+            rlib_split_publisher: None,
         });
         let srv_fut = handle_dtlto_ipc_connection(
             server_stream,
