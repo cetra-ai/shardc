@@ -29,7 +29,8 @@ use crate::client::build_script_cache::MAX_BUILD_SCRIPT_VARIANT_COMPRESSED_BYTES
 use crate::client::cache::{
     BinaryBaseLogicalKey, BinaryBaseStatCache, BinaryBaseStatEntry, BinaryFileIdentity,
     CRATE_TIME_MIN_SAMPLE_MS, CachedToolchainProbe, CrateTimeStore, DepFileInfo, FileHashCache,
-    LearnedEnvStore, NativeTargetCpuResolution, ProbeCache, prune_expired_dag_files,
+    LearnedEnvStore, NativeTargetCpuResolution, OUTPUT_STAT_CACHE_FILE_NAME, OutputStatCache,
+    ProbeCache, prune_expired_dag_files,
 };
 use crate::client::classify::lexical_normalize;
 use crate::client::collect::TreeBundleSpec;
@@ -683,6 +684,10 @@ pub enum DaemonRequest {
         build_id: Option<String>,
         #[serde(default)]
         binary_delta_candidate: Option<BinaryDeltaCandidate>,
+        #[serde(default)]
+        emit_root: Option<PathBuf>,
+        #[serde(default)]
+        emit_renames: Vec<(String, String)>,
     },
     ExecuteShards {
         coordinator_url: String,
@@ -738,6 +743,9 @@ pub enum DaemonRequest {
     },
     RecordBinaryBase {
         entry: BinaryBaseStatEntry,
+    },
+    RecordOutputStats {
+        entries: Vec<(PathBuf, BinaryFileIdentity, String)>,
     },
     GetLearnedEnv {
         key: String,
@@ -1060,6 +1068,8 @@ pub enum RemoteDaemonOutcomeWire {
         cas_retained: bool,
         #[serde(default)]
         stats: RemoteTraceStats,
+        #[serde(default)]
+        disk_skipped_rel_paths: HashSet<String>,
     },
     Fallback {
         reason: String,
@@ -1148,6 +1158,7 @@ pub enum DaemonResponse {
     },
     CrateTimeRecorded,
     BinaryBaseRecorded,
+    OutputStatsRecorded,
     LearnedEnv {
         keys: Vec<String>,
     },
@@ -1503,6 +1514,7 @@ pub enum RemoteDaemonOutcome {
         was_sharded: bool,
         cas_retained: bool,
         stats: RemoteTraceStats,
+        disk_skipped_rel_paths: HashSet<String>,
     },
     Fallback {
         reason: String,
@@ -4152,6 +4164,7 @@ struct DaemonState {
     cluster_status_in_flight: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
     crate_times: Arc<CrateTimeStore>,
     binary_base_cache: Arc<BinaryBaseStatCache>,
+    output_stat_cache: Arc<OutputStatCache>,
     learned_env: Arc<LearnedEnvStore>,
     in_flight_uploads: InFlightUploadMap,
     upload_scheduler: Arc<UploadScheduler>,
@@ -5947,7 +5960,7 @@ async fn run_single_verify_pass(
                 coordinator_url,
                 &tenant_scope,
                 workspace_key,
-                crate::proto::MAX_VERIFY_AND_PIN_DIGESTS,
+                crate::proto::MAX_VERIFY_AND_PIN_DIGESTS * 8,
             ) {
                 Ok(d) => d,
                 Err(err) => {
@@ -5979,116 +5992,189 @@ async fn run_single_verify_pass(
             }
         };
 
-        let mut exec_client = ExecutionServiceClient::new(channel)
-            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
-        let rpc_started = Instant::now();
-        let rpc_res = tokio::time::timeout(
-            VERIFY_AND_PIN_RPC_TIMEOUT,
-            exec_client.verify_and_pin_outputs(crate::proto::VerifyAndPinOutputsRequest {
-                session_id: session_id.clone(),
-                known_cache_epoch,
-                digests: digests.clone(),
-            }),
-        )
-        .await;
-
-        let resp = match rpc_res {
-            Ok(Ok(r)) => r.into_inner(),
-            Ok(Err(status)) if status.code() == Code::Unimplemented => {
-                state.mark_verify_and_pin_unsupported(coordinator_url, channel_gen);
-                state.invalidate_local_ac_verify(coordinator_url);
-                break;
-            }
-            Ok(Err(status)) if is_transport_status(&status) && attempt == 0 => {
-                state.evict_channel(coordinator_url, channel_gen).await;
-                continue;
-            }
-            Ok(Err(status)) => {
-                tracing::debug!(
-                    %coordinator_url,
-                    %status,
-                    "VerifyAndPinOutputs failed; disabling local AC for current build"
-                );
-                {
-                    let mut leases = state.session_leases.lock().await;
-                    if leases
-                        .get(coordinator_url)
-                        .is_some_and(|entry| entry.channel_gen == channel_gen)
-                    {
-                        leases.remove(coordinator_url);
-                    }
-                    state.invalidate_local_ac_verify(coordinator_url);
-                }
-                break;
-            }
-            Err(_) => {
-                tracing::debug!(
-                    %coordinator_url,
-                    "VerifyAndPinOutputs timed out; disabling local AC for current build"
-                );
-                {
-                    let mut leases = state.session_leases.lock().await;
-                    if leases
-                        .get(coordinator_url)
-                        .is_some_and(|entry| entry.channel_gen == channel_gen)
-                    {
-                        leases.remove(coordinator_url);
-                    }
-                    state.invalidate_local_ac_verify(coordinator_url);
-                }
-                break;
-            }
+        let chunks: Vec<&[String]> = if digests.is_empty() {
+            vec![&[]]
+        } else {
+            digests
+                .chunks(crate::proto::MAX_VERIFY_AND_PIN_DIGESTS)
+                .collect()
         };
 
-        if !state.is_channel_current(coordinator_url, channel_gen).await {
-            if attempt == 0 {
-                continue;
-            }
-            state.invalidate_local_ac_verify(coordinator_url);
-            break;
-        }
+        let mut all_missing: Vec<String> = Vec::new();
+        let mut all_unpinned: Vec<String> = Vec::new();
+        let mut all_newly_pinned: HashSet<String> = HashSet::new();
+        let mut any_lease_created = false;
+        let mut latest_cache_epoch = String::new();
+        let mut latest_max_cached_binary_bytes: u64 = 0;
+        let mut retry_attempt = false;
+        let mut aborted = false;
 
-        state.record_coordinator_rtt(
-            coordinator_url,
-            rpc_started.elapsed().as_secs_f64() * 1000.0,
-        );
-
-        if resp.cache_epoch.is_empty() {
-            state.invalidate_local_ac_verify(coordinator_url);
-            break;
-        }
-
-        {
-            let mut leases = state.session_leases.lock().await;
-            leases.insert(
-                coordinator_url.to_string(),
-                CoordinatorSessionLease {
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
+            let mut exec_client = ExecutionServiceClient::new(channel.clone())
+                .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+            let rpc_started = Instant::now();
+            let rpc_res = tokio::time::timeout(
+                VERIFY_AND_PIN_RPC_TIMEOUT,
+                exec_client.verify_and_pin_outputs(crate::proto::VerifyAndPinOutputsRequest {
                     session_id: session_id.clone(),
-                    channel_gen,
-                    ttl_secs: resp.ttl_secs.max(1),
-                    last_renewed: rpc_started,
-                },
-            );
-        }
+                    known_cache_epoch: known_cache_epoch.clone(),
+                    digests: chunk.to_vec(),
+                }),
+            )
+            .await;
 
-        if resp.epoch_mismatch {
-            if let Err(err) = local_ac.purge_scope_and_set_meta(
+            let resp = match rpc_res {
+                Ok(Ok(r)) => r.into_inner(),
+                Ok(Err(status)) if status.code() == Code::Unimplemented => {
+                    state.mark_verify_and_pin_unsupported(coordinator_url, channel_gen);
+                    state.invalidate_local_ac_verify(coordinator_url);
+                    aborted = true;
+                    break;
+                }
+                Ok(Err(status))
+                    if is_transport_status(&status) && chunk_idx == 0 && attempt == 0 =>
+                {
+                    state.evict_channel(coordinator_url, channel_gen).await;
+                    retry_attempt = true;
+                    break;
+                }
+                Ok(Err(status)) => {
+                    tracing::debug!(
+                        %coordinator_url,
+                        %status,
+                        chunk_idx,
+                        "VerifyAndPinOutputs failed; disabling local AC for current build"
+                    );
+                    {
+                        let mut leases = state.session_leases.lock().await;
+                        if leases
+                            .get(coordinator_url)
+                            .is_some_and(|entry| entry.channel_gen == channel_gen)
+                        {
+                            leases.remove(coordinator_url);
+                        }
+                        state.invalidate_local_ac_verify(coordinator_url);
+                    }
+                    aborted = true;
+                    break;
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        %coordinator_url,
+                        chunk_idx,
+                        "VerifyAndPinOutputs timed out; disabling local AC for current build"
+                    );
+                    {
+                        let mut leases = state.session_leases.lock().await;
+                        if leases
+                            .get(coordinator_url)
+                            .is_some_and(|entry| entry.channel_gen == channel_gen)
+                        {
+                            leases.remove(coordinator_url);
+                        }
+                        state.invalidate_local_ac_verify(coordinator_url);
+                    }
+                    aborted = true;
+                    break;
+                }
+            };
+
+            if !state.is_channel_current(coordinator_url, channel_gen).await {
+                if chunk_idx == 0 && attempt == 0 {
+                    retry_attempt = true;
+                    break;
+                }
+                {
+                    let mut leases = state.session_leases.lock().await;
+                    if leases
+                        .get(coordinator_url)
+                        .is_some_and(|entry| entry.channel_gen == channel_gen)
+                    {
+                        leases.remove(coordinator_url);
+                    }
+                    state.invalidate_local_ac_verify(coordinator_url);
+                }
+                aborted = true;
+                break;
+            }
+
+            state.record_coordinator_rtt(
                 coordinator_url,
-                &tenant_scope,
-                &resp.cache_epoch,
-                resp.max_cached_binary_bytes,
-            ) {
-                tracing::warn!(
-                    coordinator_url = %coordinator_url,
-                    tenant_scope = %tenant_scope,
-                    cache_epoch = %resp.cache_epoch,
-                    error = %err,
-                    "failed to purge local action cache after epoch mismatch"
+                rpc_started.elapsed().as_secs_f64() * 1000.0,
+            );
+
+            if resp.cache_epoch.is_empty() {
+                let mut leases = state.session_leases.lock().await;
+                if leases
+                    .get(coordinator_url)
+                    .is_some_and(|entry| entry.channel_gen == channel_gen)
+                {
+                    leases.remove(coordinator_url);
+                }
+                state.invalidate_local_ac_verify(coordinator_url);
+                aborted = true;
+                break;
+            }
+
+            {
+                let mut leases = state.session_leases.lock().await;
+                leases.insert(
+                    coordinator_url.to_string(),
+                    CoordinatorSessionLease {
+                        session_id: session_id.clone(),
+                        channel_gen,
+                        ttl_secs: resp.ttl_secs.max(1),
+                        last_renewed: rpc_started,
+                    },
                 );
             }
-            state.clear_remote_digests(coordinator_url);
-            state.invalidate_local_ac_verify(coordinator_url);
+
+            if resp.epoch_mismatch {
+                if let Err(err) = local_ac.purge_scope_and_set_meta(
+                    coordinator_url,
+                    &tenant_scope,
+                    &resp.cache_epoch,
+                    resp.max_cached_binary_bytes,
+                ) {
+                    tracing::warn!(
+                        coordinator_url = %coordinator_url,
+                        tenant_scope = %tenant_scope,
+                        cache_epoch = %resp.cache_epoch,
+                        error = %err,
+                        "failed to purge local action cache after epoch mismatch"
+                    );
+                }
+                state.clear_remote_digests(coordinator_url);
+                state.invalidate_local_ac_verify(coordinator_url);
+                aborted = true;
+                break;
+            }
+
+            latest_cache_epoch = resp.cache_epoch;
+            latest_max_cached_binary_bytes = resp.max_cached_binary_bytes;
+
+            let missing_set: HashSet<&str> =
+                resp.missing_digests.iter().map(String::as_str).collect();
+            let unpinned_set: HashSet<&str> =
+                resp.unpinned_digests.iter().map(String::as_str).collect();
+            if resp.lease_created {
+                any_lease_created = true;
+                all_newly_pinned.clear();
+            }
+            for d in *chunk {
+                if !missing_set.contains(d.as_str()) && !unpinned_set.contains(d.as_str()) {
+                    all_newly_pinned.insert(d.clone());
+                }
+            }
+            all_missing.extend(resp.missing_digests);
+            all_unpinned.extend(resp.unpinned_digests);
+        }
+
+        if retry_attempt {
+            continue;
+        }
+        if aborted {
             break;
         }
 
@@ -6096,8 +6182,8 @@ async fn run_single_verify_pass(
             .set_scope_meta(
                 coordinator_url,
                 &tenant_scope,
-                &resp.cache_epoch,
-                resp.max_cached_binary_bytes,
+                &latest_cache_epoch,
+                latest_max_cached_binary_bytes,
             )
             .is_err()
         {
@@ -6105,17 +6191,9 @@ async fn run_single_verify_pass(
             break;
         }
 
-        if !resp.missing_digests.is_empty() {
-            state.invalidate_stale_digests(coordinator_url, &resp.missing_digests);
+        if !all_missing.is_empty() {
+            state.invalidate_stale_digests(coordinator_url, &all_missing);
         }
-
-        let missing_set: HashSet<&str> = resp.missing_digests.iter().map(String::as_str).collect();
-        let unpinned_set: HashSet<&str> =
-            resp.unpinned_digests.iter().map(String::as_str).collect();
-        let newly_pinned: HashSet<String> = digests
-            .into_iter()
-            .filter(|d| !missing_set.contains(d.as_str()) && !unpinned_set.contains(d.as_str()))
-            .collect();
 
         {
             let mut guard = state
@@ -6123,23 +6201,23 @@ async fn run_single_verify_pass(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             let st = guard.entry(coordinator_url.to_string()).or_default();
-            if resp.lease_created
+            if any_lease_created
                 || st.verified_session_id != session_id
                 || st.verified_channel_gen != channel_gen
             {
-                st.session_pinned_digests = newly_pinned;
+                st.session_pinned_digests = all_newly_pinned;
             } else {
-                for d in &resp.missing_digests {
+                for d in &all_missing {
                     st.session_pinned_digests.remove(d);
                 }
-                for d in &resp.unpinned_digests {
+                for d in &all_unpinned {
                     st.session_pinned_digests.remove(d);
                 }
-                st.session_pinned_digests.extend(newly_pinned);
+                st.session_pinned_digests.extend(all_newly_pinned);
             }
             st.verified_channel_gen = channel_gen;
             st.verified_session_id = session_id;
-            st.verified_cache_epoch = resp.cache_epoch;
+            st.verified_cache_epoch = latest_cache_epoch;
             st.verified = st.verify_generation == pass_gen;
         }
         break;
@@ -6425,6 +6503,12 @@ pub async fn run_daemon_with_shutdown(
         cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
         crate_times: CrateTimeStore::open(config.client_crate_times_path()),
         binary_base_cache: BinaryBaseStatCache::open(config.client_binary_base_stat_path()),
+        output_stat_cache: OutputStatCache::open(
+            config
+                .resolved_data_dir()
+                .join("client")
+                .join(OUTPUT_STAT_CACHE_FILE_NAME),
+        ),
         learned_env: LearnedEnvStore::open(config.client_learned_env_path()),
         in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
         upload_scheduler: UploadScheduler::new(
@@ -6567,10 +6651,12 @@ pub async fn run_daemon_with_shutdown(
                 let ct = Arc::clone(&state.crate_times);
                 let le = Arc::clone(&state.learned_env);
                 let bb = Arc::clone(&state.binary_base_cache);
+                let osc = Arc::clone(&state.output_stat_cache);
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = ct.flush_if_dirty();
                     let _ = le.flush_if_dirty();
                     let _ = bb.flush_if_dirty();
+                    let _ = osc.flush_if_dirty();
                 })
                 .await;
             }
@@ -6616,10 +6702,12 @@ pub async fn run_daemon_with_shutdown(
     let ct = Arc::clone(&state.crate_times);
     let le = Arc::clone(&state.learned_env);
     let bb = Arc::clone(&state.binary_base_cache);
+    let osc = Arc::clone(&state.output_stat_cache);
     let _ = tokio::task::spawn_blocking(move || {
         let _ = ct.flush_if_dirty();
         let _ = le.flush_if_dirty();
         let _ = bb.flush_if_dirty();
+        let _ = osc.flush_if_dirty();
     })
     .await;
 
@@ -6877,6 +6965,8 @@ async fn handle_connection_with_guard(
             local_ac_enabled,
             build_id,
             binary_delta_candidate,
+            emit_root,
+            emit_renames,
         } => {
             let mut exec_req = match ExecuteRequest::decode(request.prost_bytes.as_slice()) {
                 Ok(r) => r,
@@ -6970,6 +7060,8 @@ async fn handle_connection_with_guard(
                 local_ac_enabled,
                 build_id.as_deref(),
                 binary_delta_candidate.as_ref(),
+                emit_root.as_deref(),
+                &emit_renames,
             );
             tokio::pin!(pipeline_fut);
 
@@ -7061,6 +7153,7 @@ async fn handle_connection_with_guard(
                     cas_retained,
                     executed_speed_score,
                     stats,
+                    disk_skipped_rel_paths,
                 } => {
                     if !from_action_cache
                         && !was_sharded
@@ -7090,6 +7183,7 @@ async fn handle_connection_with_guard(
                             was_sharded,
                             cas_retained,
                             stats,
+                            disk_skipped_rel_paths,
                         },
                     };
                     write_json_frame(&mut write_half, &resp).await?;
@@ -7590,6 +7684,11 @@ async fn handle_connection_with_guard(
         DaemonRequest::RecordBinaryBase { entry } => {
             state.binary_base_cache.record(entry);
             write_json_frame(&mut write_half, &DaemonResponse::BinaryBaseRecorded).await?;
+        }
+
+        DaemonRequest::RecordOutputStats { entries } => {
+            state.output_stat_cache.record_batch(&entries);
+            write_json_frame(&mut write_half, &DaemonResponse::OutputStatsRecorded).await?;
         }
 
         DaemonRequest::GetLearnedEnv { key } => {
@@ -9039,10 +9138,12 @@ async fn handle_connection_with_guard(
             let ct = Arc::clone(&state.crate_times);
             let le = Arc::clone(&state.learned_env);
             let bb = Arc::clone(&state.binary_base_cache);
+            let osc = Arc::clone(&state.output_stat_cache);
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = ct.flush_if_dirty();
                 let _ = le.flush_if_dirty();
                 let _ = bb.flush_if_dirty();
+                let _ = osc.flush_if_dirty();
             })
             .await;
             let _ = write_json_frame(&mut write_half, &DaemonResponse::ShutdownAck).await;
@@ -11235,6 +11336,7 @@ enum RemotePipelineOutcome {
         cas_retained: bool,
         executed_speed_score: f64,
         stats: RemoteTraceStats,
+        disk_skipped_rel_paths: HashSet<String>,
     },
     Fallback {
         reason: String,
@@ -11549,6 +11651,7 @@ pub fn linked_glibc_compatible_for_request(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn download_outputs_with_transport_retry(
     state: &DaemonState,
@@ -11749,6 +11852,68 @@ async fn maybe_store_local_ac_entry(
     );
 }
 
+fn compute_disk_skipped_dwo_outputs(
+    output_stat_cache: &OutputStatCache,
+    emit_root: &Path,
+    emit_renames: &[(String, String)],
+    result: &ActionResult,
+    omit_stub_eligible: bool,
+    omit_exec_stubs: bool,
+) -> (HashSet<String>, HashSet<String>) {
+    if !emit_root.is_absolute() {
+        return (HashSet::new(), HashSet::new());
+    }
+    let mut total_non_omitted_uses: HashMap<&str, usize> = HashMap::new();
+    for output in &result.outputs {
+        if !should_omit_action_output(output, omit_stub_eligible, omit_exec_stubs) {
+            *total_non_omitted_uses
+                .entry(output.digest.as_str())
+                .or_insert(0) += 1;
+        }
+    }
+
+    let mut disk_skipped_rel_paths: HashSet<String> = HashSet::new();
+    let mut disk_verified_uses: HashMap<&str, usize> = HashMap::new();
+    for output in &result.outputs {
+        if should_omit_action_output(output, omit_stub_eligible, omit_exec_stubs)
+            || !crate::stub::is_dwo_output(&output.rel_path)
+        {
+            continue;
+        }
+        let Ok(validated_rel) = crate::client::wrap_common::validate_output_rel_path(&output.rel_path)
+        else {
+            continue;
+        };
+        let remapped_rel = if let Some(name) = validated_rel.to_str()
+            && let Some((_, to_rel)) = emit_renames.iter().find(|(from_rel, _)| from_rel == name)
+        {
+            let Ok(validated_to) = crate::client::wrap_common::validate_output_rel_path(to_rel)
+            else {
+                continue;
+            };
+            validated_to
+        } else {
+            validated_rel
+        };
+        let dest = emit_root.join(&remapped_rel);
+        if let Ok(Some(id)) = BinaryFileIdentity::from_path_no_follow(&dest)
+            && id.size_bytes == output.size_bytes
+            && output_stat_cache.verify_digest(&dest, &id, &output.digest)
+            && disk_skipped_rel_paths.insert(output.rel_path.clone())
+        {
+            *disk_verified_uses.entry(output.digest.as_str()).or_insert(0) += 1;
+        }
+    }
+
+    let mut extra_skip_digests: HashSet<String> = HashSet::new();
+    for (digest, verified_count) in disk_verified_uses {
+        if verified_count > 0 && total_non_omitted_uses.get(digest).copied() == Some(verified_count) {
+            extra_skip_digests.insert(digest.to_string());
+        }
+    }
+    (disk_skipped_rel_paths, extra_skip_digests)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_complete_from_ac_hit(
     state: &DaemonState,
@@ -11762,6 +11927,8 @@ async fn try_complete_from_ac_hit(
     stats: &mut RemoteTraceStats,
     matched_action_key: Option<&str>,
     local_ac_ctx: Option<&LocalAcWriteContext<'_>>,
+    emit_root: Option<&Path>,
+    emit_renames: &[(String, String)],
 ) -> Option<RemotePipelineOutcome> {
     let preloaded = match verify_inline_blobs(inline_blobs) {
         Ok(map) => map,
@@ -11780,8 +11947,19 @@ async fn try_complete_from_ac_hit(
     let is_linked_binary = crate::action_key::request_is_linked_binary(req);
     let omit_stub_eligible = req.omit_output_blobs && !is_linked_binary;
     let omit_exec_stubs = req.omit_output_blobs && cas_retained && is_linked_binary;
+    let (disk_skipped_rel_paths, extra_skip_digests) = match emit_root {
+        Some(root) => compute_disk_skipped_dwo_outputs(
+            &state.output_stat_cache,
+            root,
+            emit_renames,
+            &result,
+            omit_stub_eligible,
+            omit_exec_stubs,
+        ),
+        None => (HashSet::new(), HashSet::new()),
+    };
     let dl_started = Instant::now();
-    let dl_res = download_outputs_with_transport_retry(
+    let dl_res = download_outputs_with_transport_retry_with_skip(
         state,
         coordinator_url,
         cas_pool,
@@ -11792,6 +11970,7 @@ async fn try_complete_from_ac_hit(
         staging_target,
         None,
         CAS_TRANSPORT_RETRY_ATTEMPTS,
+        &extra_skip_digests,
     )
     .await;
     stats.download_ms = stats
@@ -11834,6 +12013,7 @@ async fn try_complete_from_ac_hit(
                 cas_retained,
                 executed_speed_score: 0.0,
                 stats: stats.clone(),
+                disk_skipped_rel_paths,
             })
         }
         Err(OutputDownloadError::NotFound(digest)) => {
@@ -12711,6 +12891,8 @@ async fn execute_remote_pipeline_with_options(
         local_ac_enabled,
         build_id,
         None,
+        None,
+        &[],
     )
     .await
 }
@@ -12731,6 +12913,8 @@ async fn execute_remote_pipeline_with_delta(
     local_ac_enabled: bool,
     build_id: Option<&str>,
     binary_delta_candidate: Option<&BinaryDeltaCandidate>,
+    emit_root: Option<&Path>,
+    emit_renames: &[(String, String)],
 ) -> RemotePipelineOutcome {
     let mut stats = RemoteTraceStats::default();
     let has_tree_bundles = request_has_tree_bundles(&req);
@@ -12812,8 +12996,20 @@ async fn execute_remote_pipeline_with_delta(
                 let cas_retained = !entry.matched_action_key.is_empty();
                 let omit_stub_eligible = req.omit_output_blobs && !is_linked_binary;
                 let omit_exec_stubs = req.omit_output_blobs && cas_retained && is_linked_binary;
+                let (disk_skipped_rel_paths, extra_skip_digests) = match emit_root {
+                    Some(root) => compute_disk_skipped_dwo_outputs(
+                        &state.output_stat_cache,
+                        root,
+                        emit_renames,
+                        &entry.result,
+                        omit_stub_eligible,
+                        omit_exec_stubs,
+                    ),
+                    None => (HashSet::new(), HashSet::new()),
+                };
                 let needs_cas_download = entry.result.outputs.iter().any(|o| {
                     !should_omit_action_output(o, omit_stub_eligible, omit_exec_stubs)
+                        && !extra_skip_digests.contains(&o.digest)
                         && !entry.cached_blobs.contains_key(&o.digest)
                 });
 
@@ -12828,6 +13024,9 @@ async fn execute_remote_pipeline_with_delta(
                                 thin_target_bytes_avoided =
                                     thin_target_bytes_avoided.saturating_add(out.size_bytes);
                             }
+                            continue;
+                        }
+                        if disk_skipped_rel_paths.contains(&out.rel_path) {
                             continue;
                         }
                         if let Some(bytes) = entry.cached_blobs.get(&out.digest) {
@@ -12871,7 +13070,7 @@ async fn execute_remote_pipeline_with_delta(
                         }
                     };
                     let dl_started = Instant::now();
-                    let dl_res = download_outputs_with_transport_retry(
+                    let dl_res = download_outputs_with_transport_retry_with_skip(
                         state,
                         coordinator_url,
                         &mut cas_pool,
@@ -12882,6 +13081,7 @@ async fn execute_remote_pipeline_with_delta(
                         staging_target,
                         None,
                         DOWNLOAD_TRANSPORT_RETRY_ATTEMPTS,
+                        &extra_skip_digests,
                     )
                     .await;
                     stats.download_ms = stats
@@ -12964,6 +13164,7 @@ async fn execute_remote_pipeline_with_delta(
                         cas_retained,
                         executed_speed_score: 0.0,
                         stats,
+                        disk_skipped_rel_paths,
                     };
                 }
             }
@@ -13209,6 +13410,8 @@ async fn execute_remote_pipeline_with_delta(
                                     &mut stats,
                                     resp.matched_action_key.as_deref(),
                                     Some(&local_ac_ctx),
+                                    emit_root,
+                                    emit_renames,
                                 )
                                 .await
                             {
@@ -13289,6 +13492,8 @@ async fn execute_remote_pipeline_with_delta(
                                 &mut stats,
                                 resp.matched_action_key.as_deref(),
                                 Some(&local_ac_ctx),
+                                emit_root,
+                                emit_renames,
                             )
                             .await
                         {
@@ -13937,7 +14142,17 @@ async fn execute_remote_pipeline_with_delta(
                         let omit_exec_stubs =
                             req.omit_output_blobs && cas_retained && is_linked_binary;
                         let dl_started = Instant::now();
-                        let mut skip_digests: HashSet<String> = HashSet::new();
+                        let (disk_skipped_rel_paths, mut skip_digests) = match emit_root {
+                            Some(root) => compute_disk_skipped_dwo_outputs(
+                                &state.output_stat_cache,
+                                root,
+                                emit_renames,
+                                &result,
+                                omit_stub_eligible,
+                                omit_exec_stubs,
+                            ),
+                            None => (HashSet::new(), HashSet::new()),
+                        };
                         let mut pre_satisfied_delta: Option<(String, PathBuf, Option<PinGuard>)> =
                             None;
                         if let Some(mut bd) = ev.binary_delta
@@ -14162,6 +14377,7 @@ async fn execute_remote_pipeline_with_delta(
                                     cas_retained,
                                     executed_speed_score: ev.executed_speed_score,
                                     stats,
+                                    disk_skipped_rel_paths,
                                 };
                             }
                             Err(OutputDownloadError::NotFound(digest)) => {
@@ -14229,6 +14445,7 @@ async fn execute_remote_pipeline_with_delta(
                             cas_retained: false,
                             executed_speed_score: ev.executed_speed_score,
                             stats,
+                            disk_skipped_rel_paths: HashSet::new(),
                         };
                     }
                 }
@@ -15468,10 +15685,35 @@ fn should_omit_action_output(
 ) -> bool {
     (omit_stub_eligible && is_stub_eligible_output(&output.rel_path))
         || (omit_exec_stubs
-            && crate::stub::is_exec_stub_eligible_output(&output.rel_path, output.is_executable))
+            && (crate::stub::is_exec_stub_eligible_output(&output.rel_path, output.is_executable)
+                || crate::stub::is_dwo_output(&output.rel_path)))
 }
 
 async fn download_action_outputs(
+    cas_pool: &CasChannelPool,
+    result: &ActionResult,
+    preloaded: HashMap<String, Vec<u8>>,
+    omit_stub_eligible: bool,
+    omit_exec_stubs: bool,
+    direct_fetch: Option<(&DirectCasPool, DirectBlobHintMap)>,
+    preferred_zstd_level: u32,
+) -> Result<(HashMap<String, Vec<u8>>, u64), OutputDownloadError> {
+    let empty_skip = HashSet::new();
+    download_action_outputs_with_skip(
+        cas_pool,
+        result,
+        preloaded,
+        omit_stub_eligible,
+        omit_exec_stubs,
+        direct_fetch,
+        preferred_zstd_level,
+        &empty_skip,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_action_outputs_with_skip(
     cas_pool: &CasChannelPool,
     result: &ActionResult,
     mut preloaded: HashMap<String, Vec<u8>>,
@@ -15479,12 +15721,16 @@ async fn download_action_outputs(
     omit_exec_stubs: bool,
     direct_fetch: Option<(&DirectCasPool, DirectBlobHintMap)>,
     preferred_zstd_level: u32,
+    skip_digests: &HashSet<String>,
 ) -> Result<(HashMap<String, Vec<u8>>, u64), OutputDownloadError> {
     let mut expected_sizes: HashMap<String, u64> = HashMap::with_capacity(result.outputs.len());
     let mut unique_outputs: Vec<(String, u64)> = Vec::with_capacity(result.outputs.len());
     let mut skipped_digests: HashSet<&str> = HashSet::new();
     let mut thin_target_bytes_avoided: u64 = 0;
     for output in &result.outputs {
+        if skip_digests.contains(&output.digest) {
+            continue;
+        }
         if should_omit_action_output(output, omit_stub_eligible, omit_exec_stubs) {
             if skipped_digests.insert(output.digest.as_str()) {
                 thin_target_bytes_avoided =
@@ -16839,7 +17085,7 @@ async fn download_outputs_for_pipeline_with_skip(
         )
         .await
     } else {
-        let (output_blobs, thin_target_bytes_avoided) = download_action_outputs(
+        let (output_blobs, thin_target_bytes_avoided) = download_action_outputs_with_skip(
             cas_pool,
             result,
             preloaded,
@@ -16847,6 +17093,7 @@ async fn download_outputs_for_pipeline_with_skip(
             omit_exec_stubs,
             direct_fetch,
             preferred_zstd_level,
+            skip_digests,
         )
         .await?;
         let bytes_downloaded = output_blobs.values().map(|v| v.len() as u64).sum();
@@ -18522,6 +18769,39 @@ impl DaemonClient {
         output_staging_dir: Option<&Path>,
         binary_delta_candidate: Option<&BinaryDeltaCandidate>,
     ) -> anyhow::Result<RemoteDaemonOutcome> {
+        self.execute_remote_streaming_with_delta_and_emit(
+            coordinator_url,
+            req,
+            input_blob_paths,
+            tree_bundle_specs,
+            stub_input_paths,
+            colocated_worker,
+            crate_time_key,
+            on_event,
+            output_staging_dir,
+            binary_delta_candidate,
+            None,
+            &[],
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_remote_streaming_with_delta_and_emit(
+        &self,
+        coordinator_url: &str,
+        req: &ExecuteRequest,
+        input_blob_paths: &HashMap<String, PathBuf>,
+        tree_bundle_specs: &HashMap<String, TreeBundleSpec>,
+        stub_input_paths: &HashMap<String, PathBuf>,
+        colocated_worker: bool,
+        crate_time_key: Option<&str>,
+        on_event: Option<mpsc::Sender<ExecuteRemoteStreamEvent>>,
+        output_staging_dir: Option<&Path>,
+        binary_delta_candidate: Option<&BinaryDeltaCandidate>,
+        emit_root: Option<&Path>,
+        emit_renames: &[(String, String)],
+    ) -> anyhow::Result<RemoteDaemonOutcome> {
         let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -18547,6 +18827,8 @@ impl DaemonClient {
                 local_ac_enabled: self.local_ac_enabled,
                 build_id: self.build_id.clone(),
                 binary_delta_candidate: binary_delta_candidate.cloned(),
+                emit_root: emit_root.map(Path::to_path_buf),
+                emit_renames: emit_renames.to_vec(),
             },
         )
         .await?;
@@ -18629,6 +18911,7 @@ impl DaemonClient {
                         was_sharded,
                         cas_retained,
                         stats,
+                        disk_skipped_rel_paths,
                     } => {
                         let action_result = ActionResult::decode(result.prost_bytes.as_slice())
                             .context("failed to decode ActionResult from daemon")?;
@@ -18650,6 +18933,7 @@ impl DaemonClient {
                             was_sharded,
                             cas_retained,
                             stats,
+                            disk_skipped_rel_paths,
                         });
                     }
                     RemoteDaemonOutcomeWire::Fallback {
@@ -19313,6 +19597,35 @@ impl DaemonClient {
         .await?;
         match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
             DaemonResponse::BinaryBaseRecorded => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn record_output_stats(
+        &self,
+        entries: &[(PathBuf, BinaryFileIdentity, String)],
+    ) -> anyhow::Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut stream = IpcStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::RecordOutputStats {
+                entries: entries.to_vec(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::OutputStatsRecorded => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -21254,6 +21567,9 @@ esac
             binary_base_cache: BinaryBaseStatCache::open(
                 dir.path().join("binary_base_stat_v1.json"),
             ),
+            output_stat_cache: OutputStatCache::open(
+                dir.path().join(OUTPUT_STAT_CACHE_FILE_NAME),
+            ),
             learned_env: LearnedEnvStore::open(dir.path().join("learned_env.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_scheduler: UploadScheduler::new(
@@ -21394,6 +21710,9 @@ esac
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
             binary_base_cache: BinaryBaseStatCache::open(
                 dir.path().join("binary_base_stat_v1.json"),
+            ),
+            output_stat_cache: OutputStatCache::open(
+                dir.path().join(OUTPUT_STAT_CACHE_FILE_NAME),
             ),
             learned_env: LearnedEnvStore::open(dir.path().join("learned_env.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -21609,6 +21928,9 @@ esac
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
             binary_base_cache: BinaryBaseStatCache::open(
                 dir.path().join("binary_base_stat_v1.json"),
+            ),
+            output_stat_cache: OutputStatCache::open(
+                dir.path().join(OUTPUT_STAT_CACHE_FILE_NAME),
             ),
             learned_env: LearnedEnvStore::open(dir.path().join("learned_env.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -22778,6 +23100,7 @@ esac
             cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.join("crate_times.json")),
             binary_base_cache: BinaryBaseStatCache::open(dir.join("binary_base_stat_v1.json")),
+            output_stat_cache: OutputStatCache::open(dir.join(OUTPUT_STAT_CACHE_FILE_NAME)),
             learned_env: LearnedEnvStore::open(dir.join("learned_env.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_scheduler: UploadScheduler::new(
@@ -44088,6 +44411,334 @@ esac
     }
 
     #[tokio::test]
+    async fn verify_and_pin_outputs_chunks_past_4096_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = spawn_local_ac_mock_harness().await;
+        let state = make_daemon_state_for_test(dir.path());
+        let lac = state.local_ac.as_ref().unwrap();
+        let scope = state.transport.tenant_scope();
+        lac.set_scope_meta(&harness.coord_url, &scope, "ep-1", 64 * 1024 * 1024)
+            .unwrap();
+
+        let total = crate::proto::MAX_VERIFY_AND_PIN_DIGESTS + 5;
+        let mut digests: Vec<String> = Vec::with_capacity(total);
+        let mut outputs: Vec<OutputFile> = Vec::with_capacity(total);
+        for i in 0..total {
+            let d = blake3::hash(format!("chunk-blob-{i}").as_bytes())
+                .to_hex()
+                .to_string();
+            outputs.push(OutputFile {
+                rel_path: format!("deps/out_{i}.dwo"),
+                digest: d.clone(),
+                size_bytes: 32,
+                is_executable: false,
+            });
+            digests.push(d);
+        }
+        let big_res = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs,
+            linked_glibc: None,
+            orig_compile_ms: 5,
+            orig_worker_speed_score: 1.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        assert!(
+            lac.put_if_epoch_matches(
+                &harness.coord_url,
+                &scope,
+                "ws-1",
+                "ep-1",
+                "big-key",
+                &big_res,
+                &HashMap::new(),
+            )
+            .unwrap()
+        );
+        let recent = lac
+            .recent_remote_digests_for_workspace(
+                &harness.coord_url,
+                &scope,
+                "ws-1",
+                crate::proto::MAX_VERIFY_AND_PIN_DIGESTS * 8,
+            )
+            .unwrap();
+        assert_eq!(recent.len(), total);
+        let chunk0_first = recent[0].clone();
+        let chunk0_second = recent[1].clone();
+        let chunk1_first = recent[crate::proto::MAX_VERIFY_AND_PIN_DIGESTS].clone();
+        let chunk1_last = recent[total - 1].clone();
+
+        // Pass 1: 2 sequential VerifyAndPinOutputs RPCs (4,096 + 5), with missing + unpinned digests.
+        {
+            let mut resps = harness.verify_responses.lock().unwrap();
+            resps.push_back(Ok(crate::proto::VerifyAndPinOutputsResponse {
+                cache_epoch: "ep-1".to_string(),
+                epoch_mismatch: false,
+                ttl_secs: 300,
+                lease_created: true,
+                max_cached_binary_bytes: 64 * 1024 * 1024,
+                missing_digests: vec![chunk0_first.clone()],
+                unpinned_digests: vec![chunk0_second.clone()],
+                pinned_count: 4094,
+            }));
+            resps.push_back(Ok(crate::proto::VerifyAndPinOutputsResponse {
+                cache_epoch: "ep-1".to_string(),
+                epoch_mismatch: false,
+                ttl_secs: 300,
+                lease_created: false,
+                max_cached_binary_bytes: 64 * 1024 * 1024,
+                missing_digests: vec![chunk1_first.clone()],
+                unpinned_digests: Vec::new(),
+                pinned_count: 4,
+            }));
+        }
+        state.enqueue_verify_and_pin("b1".to_string(), harness.coord_url.clone(), "ws-1".to_string());
+        state.await_verify_generation(&harness.coord_url, 1).await;
+
+        {
+            let reqs = harness.verify_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[0].digests.len(), crate::proto::MAX_VERIFY_AND_PIN_DIGESTS);
+            assert_eq!(reqs[1].digests.len(), 5);
+            assert_eq!(reqs[0].session_id, reqs[1].session_id);
+        }
+        {
+            let guard = state.local_ac_verify.lock().unwrap();
+            let st = guard.get(&harness.coord_url).unwrap();
+            assert!(st.verified);
+            assert_eq!(st.session_pinned_digests.len(), total - 3);
+            assert!(!st.session_pinned_digests.contains(&chunk0_first));
+            assert!(!st.session_pinned_digests.contains(&chunk0_second));
+            assert!(!st.session_pinned_digests.contains(&chunk1_first));
+            assert!(st.session_pinned_digests.contains(&chunk1_last));
+        }
+
+        // Re-populate big-key so all 4,101 digests are present again, plus test mid-chunk
+        // lease_created=true on chunk 1 clearing chunk 0's pins.
+        assert!(
+            lac.put_if_epoch_matches(
+                &harness.coord_url,
+                &scope,
+                "ws-1",
+                "ep-1",
+                "big-key-2",
+                &big_res,
+                &HashMap::new(),
+            )
+            .unwrap()
+        );
+        let recent2 = lac
+            .recent_remote_digests_for_workspace(
+                &harness.coord_url,
+                &scope,
+                "ws-1",
+                crate::proto::MAX_VERIFY_AND_PIN_DIGESTS * 8,
+            )
+            .unwrap();
+        assert_eq!(recent2.len(), total);
+        let c0_sample = recent2[2].clone();
+        let c1_sample = recent2[crate::proto::MAX_VERIFY_AND_PIN_DIGESTS + 1].clone();
+        let c1_unpinned = recent2[crate::proto::MAX_VERIFY_AND_PIN_DIGESTS].clone();
+
+        {
+            let mut resps = harness.verify_responses.lock().unwrap();
+            // Chunk 0 returns lease_created = false, pinning chunk 0.
+            resps.push_back(Ok(crate::proto::VerifyAndPinOutputsResponse {
+                cache_epoch: "ep-1".to_string(),
+                epoch_mismatch: false,
+                ttl_secs: 300,
+                lease_created: false,
+                max_cached_binary_bytes: 64 * 1024 * 1024,
+                missing_digests: Vec::new(),
+                unpinned_digests: Vec::new(),
+                pinned_count: 4096,
+            }));
+            // Chunk 1 returns lease_created = true (coordinator recreated lease mid-loop!).
+            resps.push_back(Ok(crate::proto::VerifyAndPinOutputsResponse {
+                cache_epoch: "ep-1".to_string(),
+                epoch_mismatch: false,
+                ttl_secs: 300,
+                lease_created: true,
+                max_cached_binary_bytes: 64 * 1024 * 1024,
+                missing_digests: Vec::new(),
+                unpinned_digests: vec![c1_unpinned.clone()],
+                pinned_count: 4,
+            }));
+        }
+        state.enqueue_verify_and_pin("b2".to_string(), harness.coord_url.clone(), "ws-1".to_string());
+        state.await_verify_generation(&harness.coord_url, 2).await;
+        {
+            let guard = state.local_ac_verify.lock().unwrap();
+            let st = guard.get(&harness.coord_url).unwrap();
+            assert!(st.verified);
+            assert_eq!(st.session_pinned_digests.len(), 4);
+            assert!(!st.session_pinned_digests.contains(&c0_sample));
+            assert!(!st.session_pinned_digests.contains(&c1_unpinned));
+            assert!(st.session_pinned_digests.contains(&c1_sample));
+        }
+
+        // Pass 3: epoch_mismatch on chunk 0 MUST abort immediately without sending chunk 1.
+        let reqs_before = harness.verify_requests.lock().unwrap().len();
+        harness
+            .verify_responses
+            .lock()
+            .unwrap()
+            .push_back(Ok(crate::proto::VerifyAndPinOutputsResponse {
+                cache_epoch: "ep-2".to_string(),
+                epoch_mismatch: true,
+                ttl_secs: 300,
+                lease_created: false,
+                max_cached_binary_bytes: 64 * 1024 * 1024,
+                missing_digests: Vec::new(),
+                unpinned_digests: Vec::new(),
+                pinned_count: 0,
+            }));
+        state.enqueue_verify_and_pin("b3".to_string(), harness.coord_url.clone(), "ws-1".to_string());
+        state.await_verify_generation(&harness.coord_url, 3).await;
+        assert_eq!(harness.verify_requests.lock().unwrap().len(), reqs_before + 1);
+        {
+            let guard = state.local_ac_verify.lock().unwrap();
+            let st = guard.get(&harness.coord_url).unwrap();
+            assert!(!st.verified);
+            assert!(st.session_pinned_digests.is_empty());
+        }
+
+        harness.server_task.abort();
+    }
+
+    #[test]
+    fn compute_disk_skipped_dwo_outputs_handles_shared_digests_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let emit_root = dir.path().join("deps");
+        std::fs::create_dir_all(&emit_root).unwrap();
+        let cache = OutputStatCache::open(dir.path().join(OUTPUT_STAT_CACHE_FILE_NAME));
+
+        let unique_bytes = b"unique-dwo";
+        let shared_bytes = b"shared-dwo";
+        let modified_bytes = b"modified-dwo";
+        let renamed_bytes = b"renamed-dwo";
+
+        let unique_digest = blake3::hash(unique_bytes).to_hex().to_string();
+        let shared_digest = blake3::hash(shared_bytes).to_hex().to_string();
+        let modified_digest = blake3::hash(modified_bytes).to_hex().to_string();
+        let renamed_digest = blake3::hash(renamed_bytes).to_hex().to_string();
+
+        let unique_path = emit_root.join("unique.dwo");
+        let shared_a_path = emit_root.join("shared_a.dwo");
+        let modified_path = emit_root.join("modified.dwo");
+        let renamed_target_path = emit_root.join("foo-extra.dwo");
+
+        std::fs::write(&unique_path, unique_bytes).unwrap();
+        std::fs::write(&shared_a_path, shared_bytes).unwrap();
+        std::fs::write(&modified_path, modified_bytes).unwrap();
+        std::fs::write(&renamed_target_path, renamed_bytes).unwrap();
+
+        let id_unique = BinaryFileIdentity::from_path_no_follow(&unique_path)
+            .unwrap()
+            .unwrap();
+        let id_shared_a = BinaryFileIdentity::from_path_no_follow(&shared_a_path)
+            .unwrap()
+            .unwrap();
+        let id_modified = BinaryFileIdentity::from_path_no_follow(&modified_path)
+            .unwrap()
+            .unwrap();
+        let id_renamed = BinaryFileIdentity::from_path_no_follow(&renamed_target_path)
+            .unwrap()
+            .unwrap();
+
+        cache.record_batch(&[
+            (unique_path, id_unique, unique_digest.clone()),
+            (shared_a_path, id_shared_a, shared_digest.clone()),
+            (modified_path.clone(), id_modified, modified_digest.clone()),
+            (renamed_target_path, id_renamed, renamed_digest.clone()),
+        ]);
+
+        // Modify modified.dwo on disk after recording stats.
+        std::fs::write(&modified_path, b"modified-dwo-changed!").unwrap();
+
+        let res = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "unique.dwo".to_string(),
+                    digest: unique_digest.clone(),
+                    size_bytes: unique_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "shared_a.dwo".to_string(),
+                    digest: shared_digest.clone(),
+                    size_bytes: shared_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "shared_b.dwo".to_string(),
+                    digest: shared_digest.clone(),
+                    size_bytes: shared_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "modified.dwo".to_string(),
+                    digest: modified_digest.clone(),
+                    size_bytes: modified_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "missing.dwo".to_string(),
+                    digest: modified_digest,
+                    size_bytes: modified_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "foo.dwo".to_string(),
+                    digest: renamed_digest.clone(),
+                    size_bytes: renamed_bytes.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let renames = vec![("foo.dwo".to_string(), "foo-extra.dwo".to_string())];
+
+        // Relative emit_root must return empty sets immediately.
+        let (rel_skipped, rel_digests) = compute_disk_skipped_dwo_outputs(
+            &cache,
+            Path::new("relative/deps"),
+            &renames,
+            &res,
+            false,
+            false,
+        );
+        assert!(rel_skipped.is_empty());
+        assert!(rel_digests.is_empty());
+
+        // Canonical absolute emit_root skips verified unique, renamed, and existing shared_a.dwo,
+        // while keeping shared_digest OUT of extra_skip_digests because shared_b.dwo is missing.
+        let (skipped, extra_skip) =
+            compute_disk_skipped_dwo_outputs(&cache, &emit_root, &renames, &res, false, false);
+        assert!(skipped.contains("unique.dwo"));
+        assert!(skipped.contains("shared_a.dwo"));
+        assert!(skipped.contains("foo.dwo"));
+        assert!(!skipped.contains("shared_b.dwo"));
+        assert!(!skipped.contains("modified.dwo"));
+        assert!(!skipped.contains("missing.dwo"));
+
+        assert!(extra_skip.contains(&unique_digest));
+        assert!(extra_skip.contains(&renamed_digest));
+        assert!(!extra_skip.contains(&shared_digest));
+    }
+
+    #[tokio::test]
     async fn local_ac_renew_lease_created_invalidates_pins_without_rotating_session() {
         let dir = tempfile::tempdir().unwrap();
         let harness = spawn_local_ac_mock_harness().await;
@@ -45539,6 +46190,9 @@ esac
             binary_base_cache: BinaryBaseStatCache::open(
                 dir.path().join("binary_base_stat_v1.json"),
             ),
+            output_stat_cache: OutputStatCache::open(
+                dir.path().join(OUTPUT_STAT_CACHE_FILE_NAME),
+            ),
             learned_env: LearnedEnvStore::open(dir.path().join("learned_env.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_scheduler: UploadScheduler::new(
@@ -45852,6 +46506,9 @@ esac
                 crate_times: CrateTimeStore::open(sub_dir.join("crate_times.json")),
                 binary_base_cache: BinaryBaseStatCache::open(
                     sub_dir.join("binary_base_stat_v1.json"),
+                ),
+                output_stat_cache: OutputStatCache::open(
+                    sub_dir.join(OUTPUT_STAT_CACHE_FILE_NAME),
                 ),
                 learned_env: LearnedEnvStore::open(sub_dir.join("learned_env.json")),
                 in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -46264,6 +46921,9 @@ esac
                 crate_times: CrateTimeStore::open(sub_dir.join("crate_times.json")),
                 binary_base_cache: BinaryBaseStatCache::open(
                     sub_dir.join("binary_base_stat_v1.json"),
+                ),
+                output_stat_cache: OutputStatCache::open(
+                    sub_dir.join(OUTPUT_STAT_CACHE_FILE_NAME),
                 ),
                 learned_env: LearnedEnvStore::open(sub_dir.join("learned_env.json")),
                 in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -46883,6 +47543,9 @@ esac
                 crate_times: CrateTimeStore::open(sub_dir.join("crate_times.json")),
                 binary_base_cache: BinaryBaseStatCache::open(
                     sub_dir.join("binary_base_stat_v1.json"),
+                ),
+                output_stat_cache: OutputStatCache::open(
+                    sub_dir.join(OUTPUT_STAT_CACHE_FILE_NAME),
                 ),
                 learned_env: LearnedEnvStore::open(sub_dir.join("learned_env.json")),
                 in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),

@@ -615,6 +615,7 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
         output_blobs,
         staged_output_files,
         cas_pinned_digests,
+        &HashSet::new(),
         mapping,
         client_env,
         dag_store,
@@ -641,6 +642,7 @@ fn materialize_remote_outputs_with_cas_pins_inner(
     output_blobs: &HashMap<String, Vec<u8>>,
     staged_output_files: &HashMap<String, PathBuf>,
     cas_pinned_digests: &HashSet<String>,
+    disk_skipped_rel_paths: &HashSet<String>,
     mapping: &PathMapping,
     client_env: &HashMap<String, String>,
     dag_store: &DagStore,
@@ -661,6 +663,8 @@ fn materialize_remote_outputs_with_cas_pins_inner(
     enum StagedContent<'a> {
         Stub(StubMetadata),
         ExecStub(ExecStubMetadata),
+        Omitted,
+        AlreadyOnDisk,
         Real {
             data: std::borrow::Cow<'a, [u8]>,
             is_executable: bool,
@@ -713,6 +717,12 @@ fn materialize_remote_outputs_with_cas_pins_inner(
                 size_bytes: output.size_bytes,
                 coordinator_url: target.coordinator_url().to_string(),
             })
+        } else if exec_stub_target.is_some() && crate::stub::is_dwo_output(&output.rel_path) {
+            StagedContent::Omitted
+        } else if disk_skipped_rel_paths.contains(&output.rel_path)
+            && crate::stub::is_dwo_output(&output.rel_path)
+        {
+            StagedContent::AlreadyOnDisk
         } else if let Some(raw) = output_blobs.get(&output.digest) {
             if raw.len() as u64 != output.size_bytes {
                 return Err(MaterializeError::Other(anyhow::anyhow!(
@@ -873,6 +883,7 @@ fn materialize_remote_outputs_with_cas_pins_inner(
         }
         let dest = mapping.emit_root.join(&entry.rel_path);
         match &entry.content {
+            StagedContent::Omitted | StagedContent::AlreadyOnDisk => continue,
             StagedContent::Stub(meta) => {
                 write_stub_atomic(&dest, meta).map_err(MaterializeError::Other)?;
             }
@@ -1396,6 +1407,7 @@ pub(crate) fn try_finalize_remote(
             was_sharded,
             cas_retained,
             stats,
+            disk_skipped_rel_paths,
         }) => {
             if let Some(t) = trace.as_deref_mut() {
                 t.merge_remote_stats(&stats);
@@ -1417,6 +1429,7 @@ pub(crate) fn try_finalize_remote(
                     &output_blobs,
                     &staged_output_files,
                     &cas_pinned_digests,
+                    &disk_skipped_rel_paths,
                     mapping,
                     client_env,
                     dag_store,
@@ -4202,6 +4215,7 @@ mod tests {
             &output_blobs,
             &staged_output_files,
             &HashSet::new(),
+            &HashSet::new(),
             &mapping,
             &HashMap::new(),
             &dag_store,
@@ -4230,5 +4244,243 @@ mod tests {
         assert_eq!(materialized[1].digest, staged_bin_digest);
         assert_eq!(materialized[1].size_bytes, staged_bin_bytes.len() as u64);
         assert!(materialized[1].is_executable);
+    }
+
+    #[test]
+    fn materialize_remote_outputs_omits_dwo_when_exec_stub_target_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_root = dir.path().join("src");
+        let emit_root = dir.path().join("emit");
+        let dag_store = DagStore::new(dir.path().join("dag"));
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let bin_digest = blake3::hash(b"elf-binary").to_hex().to_string();
+        let dwo_digest = blake3::hash(b"dwo-sidecar").to_hex().to_string();
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "my_bin".to_string(),
+                    digest: bin_digest,
+                    size_bytes: 10,
+                    is_executable: true,
+                },
+                OutputFile {
+                    rel_path: "my_bin.0.dwo".to_string(),
+                    digest: dwo_digest,
+                    size_bytes: 11,
+                    is_executable: false,
+                },
+            ],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let mapping = PathMapping {
+            src_root,
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+        let exec_stub_target = ExecStubTarget::UnixShebang {
+            shebang: Path::new("/usr/bin/shardc-exec"),
+            coordinator_url: "http://127.0.0.1:50051",
+        };
+        let (out, materialized) = materialize_remote_outputs_with_cas_pins_inner(
+            &result,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &mapping,
+            &HashMap::new(),
+            &dag_store,
+            &[],
+            None,
+            false,
+            false,
+            Some(exec_stub_target),
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("materialization should succeed"));
+        assert_eq!(out.exit_code, 0);
+        assert!(materialized.is_empty());
+        assert!(emit_root.join("my_bin").exists());
+        assert!(!emit_root.join("my_bin.0.dwo").exists());
+    }
+
+    #[test]
+    fn materialize_remote_outputs_skips_already_on_disk_dwo_and_preserves_shared_digest_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_root = dir.path().join("src");
+        let emit_root = dir.path().join("emit");
+        let dag_store = DagStore::new(dir.path().join("dag"));
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let shared_bytes = b"shared-dwo-payload";
+        let shared_digest = blake3::hash(shared_bytes).to_hex().to_string();
+        let unique_bytes = b"unique-dwo-payload";
+        let unique_digest = blake3::hash(unique_bytes).to_hex().to_string();
+
+        // Pre-populate a.dwo and unique.dwo on disk with distinct marker content/mtime so we can
+        // prove materialize does NOT overwrite or touch them.
+        let a_path = emit_root.join("a.dwo");
+        let unique_path = emit_root.join("unique.dwo");
+        fs::write(&a_path, b"existing-a-marker!").unwrap();
+        fs::write(&unique_path, b"existing-unique-mk").unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&a_path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let a_meta_before = fs::symlink_metadata(&a_path).unwrap();
+
+        let mapping = PathMapping {
+            src_root,
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+
+        // Case 1: unique.dwo only, empty output_blobs -> succeeds cleanly with zero I/O.
+        let res_unique = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![OutputFile {
+                rel_path: "unique.dwo".to_string(),
+                digest: unique_digest,
+                size_bytes: unique_bytes.len() as u64,
+                is_executable: false,
+            }],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let skip_unique = HashSet::from(["unique.dwo".to_string()]);
+        let (out1, mat1) = materialize_remote_outputs_with_cas_pins_inner(
+            &res_unique,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            &skip_unique,
+            &mapping,
+            &HashMap::new(),
+            &dag_store,
+            &[],
+            None,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("materialization should succeed"));
+        assert_eq!(out1.exit_code, 0);
+        assert!(mat1.is_empty());
+        assert_eq!(fs::read(&unique_path).unwrap(), b"existing-unique-mk");
+
+        // Case 2: shared-digest siblings a.dwo (already on disk) and b.dwo (downloaded as staged file).
+        // Even though shared_digest is in staged_output_files for b.dwo, a.dwo MUST stay untouched
+        // (and staged_digest_uses must only count b.dwo once!).
+        let staged_b = dir.path().join("staged_b");
+        fs::write(&staged_b, shared_bytes).unwrap();
+        let res_shared = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "a.dwo".to_string(),
+                    digest: shared_digest.clone(),
+                    size_bytes: shared_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "b.dwo".to_string(),
+                    digest: shared_digest.clone(),
+                    size_bytes: shared_bytes.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let mut staged_files = HashMap::new();
+        staged_files.insert(shared_digest.clone(), staged_b);
+        let skip_a = HashSet::from(["a.dwo".to_string()]);
+        let (out2, mat2) = materialize_remote_outputs_with_cas_pins_inner(
+            &res_shared,
+            &HashMap::new(),
+            &staged_files,
+            &HashSet::new(),
+            &skip_a,
+            &mapping,
+            &HashMap::new(),
+            &dag_store,
+            &[],
+            None,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("materialization should succeed"));
+        assert_eq!(out2.exit_code, 0);
+        assert_eq!(mat2.len(), 1);
+        assert_eq!(mat2[0].dest_path, emit_root.join("b.dwo"));
+        assert_eq!(fs::read(emit_root.join("b.dwo")).unwrap(), shared_bytes);
+        assert_eq!(fs::read(&a_path).unwrap(), b"existing-a-marker!");
+        assert_eq!(
+            fs::symlink_metadata(&a_path).unwrap().modified().unwrap(),
+            a_meta_before.modified().unwrap()
+        );
     }
 }

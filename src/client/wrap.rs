@@ -4516,6 +4516,7 @@ async fn run_wrap_traced(
                     classified.extra_filename.as_deref(),
                 ),
             };
+            let canon_emit_root = canonicalize_best_effort(&mapping.emit_root);
 
             const MAX_REACTIVE_ENV_RETRIES: u8 = 2;
             let mut reactive_retry_count: u8 = 0;
@@ -4576,7 +4577,7 @@ async fn run_wrap_traced(
                         tokio::sync::oneshot::channel::<(u64, u64)>();
                     let mut estimate_tx = Some(estimate_tx);
                     let mut hedge_done = false;
-                    let mut remote_fut = Box::pin(dc.execute_remote_streaming_with_delta(
+                    let mut remote_fut = Box::pin(dc.execute_remote_streaming_with_delta_and_emit(
                         &config.client.coordinator_url,
                         &req,
                         &collected.blob_paths,
@@ -4587,6 +4588,8 @@ async fn run_wrap_traced(
                         Some(stream_tx),
                         Some(&mapping.emit_root),
                         delta_candidate.as_ref(),
+                        Some(&canon_emit_root),
+                        &mapping.emit_renames,
                     ));
                     let mut hedge_fut = Box::pin(run_speculative_local(
                         rustc_path,
@@ -5003,7 +5006,7 @@ async fn run_wrap_traced(
                         }
                     }
                 } else {
-                    let mut remote_fut = Box::pin(dc.execute_remote_streaming_with_delta(
+                    let mut remote_fut = Box::pin(dc.execute_remote_streaming_with_delta_and_emit(
                         &config.client.coordinator_url,
                         &req,
                         &collected.blob_paths,
@@ -5014,6 +5017,8 @@ async fn run_wrap_traced(
                         Some(stream_tx),
                         Some(&mapping.emit_root),
                         delta_candidate.as_ref(),
+                        Some(&canon_emit_root),
+                        &mapping.emit_renames,
                     ));
                     loop {
                         tokio::select! {
@@ -5686,6 +5691,30 @@ async fn run_wrap_traced(
                     materialized_outputs,
                     ..
                 } => {
+                    if output.exit_code == 0 {
+                        let dwo_entries: Vec<(PathBuf, BinaryFileIdentity, String)> =
+                            materialized_outputs
+                                .iter()
+                                .filter(|m| {
+                                    crate::stub::is_dwo_output(&m.dest_path.to_string_lossy())
+                                })
+                                .filter_map(|m| {
+                                    let rel_from_emit_root =
+                                        m.dest_path.strip_prefix(&mapping.emit_root).ok()?;
+                                    let stat_key = canon_emit_root.join(rel_from_emit_root);
+                                    let identity =
+                                        BinaryFileIdentity::from_path_no_follow(&stat_key).ok()??;
+                                    Some((stat_key, identity, m.digest.clone()))
+                                })
+                                .collect();
+                        if !dwo_entries.is_empty() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(500),
+                                dc.record_output_stats(&dwo_entries),
+                            )
+                            .await;
+                        }
+                    }
                     if output.exit_code == 0
                         && let Some(ref cand) = delta_candidate
                     {
@@ -15705,6 +15734,7 @@ mod tests {
                 was_sharded: false,
                 cas_retained: false,
                 stats: Default::default(),
+                disk_skipped_rel_paths: HashSet::new(),
             }),
             &mapping,
             Some(&src_root),
@@ -15772,6 +15802,7 @@ mod tests {
                 was_sharded: false,
                 cas_retained: false,
                 stats: Default::default(),
+                disk_skipped_rel_paths: HashSet::new(),
             }),
             &mapping,
             Some(&src_root),
@@ -15896,6 +15927,7 @@ mod tests {
                 was_sharded: false,
                 cas_retained: false,
                 stats: Default::default(),
+                disk_skipped_rel_paths: HashSet::new(),
             }),
             &mapping,
             Some(&src_root),
@@ -15955,6 +15987,7 @@ mod tests {
                 was_sharded: false,
                 cas_retained: false,
                 stats: Default::default(),
+                disk_skipped_rel_paths: HashSet::new(),
             }),
             &mapping,
             Some(&src_root),
@@ -16309,6 +16342,7 @@ mod tests {
                 was_sharded: false,
                 cas_retained: false,
                 stats: Default::default(),
+                disk_skipped_rel_paths: HashSet::new(),
             }),
             &mapping,
             Some(&src_root),
@@ -16362,6 +16396,7 @@ mod tests {
                 was_sharded: false,
                 cas_retained: false,
                 stats: Default::default(),
+                disk_skipped_rel_paths: HashSet::new(),
             }),
             &mapping,
             Some(&src_root),
@@ -18928,6 +18963,7 @@ mod tests {
                     was_sharded: false,
                     cas_retained: false,
                     stats: Default::default(),
+                    disk_skipped_rel_paths: HashSet::new(),
                 })
             };
 
@@ -19159,6 +19195,7 @@ mod tests {
                 was_sharded: false,
                 cas_retained: false,
                 stats: Default::default(),
+                disk_skipped_rel_paths: HashSet::new(),
             })
         };
 
@@ -19255,6 +19292,7 @@ mod tests {
                 was_sharded: false,
                 cas_retained: false,
                 stats: Default::default(),
+                disk_skipped_rel_paths: HashSet::new(),
             }),
             &mapping,
             Some(&src_root),
@@ -19388,6 +19426,7 @@ mod tests {
                 was_sharded: false,
                 cas_retained: false,
                 stats: Default::default(),
+                disk_skipped_rel_paths: HashSet::new(),
             })
         };
 
@@ -19527,6 +19566,7 @@ mod tests {
                 was_sharded: false,
                 cas_retained: false,
                 stats: Default::default(),
+                disk_skipped_rel_paths: HashSet::new(),
             }),
             &mapping,
             Some(&src_root),
