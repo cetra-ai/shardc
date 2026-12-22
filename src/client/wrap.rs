@@ -74,7 +74,7 @@ use crate::client::local_dtlto::{
     ActiveLocalDtltoBridge, LocalDtltoSessionConfig, probe_local_dtlto_prereqs,
 };
 use crate::client::trace::TraceSession;
-use crate::config::{ClientConfig, Config, ThinLtoLeaderMode, ThinLtoScope};
+use crate::config::{ClientConfig, Config, SplitDebuginfoMode, ThinLtoLeaderMode, ThinLtoScope};
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::identity_service_client::IdentityServiceClient;
 #[cfg(unix)]
@@ -1058,6 +1058,271 @@ pub(crate) fn rewrite_thinlto_codegen_units_args(
     if let Some(dd_idx) = double_dash_idx {
         rewritten.extend_from_slice(&args[dd_idx..]);
     }
+    Some(rewritten)
+}
+
+/// Transparently appends `-C split-debuginfo=unpacked` (inserted before `"--"` if present)
+/// on Linux `rustc` invocations with debuginfo enabled when `client.split_debuginfo` is
+/// `Auto` or `Unpacked`. Returns `None` (leaving `args` unmodified) when:
+/// - `client.split_debuginfo == SplitDebuginfoMode::Off`, or `is_clippy` is true;
+/// - any arg before `"--"` is an `@rsp` response file;
+/// - an explicit `-C`/`--codegen` `split-debuginfo` / `split_debuginfo` option is already set;
+/// - target is not Linux (`explicit_target.or(default_target_triple)` contains `"linux"`, or
+///   `host_is_linux` when both are `None`);
+/// - debuginfo is not enabled (`-g` / `-C debuginfo` last-flag-wins, `0`/`none` disables);
+/// - `-Z codegen-backend=cranelift` is active (`parse_effective_codegen_backend(args).effective == CodegenBackend::Cranelift`);
+/// - `--emit` is present and either omits `"link"` or contains any kind outside `{"dep-info", "metadata", "link"}` (comma-separated, optional `=<path>` stripped);
+/// - `--crate-name` starts with `"build_script_"`;
+/// - resolved `--out-dir` (or `cwd`) fails `validated_linux_split_dwarf_emit_remap_target`;
+/// - `client.split_debuginfo == SplitDebuginfoMode::Auto`,
+///   `client.thinlto_leader != ThinLtoLeaderMode::Remote`, the crate is linkable
+///   (`bin`/`cdylib`/`dylib`/`proc-macro` or `--test` or no `--crate-type`), and
+///   `original_had_linker_plugin_lto` is true (deferring so explicit `--thinlto-leader local|auto`
+///   users stay on local leader).
+fn rewrite_split_debuginfo_args(
+    args: &[String],
+    client: &ClientConfig,
+    cwd: &Path,
+    is_clippy: bool,
+    default_target_triple: Option<&str>,
+    host_is_linux: bool,
+    original_had_linker_plugin_lto: bool,
+) -> Option<Vec<String>> {
+    if client.split_debuginfo == SplitDebuginfoMode::Off || is_clippy {
+        return None;
+    }
+    if crate::action_key::parse_effective_codegen_backend(args).effective
+        == crate::action_key::CodegenBackend::Cranelift
+    {
+        return None;
+    }
+
+    let mut dashdash_pos: usize = args.len();
+    let mut has_explicit_split_debuginfo = false;
+    let mut debuginfo_enabled = false;
+    let mut explicit_target: Option<&str> = None;
+    let mut crate_name: Option<&str> = None;
+    let mut out_dir: Option<&str> = None;
+    let mut emit_kinds: Vec<&str> = Vec::new();
+    let mut has_test_flag = false;
+    let mut crate_types: Vec<&str> = Vec::new();
+
+    fn handle_codegen_opt(
+        opt: &str,
+        has_explicit_split_debuginfo: &mut bool,
+        debuginfo_enabled: &mut bool,
+    ) {
+        let key = opt.split_once('=').map_or(opt, |(k, _)| k).replace('_', "-");
+        if key == "split-debuginfo" {
+            *has_explicit_split_debuginfo = true;
+        }
+        crate::client::classify::maybe_update_debuginfo(opt, debuginfo_enabled);
+    }
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            dashdash_pos = i;
+            break;
+        }
+        if arg.starts_with('@') {
+            return None;
+        }
+        if arg == "-g" {
+            debuginfo_enabled = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--test" {
+            has_test_flag = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-C" || arg == "--codegen" {
+            if let Some(opt) = args.get(i + 1) {
+                if opt == "--" {
+                    dashdash_pos = i + 1;
+                    break;
+                }
+                handle_codegen_opt(opt, &mut has_explicit_split_debuginfo, &mut debuginfo_enabled);
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(opt) = arg
+            .strip_prefix("--codegen=")
+            .or_else(|| arg.strip_prefix("-C").filter(|s| !s.is_empty()))
+        {
+            handle_codegen_opt(opt, &mut has_explicit_split_debuginfo, &mut debuginfo_enabled);
+            i += 1;
+            continue;
+        }
+        if arg == "--target" {
+            if let Some(val) = args.get(i + 1) {
+                if val == "--" {
+                    dashdash_pos = i + 1;
+                    break;
+                }
+                explicit_target = Some(val.as_str());
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(val) = arg.strip_prefix("--target=") {
+            explicit_target = Some(val);
+            i += 1;
+            continue;
+        }
+        if arg == "--crate-name" {
+            if let Some(val) = args.get(i + 1) {
+                if val == "--" {
+                    dashdash_pos = i + 1;
+                    break;
+                }
+                crate_name = Some(val.as_str());
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(val) = arg.strip_prefix("--crate-name=") {
+            crate_name = Some(val);
+            i += 1;
+            continue;
+        }
+        if arg == "--out-dir" {
+            if let Some(val) = args.get(i + 1) {
+                if val == "--" {
+                    dashdash_pos = i + 1;
+                    break;
+                }
+                out_dir = Some(val.as_str());
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(val) = arg.strip_prefix("--out-dir=") {
+            out_dir = Some(val);
+            i += 1;
+            continue;
+        }
+        if arg == "--emit" {
+            if let Some(val) = args.get(i + 1) {
+                if val == "--" {
+                    dashdash_pos = i + 1;
+                    break;
+                }
+                for part in val.split(',') {
+                    let kind = part.split_once('=').map_or(part, |(k, _)| k);
+                    if !kind.is_empty() {
+                        emit_kinds.push(kind);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(val) = arg.strip_prefix("--emit=") {
+            for part in val.split(',') {
+                let kind = part.split_once('=').map_or(part, |(k, _)| k);
+                if !kind.is_empty() {
+                    emit_kinds.push(kind);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--crate-type" {
+            if let Some(val) = args.get(i + 1) {
+                if val == "--" {
+                    dashdash_pos = i + 1;
+                    break;
+                }
+                for ct in val.split(',') {
+                    if !ct.is_empty() {
+                        crate_types.push(ct);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(val) = arg.strip_prefix("--crate-type=") {
+            for ct in val.split(',') {
+                if !ct.is_empty() {
+                    crate_types.push(ct);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if is_known_two_arg_flag(arg) {
+            if args.get(i + 1).is_some_and(|v| v == "--") {
+                dashdash_pos = i + 1;
+                break;
+            }
+            if i + 1 < args.len() {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    if has_explicit_split_debuginfo {
+        return None;
+    }
+    let is_linux_target = match explicit_target.or(default_target_triple) {
+        Some(t) => t.contains("linux"),
+        None => host_is_linux,
+    };
+    if !is_linux_target {
+        return None;
+    }
+    if !debuginfo_enabled {
+        return None;
+    }
+    if !emit_kinds.is_empty()
+        && !(emit_kinds
+            .iter()
+            .all(|k| matches!(*k, "dep-info" | "metadata" | "link"))
+            && emit_kinds.iter().any(|k| *k == "link"))
+    {
+        return None;
+    }
+    if crate_name.is_some_and(|n| n.starts_with("build_script_")) {
+        return None;
+    }
+    let resolved_out_dir = out_dir.map(PathBuf::from).unwrap_or_else(|| cwd.to_path_buf());
+    if validated_linux_split_dwarf_emit_remap_target(&resolved_out_dir, cwd).is_none() {
+        return None;
+    }
+    let is_linkable = has_test_flag
+        || crate_types.is_empty()
+        || crate_types
+            .iter()
+            .any(|ct| matches!(*ct, "bin" | "cdylib" | "dylib" | "proc-macro"));
+    if client.split_debuginfo == SplitDebuginfoMode::Auto
+        && client.thinlto_leader != ThinLtoLeaderMode::Remote
+        && is_linkable
+        && original_had_linker_plugin_lto
+    {
+        return None;
+    }
+
+    let mut rewritten = args.to_vec();
+    rewritten.splice(
+        dashdash_pos..dashdash_pos,
+        ["-C".to_string(), "split-debuginfo=unpacked".to_string()],
+    );
     Some(rewritten)
 }
 
@@ -2446,7 +2711,19 @@ async fn run_wrap_traced(
         Some(rewritten) => Cow::Owned(rewritten),
         None => scoped_args,
     };
-    let args: &[String] = &cgu_args;
+    let split_debuginfo_args: Cow<'_, [String]> = match rewrite_split_debuginfo_args(
+        &cgu_args,
+        &config.client,
+        cwd,
+        is_clippy,
+        crate::toolchain::native_host_default_target_triple(),
+        cfg!(target_os = "linux"),
+        original_had_linker_plugin_lto,
+    ) {
+        Some(rewritten) => Cow::Owned(rewritten),
+        None => cgu_args,
+    };
+    let args: &[String] = &split_debuginfo_args;
     let stripped_linker_plugin_lto = original_had_linker_plugin_lto
         && !crate::action_key::args_have_linker_plugin_lto(args);
 
@@ -24003,6 +24280,381 @@ exit 0
                 Some(&ready_caps),
             ),
             LocalDtltoDecision::UseRemoteLeader("linux_split_debuginfo_unpacked")
+        );
+    }
+
+    #[test]
+    fn rewrite_split_debuginfo_args_matrix() {
+        let cwd = Path::new("/ws");
+        let auto_cfg = ClientConfig::default();
+        assert_eq!(auto_cfg.split_debuginfo, SplitDebuginfoMode::Auto);
+
+        // 1. Auto + omitted --target + default_target_triple = None + host_is_linux = true +
+        //    -C debuginfo=2 + --emit=dep-info,metadata,link -> injects before "--".
+        let base_args = vec_args(&[
+            "--crate-name",
+            "my_lib",
+            "--crate-type",
+            "rlib",
+            "--emit=dep-info,metadata,link",
+            "-C",
+            "debuginfo=2",
+            "--out-dir",
+            "target/debug/deps",
+            "--",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_split_debuginfo_args(
+                &base_args,
+                &auto_cfg,
+                cwd,
+                false,
+                None,
+                true,
+                false,
+            ),
+            Some(vec_args(&[
+                "--crate-name",
+                "my_lib",
+                "--crate-type",
+                "rlib",
+                "--emit=dep-info,metadata,link",
+                "-C",
+                "debuginfo=2",
+                "--out-dir",
+                "target/debug/deps",
+                "-C",
+                "split-debuginfo=unpacked",
+                "--",
+                "src/lib.rs",
+            ]))
+        );
+
+        // Also works without "--" and with -g.
+        let no_dd_args = vec_args(&[
+            "--crate-name",
+            "my_lib",
+            "--crate-type",
+            "lib",
+            "-g",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_split_debuginfo_args(
+                &no_dd_args,
+                &auto_cfg,
+                cwd,
+                false,
+                None,
+                true,
+                false,
+            ),
+            Some(vec_args(&[
+                "--crate-name",
+                "my_lib",
+                "--crate-type",
+                "lib",
+                "-g",
+                "src/lib.rs",
+                "-C",
+                "split-debuginfo=unpacked",
+            ]))
+        );
+
+        // 2. Same with host_is_linux = false -> None.
+        assert_eq!(
+            rewrite_split_debuginfo_args(
+                &base_args,
+                &auto_cfg,
+                cwd,
+                false,
+                None,
+                false,
+                false,
+            ),
+            None
+        );
+
+        // 3. --emit variants: link=out.rlib,dep-info=out.d injects; metadata-only / obj / asm,link -> None.
+        let emit_paths_args = vec_args(&[
+            "--crate-name",
+            "my_lib",
+            "--crate-type",
+            "rlib",
+            "--emit",
+            "link=out.rlib,dep-info=out.d",
+            "-Cdebuginfo=2",
+            "src/lib.rs",
+        ]);
+        assert!(rewrite_split_debuginfo_args(
+            &emit_paths_args,
+            &auto_cfg,
+            cwd,
+            false,
+            None,
+            true,
+            false,
+        )
+        .is_some());
+
+        for non_link_emit in [
+            "--emit=dep-info,metadata",
+            "--emit=obj",
+            "--emit=asm,link",
+        ] {
+            let args = vec_args(&[
+                "--crate-name",
+                "my_lib",
+                "--crate-type",
+                "rlib",
+                non_link_emit,
+                "-C",
+                "debuginfo=2",
+                "src/lib.rs",
+            ]);
+            assert_eq!(
+                rewrite_split_debuginfo_args(
+                    &args,
+                    &auto_cfg,
+                    cwd,
+                    false,
+                    Some("x86_64-unknown-linux-gnu"),
+                    true,
+                    false,
+                ),
+                None,
+                "expected None for {non_link_emit}"
+            );
+        }
+
+        // 4. SplitDebuginfoMode::Off -> None.
+        let off_cfg = ClientConfig {
+            split_debuginfo: SplitDebuginfoMode::Off,
+            ..ClientConfig::default()
+        };
+        assert_eq!(
+            rewrite_split_debuginfo_args(&base_args, &off_cfg, cwd, false, None, true, false),
+            None
+        );
+
+        // 5. Explicit split-debuginfo flags (-C split-debuginfo=off, -C split_debuginfo=packed,
+        //    bare -C split-debuginfo, --codegen=split-debuginfo=unpacked) -> None.
+        for explicit_flags in [
+            vec!["-C", "split-debuginfo=off"],
+            vec!["-C", "split_debuginfo=packed"],
+            vec!["-C", "split-debuginfo"],
+            vec!["--codegen=split-debuginfo=unpacked"],
+        ] {
+            let mut args = vec_args(&[
+                "--crate-name",
+                "my_lib",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "debuginfo=2",
+            ]);
+            args.extend(explicit_flags.iter().map(|s| s.to_string()));
+            args.push("src/lib.rs".to_string());
+            assert_eq!(
+                rewrite_split_debuginfo_args(&args, &auto_cfg, cwd, false, None, true, false),
+                None,
+                "expected None for explicit {explicit_flags:?}"
+            );
+        }
+
+        // 6. Release / debuginfo=0 / debuginfo=none / omitted debuginfo -> None.
+        for no_dbg in [
+            vec!["-C", "opt-level=3"],
+            vec!["-C", "debuginfo=0"],
+            vec!["-C", "debuginfo=none"],
+            vec!["-g", "-C", "debuginfo=0"],
+        ] {
+            let mut args = vec_args(&["--crate-name", "my_lib", "--crate-type", "rlib"]);
+            args.extend(no_dbg.iter().map(|s| s.to_string()));
+            args.push("src/lib.rs".to_string());
+            assert_eq!(
+                rewrite_split_debuginfo_args(&args, &auto_cfg, cwd, false, None, true, false),
+                None,
+                "expected None for {no_dbg:?}"
+            );
+        }
+
+        // 7. -Z codegen-backend=cranelift -> None.
+        let cranelift_args = vec_args(&[
+            "--crate-name",
+            "my_lib",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "debuginfo=2",
+            "-Z",
+            "codegen-backend=cranelift",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_split_debuginfo_args(&cranelift_args, &auto_cfg, cwd, false, None, true, false),
+            None
+        );
+
+        // 8. Non-Linux targets -> None.
+        for non_linux in [
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "wasm32-unknown-unknown",
+        ] {
+            let args = vec_args(&[
+                "--crate-name",
+                "my_lib",
+                "--crate-type",
+                "rlib",
+                "--target",
+                non_linux,
+                "-C",
+                "debuginfo=2",
+                "src/lib.rs",
+            ]);
+            assert_eq!(
+                rewrite_split_debuginfo_args(&args, &auto_cfg, cwd, false, None, true, false),
+                None,
+                "expected None for non-Linux target {non_linux}"
+            );
+        }
+
+        // 9. build_script_*, is_clippy, bad --out-dir containing '=', and @rsp -> None.
+        let build_script_args = vec_args(&[
+            "--crate-name",
+            "build_script_build",
+            "--crate-type",
+            "bin",
+            "-C",
+            "debuginfo=2",
+            "build.rs",
+        ]);
+        assert_eq!(
+            rewrite_split_debuginfo_args(
+                &build_script_args,
+                &auto_cfg,
+                cwd,
+                false,
+                None,
+                true,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_split_debuginfo_args(&base_args, &auto_cfg, cwd, true, None, true, false),
+            None
+        );
+        let bad_out_dir_args = vec_args(&[
+            "--crate-name",
+            "my_lib",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "debuginfo=2",
+            "--out-dir",
+            "/tmp/bad=dir",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_split_debuginfo_args(
+                &bad_out_dir_args,
+                &auto_cfg,
+                cwd,
+                false,
+                None,
+                true,
+                false,
+            ),
+            None
+        );
+        let rsp_args = vec_args(&[
+            "--crate-name",
+            "my_lib",
+            "-C",
+            "debuginfo=2",
+            "@args.rsp",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_split_debuginfo_args(&rsp_args, &auto_cfg, cwd, false, None, true, false),
+            None
+        );
+
+        // 10. Auto + thinlto_leader = Local/Auto + linkable bin (or lib,cdylib) +
+        //     original_had_linker_plugin_lto = true -> None; Unpacked -> injects;
+        //     Auto + .rlib (--crate-type lib) -> injects!
+        let local_leader_cfg = ClientConfig {
+            split_debuginfo: SplitDebuginfoMode::Auto,
+            thinlto_leader: ThinLtoLeaderMode::Local,
+            ..ClientConfig::default()
+        };
+        let unpacked_local_leader_cfg = ClientConfig {
+            split_debuginfo: SplitDebuginfoMode::Unpacked,
+            thinlto_leader: ThinLtoLeaderMode::Local,
+            ..ClientConfig::default()
+        };
+        for ct in ["bin", "lib,cdylib"] {
+            let linkable_args = vec_args(&[
+                "--crate-name",
+                "my_app",
+                "--crate-type",
+                ct,
+                "-C",
+                "debuginfo=2",
+                "src/main.rs",
+            ]);
+            assert_eq!(
+                rewrite_split_debuginfo_args(
+                    &linkable_args,
+                    &local_leader_cfg,
+                    cwd,
+                    false,
+                    None,
+                    true,
+                    true,
+                ),
+                None,
+                "expected Auto + Local leader + linkable {ct} + lplto to defer"
+            );
+            assert!(
+                rewrite_split_debuginfo_args(
+                    &linkable_args,
+                    &unpacked_local_leader_cfg,
+                    cwd,
+                    false,
+                    None,
+                    true,
+                    true,
+                )
+                .is_some(),
+                "expected Unpacked + Local leader + linkable {ct} + lplto to inject"
+            );
+        }
+
+        let rlib_lplto_args = vec_args(&[
+            "--crate-name",
+            "my_dep",
+            "--crate-type",
+            "lib",
+            "-C",
+            "debuginfo=2",
+            "src/lib.rs",
+        ]);
+        assert!(
+            rewrite_split_debuginfo_args(
+                &rlib_lplto_args,
+                &local_leader_cfg,
+                cwd,
+                false,
+                None,
+                true,
+                true,
+            )
+            .is_some(),
+            "expected Auto + Local leader + --crate-type lib + lplto to inject"
         );
     }
 }
