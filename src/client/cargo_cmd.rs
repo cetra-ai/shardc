@@ -1078,7 +1078,8 @@ pub async fn resolve_cargo_thin_target_dir(
 /// - `ThinLtoScope::Workspace` -> `"shardc-ws"` (or `"shardc-ws-<8hex>"` with allowlist)
 /// - `ThinLtoScope::WorkspaceLibs` -> `"shardc-wsl"` (or `"shardc-wsl-<8hex>"` with allowlist)
 /// - `ThinLtoScope::Allowlist` -> `"shardc-al"` (or `"shardc-al-<8hex>"` with allowlist)
-/// Appends `"-cgu<N>"` when `client.thinlto_codegen_units` is `Some(N)`.
+/// Appends `"-cgu<N>"` when `client.thinlto_codegen_units` is `Some(N)`, and appends `"-nosd"`
+/// on Linux when `client.split_debuginfo == SplitDebuginfoMode::Off`.
 pub(crate) fn thinlto_scope_target_subdir(client: &ClientConfig) -> String {
     let fp = client.thinlto_scope_fingerprint();
     let scope_fp = client
@@ -1212,6 +1213,7 @@ fn is_hard_link_unsupported_error(err: &std::io::Error) -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
 fn split_debuginfo_mismatch_error(
     target_dir: &Path,
     existing: &str,

@@ -1267,7 +1267,7 @@ fn rewrite_split_debuginfo_args(
             i += 1;
             continue;
         }
-        if arg == "-o" || arg.starts_with("-o") {
+        if arg.starts_with("-o") {
             return None;
         }
         if is_known_two_arg_flag(arg) {
@@ -1442,11 +1442,7 @@ fn resolve_thinlto_scope_target_dir(
     let is_cargo_classic_dir = matches!(
         out_dir.file_name().and_then(|s| s.to_str()),
         Some("deps" | "examples" | "incremental")
-    ) || out_dir
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str())
-        == Some("build");
+    );
     if !is_cargo_new_build_dir && !is_cargo_classic_dir {
         return None;
     }
@@ -2745,7 +2741,7 @@ async fn run_wrap_traced(
         &cgu_args,
         &config.client,
         cwd,
-        crate::toolchain::driver_basename_matches(rustc_path, "rustc") && !is_clippy,
+        crate::toolchain::driver_basename_matches(rustc_path, "rustc"),
         crate::toolchain::native_host_default_target_triple(),
         cfg!(target_os = "linux"),
         original_had_linker_plugin_lto,
@@ -23391,7 +23387,8 @@ exit 0
             None
         );
 
-        // (k) Non-Cargo standalone `--out-dir /home/user/proj/out` returns `None`.
+        // (k) Non-Cargo standalone `--out-dir /home/user/proj/out` and
+        // `/home/user/proj/build/out` return `None`.
         let args_standalone_out = vec_args(&[
             "--crate-name",
             "foo",
@@ -23401,6 +23398,18 @@ exit 0
         ]);
         assert_eq!(
             resolve_thinlto_scope_target_dir(&args_standalone_out, tmp.path(), &env),
+            None
+        );
+
+        let args_standalone_build_out = vec_args(&[
+            "--crate-name",
+            "foo",
+            "--out-dir",
+            "/home/user/proj/build/out",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            resolve_thinlto_scope_target_dir(&args_standalone_build_out, tmp.path(), &env),
             None
         );
 
