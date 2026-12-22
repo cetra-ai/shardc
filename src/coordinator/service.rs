@@ -51,6 +51,7 @@ use crate::coordinator::state::{
     AdminWorkerSnapshot, AssignCJobOutcome, AssignDecision, AssignedCJob, AssignedJob, AssignedShard,
     CAS_PIN_GRACE, ClientShardsAssignment, CoordinatorState, DispatchAccess, JobDwoOutputLease,
     JobEvent, LiveReadStep, LiveUploadEntry, LiveUploadRegistry, LiveUploadTerminal,
+    PendingRlibSplitUploadTicket, PlannedRlibSplitDisposition, PlannedRlibSplitSliceEntry,
     QueueWaiterGuard, ResumeDtltoResult, S3InflightGuard, SessionLeaseError, ShardedAssignment,
     WorkerDigestLease, extract_crate_name_from_execute_request,
 };
@@ -73,7 +74,8 @@ use crate::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse, BitcodeCguResult,
     BitcodeCguTask, BitcodeShardSpec, BlobChunk, BuildSourceProto, BuildStatusProto,
     CHUNK_SIZE_BYTES, CObjectResult, ClusterStatus, ConfirmPresignedUploadsRequest,
-    ConfirmPresignedUploadsResponse, CoordinatorToWorker, CratesIoHint, CreateTokenRequest,
+    ConfirmPresignedUploadsResponse, ConfirmRlibSplitUploadRequest,
+    ConfirmRlibSplitUploadResponse, CoordinatorToWorker, CratesIoHint, CreateTokenRequest,
     CreateTokenResponse, DeliverShardObjects, DirectBlobHint, DownloadBlobRequest,
     DrainWorkerRequest, DrainWorkerResponse, DrainWorkerSignal, DriverKind, DtltoLeaderParkAck,
     DtltoLeaderResumeGrant, DtltoOutputArtifactKind, DtltoTransientChunk,
@@ -88,7 +90,8 @@ use crate::proto::{
     InputKind, InstallToolchain, JobSlotsGrant, LeasePrewarmSpecsRequest,
     LeasePrewarmSpecsResponse, LinkFallbackEvent, LinkMode, ListAdminEventsRequest,
     ListAdminEventsResponse, ListBuildsRequest, ListBuildsResponse, ListTokensRequest,
-    ListTokensResponse, ListWorkersRequest, ListWorkersResponse,
+    ListTokensResponse, ListWorkersRequest, ListWorkersResponse, LookupRlibSplitCacheRequest,
+    LookupRlibSplitCacheResponse,
     MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES, MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
     MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
     MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES,
@@ -101,7 +104,9 @@ use crate::proto::{
     ReportBuildRequest, ReportBuildResponse, ReportPrewarmResultRequest,
     ReportPrewarmResultResponse, RequestDtltoOutputUploadUrlRequest,
     RequestDtltoOutputUploadUrlResponse, RequestPresignedUploadUrlsRequest,
-    RequestPresignedUploadUrlsResponse, ConfirmDtltoOutputUploadRequest,
+    RequestPresignedUploadUrlsResponse, RequestRlibSplitUploadPlanRequest,
+    RequestRlibSplitUploadPlanResponse, RlibSplitPlannedSlice, RlibSplitSliceDisposition,
+    RlibSplitSliceDownload, ConfirmDtltoOutputUploadRequest,
     ConfirmDtltoOutputUploadResponse, RevokeTokenRequest, RevokeTokenResponse,
     RotateTokenRequest, RotateTokenResponse, SetTenantSuspendedRequest, SetTenantSuspendedResponse,
     ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec, ShardsAccepted,
@@ -9664,6 +9669,12 @@ async fn run_execute_dispatch_body(
                                                     verified_size,
                                                     &worker_id,
                                                 );
+                                                state.record_rlib_split_publish_grant(
+                                                    &job_id,
+                                                    &out.digest,
+                                                    worker_owner_token.as_deref(),
+                                                    &caller_namespace,
+                                                );
                                             }
                                         }
                                     }
@@ -12664,6 +12675,738 @@ impl DtltoService for DtltoServiceImpl {
         Ok(Response::new(VerifyAndPinJobDwoOutputsResponse {
             ok,
             missing_digests,
+        }))
+    }
+
+    async fn request_rlib_split_upload_plan(
+        &self,
+        request: Request<RequestRlibSplitUploadPlanRequest>,
+    ) -> Result<Response<RequestRlibSplitUploadPlanResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Worker],
+            "DtltoService/RequestRlibSplitUploadPlan",
+        )?;
+        let caller_worker_token_id: Option<&str> = match &principal {
+            AuthPrincipal::Worker { token_id, .. } => Some(token_id.as_str()),
+            AuthPrincipal::Legacy => None,
+            _ => return Err(Status::permission_denied("unauthorized caller")),
+        };
+        let reject_plan = |reason: String| {
+            Response::new(RequestRlibSplitUploadPlanResponse {
+                accepted: false,
+                rejected_reason: reason,
+                ticket_id: String::new(),
+                planned_slices: Vec::new(),
+            })
+        };
+
+        let req = request.into_inner();
+        if let Err(err) = crate::dtlto_validate::validate_dtlto_id("job_id", &req.job_id) {
+            return Ok(reject_plan(err));
+        }
+        if !crate::dtlto_validate::is_valid_blake3_hex(&req.rlib_digest) {
+            return Ok(reject_plan(format!(
+                "invalid rlib_digest {:?}",
+                req.rlib_digest
+            )));
+        }
+        let Some(manifest) = req.manifest else {
+            return Ok(reject_plan("missing rlib split manifest".to_string()));
+        };
+        let validated = match crate::dtlto_validate::validate_rlib_split_manifest(&manifest) {
+            Ok(v) => v,
+            Err(err) => return Ok(reject_plan(err)),
+        };
+
+        let Some(namespace) = self.state.verify_rlib_split_publish_grant(
+            &req.job_id,
+            &req.rlib_digest,
+            caller_worker_token_id,
+        ) else {
+            return Ok(reject_plan(
+                "no valid publish grant for (job_id, rlib_digest)".to_string(),
+            ));
+        };
+
+        let cache_key = match crate::dtlto_validate::compute_rlib_split_cache_key(
+            &namespace,
+            &req.rlib_digest,
+            req.extract_embedded_llvmbc,
+            req.split_llvm_major,
+            req.split_uniquified,
+            req.split_manifest_version,
+        ) {
+            Ok(k) => k,
+            Err(err) => return Ok(reject_plan(err)),
+        };
+
+        let max_entries = self.state.config.rlib_split_cache_max_entries_per_tenant;
+        let max_bytes = self.state.config.rlib_split_cache_max_bytes_per_tenant;
+        if max_entries == 0 || max_bytes == 0 || validated.unique_slice_bytes > max_bytes {
+            return Ok(reject_plan(
+                "rlib split cache disabled or manifest exceeds tenant cap".to_string(),
+            ));
+        }
+
+        let mut planned_slices = Vec::with_capacity(validated.unique_slices.len());
+        let mut planned_ticket_slices = Vec::with_capacity(validated.unique_slices.len());
+
+        for slice in &validated.unique_slices {
+            let spill_in_flight = self.state.is_s3_spill_in_flight(&slice.digest);
+            let same_tenant_visible = !self.state.is_multi_tenant()
+                || self.state.cas_visibility.as_ref().is_some_and(|vis| {
+                    vis.is_public(&slice.digest)
+                        || vis.has_dtlto_blob(&namespace, &slice.digest)
+                        || vis.is_visible(&namespace, &slice.digest)
+                });
+            let already_present = !spill_in_flight
+                && same_tenant_visible
+                && matches!(
+                    self.state
+                        .pin_or_verify_blob_any_tier(&slice.digest, Duration::ZERO),
+                    Ok((_, actual_size)) if actual_size == slice.raw_size
+                );
+
+            let (ticket_disp, proto_disp, presigned_put_url, expires_at_unix_secs) =
+                if already_present {
+                    (
+                        PlannedRlibSplitDisposition::AlreadyPresent,
+                        RlibSplitSliceDisposition::AlreadyPresent,
+                        String::new(),
+                        0,
+                    )
+                } else if let Some(ref s3) = self.state.s3_cas
+                    && slice.raw_size >= s3.tier_threshold_bytes()
+                    && !spill_in_flight
+                    && s3.get_meta(&slice.digest).is_none()
+                {
+                    match s3.presign_put(&slice.digest) {
+                        Ok(presigned) => (
+                            PlannedRlibSplitDisposition::PresignedPut,
+                            RlibSplitSliceDisposition::PresignedPut,
+                            presigned.url,
+                            presigned.expires_at_unix_secs,
+                        ),
+                        Err(err) => {
+                            tracing::warn!(
+                                job_id = %req.job_id,
+                                digest = %slice.digest,
+                                error = %err,
+                                "failed to presign rlib split slice PUT; falling back to gRPC upload"
+                            );
+                            (
+                                PlannedRlibSplitDisposition::GrpcUpload,
+                                RlibSplitSliceDisposition::GrpcUpload,
+                                String::new(),
+                                0,
+                            )
+                        }
+                    }
+                } else {
+                    (
+                        PlannedRlibSplitDisposition::GrpcUpload,
+                        RlibSplitSliceDisposition::GrpcUpload,
+                        String::new(),
+                        0,
+                    )
+                };
+
+            planned_ticket_slices.push(PlannedRlibSplitSliceEntry {
+                digest: slice.digest.clone(),
+                raw_size: slice.raw_size,
+                disposition: ticket_disp,
+            });
+            planned_slices.push(RlibSplitPlannedSlice {
+                digest: slice.digest.clone(),
+                disposition: proto_disp as i32,
+                presigned_put_url,
+                expires_at_unix_secs,
+            });
+        }
+
+        let ticket_ttl = self
+            .state
+            .s3_cas
+            .as_ref()
+            .map_or(Duration::from_secs(15 * 60), |s3| {
+                Duration::from_secs(s3.presign_ttl_secs().saturating_add(60))
+            });
+        let ticket = PendingRlibSplitUploadTicket {
+            owner_token_id: caller_worker_token_id.map(str::to_string),
+            namespace,
+            cache_key,
+            manifest,
+            unique_slices: planned_ticket_slices,
+            unique_slice_bytes: validated.unique_slice_bytes,
+            expires_at: Instant::now() + ticket_ttl,
+        };
+        let ticket_id = match self.state.insert_pending_rlib_split_ticket(ticket) {
+            Ok(id) => id,
+            Err(reason) => return Ok(reject_plan(reason)),
+        };
+
+        Ok(Response::new(RequestRlibSplitUploadPlanResponse {
+            accepted: true,
+            rejected_reason: String::new(),
+            ticket_id,
+            planned_slices,
+        }))
+    }
+
+    async fn confirm_rlib_split_upload(
+        &self,
+        request: Request<ConfirmRlibSplitUploadRequest>,
+    ) -> Result<Response<ConfirmRlibSplitUploadResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Worker],
+            "DtltoService/ConfirmRlibSplitUpload",
+        )?;
+        let caller_worker_token_id: Option<&str> = match &principal {
+            AuthPrincipal::Worker { token_id, .. } => Some(token_id.as_str()),
+            AuthPrincipal::Legacy => None,
+            _ => return Err(Status::permission_denied("unauthorized caller")),
+        };
+        let reject_confirm = |err: String| {
+            Response::new(ConfirmRlibSplitUploadResponse {
+                confirmed: false,
+                error: err,
+            })
+        };
+
+        let req = request.into_inner();
+        crate::dtlto_validate::validate_dtlto_id("ticket_id", &req.ticket_id)
+            .map_err(Status::invalid_argument)?;
+
+        // Step 1 (OUTSIDE pin_evict_gate): peek ticket and run async S3 HEAD checks.
+        let Some(peeked) = self
+            .state
+            .peek_pending_rlib_split_ticket(&req.ticket_id, caller_worker_token_id)
+        else {
+            return Ok(reject_confirm(
+                "unknown or expired split upload ticket".to_string(),
+            ));
+        };
+
+        let mut s3_sizes: HashMap<String, u64> = HashMap::new();
+        for slice in &peeked.unique_slices {
+            if slice.disposition == PlannedRlibSplitDisposition::PresignedPut {
+                let Some(ref s3) = self.state.s3_cas else {
+                    return Ok(reject_confirm(
+                        "S3 CAS not configured for presigned split slice".to_string(),
+                    ));
+                };
+                match s3.head_object(&slice.digest).await {
+                    Ok(Some(s3_size)) if s3_size > 0 => {
+                        s3_sizes.insert(slice.digest.clone(), s3_size);
+                    }
+                    Ok(_) => {
+                        return Ok(reject_confirm(format!(
+                            "S3 split slice {} missing or empty",
+                            slice.digest
+                        )));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            ticket_id = %req.ticket_id,
+                            digest = %slice.digest,
+                            error = %err,
+                            "S3 HEAD failed during ConfirmRlibSplitUpload"
+                        );
+                        return Ok(reject_confirm(format!(
+                            "S3 HEAD failed for split slice {}: {err}",
+                            slice.digest
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Step 2 & 3 (UNDER pin_evict_gate.read()): consume ticket, validate ALL slices before ANY
+        // mutation, then commit S3 metadata, visibility, and ActionCache row.
+        let (ticket_ns, unreferenced_evicted_digests) = {
+            let _gate = self.state.pin_evict_gate_read();
+            let Some(ticket) = self
+                .state
+                .take_pending_rlib_split_ticket(&req.ticket_id, caller_worker_token_id)
+            else {
+                return Ok(reject_confirm(
+                    "split upload ticket revoked or expired".to_string(),
+                ));
+            };
+
+            let vis_allows = |digest: &str| {
+                !self.state.is_multi_tenant()
+                    || self.state.cas_visibility.as_ref().is_some_and(|vis| {
+                        vis.is_public(digest)
+                            || vis.has_dtlto_blob(&ticket.namespace, digest)
+                            || vis.is_visible(&ticket.namespace, digest)
+                    })
+            };
+            let worker_tids: Vec<&str> = caller_worker_token_id.into_iter().collect();
+            let mut local_pins: Vec<PinGuard> = Vec::new();
+
+            for slice in &ticket.unique_slices {
+                match slice.disposition {
+                    PlannedRlibSplitDisposition::PresignedPut => {
+                        let Some(ref s3) = self.state.s3_cas else {
+                            return Ok(reject_confirm("S3 CAS not configured".to_string()));
+                        };
+                        if self.state.is_s3_spill_in_flight(&slice.digest) {
+                            return Ok(reject_confirm(format!(
+                                "S3 operation in flight for split slice {}",
+                                slice.digest
+                            )));
+                        }
+                        if self.state.is_multi_tenant()
+                            && s3.get_meta(&slice.digest).is_some()
+                            && !vis_allows(&slice.digest)
+                        {
+                            return Ok(reject_confirm(format!(
+                                "split slice {} owned privately by another tenant",
+                                slice.digest
+                            )));
+                        }
+                        if let Some(meta) = s3.get_meta(&slice.digest)
+                            && meta.raw_size_bytes != slice.raw_size
+                        {
+                            return Ok(reject_confirm(format!(
+                                "S3 metadata size mismatch for split slice {}: existing {}, reported {}",
+                                slice.digest, meta.raw_size_bytes, slice.raw_size
+                            )));
+                        }
+                        if !s3_sizes.contains_key(&slice.digest) {
+                            return Ok(reject_confirm(format!(
+                                "missing S3 HEAD size for split slice {}",
+                                slice.digest
+                            )));
+                        }
+                    }
+                    PlannedRlibSplitDisposition::GrpcUpload => {
+                        if !self.state.verify_worker_output_provenance(
+                            &worker_tids,
+                            &ticket.namespace,
+                            &slice.digest,
+                        ) {
+                            return Ok(reject_confirm(format!(
+                                "missing worker UploadBlob provenance for split slice {}",
+                                slice.digest
+                            )));
+                        }
+                        match self
+                            .state
+                            .pin_or_verify_blob_any_tier(&slice.digest, Duration::ZERO)
+                        {
+                            Ok((pin_opt, actual_size)) if actual_size == slice.raw_size => {
+                                if let Some(pin) = pin_opt {
+                                    local_pins.push(pin);
+                                }
+                            }
+                            Ok((_, actual_size)) => {
+                                return Ok(reject_confirm(format!(
+                                    "split slice {} size mismatch: expected {}, got {actual_size}",
+                                    slice.digest, slice.raw_size
+                                )));
+                            }
+                            Err(err) => {
+                                return Ok(reject_confirm(format!(
+                                    "split slice {} missing from CAS: {err}",
+                                    slice.digest
+                                )));
+                            }
+                        }
+                    }
+                    PlannedRlibSplitDisposition::AlreadyPresent => {
+                        if !vis_allows(&slice.digest) {
+                            return Ok(reject_confirm(format!(
+                                "split slice {} not visible to tenant",
+                                slice.digest
+                            )));
+                        }
+                        match self
+                            .state
+                            .pin_or_verify_blob_any_tier(&slice.digest, Duration::ZERO)
+                        {
+                            Ok((pin_opt, actual_size)) if actual_size == slice.raw_size => {
+                                if let Some(pin) = pin_opt {
+                                    local_pins.push(pin);
+                                }
+                            }
+                            Ok((_, actual_size)) => {
+                                return Ok(reject_confirm(format!(
+                                    "split slice {} size mismatch: expected {}, got {actual_size}",
+                                    slice.digest, slice.raw_size
+                                )));
+                            }
+                            Err(err) => {
+                                return Ok(reject_confirm(format!(
+                                    "split slice {} missing from CAS: {err}",
+                                    slice.digest
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Step 3: All slices validated — perform mutations.
+            for slice in &ticket.unique_slices {
+                if slice.disposition == PlannedRlibSplitDisposition::PresignedPut {
+                    let s3 = self.state.s3_cas.as_ref().expect("checked in Step 2");
+                    let s3_size = s3_sizes[&slice.digest];
+                    s3.record_uploaded(&slice.digest, slice.raw_size, s3_size)
+                        .map_err(|e| {
+                            let msg = format!(
+                                "failed to record rlib split S3 upload metadata for {}: {e}",
+                                slice.digest
+                            );
+                            self.state.admin_events.record(
+                                AdminEventSeverity::Error,
+                                AdminEventCategory::CasError,
+                                None,
+                                None,
+                                None,
+                                &msg,
+                            );
+                            Status::internal(msg)
+                        })?;
+                }
+            }
+
+            let mut had_vis: Vec<(String, bool)> = Vec::with_capacity(ticket.unique_slices.len());
+            if let Some(ref vis) = self.state.cas_visibility {
+                for slice in &ticket.unique_slices {
+                    had_vis.push((
+                        slice.digest.clone(),
+                        vis.has_dtlto_blob(&ticket.namespace, &slice.digest),
+                    ));
+                }
+                let mut recorded_vis: Vec<(String, bool)> = Vec::with_capacity(had_vis.len());
+                for (slice, (_, prev_had)) in ticket.unique_slices.iter().zip(had_vis.iter()) {
+                    if let Err(err) =
+                        vis.record_dtlto_blob(&ticket.namespace, &slice.digest, slice.raw_size)
+                    {
+                        tracing::warn!(
+                            namespace = %ticket.namespace,
+                            digest = %slice.digest,
+                            error = %err,
+                            "failed to record split slice visibility; rolling back"
+                        );
+                        for (d, was_present) in &recorded_vis {
+                            if !*was_present
+                                && !self
+                                    .state
+                                    .action_cache
+                                    .is_dtlto_digest_referenced(&ticket.namespace, d)
+                                    .unwrap_or(true)
+                            {
+                                let _ = vis.remove_dtlto_namespace_digest(&ticket.namespace, d);
+                            }
+                        }
+                        return Ok(reject_confirm(format!(
+                            "failed to record split slice visibility: {err}"
+                        )));
+                    }
+                    recorded_vis.push((slice.digest.clone(), *prev_had));
+                }
+            }
+
+            let unique_slice_digests: Vec<String> = ticket
+                .unique_slices
+                .iter()
+                .map(|s| s.digest.clone())
+                .collect();
+            let put_outcome = match self.state.action_cache.put_rlib_split_manifest(
+                &ticket.namespace,
+                &ticket.cache_key,
+                &ticket.manifest,
+                &unique_slice_digests,
+                ticket.unique_slice_bytes,
+                self.state.config.rlib_split_cache_max_entries_per_tenant,
+                self.state.config.rlib_split_cache_max_bytes_per_tenant,
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    tracing::warn!(
+                        namespace = %ticket.namespace,
+                        cache_key = %ticket.cache_key,
+                        error = %err,
+                        "failed to persist rlib split manifest; rolling back slice visibility"
+                    );
+                    if let Some(ref vis) = self.state.cas_visibility {
+                        for (d, prev_had) in &had_vis {
+                            if !*prev_had
+                                && !self
+                                    .state
+                                    .action_cache
+                                    .is_dtlto_digest_referenced(&ticket.namespace, d)
+                                    .unwrap_or(true)
+                            {
+                                let _ = vis.remove_dtlto_namespace_digest(&ticket.namespace, d);
+                            }
+                        }
+                    }
+                    return Ok(reject_confirm(format!(
+                        "failed to persist rlib split manifest: {err}"
+                    )));
+                }
+            };
+            drop(local_pins);
+            (ticket.namespace, put_outcome.unreferenced_evicted_digests)
+        };
+
+        // Step 4 (OUTSIDE pin_evict_gate): reclaim any unreferenced evicted digests.
+        if !unreferenced_evicted_digests.is_empty() {
+            let s3_guards = self
+                .state
+                .reclaim_evicted_dtlto_blobs(&ticket_ns, &unreferenced_evicted_digests);
+            spawn_s3_delete_guards(&self.state, s3_guards);
+        }
+
+        Ok(Response::new(ConfirmRlibSplitUploadResponse {
+            confirmed: true,
+            error: String::new(),
+        }))
+    }
+
+    async fn lookup_rlib_split_cache(
+        &self,
+        request: Request<LookupRlibSplitCacheRequest>,
+    ) -> Result<Response<LookupRlibSplitCacheResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Worker],
+            "DtltoService/LookupRlibSplitCache",
+        )?;
+        let caller_worker_token_id: Option<&str> = match &principal {
+            AuthPrincipal::Worker { token_id, .. } => Some(token_id.as_str()),
+            AuthPrincipal::Legacy => None,
+            _ => return Err(Status::permission_denied("unauthorized caller")),
+        };
+
+        let req = request.into_inner();
+        crate::dtlto_validate::validate_dtlto_id("link_job_id", &req.link_job_id)
+            .map_err(Status::invalid_argument)?;
+        if !crate::dtlto_validate::is_valid_blake3_hex(&req.rlib_digest) {
+            return Err(Status::invalid_argument(format!(
+                "invalid rlib_digest {:?}",
+                req.rlib_digest
+            )));
+        }
+        if req.split_llvm_major == 0 {
+            return Ok(Response::new(LookupRlibSplitCacheResponse {
+                hit: false,
+                manifest: None,
+                downloads: Vec::new(),
+            }));
+        }
+
+        // Step 1 (brief self.inner lock inside helper): authorize active link job & input rlib.
+        let namespace = self.state.authorize_active_link_rlib_lookup(
+            &req.link_job_id,
+            &req.rlib_digest,
+            caller_worker_token_id,
+        )?;
+
+        let Ok(cache_key) = crate::dtlto_validate::compute_rlib_split_cache_key(
+            &namespace,
+            &req.rlib_digest,
+            req.extract_embedded_llvmbc,
+            req.split_llvm_major,
+            req.split_uniquified,
+            req.split_manifest_version,
+        ) else {
+            return Ok(Response::new(LookupRlibSplitCacheResponse {
+                hit: false,
+                manifest: None,
+                downloads: Vec::new(),
+            }));
+        };
+
+        // Step 2 (UNDER pin_evict_gate.read()): verify manifest, visibility, existence & pins.
+        let mut hit_manifest: Option<crate::proto::RlibSplitManifestProto> = None;
+        let mut downloads: Vec<RlibSplitSliceDownload> = Vec::new();
+        let mut local_pins: Vec<PinGuard> = Vec::new();
+        let mut s3_pins: Vec<String> = Vec::new();
+        let mut all_slice_digests: Vec<String> = Vec::new();
+        let mut orphaned_digests: Vec<String> = Vec::new();
+
+        {
+            let _gate = self.state.pin_evict_gate_read();
+            match self
+                .state
+                .action_cache
+                .get_rlib_split_manifest(&namespace, &cache_key)
+            {
+                Err(err) => {
+                    tracing::warn!(
+                        namespace = %namespace,
+                        cache_key = %cache_key,
+                        error = %err,
+                        "failed to read rlib_split_cache; failing open to cache miss"
+                    );
+                }
+                Ok(None) => {}
+                Ok(Some(manifest)) => {
+                    match crate::dtlto_validate::validate_rlib_split_manifest(&manifest) {
+                        Err(err) => {
+                            tracing::warn!(
+                                namespace = %namespace,
+                                cache_key = %cache_key,
+                                error = %err,
+                                "corrupt cached rlib split manifest; deleting stale row"
+                            );
+                            orphaned_digests = self
+                                .state
+                                .action_cache
+                                .delete_rlib_split_manifest(&namespace, &cache_key)
+                                .unwrap_or_default();
+                        }
+                        Ok(validated) => {
+                            let mut all_ok = true;
+                            for slice in &validated.unique_slices {
+                                let vis_ok = self.state.cas_visibility.as_ref().is_none_or(|vis| {
+                                    vis.has_dtlto_blob(&namespace, &slice.digest)
+                                        || vis.is_visible(&namespace, &slice.digest)
+                                        || vis.is_public(&slice.digest)
+                                });
+                                if !vis_ok {
+                                    all_ok = false;
+                                    break;
+                                }
+                                match self
+                                    .state
+                                    .pin_or_verify_blob_any_tier(&slice.digest, Duration::ZERO)
+                                {
+                                    Ok((maybe_local_pin, actual_size))
+                                        if actual_size == slice.raw_size =>
+                                    {
+                                        if let Some(pin) = maybe_local_pin {
+                                            local_pins.push(pin);
+                                        } else {
+                                            self.state.add_dtlto_s3_pins_for_split(
+                                                std::slice::from_ref(&slice.digest),
+                                            );
+                                            s3_pins.push(slice.digest.clone());
+                                        }
+                                    }
+                                    _ => {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !all_ok {
+                                drop(local_pins);
+                                local_pins = Vec::new();
+                                if !s3_pins.is_empty() {
+                                    self.state.remove_dtlto_s3_pins_for_split(&s3_pins);
+                                    s3_pins.clear();
+                                }
+                                orphaned_digests = self
+                                    .state
+                                    .action_cache
+                                    .delete_rlib_split_manifest(&namespace, &cache_key)
+                                    .unwrap_or_default();
+                            } else {
+                                downloads.reserve(validated.unique_slices.len());
+                                all_slice_digests.reserve(validated.unique_slices.len());
+                                for slice in &validated.unique_slices {
+                                    all_slice_digests.push(slice.digest.clone());
+                                    let (presigned_get_url, expires_at_unix_secs) =
+                                        if let Some(ref s3) = self.state.s3_cas
+                                            && s3.contains(&slice.digest)
+                                        {
+                                            match s3.presign_get(&slice.digest) {
+                                                Ok(p) => (p.url, p.expires_at_unix_secs),
+                                                Err(err) => {
+                                                    tracing::warn!(
+                                                        namespace = %namespace,
+                                                        digest = %slice.digest,
+                                                        error = %err,
+                                                        "failed to presign GET for rlib split slice; falling back to gRPC CAS"
+                                                    );
+                                                    (String::new(), 0)
+                                                }
+                                            }
+                                        } else {
+                                            (String::new(), 0)
+                                        };
+                                    downloads.push(RlibSplitSliceDownload {
+                                        digest: slice.digest.clone(),
+                                        raw_size: slice.raw_size,
+                                        presigned_get_url,
+                                        expires_at_unix_secs,
+                                    });
+                                }
+                                hit_manifest = Some(manifest);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 3 (OUTSIDE pin_evict_gate): stale-row reclamation, miss grant, or hit lease attach.
+        if !orphaned_digests.is_empty() {
+            let s3_guards = self
+                .state
+                .reclaim_evicted_dtlto_blobs(&namespace, &orphaned_digests);
+            spawn_s3_delete_guards(&self.state, s3_guards);
+        }
+
+        let Some(manifest) = hit_manifest else {
+            self.state.record_rlib_split_publish_grant(
+                &req.link_job_id,
+                &req.rlib_digest,
+                caller_worker_token_id,
+                &namespace,
+            );
+            return Ok(Response::new(LookupRlibSplitCacheResponse {
+                hit: false,
+                manifest: None,
+                downloads: Vec::new(),
+            }));
+        };
+
+        if let Some(ref vis) = self.state.cas_visibility
+            && let Err(err) = vis.touch_dtlto_blobs(&namespace, &all_slice_digests)
+        {
+            tracing::warn!(
+                namespace = %namespace,
+                error = %err,
+                "failed to touch dtlto_cas_visibility for rlib split hit slices"
+            );
+        }
+
+        let authed_digests = if let Some(tok) = caller_worker_token_id {
+            self.state
+                .add_worker_digest_auth_for_split(tok, &all_slice_digests);
+            all_slice_digests
+        } else {
+            Vec::new()
+        };
+
+        if !self.state.attach_rlib_split_lookup_lease(
+            &req.link_job_id,
+            caller_worker_token_id,
+            local_pins,
+            s3_pins,
+            authed_digests,
+        ) {
+            return Err(Status::failed_precondition(
+                "link job is no longer active",
+            ));
+        }
+
+        Ok(Response::new(LookupRlibSplitCacheResponse {
+            hit: true,
+            manifest: Some(manifest),
+            downloads,
         }))
     }
 }
@@ -37244,5 +37987,1508 @@ mod tests {
                 .is_none(),
             "pinned .dwo must record visibility with is_linked_binary = false"
         );
+    }
+
+    fn make_test_rlib_split_manifest(
+        seed: u8,
+        slice_size: u64,
+    ) -> (crate::proto::RlibSplitManifestProto, Vec<(String, Vec<u8>)>) {
+        let mut slices = Vec::with_capacity(8);
+        let mut blobs = Vec::with_capacity(8);
+        for p in 0..8usize {
+            let mut data = vec![seed.wrapping_add(p as u8); slice_size as usize];
+            let tag = format!("slice-{seed}-{p}");
+            let copy_len = tag.len().min(data.len());
+            data[..copy_len].copy_from_slice(&tag.as_bytes()[..copy_len]);
+            let digest = blake3::hash(&data).to_hex().to_string();
+            slices.push(crate::proto::RlibSplitSliceSpec {
+                file_name: format!("m0_p{p}.bc"),
+                digest: digest.clone(),
+                raw_size: data.len() as u64,
+            });
+            blobs.push((digest, data));
+        }
+        let manifest = crate::proto::RlibSplitManifestProto {
+            members: vec![crate::proto::RlibSplitMemberSpec {
+                member_idx: 0,
+                orig_bitcode_size: 128 * 1024 * 1024,
+                slices,
+            }],
+        };
+        (manifest, blobs)
+    }
+
+    fn stage_test_blob(state: &CoordinatorState, ns: Option<&str>, bytes: &[u8]) -> String {
+        let digest = state
+            .cas
+            .put_bytes(None, false, bytes, Duration::from_secs(60))
+            .unwrap();
+        if let (Some(vis), Some(ns)) = (&state.cas_visibility, ns) {
+            vis.record_blob(ns, &digest, bytes.len() as u64).unwrap();
+        }
+        digest
+    }
+
+    fn make_test_dtlto_link_request(
+        state: &CoordinatorState,
+        ns: Option<&str>,
+        rlib_digest: &str,
+    ) -> ExecuteRequest {
+        let sysroot_digest = stage_test_blob(state, ns, b"test-sysroot-tree-bundle");
+        ExecuteRequest {
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "my_bin".to_string(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "src/main.rs".to_string(),
+            ],
+            input_manifest: vec![
+                InputFile {
+                    canonical_path: "deps/libhuge.rlib".to_string(),
+                    kind: InputKind::Regular as i32,
+                    digest: rlib_digest.to_string(),
+                    is_executable: false,
+                    symlink_target: String::new(),
+                },
+                InputFile {
+                    canonical_path: "sysroot".to_string(),
+                    kind: InputKind::TreeBundle as i32,
+                    digest: sysroot_digest,
+                    is_executable: false,
+                    symlink_target: String::new(),
+                },
+            ],
+            llvm_version: "22.0".to_string(),
+            link_mode: LinkMode::ClientVirtualSysroot as i32,
+            thinlto_mode: crate::proto::ThinLtoMode::ScopedRlibDtlto as i32,
+            ..sample_execute_request(Vec::new(), None)
+        }
+    }
+
+    #[tokio::test]
+    async fn rlib_split_cache_rpc_full_roundtrip_local_cas_and_legacy_mode() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        // Part A: Multi-tenant local-CAS roundtrip via real JobCompleted publish grant.
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let make_tok = |role: AuthRole, tenant_id: Option<&str>, label: &str| {
+            let c = store
+                .create_token(CreateTokenParams {
+                    role,
+                    tenant_id: tenant_id.map(str::to_string),
+                    allowed_pools: vec!["default".to_string()],
+                    worker_id_prefix: None,
+                    quotas: tenant_id.map(|_| TenantQuotas::pro()),
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap();
+            (c.record.token_id, c.plaintext_token)
+        };
+        let (_, tenant_a) = make_tok(AuthRole::Tenant, Some("tenant-a"), "ta");
+        let (tok_a, secret_a) = make_tok(AuthRole::Worker, None, "wa");
+        let (tok_b, secret_b) = make_tok(AuthRole::Worker, None, "wb");
+        let ic_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let mut tc_a = sample_toolchain();
+        tc_a.llvm_version = "22.0".to_string();
+        let (wa_tx, mut wa_rx) = {
+            let mut wc = WorkerServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                ic_for(&secret_a),
+            ));
+            let (tx, rx) = mpsc::channel(32);
+            tx.send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: "w-split-a".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![tc_a],
+                    speed_score: 10.0,
+                    sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                    tenant_pool: "default".to_string(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+            let mut stream = wc
+                .worker_session(ReceiverStream::new(rx))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(matches!(
+                stream.message().await.unwrap().unwrap().msg,
+                Some(coordinator_to_worker::Msg::Registered(_))
+            ));
+            (tx, stream)
+        };
+
+        // Compile a giant .rlib on Worker A so JobCompleted records the publish grant.
+        let mut exec_a = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_a),
+        ));
+        let mut rlib_compile_req = sample_execute_request(Vec::new(), None);
+        rlib_compile_req.llvm_version = "22.0".to_string();
+        rlib_compile_req.normalized_args = vec![
+            "--crate-name".to_string(),
+            "huge_rlib".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "-C".to_string(),
+            "linker-plugin-lto".to_string(),
+            "src/lib.rs".to_string(),
+        ];
+        rlib_compile_req.omit_output_blobs = true;
+        let _compile_stream = exec_a
+            .execute(rlib_compile_req)
+            .await
+            .unwrap()
+            .into_inner();
+        let compile_job_id = match tokio::time::timeout(Duration::from_secs(3), wa_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob for rlib compile, got {other:?}"),
+        };
+
+        let rlib_bytes = vec![
+            0x5Au8;
+            crate::worker::rlib_unpack::PROACTIVE_RLIB_PREWARM_MIN_BYTES as usize
+        ];
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+        let mut cas_wa = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&secret_a),
+        ));
+        cas_wa
+            .upload_blob(tokio_stream::iter(
+                encode_blob_chunks(&rlib_digest, &rlib_bytes).unwrap(),
+            ))
+            .await
+            .unwrap();
+        wa_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: compile_job_id.clone(),
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        outputs: vec![OutputFile {
+                            rel_path: "libhuge.rlib".to_string(),
+                            digest: rlib_digest.clone(),
+                            size_bytes: rlib_bytes.len() as u64,
+                            is_executable: false,
+                        }],
+                        ..Default::default()
+                    }),
+                    inline_outputs: Vec::new(),
+                    duration_ms: 25,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
+                    binary_delta: None,
+                })),
+            })
+            .await
+            .unwrap();
+
+        // Wait briefly for the async JobCompleted handler to record the publish grant.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if coord
+                    .state
+                    .verify_rlib_split_publish_grant(&compile_job_id, &rlib_digest, Some(&tok_a))
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("JobCompleted should record rlib split publish grant");
+
+        // Worker A plans, uploads slices via UploadBlob, and confirms.
+        let (manifest, blobs) = make_test_rlib_split_manifest(1, 64);
+        let mut dtlto_wa = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&secret_a),
+        ));
+        let plan_resp = dtlto_wa
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: compile_job_id.clone(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: 1,
+                manifest: Some(manifest.clone()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(plan_resp.accepted, "rejected: {}", plan_resp.rejected_reason);
+        assert!(!plan_resp.ticket_id.is_empty());
+        assert_eq!(plan_resp.planned_slices.len(), 8);
+        for ps in &plan_resp.planned_slices {
+            assert_eq!(ps.disposition, RlibSplitSliceDisposition::GrpcUpload as i32);
+        }
+
+        for (digest, bytes) in &blobs {
+            cas_wa
+                .upload_blob(tokio_stream::iter(
+                    encode_blob_chunks(digest, bytes).unwrap(),
+                ))
+                .await
+                .unwrap();
+        }
+        let conf_resp = dtlto_wa
+            .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                ticket_id: plan_resp.ticket_id,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(conf_resp.confirmed, "confirm failed: {}", conf_resp.error);
+
+        // Connect Worker B (DTLTO leader with high speed score so it gets the link job).
+        let mut tc_b = sample_toolchain();
+        tc_b.llvm_version = "22.0".to_string();
+        tc_b.supports_sysroot_lld_linking = true;
+        tc_b.supports_dtlto_leader = true;
+        tc_b.supports_bundled_rust_lld = true;
+        let (wb_tx, mut wb_rx) = connect_binary_delta_sysroot_worker(
+            coord.channel.clone(),
+            "w-split-b",
+            4,
+            200.0,
+            vec![tc_b],
+            false,
+            Some(&secret_b),
+        )
+        .await;
+
+        let _link_stream = exec_a
+            .execute(make_test_dtlto_link_request(
+                &coord.state,
+                Some("tenant-a"),
+                &rlib_digest,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let link_job_id = match tokio::time::timeout(Duration::from_secs(3), wb_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob on Worker B, got {other:?}"),
+        };
+
+        let mut dtlto_wb = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&secret_b),
+        ));
+        let lookup_resp = dtlto_wb
+            .lookup_rlib_split_cache(LookupRlibSplitCacheRequest {
+                link_job_id: link_job_id.clone(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: 1,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(lookup_resp.hit);
+        assert_eq!(lookup_resp.manifest, Some(manifest.clone()));
+        assert_eq!(lookup_resp.downloads.len(), 8);
+        for dl in &lookup_resp.downloads {
+            assert!(dl.presigned_get_url.is_empty());
+            assert!(coord.state.cas.is_pinned(&dl.digest));
+            assert!(coord.state.can_worker_download_digest(&tok_b, &dl.digest));
+        }
+        let snap = coord.state.metrics_snapshot();
+        assert_eq!(
+            (snap.dtlto_cache_hits_total, snap.dtlto_cache_misses_total),
+            (0, 0)
+        );
+
+        // Finishing the link job drains the pinned split slices & worker digest auth.
+        wb_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: link_job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        ..Default::default()
+                    }),
+                    inline_outputs: Vec::new(),
+                    duration_ms: 10,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
+                    binary_delta: None,
+                })),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !coord.state.cas.is_pinned(&blobs[0].0)
+                    && !coord.state.can_worker_download_digest(&tok_b, &blobs[0].0)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("finishing link job should release split slice pins and digest auth");
+
+        // Part B: Single-tenant legacy mode roundtrip + split_llvm_major == 0 skip.
+        let leg = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = false;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let mut tc_leg = sample_toolchain();
+        tc_leg.llvm_version = "22.0".to_string();
+        tc_leg.supports_sysroot_lld_linking = true;
+        tc_leg.supports_dtlto_leader = true;
+        tc_leg.supports_bundled_rust_lld = true;
+        let (_leg_tx, mut leg_rx) = connect_binary_delta_sysroot_worker(
+            leg.channel.clone(),
+            "w-leg",
+            4,
+            10.0,
+            vec![tc_leg],
+            false,
+            None,
+        )
+        .await;
+        let leg_rlib_digest = stage_test_blob(&leg.state, None, b"legacy-rlib");
+        leg.state
+            .record_rlib_split_publish_grant("leg-compile-1", &leg_rlib_digest, None, "");
+        let (leg_manifest, leg_blobs) = make_test_rlib_split_manifest(2, 48);
+        let mut leg_dtlto = DtltoServiceClient::new(leg.channel.clone());
+        let leg_plan = leg_dtlto
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: "leg-compile-1".to_string(),
+                rlib_digest: leg_rlib_digest.clone(),
+                extract_embedded_llvmbc: false,
+                split_llvm_major: 22,
+                split_uniquified: false,
+                split_manifest_version: 1,
+                manifest: Some(leg_manifest.clone()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(leg_plan.accepted, "{}", leg_plan.rejected_reason);
+        let mut leg_cas = cas_client(leg.channel.clone());
+        for (d, b) in &leg_blobs {
+            leg_cas
+                .upload_blob(tokio_stream::iter(encode_blob_chunks(d, b).unwrap()))
+                .await
+                .unwrap();
+        }
+        let leg_conf = leg_dtlto
+            .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                ticket_id: leg_plan.ticket_id,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(leg_conf.confirmed, "{}", leg_conf.error);
+
+        let mut leg_exec = exec_client(leg.channel.clone());
+        let _leg_stream = leg_exec
+            .execute(make_test_dtlto_link_request(&leg.state, None, &leg_rlib_digest))
+            .await
+            .unwrap()
+            .into_inner();
+        let leg_link_id = match tokio::time::timeout(Duration::from_secs(3), leg_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected legacy AssignJob, got {other:?}"),
+        };
+
+        let zero_llvm = leg_dtlto
+            .lookup_rlib_split_cache(LookupRlibSplitCacheRequest {
+                link_job_id: leg_link_id.clone(),
+                rlib_digest: leg_rlib_digest.clone(),
+                extract_embedded_llvmbc: false,
+                split_llvm_major: 0,
+                split_uniquified: false,
+                split_manifest_version: 1,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!zero_llvm.hit);
+
+        let leg_hit = leg_dtlto
+            .lookup_rlib_split_cache(LookupRlibSplitCacheRequest {
+                link_job_id: leg_link_id,
+                rlib_digest: leg_rlib_digest,
+                extract_embedded_llvmbc: false,
+                split_llvm_major: 22,
+                split_uniquified: false,
+                split_manifest_version: 1,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(leg_hit.hit);
+        assert_eq!(leg_hit.manifest, Some(leg_manifest));
+    }
+
+    #[tokio::test]
+    async fn rlib_split_cache_rpc_miss_records_link_job_publish_grant() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let tenant_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("tenant-a".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: Some(TenantQuotas::pro()),
+                expires_at_unix_secs: None,
+                label: "ta".to_string(),
+            })
+            .unwrap()
+            .plaintext_token;
+        let worker_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "wb".to_string(),
+            })
+            .unwrap()
+            .plaintext_token;
+        let ic_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let mut tc = sample_toolchain();
+        tc.llvm_version = "22.0".to_string();
+        tc.supports_sysroot_lld_linking = true;
+        tc.supports_dtlto_leader = true;
+        tc.supports_bundled_rust_lld = true;
+        let (wb_tx, mut wb_rx) = connect_binary_delta_sysroot_worker(
+            coord.channel.clone(),
+            "w-miss-b",
+            4,
+            50.0,
+            vec![tc],
+            false,
+            Some(&worker_tok),
+        )
+        .await;
+
+        let rlib_digest = stage_test_blob(&coord.state, Some("tenant-a"), b"uncached-rlib");
+        let mut exec_a = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_tok),
+        ));
+        let _stream = exec_a
+            .execute(make_test_dtlto_link_request(
+                &coord.state,
+                Some("tenant-a"),
+                &rlib_digest,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let link_job_id = match tokio::time::timeout(Duration::from_secs(3), wb_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+
+        let mut dtlto_wb = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&worker_tok),
+        ));
+        let miss = dtlto_wb
+            .lookup_rlib_split_cache(LookupRlibSplitCacheRequest {
+                link_job_id: link_job_id.clone(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: 1,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!miss.hit);
+
+        // Link finishes; Worker B can still publish asynchronously using the grant from the miss.
+        wb_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: link_job_id.clone(),
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        ..Default::default()
+                    }),
+                    inline_outputs: Vec::new(),
+                    duration_ms: 15,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
+                    binary_delta: None,
+                })),
+            })
+            .await
+            .unwrap();
+
+        let (manifest, blobs) = make_test_rlib_split_manifest(3, 64);
+        let plan = dtlto_wb
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: link_job_id,
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: 1,
+                manifest: Some(manifest.clone()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(plan.accepted, "{}", plan.rejected_reason);
+        let mut cas_wb = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&worker_tok),
+        ));
+        for (d, b) in &blobs {
+            cas_wb
+                .upload_blob(tokio_stream::iter(encode_blob_chunks(d, b).unwrap()))
+                .await
+                .unwrap();
+        }
+        let conf = dtlto_wb
+            .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                ticket_id: plan.ticket_id,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(conf.confirmed, "{}", conf.error);
+
+        let key = crate::dtlto_validate::compute_rlib_split_cache_key(
+            "tenant-a",
+            &rlib_digest,
+            true,
+            22,
+            true,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            coord
+                .state
+                .action_cache
+                .get_rlib_split_manifest("tenant-a", &key)
+                .unwrap(),
+            Some(manifest)
+        );
+    }
+
+    #[tokio::test]
+    async fn rlib_split_cache_rpc_multi_tenant_isolation_and_cross_tenant_oracle_defense() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let make_tok = |role: AuthRole, tenant_id: Option<&str>, label: &str| {
+            let c = store
+                .create_token(CreateTokenParams {
+                    role,
+                    tenant_id: tenant_id.map(str::to_string),
+                    allowed_pools: if role == AuthRole::Admin {
+                        Vec::new()
+                    } else {
+                        vec!["default".to_string()]
+                    },
+                    worker_id_prefix: None,
+                    quotas: tenant_id.map(|_| TenantQuotas::pro()),
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap();
+            (c.record.token_id, c.plaintext_token)
+        };
+        let (_, tenant_a_sec) = make_tok(AuthRole::Tenant, Some("tenant-a"), "ta");
+        let (_, tenant_b_sec) = make_tok(AuthRole::Tenant, Some("tenant-b"), "tb");
+        let (_, admin_sec) = make_tok(AuthRole::Admin, None, "adm");
+        let (tok_a, sec_a) = make_tok(AuthRole::Worker, None, "wa");
+        let (_tok_b, sec_b) = make_tok(AuthRole::Worker, None, "wb");
+        let (_, sec_other) = make_tok(AuthRole::Worker, None, "wo");
+        let ic_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let rlib_digest = stage_test_blob(&coord.state, Some("tenant-b"), b"shared-rlib-oracle");
+        let other_rlib_digest = blake3::hash(b"unlisted-rlib").to_hex().to_string();
+        let (manifest, blobs) = make_test_rlib_split_manifest(4, 64);
+
+        // Tenant A publishes slices.
+        coord
+            .state
+            .record_rlib_split_publish_grant("job-a", &rlib_digest, Some(&tok_a), "tenant-a");
+        let mut dtlto_a = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&sec_a),
+        ));
+        let mut cas_a = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&sec_a),
+        ));
+        let plan_a = dtlto_a
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: "job-a".to_string(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: 1,
+                manifest: Some(manifest.clone()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(plan_a.accepted);
+        for (d, b) in &blobs {
+            cas_a
+                .upload_blob(tokio_stream::iter(encode_blob_chunks(d, b).unwrap()))
+                .await
+                .unwrap();
+        }
+        assert!(
+            dtlto_a
+                .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                    ticket_id: plan_a.ticket_id,
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .confirmed
+        );
+
+        // Tenant B worker with active link job cannot look up Tenant A's split.
+        let mut tc_b = sample_toolchain();
+        tc_b.llvm_version = "22.0".to_string();
+        tc_b.supports_sysroot_lld_linking = true;
+        tc_b.supports_dtlto_leader = true;
+        tc_b.supports_bundled_rust_lld = true;
+        let (_wb_tx, mut wb_rx) = connect_binary_delta_sysroot_worker(
+            coord.channel.clone(),
+            "w-iso-b",
+            4,
+            50.0,
+            vec![tc_b],
+            false,
+            Some(&sec_b),
+        )
+        .await;
+        let mut exec_b = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_b_sec),
+        ));
+        let _stream_b = exec_b
+            .execute(make_test_dtlto_link_request(
+                &coord.state,
+                Some("tenant-b"),
+                &rlib_digest,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let link_job_b = match tokio::time::timeout(Duration::from_secs(3), wb_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+
+        let mut dtlto_b = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&sec_b),
+        ));
+        let lookup_b = dtlto_b
+            .lookup_rlib_split_cache(LookupRlibSplitCacheRequest {
+                link_job_id: link_job_b.clone(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: 1,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!lookup_b.hit, "tenant-b must not read tenant-a's cached split");
+
+        // Wrong worker token & unlisted rlib_digest both return PermissionDenied.
+        let mut dtlto_other = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&sec_other),
+        ));
+        let wrong_tok_err = dtlto_other
+            .lookup_rlib_split_cache(LookupRlibSplitCacheRequest {
+                link_job_id: link_job_b.clone(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: 1,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(wrong_tok_err.code(), tonic::Code::PermissionDenied);
+
+        let unlisted_err = dtlto_b
+            .lookup_rlib_split_cache(LookupRlibSplitCacheRequest {
+                link_job_id: link_job_b.clone(),
+                rlib_digest: other_rlib_digest,
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: 1,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(unlisted_err.code(), tonic::Code::PermissionDenied);
+
+        // Tenant B now uses its publish grant from the miss to request a plan for the SAME slices:
+        // must get GrpcUpload (NO AlreadyPresent oracle) and CANNOT confirm without UploadBlob PoP!
+        let plan_b = dtlto_b
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: link_job_b.clone(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: 1,
+                manifest: Some(manifest.clone()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(plan_b.accepted);
+        for ps in &plan_b.planned_slices {
+            assert_eq!(
+                ps.disposition,
+                RlibSplitSliceDisposition::GrpcUpload as i32,
+                "cross-tenant slice must NOT return AlreadyPresent"
+            );
+        }
+        let unauthed_conf = dtlto_b
+            .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                ticket_id: plan_b.ticket_id,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!unauthed_conf.confirmed);
+
+        // After Tenant B uploads its own PoP via UploadBlob, it can plan & confirm.
+        let mut cas_b = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&sec_b),
+        ));
+        for (d, b) in &blobs {
+            cas_b
+                .upload_blob(tokio_stream::iter(encode_blob_chunks(d, b).unwrap()))
+                .await
+                .unwrap();
+        }
+        let plan_b2 = dtlto_b
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: link_job_b,
+                rlib_digest,
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: 1,
+                manifest: Some(manifest),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            dtlto_b
+                .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                    ticket_id: plan_b2.ticket_id,
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .confirmed
+        );
+
+        // Tenant & Admin principals are rejected on all 3 RPCs.
+        for bad_sec in [&tenant_a_sec, &admin_sec] {
+            let mut cli = DtltoServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                ic_for(bad_sec),
+            ));
+            assert_eq!(
+                cli.request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest::default())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            assert_eq!(
+                cli.confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest::default())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            assert_eq!(
+                cli.lookup_rlib_split_cache(LookupRlibSplitCacheRequest::default())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rlib_split_cache_rpc_s3_presigned_put_get_and_cross_tenant_collision() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tonic::service::interceptor::InterceptedService;
+
+        // Stateful mock S3 following service.rs:32039-32120 (PUT/HEAD/GET/DELETE).
+        let objects: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let objects_srv = Arc::clone(&objects);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let objects_conn = Arc::clone(&objects_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut parts = header_str.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let raw_path = parts.next().unwrap_or("");
+                    let key_path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
+                    let content_length = header_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if method == "PUT" {
+                        while buf.len() < header_end + content_length {
+                            let n = sock.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        let body = buf[header_end..header_end + content_length].to_vec();
+                        objects_conn.lock().unwrap().insert(key_path, body);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if method == "HEAD" {
+                        let len_opt = objects_conn.lock().unwrap().get(&key_path).map(Vec::len);
+                        if let Some(len) = len_opt {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                        }
+                    } else if method == "GET" {
+                        let data_opt = objects_conn.lock().unwrap().get(&key_path).cloned();
+                        if let Some(data) = data_opt {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.write_all(&data).await;
+                        } else {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                        }
+                    } else if method == "DELETE" {
+                        objects_conn.lock().unwrap().remove(&key_path);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+            cfg.coordinator.s3_bucket = Some("test-bucket".to_string());
+            cfg.coordinator.s3_region = "us-east-1".to_string();
+            cfg.coordinator.s3_endpoint_url = Some(format!("http://{addr}"));
+            cfg.coordinator.s3_prefix = "cas".to_string();
+            cfg.coordinator.s3_tier_threshold_bytes = 32;
+            cfg.coordinator.s3_access_key_id = Some("AKIAIOSFODNN7EXAMPLE".to_string());
+            cfg.coordinator.s3_secret_access_key = Some(
+                crate::transport::AuthTokenSecret::new(
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                )
+                .unwrap(),
+            );
+        })
+        .await;
+
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let make_tok = |role: AuthRole, tenant_id: Option<&str>, label: &str| {
+            let c = store
+                .create_token(CreateTokenParams {
+                    role,
+                    tenant_id: tenant_id.map(str::to_string),
+                    allowed_pools: vec!["default".to_string()],
+                    worker_id_prefix: None,
+                    quotas: tenant_id.map(|_| TenantQuotas::pro()),
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap();
+            (c.record.token_id, c.plaintext_token)
+        };
+        let (_, tenant_a_sec) = make_tok(AuthRole::Tenant, Some("tenant-a"), "ta");
+        let (tok_a, sec_a) = make_tok(AuthRole::Worker, None, "wa");
+        let (tok_b, sec_b) = make_tok(AuthRole::Worker, None, "wb");
+        let ic_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let rlib_digest = stage_test_blob(&coord.state, Some("tenant-a"), b"s3-giant-rlib");
+        let (manifest, blobs) = make_test_rlib_split_manifest(5, 64);
+
+        coord
+            .state
+            .record_rlib_split_publish_grant("s3-job-a", &rlib_digest, Some(&tok_a), "tenant-a");
+        let mut dtlto_a = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&sec_a),
+        ));
+        let plan_a = dtlto_a
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: "s3-job-a".to_string(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: 1,
+                manifest: Some(manifest.clone()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(plan_a.accepted);
+        for ps in &plan_a.planned_slices {
+            assert_eq!(ps.disposition, RlibSplitSliceDisposition::PresignedPut as i32);
+            assert!(!ps.presigned_put_url.is_empty());
+        }
+
+        // Missing S3 object on HEAD must fail confirmation without consuming the ticket.
+        let missing_conf = dtlto_a
+            .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                ticket_id: plan_a.ticket_id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!missing_conf.confirmed);
+
+        // PUT slices to mock S3, then confirm succeeds and records S3 index metadata.
+        let http = reqwest::Client::new();
+        for (ps, (_, bytes)) in plan_a.planned_slices.iter().zip(blobs.iter()) {
+            let resp = http
+                .put(&ps.presigned_put_url)
+                .body(bytes.clone())
+                .send()
+                .await
+                .unwrap();
+            assert!(resp.status().is_success());
+        }
+        let ok_conf = dtlto_a
+            .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                ticket_id: plan_a.ticket_id,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(ok_conf.confirmed, "{}", ok_conf.error);
+
+        // Tenant A lookup returns non-empty presigned_get_urls and pins S3-only slices in dtlto_s3_pins.
+        let mut tc_a = sample_toolchain();
+        tc_a.llvm_version = "22.0".to_string();
+        tc_a.supports_sysroot_lld_linking = true;
+        tc_a.supports_dtlto_leader = true;
+        tc_a.supports_bundled_rust_lld = true;
+        let (_wa_tx, mut wa_rx) = connect_binary_delta_sysroot_worker(
+            coord.channel.clone(),
+            "w-s3-a",
+            4,
+            50.0,
+            vec![tc_a],
+            false,
+            Some(&sec_a),
+        )
+        .await;
+        let mut exec_a = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_a_sec),
+        ));
+        let _stream_a = exec_a
+            .execute(make_test_dtlto_link_request(
+                &coord.state,
+                Some("tenant-a"),
+                &rlib_digest,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let link_job_a = match tokio::time::timeout(Duration::from_secs(3), wa_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+
+        let hit_a = dtlto_a
+            .lookup_rlib_split_cache(LookupRlibSplitCacheRequest {
+                link_job_id: link_job_a,
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: 1,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(hit_a.hit);
+        assert_eq!(hit_a.downloads.len(), 8);
+        for dl in &hit_a.downloads {
+            assert!(!dl.presigned_get_url.is_empty());
+            assert!(coord.state.is_dtlto_s3_pinned(&dl.digest));
+            let get_resp = http.get(&dl.presigned_get_url).send().await.unwrap();
+            assert!(get_resp.status().is_success());
+        }
+
+        // Tenant B requesting upload plan for the SAME S3-resident slices gets GrpcUpload
+        // (neither AlreadyPresent nor PresignedPut — preventing oracle and blind S3 overwrite).
+        coord
+            .state
+            .record_rlib_split_publish_grant("s3-job-b", &rlib_digest, Some(&tok_b), "tenant-b");
+        let mut dtlto_b = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&sec_b),
+        ));
+        let plan_b = dtlto_b
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: "s3-job-b".to_string(),
+                rlib_digest,
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: 1,
+                manifest: Some(manifest),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(plan_b.accepted);
+        for ps in &plan_b.planned_slices {
+            assert_eq!(ps.disposition, RlibSplitSliceDisposition::GrpcUpload as i32);
+            assert!(ps.presigned_put_url.is_empty());
+        }
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn rlib_split_cache_rpc_stale_row_self_heal_reclaims_sibling_slices() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let tenant_a_sec = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("tenant-a".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: Some(TenantQuotas::pro()),
+                expires_at_unix_secs: None,
+                label: "ta".to_string(),
+            })
+            .unwrap()
+            .plaintext_token;
+        let created_w = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "wa".to_string(),
+            })
+            .unwrap();
+        let (tok_a, sec_a) = (created_w.record.token_id, created_w.plaintext_token);
+        let ic_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let rlib_digest = stage_test_blob(&coord.state, Some("tenant-a"), b"stale-heal-rlib");
+        let (manifest, blobs) = make_test_rlib_split_manifest(6, 64);
+
+        coord
+            .state
+            .record_rlib_split_publish_grant("heal-job", &rlib_digest, Some(&tok_a), "tenant-a");
+        let mut dtlto = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&sec_a),
+        ));
+        let mut cas = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&sec_a),
+        ));
+        let plan = dtlto
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: "heal-job".to_string(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: 1,
+                manifest: Some(manifest),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        for (d, b) in &blobs {
+            cas.upload_blob(tokio_stream::iter(encode_blob_chunks(d, b).unwrap()))
+                .await
+                .unwrap();
+        }
+        assert!(
+            dtlto
+                .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                    ticket_id: plan.ticket_id,
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .confirmed
+        );
+
+        // Delete slice 0 directly from local CAS to simulate CAS eviction.
+        assert!(
+            coord
+                .state
+                .cas
+                .delete_if_unpinned_if(&blobs[0].0, || true)
+        );
+
+        let mut tc = sample_toolchain();
+        tc.llvm_version = "22.0".to_string();
+        tc.supports_sysroot_lld_linking = true;
+        tc.supports_dtlto_leader = true;
+        tc.supports_bundled_rust_lld = true;
+        let (_w_tx, mut w_rx) = connect_binary_delta_sysroot_worker(
+            coord.channel.clone(),
+            "w-heal",
+            4,
+            50.0,
+            vec![tc],
+            false,
+            Some(&sec_a),
+        )
+        .await;
+        let mut exec = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_a_sec),
+        ));
+        let _stream = exec
+            .execute(make_test_dtlto_link_request(
+                &coord.state,
+                Some("tenant-a"),
+                &rlib_digest,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let link_job_id = match tokio::time::timeout(Duration::from_secs(3), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+
+        let lookup = dtlto
+            .lookup_rlib_split_cache(LookupRlibSplitCacheRequest {
+                link_job_id,
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: 1,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!lookup.hit);
+
+        let key = crate::dtlto_validate::compute_rlib_split_cache_key(
+            "tenant-a",
+            &rlib_digest,
+            true,
+            22,
+            true,
+            1,
+        )
+        .unwrap();
+        assert!(
+            coord
+                .state
+                .action_cache
+                .get_rlib_split_manifest("tenant-a", &key)
+                .unwrap()
+                .is_none()
+        );
+        let vis = coord.state.cas_visibility.as_ref().unwrap();
+        for (d, _) in &blobs {
+            assert!(
+                !vis.has_dtlto_blob("tenant-a", d),
+                "sibling slice {d} should be reclaimed from dtlto_cas_visibility"
+            );
+            assert!(
+                coord
+                    .state
+                    .cas
+                    .pin_with_size(&CasBlobKey::new(d, false), Duration::ZERO)
+                    .is_err(),
+                "sibling slice {d} should be deleted from local CAS"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rlib_split_cache_rpc_purge_tenant_revokes_pending_upload_ticket_and_grant() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let created_w = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "wa".to_string(),
+            })
+            .unwrap();
+        let (tok_a, sec_a) = (created_w.record.token_id, created_w.plaintext_token);
+        let ic = BearerAuthInterceptor::from_optional_token(Some(&sec_a)).unwrap();
+
+        let rlib_digest = blake3::hash(b"purge-race-rlib").to_hex().to_string();
+        let (manifest, blobs) = make_test_rlib_split_manifest(7, 64);
+
+        coord
+            .state
+            .record_rlib_split_publish_grant("purge-job", &rlib_digest, Some(&tok_a), "acme");
+        let mut dtlto =
+            DtltoServiceClient::new(InterceptedService::new(coord.channel.clone(), ic.clone()));
+        let mut cas = CasServiceClient::new(InterceptedService::new(coord.channel.clone(), ic));
+
+        let plan = dtlto
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: "purge-job".to_string(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: 1,
+                manifest: Some(manifest.clone()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(plan.accepted);
+        for (d, b) in &blobs {
+            cas.upload_blob(tokio_stream::iter(encode_blob_chunks(d, b).unwrap()))
+                .await
+                .unwrap();
+        }
+
+        // Purge tenant "acme" BEFORE ConfirmRlibSplitUpload!
+        let _ = coord.state.purge_tenant_cache("acme").unwrap();
+
+        let conf = dtlto
+            .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                ticket_id: plan.ticket_id,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            !conf.confirmed,
+            "confirm must fail after purge_tenant_cache revoked the pending ticket"
+        );
+
+        let key = crate::dtlto_validate::compute_rlib_split_cache_key(
+            "acme",
+            &rlib_digest,
+            true,
+            22,
+            true,
+            1,
+        )
+        .unwrap();
+        assert!(
+            coord
+                .state
+                .action_cache
+                .get_rlib_split_manifest("acme", &key)
+                .unwrap()
+                .is_none(),
+            "post-purge resurrection must not occur"
+        );
+
+        // Publish grant was also revoked by purge_tenant_cache.
+        let plan_after_purge = dtlto
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: "purge-job".to_string(),
+                rlib_digest,
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: 1,
+                manifest: Some(manifest),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!plan_after_purge.accepted);
     }
 }

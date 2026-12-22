@@ -8,7 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use prost::Message;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::proto::{ActionResult, BuildScriptManifestRow, BuildScriptResult, CObjectResult};
+use crate::proto::{
+    ActionResult, BuildScriptManifestRow, BuildScriptResult, CObjectResult, RlibSplitManifestProto,
+};
 
 pub use crate::coordinator::auth::{LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
 
@@ -163,11 +165,21 @@ pub struct DtltoPutOutcome {
     pub evicted_entries: u64,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RlibSplitPutOutcome {
+    /// Deduplicated slice digests evicted/overwritten from `rlib_split_cache` that are
+    /// NO LONGER referenced by ANY remaining row in `rlib_split_slices` OR `dtlto_object_cache`
+    /// for this `namespace`.
+    pub unreferenced_evicted_digests: Vec<String>,
+    pub evicted_entries: u64,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ActionCachePurgeOutcome {
     pub rust_entries_deleted: u64,
     pub c_entries_deleted: u64,
     pub dtlto_entries_deleted: u64,
+    pub rlib_split_entries_deleted: u64,
 }
 
 #[derive(Debug)]
@@ -268,7 +280,27 @@ impl ActionCache {
              CREATE INDEX IF NOT EXISTS idx_dtlto_obj_ns_lru
                  ON dtlto_object_cache(namespace, last_accessed_ns ASC);
              CREATE INDEX IF NOT EXISTS idx_dtlto_obj_ns_digest
-                 ON dtlto_object_cache(namespace, obj_digest);",
+                 ON dtlto_object_cache(namespace, obj_digest);
+
+             CREATE TABLE IF NOT EXISTS rlib_split_cache (
+                 namespace TEXT NOT NULL,
+                 cache_key TEXT NOT NULL,
+                 manifest_proto BLOB NOT NULL,
+                 total_slice_bytes INTEGER NOT NULL,
+                 last_accessed_ns INTEGER NOT NULL,
+                 PRIMARY KEY (namespace, cache_key)
+             );
+             CREATE INDEX IF NOT EXISTS idx_rlib_split_ns_lru
+                 ON rlib_split_cache(namespace, last_accessed_ns ASC);
+
+             CREATE TABLE IF NOT EXISTS rlib_split_slices (
+                 namespace TEXT NOT NULL,
+                 cache_key TEXT NOT NULL,
+                 slice_digest TEXT NOT NULL,
+                 PRIMARY KEY (namespace, cache_key, slice_digest)
+             );
+             CREATE INDEX IF NOT EXISTS idx_rlib_split_slices_ns_digest
+                 ON rlib_split_slices(namespace, slice_digest);",
         )?;
 
         for ns in [LEGACY_NAMESPACE, PUBLIC_NAMESPACE] {
@@ -337,6 +369,8 @@ impl ActionCache {
                  SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM build_script_action_cache
                  UNION ALL
                  SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM dtlto_object_cache
+                 UNION ALL
+                 SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM rlib_split_cache
              )",
             [],
             |row| row.get(0),
@@ -1102,8 +1136,8 @@ impl ActionCache {
         Ok(deleted)
     }
 
-    /// O(1) indexed reference check via `idx_dtlto_obj_ns_digest` and
-    /// `idx_dtlto_obj_ns_dwo_digest` (used under `pin_evict_gate.write()` in
+    /// O(1) indexed reference check across `dtlto_object_cache` (`obj_digest` and `dwo_digest`)
+    /// and `rlib_split_slices` (used under `pin_evict_gate.write()` in
     /// `reclaim_evicted_dtlto_blobs` to close the read->write TOCTOU window).
     pub fn is_dtlto_digest_referenced(
         &self,
@@ -1119,6 +1153,8 @@ impl ActionCache {
                  SELECT 1 FROM dtlto_object_cache WHERE namespace = ?1 AND obj_digest = ?2
                  UNION ALL
                  SELECT 1 FROM dtlto_object_cache WHERE namespace = ?1 AND dwo_digest = ?2 AND dwo_digest != ''
+                 UNION ALL
+                 SELECT 1 FROM rlib_split_slices WHERE namespace = ?1 AND slice_digest = ?2
              )",
             params![namespace, obj_digest],
             |row| row.get(0),
@@ -1292,33 +1328,223 @@ impl ActionCache {
             }
         }
 
-        let mut seen = HashSet::new();
-        let mut unreferenced_evicted_digests = Vec::new();
-        if !candidate_digests.is_empty() {
-            let mut exists_stmt = tx.prepare(
-                "SELECT EXISTS(
-                     SELECT 1 FROM dtlto_object_cache WHERE namespace = ?1 AND obj_digest = ?2
-                     UNION ALL
-                     SELECT 1 FROM dtlto_object_cache WHERE namespace = ?1 AND dwo_digest = ?2 AND dwo_digest != ''
-                 )",
-            )?;
-            for digest in candidate_digests {
-                if !seen.insert(digest.clone()) {
-                    continue;
-                }
-                let still_referenced: i64 =
-                    exists_stmt.query_row(params![namespace, digest], |row| row.get(0))?;
-                if still_referenced == 0 {
-                    unreferenced_evicted_digests.push(digest);
-                }
-            }
-        }
+        let unreferenced_evicted_digests =
+            filter_unreferenced_dtlto_digests(&tx, namespace, candidate_digests)?;
 
         tx.commit()?;
         Ok(DtltoPutOutcome {
             unreferenced_evicted_digests,
             evicted_entries,
         })
+    }
+
+    pub fn get_rlib_split_manifest(
+        &self,
+        namespace: &str,
+        cache_key: &str,
+    ) -> anyhow::Result<Option<RlibSplitManifestProto>> {
+        if namespace.is_empty() || namespace == PUBLIC_NAMESPACE || cache_key.is_empty() {
+            return Ok(None);
+        }
+        let mut inner = self.inner.lock().expect("action cache mutex poisoned");
+        let ts = inner.next_ts_ns();
+        let tx = inner.conn.transaction()?;
+        let raw: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT manifest_proto
+                 FROM rlib_split_cache
+                 WHERE namespace = ?1 AND cache_key = ?2",
+                params![namespace, cache_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let manifest = RlibSplitManifestProto::decode(raw.as_slice())?;
+        tx.execute(
+            "UPDATE rlib_split_cache
+             SET last_accessed_ns = ?1
+             WHERE namespace = ?2 AND cache_key = ?3",
+            params![ts, namespace, cache_key],
+        )?;
+        tx.commit()?;
+        Ok(Some(manifest))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_rlib_split_manifest(
+        &self,
+        namespace: &str,
+        cache_key: &str,
+        manifest: &RlibSplitManifestProto,
+        unique_slice_digests: &[String],
+        total_slice_bytes: u64,
+        max_entries_per_tenant: u64,
+        max_bytes_per_tenant: u64,
+    ) -> anyhow::Result<RlibSplitPutOutcome> {
+        anyhow::ensure!(
+            !namespace.is_empty() && namespace != PUBLIC_NAMESPACE,
+            "rlib_split_cache rejects empty or public namespace {namespace:?}"
+        );
+        anyhow::ensure!(
+            !cache_key.is_empty(),
+            "rlib_split_cache rejects empty cache_key"
+        );
+        let total_slice_bytes_i64 = i64::try_from(total_slice_bytes).map_err(|_| {
+            anyhow::anyhow!(
+                "rlib_split_cache total_slice_bytes ({total_slice_bytes}) exceeds i64::MAX"
+            )
+        })?;
+        if max_entries_per_tenant == 0
+            || max_bytes_per_tenant == 0
+            || total_slice_bytes > max_bytes_per_tenant
+        {
+            return Ok(RlibSplitPutOutcome::default());
+        }
+
+        let manifest_bytes = manifest.encode_to_vec();
+        let mut inner = self.inner.lock().expect("action cache mutex poisoned");
+        let ts = inner.next_ts_ns();
+        let tx = inner.conn.transaction()?;
+
+        let mut candidate_digests: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT slice_digest
+                 FROM rlib_split_slices
+                 WHERE namespace = ?1 AND cache_key = ?2",
+            )?;
+            let rows = stmt.query_map(params![namespace, cache_key], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        tx.execute(
+            "DELETE FROM rlib_split_slices WHERE namespace = ?1 AND cache_key = ?2",
+            params![namespace, cache_key],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO rlib_split_cache
+             (namespace, cache_key, manifest_proto, total_slice_bytes, last_accessed_ns)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                namespace,
+                cache_key,
+                manifest_bytes,
+                total_slice_bytes_i64,
+                ts
+            ],
+        )?;
+        {
+            let mut ins_stmt = tx.prepare(
+                "INSERT OR IGNORE INTO rlib_split_slices (namespace, cache_key, slice_digest)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for digest in unique_slice_digests {
+                ins_stmt.execute(params![namespace, cache_key, digest])?;
+            }
+        }
+
+        let (count_raw, total_bytes_raw): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(total_slice_bytes), 0)
+             FROM rlib_split_cache
+             WHERE namespace = ?1",
+            params![namespace],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut count_u64 = u64::try_from(count_raw).unwrap_or(0);
+        let mut bytes_u64 = u64::try_from(total_bytes_raw).unwrap_or(0);
+        let mut evicted_entries = 0u64;
+
+        while count_u64 > max_entries_per_tenant || bytes_u64 > max_bytes_per_tenant {
+            let victim: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT cache_key, total_slice_bytes
+                     FROM rlib_split_cache
+                     WHERE namespace = ?1 AND cache_key != ?2
+                     ORDER BY last_accessed_ns ASC, rowid ASC
+                     LIMIT 1",
+                    params![namespace, cache_key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((victim_key, victim_size_raw)) = victim else {
+                break;
+            };
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT slice_digest
+                     FROM rlib_split_slices
+                     WHERE namespace = ?1 AND cache_key = ?2",
+                )?;
+                let rows =
+                    stmt.query_map(params![namespace, victim_key], |row| row.get::<_, String>(0))?;
+                for digest in rows {
+                    candidate_digests.push(digest?);
+                }
+            }
+            tx.execute(
+                "DELETE FROM rlib_split_slices WHERE namespace = ?1 AND cache_key = ?2",
+                params![namespace, victim_key],
+            )?;
+            let deleted = tx.execute(
+                "DELETE FROM rlib_split_cache WHERE namespace = ?1 AND cache_key = ?2",
+                params![namespace, victim_key],
+            )?;
+            if deleted == 0 {
+                break;
+            }
+            count_u64 = count_u64.saturating_sub(1);
+            let victim_size = u64::try_from(victim_size_raw).unwrap_or(0);
+            bytes_u64 = bytes_u64.saturating_sub(victim_size);
+            evicted_entries += 1;
+        }
+
+        let unreferenced_evicted_digests =
+            filter_unreferenced_dtlto_digests(&tx, namespace, candidate_digests)?;
+
+        tx.commit()?;
+        Ok(RlibSplitPutOutcome {
+            unreferenced_evicted_digests,
+            evicted_entries,
+        })
+    }
+
+    /// Deletes `(namespace, cache_key)` from `rlib_split_cache` and `rlib_split_slices`
+    /// atomically and returns deduplicated slice digests from the deleted row that are no
+    /// longer referenced by ANY remaining `rlib_split_slices` or `dtlto_object_cache` row
+    /// in `namespace` (for sibling slice reclamation on stale-row self-heal).
+    pub fn delete_rlib_split_manifest(
+        &self,
+        namespace: &str,
+        cache_key: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        if namespace.is_empty() || namespace == PUBLIC_NAMESPACE || cache_key.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut inner = self.inner.lock().expect("action cache mutex poisoned");
+        let tx = inner.conn.transaction()?;
+        let candidate_digests: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT slice_digest
+                 FROM rlib_split_slices
+                 WHERE namespace = ?1 AND cache_key = ?2",
+            )?;
+            let rows = stmt.query_map(params![namespace, cache_key], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        tx.execute(
+            "DELETE FROM rlib_split_slices WHERE namespace = ?1 AND cache_key = ?2",
+            params![namespace, cache_key],
+        )?;
+        tx.execute(
+            "DELETE FROM rlib_split_cache WHERE namespace = ?1 AND cache_key = ?2",
+            params![namespace, cache_key],
+        )?;
+        let unreferenced =
+            filter_unreferenced_dtlto_digests(&tx, namespace, candidate_digests)?;
+        tx.commit()?;
+        Ok(unreferenced)
     }
 
     /// Deletes all Rust (`action_cache`), C/C++ (`c_action_cache`), build-script
@@ -1354,6 +1580,14 @@ impl ActionCache {
             "DELETE FROM dtlto_object_cache WHERE namespace = ?1",
             params![namespace],
         )?;
+        tx.execute(
+            "DELETE FROM rlib_split_slices WHERE namespace = ?1",
+            params![namespace],
+        )?;
+        let rlib_split_deleted = tx.execute(
+            "DELETE FROM rlib_split_cache WHERE namespace = ?1",
+            params![namespace],
+        )?;
         let prev_epoch: Option<String> = tx
             .query_row(
                 "SELECT cache_epoch FROM namespace_cache_epoch WHERE namespace = ?1",
@@ -1375,6 +1609,7 @@ impl ActionCache {
             rust_entries_deleted: rust_deleted as u64,
             c_entries_deleted: c_deleted as u64,
             dtlto_entries_deleted: dtlto_deleted as u64,
+            rlib_split_entries_deleted: rlib_split_deleted as u64,
         })
     }
 
@@ -1385,6 +1620,38 @@ impl ActionCache {
         let out = self.purge_namespace_detailed(namespace)?;
         Ok((out.rust_entries_deleted, out.c_entries_deleted))
     }
+}
+
+fn filter_unreferenced_dtlto_digests(
+    tx: &rusqlite::Transaction<'_>,
+    namespace: &str,
+    candidate_digests: Vec<String>,
+) -> anyhow::Result<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut unreferenced = Vec::new();
+    if candidate_digests.is_empty() {
+        return Ok(unreferenced);
+    }
+    let mut exists_stmt = tx.prepare(
+        "SELECT EXISTS(
+             SELECT 1 FROM dtlto_object_cache WHERE namespace = ?1 AND obj_digest = ?2
+             UNION ALL
+             SELECT 1 FROM dtlto_object_cache WHERE namespace = ?1 AND dwo_digest = ?2 AND dwo_digest != ''
+             UNION ALL
+             SELECT 1 FROM rlib_split_slices WHERE namespace = ?1 AND slice_digest = ?2
+         )",
+    )?;
+    for digest in candidate_digests {
+        if !seen.insert(digest.clone()) {
+            continue;
+        }
+        let still_referenced: i64 =
+            exists_stmt.query_row(params![namespace, digest], |row| row.get(0))?;
+        if still_referenced == 0 {
+            unreferenced.push(digest);
+        }
+    }
+    Ok(unreferenced)
 }
 
 #[cfg(test)]
@@ -2746,6 +3013,7 @@ mod tests {
                 rust_entries_deleted: 0,
                 c_entries_deleted: 0,
                 dtlto_entries_deleted: 1,
+                rlib_split_entries_deleted: 0,
             }
         );
         assert!(!reopened.is_dtlto_digest_referenced("acme", "d4").unwrap());
@@ -3026,6 +3294,271 @@ mod tests {
             ac.filter_dtlto_dwo_digests_in_namespace(PUBLIC_NAMESPACE, &[dwo_a])
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    fn sample_split_manifest(member_idx: u32, slice_digests: &[&str]) -> RlibSplitManifestProto {
+        use crate::proto::{RlibSplitMemberSpec, RlibSplitSliceSpec};
+        RlibSplitManifestProto {
+            members: vec![RlibSplitMemberSpec {
+                member_idx,
+                orig_bitcode_size: 128 * 1024 * 1024,
+                slices: slice_digests
+                    .iter()
+                    .enumerate()
+                    .map(|(p, digest)| RlibSplitSliceSpec {
+                        file_name: format!("m{member_idx}_p{p}.bc"),
+                        digest: (*digest).to_string(),
+                        raw_size: 100,
+                    })
+                    .collect(),
+            }],
+        }
+    }
+
+    #[test]
+    fn rlib_split_cache_roundtrip_lru_eviction_and_cross_table_refs() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("action-cache-rlib-split.db");
+        let ac = ActionCache::open(&db_path, 100, 1024 * 1024).unwrap();
+
+        let m1 = sample_split_manifest(0, &["s_shared", "s1_only"]);
+        let m2 = sample_split_manifest(1, &["s_shared", "s2_only"]);
+        let m3 = sample_split_manifest(2, &["s3_only", "s_dtlto_shared"]);
+
+        // Rejects empty / "public" namespace and empty cache_key; get returns None.
+        assert!(
+            ac.put_rlib_split_manifest(
+                "",
+                "k1",
+                &m1,
+                &["s1".to_string()],
+                100,
+                10,
+                1000,
+            )
+            .is_err()
+        );
+        assert!(
+            ac.put_rlib_split_manifest(
+                PUBLIC_NAMESPACE,
+                "k1",
+                &m1,
+                &["s1".to_string()],
+                100,
+                10,
+                1000,
+            )
+            .is_err()
+        );
+        assert!(
+            ac.put_rlib_split_manifest(
+                "acme",
+                "",
+                &m1,
+                &["s1".to_string()],
+                100,
+                10,
+                1000,
+            )
+            .is_err()
+        );
+        assert_eq!(ac.get_rlib_split_manifest("", "k1").unwrap(), None);
+        assert_eq!(
+            ac.get_rlib_split_manifest(PUBLIC_NAMESPACE, "k1").unwrap(),
+            None
+        );
+        assert_eq!(ac.get_rlib_split_manifest("acme", "").unwrap(), None);
+
+        // Oversized entry (total_slice_bytes > max_bytes_per_tenant) and zero limits are no-ops.
+        let oversized = ac
+            .put_rlib_split_manifest(
+                "acme",
+                "k_over",
+                &m1,
+                &["s_over".to_string()],
+                1001,
+                10,
+                1000,
+            )
+            .unwrap();
+        assert_eq!(oversized, RlibSplitPutOutcome::default());
+        assert_eq!(ac.get_rlib_split_manifest("acme", "k_over").unwrap(), None);
+        assert!(!ac.is_dtlto_digest_referenced("acme", "s_over").unwrap());
+
+        let disabled = ac
+            .put_rlib_split_manifest(
+                "acme",
+                "k_disabled",
+                &m1,
+                &["s_dis".to_string()],
+                100,
+                0,
+                1000,
+            )
+            .unwrap();
+        assert_eq!(disabled, RlibSplitPutOutcome::default());
+
+        // Round-trip put + get across reopen and verify last_ts_ns reseed preserves LRU order.
+        ac.put_rlib_split_manifest(
+            "acme",
+            "k1",
+            &m1,
+            &["s_shared".to_string(), "s1_only".to_string()],
+            200,
+            10,
+            10_000,
+        )
+        .unwrap();
+        ac.put_rlib_split_manifest(
+            "acme",
+            "k2",
+            &m2,
+            &["s_shared".to_string(), "s2_only".to_string()],
+            200,
+            10,
+            10_000,
+        )
+        .unwrap();
+        assert!(ac.is_dtlto_digest_referenced("acme", "s1_only").unwrap());
+        assert!(!ac.is_dtlto_digest_referenced("globex", "s1_only").unwrap());
+
+        let future_split_ts = system_now_ns().saturating_add(3_000_000_000_000);
+        {
+            let inner = ac.inner.lock().unwrap();
+            inner
+                .conn
+                .execute(
+                    "UPDATE rlib_split_cache SET last_accessed_ns = ?1 WHERE namespace = 'acme' AND cache_key = 'k2'",
+                    params![future_split_ts],
+                )
+                .unwrap();
+        }
+        drop(ac);
+
+        let reopened = ActionCache::open(&db_path, 100, 1024 * 1024).unwrap();
+        assert_eq!(reopened.inner.lock().unwrap().last_ts_ns, future_split_ts);
+        assert_eq!(
+            reopened.get_rlib_split_manifest("acme", "k1").unwrap(),
+            Some(m1.clone())
+        );
+        // k1 was touched AFTER reopen (ts > future_split_ts), so k2 is now strictly older than k1!
+        // Also put a DTLTO object referencing `s_dtlto_shared` and verify cross-table protection.
+        reopened
+            .put_dtlto_object(
+                "acme",
+                "dtlto_k1",
+                "s_dtlto_shared",
+                50,
+                None,
+                100,
+                10_000,
+            )
+            .unwrap();
+        // Put k3 with max_entries = 2 -> must evict k2 (oldest), returning ONLY `s2_only` (NOT `s_shared`, still used by k1).
+        let evict1 = reopened
+            .put_rlib_split_manifest(
+                "acme",
+                "k3",
+                &m3,
+                &["s3_only".to_string(), "s_dtlto_shared".to_string()],
+                200,
+                2,
+                10_000,
+            )
+            .unwrap();
+        assert_eq!(evict1.evicted_entries, 1);
+        assert_eq!(
+            evict1.unreferenced_evicted_digests,
+            vec!["s2_only".to_string()]
+        );
+        assert_eq!(reopened.get_rlib_split_manifest("acme", "k2").unwrap(), None);
+        assert!(reopened.is_dtlto_digest_referenced("acme", "s_shared").unwrap());
+        assert!(!reopened.is_dtlto_digest_referenced("acme", "s2_only").unwrap());
+
+        // Evicting dtlto_k1 from dtlto_object_cache must NOT mark `s_dtlto_shared` unreferenced
+        // while `k3` in `rlib_split_slices` still references it.
+        let dtlto_evict = reopened
+            .put_dtlto_object("acme", "dtlto_k2", "dtlto_only", 50, None, 1, 10_000)
+            .unwrap();
+        assert_eq!(dtlto_evict.evicted_entries, 1);
+        assert!(
+            dtlto_evict.unreferenced_evicted_digests.is_empty(),
+            "s_dtlto_shared is still referenced in rlib_split_slices"
+        );
+        assert!(
+            reopened
+                .is_dtlto_digest_referenced("acme", "s_dtlto_shared")
+                .unwrap()
+        );
+
+        // Byte-cap eviction: currently k1 (200) and k3 (200) in acme (k3 was touched on insert, k1 touched on get? No, k3 was inserted after k1 get).
+        // Put k1's `s_dtlto_shared` ref via dtlto_object_cache to verify split eviction also respects dtlto_object_cache.
+        reopened
+            .put_dtlto_object("acme", "dtlto_k3", "s1_only", 50, None, 10, 10_000)
+            .unwrap();
+        // Touch k3 so k1 is oldest, then put k4(200) with max_bytes = 400 -> evicts k1.
+        // k1 has ["s_shared", "s1_only"]: neither is in other split rows, but `s1_only` IS in dtlto_object_cache!
+        assert_eq!(
+            reopened.get_rlib_split_manifest("acme", "k3").unwrap(),
+            Some(m3.clone())
+        );
+        let m4 = sample_split_manifest(3, &["s4_only"]);
+        let evict_bytes = reopened
+            .put_rlib_split_manifest("acme", "k4", &m4, &["s4_only".to_string()], 200, 10, 400)
+            .unwrap();
+        assert_eq!(evict_bytes.evicted_entries, 1);
+        assert_eq!(
+            evict_bytes.unreferenced_evicted_digests,
+            vec!["s_shared".to_string()]
+        );
+        assert!(!reopened.is_dtlto_digest_referenced("acme", "s_shared").unwrap());
+        assert!(reopened.is_dtlto_digest_referenced("acme", "s1_only").unwrap());
+
+        // delete_rlib_split_manifest deletes k3 and returns unreferenced sibling digests
+        // (both s3_only and s_dtlto_shared since dtlto_k1 was evicted earlier).
+        let mut del_unpinned = reopened.delete_rlib_split_manifest("acme", "k3").unwrap();
+        del_unpinned.sort();
+        assert_eq!(
+            del_unpinned,
+            vec!["s3_only".to_string(), "s_dtlto_shared".to_string()]
+        );
+        assert_eq!(reopened.get_rlib_split_manifest("acme", "k3").unwrap(), None);
+        assert!(!reopened.is_dtlto_digest_referenced("acme", "s3_only").unwrap());
+        assert!(
+            !reopened
+                .is_dtlto_digest_referenced("acme", "s_dtlto_shared")
+                .unwrap()
+        );
+
+        // Tenant isolation & purge_namespace_detailed deletes rlib_split_cache + rlib_split_slices.
+        reopened
+            .put_rlib_split_manifest(
+                "globex",
+                "kg",
+                &m4,
+                &["sg_only".to_string()],
+                100,
+                10,
+                10_000,
+            )
+            .unwrap();
+        let purge = reopened.purge_namespace_detailed("acme").unwrap();
+        assert_eq!(
+            purge,
+            ActionCachePurgeOutcome {
+                rust_entries_deleted: 0,
+                c_entries_deleted: 0,
+                dtlto_entries_deleted: 2,
+                rlib_split_entries_deleted: 1,
+            }
+        );
+        assert!(!reopened.is_dtlto_digest_referenced("acme", "s4_only").unwrap());
+        assert_eq!(reopened.get_rlib_split_manifest("acme", "k4").unwrap(), None);
+        assert!(reopened.is_dtlto_digest_referenced("globex", "sg_only").unwrap());
+        assert_eq!(
+            reopened.get_rlib_split_manifest("globex", "kg").unwrap(),
+            Some(m4)
         );
     }
 }

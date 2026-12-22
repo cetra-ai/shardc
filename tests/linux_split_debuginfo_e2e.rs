@@ -27,15 +27,18 @@ use shardc::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use shardc::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse, BlobChunk,
     ClusterStatus, ConfirmDtltoOutputUploadRequest, ConfirmDtltoOutputUploadResponse,
-    CoordinatorToWorker, DownloadBlobRequest, DtltoTransientChunk, DtltoTransientUploadResponse,
-    ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
-    FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
-    GetActionResultResponse, GetCObjectResultRequest, GetCObjectResultResponse,
-    GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES, PrepareActionRequest, PrepareActionResponse,
-    PutCObjectResultRequest, PutCObjectResultResponse, ReleaseSessionLeaseRequest,
-    ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
-    RequestDtltoOutputUploadUrlRequest, RequestDtltoOutputUploadUrlResponse, UploadBlobLiveAck,
-    UploadBlobResponse, VerifyAndPinJobDwoOutputsRequest, VerifyAndPinJobDwoOutputsResponse,
+    ConfirmRlibSplitUploadRequest, ConfirmRlibSplitUploadResponse, CoordinatorToWorker,
+    DownloadBlobRequest, DtltoTransientChunk, DtltoTransientUploadResponse, ExecuteEvent,
+    ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsRequest,
+    FindMissingBlobsResponse, GetActionResultRequest, GetActionResultResponse,
+    GetCObjectResultRequest, GetCObjectResultResponse, GetClusterStatusRequest,
+    LookupRlibSplitCacheRequest, LookupRlibSplitCacheResponse, MAX_GRPC_MESSAGE_BYTES,
+    PrepareActionRequest, PrepareActionResponse, PutCObjectResultRequest,
+    PutCObjectResultResponse, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
+    RenewSessionLeaseRequest, RenewSessionLeaseResponse, RequestDtltoOutputUploadUrlRequest,
+    RequestDtltoOutputUploadUrlResponse, RequestRlibSplitUploadPlanRequest,
+    RequestRlibSplitUploadPlanResponse, UploadBlobLiveAck, UploadBlobResponse,
+    VerifyAndPinJobDwoOutputsRequest, VerifyAndPinJobDwoOutputsResponse,
     VerifyAndPinOutputsRequest, VerifyAndPinOutputsResponse, WorkerSummary,
     WorkerToCoordinator, coordinator_to_worker, worker_to_coordinator,
 };
@@ -1564,6 +1567,42 @@ impl DtltoService for ProxyWorkerDtltoService {
             .unwrap()
             .push(resp.get_ref().ok);
         Ok(resp)
+    }
+
+    async fn request_rlib_split_upload_plan(
+        &self,
+        request: Request<RequestRlibSplitUploadPlanRequest>,
+    ) -> Result<Response<RequestRlibSplitUploadPlanResponse>, Status> {
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client
+            .request_rlib_split_upload_plan(forward_request(request))
+            .await
+    }
+
+    async fn confirm_rlib_split_upload(
+        &self,
+        request: Request<ConfirmRlibSplitUploadRequest>,
+    ) -> Result<Response<ConfirmRlibSplitUploadResponse>, Status> {
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client
+            .confirm_rlib_split_upload(forward_request(request))
+            .await
+    }
+
+    async fn lookup_rlib_split_cache(
+        &self,
+        request: Request<LookupRlibSplitCacheRequest>,
+    ) -> Result<Response<LookupRlibSplitCacheResponse>, Status> {
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client
+            .lookup_rlib_split_cache(forward_request(request))
+            .await
     }
 }
 

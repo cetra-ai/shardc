@@ -2228,6 +2228,8 @@ async fn execute_rustc_job(
             mold_bin: None,
             input_rlib_digests: Arc::new(HashMap::new()),
             split_dwarf: None,
+            rlib_split_fetcher: None,
+            rlib_split_publisher: None,
         })
     } else {
         None
