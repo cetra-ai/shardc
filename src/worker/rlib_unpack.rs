@@ -3019,9 +3019,10 @@ impl RlibUnpackCache {
             HashMap::new();
         let mut should_publish_on_miss = false;
 
+        let effective_split_tools = split_tools.filter(|_| key.split_llvm_major > 0);
+
         if bitcode_members > 0
-            && key.split_llvm_major > 0
-            && split_tools.is_some()
+            && effective_split_tools.is_some()
             && has_giant_bitcode
             && let Some(fetcher) = remote_fetcher
         {
@@ -3297,7 +3298,7 @@ impl RlibUnpackCache {
                         UnpackRlibsError::Fallback("rlib unpack byte overflow".to_string())
                     })?;
                 let eligible_for_split =
-                    is_bitcode && written_bytes >= split_threshold_bytes && split_tools.is_some();
+                    is_bitcode && written_bytes >= split_threshold_bytes && effective_split_tools.is_some();
                 let member = if is_bitcode {
                     CachedRlibMember::Bitcode {
                         file_name,
@@ -3335,7 +3336,7 @@ impl RlibUnpackCache {
                 .collect();
 
             let mut split_results: Vec<Option<Vec<CachedRlibMember>>> = vec![None; entries.len()];
-            if let Some(tools) = split_tools
+            if let Some(tools) = effective_split_tools
                 && !giant_indices.is_empty()
             {
                 let digest_prefix = &key.rlib_digest[..key.rlib_digest.len().min(16)];
@@ -8220,7 +8221,7 @@ cat "$in" > "$out"
             split_llvm_major: 0,
             split_uniquified: false,
         };
-        let (_d, _m, pin, _) = cache_unsplit
+        let (_d, manifest_unsplit, pin, _) = cache_unsplit
             .get_or_unpack_and_pin_with_split_and_remote(
                 &giant_rlib_path,
                 &key_unsplit,
@@ -8232,7 +8233,9 @@ cat "$in" > "$out"
             )
             .unwrap();
         assert_eq!(never_fetcher.lookup_count.load(Ordering::SeqCst), 0);
+        assert!(manifest_unsplit.split_members.is_empty());
         drop(pin);
+        assert!(cache_unsplit.get_and_pin(&key_unsplit).unwrap().is_some());
 
         // 3. No member >= split_threshold_bytes never calls lookup_split_manifest.
         let small_bc = make_bitcode(b"under-threshold-bitcode");
