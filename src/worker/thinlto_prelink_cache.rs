@@ -38,6 +38,27 @@ const STB_LOCAL: u8 = 0;
 const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
 const STB_GNU_UNIQUE: u8 = 10;
+const STV_DEFAULT: u8 = 0;
+const STV_HIDDEN: u8 = 2;
+
+/// Returns `true` for LLVM crate-local ThinLTO promoted internal symbols
+/// (`<name>.llvm.<decimal-module-hash>`, `STB_GLOBAL`, `STV_HIDDEN`).
+/// Upstream pre-ThinLTO `.rlib` bitcode modules never reference a downstream binary crate's
+/// crate-local ThinLTO module hash, so ignoring these private intra-crate definitions (and
+/// dropping intra-run `UND` references satisfied by them) prevents spurious `static_key`
+/// misses on 1-line edits to multi-CGU `lto=thin` binaries.
+fn is_llvm_thinlto_promoted_local_def(name: &str, binding: u8, visibility: u8) -> bool {
+    if binding != STB_GLOBAL || visibility != STV_HIDDEN {
+        return false;
+    }
+    let Some((prefix, hash_str)) = name.rsplit_once(".llvm.") else {
+        return false;
+    };
+    !prefix.is_empty()
+        && !hash_str.is_empty()
+        && hash_str.len() <= 20
+        && hash_str.bytes().all(|b| b.is_ascii_digit())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElfRelSymbols {
@@ -2149,11 +2170,29 @@ pub fn analyze_prelink_candidate(
         defs.sort_unstable();
         defs.dedup();
         feed_str(h, "local_run_begin", "1");
-        for (name, binding, visibility) in undefs.drain(..) {
-            feed_str(h, "local_undef", &name);
-            h.update(&[binding, visibility]);
+        {
+            let promoted_local_defs: HashSet<&str> = defs
+                .iter()
+                .filter(|(name, binding, visibility, is_common)| {
+                    !*is_common && is_llvm_thinlto_promoted_local_def(name, *binding, *visibility)
+                })
+                .map(|(name, _, _, _)| name.as_str())
+                .collect();
+            for (name, binding, visibility) in undefs.drain(..) {
+                if binding == STB_GLOBAL
+                    && matches!(visibility, STV_DEFAULT | STV_HIDDEN)
+                    && promoted_local_defs.contains(name.as_str())
+                {
+                    continue;
+                }
+                feed_str(h, "local_undef", &name);
+                h.update(&[binding, visibility]);
+            }
         }
         for (name, binding, visibility, is_common) in defs.drain(..) {
+            if !is_common && is_llvm_thinlto_promoted_local_def(&name, binding, visibility) {
+                continue;
+            }
             feed_str(h, "local_def", &name);
             h.update(&[binding, visibility, u8::from(is_common)]);
         }
@@ -4094,5 +4133,50 @@ mod tests {
             !v4_path.exists(),
             "legacy v4 file must be evicted from disk on lookup"
         );
+    }
+
+    #[test]
+    fn llvm_thinlto_promoted_local_def_filter_matches_only_hidden_global_numeric_suffix() {
+        assert!(is_llvm_thinlto_promoted_local_def(
+            "anon.c30c1b20.0.llvm.4268453708298850515",
+            STB_GLOBAL,
+            STV_HIDDEN
+        ));
+        assert!(is_llvm_thinlto_promoted_local_def(
+            "_RNCINv_4demo.llvm.14552650823944847081",
+            STB_GLOBAL,
+            STV_HIDDEN
+        ));
+        // Non-hidden, non-global, non-numeric, empty prefix, or oversized hash must NOT match.
+        assert!(!is_llvm_thinlto_promoted_local_def(
+            "anon.0.llvm.12345",
+            STB_GLOBAL,
+            STV_DEFAULT
+        ));
+        assert!(!is_llvm_thinlto_promoted_local_def(
+            "anon.0.llvm.12345",
+            STB_WEAK,
+            STV_HIDDEN
+        ));
+        assert!(!is_llvm_thinlto_promoted_local_def(
+            "anon.0.llvm.abc",
+            STB_GLOBAL,
+            STV_HIDDEN
+        ));
+        assert!(!is_llvm_thinlto_promoted_local_def(
+            ".llvm.12345",
+            STB_GLOBAL,
+            STV_HIDDEN
+        ));
+        assert!(!is_llvm_thinlto_promoted_local_def(
+            "anon.0.llvm.123456789012345678901",
+            STB_GLOBAL,
+            STV_HIDDEN
+        ));
+        assert!(!is_llvm_thinlto_promoted_local_def(
+            "plain_sym",
+            STB_GLOBAL,
+            STV_HIDDEN
+        ));
     }
 }
