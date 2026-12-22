@@ -41,6 +41,7 @@ use shardc::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse, BlobChunk,
     CANONICAL_PREFIX, ClusterStatus, ConfirmDtltoOutputUploadRequest,
     ConfirmDtltoOutputUploadResponse, ConfirmPresignedUploadsRequest, ConfirmPresignedUploadsResponse,
+    ConfirmRlibSplitUploadRequest, ConfirmRlibSplitUploadResponse,
     CoordinatorToWorker, DownloadBlobRequest, DtltoClangBackend, DtltoJobTelemetry,
     DtltoLeaderParkAck, DtltoLeaderParkRequest, DtltoLeaderResumeGrant, DtltoLeaderResumeRequest,
     DtltoTransientChunk, DtltoTransientUploadResponse, EMPTY_BLAKE3_HEX, ExecuteCRequest,
@@ -48,12 +49,14 @@ use shardc::proto::{
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetCObjectResultRequest, GetCObjectResultResponse,
     GetClusterStatusRequest, GetPresignedDownloadUrlsRequest, GetPresignedDownloadUrlsResponse,
-    GlibcVersion, InputFile, InputKind, JobCompleted, LinkMode, MAX_GRPC_MESSAGE_BYTES,
+    GlibcVersion, InputFile, InputKind, JobCompleted, LinkMode, LookupRlibSplitCacheRequest,
+    LookupRlibSplitCacheResponse, MAX_GRPC_MESSAGE_BYTES,
     PrepareActionRequest, PrepareActionResponse, PutCObjectResultRequest,
     PutCObjectResultResponse, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
     RenewSessionLeaseRequest, RenewSessionLeaseResponse, RequestDtltoOutputUploadUrlRequest,
     RequestDtltoOutputUploadUrlResponse, RequestPresignedUploadUrlsRequest,
-    RequestPresignedUploadUrlsResponse, ThinLtoBackendDone, ThinLtoBackendTask,
+    RequestPresignedUploadUrlsResponse, RequestRlibSplitUploadPlanRequest,
+    RequestRlibSplitUploadPlanResponse, ThinLtoBackendDone, ThinLtoBackendTask,
     ThinLtoBatchInputsReady, ThinLtoBatchSubmit, ThinLtoImportInput,
     ThinLtoJobResult, ThinLtoJobSpec, ThinLtoMode, ThinLtoRequestBlobs, UploadBlobLiveAck,
     UploadBlobResponse, VerifyAndPinOutputsRequest, VerifyAndPinOutputsResponse, WorkerRegister,
@@ -1548,6 +1551,51 @@ impl DtltoService for ProxyDtltoService {
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         client.confirm_dtlto_output_upload(out).await
+    }
+
+    async fn request_rlib_split_upload_plan(
+        &self,
+        request: Request<RequestRlibSplitUploadPlanRequest>,
+    ) -> Result<Response<RequestRlibSplitUploadPlanResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.request_rlib_split_upload_plan(out).await
+    }
+
+    async fn confirm_rlib_split_upload(
+        &self,
+        request: Request<ConfirmRlibSplitUploadRequest>,
+    ) -> Result<Response<ConfirmRlibSplitUploadResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.confirm_rlib_split_upload(out).await
+    }
+
+    async fn lookup_rlib_split_cache(
+        &self,
+        request: Request<LookupRlibSplitCacheRequest>,
+    ) -> Result<Response<LookupRlibSplitCacheResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.lookup_rlib_split_cache(out).await
     }
 }
 

@@ -57,6 +57,9 @@ pub const DEFAULT_COORDINATOR_DTLTO_TRANSIENT_CAS_MAX_BYTES: u64 = 16 * 1024 * 1
 pub const DEFAULT_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER: usize = 4;
 pub const DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_ENTRIES_PER_TENANT: u64 = 20_000;
 pub const DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+pub const DEFAULT_COORDINATOR_RLIB_SPLIT_CACHE_MAX_ENTRIES_PER_TENANT: u64 = 4_096;
+pub const DEFAULT_COORDINATOR_RLIB_SPLIT_CACHE_MAX_BYTES_PER_TENANT: u64 =
+    16 * 1024 * 1024 * 1024; // 16 GiB
 pub const DEFAULT_MAX_CLIENT_DTLTO_STREAMS_PER_TENANT: usize = 4;
 pub const MIN_JOB_MEMORY_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
 pub const DEFAULT_JOBS_MEMORY_MAX_FRACTION: f64 = 0.85;
@@ -478,6 +481,8 @@ pub struct CoordinatorConfig {
     pub dtlto_max_parked_leaders_per_worker: usize,
     pub dtlto_cache_max_entries_per_tenant: u64,
     pub dtlto_cache_max_bytes_per_tenant: u64,
+    pub rlib_split_cache_max_entries_per_tenant: u64,
+    pub rlib_split_cache_max_bytes_per_tenant: u64,
     pub max_client_dtlto_streams_per_tenant: usize,
 }
 
@@ -552,6 +557,10 @@ impl Default for CoordinatorConfig {
             dtlto_cache_max_entries_per_tenant:
                 DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_ENTRIES_PER_TENANT,
             dtlto_cache_max_bytes_per_tenant: DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT,
+            rlib_split_cache_max_entries_per_tenant:
+                DEFAULT_COORDINATOR_RLIB_SPLIT_CACHE_MAX_ENTRIES_PER_TENANT,
+            rlib_split_cache_max_bytes_per_tenant:
+                DEFAULT_COORDINATOR_RLIB_SPLIT_CACHE_MAX_BYTES_PER_TENANT,
             max_client_dtlto_streams_per_tenant: DEFAULT_MAX_CLIENT_DTLTO_STREAMS_PER_TENANT,
         }
     }
@@ -1386,6 +1395,18 @@ impl Config {
         if let Some(val) = env("SHARDC_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT") {
             config.coordinator.dtlto_cache_max_bytes_per_tenant = parse_env_int(
                 "SHARDC_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_RLIB_SPLIT_CACHE_MAX_ENTRIES_PER_TENANT") {
+            config.coordinator.rlib_split_cache_max_entries_per_tenant = parse_env_int(
+                "SHARDC_COORDINATOR_RLIB_SPLIT_CACHE_MAX_ENTRIES_PER_TENANT",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_RLIB_SPLIT_CACHE_MAX_BYTES_PER_TENANT") {
+            config.coordinator.rlib_split_cache_max_bytes_per_tenant = parse_env_int(
+                "SHARDC_COORDINATOR_RLIB_SPLIT_CACHE_MAX_BYTES_PER_TENANT",
                 &val,
             )?;
         }
@@ -6671,6 +6692,16 @@ allow_client_build_script_cache_writes = false
             8 * 1024 * 1024 * 1024
         );
         assert_eq!(
+            default_cfg
+                .coordinator
+                .rlib_split_cache_max_entries_per_tenant,
+            4_096
+        );
+        assert_eq!(
+            default_cfg.coordinator.rlib_split_cache_max_bytes_per_tenant,
+            16 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
             default_cfg.coordinator_dtlto_transient_cas_dir(),
             default_cfg
                 .resolved_data_dir()
@@ -6689,6 +6720,12 @@ allow_client_build_script_cache_writes = false
             "SHARDC_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT" => {
                 Some("1073741824".to_string())
             }
+            "SHARDC_COORDINATOR_RLIB_SPLIT_CACHE_MAX_ENTRIES_PER_TENANT" => {
+                Some("1024".to_string())
+            }
+            "SHARDC_COORDINATOR_RLIB_SPLIT_CACHE_MAX_BYTES_PER_TENANT" => {
+                Some("2147483648".to_string())
+            }
             _ => None,
         })
         .unwrap();
@@ -6705,6 +6742,16 @@ allow_client_build_script_cache_writes = false
         assert_eq!(
             overridden.coordinator.dtlto_cache_max_bytes_per_tenant,
             1_073_741_824
+        );
+        assert_eq!(
+            overridden
+                .coordinator
+                .rlib_split_cache_max_entries_per_tenant,
+            1_024
+        );
+        assert_eq!(
+            overridden.coordinator.rlib_split_cache_max_bytes_per_tenant,
+            2_147_483_648
         );
         assert_eq!(
             overridden.coordinator_dtlto_transient_cas_dir(),

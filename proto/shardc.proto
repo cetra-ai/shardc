@@ -1139,10 +1139,91 @@ message ConfirmDtltoOutputUploadResponse {
   string error = 2;
 }
 
+message RlibSplitSliceSpec {
+  string file_name = 1;
+  string digest = 2;
+  uint64 raw_size = 3;
+}
+
+message RlibSplitMemberSpec {
+  uint32 member_idx = 1;
+  uint64 orig_bitcode_size = 2;
+  repeated RlibSplitSliceSpec slices = 3;
+}
+
+message RlibSplitManifestProto {
+  repeated RlibSplitMemberSpec members = 1;
+}
+
+enum RlibSplitSliceDisposition {
+  RLIB_SPLIT_SLICE_DISPOSITION_UNSPECIFIED = 0;
+  RLIB_SPLIT_SLICE_DISPOSITION_ALREADY_PRESENT = 1;
+  RLIB_SPLIT_SLICE_DISPOSITION_PRESIGNED_PUT = 2;
+  RLIB_SPLIT_SLICE_DISPOSITION_GRPC_UPLOAD = 3;
+}
+
+message RlibSplitPlannedSlice {
+  string digest = 1;
+  RlibSplitSliceDisposition disposition = 2;
+  string presigned_put_url = 3;
+  uint64 expires_at_unix_secs = 4;
+}
+
+message RequestRlibSplitUploadPlanRequest {
+  string job_id = 1;
+  string rlib_digest = 2;
+  bool extract_embedded_llvmbc = 3;
+  uint32 split_llvm_major = 4;
+  bool split_uniquified = 5;
+  uint32 split_manifest_version = 6;
+  RlibSplitManifestProto manifest = 7;
+}
+
+message RequestRlibSplitUploadPlanResponse {
+  bool accepted = 1;
+  string rejected_reason = 2;
+  string ticket_id = 3;
+  repeated RlibSplitPlannedSlice planned_slices = 4;
+}
+
+message ConfirmRlibSplitUploadRequest {
+  string ticket_id = 1;
+}
+
+message ConfirmRlibSplitUploadResponse {
+  bool confirmed = 1;
+  string error = 2;
+}
+
+message LookupRlibSplitCacheRequest {
+  string link_job_id = 1;
+  string rlib_digest = 2;
+  bool extract_embedded_llvmbc = 3;
+  uint32 split_llvm_major = 4;
+  bool split_uniquified = 5;
+  uint32 split_manifest_version = 6;
+}
+
+message RlibSplitSliceDownload {
+  string digest = 1;
+  uint64 raw_size = 2;
+  string presigned_get_url = 3;
+  uint64 expires_at_unix_secs = 4;
+}
+
+message LookupRlibSplitCacheResponse {
+  bool hit = 1;
+  optional RlibSplitManifestProto manifest = 2;
+  repeated RlibSplitSliceDownload downloads = 3;
+}
+
 service DtltoService {
   rpc UploadTransientBlobs(stream DtltoTransientChunk) returns (DtltoTransientUploadResponse);
   rpc RequestDtltoOutputUploadUrl(RequestDtltoOutputUploadUrlRequest) returns (RequestDtltoOutputUploadUrlResponse);
   rpc ConfirmDtltoOutputUpload(ConfirmDtltoOutputUploadRequest) returns (ConfirmDtltoOutputUploadResponse);
+  rpc RequestRlibSplitUploadPlan(RequestRlibSplitUploadPlanRequest) returns (RequestRlibSplitUploadPlanResponse);
+  rpc ConfirmRlibSplitUpload(ConfirmRlibSplitUploadRequest) returns (ConfirmRlibSplitUploadResponse);
+  rpc LookupRlibSplitCache(LookupRlibSplitCacheRequest) returns (LookupRlibSplitCacheResponse);
 }
 
 // --- Client-Led Hybrid DTLTO Service (M6b) ---

@@ -73,7 +73,8 @@ use crate::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse, BitcodeCguResult,
     BitcodeCguTask, BitcodeShardSpec, BlobChunk, BuildSourceProto, BuildStatusProto,
     CHUNK_SIZE_BYTES, CObjectResult, ClusterStatus, ConfirmPresignedUploadsRequest,
-    ConfirmPresignedUploadsResponse, CoordinatorToWorker, CratesIoHint, CreateTokenRequest,
+    ConfirmPresignedUploadsResponse, ConfirmRlibSplitUploadRequest,
+    ConfirmRlibSplitUploadResponse, CoordinatorToWorker, CratesIoHint, CreateTokenRequest,
     CreateTokenResponse, DeliverShardObjects, DirectBlobHint, DownloadBlobRequest,
     DrainWorkerRequest, DrainWorkerResponse, DrainWorkerSignal, DriverKind, DtltoLeaderParkAck,
     DtltoLeaderResumeGrant, DtltoTransientChunk, DtltoTransientUploadResponse, ExecuteCRequest,
@@ -87,7 +88,8 @@ use crate::proto::{
     InputKind, InstallToolchain, JobSlotsGrant, LeasePrewarmSpecsRequest,
     LeasePrewarmSpecsResponse, LinkFallbackEvent, LinkMode, ListAdminEventsRequest,
     ListAdminEventsResponse, ListBuildsRequest, ListBuildsResponse, ListTokensRequest,
-    ListTokensResponse, ListWorkersRequest, ListWorkersResponse,
+    ListTokensResponse, ListWorkersRequest, ListWorkersResponse, LookupRlibSplitCacheRequest,
+    LookupRlibSplitCacheResponse,
     MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES, MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
     MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
     MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES,
@@ -100,7 +102,8 @@ use crate::proto::{
     ReportBuildRequest, ReportBuildResponse, ReportPrewarmResultRequest,
     ReportPrewarmResultResponse, RequestDtltoOutputUploadUrlRequest,
     RequestDtltoOutputUploadUrlResponse, RequestPresignedUploadUrlsRequest,
-    RequestPresignedUploadUrlsResponse, ConfirmDtltoOutputUploadRequest,
+    RequestPresignedUploadUrlsResponse, RequestRlibSplitUploadPlanRequest,
+    RequestRlibSplitUploadPlanResponse, ConfirmDtltoOutputUploadRequest,
     ConfirmDtltoOutputUploadResponse, RevokeTokenRequest, RevokeTokenResponse,
     RotateTokenRequest, RotateTokenResponse, SetTenantSuspendedRequest, SetTenantSuspendedResponse,
     ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec, ShardsAccepted,
@@ -12460,6 +12463,33 @@ impl DtltoService for DtltoServiceImpl {
                 }))
             }
         }
+    }
+
+    async fn request_rlib_split_upload_plan(
+        &self,
+        _request: Request<RequestRlibSplitUploadPlanRequest>,
+    ) -> Result<Response<RequestRlibSplitUploadPlanResponse>, Status> {
+        Err(Status::unimplemented(
+            "rlib split cache RPC implemented in Phase 3",
+        ))
+    }
+
+    async fn confirm_rlib_split_upload(
+        &self,
+        _request: Request<ConfirmRlibSplitUploadRequest>,
+    ) -> Result<Response<ConfirmRlibSplitUploadResponse>, Status> {
+        Err(Status::unimplemented(
+            "rlib split cache RPC implemented in Phase 3",
+        ))
+    }
+
+    async fn lookup_rlib_split_cache(
+        &self,
+        _request: Request<LookupRlibSplitCacheRequest>,
+    ) -> Result<Response<LookupRlibSplitCacheResponse>, Status> {
+        Err(Status::unimplemented(
+            "rlib split cache RPC implemented in Phase 3",
+        ))
     }
 }
 
