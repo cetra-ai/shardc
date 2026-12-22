@@ -35,7 +35,7 @@ pub const DEFAULT_IN_PLACE_MIN_BYTES: u64 = 64 * 1024 * 1024;
 
 const VERIFY_HASH_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const IDENTICAL_CHECK_CHUNK_BYTES: usize = 512 * 1024;
-const IDENTICAL_COPY_HASH_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const IDENTICAL_COPY_HASH_CHUNK_BYTES: usize = 512 * 1024;
 pub(crate) const PARALLEL_FILE_HASH_SUBTREE_BYTES: u64 = 16 * 1024 * 1024;
 #[cfg_attr(not(unix), allow(dead_code))]
 const PARALLEL_FILE_HASH_CHUNK_BYTES: usize = 512 * 1024;
@@ -1019,6 +1019,22 @@ struct DecodedStripePlan {
     base_offset: u64,
 }
 
+fn build_decode_work_order(stripe_plans: &[DecodedStripePlan]) -> Vec<u32> {
+    let mut order: Vec<u32> = (0..stripe_plans.len() as u32).collect();
+    order.sort_by_key(|&idx| {
+        let p = stripe_plans[idx as usize];
+        let tier: u8 = if p.compressed_len > 0 {
+            0
+        } else if p.base_offset != p.target_offset {
+            1
+        } else {
+            2
+        };
+        (tier, std::cmp::Reverse(p.compressed_len), idx)
+    });
+    order
+}
+
 /// Decodes a `SHDCBD01`/`SHDCBD02`/`SHDCBD03` delta from `delta_source` against `base_path` into
 /// `output_target_path` in parallel, then verifies exact target size and BLAKE3 digest.
 pub fn decode_delta_to_file(
@@ -1401,6 +1417,8 @@ pub fn decode_delta_from_file(
         Vec::new()
     };
 
+    let work_order = build_decode_work_order(&stripe_plans);
+    let work_order_ref = &work_order;
     let next_stripe = AtomicU32::new(0);
     let failed = AtomicBool::new(false);
     let first_err: Mutex<Option<DeltaError>> = Mutex::new(None);
@@ -1439,10 +1457,11 @@ pub fn decode_delta_from_file(
                         failed.store(true, Ordering::Relaxed);
                         break;
                     }
-                    let idx = next_stripe.fetch_add(1, Ordering::Relaxed);
-                    if idx >= header.stripe_count {
+                    let pos = next_stripe.fetch_add(1, Ordering::Relaxed) as usize;
+                    if pos >= work_order_ref.len() {
                         break;
                     }
+                    let idx = work_order_ref[pos];
 
                     let plan = plans_ref[idx as usize];
                     if plan.compressed_len == 0 {
@@ -3850,5 +3869,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(&out_trunc_path).unwrap(), trunc_target_bytes);
+    }
+
+    #[test]
+    fn decode_work_order_prioritizes_largest_zstd_then_shifted_then_identical() {
+        let plans = vec![
+            // 0: identical same-offset
+            DecodedStripePlan {
+                delta_offset: 0,
+                compressed_len: 0,
+                raw_len: 1024,
+                target_offset: 0,
+                base_offset: 0,
+            },
+            // 1: shifted copy
+            DecodedStripePlan {
+                delta_offset: 0,
+                compressed_len: 0,
+                raw_len: 1024,
+                target_offset: 1024,
+                base_offset: 2048,
+            },
+            // 2: small Zstd
+            DecodedStripePlan {
+                delta_offset: 0,
+                compressed_len: 100,
+                raw_len: 1024,
+                target_offset: 2048,
+                base_offset: 2048,
+            },
+            // 3: identical same-offset
+            DecodedStripePlan {
+                delta_offset: 0,
+                compressed_len: 0,
+                raw_len: 1024,
+                target_offset: 3072,
+                base_offset: 3072,
+            },
+            // 4: large Zstd
+            DecodedStripePlan {
+                delta_offset: 100,
+                compressed_len: 5000,
+                raw_len: 1024,
+                target_offset: 4096,
+                base_offset: 4096,
+            },
+            // 5: shifted copy
+            DecodedStripePlan {
+                delta_offset: 0,
+                compressed_len: 0,
+                raw_len: 1024,
+                target_offset: 5120,
+                base_offset: 6144,
+            },
+        ];
+
+        assert_eq!(build_decode_work_order(&plans), vec![4, 2, 1, 5, 0, 3]);
     }
 }

@@ -90,13 +90,20 @@ impl DeltaBasePin {
 
 impl Drop for DeltaBasePin {
     fn drop(&mut self) {
-        let mut inner = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = inner.entries.get_mut(&self.key) {
-            entry.pin_count = entry.pin_count.saturating_sub(1);
-            if entry.pin_count == 0 && inner.total_bytes > self.cache.max_bytes {
-                self.cache.evict_unpinned_locked(&mut inner);
+        let to_unlink = {
+            let mut inner = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = inner.entries.get_mut(&self.key) {
+                entry.pin_count = entry.pin_count.saturating_sub(1);
+                if entry.pin_count == 0 && inner.total_bytes > self.cache.max_bytes {
+                    self.cache.evict_unpinned_locked(&mut inner)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
             }
-        }
+        };
+        self.cache.enqueue_async_unlink(to_unlink);
     }
 }
 
@@ -177,6 +184,12 @@ impl CacheIndex {
 }
 
 #[derive(Debug)]
+struct UnlinkWorker {
+    tx: std::sync::mpsc::Sender<Vec<PathBuf>>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+#[derive(Debug)]
 pub struct DeltaBaseCache {
     root: PathBuf,
     tmp_dir: PathBuf,
@@ -184,6 +197,21 @@ pub struct DeltaBaseCache {
     max_bytes: u64,
     enabled: bool,
     inner: Mutex<CacheIndex>,
+    unlink_worker: Mutex<Option<UnlinkWorker>>,
+}
+
+impl Drop for DeltaBaseCache {
+    fn drop(&mut self) {
+        if let Some(worker) = self
+            .unlink_worker
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            drop(worker.tx);
+            let _ = worker.handle.join();
+        }
+    }
 }
 
 impl DeltaBaseCache {
@@ -211,6 +239,7 @@ impl DeltaBaseCache {
                 max_bytes: 0,
                 enabled: false,
                 inner: Mutex::new(CacheIndex::default()),
+                unlink_worker: Mutex::new(None),
             }));
         }
 
@@ -329,13 +358,19 @@ impl DeltaBaseCache {
             max_bytes,
             enabled: true,
             inner: Mutex::new(index),
+            unlink_worker: Mutex::new(None),
         });
 
-        {
+        let to_unlink = {
             let mut inner = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.total_bytes > cache.max_bytes {
-                cache.evict_unpinned_locked(&mut inner);
+                cache.evict_unpinned_locked(&mut inner)
+            } else {
+                Vec::new()
             }
+        };
+        for p in to_unlink {
+            let _ = fs::remove_file(p);
         }
 
         Ok(cache)
@@ -632,7 +667,9 @@ impl DeltaBaseCache {
             .and_then(|e| e.subtree_cvs.clone());
         inner.total_bytes = inner.total_bytes.saturating_add(size_bytes);
 
-        self.evict_unpinned_locked(&mut inner);
+        let to_unlink = self.evict_unpinned_locked(&mut inner);
+        drop(inner);
+        self.enqueue_async_unlink(to_unlink);
 
         Ok(Some(DeltaBasePin {
             cache: Arc::clone(self),
@@ -686,9 +723,10 @@ impl DeltaBaseCache {
         }
     }
 
-    fn evict_unpinned_locked(&self, inner: &mut CacheIndex) {
+    fn evict_unpinned_locked(&self, inner: &mut CacheIndex) -> Vec<PathBuf> {
+        let mut to_unlink = Vec::new();
         if inner.total_bytes <= self.max_bytes {
-            return;
+            return to_unlink;
         }
         let mut candidates: Vec<(u64, DeltaBaseKey)> = inner
             .entries
@@ -711,9 +749,75 @@ impl DeltaBaseCache {
             };
             inner.total_bytes = inner.total_bytes.saturating_sub(removed.size_bytes);
             let path = self.entry_path(&key);
-            let _ = fs::remove_file(&path);
+            let trash = self.tmp_dir.join(format!("evict-{}.tmp", Uuid::new_v4()));
+            match fs::rename(&path, &trash) {
+                Ok(()) => to_unlink.push(trash),
+                Err(err) if err.kind() == io::ErrorKind::NotFound && is_regular_file(&path) => {
+                    if self.ensure_tmp_dir().is_ok() && fs::rename(&path, &trash).is_ok() {
+                        to_unlink.push(trash);
+                    } else {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+                Err(_) => {
+                    let _ = fs::remove_file(&path);
+                }
+            }
             let tenant_dir = self.namespaces_dir.join(&key.tenant_namespace);
             let _ = fs::remove_dir(&tenant_dir);
+        }
+        to_unlink
+    }
+
+    fn enqueue_async_unlink(&self, mut paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut guard = self.unlink_worker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dead_worker: Option<UnlinkWorker> = None;
+        if let Some(ref worker) = *guard {
+            match worker.tx.send(paths) {
+                Ok(()) => return,
+                Err(std::sync::mpsc::SendError(unsent)) => {
+                    dead_worker = guard.take();
+                    paths = unsent;
+                }
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<PathBuf>>();
+        match std::thread::Builder::new()
+            .name("delta-base-unlink".to_string())
+            .spawn(move || {
+                while let Ok(batch) = rx.recv() {
+                    for p in batch {
+                        let _ = fs::remove_file(p);
+                    }
+                }
+            }) {
+            Ok(handle) => match tx.send(paths) {
+                Ok(()) => {
+                    *guard = Some(UnlinkWorker { tx, handle });
+                    drop(guard);
+                }
+                Err(std::sync::mpsc::SendError(unsent)) => {
+                    drop(guard);
+                    drop(tx);
+                    let _ = handle.join();
+                    for p in unsent {
+                        let _ = fs::remove_file(p);
+                    }
+                }
+            },
+            Err(_) => {
+                drop(guard);
+                for p in paths {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        if let Some(dead) = dead_worker {
+            drop(dead.tx);
+            let _ = dead.handle.join();
         }
     }
 }
@@ -1240,5 +1344,72 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(pin_a2_reingested.subtree_cvs().is_none());
+    }
+
+    #[test]
+    fn async_eviction_immediately_removes_namespace_entry_and_cleans_tmp() {
+        let tmp = TempDir::new().unwrap();
+        let cap = 16 * MIB;
+        let cache = DeltaBaseCache::open(tmp.path(), cap).unwrap();
+        let size_10m = (10 * MIB) as usize;
+
+        let d1 = test_digest(111);
+        let d2 = test_digest(112);
+        let src1 = tmp.path().join("evict_src1.bin");
+        let src2 = tmp.path().join("evict_src2.bin");
+        write_sized_file(&src1, size_10m, 0x81, 0o644);
+        write_sized_file(&src2, size_10m, 0x82, 0o644);
+
+        let p1 = cache
+            .ingest_and_pin("ten_a", &d1, &src1, size_10m as u64)
+            .unwrap()
+            .unwrap();
+        let path_d1 = p1.path().to_path_buf();
+        drop(p1);
+
+        // 1. Ingesting d2 evicts d1: namespace entry must be gone immediately upon return.
+        let p2 = cache
+            .ingest_and_pin("ten_a", &d2, &src2, size_10m as u64)
+            .unwrap()
+            .unwrap();
+        assert!(!path_d1.exists());
+        assert!(cache.pin("ten_a", &d1).unwrap().is_none());
+
+        // 2. Background delta-base-unlink thread drains tmp_dir.
+        let tmp_dir = cache.root().join(DELTA_BASES_TMP_DIR_NAME);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let empty = fs::read_dir(&tmp_dir).unwrap().next().is_none();
+            if empty {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "tmp_dir was not drained by background unlink worker in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // 3. Re-ingest d1 (evicting d2 after dropping d2's pin) cleanly with zero race.
+        drop(p2);
+        let p1_re = cache
+            .ingest_and_pin("ten_a", &d1, &src1, size_10m as u64)
+            .unwrap()
+            .unwrap();
+        assert!(p1_re.path().is_file());
+        assert!(cache.pin("ten_a", &d2).unwrap().is_none());
+
+        // 4. Drop d1's pin and drop cache; tmp_dir must be empty immediately after drop(cache)
+        // before reopening, and reopen must succeed cleanly with d1 recovered.
+        drop(p1_re);
+        drop(cache);
+        assert!(
+            fs::read_dir(&tmp_dir).unwrap().next().is_none(),
+            "DeltaBaseCache::drop should drain pending tmp unlinks before returning"
+        );
+
+        let reopened = DeltaBaseCache::open(tmp.path(), cap).unwrap();
+        assert!(reopened.pin("ten_a", &d1).unwrap().is_some());
+        assert!(fs::read_dir(&tmp_dir).unwrap().next().is_none());
     }
 }
