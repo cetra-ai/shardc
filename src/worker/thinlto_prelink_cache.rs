@@ -12,7 +12,7 @@ use crate::worker::rlib_unpack::{
 };
 use crate::worker::safe_fs;
 
-const PRELINK_CACHE_SCHEMA_VERSION: &str = "thinlto_prelink_v4";
+const PRELINK_CACHE_SCHEMA_VERSION: &str = "thinlto_prelink_v5";
 const PRELINK_CACHE_DIR_NAME: &str = "thinlto_prelink";
 const MAX_PRELINK_CACHE_ENTRIES: usize = 32;
 const MAX_ELF_SECTION_TABLE_BYTES: u64 = 64 * 1024 * 1024;
@@ -317,6 +317,9 @@ pub struct PrelinkCandidate {
     /// `(root_dir, rel_path)` of every ephemeral `/__shardc__/emit` or `/__shardc__/tmp` `-L` dir
     /// verified empty during `HostStage`; re-verified empty at `Distribute` completion.
     pub ephemeral_empty_dirs: Vec<(PathBuf, PathBuf)>,
+    /// Split-DWARF scope directory under `dwo/` when `-C split-debuginfo=unpacked` is armed,
+    /// or `None` when Split DWARF is off.
+    pub split_dwarf_scope_dir: Option<String>,
 }
 
 impl PrelinkCandidate {
@@ -357,17 +360,102 @@ impl PrelinkCandidate {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PrelinkCachedDwo {
+    pub rel_path: String,
+    pub digest: String,
+    pub raw_size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PrelinkCachedObject {
+    pub bc_name: String,
+    pub obj_digest: String,
+    pub obj_raw_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dwo: Option<PrelinkCachedDwo>,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct PersistedPrelinkEntry {
     schema: String,
     static_key: String,
-    /// `(primary_bc_name, obj_digest, obj_size)` for every compiled ThinLTO backend job.
-    bc_name_to_obj: Vec<(String, String, u64)>,
+    /// Compiled ThinLTO backend object entries (with optional paired `.dwo` metadata).
+    entries: Vec<PrelinkCachedObject>,
 }
 
 pub struct PrelinkHit {
-    pub bc_name_to_obj: Vec<(String, String, u64)>,
+    pub entries: Vec<PrelinkCachedObject>,
     pub cas_pins: Vec<PinGuard>,
+}
+
+fn validate_prelink_entries(
+    entries: &[PrelinkCachedObject],
+    expected_scope_dir: Option<&str>,
+) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    let mut seen_bc_names: HashSet<&str> = HashSet::with_capacity(entries.len());
+    let mut seen_dwo_rels: HashSet<&str> = HashSet::with_capacity(entries.len());
+    let mut dwo_digest_sizes: HashMap<&str, u64> = HashMap::with_capacity(entries.len());
+
+    for entry in entries {
+        if entry.bc_name.is_empty() || !seen_bc_names.insert(entry.bc_name.as_str()) {
+            return false;
+        }
+        if !crate::dtlto_validate::is_valid_blake3_hex(&entry.obj_digest)
+            || entry.obj_raw_size == 0
+            || entry.obj_raw_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+        {
+            return false;
+        }
+        match (expected_scope_dir, &entry.dwo) {
+            (None, Some(_)) => return false,
+            (Some(scope), Some(dwo)) => {
+                let prefix = format!("dwo/{scope}/");
+                let Some(stem) = dwo
+                    .rel_path
+                    .strip_prefix(&prefix)
+                    .and_then(|s| s.strip_suffix(".dwo"))
+                else {
+                    return false;
+                };
+                if stem.is_empty()
+                    || stem.len().saturating_add(4) > 255
+                    || stem.contains("..")
+                    || stem.chars().any(|c| {
+                        c == '/'
+                            || c == '\\'
+                            || c == '\0'
+                            || c.is_ascii_control()
+                            || c.is_whitespace()
+                    })
+                {
+                    return false;
+                }
+                if !seen_dwo_rels.insert(dwo.rel_path.as_str()) {
+                    return false;
+                }
+                if !crate::dtlto_validate::is_valid_blake3_hex(&dwo.digest)
+                    || dwo.raw_size == 0
+                    || dwo.raw_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+                {
+                    return false;
+                }
+                if let Some(&prev_size) = dwo_digest_sizes.get(dwo.digest.as_str()) {
+                    if prev_size != dwo.raw_size {
+                        return false;
+                    }
+                } else {
+                    dwo_digest_sizes.insert(dwo.digest.as_str(), dwo.raw_size);
+                }
+            }
+            (None, None) | (Some(_), None) => {}
+        }
+    }
+
+    true
 }
 
 #[derive(Debug, Default)]
@@ -521,20 +609,30 @@ impl ThinLtoPrelinkCache {
     /// Checks whether `candidate` soundly hits the pre-link cache (exact `static_key` match,
     /// including exact `O_local` defined + undefined symbol sets) and pins every cached ThinLTO
     /// native `.o` in `cas`. Returns `None` on miss or if any `.o` has been evicted from `cas`.
+    /// Never probes local worker `cas` for `.dwo` blobs.
     pub fn lookup_and_pin(
         &self,
         candidate: &PrelinkCandidate,
         cas: &Arc<CasStore>,
     ) -> Option<PrelinkHit> {
         let entry = self.load_entry(&candidate.static_key)?;
+        if !validate_prelink_entries(&entry.entries, candidate.split_dwarf_scope_dir.as_deref()) {
+            {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.entries.remove(&candidate.static_key);
+                guard.lru.retain(|k| k != &candidate.static_key);
+            }
+            let _ = fs::remove_file(self.entry_disk_path(&candidate.static_key));
+            return None;
+        }
 
-        let mut cas_pins = Vec::with_capacity(entry.bc_name_to_obj.len());
-        let mut pinned_digests: HashSet<&str> = HashSet::with_capacity(entry.bc_name_to_obj.len());
-        for (_, obj_digest, _) in &entry.bc_name_to_obj {
-            if !pinned_digests.insert(obj_digest.as_str()) {
+        let mut cas_pins = Vec::with_capacity(entry.entries.len());
+        let mut pinned_digests: HashSet<&str> = HashSet::with_capacity(entry.entries.len());
+        for obj in &entry.entries {
+            if !pinned_digests.insert(obj.obj_digest.as_str()) {
                 continue;
             }
-            let key = CasBlobKey::new(obj_digest, false);
+            let key = CasBlobKey::new(&obj.obj_digest, false);
             match cas.pin(&key, PRELINK_CAS_PIN_GRACE) {
                 Ok(pin) => cas_pins.push(pin),
                 Err(_) => return None,
@@ -542,23 +640,23 @@ impl ThinLtoPrelinkCache {
         }
 
         Some(PrelinkHit {
-            bc_name_to_obj: entry.bc_name_to_obj.clone(),
+            entries: entry.entries.clone(),
             cas_pins,
         })
     }
 
     /// Persists a verified DTLTO pre-link result (after `Distribute` + `rust-lld` succeeded).
-    /// Fails closed (returns `Ok(false)`) if any unconditional `.bc` was absent from
-    /// `bc_name_to_obj` or if any staged `.bc` lacks a ThinLTO summary block (RegularLTO `.bc`
-    /// compiled in-process by `rust-lld` would otherwise be dropped on a cache hit).
+    /// Fails closed (returns `Ok(false)`) if `entries` fails validation, any unconditional `.bc`
+    /// was absent from `entries`, or if any staged `.bc` lacks a ThinLTO summary block (RegularLTO
+    /// `.bc` compiled in-process by `rust-lld` would otherwise be dropped on a cache hit).
     pub fn insert_from_completed_in_cas(
         &self,
         candidate: &PrelinkCandidate,
-        bc_name_to_obj: Vec<(String, String, u64)>,
+        entries: Vec<PrelinkCachedObject>,
         dtlto_host_dir: &Path,
         cas: &Arc<CasStore>,
     ) -> anyhow::Result<bool> {
-        if bc_name_to_obj.is_empty() {
+        if !validate_prelink_entries(&entries, candidate.split_dwarf_scope_dir.as_deref()) {
             return Ok(false);
         }
 
@@ -567,12 +665,14 @@ impl ThinLtoPrelinkCache {
             .iter()
             .map(String::as_str)
             .collect();
-        let mut compiled_bcs: HashSet<&str> = HashSet::with_capacity(bc_name_to_obj.len());
-        for (name, _, _) in &bc_name_to_obj {
-            if !all_bc_set.contains(name.as_str()) || !compiled_bcs.insert(name.as_str()) {
+        let mut compiled_bcs: HashSet<&str> = HashSet::with_capacity(entries.len());
+        for obj in &entries {
+            if !all_bc_set.contains(obj.bc_name.as_str())
+                || !compiled_bcs.insert(obj.bc_name.as_str())
+            {
                 tracing::debug!(
-                    bc_name = %name,
-                    "skipping prelink cache insert: duplicate or unknown bc_name in bc_name_to_obj"
+                    bc_name = %obj.bc_name,
+                    "skipping prelink cache insert: duplicate or unknown bc_name in entries"
                 );
                 return Ok(false);
             }
@@ -625,9 +725,10 @@ impl ThinLtoPrelinkCache {
             }
         }
 
-        // Verify every referenced `.o` blob exists in worker CAS before persisting.
-        for (_, digest, _) in &bc_name_to_obj {
-            let key = CasBlobKey::new(digest, false);
+        // Verify every referenced `.o` blob exists in worker CAS before persisting (never check
+        // worker local CAS for `.dwo` digests).
+        for obj in &entries {
+            let key = CasBlobKey::new(&obj.obj_digest, false);
             if !cas.contains_and_touch(&key) {
                 return Ok(false);
             }
@@ -636,7 +737,7 @@ impl ThinLtoPrelinkCache {
         let entry = Arc::new(PersistedPrelinkEntry {
             schema: PRELINK_CACHE_SCHEMA_VERSION.to_string(),
             static_key: candidate.static_key.clone(),
-            bc_name_to_obj,
+            entries,
         });
 
         let json_bytes = serde_json::to_vec(entry.as_ref())?;
@@ -1873,6 +1974,7 @@ pub fn analyze_prelink_candidate(
     input_rlib_digests: &HashMap<String, String>,
     staged_bc_digests: &HashMap<String, (String, u64)>,
     prelink_cache: &ThinLtoPrelinkCache,
+    split_dwarf: Option<&crate::worker::executor::DtltoSplitDwarfConfig>,
 ) -> Option<PrelinkCandidate> {
     if staged_bc_digests.is_empty() {
         return None;
@@ -1899,6 +2001,16 @@ pub fn analyze_prelink_candidate(
             lld_meta.mtime_nsec()
         ),
     );
+    match split_dwarf {
+        Some(sd) => {
+            feed_str(&mut hasher, "split_dwarf_mode", "unpacked");
+            feed_str(&mut hasher, "split_dwarf_target_out_dir", &sd.target_out_dir);
+            feed_str(&mut hasher, "split_dwarf_scope_dir", &sd.scope_dir);
+        }
+        None => {
+            feed_str(&mut hasher, "split_dwarf_mode", "off");
+        }
+    }
 
     // Pre-pass 1: discover `--sysroot` / `-sysroot` (global in GNU ld/lld regardless of arg order).
     // Strictly read-only: rejects mutable `/__shardc__/emit` or `/__shardc__/tmp`.
@@ -2355,6 +2467,7 @@ pub fn analyze_prelink_candidate(
         all_bc_names,
         local_obj_digests,
         ephemeral_empty_dirs,
+        split_dwarf_scope_dir: split_dwarf.map(|sd| sd.scope_dir.clone()),
     })
 }
 
@@ -2384,7 +2497,7 @@ pub fn rewrite_args_for_prelink_hit(
     rewritten_args: &[String],
     canonical_dtlto_dir: &str,
     dtlto_host_dir: &Path,
-    bc_name_to_obj: &[(String, String, u64)],
+    entries: &[PrelinkCachedObject],
     cas: &CasStore,
 ) -> Result<Vec<String>, String> {
     let canonical_base = canonical_dtlto_dir.trim_end_matches('/');
@@ -2398,19 +2511,21 @@ pub fn rewrite_args_for_prelink_hit(
     })?;
 
     // Build lookup map and parallel hardlink plan.
-    let mut bc_to_canonical_obj: HashMap<&str, String> =
-        HashMap::with_capacity(bc_name_to_obj.len());
-    let mut link_plan: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(bc_name_to_obj.len());
-    for (idx, (bc_name, obj_digest, _)) in bc_name_to_obj.iter().enumerate() {
-        let key = CasBlobKey::new(obj_digest, false);
-        let src_path = cas
-            .blob_path(&key)
-            .map_err(|e| format!("failed resolving CAS path for prelink .o {obj_digest}: {e}"))?;
-        let file_name = format!("{idx:05}_{obj_digest}.o");
+    let mut bc_to_canonical_obj: HashMap<&str, String> = HashMap::with_capacity(entries.len());
+    let mut link_plan: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        let key = CasBlobKey::new(&entry.obj_digest, false);
+        let src_path = cas.blob_path(&key).map_err(|e| {
+            format!(
+                "failed resolving CAS path for prelink .o {}: {e}",
+                entry.obj_digest
+            )
+        })?;
+        let file_name = format!("{idx:05}_{}.o", entry.obj_digest);
         let dst_path = prelink_host_dir.join(&file_name);
         link_plan.push((src_path, dst_path));
         bc_to_canonical_obj.insert(
-            bc_name.as_str(),
+            entry.bc_name.as_str(),
             format!("{canonical_base}/prelink/{file_name}"),
         );
     }
@@ -2855,6 +2970,7 @@ mod tests {
             &HashMap::new(),
             &staged_bc_digests,
             &cache,
+            None,
         )
         .expect("trailing -L + GNU ld libc.so script must resolve cleanly");
 
@@ -2875,6 +2991,7 @@ mod tests {
             &HashMap::new(),
             &staged_bc_digests,
             &cache,
+            None,
         )
         .expect("updated libc.so.6 must resolve");
         assert_ne!(cand1.static_key, cand2.static_key);
@@ -2896,6 +3013,7 @@ mod tests {
                 &HashMap::new(),
                 &staged_bc_digests,
                 &cache,
+                None,
             )
             .is_none()
         );
@@ -2926,19 +3044,25 @@ mod tests {
         cas.put_verified_file(&obj_digest, false, &obj_path, Duration::from_secs(3600))
             .unwrap();
 
-        // Missing unconditional .bc in bc_name_to_obj -> fails closed (returns Ok(false)).
+        // Missing unconditional .bc in entries -> fails closed (returns Ok(false)).
         let missing_uncond_cand = PrelinkCandidate {
             static_key: "b".repeat(64),
             unconditional_bc_names: vec!["aaa.bc".to_string(), "regular_lto.bc".to_string()],
             all_bc_names: vec!["aaa.bc".to_string(), "regular_lto.bc".to_string()],
             local_obj_digests: Vec::new(),
             ephemeral_empty_dirs: Vec::new(),
+            split_dwarf_scope_dir: None,
         };
         assert!(
             !cache
                 .insert_from_completed_in_cas(
                     &missing_uncond_cand,
-                    vec![("aaa.bc".to_string(), obj_digest.clone(), obj_bytes.len() as u64)],
+                    vec![PrelinkCachedObject {
+                        bc_name: "aaa.bc".to_string(),
+                        obj_digest: obj_digest.clone(),
+                        obj_raw_size: obj_bytes.len() as u64,
+                        dwo: None,
+                    }],
                     &dtlto_dir,
                     &cas,
                 )
@@ -2951,8 +3075,18 @@ mod tests {
                 .insert_from_completed_in_cas(
                     &missing_uncond_cand,
                     vec![
-                        ("aaa.bc".to_string(), obj_digest.clone(), obj_bytes.len() as u64),
-                        ("regular_lto.bc".to_string(), obj_digest.clone(), obj_bytes.len() as u64),
+                        PrelinkCachedObject {
+                            bc_name: "aaa.bc".to_string(),
+                            obj_digest: obj_digest.clone(),
+                            obj_raw_size: obj_bytes.len() as u64,
+                            dwo: None,
+                        },
+                        PrelinkCachedObject {
+                            bc_name: "regular_lto.bc".to_string(),
+                            obj_digest: obj_digest.clone(),
+                            obj_raw_size: obj_bytes.len() as u64,
+                            dwo: None,
+                        },
                     ],
                     &dtlto_dir,
                     &cas,
@@ -2966,16 +3100,27 @@ mod tests {
             all_bc_names: vec!["aaa.bc".to_string()],
             local_obj_digests: Vec::new(),
             ephemeral_empty_dirs: Vec::new(),
+            split_dwarf_scope_dir: None,
         };
 
-        // Duplicate `bc_name` in `bc_name_to_obj` -> fails closed.
+        // Duplicate `bc_name` in entries -> fails closed.
         assert!(
             !cache
                 .insert_from_completed_in_cas(
                     &base_cand,
                     vec![
-                        ("aaa.bc".to_string(), obj_digest.clone(), obj_bytes.len() as u64),
-                        ("aaa.bc".to_string(), obj_digest.clone(), obj_bytes.len() as u64),
+                        PrelinkCachedObject {
+                            bc_name: "aaa.bc".to_string(),
+                            obj_digest: obj_digest.clone(),
+                            obj_raw_size: obj_bytes.len() as u64,
+                            dwo: None,
+                        },
+                        PrelinkCachedObject {
+                            bc_name: "aaa.bc".to_string(),
+                            obj_digest: obj_digest.clone(),
+                            obj_raw_size: obj_bytes.len() as u64,
+                            dwo: None,
+                        },
                     ],
                     &dtlto_dir,
                     &cas,
@@ -2987,7 +3132,12 @@ mod tests {
             cache
                 .insert_from_completed_in_cas(
                     &base_cand,
-                    vec![("aaa.bc".to_string(), obj_digest.clone(), obj_bytes.len() as u64)],
+                    vec![PrelinkCachedObject {
+                        bc_name: "aaa.bc".to_string(),
+                        obj_digest: obj_digest.clone(),
+                        obj_raw_size: obj_bytes.len() as u64,
+                        dwo: None,
+                    }],
                     &dtlto_dir,
                     &cas,
                 )
@@ -3004,6 +3154,7 @@ mod tests {
             all_bc_names: vec!["aaa.bc".to_string()],
             local_obj_digests: Vec::new(),
             ephemeral_empty_dirs: Vec::new(),
+            split_dwarf_scope_dir: None,
         };
         assert!(cache.lookup_and_pin(&diff_cand, &cas).is_none());
 
@@ -3106,6 +3257,7 @@ mod tests {
                 &HashMap::new(),
                 &staged_bc_digests,
                 &cache,
+                None,
             )
             .is_none()
         );
@@ -3135,6 +3287,7 @@ mod tests {
             &HashMap::new(),
             &staged_bc_digests,
             &cache,
+            None,
         )
         .expect("push-state/pop-state with -sysroot= must resolve")
         .static_key;
@@ -3155,6 +3308,7 @@ mod tests {
             &HashMap::new(),
             &staged_bc_digests,
             &cache,
+            None,
         )
         .expect("updated libfoo.so must resolve")
         .static_key;
@@ -3180,6 +3334,7 @@ mod tests {
                 &HashMap::new(),
                 &staged_bc_digests,
                 &cache,
+                None,
             )
             .is_none()
         );
@@ -3218,6 +3373,7 @@ mod tests {
                 &HashMap::new(),
                 &staged_bc_digests,
                 &cache,
+                None,
             )
             .is_none()
         );
@@ -3240,6 +3396,7 @@ mod tests {
                 &HashMap::new(),
                 &staged_bc_digests,
                 &cache,
+                None,
             )
             .is_none()
         );
@@ -3267,6 +3424,7 @@ mod tests {
                 &HashMap::new(),
                 &staged_bc_digests,
                 &cache,
+                None,
             )
             .is_none()
         );
@@ -3285,6 +3443,7 @@ mod tests {
             &HashMap::new(),
             &staged_bc_digests,
             &cache,
+            None,
         )
         .unwrap()
         .static_key;
@@ -3301,6 +3460,7 @@ mod tests {
             &HashMap::new(),
             &staged_bc_digests,
             &cache,
+            None,
         )
         .unwrap()
         .static_key;
@@ -3326,6 +3486,7 @@ mod tests {
                 &HashMap::new(),
                 &staged_bc_digests,
                 &cache,
+                None,
             )
             .is_none()
         );
@@ -3348,8 +3509,590 @@ mod tests {
                 &HashMap::new(),
                 &staged_bc_digests,
                 &cache,
+                None,
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn prelink_cache_v5_split_dwarf_key_separation_dwo_roundtrip_and_v4_rejection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let job_dir = tmp.path().join("job");
+        let sr_lib = job_dir.join("sysroot/lib");
+        fs::create_dir_all(&sr_lib).unwrap();
+        let cas = CasStore::open(
+            tmp.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let cache = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
+        let dtlto_dir = tmp.path().join("dtlto");
+        fs::create_dir_all(&dtlto_dir).unwrap();
+        fs::write(dtlto_dir.join("aaa.bc"), make_synthetic_bc(&[21, 20])).unwrap();
+        fs::write(dtlto_dir.join("bbb.bc"), make_synthetic_bc(&[21, 20])).unwrap();
+        fs::write(dtlto_dir.join("ccc.bc"), make_synthetic_bc(&[21, 20])).unwrap();
+
+        let lld_bin = tmp.path().join("rust-lld");
+        fs::write(&lld_bin, b"lld").unwrap();
+
+        let roots = HostStagePathRoots {
+            job_dir: job_dir.clone(),
+            rustc_sysroot: tmp.path().join("rustc_sysroot"),
+            canonical_ws_rel_dir: None,
+            real_manifest_dir_mount: None,
+            real_out_dir_mount: None,
+        };
+        let mut staged_bc_digests = HashMap::new();
+        staged_bc_digests.insert("aaa.bc".to_string(), ("1".repeat(64), 100));
+        staged_bc_digests.insert("bbb.bc".to_string(), ("2".repeat(64), 120));
+        staged_bc_digests.insert("ccc.bc".to_string(), ("3".repeat(64), 140));
+        let args = vec![
+            "--sysroot=/__shardc__/sysroot".to_string(),
+            "/__shardc__/dtlto/aaa.bc".to_string(),
+            "/__shardc__/dtlto/bbb.bc".to_string(),
+            "/__shardc__/dtlto/ccc.bc".to_string(),
+        ];
+
+        // 1. Key separation: None vs sd1 vs sd2 (different scope_dir) vs sd3 (different target_out_dir).
+        let sd1 = crate::worker::executor::DtltoSplitDwarfConfig {
+            target_out_dir: "/ws/target/release/deps".to_string(),
+            scope_dir: "app_bin-1111".to_string(),
+        };
+        let sd2 = crate::worker::executor::DtltoSplitDwarfConfig {
+            target_out_dir: "/ws/target/release/deps".to_string(),
+            scope_dir: "app_bin-2222".to_string(),
+        };
+        let sd3 = crate::worker::executor::DtltoSplitDwarfConfig {
+            target_out_dir: "/ws/target/debug/deps".to_string(),
+            scope_dir: "app_bin-1111".to_string(),
+        };
+        let cand_off = analyze_prelink_candidate(
+            &args,
+            "/__shardc__/emit",
+            "/__shardc__/dtlto",
+            &dtlto_dir,
+            23,
+            "x86_64-unknown-linux-gnu",
+            "tenant-test",
+            &lld_bin,
+            &roots,
+            &HashMap::new(),
+            &staged_bc_digests,
+            &cache,
+            None,
+        )
+        .unwrap();
+        let cand_sd1 = analyze_prelink_candidate(
+            &args,
+            "/__shardc__/emit",
+            "/__shardc__/dtlto",
+            &dtlto_dir,
+            23,
+            "x86_64-unknown-linux-gnu",
+            "tenant-test",
+            &lld_bin,
+            &roots,
+            &HashMap::new(),
+            &staged_bc_digests,
+            &cache,
+            Some(&sd1),
+        )
+        .unwrap();
+        let cand_sd2 = analyze_prelink_candidate(
+            &args,
+            "/__shardc__/emit",
+            "/__shardc__/dtlto",
+            &dtlto_dir,
+            23,
+            "x86_64-unknown-linux-gnu",
+            "tenant-test",
+            &lld_bin,
+            &roots,
+            &HashMap::new(),
+            &staged_bc_digests,
+            &cache,
+            Some(&sd2),
+        )
+        .unwrap();
+        let cand_sd3 = analyze_prelink_candidate(
+            &args,
+            "/__shardc__/emit",
+            "/__shardc__/dtlto",
+            &dtlto_dir,
+            23,
+            "x86_64-unknown-linux-gnu",
+            "tenant-test",
+            &lld_bin,
+            &roots,
+            &HashMap::new(),
+            &staged_bc_digests,
+            &cache,
+            Some(&sd3),
+        )
+        .unwrap();
+        assert_eq!(cand_off.split_dwarf_scope_dir, None);
+        assert_eq!(
+            cand_sd1.split_dwarf_scope_dir.as_deref(),
+            Some("app_bin-1111")
+        );
+        let keys: HashSet<&str> = [
+            cand_off.static_key.as_str(),
+            cand_sd1.static_key.as_str(),
+            cand_sd2.static_key.as_str(),
+            cand_sd3.static_key.as_str(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(keys.len(), 4);
+
+        // Put ONLY `.o` blobs into worker local CAS; `.dwo` digests MUST NOT be in local CAS.
+        let obj_a = make_elf64_rel(&[(".text", 1, &[0x90, 0xc3], 0, 0)], &[]);
+        let obj_b = make_elf64_rel(&[(".text", 1, &[0xc3], 0, 0)], &[]);
+        let obj_a_path = tmp.path().join("obj_a.o");
+        let obj_b_path = tmp.path().join("obj_b.o");
+        fs::write(&obj_a_path, &obj_a).unwrap();
+        fs::write(&obj_b_path, &obj_b).unwrap();
+        let obj_a_digest = blake3::hash(&obj_a).to_hex().to_string();
+        let obj_b_digest = blake3::hash(&obj_b).to_hex().to_string();
+        cas.put_verified_file(&obj_a_digest, false, &obj_a_path, Duration::from_secs(3600))
+            .unwrap();
+        cas.put_verified_file(&obj_b_digest, false, &obj_b_path, Duration::from_secs(3600))
+            .unwrap();
+
+        let dwo_a_digest = "a".repeat(64);
+        let dwo_b_digest = "b".repeat(64);
+        assert!(
+            !cas.contains_and_touch(&CasBlobKey::new(&dwo_a_digest, false)),
+            "test precondition: .dwo digest must not exist in worker local CAS"
+        );
+
+        // 2. Round-trip mixed entries (Some(dwo) + debuginfo-free dwo: None) without `.dwo` in CAS.
+        let valid_entries = vec![
+            PrelinkCachedObject {
+                bc_name: "aaa.bc".to_string(),
+                obj_digest: obj_a_digest.clone(),
+                obj_raw_size: obj_a.len() as u64,
+                dwo: Some(PrelinkCachedDwo {
+                    rel_path: "dwo/app_bin-1111/aaa.dwo".to_string(),
+                    digest: dwo_a_digest.clone(),
+                    raw_size: 4096,
+                }),
+            },
+            PrelinkCachedObject {
+                bc_name: "bbb.bc".to_string(),
+                obj_digest: obj_b_digest.clone(),
+                obj_raw_size: obj_b.len() as u64,
+                dwo: Some(PrelinkCachedDwo {
+                    rel_path: "dwo/app_bin-1111/bbb.dwo".to_string(),
+                    digest: dwo_b_digest.clone(),
+                    raw_size: 8192,
+                }),
+            },
+            PrelinkCachedObject {
+                bc_name: "ccc.bc".to_string(),
+                obj_digest: obj_a_digest.clone(),
+                obj_raw_size: obj_a.len() as u64,
+                dwo: None,
+            },
+        ];
+        assert!(
+            cache
+                .insert_from_completed_in_cas(&cand_sd1, valid_entries.clone(), &dtlto_dir, &cas)
+                .unwrap()
+        );
+        let hit = cache
+            .lookup_and_pin(&cand_sd1, &cas)
+            .expect("v5 split-dwarf hit must succeed without .dwo in local CAS");
+        assert_eq!(hit.entries, valid_entries);
+        let rewritten = rewrite_args_for_prelink_hit(
+            &args,
+            "/__shardc__/dtlto",
+            &dtlto_dir,
+            &hit.entries,
+            &cas,
+        )
+        .expect("rewrite_args_for_prelink_hit must succeed for v5 entries");
+        assert!(rewritten.iter().all(|a| !a.ends_with(".bc")));
+
+        // Fresh reload from disk preserves paired `.dwo` metadata.
+        let cache_reloaded = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
+        let hit_reloaded = cache_reloaded
+            .lookup_and_pin(&cand_sd1, &cas)
+            .expect("reloaded v5 cache must hit");
+        assert_eq!(hit_reloaded.entries, valid_entries);
+
+        // 3. Invalid entries are rejected on insert.
+        // 3a. Non-split entry carrying `.dwo`.
+        assert!(
+            !cache
+                .insert_from_completed_in_cas(
+                    &cand_off,
+                    vec![
+                        PrelinkCachedObject {
+                            bc_name: "aaa.bc".to_string(),
+                            obj_digest: obj_a_digest.clone(),
+                            obj_raw_size: obj_a.len() as u64,
+                            dwo: Some(PrelinkCachedDwo {
+                                rel_path: "dwo/app_bin-1111/aaa.dwo".to_string(),
+                                digest: dwo_a_digest.clone(),
+                                raw_size: 4096,
+                            }),
+                        },
+                        PrelinkCachedObject {
+                            bc_name: "bbb.bc".to_string(),
+                            obj_digest: obj_b_digest.clone(),
+                            obj_raw_size: obj_b.len() as u64,
+                            dwo: None,
+                        },
+                        PrelinkCachedObject {
+                            bc_name: "ccc.bc".to_string(),
+                            obj_digest: obj_a_digest.clone(),
+                            obj_raw_size: obj_a.len() as u64,
+                            dwo: None,
+                        },
+                    ],
+                    &dtlto_dir,
+                    &cas,
+                )
+                .unwrap()
+        );
+        // 3b. Wrong scope prefix.
+        assert!(
+            !cache
+                .insert_from_completed_in_cas(
+                    &cand_sd1,
+                    vec![
+                        PrelinkCachedObject {
+                            bc_name: "aaa.bc".to_string(),
+                            obj_digest: obj_a_digest.clone(),
+                            obj_raw_size: obj_a.len() as u64,
+                            dwo: Some(PrelinkCachedDwo {
+                                rel_path: "dwo/other_scope/aaa.dwo".to_string(),
+                                digest: dwo_a_digest.clone(),
+                                raw_size: 4096,
+                            }),
+                        },
+                        PrelinkCachedObject {
+                            bc_name: "bbb.bc".to_string(),
+                            obj_digest: obj_b_digest.clone(),
+                            obj_raw_size: obj_b.len() as u64,
+                            dwo: None,
+                        },
+                        PrelinkCachedObject {
+                            bc_name: "ccc.bc".to_string(),
+                            obj_digest: obj_a_digest.clone(),
+                            obj_raw_size: obj_a.len() as u64,
+                            dwo: None,
+                        },
+                    ],
+                    &dtlto_dir,
+                    &cas,
+                )
+                .unwrap()
+        );
+        // 3c. Nested `/` in stem.
+        assert!(
+            !cache
+                .insert_from_completed_in_cas(
+                    &cand_sd1,
+                    vec![
+                        PrelinkCachedObject {
+                            bc_name: "aaa.bc".to_string(),
+                            obj_digest: obj_a_digest.clone(),
+                            obj_raw_size: obj_a.len() as u64,
+                            dwo: Some(PrelinkCachedDwo {
+                                rel_path: "dwo/app_bin-1111/sub/aaa.dwo".to_string(),
+                                digest: dwo_a_digest.clone(),
+                                raw_size: 4096,
+                            }),
+                        },
+                        PrelinkCachedObject {
+                            bc_name: "bbb.bc".to_string(),
+                            obj_digest: obj_b_digest.clone(),
+                            obj_raw_size: obj_b.len() as u64,
+                            dwo: None,
+                        },
+                        PrelinkCachedObject {
+                            bc_name: "ccc.bc".to_string(),
+                            obj_digest: obj_a_digest.clone(),
+                            obj_raw_size: obj_a.len() as u64,
+                            dwo: None,
+                        },
+                    ],
+                    &dtlto_dir,
+                    &cas,
+                )
+                .unwrap()
+        );
+        // 3d. Duplicate `.dwo` `rel_path`.
+        assert!(
+            !cache
+                .insert_from_completed_in_cas(
+                    &cand_sd1,
+                    vec![
+                        PrelinkCachedObject {
+                            bc_name: "aaa.bc".to_string(),
+                            obj_digest: obj_a_digest.clone(),
+                            obj_raw_size: obj_a.len() as u64,
+                            dwo: Some(PrelinkCachedDwo {
+                                rel_path: "dwo/app_bin-1111/dup.dwo".to_string(),
+                                digest: dwo_a_digest.clone(),
+                                raw_size: 4096,
+                            }),
+                        },
+                        PrelinkCachedObject {
+                            bc_name: "bbb.bc".to_string(),
+                            obj_digest: obj_b_digest.clone(),
+                            obj_raw_size: obj_b.len() as u64,
+                            dwo: Some(PrelinkCachedDwo {
+                                rel_path: "dwo/app_bin-1111/dup.dwo".to_string(),
+                                digest: dwo_b_digest.clone(),
+                                raw_size: 8192,
+                            }),
+                        },
+                        PrelinkCachedObject {
+                            bc_name: "ccc.bc".to_string(),
+                            obj_digest: obj_a_digest.clone(),
+                            obj_raw_size: obj_a.len() as u64,
+                            dwo: None,
+                        },
+                    ],
+                    &dtlto_dir,
+                    &cas,
+                )
+                .unwrap()
+        );
+        // 3e. Conflicting `raw_size` for identical `dwo.digest`.
+        assert!(
+            !cache
+                .insert_from_completed_in_cas(
+                    &cand_sd1,
+                    vec![
+                        PrelinkCachedObject {
+                            bc_name: "aaa.bc".to_string(),
+                            obj_digest: obj_a_digest.clone(),
+                            obj_raw_size: obj_a.len() as u64,
+                            dwo: Some(PrelinkCachedDwo {
+                                rel_path: "dwo/app_bin-1111/aaa.dwo".to_string(),
+                                digest: dwo_a_digest.clone(),
+                                raw_size: 4096,
+                            }),
+                        },
+                        PrelinkCachedObject {
+                            bc_name: "bbb.bc".to_string(),
+                            obj_digest: obj_b_digest.clone(),
+                            obj_raw_size: obj_b.len() as u64,
+                            dwo: Some(PrelinkCachedDwo {
+                                rel_path: "dwo/app_bin-1111/bbb.dwo".to_string(),
+                                digest: dwo_a_digest.clone(),
+                                raw_size: 9999,
+                            }),
+                        },
+                        PrelinkCachedObject {
+                            bc_name: "ccc.bc".to_string(),
+                            obj_digest: obj_a_digest.clone(),
+                            obj_raw_size: obj_a.len() as u64,
+                            dwo: None,
+                        },
+                    ],
+                    &dtlto_dir,
+                    &cas,
+                )
+                .unwrap()
+        );
+        // 3f. Duplicate `bc_name`.
+        assert!(
+            !cache
+                .insert_from_completed_in_cas(
+                    &cand_sd1,
+                    vec![
+                        PrelinkCachedObject {
+                            bc_name: "aaa.bc".to_string(),
+                            obj_digest: obj_a_digest.clone(),
+                            obj_raw_size: obj_a.len() as u64,
+                            dwo: None,
+                        },
+                        PrelinkCachedObject {
+                            bc_name: "aaa.bc".to_string(),
+                            obj_digest: obj_b_digest.clone(),
+                            obj_raw_size: obj_b.len() as u64,
+                            dwo: None,
+                        },
+                    ],
+                    &dtlto_dir,
+                    &cas,
+                )
+                .unwrap()
+        );
+
+        // 4. Persisted corrupt v5 entry on disk (and in memory) is rejected & evicted from both
+        //    in-memory cache and disk by `lookup_and_pin`.
+        let bad_disk_cases = vec![
+            (
+                "wrong_scope",
+                &cand_sd2,
+                vec![PrelinkCachedObject {
+                    bc_name: "aaa.bc".to_string(),
+                    obj_digest: obj_a_digest.clone(),
+                    obj_raw_size: obj_a.len() as u64,
+                    dwo: Some(PrelinkCachedDwo {
+                        rel_path: "dwo/wrong_scope/aaa.dwo".to_string(),
+                        digest: dwo_a_digest.clone(),
+                        raw_size: 4096,
+                    }),
+                }],
+            ),
+            (
+                "nested_slash",
+                &cand_sd2,
+                vec![PrelinkCachedObject {
+                    bc_name: "aaa.bc".to_string(),
+                    obj_digest: obj_a_digest.clone(),
+                    obj_raw_size: obj_a.len() as u64,
+                    dwo: Some(PrelinkCachedDwo {
+                        rel_path: "dwo/app_bin-2222/sub/aaa.dwo".to_string(),
+                        digest: dwo_a_digest.clone(),
+                        raw_size: 4096,
+                    }),
+                }],
+            ),
+            (
+                "dup_rel",
+                &cand_sd2,
+                vec![
+                    PrelinkCachedObject {
+                        bc_name: "aaa.bc".to_string(),
+                        obj_digest: obj_a_digest.clone(),
+                        obj_raw_size: obj_a.len() as u64,
+                        dwo: Some(PrelinkCachedDwo {
+                            rel_path: "dwo/app_bin-2222/same.dwo".to_string(),
+                            digest: dwo_a_digest.clone(),
+                            raw_size: 4096,
+                        }),
+                    },
+                    PrelinkCachedObject {
+                        bc_name: "bbb.bc".to_string(),
+                        obj_digest: obj_b_digest.clone(),
+                        obj_raw_size: obj_b.len() as u64,
+                        dwo: Some(PrelinkCachedDwo {
+                            rel_path: "dwo/app_bin-2222/same.dwo".to_string(),
+                            digest: dwo_b_digest.clone(),
+                            raw_size: 8192,
+                        }),
+                    },
+                ],
+            ),
+            (
+                "conflict_size",
+                &cand_sd2,
+                vec![
+                    PrelinkCachedObject {
+                        bc_name: "aaa.bc".to_string(),
+                        obj_digest: obj_a_digest.clone(),
+                        obj_raw_size: obj_a.len() as u64,
+                        dwo: Some(PrelinkCachedDwo {
+                            rel_path: "dwo/app_bin-2222/a.dwo".to_string(),
+                            digest: dwo_a_digest.clone(),
+                            raw_size: 4096,
+                        }),
+                    },
+                    PrelinkCachedObject {
+                        bc_name: "bbb.bc".to_string(),
+                        obj_digest: obj_b_digest.clone(),
+                        obj_raw_size: obj_b.len() as u64,
+                        dwo: Some(PrelinkCachedDwo {
+                            rel_path: "dwo/app_bin-2222/b.dwo".to_string(),
+                            digest: dwo_a_digest.clone(),
+                            raw_size: 1234,
+                        }),
+                    },
+                ],
+            ),
+            (
+                "dup_bc",
+                &cand_sd2,
+                vec![
+                    PrelinkCachedObject {
+                        bc_name: "aaa.bc".to_string(),
+                        obj_digest: obj_a_digest.clone(),
+                        obj_raw_size: obj_a.len() as u64,
+                        dwo: None,
+                    },
+                    PrelinkCachedObject {
+                        bc_name: "aaa.bc".to_string(),
+                        obj_digest: obj_b_digest.clone(),
+                        obj_raw_size: obj_b.len() as u64,
+                        dwo: None,
+                    },
+                ],
+            ),
+            (
+                "non_split_with_dwo",
+                &cand_off,
+                vec![PrelinkCachedObject {
+                    bc_name: "aaa.bc".to_string(),
+                    obj_digest: obj_a_digest.clone(),
+                    obj_raw_size: obj_a.len() as u64,
+                    dwo: Some(PrelinkCachedDwo {
+                        rel_path: "dwo/app_bin-1111/aaa.dwo".to_string(),
+                        digest: dwo_a_digest.clone(),
+                        raw_size: 4096,
+                    }),
+                }],
+            ),
+        ];
+
+        for (label, cand, bad_entries) in bad_disk_cases {
+            let persisted = Arc::new(PersistedPrelinkEntry {
+                schema: PRELINK_CACHE_SCHEMA_VERSION.to_string(),
+                static_key: cand.static_key.clone(),
+                entries: bad_entries,
+            });
+            let disk_path = cache.entry_disk_path(&cand.static_key);
+            let compressed =
+                zstd::bulk::compress(&serde_json::to_vec(persisted.as_ref()).unwrap(), 1).unwrap();
+            fs::write(&disk_path, &compressed).unwrap();
+            {
+                let mut guard = cache.inner.lock().unwrap();
+                guard
+                    .entries
+                    .insert(cand.static_key.clone(), Arc::clone(&persisted));
+                guard.lru.push_back(cand.static_key.clone());
+            }
+            assert!(
+                cache.lookup_and_pin(cand, &cas).is_none(),
+                "case {label} must be rejected by lookup_and_pin"
+            );
+            assert!(
+                !disk_path.exists(),
+                "case {label} must remove corrupt entry from disk"
+            );
+            let guard = cache.inner.lock().unwrap();
+            assert!(
+                !guard.entries.contains_key(&cand.static_key),
+                "case {label} must remove corrupt entry from memory"
+            );
+            assert!(
+                !guard.lru.iter().any(|k| k == &cand.static_key),
+                "case {label} must remove corrupt key from lru"
+            );
+        }
+
+        // 5. Legacy `thinlto_prelink_v4` file on disk is cleanly rejected and removed without panic.
+        let v4_path = cache.entry_disk_path(&cand_sd3.static_key);
+        let v4_json = serde_json::json!({
+            "schema": "thinlto_prelink_v4",
+            "static_key": cand_sd3.static_key,
+            "bc_name_to_obj": [["aaa.bc", obj_a_digest, obj_a.len()]],
+        });
+        let v4_zst = zstd::bulk::compress(&serde_json::to_vec(&v4_json).unwrap(), 1).unwrap();
+        fs::write(&v4_path, &v4_zst).unwrap();
+        assert!(cache.lookup_and_pin(&cand_sd3, &cas).is_none());
+        assert!(
+            !v4_path.exists(),
+            "legacy v4 file must be evicted from disk on lookup"
         );
     }
 }

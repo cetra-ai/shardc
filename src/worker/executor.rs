@@ -1843,7 +1843,7 @@ struct DtltoAbortState {
     completed_prelink: std::sync::Mutex<
         Option<(
             crate::worker::thinlto_prelink_cache::PrelinkCandidate,
-            Vec<(String, String, u64)>,
+            Vec<crate::worker::thinlto_prelink_cache::PrelinkCachedObject>,
         )>,
     >,
     prelink_cas_pins: std::sync::Mutex<Vec<crate::cas::PinGuard>>,
@@ -2691,6 +2691,7 @@ async fn handle_dtlto_ipc_connection(
                             &ctx.input_rlib_digests,
                             &staged.staged_bc_digests,
                             prelink_cache,
+                            None,
                         )
                     {
                         if let Some(hit) = prelink_cache.lookup_and_pin(&cand, cas) {
@@ -2698,13 +2699,13 @@ async fn handle_dtlto_ipc_connection(
                                 &staged.outcome.rewritten_args,
                                 crate::dtlto_validate::DTLTO_CANONICAL_DIR,
                                 &dtlto_dir_c,
-                                &hit.bc_name_to_obj,
+                                &hit.entries,
                                 cas,
                             ) {
                                 Ok(native_args) => {
                                     tracing::debug!(
                                         job_id = %job_id_c,
-                                        cached_objs = hit.bc_name_to_obj.len(),
+                                        cached_objs = hit.entries.len(),
                                         prelink_lookup_ms = prelink_started.elapsed().as_millis() as u64,
                                         "dtlto thinlto prelink cache HIT"
                                     );
@@ -3677,11 +3678,14 @@ async fn handle_dtlto_ipc_connection(
                 let mut all_present = true;
                 for idx in 0..job_count {
                     if let Some((digest, raw_size)) = job_obj_digests[idx].clone() {
-                        bc_name_to_obj.push((
-                            parsed.submit.jobs[idx].primary_bc_name.clone(),
-                            digest.clone(),
-                            raw_size,
-                        ));
+                        bc_name_to_obj.push(
+                            crate::worker::thinlto_prelink_cache::PrelinkCachedObject {
+                                bc_name: parsed.submit.jobs[idx].primary_bc_name.clone(),
+                                obj_digest: digest.clone(),
+                                obj_raw_size: raw_size,
+                                dwo: None,
+                            },
+                        );
                         obj_persist_plan.push((digest, raw_size, parsed.job_out_rels[idx].clone()));
                     } else {
                         all_present = false;
