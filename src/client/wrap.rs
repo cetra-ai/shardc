@@ -1392,10 +1392,18 @@ fn resolve_thinlto_scope_target_dir(
         i += 1;
     }
 
+    let is_forbidden_marker_dir = |p: &Path| -> bool {
+        p.parent().is_none()
+            || p.as_os_str().is_empty()
+            || p == Path::new("/tmp")
+            || p == Path::new("/var/tmp")
+            || p == lexical_normalize(&std::env::temp_dir())
+    };
+
     let out_dir = lexical_normalize(&cwd.join(out_dir_raw?));
 
     for anc in out_dir.ancestors().skip(1).take(6) {
-        if anc.parent().is_none() || anc.as_os_str().is_empty() {
+        if is_forbidden_marker_dir(anc) {
             break;
         }
         if anc.join(THINLTO_SCOPE_MARKER_FILE).is_file()
@@ -1417,13 +1425,15 @@ fn resolve_thinlto_scope_target_dir(
         })
     {
         let td = lexical_normalize(&cwd.join(env_td));
-        if out_dir.starts_with(&td) {
+        if out_dir.starts_with(&td) && !is_forbidden_marker_dir(&td) {
             return Some(td);
         }
     }
 
     let profile_root = derive_target_root_from_out_dir(&out_dir)?;
-    let parent = profile_root.parent().filter(|p| p.parent().is_some())?;
+    let parent = profile_root
+        .parent()
+        .filter(|p| !is_forbidden_marker_dir(p))?;
     if let Some(target) = target_raw {
         let target_path = Path::new(target);
         let matches_target = parent.file_name() == Some(OsStr::new(target))
@@ -1431,7 +1441,7 @@ fn resolve_thinlto_scope_target_dir(
                 && parent.file_name().is_some()
                 && parent.file_name() == target_path.file_stem());
         if matches_target
-            && let Some(grandparent) = parent.parent().filter(|gp| gp.parent().is_some())
+            && let Some(grandparent) = parent.parent().filter(|gp| !is_forbidden_marker_dir(gp))
         {
             return Some(grandparent.to_path_buf());
         }
