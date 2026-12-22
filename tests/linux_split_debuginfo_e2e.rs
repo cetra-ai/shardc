@@ -7,10 +7,11 @@ use std::net::SocketAddr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use shardc::cas::CasBlobKey;
 use shardc::client::daemon::DaemonRequest;
 use shardc::client::trace::TraceRecord;
 use shardc::config::{Config, SANDBOX_MODE_LINUX_NS};
@@ -1319,6 +1320,8 @@ struct WorkerDtltoCasProxy {
     submitted_dwo_file_names: Arc<Mutex<Vec<String>>>,
     returned_dwo_digests: Arc<Mutex<HashSet<String>>>,
     worker_downloaded_digests: Arc<Mutex<HashSet<String>>>,
+    verify_and_pin_dwo_results: Arc<Mutex<Vec<bool>>>,
+    submitted_batch_count: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
@@ -1338,6 +1341,8 @@ impl WorkerDtltoCasProxy {
         let submitted_dwo_file_names = Arc::new(Mutex::new(Vec::new()));
         let returned_dwo_digests = Arc::new(Mutex::new(HashSet::new()));
         let worker_downloaded_digests = Arc::new(Mutex::new(HashSet::new()));
+        let verify_and_pin_dwo_results = Arc::new(Mutex::new(Vec::new()));
+        let submitted_batch_count = Arc::new(AtomicUsize::new(0));
 
         let worker_svc = WorkerServiceServer::new(ProxyDtltoWorkerService {
             upstream: upstream.clone(),
@@ -1346,12 +1351,14 @@ impl WorkerDtltoCasProxy {
             peer_supports_split_debuginfo: Arc::clone(&peer_supports_split_debuginfo),
             submitted_dwo_file_names: Arc::clone(&submitted_dwo_file_names),
             returned_dwo_digests: Arc::clone(&returned_dwo_digests),
+            submitted_batch_count: Arc::clone(&submitted_batch_count),
         })
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
         let dtlto_svc = DtltoServiceServer::new(ProxyWorkerDtltoService {
             upstream: upstream.clone(),
+            verify_and_pin_dwo_results: Arc::clone(&verify_and_pin_dwo_results),
         })
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
@@ -1379,6 +1386,8 @@ impl WorkerDtltoCasProxy {
             submitted_dwo_file_names,
             returned_dwo_digests,
             worker_downloaded_digests,
+            verify_and_pin_dwo_results,
+            submitted_batch_count,
             task,
         }
     }
@@ -1391,6 +1400,7 @@ struct ProxyDtltoWorkerService {
     peer_supports_split_debuginfo: Arc<AtomicBool>,
     submitted_dwo_file_names: Arc<Mutex<Vec<String>>>,
     returned_dwo_digests: Arc<Mutex<HashSet<String>>>,
+    submitted_batch_count: Arc<AtomicUsize>,
 }
 
 #[tonic::async_trait]
@@ -1409,6 +1419,7 @@ impl WorkerService for ProxyDtltoWorkerService {
         let peer_id = self.peer_id.clone();
         let peer_supports_split = Arc::clone(&self.peer_supports_split_debuginfo);
         let submitted_dwo_file_names = Arc::clone(&self.submitted_dwo_file_names);
+        let submitted_batch_count = Arc::clone(&self.submitted_batch_count);
 
         tokio::spawn(async move {
             while let Ok(Some(mut msg)) = worker_in.message().await {
@@ -1423,6 +1434,7 @@ impl WorkerService for ProxyDtltoWorkerService {
                         }
                     }
                     Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(ref submit)) => {
+                        submitted_batch_count.fetch_add(1, Ordering::AcqRel);
                         let mut guard = submitted_dwo_file_names.lock().unwrap();
                         for job in &submit.jobs {
                             guard.push(job.dwo_file_name.clone());
@@ -1487,6 +1499,7 @@ impl WorkerService for ProxyDtltoWorkerService {
 
 struct ProxyWorkerDtltoService {
     upstream: Channel,
+    verify_and_pin_dwo_results: Arc<Mutex<Vec<bool>>>,
 }
 
 #[tonic::async_trait]
@@ -1543,9 +1556,14 @@ impl DtltoService for ProxyWorkerDtltoService {
         let mut client = DtltoServiceClient::new(self.upstream.clone())
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
-        client
+        let resp = client
             .verify_and_pin_job_dwo_outputs(forward_request(request))
-            .await
+            .await?;
+        self.verify_and_pin_dwo_results
+            .lock()
+            .unwrap()
+            .push(resp.get_ref().ok);
+        Ok(resp)
     }
 }
 
@@ -2037,6 +2055,278 @@ async fn linux_split_debuginfo_dtlto_zero_touch_leader_and_backtrace_e2e() {
             path.display()
         );
     }
+
+    drop(env);
+    drop(client_proxy);
+    w_leader.shutdown().await;
+    w_peer.shutdown().await;
+    drop(worker_proxy);
+    coord.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linux_split_debuginfo_prelink_v5_warm_edit_and_eviction_fallback_e2e() {
+    let Some(pair) = discover_dtlto_host_pair() else {
+        return;
+    };
+    eprintln!(
+        "linux_split_debuginfo_prelink_v5_warm_edit_and_eviction_fallback_e2e: running with rustc {} (LLVM {})",
+        pair.toolchain.info.rustc_release, pair.llvm_major
+    );
+
+    let coord = TestCoordinator::start().await;
+    let worker_proxy = WorkerDtltoCasProxy::start(
+        coord.channel.clone(),
+        "w-v5-leader",
+        "w-v5-peer",
+    )
+    .await;
+
+    let w_leader = RealWorkerHandle::spawn_linux_ns(
+        &worker_proxy.proxy_url,
+        "w-v5-leader",
+        2,
+        pair.bwrap_bin.clone(),
+    );
+    let w_peer = RealWorkerHandle::spawn_linux_ns(
+        &worker_proxy.proxy_url,
+        "w-v5-peer",
+        2,
+        pair.bwrap_bin.clone(),
+    );
+
+    coord
+        .wait_for_dtlto_role_workers(
+            "w-v5-leader",
+            "w-v5-peer",
+            &worker_proxy.peer_supports_split_debuginfo,
+        )
+        .await;
+
+    let client_proxy = ClientGrpcProxy::start(coord.channel.clone()).await;
+    let env = ClientTestEnv::new(Some(pair.rustup_name));
+
+    let ws = TempDir::new().unwrap();
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"helper_lib\", \"app_bin\"]\n",
+    );
+    write_file(
+        &ws.path().join("helper_lib/Cargo.toml"),
+        "[package]\nname = \"helper_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws.path().join("helper_lib/src/lib.rs"),
+        "#[inline(always)]\nfn inner_boom() {\n    panic!(\"v5-dtlto-boom\");\n}\n\n#[inline(never)]\npub fn run_boom() {\n    inner_boom();\n}\n",
+    );
+    write_file(
+        &ws.path().join("app_bin/Cargo.toml"),
+        "[package]\nname = \"app_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nhelper_lib = { path = \"../helper_lib\" }\n",
+    );
+    write_file(
+        &ws.path().join("app_bin/src/main.rs"),
+        "fn main() {\n    eprintln!(\"v5-tag-1\");\n    helper_lib::run_boom();\n}\n",
+    );
+    env.generate_lockfile(ws.path()).await;
+
+    let scratch = TempDir::new().unwrap();
+    let cfg_path = scratch.path().join("shardc.toml");
+    write_file(
+        &cfg_path,
+        &format!(
+            "[client]\ncoordinator_url = \"{}\"\nthin_target = true\n",
+            client_proxy.proxy_url
+        ),
+    );
+    let cfg_arg = cfg_path.to_str().unwrap();
+
+    let rustflags = "-C linker-plugin-lto -C debuginfo=2 -C split-debuginfo=unpacked";
+    let build_args = [
+        "--config",
+        cfg_arg,
+        "--thinlto-scope",
+        "workspace-libs",
+        "--thin-target",
+        "--thinlto-leader",
+        "remote",
+        "cargo",
+        "build",
+    ];
+    let bin_path = ws.path().join("target/shardc-wsl/debug/app_bin");
+
+    // Build 1 (cold DTLTO Split-DWARF): populates thinlto_prelink_v5 on w-v5-leader.
+    let trace1 = scratch.path().join("trace-v5-1.jsonl");
+    let out1 = env
+        .shardc_command(ws.path(), &build_args)
+        .env("RUSTFLAGS", rustflags)
+        .env("SHARDC_TRACE_FILE", &trace1)
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out1, "prelink_v5 build 1 (cold DTLTO)");
+    assert_is_elf64_executable_0755(&bin_path);
+
+    assert_eq!(
+        worker_proxy.submitted_batch_count.load(Ordering::Acquire),
+        1,
+        "expected exactly 1 DTLTO batch in cold Build 1"
+    );
+    let build1_dwo_digests = worker_proxy.returned_dwo_digests.lock().unwrap().clone();
+    assert!(
+        !build1_dwo_digests.is_empty(),
+        "expected non-empty returned_dwo_digests from cold Build 1"
+    );
+
+    let run1 = Command::new(&bin_path)
+        .current_dir("/tmp")
+        .env("RUST_BACKTRACE", "1")
+        .output()
+        .await
+        .unwrap();
+    assert!(!run1.status.success());
+    let stderr1 = String::from_utf8_lossy(&run1.stderr);
+    assert!(stderr1.contains("v5-tag-1"), "Build 1 stderr:\n{stderr1}");
+    assert!(
+        stderr1.contains("v5-dtlto-boom"),
+        "Build 1 stderr:\n{stderr1}"
+    );
+    assert!(
+        stderr1.contains("helper_lib::inner_boom"),
+        "Build 1 missing inlined frame helper_lib::inner_boom:\n{stderr1}"
+    );
+
+    // Build 2 (1-line edit in app_bin/src/main.rs -> warm v5 prelink hit!).
+    worker_proxy.worker_downloaded_digests.lock().unwrap().clear();
+    worker_proxy
+        .verify_and_pin_dwo_results
+        .lock()
+        .unwrap()
+        .clear();
+    worker_proxy.submitted_batch_count.store(0, Ordering::Release);
+
+    write_file(
+        &ws.path().join("app_bin/src/main.rs"),
+        "fn main() {\n    eprintln!(\"v5-tag-22\");\n    helper_lib::run_boom();\n}\n",
+    );
+
+    let trace2 = scratch.path().join("trace-v5-2.jsonl");
+    let out2 = env
+        .shardc_command(ws.path(), &build_args)
+        .env("RUSTFLAGS", rustflags)
+        .env("SHARDC_TRACE_FILE", &trace2)
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out2, "prelink_v5 build 2 (warm v5 prelink hit)");
+
+    let verify_results_2 = worker_proxy
+        .verify_and_pin_dwo_results
+        .lock()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        verify_results_2,
+        vec![true],
+        "expected VerifyAndPinJobDwoOutputs == [true] in Build 2"
+    );
+    assert_eq!(
+        worker_proxy.submitted_batch_count.load(Ordering::Acquire),
+        0,
+        "expected zero DTLTO batches in warm Build 2 (prelink_v5 hit)"
+    );
+    let worker_downloaded_2 = worker_proxy
+        .worker_downloaded_digests
+        .lock()
+        .unwrap()
+        .clone();
+    for dwo_digest in &build1_dwo_digests {
+        assert!(
+            !worker_downloaded_2.contains(dwo_digest),
+            "zero-touch leader violation in Build 2: worker downloaded .dwo {dwo_digest}"
+        );
+    }
+
+    let run2 = Command::new(&bin_path)
+        .current_dir("/tmp")
+        .env("RUST_BACKTRACE", "1")
+        .output()
+        .await
+        .unwrap();
+    assert!(!run2.status.success());
+    let stderr2 = String::from_utf8_lossy(&run2.stderr);
+    assert!(stderr2.contains("v5-tag-22"), "Build 2 stderr:\n{stderr2}");
+    assert!(
+        stderr2.contains("v5-dtlto-boom"),
+        "Build 2 stderr:\n{stderr2}"
+    );
+    assert!(
+        stderr2.contains("helper_lib::inner_boom"),
+        "Build 2 missing inlined frame helper_lib::inner_boom:\n{stderr2}"
+    );
+
+    // Build 3 (evicted .dwo in coordinator CAS -> clean fallback to DTLTO!).
+    let evicted_dwo = build1_dwo_digests.iter().next().unwrap().clone();
+    let evicted_path = coord
+        .state
+        .cas
+        .blob_path(&CasBlobKey::new(&evicted_dwo, false))
+        .unwrap();
+    fs::remove_file(&evicted_path).unwrap();
+
+    worker_proxy
+        .verify_and_pin_dwo_results
+        .lock()
+        .unwrap()
+        .clear();
+    worker_proxy.submitted_batch_count.store(0, Ordering::Release);
+
+    write_file(
+        &ws.path().join("app_bin/src/main.rs"),
+        "fn main() {\n    eprintln!(\"v5-tag-333\");\n    helper_lib::run_boom();\n}\n",
+    );
+
+    let trace3 = scratch.path().join("trace-v5-3.jsonl");
+    let out3 = env
+        .shardc_command(ws.path(), &build_args)
+        .env("RUSTFLAGS", rustflags)
+        .env("SHARDC_TRACE_FILE", &trace3)
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out3, "prelink_v5 build 3 (evicted .dwo DTLTO fallback)");
+
+    let verify_results_3 = worker_proxy
+        .verify_and_pin_dwo_results
+        .lock()
+        .unwrap()
+        .clone();
+    assert!(
+        verify_results_3.contains(&false),
+        "expected VerifyAndPinJobDwoOutputs to report false on evicted .dwo, got {verify_results_3:?}"
+    );
+    assert_eq!(
+        worker_proxy.submitted_batch_count.load(Ordering::Acquire),
+        1,
+        "expected clean DTLTO fallback (submitted_batch_count == 1) in Build 3"
+    );
+
+    let run3 = Command::new(&bin_path)
+        .current_dir("/tmp")
+        .env("RUST_BACKTRACE", "1")
+        .output()
+        .await
+        .unwrap();
+    assert!(!run3.status.success());
+    let stderr3 = String::from_utf8_lossy(&run3.stderr);
+    assert!(stderr3.contains("v5-tag-333"), "Build 3 stderr:\n{stderr3}");
+    assert!(
+        stderr3.contains("v5-dtlto-boom"),
+        "Build 3 stderr:\n{stderr3}"
+    );
+    assert!(
+        stderr3.contains("helper_lib::inner_boom"),
+        "Build 3 missing inlined frame helper_lib::inner_boom:\n{stderr3}"
+    );
 
     drop(env);
     drop(client_proxy);

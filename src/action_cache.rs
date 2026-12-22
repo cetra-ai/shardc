@@ -2976,4 +2976,56 @@ mod tests {
             .unwrap();
         assert_eq!(hits, HashSet::from(["dwo_acme".to_string()]));
     }
+
+    #[test]
+    fn filter_dtlto_dwo_digests_in_namespace_matches_only_tenant_dwo_not_obj_or_other_tenant() {
+        let dir = TempDir::new().unwrap();
+        let ac = ActionCache::open(&dir.path().join("ac.db"), 100, 1024 * 1024).unwrap();
+        let obj_a = "obj_a_digest".to_string();
+        let dwo_a = "dwo_a_digest".to_string();
+        let obj_b = "obj_b_digest".to_string();
+        let dwo_b = "dwo_b_digest".to_string();
+
+        ac.put_dtlto_object(
+            "tenant-a",
+            "key-a",
+            &obj_a,
+            64,
+            Some((&dwo_a, 128)),
+            10,
+            1024,
+        )
+        .unwrap();
+        ac.put_dtlto_object(
+            "tenant-b",
+            "key-b",
+            &obj_b,
+            64,
+            Some((&dwo_b, 128)),
+            10,
+            1024,
+        )
+        .unwrap();
+
+        let hits = ac
+            .filter_dtlto_dwo_digests_in_namespace(
+                "tenant-a",
+                &[obj_a.clone(), dwo_a.clone(), dwo_b.clone()],
+            )
+            .unwrap();
+        assert_eq!(hits, HashSet::from([dwo_a.clone()]));
+        assert!(!hits.contains(&obj_a));
+        assert!(!hits.contains(&dwo_b));
+
+        assert!(
+            ac.filter_dtlto_dwo_digests_in_namespace("", &[dwo_a.clone()])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            ac.filter_dtlto_dwo_digests_in_namespace(PUBLIC_NAMESPACE, &[dwo_a])
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

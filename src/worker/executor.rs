@@ -19197,4 +19197,481 @@ with open(out_dir + "/output.dwo", "wb") as f:
         assert_eq!(kvm_sub.len(), 1);
         assert_eq!(kvm_sub[0].jobs[0].dwo_file_name, "");
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dtlto_stage_inputs_prelink_v5_verifies_dwo_sets_remote_outputs_and_falls_back_on_miss_or_error() {
+        use crate::worker::thinlto_prelink_cache::{PrelinkCachedDwo, PrelinkCachedObject};
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as TokioBufReader};
+
+        struct VerifyDwoMockBridge {
+            verify_result: std::sync::Mutex<Result<bool, String>>,
+            verify_calls: std::sync::Mutex<Vec<(String, Vec<(String, u64)>)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl DtltoHostBridge for VerifyDwoMockBridge {
+            async fn submit_and_upload_missing(
+                &self,
+                _submit: crate::proto::ThinLtoBatchSubmit,
+                _digest_to_host_file: HashMap<String, ConfinedHostFile>,
+            ) -> Result<(), String> {
+                Err("unexpected submit_and_upload_missing during StageInputs test".to_string())
+            }
+
+            async fn run_batch_and_collect_results(
+                &self,
+                _batch_id: &str,
+                _parent_job_id: &str,
+                _job_count: usize,
+            ) -> Result<DtltoBatchExecutionOutcome, String> {
+                Err("unexpected run_batch_and_collect_results during StageInputs test".to_string())
+            }
+
+            async fn download_output_object(
+                &self,
+                _digest: &str,
+                _expected_raw_size: u64,
+            ) -> Result<Vec<u8>, String> {
+                Err("unexpected download_output_object during StageInputs test".to_string())
+            }
+
+            async fn cancel_batch(&self, _batch_id: &str, _parent_job_id: &str, _reason: &str) {}
+
+            async fn verify_and_pin_job_dwo_outputs(
+                &self,
+                parent_job_id: &str,
+                dwos: &[(String, u64)],
+            ) -> Result<bool, String> {
+                self.verify_calls
+                    .lock()
+                    .unwrap()
+                    .push((parent_job_id.to_string(), dwos.to_vec()));
+                self.verify_result.lock().unwrap().clone()
+            }
+        }
+
+        fn make_synthetic_bc(module_child_block_ids: &[u64]) -> Vec<u8> {
+            struct BitWriter {
+                bytes: Vec<u8>,
+                bit_len: usize,
+            }
+            impl BitWriter {
+                fn new() -> Self {
+                    Self {
+                        bytes: Vec::new(),
+                        bit_len: 0,
+                    }
+                }
+                fn push_bits(&mut self, val: u64, n: u32) {
+                    for b in 0..n {
+                        let bit = ((val >> b) & 1) as u8;
+                        let idx = self.bit_len / 8;
+                        let off = self.bit_len % 8;
+                        if idx >= self.bytes.len() {
+                            self.bytes.push(0);
+                        }
+                        self.bytes[idx] |= bit << off;
+                        self.bit_len += 1;
+                    }
+                }
+                fn push_vbr(&mut self, mut val: u64, width: u32) {
+                    let data_bits = width - 1;
+                    let mask = (1u64 << data_bits) - 1;
+                    let cont = 1u64 << data_bits;
+                    loop {
+                        let chunk = val & mask;
+                        val >>= data_bits;
+                        if val == 0 {
+                            self.push_bits(chunk, width);
+                            break;
+                        } else {
+                            self.push_bits(chunk | cont, width);
+                        }
+                    }
+                }
+                fn align32(&mut self) {
+                    while !self.bit_len.is_multiple_of(32) {
+                        self.push_bits(0, 1);
+                    }
+                }
+            }
+
+            let mut inner = BitWriter::new();
+            for &cid in module_child_block_ids {
+                inner.push_bits(1, 3); // ENTER_SUBBLOCK
+                inner.push_vbr(cid, 8);
+                inner.push_vbr(3, 4);
+                inner.align32();
+                inner.push_bits(1, 32);
+                inner.push_bits(0, 32);
+            }
+            inner.push_bits(0, 3); // END_BLOCK
+            inner.align32();
+            let inner_words = (inner.bytes.len() / 4) as u64;
+
+            let mut outer = BitWriter::new();
+            outer.push_bits(1, 2); // ENTER_SUBBLOCK at top-level
+            outer.push_vbr(8, 8); // MODULE_BLOCK_ID = 8
+            outer.push_vbr(3, 4); // abbrev_width = 3
+            outer.align32();
+            outer.push_bits(inner_words, 32);
+            let mut out = b"BC\xc0\xde".to_vec();
+            out.extend_from_slice(&outer.bytes);
+            out.extend_from_slice(&inner.bytes);
+            out
+        }
+
+        fn build_ar(members: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut out = b"!<arch>\n".to_vec();
+            for (name, data) in members {
+                let hdr = format!(
+                    "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                    name,
+                    0,
+                    0,
+                    0,
+                    "100644",
+                    data.len()
+                );
+                assert_eq!(hdr.len(), 60);
+                out.extend_from_slice(hdr.as_bytes());
+                out.extend_from_slice(data);
+                if data.len() % 2 == 1 {
+                    out.push(b'\n');
+                }
+            }
+            out
+        }
+
+        let send_ipc_req = |stream: tokio::net::UnixStream,
+                            req: crate::worker::lld_driver::LldDtltoIpcRequest| async move {
+            let mut client_stream = stream;
+            let json = serde_json::to_string(&req).unwrap();
+            client_stream
+                .write_all(format!("{json}\n").as_bytes())
+                .await
+                .unwrap();
+            client_stream.flush().await.unwrap();
+            let mut reader = TokioBufReader::new(client_stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            serde_json::from_str::<crate::worker::lld_driver::LldDtltoIpcResponse>(line.trim())
+                .unwrap()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas_dir = dir.path().join("cas");
+        let work_dir = dir.path().join("work");
+        let sysroot = dir.path().join("sysroot");
+        let dummy_lld = dir.path().join("rust-lld");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&sysroot).unwrap();
+        std::fs::write(&dummy_lld, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        let cas = Arc::new(
+            crate::cas::CasStore::open(
+                cas_dir.clone(),
+                crate::cas::CasKeyMode::DigestAndExec,
+                64 * 1024 * 1024,
+            )
+            .unwrap(),
+        );
+        let prelink_cache =
+            crate::worker::thinlto_prelink_cache::ThinLtoPrelinkCache::open(&cas_dir).unwrap();
+        let rlib_cache =
+            crate::worker::rlib_unpack::RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+
+        let bc0 = make_synthetic_bc(&[21, 20]);
+        let bc0_digest = blake3::hash(&bc0).to_hex().to_string();
+        let bc0_name = format!("{bc0_digest}.bc");
+
+        let rlib_bytes = build_ar(&[("cgu0.rcgu.o/", &bc0)]);
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+        let mut rlib_digests = HashMap::new();
+        rlib_digests.insert(
+            format!("{CANONICAL_PREFIX}/deps/libdep.rlib"),
+            rlib_digest,
+        );
+        let rlib_digests = Arc::new(rlib_digests);
+
+        let obj0 = make_valid_elf64_x86_64_obj_for_test(0x41, 128);
+        let obj0_digest = blake3::hash(&obj0).to_hex().to_string();
+        let _obj0_pin = cas
+            .put_bytes_and_pin(
+                Some(&obj0_digest),
+                false,
+                &obj0,
+                Duration::from_secs(600),
+            )
+            .unwrap();
+
+        // Paired .dwo is intentionally NOT stored in local worker CAS (zero-touch leader).
+        let dwo0 = make_valid_elf64_x86_64_obj_for_test(0x42, 256);
+        let dwo0_digest = blake3::hash(&dwo0).to_hex().to_string();
+        let dwo0_rel_path = format!("dwo/app_bin-1234/{bc0_digest}.dwo");
+        assert!(!cas.contains_and_touch(&crate::cas::CasBlobKey::new(&dwo0_digest, false)));
+
+        let split_cfg = DtltoSplitDwarfConfig {
+            target_out_dir: "/ws/target/release/deps".to_string(),
+            scope_dir: "app_bin-1234".to_string(),
+        };
+
+        let make_job_dir = |name: &str| {
+            let job_dir = dir.path().join(name);
+            for sub in ["src", "deps", "emit", "tmp", "dtlto"] {
+                std::fs::create_dir_all(job_dir.join(sub)).unwrap();
+            }
+            std::fs::write(job_dir.join("deps/libdep.rlib"), &rlib_bytes).unwrap();
+            job_dir
+        };
+
+        let make_host_ctx = |job_dir: &Path| {
+            Some(DtltoHostStageContext {
+                roots: crate::worker::rlib_unpack::HostStagePathRoots {
+                    job_dir: job_dir.to_path_buf(),
+                    rustc_sysroot: sysroot.clone(),
+                    canonical_ws_rel_dir: None,
+                    real_manifest_dir_mount: None,
+                    real_out_dir_mount: None,
+                },
+                tenant_id: String::new(),
+                input_rlib_digests: Arc::clone(&rlib_digests),
+                cache: Arc::clone(&rlib_cache),
+                split_tools: None,
+                lld_bin: dummy_lld.clone(),
+                prelink_cache: Some(Arc::clone(&prelink_cache)),
+                cas: Some(Arc::clone(&cas)),
+            })
+        };
+
+        let bridge = Arc::new(VerifyDwoMockBridge {
+            verify_result: std::sync::Mutex::new(Ok(true)),
+            verify_calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let leader_cfg = DtltoLinkLeaderConfig {
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            tenant_id: String::new(),
+            bridge: bridge.clone(),
+            local_clang_bin: None,
+            work_dir: work_dir.clone(),
+            transparent_dtlto: false,
+            scoped_rlib_dtlto: false,
+            prelink_cache: Some(Arc::clone(&prelink_cache)),
+            cas: Some(Arc::clone(&cas)),
+            mold_bin: None,
+            rlib_unpack_cache: Some(Arc::clone(&rlib_cache)),
+            input_rlib_digests: Arc::clone(&rlib_digests),
+            split_dwarf: Some(split_cfg),
+        };
+
+        let stage_req = || crate::worker::lld_driver::LldDtltoIpcRequest::StageInputs {
+            lld_args: vec![
+                format!("--sysroot={CANONICAL_PREFIX}/sysroot"),
+                "-pie".to_string(),
+                format!("{CANONICAL_PREFIX}/deps/libdep.rlib"),
+            ],
+            cwd: format!("{CANONICAL_PREFIX}/src"),
+            extract_embedded_llvmbc: false,
+        };
+
+        // Seed thinlto_prelink_v5 with a cold StageInputs miss -> insert_from_completed_in_cas.
+        let seed_dir = make_job_dir("seed");
+        let abort_seed = Arc::new(DtltoAbortState::default());
+        let (cli_seed, srv_seed) = tokio::net::UnixStream::pair().unwrap();
+        let (_, resp_seed) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv_seed,
+                "job-v5-seed".to_string(),
+                seed_dir.join("emit"),
+                seed_dir.join("dtlto"),
+                leader_cfg.clone(),
+                WorkerSandboxMode::None,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::new(std::sync::Mutex::new(HashSet::new())),
+                Arc::clone(&abort_seed),
+                make_host_ctx(&seed_dir),
+                false,
+                false,
+            ),
+            send_ipc_req(cli_seed, stage_req()),
+        );
+        assert!(resp_seed.ok);
+        assert!(!resp_seed.prelink_cache_hit);
+        let cand = abort_seed
+            .pending_prelink
+            .lock()
+            .unwrap()
+            .take()
+            .expect("cold StageInputs must produce PrelinkCandidate");
+        assert!(
+            prelink_cache
+                .insert_from_completed_in_cas(
+                    &cand,
+                    vec![PrelinkCachedObject {
+                        bc_name: bc0_name,
+                        obj_digest: obj0_digest,
+                        obj_raw_size: obj0.len() as u64,
+                        dwo: Some(PrelinkCachedDwo {
+                            rel_path: dwo0_rel_path.clone(),
+                            digest: dwo0_digest.clone(),
+                            raw_size: dwo0.len() as u64,
+                        }),
+                    }],
+                    &seed_dir.join("dtlto"),
+                    &cas,
+                )
+                .unwrap(),
+            "thinlto_prelink_v5 insert must succeed with .o in local CAS and .dwo absent from local CAS"
+        );
+
+        // Case 1: verify_and_pin_job_dwo_outputs returns Ok(true) -> prelink hit + remote_dwo_outputs,
+        // and CleanupForFallback clears remote_dwo_outputs.
+        *bridge.verify_result.lock().unwrap() = Ok(true);
+        bridge.verify_calls.lock().unwrap().clear();
+        let job1_dir = make_job_dir("case1");
+        let tracked1 = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let abort1 = Arc::new(DtltoAbortState::default());
+        let (cli1, srv1) = tokio::net::UnixStream::pair().unwrap();
+        let (_, resp1) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv1,
+                "job-v5-hit".to_string(),
+                job1_dir.join("emit"),
+                job1_dir.join("dtlto"),
+                leader_cfg.clone(),
+                WorkerSandboxMode::None,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::clone(&tracked1),
+                Arc::clone(&abort1),
+                make_host_ctx(&job1_dir),
+                false,
+                false,
+            ),
+            send_ipc_req(cli1, stage_req()),
+        );
+        assert!(resp1.ok, "Case 1 StageInputs failed: {}", resp1.error);
+        assert!(resp1.prelink_cache_hit);
+        assert_eq!(resp1.staged_bitcode_count, 0);
+        assert_eq!(
+            bridge.verify_calls.lock().unwrap().as_slice(),
+            &[(
+                "job-v5-hit".to_string(),
+                vec![(dwo0_digest.clone(), dwo0.len() as u64)],
+            )]
+        );
+        assert!(!abort1.prelink_cas_pins.lock().unwrap().is_empty());
+        assert_eq!(
+            abort1.remote_dwo_outputs.lock().unwrap().as_slice(),
+            &[crate::proto::OutputFile {
+                rel_path: dwo0_rel_path,
+                digest: dwo0_digest,
+                size_bytes: dwo0.len() as u64,
+                is_executable: false,
+            }]
+        );
+
+        let (cli1_fb, srv1_fb) = tokio::net::UnixStream::pair().unwrap();
+        let (_, resp1_fb) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv1_fb,
+                "job-v5-hit".to_string(),
+                job1_dir.join("emit"),
+                job1_dir.join("dtlto"),
+                leader_cfg.clone(),
+                WorkerSandboxMode::None,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::clone(&tracked1),
+                Arc::clone(&abort1),
+                None,
+                true,
+                true,
+            ),
+            send_ipc_req(
+                cli1_fb,
+                crate::worker::lld_driver::LldDtltoIpcRequest::CleanupForFallback {
+                    reason: "test mold fallback".to_string(),
+                },
+            ),
+        );
+        assert!(resp1_fb.ok);
+        assert!(
+            abort1.remote_dwo_outputs.lock().unwrap().is_empty(),
+            "CleanupForFallback must clear remote_dwo_outputs"
+        );
+
+        // Case 2: verify_and_pin_job_dwo_outputs returns Ok(false) -> clean fallback to normal DTLTO.
+        *bridge.verify_result.lock().unwrap() = Ok(false);
+        let job2_dir = make_job_dir("case2");
+        let abort2 = Arc::new(DtltoAbortState::default());
+        let (cli2, srv2) = tokio::net::UnixStream::pair().unwrap();
+        let (_, resp2) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv2,
+                "job-v5-miss".to_string(),
+                job2_dir.join("emit"),
+                job2_dir.join("dtlto"),
+                leader_cfg.clone(),
+                WorkerSandboxMode::None,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::new(std::sync::Mutex::new(HashSet::new())),
+                Arc::clone(&abort2),
+                make_host_ctx(&job2_dir),
+                false,
+                false,
+            ),
+            send_ipc_req(cli2, stage_req()),
+        );
+        assert!(resp2.ok, "Case 2 StageInputs failed: {}", resp2.error);
+        assert!(!resp2.prelink_cache_hit);
+        assert_eq!(resp2.staged_bitcode_count, 1);
+        assert!(abort2.remote_dwo_outputs.lock().unwrap().is_empty());
+        assert!(abort2.prelink_cas_pins.lock().unwrap().is_empty());
+        assert!(abort2.pending_prelink.lock().unwrap().is_some());
+
+        // Case 3: verify_and_pin_job_dwo_outputs returns Err(...) -> fails open to normal DTLTO.
+        *bridge.verify_result.lock().unwrap() = Err("rpc transport error".to_string());
+        let job3_dir = make_job_dir("case3");
+        let abort3 = Arc::new(DtltoAbortState::default());
+        let (cli3, srv3) = tokio::net::UnixStream::pair().unwrap();
+        let (_, resp3) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv3,
+                "job-v5-err".to_string(),
+                job3_dir.join("emit"),
+                job3_dir.join("dtlto"),
+                leader_cfg,
+                WorkerSandboxMode::None,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::new(std::sync::Mutex::new(HashSet::new())),
+                Arc::clone(&abort3),
+                make_host_ctx(&job3_dir),
+                false,
+                false,
+            ),
+            send_ipc_req(cli3, stage_req()),
+        );
+        assert!(resp3.ok, "Case 3 StageInputs failed: {}", resp3.error);
+        assert!(!resp3.prelink_cache_hit);
+        assert_eq!(resp3.staged_bitcode_count, 1);
+        assert!(abort3.remote_dwo_outputs.lock().unwrap().is_empty());
+        assert!(abort3.prelink_cas_pins.lock().unwrap().is_empty());
+        assert!(abort3.pending_prelink.lock().unwrap().is_some());
+    }
 }

@@ -37031,4 +37031,218 @@ mod tests {
         assert!(!miss_resp.ok);
         assert_eq!(miss_resp.missing_digests, vec![missing_d]);
     }
+
+    #[tokio::test]
+    async fn dtlto_verify_and_pin_job_dwo_outputs_rpc_rbac_and_end_to_end_completion() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::proto::{JobDwoOutputSpec, VerifyAndPinJobDwoOutputsRequest};
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let make_token = |role: AuthRole, tenant_id: Option<&str>, label: &str| {
+            let c = store
+                .create_token(CreateTokenParams {
+                    role,
+                    tenant_id: tenant_id.map(str::to_string),
+                    allowed_pools: vec!["default".to_string()],
+                    worker_id_prefix: None,
+                    quotas: tenant_id.map(|_| TenantQuotas::pro()),
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap();
+            (c.record.token_id, c.plaintext_token)
+        };
+        let (_, tenant_tok) = make_token(AuthRole::Tenant, Some("acme"), "acme-client");
+        let (_, leader_tok) = make_token(AuthRole::Worker, None, "leader-worker");
+        let ic_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let mut wc = WorkerServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&leader_tok),
+        ));
+        let (tx, rx) = mpsc::channel(16);
+        let mut tc = sample_toolchain();
+        tc.supports_dtlto_leader = true;
+        tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: "w-rpc-e2e-leader".to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 4,
+                toolchains: vec![tc],
+                sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                tenant_pool: "default".to_string(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+        let mut leader_rx = wc
+            .worker_session(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            leader_rx.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+
+        let mut exec = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_tok),
+        ));
+        let mut exec_req = sample_execute_request(Vec::new(), None);
+        exec_req.normalized_args = vec![
+            "--crate-name".to_string(),
+            "app_vpin".to_string(),
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "--out-dir".to_string(),
+            "/__shardc__/emit".to_string(),
+            "-C".to_string(),
+            "debuginfo=2".to_string(),
+            "-C".to_string(),
+            "split-debuginfo=unpacked".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+        let mut exec_stream = exec.execute(exec_req).await.unwrap().into_inner();
+        let parent_job_id = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+
+        // Seed a .dwo authorized only via dtlto_cas_visibility + dtlto_object_cache.dwo_digest
+        // so that cas_visibility does NOT have it yet before JobCompleted runs
+        // verify_and_pin_outputs_or_live + record_output_visibility_for_job.
+        let dwo_bytes = b"rpc-e2e-dtlto-dwo-payload";
+        let dwo_digest = blake3::hash(dwo_bytes).to_hex().to_string();
+        coord
+            .state
+            .cas
+            .put_bytes(Some(&dwo_digest), false, dwo_bytes, Duration::from_secs(60))
+            .unwrap();
+        let vis = coord.state.cas_visibility.as_ref().unwrap();
+        vis.record_dtlto_blob("acme", &dwo_digest, dwo_bytes.len() as u64)
+            .unwrap();
+        coord
+            .state
+            .action_cache
+            .put_dtlto_object(
+                "acme",
+                "k-rpc-e2e",
+                &blake3::hash(b"obj-rpc-e2e").to_hex(),
+                16,
+                Some((&dwo_digest, dwo_bytes.len() as u64)),
+                100,
+                1024 * 1024,
+            )
+            .unwrap();
+        assert!(!vis.is_visible("acme", &dwo_digest));
+
+        let specs = vec![JobDwoOutputSpec {
+            dwo_digest: dwo_digest.clone(),
+            dwo_raw_size: dwo_bytes.len() as u64,
+        }];
+
+        // Client/tenant token is rejected (PermissionDenied).
+        let mut tenant_dtlto = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_tok),
+        ));
+        assert_eq!(
+            tenant_dtlto
+                .verify_and_pin_job_dwo_outputs(VerifyAndPinJobDwoOutputsRequest {
+                    parent_job_id: parent_job_id.clone(),
+                    dwos: specs.clone(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+
+        // Leader worker token succeeds and populates job.dwo_output_lease.
+        let mut leader_dtlto = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&leader_tok),
+        ));
+        let ok_resp = leader_dtlto
+            .verify_and_pin_job_dwo_outputs(VerifyAndPinJobDwoOutputsRequest {
+                parent_job_id: parent_job_id.clone(),
+                dwos: specs,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(ok_resp.ok);
+        assert!(ok_resp.missing_digests.is_empty());
+
+        // Complete the job with the zero-touch .dwo output (no worker provenance on .dwo):
+        // ExecutionService::execute invokes verify_and_pin_outputs_or_live with
+        // Some(&dwo_output_lease.authorized_dwos) and records cas_visibility with
+        // is_linked_binary = false.
+        tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: parent_job_id,
+                result: Some(ActionResult {
+                    exit_code: 0,
+                    outputs: vec![OutputFile {
+                        rel_path: "deps/dwo/app_vpin-1234/mod0.dwo".to_string(),
+                        digest: dwo_digest.clone(),
+                        size_bytes: dwo_bytes.len() as u64,
+                        is_executable: false,
+                    }],
+                    ..Default::default()
+                }),
+                duration_ms: 12,
+                inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: None,
+            })),
+        })
+        .await
+        .unwrap();
+
+        let completed_ev = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), exec_stream.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match msg.event {
+                Some(
+                    execute_event::Event::AcceptedJobId(_)
+                    | execute_event::Event::InstallingToolchain(_),
+                ) => continue,
+                Some(execute_event::Event::Completed(res)) => break res,
+                other => panic!("expected Completed, got {other:?}"),
+            }
+        };
+        assert_eq!(completed_ev.exit_code, 0);
+        assert_eq!(completed_ev.outputs.len(), 1);
+        assert_eq!(completed_ev.outputs[0].digest, dwo_digest);
+        assert!(vis.is_visible("acme", &dwo_digest));
+        assert!(
+            vis.remove_namespace_digest_if_linked_binary("acme", &dwo_digest)
+                .unwrap()
+                .is_none(),
+            "pinned .dwo must record visibility with is_linked_binary = false"
+        );
+    }
 }

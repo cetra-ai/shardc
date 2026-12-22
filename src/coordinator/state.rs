@@ -36320,4 +36320,370 @@ mod tests {
             tonic::Code::NotFound
         );
     }
+
+    #[tokio::test]
+    async fn verify_and_pin_job_dwo_outputs_auth_multi_tenant_isolation_s3_pins_and_rollback() {
+        use crate::coordinator::auth::AuthRole;
+        use crate::s3_cas::{S3CasConfig, S3CasStore};
+        use crate::transport::AuthTokenSecret;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                dtlto_transient_cas_max_bytes: 16 * 1024 * 1024,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let cas = CasStore::open(
+            cfg.coordinator_cas_dir(),
+            CasKeyMode::DigestOnly,
+            cfg.coordinator.cas_max_bytes,
+        )
+        .unwrap();
+        let ac = Arc::new(
+            ActionCache::open(
+                &cfg.coordinator_action_cache_path(),
+                cfg.coordinator.action_cache_max_entries,
+                cfg.coordinator.action_cache_max_bytes,
+            )
+            .unwrap(),
+        );
+        let auth_store = Some(TokenStore::open(&cfg.coordinator_auth_db_path()).unwrap());
+        let vis = CasVisibilityStore::open(&cfg.coordinator_cas_visibility_path()).unwrap();
+        let s3_cfg = S3CasConfig {
+            bucket: "test-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint_url: Some("http://127.0.0.1:9".to_string()),
+            prefix: "cas/".to_string(),
+            tier_threshold_bytes: 100,
+            presign_ttl_secs: 300,
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+            secret_access_key: AuthTokenSecret::new(
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            )
+            .unwrap(),
+            session_token: None,
+        };
+        let s3 = S3CasStore::open(&dir.path().join("s3_cas_index.db"), s3_cfg).unwrap();
+        let dtlto_transient = DtltoTransientStore::open_wiped(
+            &cfg.coordinator_dtlto_transient_cas_dir(),
+            cfg.coordinator.dtlto_transient_cas_max_bytes,
+        )
+        .unwrap();
+
+        let state = CoordinatorState::with_auth_visibility_usage_builds_prewarm_s3_and_dtlto(
+            cas,
+            dtlto_transient,
+            ac,
+            cfg.coordinator.clone(),
+            None,
+            auth_store.clone(),
+            Some(Arc::clone(&vis)),
+            UsageStore::in_memory(),
+            BuildStore::in_memory(),
+            PrewarmQueueStore::in_memory(16, 3),
+            Some(Arc::clone(&s3)),
+        );
+
+        let auth_store_ref = auth_store.as_ref().unwrap();
+        let issue_worker = |label: &str| {
+            auth_store_ref
+                .create_token(crate::coordinator::auth::CreateTokenParams {
+                    role: AuthRole::Worker,
+                    tenant_id: None,
+                    allowed_pools: vec!["pool-a".to_string()],
+                    worker_id_prefix: None,
+                    quotas: None,
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap()
+                .record
+                .token_id
+        };
+        let tok_leader = issue_worker("leader");
+        let tok_wrong = issue_worker("wrong-worker");
+
+        let sid_leader = state.alloc_session_id();
+        let (tx, _rx) = mpsc::channel(32);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        let mut tc = sharding_toolchain(true);
+        tc.supports_bundled_rust_lld = true;
+        tc.supports_sysroot_lld_linking = true;
+        tc.supports_dtlto_leader = true;
+        state
+            .register_worker_for_principal(
+                &AuthPrincipal::Worker {
+                    token_id: tok_leader.clone(),
+                    allowed_pools: vec!["pool-a".to_string()],
+                    worker_id_prefix: None,
+                },
+                sid_leader,
+                WorkerRegister {
+                    worker_id: "w-vpin-m3".to_string(),
+                    tenant_pool: "pool-a".to_string(),
+                    sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![tc],
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            )
+            .unwrap();
+
+        let tenant_a_access = DispatchAccess {
+            allowed_pools: Some(vec!["pool-a".to_string()]),
+            require_sandboxed: true,
+            require_microvm: false,
+            allow_auto_install: false,
+            auto_install_daily_limit: None,
+            namespace: "tenant-a".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        };
+        let mut req = sharding_request();
+        req.allow_cgu_sharding = false;
+        let mut job = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            None,
+            None,
+            false,
+            &tenant_a_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+
+        // Sanity check JobDwoOutputLease::new S3 pin tracking + release on drop.
+        let lease_probe_digest = blake3::hash(b"lease-probe-s3-dwo").to_hex().to_string();
+        state.add_dtlto_s3_pins(std::slice::from_ref(&lease_probe_digest));
+        let mut probe_lease = JobDwoOutputLease::new(Arc::clone(&state.dtlto_s3_pins));
+        probe_lease.attach(
+            lease_probe_digest.clone(),
+            18,
+            None,
+            Some(lease_probe_digest.clone()),
+        );
+        assert!(state.is_dtlto_s3_pinned(&lease_probe_digest));
+        drop(probe_lease);
+        assert!(!state.is_dtlto_s3_pinned(&lease_probe_digest));
+        assert!(state.dtlto_s3_pins.lock().unwrap().is_empty());
+
+        // Seed blobs:
+        // 1) Tenant A local-CAS .dwo authorized via cas_visibility.
+        let dwo_local = b"tenant-a-local-dwo";
+        let dwo_local_d = blake3::hash(dwo_local).to_hex().to_string();
+        state
+            .cas
+            .put_bytes(Some(&dwo_local_d), false, dwo_local, Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob("tenant-a", &dwo_local_d, dwo_local.len() as u64)
+            .unwrap();
+
+        // 2) Tenant A S3-only .dwo authorized via dtlto_object_cache.dwo_digest + dtlto_cas_visibility.
+        let dwo_s3 = b"tenant-a-s3-only-dwo";
+        let dwo_s3_d = blake3::hash(dwo_s3).to_hex().to_string();
+        s3.record_uploaded(&dwo_s3_d, dwo_s3.len() as u64, 21)
+            .unwrap();
+        vis.record_dtlto_blob("tenant-a", &dwo_s3_d, dwo_s3.len() as u64)
+            .unwrap();
+        state
+            .action_cache
+            .put_dtlto_object(
+                "tenant-a",
+                "k-a-s3",
+                &blake3::hash(b"obj-for-s3-dwo").to_hex(),
+                16,
+                Some((&dwo_s3_d, dwo_s3.len() as u64)),
+                100,
+                1024 * 1024,
+            )
+            .unwrap();
+
+        // 3) Tenant A .o-only blob in dtlto_cas_visibility + dtlto_object_cache.obj_digest (must be rejected!).
+        let obj_only = b"tenant-a-obj-only";
+        let obj_only_d = blake3::hash(obj_only).to_hex().to_string();
+        state
+            .cas
+            .put_bytes(Some(&obj_only_d), false, obj_only, Duration::from_secs(60))
+            .unwrap();
+        vis.record_dtlto_blob("tenant-a", &obj_only_d, obj_only.len() as u64)
+            .unwrap();
+        state
+            .action_cache
+            .put_dtlto_object(
+                "tenant-a",
+                "k-a-obj-only",
+                &obj_only_d,
+                obj_only.len() as u64,
+                None,
+                100,
+                1024 * 1024,
+            )
+            .unwrap();
+
+        // 4) Tenant B .dwo blob in CAS/S3 + cas_visibility (must not leak existence to tenant A).
+        let dwo_tenant_b = b"tenant-b-secret-dwo";
+        let dwo_tenant_b_d = blake3::hash(dwo_tenant_b).to_hex().to_string();
+        s3.record_uploaded(&dwo_tenant_b_d, dwo_tenant_b.len() as u64, 22)
+            .unwrap();
+        vis.record_blob("tenant-b", &dwo_tenant_b_d, dwo_tenant_b.len() as u64)
+            .unwrap();
+
+        // 5) Evicted .dwo (authorized in tenant-a visibility, absent from both local CAS and S3).
+        let dwo_evicted = b"tenant-a-evicted-dwo";
+        let dwo_evicted_d = blake3::hash(dwo_evicted).to_hex().to_string();
+        vis.record_blob("tenant-a", &dwo_evicted_d, dwo_evicted.len() as u64)
+            .unwrap();
+
+        // Auth & input validation errors:
+        assert_eq!(
+            state
+                .verify_and_pin_job_dwo_outputs(Some(&tok_wrong), &job.job_id, &[])
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            state
+                .verify_and_pin_job_dwo_outputs(Some(&tok_leader), "unknown-job-id", &[])
+                .unwrap_err()
+                .code(),
+            tonic::Code::NotFound
+        );
+        assert_eq!(
+            state
+                .verify_and_pin_job_dwo_outputs(
+                    Some(&tok_leader),
+                    &job.job_id,
+                    &[(dwo_local_d.clone(), 12), (dwo_local_d.clone(), 13)],
+                )
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        // Multi-tenant isolation: tenant-a .o-only and tenant-b .dwo both return (false, missing)
+        // without leaking existence and without pinning any blob or modifying job.dwo_output_lease.
+        let (ok_iso, miss_iso) = state
+            .verify_and_pin_job_dwo_outputs(
+                Some(&tok_leader),
+                &job.job_id,
+                &[
+                    (dwo_s3_d.clone(), dwo_s3.len() as u64),
+                    (obj_only_d.clone(), obj_only.len() as u64),
+                    (dwo_tenant_b_d.clone(), dwo_tenant_b.len() as u64),
+                ],
+            )
+            .unwrap();
+        assert!(!ok_iso);
+        assert_eq!(miss_iso, vec![obj_only_d, dwo_tenant_b_d]);
+        assert_eq!(state.dtlto_s3_pins.lock().unwrap().len(), 0);
+        {
+            let inner = state.inner.lock().unwrap();
+            let j = inner.in_flight_jobs.get(&job.job_id).unwrap();
+            assert!(j.dwo_output_lease.authorized_dwos.is_empty());
+            assert!(j.dwo_output_lease.local_pins.is_empty());
+        }
+
+        // Partial miss (1 valid S3 .dwo + 1 valid local .dwo + 1 evicted .dwo) rolls back ALL pins.
+        let (ok_partial, miss_partial) = state
+            .verify_and_pin_job_dwo_outputs(
+                Some(&tok_leader),
+                &job.job_id,
+                &[
+                    (dwo_local_d.clone(), dwo_local.len() as u64),
+                    (dwo_s3_d.clone(), dwo_s3.len() as u64),
+                    (dwo_evicted_d.clone(), dwo_evicted.len() as u64),
+                ],
+            )
+            .unwrap();
+        assert!(!ok_partial);
+        assert_eq!(miss_partial, vec![dwo_evicted_d]);
+        assert_eq!(state.dtlto_s3_pins.lock().unwrap().len(), 0);
+        {
+            let inner = state.inner.lock().unwrap();
+            let j = inner.in_flight_jobs.get(&job.job_id).unwrap();
+            assert!(j.dwo_output_lease.authorized_dwos.is_empty());
+            assert!(j.dwo_output_lease.local_pins.is_empty());
+        }
+
+        // 100% hit (local CAS .dwo via cas_visibility + S3-only .dwo via dtlto_object_cache +
+        // deduplicated identical entries): succeeds, pins onto lease, survives finish_job(exit_code=0),
+        // and releases S3 pins cleanly on drop.
+        let req_hit = vec![
+            (dwo_local_d.clone(), dwo_local.len() as u64),
+            (dwo_s3_d.clone(), dwo_s3.len() as u64),
+            (dwo_s3_d.clone(), dwo_s3.len() as u64),
+        ];
+        let (ok_hit, miss_hit) = state
+            .verify_and_pin_job_dwo_outputs(Some(&tok_leader), &job.job_id, &req_hit)
+            .unwrap();
+        assert!(ok_hit);
+        assert!(miss_hit.is_empty());
+        assert_eq!(
+            state.dtlto_s3_pins.lock().unwrap().get(&dwo_s3_d).copied(),
+            Some(1)
+        );
+        {
+            let inner = state.inner.lock().unwrap();
+            let j = inner.in_flight_jobs.get(&job.job_id).unwrap();
+            assert_eq!(
+                j.dwo_output_lease.authorized_dwos.get(&dwo_local_d),
+                Some(&(dwo_local.len() as u64))
+            );
+            assert_eq!(
+                j.dwo_output_lease.authorized_dwos.get(&dwo_s3_d),
+                Some(&(dwo_s3.len() as u64))
+            );
+            assert_eq!(j.dwo_output_lease.local_pins.len(), 1);
+            assert_eq!(j.dwo_output_lease.s3_pinned_digests.len(), 1);
+        }
+
+        state.finish_job(
+            sid_leader,
+            &job.job_id,
+            JobEvent::Completed {
+                result: ActionResult {
+                    exit_code: 0,
+                    ..Default::default()
+                },
+                inline_outputs: Vec::new(),
+                duration_ms: 17,
+                dtlto_fallback: false,
+                dtlto_telemetry: None,
+                binary_delta: None,
+                dwo_output_lease: JobDwoOutputLease::default(),
+            },
+        );
+        let completed_lease = match job.event_rx.recv().await.unwrap() {
+            JobEvent::Completed {
+                dwo_output_lease, ..
+            } => dwo_output_lease,
+            other => panic!("expected JobEvent::Completed, got {other:?}"),
+        };
+        assert_eq!(
+            completed_lease.authorized_dwos.get(&dwo_local_d),
+            Some(&(dwo_local.len() as u64))
+        );
+        assert_eq!(
+            completed_lease.authorized_dwos.get(&dwo_s3_d),
+            Some(&(dwo_s3.len() as u64))
+        );
+        assert!(
+            state.is_dtlto_s3_pinned(&dwo_s3_d),
+            "S3 pin must survive finish_job(exit_code == 0) via JobEvent::Completed"
+        );
+        drop(completed_lease);
+        assert_eq!(
+            state.dtlto_s3_pins.lock().unwrap().len(),
+            0,
+            "S3 pins must release cleanly when handed-off JobDwoOutputLease drops"
+        );
+    }
 }
