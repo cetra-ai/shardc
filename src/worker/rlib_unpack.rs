@@ -31,7 +31,10 @@ pub const GIANT_BITCODE_SPLIT_THRESHOLD_BYTES: u64 = 128 * 1024 * 1024; // 128 M
 pub const GIANT_BITCODE_SPLIT_WAYS: usize = 8;
 pub const MEGA_BITCODE_SPLIT_THRESHOLD_BYTES: u64 = 384 * 1024 * 1024; // 384 MiB
 pub const MEGA_BITCODE_SPLIT_WAYS: usize = 16;
-const GIANT_BITCODE_SPLIT_TIMEOUT_SECS: u64 = 240;
+/// Timeout per giant bitcode member split (covers `shardc-bc-split` or 3-tool fallback).
+/// A 1.5 GiB `codegen-units=1` member (e.g. `libdatabend_common_functions`) takes ~183s idle
+/// and ~260–350s under concurrent build contention, so 600s avoids spurious unsplit fallback.
+const GIANT_BITCODE_SPLIT_TIMEOUT_SECS: u64 = 600;
 const MAX_CONCURRENT_GIANT_SPLITS: usize = 4;
 const MAX_PARALLEL_STAGE_RLIB_WORKERS: usize = 8;
 const SINGLEFLIGHT_WAIT_POLL_MS: u64 = 50;
