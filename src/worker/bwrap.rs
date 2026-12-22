@@ -68,6 +68,7 @@ pub struct ClangCompileOutcome {
 #[derive(Debug)]
 pub struct BwrapDtltoOutput {
     pub obj_bytes: Vec<u8>,
+    pub dwo_bytes: Option<Vec<u8>>,
     pub duration_ms: u64,
 }
 
@@ -91,7 +92,8 @@ mod imp {
 
     use crate::coordinator::validate::clang_cpp_output_language;
     use crate::dtlto_validate::{
-        DTLTO_CANONICAL_DIR, validate_dtlto_common_backend_args, validate_dtlto_stage_filename,
+        DTLTO_CANONICAL_DIR, validate_dtlto_common_backend_args, validate_dtlto_dwo_file_name,
+        validate_dtlto_stage_filename,
     };
     use crate::path_leak::{PathLeakNeedles, scan_bytes_for_canonical_path_leaks};
     use crate::proto::CANONICAL_PREFIX;
@@ -1144,6 +1146,7 @@ mod imp {
         index_bc_name: &str,
         target_triple: &str,
         validated_common_args: &[String],
+        dwo_file_name: Option<&str>,
         min_memory_bytes: u64,
         timeout: Duration,
         cgroup_cpu: &CgroupCpuController,
@@ -1164,6 +1167,12 @@ mod imp {
                 "primary_bc_name and index_bc_name collide on {primary_bc_name:?}"
             )));
         }
+        if let Some(dwo_name) = dwo_file_name {
+            validate_dtlto_dwo_file_name(dwo_name)
+                .map_err(|e| BwrapDtltoError::Failed(anyhow::anyhow!(e)))?;
+        }
+        let dwo_name_nonempty = dwo_file_name.filter(|s| !s.is_empty());
+        let expect_dwo = dwo_name_nonempty.is_some();
         let validated_args =
             validate_dtlto_common_backend_args(validated_common_args, target_triple)
                 .map_err(|e| BwrapDtltoError::Failed(anyhow::anyhow!(e)))?;
@@ -1327,6 +1336,19 @@ mod imp {
             OsString::from("-o"),
             OsString::from(format!("{out_mount}/output.o")),
         ]);
+        if let Some(dwo_name) = dwo_name_nonempty {
+            args.extend([
+                OsString::from("-gsplit-dwarf"),
+                OsString::from("-Xclang"),
+                OsString::from("-split-dwarf-file"),
+                OsString::from("-Xclang"),
+                OsString::from(dwo_name),
+                OsString::from("-Xclang"),
+                OsString::from("-split-dwarf-output"),
+                OsString::from("-Xclang"),
+                OsString::from(format!("{out_mount}/output.dwo")),
+            ]);
+        }
 
         let (mut cmd, cg_guard) = cgroup_cpu
             .wrap_bwrap_dtlto_command(bwrap_bin, &args, min_memory_bytes)
@@ -1429,32 +1451,64 @@ mod imp {
 
         let duration_ms = started.elapsed().as_millis() as u64;
         let target_triple_owned = target_triple.to_string();
-        let obj_bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-            let _keep_dir_alive = work_dir_guard;
-            let mut file = safe_fs::open_confined_regular_file(&out_dir, Path::new("output.o"))
-                .with_context(|| {
-                    format!(
-                        "bwrap DTLTO clang did not produce confined regular output.o in {}",
-                        out_dir.display()
-                    )
-                })?;
-            let obj_bytes = safe_fs::read_opened_file_bounded(&mut file, MAX_BITCODE_OBJECT_BYTES)
-                .context("failed reading bounded DTLTO object output.o")?;
-            anyhow::ensure!(
-                is_valid_object_for_target(&obj_bytes, &target_triple_owned),
-                "bwrap DTLTO clang output.o is empty or not a valid ELF object for target {} ({} bytes)",
-                target_triple_owned,
-                obj_bytes.len()
-            );
-            Ok(obj_bytes)
-        })
-        .await
-        .context("bwrap DTLTO output read task panicked")
-        .map_err(BwrapDtltoError::Failed)?
-        .map_err(BwrapDtltoError::Failed)?;
+        let (obj_bytes, dwo_bytes) =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<u8>, Option<Vec<u8>>)> {
+                let _keep_dir_alive = work_dir_guard;
+                let mut file = safe_fs::open_confined_regular_file(&out_dir, Path::new("output.o"))
+                    .with_context(|| {
+                        format!(
+                            "bwrap DTLTO clang did not produce confined regular output.o in {}",
+                            out_dir.display()
+                        )
+                    })?;
+                let obj_bytes =
+                    safe_fs::read_opened_file_bounded(&mut file, MAX_BITCODE_OBJECT_BYTES)
+                        .context("failed reading bounded DTLTO object output.o")?;
+                anyhow::ensure!(
+                    is_valid_object_for_target(&obj_bytes, &target_triple_owned),
+                    "bwrap DTLTO clang output.o is empty or not a valid ELF object for target {} ({} bytes)",
+                    target_triple_owned,
+                    obj_bytes.len()
+                );
+                let dwo_bytes = if expect_dwo {
+                    match safe_fs::open_confined_regular_file(&out_dir, Path::new("output.dwo")) {
+                        Err(err) if err.kind() == ErrorKind::NotFound => None,
+                        Err(err) => {
+                            return Err(err).with_context(|| {
+                                format!(
+                                    "failed opening confined DTLTO output.dwo in {}",
+                                    out_dir.display()
+                                )
+                            });
+                        }
+                        Ok(mut dwo_file) => {
+                            let bytes = safe_fs::read_opened_file_bounded(
+                                &mut dwo_file,
+                                MAX_BITCODE_OBJECT_BYTES,
+                            )
+                            .context("failed reading bounded DTLTO split-debuginfo output.dwo")?;
+                            anyhow::ensure!(
+                                is_valid_object_for_target(&bytes, &target_triple_owned),
+                                "bwrap DTLTO clang output.dwo is empty or not a valid ELF object for target {} ({} bytes)",
+                                target_triple_owned,
+                                bytes.len()
+                            );
+                            Some(bytes)
+                        }
+                    }
+                } else {
+                    None
+                };
+                Ok((obj_bytes, dwo_bytes))
+            })
+            .await
+            .context("bwrap DTLTO output read task panicked")
+            .map_err(BwrapDtltoError::Failed)?
+            .map_err(BwrapDtltoError::Failed)?;
 
         Ok(BwrapDtltoOutput {
             obj_bytes,
+            dwo_bytes,
             duration_ms,
         })
     }
@@ -1926,6 +1980,7 @@ mod imp {
         _index_bc_name: &str,
         _target_triple: &str,
         _validated_common_args: &[String],
+        _dwo_file_name: Option<&str>,
         _min_memory_bytes: u64,
         _timeout: Duration,
         _cgroup_cpu: &CgroupCpuController,
@@ -2069,6 +2124,7 @@ pub async fn run_bwrap_dtlto_compile_with_cgroup(
     index_bc_name: &str,
     target_triple: &str,
     validated_common_args: &[String],
+    dwo_file_name: Option<&str>,
     min_memory_bytes: u64,
     timeout: Duration,
     cgroup_cpu: &CgroupCpuController,
@@ -2084,6 +2140,7 @@ pub async fn run_bwrap_dtlto_compile_with_cgroup(
         index_bc_name,
         target_triple,
         validated_common_args,
+        dwo_file_name,
         min_memory_bytes,
         timeout,
         cgroup_cpu,
@@ -4829,6 +4886,7 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
             "a.bc.thinlto.bc",
             host_triple,
             &common_args,
+            None,
             0,
             Duration::from_secs(30),
             &CgroupCpuController::Disabled,

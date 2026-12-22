@@ -3930,6 +3930,7 @@ async fn execute_dtlto_backend_job(task: DtltoBackendJobTask) {
             &req.index_bc_name,
             &req.target_triple,
             &validated_common_args,
+            None,
             req.min_memory_bytes,
             timeout,
             cgroup_cpu,

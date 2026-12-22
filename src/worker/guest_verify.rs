@@ -1818,6 +1818,7 @@ pub fn verify_guest_dtlto_backend_outcome(
 
     Ok(Ok(crate::worker::bwrap::BwrapDtltoOutput {
         obj_bytes,
+        dwo_bytes: None,
         duration_ms: done.duration_ms,
     }))
 }

@@ -3302,6 +3302,7 @@ async fn handle_dtlto_ipc_connection(
                             &job.index_bc_name,
                             &target_c,
                             &common_args_c,
+                            (!job.dwo_file_name.is_empty()).then_some(job.dwo_file_name.as_str()),
                             min_memory_bytes,
                             remaining_timeout,
                             &cgroup_cpu_c,

@@ -6397,7 +6397,9 @@ async fn run_worker_inner(
                 max_job_memory_bytes: advertised_max_job_memory_bytes,
                 dtlto_clang_backends: advertised_dtlto_clang_backends,
                 supports_binary_delta: sandbox_mgr.delta_base_cache.is_enabled(),
-                supports_dtlto_split_debuginfo: false,
+                supports_dtlto_split_debuginfo: kvm_ctx.is_none()
+                    && matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. })
+                    && !discovered_dtlto_clangs.is_empty(),
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -8985,6 +8987,64 @@ async fn send_thin_lto_backend_done_err(
         .await;
 }
 
+async fn hash_and_compress_dtlto_artifact(
+    bytes: Vec<u8>,
+    kind_label: &'static str,
+) -> anyhow::Result<(String, u64, Vec<u8>, Vec<u8>)> {
+    use anyhow::Context as _;
+
+    anyhow::ensure!(
+        !bytes.is_empty(),
+        "DTLTO backend produced empty {kind_label} output"
+    );
+    let raw_size = bytes.len() as u64;
+    anyhow::ensure!(
+        raw_size <= crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64,
+        "DTLTO {kind_label} output size ({raw_size}) exceeds max ({})",
+        crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES
+    );
+
+    let (digest, zstd_bytes, bytes) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<(String, Vec<u8>, Vec<u8>)> {
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            let zstd_bytes =
+                zstd::bulk::compress(&bytes, crate::worker::bitcode::BITCODE_ZSTD_LEVEL)
+                    .with_context(|| format!("failed compressing DTLTO {kind_label}"))?;
+            Ok((digest, zstd_bytes, bytes))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("DTLTO {kind_label} compress task failed: {e}"))??;
+
+    Ok((digest, raw_size, zstd_bytes, bytes))
+}
+
+async fn upload_dtlto_blob_via_grpc(
+    cas_pool: &Arc<WorkerCasPool>,
+    sandbox_mgr: &Arc<SandboxManager>,
+    digest: &str,
+    raw_bytes: Vec<u8>,
+    kind_label: &str,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    let uploader = GrpcOutputUploader {
+        cas_pool: Arc::clone(cas_pool),
+        cas: Arc::clone(&sandbox_mgr.cas),
+        bg_uploads: None,
+        allow_overlapped_upload: false,
+        conditional_overlapped_upload_cap: None,
+        local_cas_for_direct_fetch: None,
+        binary_delta_ctx: None,
+        produced_binary_delta: std::sync::Mutex::new(None),
+        proactive_rlib_ctx: None,
+        produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
+    };
+    uploader
+        .upload_blob(digest, raw_bytes)
+        .await
+        .with_context(|| format!("failed uploading DTLTO {kind_label} {digest} to CAS"))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upload_dtlto_output_object(
     task: &ThinLtoBackendTask,
@@ -8993,26 +9053,8 @@ async fn upload_dtlto_output_object(
     sandbox_mgr: &Arc<SandboxManager>,
     obj_bytes: Vec<u8>,
 ) -> anyhow::Result<(String, u64, Vec<u8>, bool)> {
-    use anyhow::Context as _;
-
-    anyhow::ensure!(!obj_bytes.is_empty(), "DTLTO backend produced empty .o output");
-    let obj_raw_size = obj_bytes.len() as u64;
-    anyhow::ensure!(
-        obj_raw_size <= crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64,
-        "DTLTO .o output size ({obj_raw_size}) exceeds max ({})",
-        crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES
-    );
-
-    let (obj_digest, zstd_bytes, obj_bytes) =
-        tokio::task::spawn_blocking(move || -> anyhow::Result<(String, Vec<u8>, Vec<u8>)> {
-            let obj_digest = blake3::hash(&obj_bytes).to_hex().to_string();
-            let zstd_bytes =
-                zstd::bulk::compress(&obj_bytes, crate::worker::bitcode::BITCODE_ZSTD_LEVEL)
-                    .context("failed compressing DTLTO .o")?;
-            Ok((obj_digest, zstd_bytes, obj_bytes))
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("DTLTO .o compress task failed: {e}"))??;
+    let (obj_digest, obj_raw_size, zstd_bytes, obj_bytes) =
+        hash_and_compress_dtlto_artifact(obj_bytes, ".o").await?;
 
     let use_s3_out = cas_pool
         .dtlto_output_presign_supported
@@ -9028,30 +9070,6 @@ async fn upload_dtlto_output_object(
     if fits_full_inline && zstd_bytes.len() <= inline_cap {
         return Ok((obj_digest, obj_raw_size, zstd_bytes, false));
     }
-
-    let upload_via_grpc = |raw_obj: Vec<u8>| {
-        let cas_pool = Arc::clone(cas_pool);
-        let cas = Arc::clone(&sandbox_mgr.cas);
-        let digest = obj_digest.clone();
-        async move {
-            let uploader = GrpcOutputUploader {
-                cas_pool,
-                cas,
-                bg_uploads: None,
-                allow_overlapped_upload: false,
-                conditional_overlapped_upload_cap: None,
-                local_cas_for_direct_fetch: None,
-                binary_delta_ctx: None,
-                produced_binary_delta: std::sync::Mutex::new(None),
-                proactive_rlib_ctx: None,
-                produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
-            };
-            uploader
-                .upload_blob(&digest, raw_obj)
-                .await
-                .with_context(|| format!("failed uploading DTLTO .o {digest} to CAS"))
-        }
-    };
 
     if use_s3_out {
         let mut client = dtlto_client.clone();
@@ -9117,7 +9135,8 @@ async fn upload_dtlto_output_object(
                 if fits_full_inline {
                     return Ok((obj_digest, obj_raw_size, zstd_bytes, false));
                 }
-                upload_via_grpc(obj_bytes).await?;
+                upload_dtlto_blob_via_grpc(cas_pool, sandbox_mgr, &obj_digest, obj_bytes, ".o")
+                    .await?;
                 return Ok((obj_digest, obj_raw_size, Vec::new(), false));
             }
             Err(status)
@@ -9126,7 +9145,8 @@ async fn upload_dtlto_output_object(
                     tonic::Code::FailedPrecondition | tonic::Code::ResourceExhausted
                 ) =>
             {
-                upload_via_grpc(obj_bytes).await?;
+                upload_dtlto_blob_via_grpc(cas_pool, sandbox_mgr, &obj_digest, obj_bytes, ".o")
+                    .await?;
                 return Ok((obj_digest, obj_raw_size, Vec::new(), false));
             }
             Err(status) => {
@@ -9137,8 +9157,116 @@ async fn upload_dtlto_output_object(
         }
     }
 
-    upload_via_grpc(obj_bytes).await?;
+    upload_dtlto_blob_via_grpc(cas_pool, sandbox_mgr, &obj_digest, obj_bytes, ".o").await?;
     Ok((obj_digest, obj_raw_size, Vec::new(), false))
+}
+
+async fn upload_dtlto_dwo_output(
+    task: &ThinLtoBackendTask,
+    dtlto_client: &DtltoServiceClient<CoordinatorChannel>,
+    cas_pool: &Arc<WorkerCasPool>,
+    sandbox_mgr: &Arc<SandboxManager>,
+    dwo_bytes: Vec<u8>,
+) -> anyhow::Result<(String, u64)> {
+    let (dwo_digest, dwo_raw_size, zstd_bytes, dwo_bytes) =
+        hash_and_compress_dtlto_artifact(dwo_bytes, ".dwo").await?;
+
+    if cas_pool
+        .dtlto_output_presign_supported
+        .load(Ordering::Relaxed)
+    {
+        let mut client = dtlto_client.clone();
+        match client
+            .request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
+                batch_id: task.batch_id.clone(),
+                parent_job_id: task.parent_job_id.clone(),
+                job_index: task.job_index,
+                obj_digest: dwo_digest.clone(),
+                obj_raw_size: dwo_raw_size,
+                task_id: task.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Dwo as i32,
+            })
+            .await
+        {
+            Ok(resp) => {
+                let inner = resp.into_inner();
+                if inner.already_present {
+                    return Ok((dwo_digest, dwo_raw_size));
+                }
+                if inner.is_transient_fallback {
+                    upload_dtlto_blob_via_grpc(
+                        cas_pool,
+                        sandbox_mgr,
+                        &dwo_digest,
+                        dwo_bytes,
+                        ".dwo",
+                    )
+                    .await?;
+                    return Ok((dwo_digest, dwo_raw_size));
+                }
+                drop(dwo_bytes);
+                let parsed_url = validate_presigned_url(&inner.presigned_put_url)?;
+                put_presigned_with_retry(
+                    &cas_pool.http_client,
+                    &parsed_url,
+                    PresignedPutSource::Bytes(zstd_bytes.into()),
+                    &format!("DTLTO .dwo {dwo_digest}"),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let confirm = client
+                    .confirm_dtlto_output_upload(ConfirmDtltoOutputUploadRequest {
+                        batch_id: task.batch_id.clone(),
+                        parent_job_id: task.parent_job_id.clone(),
+                        job_index: task.job_index,
+                        obj_digest: dwo_digest.clone(),
+                        obj_raw_size: dwo_raw_size,
+                        is_transient_fallback: false,
+                        task_id: task.task_id.clone(),
+                        artifact_kind: crate::proto::DtltoOutputArtifactKind::Dwo as i32,
+                    })
+                    .await
+                    .map_err(|s| {
+                        anyhow::anyhow!(
+                            "ConfirmDtltoOutputUpload RPC failed for .dwo {dwo_digest}: {s}"
+                        )
+                    })?
+                    .into_inner();
+                anyhow::ensure!(
+                    confirm.confirmed,
+                    "ConfirmDtltoOutputUpload rejected .dwo {dwo_digest}: {}",
+                    confirm.error
+                );
+                return Ok((dwo_digest, dwo_raw_size));
+            }
+            Err(status) if status.code() == tonic::Code::Unimplemented => {
+                cas_pool
+                    .dtlto_output_presign_supported
+                    .store(false, Ordering::Relaxed);
+                upload_dtlto_blob_via_grpc(cas_pool, sandbox_mgr, &dwo_digest, dwo_bytes, ".dwo")
+                    .await?;
+                return Ok((dwo_digest, dwo_raw_size));
+            }
+            Err(status)
+                if matches!(
+                    status.code(),
+                    tonic::Code::FailedPrecondition | tonic::Code::ResourceExhausted
+                ) =>
+            {
+                upload_dtlto_blob_via_grpc(cas_pool, sandbox_mgr, &dwo_digest, dwo_bytes, ".dwo")
+                    .await?;
+                return Ok((dwo_digest, dwo_raw_size));
+            }
+            Err(status) => {
+                anyhow::bail!(
+                    "RequestDtltoOutputUploadUrl RPC failed for .dwo {dwo_digest}: {status}"
+                );
+            }
+        }
+    }
+
+    upload_dtlto_blob_via_grpc(cas_pool, sandbox_mgr, &dwo_digest, dwo_bytes, ".dwo").await?;
+    Ok((dwo_digest, dwo_raw_size))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9198,7 +9326,20 @@ async fn run_dtlto_backend_task(
         }
     };
 
-    let obj_bytes = if let Some(ref kvm) = kvm_ctx {
+    let (obj_bytes, dwo_bytes) = if let Some(ref kvm) = kvm_ctx {
+        if !task.dwo_file_name.is_empty() {
+            send_thin_lto_backend_done_err(
+                &out_tx,
+                &task,
+                "kvm-microvm workers do not support DTLTO split-debuginfo (.dwo) tasks"
+                    .to_string(),
+                false,
+                0,
+                start,
+            )
+            .await;
+            return;
+        }
         if !kvm.guest_caps.supports_dtlto_peer
             || !kvm.guest_caps.dtlto_clang_backends.iter().any(|b| {
                 b.llvm_major == task.llvm_major
@@ -9269,7 +9410,7 @@ async fn run_dtlto_backend_task(
             res = &mut vm_fut => res,
         };
         match vm_res {
-            Ok(out) => out.obj_bytes,
+            Ok(out) => (out.obj_bytes, out.dwo_bytes),
             Err(BwrapDtltoError::Cancelled) => {
                 send_thin_lto_backend_done_err(
                     &out_tx,
@@ -9470,6 +9611,7 @@ async fn run_dtlto_backend_task(
                 &task.index_bc_name,
                 &task.target_triple,
                 &validated_common_args,
+                (!task.dwo_file_name.is_empty()).then_some(task.dwo_file_name.as_str()),
                 task.min_memory_bytes,
                 job_timeout,
                 cgroup_cpu,
@@ -9492,7 +9634,7 @@ async fn run_dtlto_backend_task(
         drop(pins);
 
         match compile_res {
-            Ok(out) => out.obj_bytes,
+            Ok(out) => (out.obj_bytes, out.dwo_bytes),
             Err(BwrapDtltoError::Cancelled) => {
                 send_thin_lto_backend_done_err(
                     &out_tx,
@@ -9544,23 +9686,46 @@ async fn run_dtlto_backend_task(
     let upload_res = tokio::select! {
         biased;
         _ = recv_cancel(&mut cancel_rx) => return,
-        res = upload_dtlto_output_object(&task, &dtlto_client, &cas_pool, &sandbox_mgr, obj_bytes) => res,
-    };
-    let (obj_digest, obj_raw_size, obj_zstd_inline, obj_is_transient_s3) = match upload_res {
-        Ok(v) => v,
-        Err(err) => {
-            send_thin_lto_backend_done_err(
-                &out_tx,
+        res = async {
+            let obj_fut = upload_dtlto_output_object(
                 &task,
-                format!("failed uploading DTLTO .o: {err:#}"),
-                false,
-                0,
-                start,
-            )
-            .await;
-            return;
-        }
+                &dtlto_client,
+                &cas_pool,
+                &sandbox_mgr,
+                obj_bytes,
+            );
+            if let Some(dwo_bytes) = dwo_bytes {
+                let dwo_fut = upload_dtlto_dwo_output(
+                    &task,
+                    &dtlto_client,
+                    &cas_pool,
+                    &sandbox_mgr,
+                    dwo_bytes,
+                );
+                let (obj_out, (dwo_digest, dwo_raw_size)) = tokio::try_join!(obj_fut, dwo_fut)?;
+                Ok::<_, anyhow::Error>((obj_out, dwo_digest, dwo_raw_size))
+            } else {
+                let obj_out = obj_fut.await?;
+                Ok::<_, anyhow::Error>((obj_out, String::new(), 0))
+            }
+        } => res,
     };
+    let ((obj_digest, obj_raw_size, obj_zstd_inline, obj_is_transient_s3), dwo_digest, dwo_raw_size) =
+        match upload_res {
+            Ok(v) => v,
+            Err(err) => {
+                send_thin_lto_backend_done_err(
+                    &out_tx,
+                    &task,
+                    format!("failed uploading DTLTO output: {err:#}"),
+                    false,
+                    0,
+                    start,
+                )
+                .await;
+                return;
+            }
+        };
 
     if matches!(cancel_rx.try_recv(), Ok(())) {
         return;
@@ -9583,8 +9748,8 @@ async fn run_dtlto_backend_task(
                     oom_killed: false,
                     oom_limit_bytes: 0,
                     obj_is_transient_s3,
-                    dwo_digest: String::new(),
-                    dwo_raw_size: 0,
+                    dwo_digest,
+                    dwo_raw_size,
                 },
             )),
         })
