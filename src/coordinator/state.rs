@@ -61,9 +61,24 @@ const S3_SPILL_CHANNEL_CAPACITY: usize = 256;
 const S3_SPILL_MAX_CONCURRENCY: usize = 4;
 const PENDING_PRESIGNED_PRUNE_THRESHOLD: usize = 4096;
 const PENDING_PRESIGNED_MAX_ENTRIES: usize = 16_384;
+const RLIB_SPLIT_PUBLISH_GRANT_TTL: Duration = Duration::from_secs(15 * 60);
+const RLIB_SPLIT_AUTH_PRUNE_THRESHOLD: usize = 4_096;
+const RLIB_SPLIT_AUTH_MAX_ENTRIES: usize = 16_384;
 const MAX_BINARY_DELTA_BASE_ENTRIES: usize = 4_096;
 const MAX_PREWARMED_RLIB_ENTRIES: usize = 4_096;
 const MAX_DEFERRED_BINARY_DELTA_DELETES: usize = 4_096;
+
+#[derive(Debug, Clone)]
+struct RlibSplitPublishGrant {
+    owner_token_id: Option<String>,
+    namespace: String,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct RlibSplitAuthState {
+    publish_grants: HashMap<(String, String), RlibSplitPublishGrant>,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct PendingPresignedUpload {
@@ -1971,6 +1986,7 @@ pub struct PurgeTenantCacheOutcome {
     pub rust_action_entries_deleted: u64,
     pub c_action_entries_deleted: u64,
     pub dtlto_object_entries_deleted: u64,
+    pub rlib_split_entries_deleted: u64,
     pub cas_visibility_entries_removed: u64,
     pub cas_bytes_reclaimed: u64,
     pub local_cas_blobs_deleted: u64,
@@ -2036,6 +2052,10 @@ pub struct CoordinatorState {
     /// Refcounted S3-only `.o` pins held for active DTLTO parent jobs.
     /// Lock order: acquired strictly AFTER `pin_evict_gate` or standalone; NEVER nested inside `self.inner.lock()`.
     dtlto_s3_pins: Mutex<HashMap<String, usize>>,
+    /// Bounded-TTL publish grants for shared-CAS split-bitcode caching.
+    /// Lock order: leaf mutex acquired strictly AFTER `pin_evict_gate` or standalone;
+    /// NEVER nested inside `self.inner.lock()`.
+    rlib_split_auth: Mutex<RlibSplitAuthState>,
     /// Outermost synchronization gate between `verify_and_pin_outputs_in` (shared read guard)
     /// and CAS/visibility/S3 evictors (`enforce_tenant_private_cas_quota`,
     /// `reclaim_evicted_binary_blobs`, `reclaim_evicted_dtlto_blobs`, `purge_tenant_cache`, exclusive write guard).
@@ -2394,6 +2414,7 @@ impl CoordinatorState {
             worker_cas_auth: Mutex::new(WorkerCasAuthInner::default()),
             session_leases: Mutex::new(SessionLeaseInner::default()),
             dtlto_s3_pins: Mutex::new(HashMap::new()),
+            rlib_split_auth: Mutex::new(RlibSplitAuthState::default()),
             pin_evict_gate: std::sync::RwLock::new(()),
             tenant_cas_quotas: Mutex::new(initial_quotas),
             metrics_local_addr: OnceLock::new(),
@@ -11723,7 +11744,15 @@ impl CoordinatorState {
         let rust_action_entries_deleted = ac_outcome.rust_entries_deleted;
         let c_action_entries_deleted = ac_outcome.c_entries_deleted;
         let dtlto_object_entries_deleted = ac_outcome.dtlto_entries_deleted;
+        let rlib_split_entries_deleted = ac_outcome.rlib_split_entries_deleted;
         self.in_flight_compiles.evict_namespace(tenant_id);
+        {
+            let mut auth = self
+                .rlib_split_auth
+                .lock()
+                .expect("rlib_split_auth mutex poisoned");
+            auth.publish_grants.retain(|_, v| v.namespace != tenant_id);
+        }
 
         let mut cas_visibility_entries_removed = 0u64;
         let mut cas_bytes_reclaimed = 0u64;
@@ -11802,7 +11831,7 @@ impl CoordinatorState {
             Some(tenant_id.to_string()),
             None,
             format!(
-                "purged tenant cache: rust_ac={rust_action_entries_deleted}, c_ac={c_action_entries_deleted}, dtlto_ac={dtlto_object_entries_deleted}, cas_vis={cas_visibility_entries_removed}, cas_bytes={cas_bytes_reclaimed}, local_cas_blobs={local_cas_blobs_deleted}, s3_queued={}, skipped_pinned={skipped_pinned_blobs}",
+                "purged tenant cache: rust_ac={rust_action_entries_deleted}, c_ac={c_action_entries_deleted}, dtlto_ac={dtlto_object_entries_deleted}, rlib_split_ac={rlib_split_entries_deleted}, cas_vis={cas_visibility_entries_removed}, cas_bytes={cas_bytes_reclaimed}, local_cas_blobs={local_cas_blobs_deleted}, s3_queued={}, skipped_pinned={skipped_pinned_blobs}",
                 s3_digests_to_delete.len()
             ),
         );
@@ -11812,6 +11841,7 @@ impl CoordinatorState {
             rust_action_entries_deleted,
             c_action_entries_deleted,
             dtlto_object_entries_deleted,
+            rlib_split_entries_deleted,
             cas_visibility_entries_removed,
             cas_bytes_reclaimed,
             local_cas_blobs_deleted,
@@ -11879,6 +11909,81 @@ impl CoordinatorState {
             .expect("pending_presigned_uploads mutex poisoned");
         let entry = pending.remove(&(caller_key.to_string(), digest.to_string()))?;
         (entry.expires_at > now).then_some(entry.raw_size_bytes)
+    }
+
+    pub fn record_rlib_split_publish_grant(
+        &self,
+        job_id: &str,
+        rlib_digest: &str,
+        owner_token_id: Option<&str>,
+        namespace: &str,
+    ) {
+        let normalized_ns = if namespace.is_empty() && !self.is_multi_tenant() {
+            LEGACY_NAMESPACE
+        } else {
+            namespace
+        };
+        if job_id.is_empty()
+            || normalized_ns.is_empty()
+            || normalized_ns == PUBLIC_NAMESPACE
+            || !crate::dtlto_validate::is_valid_blake3_hex(rlib_digest)
+        {
+            return;
+        }
+        let now = Instant::now();
+        let expires_at = now + RLIB_SPLIT_PUBLISH_GRANT_TTL;
+        let key = (job_id.to_string(), rlib_digest.to_string());
+        let mut auth = self
+            .rlib_split_auth
+            .lock()
+            .expect("rlib_split_auth mutex poisoned");
+        if auth.publish_grants.len() >= RLIB_SPLIT_AUTH_PRUNE_THRESHOLD {
+            auth.publish_grants.retain(|_, v| v.expires_at > now);
+        }
+        if auth.publish_grants.len() >= RLIB_SPLIT_AUTH_MAX_ENTRIES
+            && !auth.publish_grants.contains_key(&key)
+            && let Some(evict_key) = auth
+                .publish_grants
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+        {
+            auth.publish_grants.remove(&evict_key);
+        }
+        auth.publish_grants.insert(
+            key,
+            RlibSplitPublishGrant {
+                owner_token_id: owner_token_id.map(str::to_string),
+                namespace: normalized_ns.to_string(),
+                expires_at,
+            },
+        );
+    }
+
+    pub fn verify_rlib_split_publish_grant(
+        &self,
+        job_id: &str,
+        rlib_digest: &str,
+        caller_worker_token_id: Option<&str>,
+    ) -> Option<String> {
+        if job_id.is_empty() || !crate::dtlto_validate::is_valid_blake3_hex(rlib_digest) {
+            return None;
+        }
+        let now = Instant::now();
+        let key = (job_id.to_string(), rlib_digest.to_string());
+        let mut auth = self
+            .rlib_split_auth
+            .lock()
+            .expect("rlib_split_auth mutex poisoned");
+        let grant = auth.publish_grants.get(&key)?;
+        if now > grant.expires_at {
+            auth.publish_grants.remove(&key);
+            return None;
+        }
+        if grant.owner_token_id.as_deref() != caller_worker_token_id {
+            return None;
+        }
+        Some(grant.namespace.clone())
     }
 
     pub fn enqueue_s3_spill(&self, digest: String, raw_size_bytes: u64) {
@@ -34288,5 +34393,189 @@ mod tests {
             &base_digest,
         );
         assert_eq!(assign_and_abort(&tier1_req, None), "w-a");
+    }
+
+    #[test]
+    fn rlib_split_grants_and_purge_revocation() {
+        use crate::proto::{RlibSplitManifestProto, RlibSplitMemberSpec, RlibSplitSliceSpec};
+
+        let (_dir, state, _auth_store, _s3) = build_binary_delta_test_state(true, None);
+        let rlib_d = blake3::hash(b"shared-giant-rlib").to_hex().to_string();
+        let other_d = blake3::hash(b"other-rlib").to_hex().to_string();
+        let slice_d = blake3::hash(b"slice-0").to_hex().to_string();
+
+        // 1. Grant recorded for tenant "acme" matches (job_id, rlib_digest) + owner_token_id.
+        state.record_rlib_split_publish_grant("job-acme-1", &rlib_d, Some("tok_w1"), "acme");
+        assert_eq!(
+            state
+                .verify_rlib_split_publish_grant("job-acme-1", &rlib_d, Some("tok_w1"))
+                .as_deref(),
+            Some("acme")
+        );
+        // Reusable for retries until TTL or purge.
+        assert_eq!(
+            state
+                .verify_rlib_split_publish_grant("job-acme-1", &rlib_d, Some("tok_w1"))
+                .as_deref(),
+            Some("acme")
+        );
+
+        // 2. Rejects mismatched owner token, job_id, or digest.
+        assert_eq!(
+            state.verify_rlib_split_publish_grant("job-acme-1", &rlib_d, Some("tok_w2")),
+            None
+        );
+        assert_eq!(
+            state.verify_rlib_split_publish_grant("job-acme-1", &rlib_d, None),
+            None
+        );
+        assert_eq!(
+            state.verify_rlib_split_publish_grant("job-other", &rlib_d, Some("tok_w1")),
+            None
+        );
+        assert_eq!(
+            state.verify_rlib_split_publish_grant("job-acme-1", &other_d, Some("tok_w1")),
+            None
+        );
+
+        // 3. Skips "public", empty namespace (in multi-tenant mode), empty job_id, invalid digest.
+        state.record_rlib_split_publish_grant("job-pub", &rlib_d, Some("tok_w1"), PUBLIC_NAMESPACE);
+        assert_eq!(
+            state.verify_rlib_split_publish_grant("job-pub", &rlib_d, Some("tok_w1")),
+            None
+        );
+        state.record_rlib_split_publish_grant("job-empty-ns", &rlib_d, Some("tok_w1"), "");
+        assert_eq!(
+            state.verify_rlib_split_publish_grant("job-empty-ns", &rlib_d, Some("tok_w1")),
+            None
+        );
+        state.record_rlib_split_publish_grant("", &rlib_d, Some("tok_w1"), "acme");
+        state.record_rlib_split_publish_grant("job-bad-d", "not-hex", Some("tok_w1"), "acme");
+        assert_eq!(
+            state.verify_rlib_split_publish_grant("job-bad-d", "not-hex", Some("tok_w1")),
+            None
+        );
+
+        // 4. Isolates two tenants compiling the same rlib_digest under different job_ids.
+        state.record_rlib_split_publish_grant("job-globex-1", &rlib_d, Some("tok_w1"), "globex");
+        assert_eq!(
+            state
+                .verify_rlib_split_publish_grant("job-acme-1", &rlib_d, Some("tok_w1"))
+                .as_deref(),
+            Some("acme")
+        );
+        assert_eq!(
+            state
+                .verify_rlib_split_publish_grant("job-globex-1", &rlib_d, Some("tok_w1"))
+                .as_deref(),
+            Some("globex")
+        );
+
+        // 5. Expired grant is rejected and pruned on verify.
+        state.record_rlib_split_publish_grant("job-expired", &rlib_d, Some("tok_w1"), "acme");
+        {
+            let mut auth = state.rlib_split_auth.lock().unwrap();
+            auth.publish_grants
+                .get_mut(&("job-expired".to_string(), rlib_d.clone()))
+                .unwrap()
+                .expires_at = Instant::now() - Duration::from_secs(1);
+        }
+        assert_eq!(
+            state.verify_rlib_split_publish_grant("job-expired", &rlib_d, Some("tok_w1")),
+            None
+        );
+        assert!(
+            !state
+                .rlib_split_auth
+                .lock()
+                .unwrap()
+                .publish_grants
+                .contains_key(&("job-expired".to_string(), rlib_d.clone()))
+        );
+
+        // 6. purge_tenant_cache("acme") revokes "acme"'s publish grants and deletes its
+        //    rlib_split_cache entries without touching "globex".
+        let manifest = RlibSplitManifestProto {
+            members: vec![RlibSplitMemberSpec {
+                member_idx: 0,
+                orig_bitcode_size: 128 * 1024 * 1024,
+                slices: vec![RlibSplitSliceSpec {
+                    file_name: "m0_p0.bc".to_string(),
+                    digest: slice_d.clone(),
+                    raw_size: 1024,
+                }],
+            }],
+        };
+        let key_acme =
+            crate::dtlto_validate::compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 1)
+                .unwrap();
+        let key_globex =
+            crate::dtlto_validate::compute_rlib_split_cache_key("globex", &rlib_d, true, 22, true, 1)
+                .unwrap();
+        state
+            .action_cache
+            .put_rlib_split_manifest(
+                "acme",
+                &key_acme,
+                &manifest,
+                std::slice::from_ref(&slice_d),
+                1024,
+                16,
+                1024 * 1024,
+            )
+            .unwrap();
+        state
+            .action_cache
+            .put_rlib_split_manifest(
+                "globex",
+                &key_globex,
+                &manifest,
+                std::slice::from_ref(&slice_d),
+                1024,
+                16,
+                1024 * 1024,
+            )
+            .unwrap();
+
+        let purge_acme = state.purge_tenant_cache("acme").unwrap();
+        assert_eq!(purge_acme.rlib_split_entries_deleted, 1);
+        assert_eq!(
+            state.verify_rlib_split_publish_grant("job-acme-1", &rlib_d, Some("tok_w1")),
+            None
+        );
+        assert_eq!(
+            state
+                .verify_rlib_split_publish_grant("job-globex-1", &rlib_d, Some("tok_w1"))
+                .as_deref(),
+            Some("globex")
+        );
+        assert!(
+            state
+                .action_cache
+                .get_rlib_split_manifest("acme", &key_acme)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .action_cache
+                .get_rlib_split_manifest("globex", &key_globex)
+                .unwrap()
+                .is_some()
+        );
+
+        // 7. Single-tenant legacy mode normalizes "" -> LEGACY_NAMESPACE and matches None token.
+        let (_dir_leg, legacy_state, _, _) = build_binary_delta_test_state(false, None);
+        legacy_state.record_rlib_split_publish_grant("job-leg", &rlib_d, None, "");
+        assert_eq!(
+            legacy_state
+                .verify_rlib_split_publish_grant("job-leg", &rlib_d, None)
+                .as_deref(),
+            Some(LEGACY_NAMESPACE)
+        );
+        assert_eq!(
+            legacy_state.verify_rlib_split_publish_grant("job-leg", &rlib_d, Some("tok")),
+            None
+        );
     }
 }

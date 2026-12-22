@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::proto::{ThinLtoBackendTask, ThinLtoBatchSubmit, ThinLtoImportInput};
 
@@ -15,6 +15,14 @@ pub const MAX_DTLTO_SINGLE_INPUT_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const DTLTO_TASK_TIMEOUT_SECS: u64 = 300;
 pub const DTLTO_MAX_PEER_ATTEMPTS: u32 = 3; // attempt 1 (4 GiB) -> OOM retry 2 (8 GiB) -> OOM retry 3 (16 GiB)
 pub const DTLTO_OBJECT_CACHE_KEY_DOMAIN: &[u8] = b"shardc-dtlto-obj-v1\0";
+pub const RLIB_SPLIT_CACHE_KEY_DOMAIN: &[u8] = b"shardc-rlib-split-v1\0";
+pub const RLIB_SPLIT_MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub const RLIB_SPLIT_MIN_MEMBER_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
+pub const RLIB_SPLIT_MEGA_MEMBER_BYTES: u64 = 384 * 1024 * 1024; // 384 MiB
+pub const RLIB_SPLIT_WAYS_DEFAULT: usize = 8;
+pub const RLIB_SPLIT_WAYS_MEGA: usize = 16;
+pub const RLIB_SPLIT_MAX_SLICE_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+pub const RLIB_SPLIT_MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
 
 const MIN_DTLTO_LLVM_MAJOR: u32 = 22;
 const MAX_DTLTO_LLVM_MAJOR: u32 = 1000;
@@ -500,6 +508,178 @@ pub fn compute_dtlto_object_cache_key(
     }
 
     Ok(h.finalize().to_hex().to_string())
+}
+
+pub fn rlib_split_expected_ways(orig_bitcode_size: u64) -> usize {
+    if orig_bitcode_size >= RLIB_SPLIT_MEGA_MEMBER_BYTES {
+        RLIB_SPLIT_WAYS_MEGA
+    } else {
+        RLIB_SPLIT_WAYS_DEFAULT
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedRlibSplitSlice {
+    pub digest: String,
+    pub raw_size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedRlibSplitManifest {
+    /// Deduplicated slices in deterministic first-appearance order.
+    pub unique_slices: Vec<ValidatedRlibSplitSlice>,
+    /// Sum of `raw_size` across deduplicated slices (stored as `total_slice_bytes` in `rlib_split_cache`).
+    pub unique_slice_bytes: u64,
+    /// Sum of `raw_size` across all member slice entries (bounded by `RLIB_SPLIT_MAX_MANIFEST_BYTES`).
+    pub total_manifest_bytes: u64,
+}
+
+/// Computes the canonical, tenant-scoped Shared-CAS Split-Bitcode Cache key for one `.rlib`.
+///
+/// Rejects empty or `"public"` namespaces, invalid BLAKE3 digests, out-of-range LLVM major
+/// versions, and mismatched manifest schema versions.
+pub fn compute_rlib_split_cache_key(
+    namespace: &str,
+    rlib_digest: &str,
+    extract_embedded_llvmbc: bool,
+    split_llvm_major: u32,
+    split_uniquified: bool,
+    split_manifest_version: u32,
+) -> Result<String, String> {
+    if namespace.is_empty() || namespace == "public" {
+        return Err(format!(
+            "rlib split cache key requires a non-public tenant namespace, got {namespace:?}"
+        ));
+    }
+    if !is_valid_blake3_hex(rlib_digest) {
+        return Err(format!(
+            "invalid rlib_digest {rlib_digest:?}: expected 64 lowercase hex chars"
+        ));
+    }
+    if !(MIN_DTLTO_LLVM_MAJOR..=MAX_DTLTO_LLVM_MAJOR).contains(&split_llvm_major) {
+        return Err(format!(
+            "unsupported split_llvm_major {split_llvm_major}: expected {MIN_DTLTO_LLVM_MAJOR}..={MAX_DTLTO_LLVM_MAJOR}"
+        ));
+    }
+    if split_manifest_version != RLIB_SPLIT_MANIFEST_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported split_manifest_version {split_manifest_version}: expected {RLIB_SPLIT_MANIFEST_SCHEMA_VERSION}"
+        ));
+    }
+
+    let mut h = blake3::Hasher::new();
+    feed_len_prefixed_bytes(&mut h, RLIB_SPLIT_CACHE_KEY_DOMAIN);
+    feed_len_prefixed_str(&mut h, namespace);
+    feed_len_prefixed_str(&mut h, rlib_digest);
+    h.update(&[u8::from(extract_embedded_llvmbc)]);
+    h.update(&split_llvm_major.to_le_bytes());
+    h.update(&[u8::from(split_uniquified)]);
+    h.update(&split_manifest_version.to_le_bytes());
+    Ok(h.finalize().to_hex().to_string())
+}
+
+/// Validates a sparse giant-`.rlib` split-bitcode manifest and returns deduplicated slices
+/// in first-appearance order alongside deduplicated and total byte sums.
+pub fn validate_rlib_split_manifest(
+    manifest: &crate::proto::RlibSplitManifestProto,
+) -> Result<ValidatedRlibSplitManifest, String> {
+    if manifest.members.is_empty() {
+        return Err("rlib split manifest must contain at least one split member".to_string());
+    }
+
+    let mut seen_members: HashSet<u32> = HashSet::with_capacity(manifest.members.len());
+    let mut seen_slices: HashMap<&str, u64> = HashMap::new();
+    let mut unique_slices: Vec<ValidatedRlibSplitSlice> = Vec::new();
+    let mut unique_slice_bytes: u64 = 0;
+    let mut total_manifest_bytes: u64 = 0;
+    let mut total_slices: usize = 0;
+
+    for member in &manifest.members {
+        if !seen_members.insert(member.member_idx) {
+            return Err(format!(
+                "duplicate member_idx {} in rlib split manifest",
+                member.member_idx
+            ));
+        }
+        if member.orig_bitcode_size < RLIB_SPLIT_MIN_MEMBER_BYTES {
+            return Err(format!(
+                "member {} orig_bitcode_size ({}) is below minimum ({RLIB_SPLIT_MIN_MEMBER_BYTES})",
+                member.member_idx, member.orig_bitcode_size
+            ));
+        }
+        let expected_ways = rlib_split_expected_ways(member.orig_bitcode_size);
+        if member.slices.len() != expected_ways {
+            return Err(format!(
+                "member {} slice count ({}) does not match expected ways ({expected_ways}) for orig_bitcode_size {}",
+                member.member_idx,
+                member.slices.len(),
+                member.orig_bitcode_size
+            ));
+        }
+        total_slices = total_slices
+            .checked_add(member.slices.len())
+            .ok_or_else(|| "rlib split manifest total slice count overflow".to_string())?;
+        if total_slices > crate::proto::MAX_PRESIGNED_RPC_ITEMS {
+            return Err(format!(
+                "rlib split manifest total slice count ({total_slices}) exceeds max ({})",
+                crate::proto::MAX_PRESIGNED_RPC_ITEMS
+            ));
+        }
+
+        for (p, slice) in member.slices.iter().enumerate() {
+            let expected_name = format!("m{}_p{p}.bc", member.member_idx);
+            if slice.file_name != expected_name {
+                return Err(format!(
+                    "member {} slice {p} file_name {:?} does not match expected {expected_name:?}",
+                    member.member_idx, slice.file_name
+                ));
+            }
+            if !is_valid_blake3_hex(&slice.digest) {
+                return Err(format!(
+                    "member {} slice {p} has invalid digest {:?}",
+                    member.member_idx, slice.digest
+                ));
+            }
+            if slice.raw_size == 0 || slice.raw_size > RLIB_SPLIT_MAX_SLICE_BYTES {
+                return Err(format!(
+                    "member {} slice {p} raw_size ({}) out of range 1..={RLIB_SPLIT_MAX_SLICE_BYTES}",
+                    member.member_idx, slice.raw_size
+                ));
+            }
+            total_manifest_bytes = total_manifest_bytes
+                .checked_add(slice.raw_size)
+                .ok_or_else(|| "rlib split manifest total_manifest_bytes overflow".to_string())?;
+            if total_manifest_bytes > RLIB_SPLIT_MAX_MANIFEST_BYTES {
+                return Err(format!(
+                    "rlib split manifest total_manifest_bytes ({total_manifest_bytes}) exceeds max ({RLIB_SPLIT_MAX_MANIFEST_BYTES})"
+                ));
+            }
+
+            if let Some(&prev_size) = seen_slices.get(slice.digest.as_str()) {
+                if prev_size != slice.raw_size {
+                    return Err(format!(
+                        "conflicting raw_size for duplicate slice digest {}: {prev_size} vs {}",
+                        slice.digest, slice.raw_size
+                    ));
+                }
+            } else {
+                seen_slices.insert(slice.digest.as_str(), slice.raw_size);
+                unique_slice_bytes = unique_slice_bytes
+                    .checked_add(slice.raw_size)
+                    .ok_or_else(|| "rlib split manifest unique_slice_bytes overflow".to_string())?;
+                unique_slices.push(ValidatedRlibSplitSlice {
+                    digest: slice.digest.clone(),
+                    raw_size: slice.raw_size,
+                });
+            }
+        }
+    }
+
+    Ok(ValidatedRlibSplitManifest {
+        unique_slices,
+        unique_slice_bytes,
+        total_manifest_bytes,
+    })
 }
 
 #[cfg(test)]
@@ -1148,5 +1328,246 @@ mod tests {
             }]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn rlib_split_cache_key_and_manifest_validation() {
+        use crate::proto::{RlibSplitManifestProto, RlibSplitMemberSpec, RlibSplitSliceSpec};
+
+        let rlib_d = digest('a');
+        let k_base = compute_rlib_split_cache_key(
+            "acme",
+            &rlib_d,
+            true,
+            22,
+            true,
+            RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+        )
+        .unwrap();
+        assert!(is_valid_blake3_hex(&k_base));
+        assert_eq!(
+            k_base,
+            compute_rlib_split_cache_key(
+                "acme",
+                &rlib_d,
+                true,
+                22,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+            )
+            .unwrap()
+        );
+
+        // Sensitive to every key parameter.
+        assert_ne!(
+            k_base,
+            compute_rlib_split_cache_key("globex", &rlib_d, true, 22, true, 1).unwrap()
+        );
+        assert_ne!(
+            k_base,
+            compute_rlib_split_cache_key("acme", &digest('b'), true, 22, true, 1).unwrap()
+        );
+        assert_ne!(
+            k_base,
+            compute_rlib_split_cache_key("acme", &rlib_d, false, 22, true, 1).unwrap()
+        );
+        assert_ne!(
+            k_base,
+            compute_rlib_split_cache_key("acme", &rlib_d, true, 23, true, 1).unwrap()
+        );
+        assert_ne!(
+            k_base,
+            compute_rlib_split_cache_key("acme", &rlib_d, true, 22, false, 1).unwrap()
+        );
+
+        // Rejects invalid namespace, digest, llvm_major, schema version.
+        assert!(compute_rlib_split_cache_key("", &rlib_d, true, 22, true, 1).is_err());
+        assert!(compute_rlib_split_cache_key("public", &rlib_d, true, 22, true, 1).is_err());
+        assert!(compute_rlib_split_cache_key("acme", "bad-digest", true, 22, true, 1).is_err());
+        assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 21, true, 1).is_err());
+        assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 1001, true, 1).is_err());
+        assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 2).is_err());
+
+        let slice_digest = |member_idx: u32, p: usize| -> String {
+            blake3::hash(format!("slice-{member_idx}-{p}").as_bytes())
+                .to_hex()
+                .to_string()
+        };
+        let make_member =
+            |member_idx: u32, orig_bitcode_size: u64, ways: usize, slice_size: u64| {
+                RlibSplitMemberSpec {
+                    member_idx,
+                    orig_bitcode_size,
+                    slices: (0..ways)
+                        .map(|p| RlibSplitSliceSpec {
+                            file_name: format!("m{member_idx}_p{p}.bc"),
+                            digest: slice_digest(member_idx, p),
+                            raw_size: slice_size,
+                        })
+                        .collect(),
+                }
+            };
+
+        // Valid 8-way (128 MiB) + 16-way (384 MiB) manifest with shared duplicate slice digest.
+        let mut m_valid = RlibSplitManifestProto {
+            members: vec![
+                make_member(2, RLIB_SPLIT_MIN_MEMBER_BYTES, RLIB_SPLIT_WAYS_DEFAULT, 16_000_000),
+                make_member(7, RLIB_SPLIT_MEGA_MEMBER_BYTES, RLIB_SPLIT_WAYS_MEGA, 24_000_000),
+            ],
+        };
+        // Share slice (2, 0) into (7, 0) with identical raw_size (16_000_000).
+        m_valid.members[1].slices[0].digest = m_valid.members[0].slices[0].digest.clone();
+        m_valid.members[1].slices[0].raw_size = 16_000_000;
+        let validated = validate_rlib_split_manifest(&m_valid).unwrap();
+        assert_eq!(validated.unique_slices.len(), 8 + 16 - 1);
+        let expected_total = 8 * 16_000_000 + 16_000_000 + 15 * 24_000_000;
+        assert_eq!(validated.total_manifest_bytes, expected_total);
+        assert_eq!(validated.unique_slice_bytes, expected_total - 16_000_000);
+
+        // Rejects empty members.
+        assert!(validate_rlib_split_manifest(&RlibSplitManifestProto { members: vec![] }).is_err());
+
+        // Rejects duplicate member_idx.
+        assert!(
+            validate_rlib_split_manifest(&RlibSplitManifestProto {
+                members: vec![
+                    make_member(1, RLIB_SPLIT_MIN_MEMBER_BYTES, 8, 1024),
+                    make_member(1, RLIB_SPLIT_MIN_MEMBER_BYTES, 8, 1024),
+                ],
+            })
+            .is_err()
+        );
+
+        // Rejects orig_bitcode_size < 128 MiB.
+        assert!(
+            validate_rlib_split_manifest(&RlibSplitManifestProto {
+                members: vec![make_member(0, RLIB_SPLIT_MIN_MEMBER_BYTES - 1, 8, 1024)],
+            })
+            .is_err()
+        );
+
+        // Rejects wrong slice count for size (8 for >= 384 MiB, 16 for < 384 MiB).
+        assert!(
+            validate_rlib_split_manifest(&RlibSplitManifestProto {
+                members: vec![make_member(0, 400 * 1024 * 1024, 8, 1024)],
+            })
+            .is_err()
+        );
+        assert!(
+            validate_rlib_split_manifest(&RlibSplitManifestProto {
+                members: vec![make_member(0, 200 * 1024 * 1024, 16, 1024)],
+            })
+            .is_err()
+        );
+
+        // Rejects wrong slice filename.
+        let mut bad_name = RlibSplitManifestProto {
+            members: vec![make_member(0, RLIB_SPLIT_MIN_MEMBER_BYTES, 8, 1024)],
+        };
+        bad_name.members[0].slices[0].file_name = "m0_p1.bc".to_string();
+        assert!(validate_rlib_split_manifest(&bad_name).is_err());
+        bad_name.members[0].slices[0].file_name = "bad.bc".to_string();
+        assert!(validate_rlib_split_manifest(&bad_name).is_err());
+
+        // Rejects invalid slice digest.
+        let mut bad_slice_digest = RlibSplitManifestProto {
+            members: vec![make_member(0, RLIB_SPLIT_MIN_MEMBER_BYTES, 8, 1024)],
+        };
+        bad_slice_digest.members[0].slices[3].digest = "A".repeat(64);
+        assert!(validate_rlib_split_manifest(&bad_slice_digest).is_err());
+
+        // Rejects raw_size == 0 and raw_size > 1 GiB.
+        let mut zero_size = RlibSplitManifestProto {
+            members: vec![make_member(0, RLIB_SPLIT_MIN_MEMBER_BYTES, 8, 1024)],
+        };
+        zero_size.members[0].slices[2].raw_size = 0;
+        assert!(validate_rlib_split_manifest(&zero_size).is_err());
+
+        let mut huge_slice = RlibSplitManifestProto {
+            members: vec![make_member(0, RLIB_SPLIT_MIN_MEMBER_BYTES, 8, 1024)],
+        };
+        huge_slice.members[0].slices[2].raw_size = RLIB_SPLIT_MAX_SLICE_BYTES + 1;
+        assert!(validate_rlib_split_manifest(&huge_slice).is_err());
+
+        // Rejects conflicting raw_size for duplicate slice_digest.
+        let mut conflicting_dup = RlibSplitManifestProto {
+            members: vec![make_member(0, RLIB_SPLIT_MIN_MEMBER_BYTES, 8, 1024)],
+        };
+        conflicting_dup.members[0].slices[1].digest =
+            conflicting_dup.members[0].slices[0].digest.clone();
+        conflicting_dup.members[0].slices[1].raw_size = 2048;
+        assert!(validate_rlib_split_manifest(&conflicting_dup).is_err());
+
+        // Rejects total slices > 256 (33 * 8 = 264 > 256; 32 * 8 = 256 passes).
+        let ok_256 = RlibSplitManifestProto {
+            members: (0..32u32)
+                .map(|idx| make_member(idx, RLIB_SPLIT_MIN_MEMBER_BYTES, 8, 1024))
+                .collect(),
+        };
+        assert_eq!(validate_rlib_split_manifest(&ok_256).unwrap().unique_slices.len(), 256);
+
+        let too_many_slices = RlibSplitManifestProto {
+            members: (0..33u32)
+                .map(|idx| make_member(idx, RLIB_SPLIT_MIN_MEMBER_BYTES, 8, 1024))
+                .collect(),
+        };
+        assert!(validate_rlib_split_manifest(&too_many_slices).is_err());
+
+        // Rejects total manifest bytes > 16 GiB (e.g. 17 slices of 1 GiB across 2 members = 17 GiB).
+        let m_16gib = RlibSplitManifestProto {
+            members: vec![make_member(0, RLIB_SPLIT_MEGA_MEMBER_BYTES, 16, RLIB_SPLIT_MAX_SLICE_BYTES)],
+        };
+        assert_eq!(
+            validate_rlib_split_manifest(&m_16gib).unwrap().total_manifest_bytes,
+            RLIB_SPLIT_MAX_MANIFEST_BYTES
+        );
+        let m_over_16gib = RlibSplitManifestProto {
+            members: vec![
+                make_member(0, RLIB_SPLIT_MEGA_MEMBER_BYTES, 16, RLIB_SPLIT_MAX_SLICE_BYTES),
+                make_member(1, RLIB_SPLIT_MIN_MEMBER_BYTES, 8, 1),
+            ],
+        };
+        assert!(validate_rlib_split_manifest(&m_over_16gib).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rlib_split_worker_constant_parity() {
+        assert_eq!(
+            RLIB_SPLIT_MIN_MEMBER_BYTES,
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_THRESHOLD_BYTES
+        );
+        assert_eq!(
+            RLIB_SPLIT_MEGA_MEMBER_BYTES,
+            crate::worker::rlib_unpack::MEGA_BITCODE_SPLIT_THRESHOLD_BYTES
+        );
+        assert_eq!(
+            RLIB_SPLIT_WAYS_DEFAULT,
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS
+        );
+        assert_eq!(
+            RLIB_SPLIT_WAYS_MEGA,
+            crate::worker::rlib_unpack::MEGA_BITCODE_SPLIT_WAYS
+        );
+        for sz in [
+            RLIB_SPLIT_MIN_MEMBER_BYTES,
+            RLIB_SPLIT_MEGA_MEMBER_BYTES - 1,
+            RLIB_SPLIT_MEGA_MEMBER_BYTES,
+            RLIB_SPLIT_MEGA_MEMBER_BYTES + 1,
+        ] {
+            assert_eq!(
+                rlib_split_expected_ways(sz),
+                crate::worker::rlib_unpack::giant_bitcode_split_ways(sz)
+            );
+        }
+        assert_eq!(
+            RLIB_SPLIT_MAX_SLICE_BYTES,
+            crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+        );
+        assert_eq!(
+            RLIB_SPLIT_MAX_MANIFEST_BYTES,
+            crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES
+        );
+        assert_eq!(MIN_DTLTO_LLVM_MAJOR, crate::worker::clang::MIN_DTLTO_CLANG_MAJOR);
     }
 }

@@ -9546,6 +9546,12 @@ async fn run_execute_dispatch_body(
                                                     verified_size,
                                                     &worker_id,
                                                 );
+                                                state.record_rlib_split_publish_grant(
+                                                    &job_id,
+                                                    &out.digest,
+                                                    worker_owner_token.as_deref(),
+                                                    &caller_namespace,
+                                                );
                                             }
                                         }
                                     }
