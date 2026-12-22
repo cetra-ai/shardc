@@ -33,6 +33,8 @@ pub const MEGA_BITCODE_SPLIT_THRESHOLD_BYTES: u64 = 384 * 1024 * 1024; // 384 Mi
 pub const MEGA_BITCODE_SPLIT_WAYS: usize = 16;
 const GIANT_BITCODE_SPLIT_TIMEOUT_SECS: u64 = 240;
 const MAX_CONCURRENT_GIANT_SPLITS: usize = 4;
+const MAX_PARALLEL_STAGE_RLIB_WORKERS: usize = 8;
+const SINGLEFLIGHT_WAIT_POLL_MS: u64 = 50;
 pub const INTERNAL_UNIQUIFY_BC_SUBCOMMAND: &str = "__internal-uniquify-bc";
 
 /// Selects the `llvm-split` partition count for an eligible giant bitcode member:
@@ -1309,8 +1311,39 @@ impl Drop for OptPermitGuard {
 }
 
 #[derive(Debug)]
+struct InFlightUnpackSlot {
+    done: Mutex<bool>,
+    cvar: std::sync::Condvar,
+}
+
+struct InFlightLeaderGuard<'a> {
+    cache: &'a RlibUnpackCache,
+    key: RlibUnpackCacheKey,
+    slot: Arc<InFlightUnpackSlot>,
+}
+
+impl Drop for InFlightLeaderGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut map = self
+                .cache
+                .in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if map.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
+                map.remove(&self.key);
+            }
+        }
+        let mut done = self.slot.done.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.slot.cvar.notify_all();
+    }
+}
+
+#[derive(Debug)]
 pub struct RlibUnpackCache {
     inner: Mutex<RlibUnpackCacheIndex>,
+    in_flight: Mutex<HashMap<RlibUnpackCacheKey, Arc<InFlightUnpackSlot>>>,
     root_dir: PathBuf, // <cas_dir>/rlib_unpack
     tmp_dir: PathBuf,  // <cas_dir>/rlib_unpack_tmp
     max_bytes: u64,
@@ -2253,6 +2286,7 @@ impl RlibUnpackCache {
             .clamp(4, 16);
         Ok(Arc::new(Self {
             inner: Mutex::new(index),
+            in_flight: Mutex::new(HashMap::new()),
             root_dir,
             tmp_dir,
             max_bytes,
@@ -2653,6 +2687,49 @@ impl RlibUnpackCache {
         Ok(result)
     }
 
+    fn acquire_in_flight_or_wait(
+        &self,
+        key: &RlibUnpackCacheKey,
+        cancel: &AtomicBool,
+    ) -> Result<Option<InFlightLeaderGuard<'_>>, UnpackRlibsError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(UnpackRlibsError::Fallback(
+                "DTLTO input staging cancelled".to_string(),
+            ));
+        }
+        let wait_slot = {
+            let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(key) {
+                Arc::clone(existing)
+            } else {
+                let slot = Arc::new(InFlightUnpackSlot {
+                    done: Mutex::new(false),
+                    cvar: std::sync::Condvar::new(),
+                });
+                map.insert(key.clone(), Arc::clone(&slot));
+                return Ok(Some(InFlightLeaderGuard {
+                    cache: self,
+                    key: key.clone(),
+                    slot,
+                }));
+            }
+        };
+        let mut done = wait_slot.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            if cancel.load(Ordering::Acquire) {
+                return Err(UnpackRlibsError::Fallback(
+                    "DTLTO input staging cancelled".to_string(),
+                ));
+            }
+            let (guard, _) = wait_slot
+                .cvar
+                .wait_timeout(done, Duration::from_millis(SINGLEFLIGHT_WAIT_POLL_MS))
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+        }
+        Ok(None)
+    }
+
     /// Returns a pinned cache entry for `key`, unpacking `rlib_host_path` on miss using
     /// `WorkerTreeCache`'s race-free locking protocol (holding `self.inner` across re-check,
     /// orphan trash move, `0o700 -> rename -> 0o555`, index insertion with `pin_count: 1`,
@@ -2709,11 +2786,27 @@ impl RlibUnpackCache {
             ));
         }
 
-        if let Some((dir, manifest, pin)) = self.get_and_pin(key)? {
-            return Ok((dir, manifest, pin, true));
-        }
-
         let final_dir = self.entry_dir_path(key)?;
+        let _leader_guard = loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(UnpackRlibsError::Fallback(
+                    "DTLTO input staging cancelled".to_string(),
+                ));
+            }
+            if let Some((dir, manifest, pin)) = self.get_and_pin(key)? {
+                return Ok((dir, manifest, pin, true));
+            }
+            match self.acquire_in_flight_or_wait(key, cancel)? {
+                Some(guard) => {
+                    if let Some((dir, manifest, pin)) = self.get_and_pin(key)? {
+                        return Ok((dir, manifest, pin, true));
+                    }
+                    break guard;
+                }
+                None => continue,
+            }
+        };
+
         let (mut file, meta) = open_nonblocking_regular_file(rlib_host_path)?;
         let total_len = meta.len();
 
@@ -3075,6 +3168,7 @@ impl RlibUnpackCache {
             trash_dirs.append(&mut evicted_trash);
         }
 
+        drop(_leader_guard);
         Self::cleanup_trash_dirs(trash_dirs);
         Ok((
             final_dir,
@@ -3443,6 +3537,133 @@ pub fn stage_dtlto_inputs_with_cache(
     let mut cache_misses: usize = 0;
     let mut pure_native_hits: usize = 0;
 
+    let split_llvm_major = split_tools.map_or(0, |t| t.llvm_major);
+    let split_uniquified =
+        split_tools.is_some_and(|t| t.llvm_major > 0 && t.libllvm_path.is_some());
+
+    // Phase 1: pre-scan lld_args up to the first flag/resolution/digest error, deduplicate
+    // read-only .rlib inputs by cache key, and unpack/split in parallel in LPT order.
+    let mut scan_flags = LldLinkFlagState::default();
+    let mut sink = Vec::new();
+    let mut resolved_by_arg_idx: HashMap<usize, (PathBuf, RlibUnpackCacheKey)> = HashMap::new();
+    let mut unique_rlibs: Vec<(usize, PathBuf, RlibUnpackCacheKey, u64)> = Vec::new();
+    let mut seen_keys: HashSet<RlibUnpackCacheKey> = HashSet::new();
+    let mut scan_i = 0;
+    while scan_i < lld_args.len() {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        match scan_flags.try_consume(lld_args, &mut scan_i, &mut sink) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(_) => break,
+        }
+        let arg_idx = scan_i;
+        let arg = &lld_args[arg_idx];
+        scan_i += 1;
+
+        let arg_path = Path::new(arg);
+        let file_name = arg_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if file_name.ends_with(".rlib") && !is_excluded_builtins_rlib(arg_path) {
+            match resolve_sandbox_arg_to_host_file(arg, sandbox_cwd, roots) {
+                Ok(ResolvedSandboxFile::ReadOnly {
+                    host_path,
+                    canonical_manifest_key,
+                }) => {
+                    let rlib_digest = match canonical_manifest_key
+                        .as_deref()
+                        .and_then(|k| input_rlib_digests.get(k))
+                    {
+                        Some(digest) => digest.clone(),
+                        None => match cache.resolve_immutable_rlib_digest(
+                            &host_path,
+                            canonical_manifest_key.is_none(),
+                            cancel,
+                        ) {
+                            Ok(digest) => digest,
+                            Err(_) => break,
+                        },
+                    };
+                    let key = RlibUnpackCacheKey {
+                        rlib_digest,
+                        extract_embedded_llvmbc,
+                        split_llvm_major,
+                        split_uniquified,
+                    };
+                    resolved_by_arg_idx.insert(arg_idx, (host_path.clone(), key.clone()));
+                    if seen_keys.insert(key.clone()) {
+                        let file_len = fs::metadata(&host_path).map_or(0, |m| m.len());
+                        unique_rlibs.push((arg_idx, host_path, key, file_len));
+                    }
+                }
+                Ok(ResolvedSandboxFile::Writable { .. }) => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    let mut prewarmed_by_key: HashMap<RlibUnpackCacheKey, (PathBuf, CachedRlibManifest, bool)> =
+        HashMap::new();
+    let mut counted_first_touch: HashSet<RlibUnpackCacheKey> = HashSet::new();
+
+    if unique_rlibs.len() >= 2 {
+        unique_rlibs.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(MAX_PARALLEL_STAGE_RLIB_WORKERS)
+            .min(unique_rlibs.len())
+            .max(1);
+        let local_stop = AtomicBool::new(false);
+        let next_idx = AtomicUsize::new(0);
+        let prewarmed_out: Mutex<HashMap<RlibUnpackCacheKey, (PathBuf, CachedRlibManifest, bool)>> =
+            Mutex::new(HashMap::with_capacity(unique_rlibs.len()));
+        let pins_out: Mutex<Vec<RlibUnpackPinGuard>> =
+            Mutex::new(Vec::with_capacity(unique_rlibs.len()));
+
+        std::thread::scope(|s| {
+            for _ in 0..worker_count {
+                let unique_rlibs = &unique_rlibs;
+                let local_stop = &local_stop;
+                let next_idx = &next_idx;
+                let prewarmed_out = &prewarmed_out;
+                let pins_out = &pins_out;
+                s.spawn(move || {
+                    while !local_stop.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some((_, host_path, key, _)) = unique_rlibs.get(idx) else {
+                            break;
+                        };
+                        match cache.get_or_unpack_and_pin_with_split(
+                            host_path,
+                            key,
+                            max_staged_bytes,
+                            split_tools,
+                            cancel,
+                        ) {
+                            Ok((entry_dir, manifest, pin, cache_hit)) => {
+                                prewarmed_out
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(key.clone(), (entry_dir, manifest, cache_hit));
+                                pins_out.lock().unwrap_or_else(|e| e.into_inner()).push(pin);
+                            }
+                            Err(_) => {
+                                local_stop.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        pins.extend(pins_out.into_inner().unwrap_or_else(|e| e.into_inner()));
+        prewarmed_by_key = prewarmed_out
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
     let mut i = 0;
     while i < lld_args.len() {
         if cancel.load(Ordering::Acquire) {
@@ -3466,112 +3687,162 @@ pub fn stage_dtlto_inputs_with_cache(
         }
 
         if file_name.ends_with(".rlib") {
-            match resolve_sandbox_arg_to_host_file(arg, sandbox_cwd, roots)? {
-                ResolvedSandboxFile::ReadOnly {
-                    host_path,
-                    canonical_manifest_key,
-                } => {
-                    let rlib_digest = match canonical_manifest_key
-                        .as_deref()
-                        .and_then(|k| input_rlib_digests.get(k))
-                    {
-                        Some(digest) => digest.clone(),
-                        None => cache.resolve_immutable_rlib_digest(
-                            &host_path,
-                            canonical_manifest_key.is_none(),
-                            cancel,
-                        )?,
-                    };
-                    let key = RlibUnpackCacheKey {
-                        rlib_digest,
-                        extract_embedded_llvmbc,
-                        split_llvm_major: split_tools.map_or(0, |t| t.llvm_major),
-                        split_uniquified: split_tools
-                            .is_some_and(|t| t.llvm_major > 0 && t.libllvm_path.is_some()),
-                    };
-                    let (entry_dir, manifest, pin, cache_hit) = cache
-                        .get_or_unpack_and_pin_with_split(
-                            &host_path,
-                            &key,
-                            max_staged_bytes,
-                            split_tools,
-                            cancel,
-                        )?;
-                    pins.push(pin);
-                    if cache_hit {
-                        cache_hits += 1;
-                    } else {
-                        cache_misses += 1;
+            enum StagedRlibEntry<'a> {
+                Borrowed(&'a Path, &'a CachedRlibManifest),
+                Owned(PathBuf, CachedRlibManifest),
+            }
+            impl<'a> StagedRlibEntry<'a> {
+                fn as_parts(&self) -> (&Path, &CachedRlibManifest) {
+                    match self {
+                        Self::Borrowed(dir, m) => (dir, m),
+                        Self::Owned(dir, m) => (dir.as_path(), m),
                     }
-
-                    if manifest.pure_native {
-                        if cache_hit {
-                            pure_native_hits += 1;
-                        }
-                        rewritten_args.push(arg.clone());
-                        i += 1;
-                        continue;
-                    }
-
-                    stage_cached_rlib_manifest_members(
-                        &entry_dir,
-                        &manifest,
-                        &host_path,
-                        flags.in_start_lib,
-                        flags.whole_archive,
-                        dtlto_host_dir,
-                        canonical_base,
-                        max_staged_bytes,
-                        &mut staged_dir_created,
-                        &mut native_dir_created,
-                        &mut staged_total_bytes,
-                        &mut staged_bitcode_count,
-                        &mut staged_native_count,
-                        &mut bitcode_digest_counts,
-                        &mut staged_bc_digests,
-                        &mut next_archive_idx,
-                        &mut rewritten_args,
-                        cancel,
-                    )?;
-                    i += 1;
-                    continue;
-                }
-                ResolvedSandboxFile::Writable { root_dir, rel_path } => {
-                    let file = crate::worker::safe_fs::open_confined_regular_file(
-                        &root_dir,
-                        &rel_path,
-                    )
-                    .map_err(|e| {
-                        UnpackRlibsError::Fallback(format!(
-                            "failed safely opening writable .rlib {}: {e}",
-                            root_dir.join(&rel_path).display()
-                        ))
-                    })?;
-                    unpack_single_rlib_direct(
-                        file,
-                        arg,
-                        &root_dir.join(&rel_path),
-                        flags.in_start_lib,
-                        flags.whole_archive,
-                        extract_embedded_llvmbc,
-                        dtlto_host_dir,
-                        canonical_base,
-                        max_staged_bytes,
-                        &mut staged_dir_created,
-                        &mut native_dir_created,
-                        &mut staged_total_bytes,
-                        &mut staged_bitcode_count,
-                        &mut staged_native_count,
-                        &mut bitcode_digest_counts,
-                        Some(&mut staged_bc_digests),
-                        &mut next_archive_idx,
-                        &mut rewritten_args,
-                        Some(cancel),
-                    )?;
-                    i += 1;
-                    continue;
                 }
             }
+
+            let (host_path, entry, effective_hit) =
+                if let Some((host_path, key)) = resolved_by_arg_idx.remove(&i) {
+                    if let Some((entry_dir, manifest, was_hit)) = prewarmed_by_key.get(&key) {
+                        let effective_hit = if counted_first_touch.insert(key) {
+                            *was_hit
+                        } else {
+                            true
+                        };
+                        (
+                            host_path,
+                            StagedRlibEntry::Borrowed(entry_dir.as_path(), manifest),
+                            effective_hit,
+                        )
+                    } else {
+                        let (entry_dir, manifest, pin, cache_hit) = cache
+                            .get_or_unpack_and_pin_with_split(
+                                &host_path,
+                                &key,
+                                max_staged_bytes,
+                                split_tools,
+                                cancel,
+                            )?;
+                        pins.push(pin);
+                        (
+                            host_path,
+                            StagedRlibEntry::Owned(entry_dir, manifest),
+                            cache_hit,
+                        )
+                    }
+                } else {
+                    match resolve_sandbox_arg_to_host_file(arg, sandbox_cwd, roots)? {
+                        ResolvedSandboxFile::ReadOnly {
+                            host_path,
+                            canonical_manifest_key,
+                        } => {
+                            let rlib_digest = match canonical_manifest_key
+                                .as_deref()
+                                .and_then(|k| input_rlib_digests.get(k))
+                            {
+                                Some(digest) => digest.clone(),
+                                None => cache.resolve_immutable_rlib_digest(
+                                    &host_path,
+                                    canonical_manifest_key.is_none(),
+                                    cancel,
+                                )?,
+                            };
+                            let key = RlibUnpackCacheKey {
+                                rlib_digest,
+                                extract_embedded_llvmbc,
+                                split_llvm_major,
+                                split_uniquified,
+                            };
+                            let (entry_dir, manifest, pin, cache_hit) = cache
+                                .get_or_unpack_and_pin_with_split(
+                                    &host_path,
+                                    &key,
+                                    max_staged_bytes,
+                                    split_tools,
+                                    cancel,
+                                )?;
+                            pins.push(pin);
+                            (
+                                host_path,
+                                StagedRlibEntry::Owned(entry_dir, manifest),
+                                cache_hit,
+                            )
+                        }
+                        ResolvedSandboxFile::Writable { root_dir, rel_path } => {
+                            let file = crate::worker::safe_fs::open_confined_regular_file(
+                                &root_dir,
+                                &rel_path,
+                            )
+                            .map_err(|e| {
+                                UnpackRlibsError::Fallback(format!(
+                                    "failed safely opening writable .rlib {}: {e}",
+                                    root_dir.join(&rel_path).display()
+                                ))
+                            })?;
+                            unpack_single_rlib_direct(
+                                file,
+                                arg,
+                                &root_dir.join(&rel_path),
+                                flags.in_start_lib,
+                                flags.whole_archive,
+                                extract_embedded_llvmbc,
+                                dtlto_host_dir,
+                                canonical_base,
+                                max_staged_bytes,
+                                &mut staged_dir_created,
+                                &mut native_dir_created,
+                                &mut staged_total_bytes,
+                                &mut staged_bitcode_count,
+                                &mut staged_native_count,
+                                &mut bitcode_digest_counts,
+                                Some(&mut staged_bc_digests),
+                                &mut next_archive_idx,
+                                &mut rewritten_args,
+                                Some(cancel),
+                            )?;
+                            i += 1;
+                            continue;
+                        }
+                    }
+                };
+
+            if effective_hit {
+                cache_hits += 1;
+            } else {
+                cache_misses += 1;
+            }
+
+            let (entry_dir, manifest) = entry.as_parts();
+            if manifest.pure_native {
+                if effective_hit {
+                    pure_native_hits += 1;
+                }
+                rewritten_args.push(arg.clone());
+                i += 1;
+                continue;
+            }
+
+            stage_cached_rlib_manifest_members(
+                entry_dir,
+                manifest,
+                &host_path,
+                flags.in_start_lib,
+                flags.whole_archive,
+                dtlto_host_dir,
+                canonical_base,
+                max_staged_bytes,
+                &mut staged_dir_created,
+                &mut native_dir_created,
+                &mut staged_total_bytes,
+                &mut staged_bitcode_count,
+                &mut staged_native_count,
+                &mut bitcode_digest_counts,
+                &mut staged_bc_digests,
+                &mut next_archive_idx,
+                &mut rewritten_args,
+                cancel,
+            )?;
+            i += 1;
+            continue;
         }
 
         if file_name.ends_with(".o") {
@@ -5617,5 +5888,478 @@ cat "$in" > "$out"
             CachedRlibMember::Bitcode { file_name, .. } if file_name == "m0.bc"
         ));
         drop(b_pin);
+    }
+
+    #[test]
+    fn rlib_unpack_singleflight_deduplicates_concurrent_miss_and_wakes_waiters() {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::sync::Barrier;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cas_dir = tmp.path().join("cas");
+        let cache = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+        let tools_dir = tmp.path().join("tools");
+        fs::create_dir_all(&tools_dir).unwrap();
+        let split_log = tmp.path().join("split_invocations.log");
+
+        let write_exec_script = |path: &Path, body: &str| {
+            let parent = path.parent().unwrap();
+            let tmp_path = parent.join(format!(
+                ".tmp.{}.{}",
+                path.file_name().unwrap().to_string_lossy(),
+                Uuid::new_v4()
+            ));
+            {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)
+                    .unwrap();
+                f.write_all(body.as_bytes()).unwrap();
+                f.flush().unwrap();
+            }
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::rename(&tmp_path, path).unwrap();
+        };
+
+        let fake_split = tools_dir.join("llvm-split-23");
+        write_exec_script(
+            &fake_split,
+            &format!(
+                r#"#!/bin/sh
+echo split >> "{}"
+sleep 0.15
+j=0
+prefix=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -j=*) j="${{1#-j=}}" ;;
+    -o) shift; prefix="$1" ;;
+  esac
+  shift
+done
+i=0
+while [ "$i" -lt "$j" ]; do
+  printf 'BC\300\336sf-part-%s' "$i" > "${{prefix}}${{i}}"
+  i=$((i + 1))
+done
+"#,
+                split_log.display()
+            ),
+        );
+
+        let fake_opt = tools_dir.join("opt-23");
+        write_exec_script(
+            &fake_opt,
+            r#"#!/bin/sh
+out=""
+in=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --thinlto-bc|-passes=*) ;;
+    -o) shift; out="$1" ;;
+    *) in="$1" ;;
+  esac
+  shift
+done
+cat "$in" > "$out"
+"#,
+        );
+
+        let bc = make_bitcode(b"singleflight-giant-bitcode-payload-over-16");
+        let mut rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut rlib, "giant.rcgu.o/", &bc);
+        let rlib_path = tmp.path().join("libsingleflight.rlib");
+        fs::write(&rlib_path, &rlib).unwrap();
+        let key = RlibUnpackCacheKey {
+            rlib_digest: blake3::hash(&rlib).to_hex().to_string(),
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 23,
+            split_uniquified: false,
+        };
+        let tools = Arc::new(crate::worker::clang::LlvmSplitTools {
+            llvm_major: 23,
+            llvm_split_bin: fake_split,
+            opt_bin: fake_opt,
+            libllvm_path: None,
+        });
+
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let cache_c = Arc::clone(&cache);
+            let path_c = rlib_path.clone();
+            let key_c = key.clone();
+            let tools_c = Arc::clone(&tools);
+            let barrier_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let c = AtomicBool::new(false);
+                barrier_c.wait();
+                let (dir, manifest, pin, hit) = cache_c
+                    .get_or_unpack_and_pin_inner(
+                        &path_c,
+                        &key_c,
+                        DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                        Some(&tools_c),
+                        16,
+                        &c,
+                    )
+                    .expect("singleflight concurrent call must succeed");
+                assert_eq!(manifest.members.len(), GIANT_BITCODE_SPLIT_WAYS);
+                let ino = fs::metadata(dir.join("m0_p0.bc")).unwrap().ino();
+                drop(pin);
+                (ino, hit)
+            }));
+        }
+        let results: Vec<(u64, bool)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(results.windows(2).all(|w| w[0].0 == w[1].0));
+        assert_eq!(results.iter().filter(|(_, hit)| !*hit).count(), 1);
+        assert_eq!(results.iter().filter(|(_, hit)| *hit).count(), 7);
+        assert_eq!(
+            fs::read_to_string(&split_log).unwrap().lines().count(),
+            1,
+            "single-flight must run unpack+split exactly once"
+        );
+        assert!(cache.in_flight.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rlib_unpack_singleflight_waiter_respects_cancel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas_dir = tmp.path().join("cas");
+        let cache = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+
+        let bc = make_bitcode(b"waiter-cancel-payload");
+        let mut rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut rlib, "cgu.rcgu.o/", &bc);
+        let rlib_path = tmp.path().join("libwait_cancel.rlib");
+        fs::write(&rlib_path, &rlib).unwrap();
+        let key = RlibUnpackCacheKey {
+            rlib_digest: blake3::hash(&rlib).to_hex().to_string(),
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 0,
+            split_uniquified: false,
+        };
+
+        let leader_cancel = AtomicBool::new(false);
+        let leader_guard = cache
+            .acquire_in_flight_or_wait(&key, &leader_cancel)
+            .unwrap()
+            .expect("leader must acquire in-flight slot");
+
+        let waiter_cancel = Arc::new(AtomicBool::new(false));
+        let waiter_cancel_c = Arc::clone(&waiter_cancel);
+        let cache_c = Arc::clone(&cache);
+        let path_c = rlib_path.clone();
+        let key_c = key.clone();
+        let handle = std::thread::spawn(move || {
+            cache_c.get_or_unpack_and_pin(
+                &path_c,
+                &key_c,
+                DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                &waiter_cancel_c,
+            )
+        });
+
+        std::thread::sleep(Duration::from_millis(20));
+        waiter_cancel.store(true, Ordering::Release);
+
+        let err = handle
+            .join()
+            .unwrap()
+            .expect_err("cancelled single-flight waiter must fail closed");
+        assert!(
+            matches!(&err, UnpackRlibsError::Fallback(msg) if msg.contains("cancelled")),
+            "unexpected error: {err}"
+        );
+
+        drop(leader_guard);
+        assert!(cache.in_flight.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rlib_unpack_singleflight_leader_failure_allows_waiter_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas_dir = tmp.path().join("cas");
+        let cache = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let bc = make_bitcode(b"retry-after-leader-fail");
+        let mut rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut rlib, "cgu.rcgu.o/", &bc);
+        let valid_path = tmp.path().join("libvalid_retry.rlib");
+        fs::write(&valid_path, &rlib).unwrap();
+        let key = RlibUnpackCacheKey {
+            rlib_digest: blake3::hash(&rlib).to_hex().to_string(),
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 0,
+            split_uniquified: false,
+        };
+
+        // 1. Failing leader removes its in_flight slot and does not poison the key.
+        let missing_path = tmp.path().join("missing.rlib");
+        let leader_err = cache
+            .get_or_unpack_and_pin(&missing_path, &key, DEFAULT_MAX_DTLTO_STAGED_BYTES, &cancel)
+            .expect_err("missing rlib must fail");
+        assert!(matches!(leader_err, UnpackRlibsError::Fallback(_)));
+        assert!(cache.in_flight.lock().unwrap().is_empty());
+
+        // 2. Blocked waiter wakes when leader drops without committing, acquires leadership, and succeeds.
+        let leader_guard = cache
+            .acquire_in_flight_or_wait(&key, &cancel)
+            .unwrap()
+            .expect("leader must acquire in-flight slot");
+        let cache_c = Arc::clone(&cache);
+        let path_c = valid_path.clone();
+        let key_c = key.clone();
+        let handle = std::thread::spawn(move || {
+            let waiter_cancel = AtomicBool::new(false);
+            cache_c.get_or_unpack_and_pin(
+                &path_c,
+                &key_c,
+                DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                &waiter_cancel,
+            )
+        });
+
+        std::thread::sleep(Duration::from_millis(30));
+        drop(leader_guard);
+
+        let (dir, manifest, pin, hit) = handle
+            .join()
+            .unwrap()
+            .expect("waiter must retry and succeed after leader fails");
+        assert!(!hit);
+        assert_eq!(manifest.members.len(), 1);
+        assert!(dir.join("m0.bc").is_file());
+        drop(pin);
+        assert!(cache.in_flight.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stage_dtlto_inputs_parallel_prewarm_matches_sequential_output_and_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas_dir = tmp.path().join("cas");
+        let cache = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+        let roots = make_test_roots(tmp.path());
+        let cancel = AtomicBool::new(false);
+
+        let bc_pos = make_bitcode(b"pos-main-cgu");
+        let bc_small = make_bitcode(b"small-rlib-cgu");
+        let bc_large_1 = make_bitcode(&vec![b'L'; 512]);
+        let bc_large_2 = make_bitcode(&vec![b'M'; 512]);
+        let elf_native = make_minimal_elf64_le_rel(b"native-obj");
+
+        let d_pos = blake3::hash(&bc_pos).to_hex().to_string();
+        let d_small = blake3::hash(&bc_small).to_hex().to_string();
+        let d_large_1 = blake3::hash(&bc_large_1).to_hex().to_string();
+        let d_large_2 = blake3::hash(&bc_large_2).to_hex().to_string();
+        let d_native = blake3::hash(&elf_native).to_hex().to_string();
+
+        fs::write(roots.job_dir.join("emit/main.rcgu.o"), &bc_pos).unwrap();
+
+        let mut small_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut small_rlib, "lib.rmeta/", b"rmeta");
+        push_ar_member(&mut small_rlib, "small.rcgu.o/", &bc_small);
+        push_ar_member(&mut small_rlib, "stub.o/", &elf_native);
+        fs::write(roots.job_dir.join("deps/libsmall-1111.rlib"), &small_rlib).unwrap();
+
+        let mut pure_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut pure_rlib, "pure.o/", &elf_native);
+        fs::write(roots.job_dir.join("deps/libpure_native-2222.rlib"), &pure_rlib).unwrap();
+
+        let mut large_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut large_rlib, "large0.rcgu.o/", &bc_large_1);
+        push_ar_member(&mut large_rlib, "large1.rcgu.o/", &bc_large_2);
+        fs::write(roots.job_dir.join("deps/liblarge-3333.rlib"), &large_rlib).unwrap();
+
+        let input_rlib_digests = HashMap::from([
+            (
+                format!("{CANONICAL_PREFIX}/deps/libsmall-1111.rlib"),
+                blake3::hash(&small_rlib).to_hex().to_string(),
+            ),
+            (
+                format!("{CANONICAL_PREFIX}/deps/libpure_native-2222.rlib"),
+                blake3::hash(&pure_rlib).to_hex().to_string(),
+            ),
+            (
+                format!("{CANONICAL_PREFIX}/deps/liblarge-3333.rlib"),
+                blake3::hash(&large_rlib).to_hex().to_string(),
+            ),
+        ]);
+
+        let args = vec![
+            format!("{CANONICAL_PREFIX}/emit/main.rcgu.o"),
+            format!("{CANONICAL_PREFIX}/deps/libsmall-1111.rlib"),
+            format!("{CANONICAL_PREFIX}/deps/libpure_native-2222.rlib"),
+            format!("{CANONICAL_PREFIX}/deps/liblarge-3333.rlib"),
+            format!("{CANONICAL_PREFIX}/deps/libsmall-1111.rlib"),
+        ];
+
+        // 1. Cold pass: 3 unique read-only .rlibs (including 1 pure-native) + 1 duplicate arg.
+        let cold_dir = tmp.path().join("dtlto_cold");
+        let cold_out = stage_dtlto_inputs_with_cache(
+            &args,
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &cold_dir,
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            false,
+            &roots,
+            &input_rlib_digests,
+            &cache,
+            &cancel,
+            None,
+        )
+        .expect("cold parallel staging must succeed");
+
+        assert_eq!(cold_out.cache_misses, 3);
+        assert_eq!(cold_out.cache_hits, 1);
+        assert_eq!(cold_out.pure_native_hits, 0);
+        assert_eq!(cold_out.pins.len(), 3);
+        assert_eq!(cold_out.outcome.staged_bitcode_count, 5);
+        assert_eq!(cold_out.outcome.staged_native_count, 2);
+
+        let expected_rewritten_args = vec![
+            format!("/__shardc__/dtlto/{d_pos}.bc"),
+            "--start-lib".to_string(),
+            format!("/__shardc__/dtlto/{d_small}.bc"),
+            format!("/__shardc__/dtlto/native/0_1_{d_native}.o"),
+            "--end-lib".to_string(),
+            format!("{CANONICAL_PREFIX}/deps/libpure_native-2222.rlib"),
+            "--start-lib".to_string(),
+            format!("/__shardc__/dtlto/{d_large_1}.bc"),
+            format!("/__shardc__/dtlto/{d_large_2}.bc"),
+            "--end-lib".to_string(),
+            "--start-lib".to_string(),
+            format!("/__shardc__/dtlto/{d_small}_1.bc"),
+            format!("/__shardc__/dtlto/native/2_1_{d_native}.o"),
+            "--end-lib".to_string(),
+        ];
+        assert_eq!(cold_out.outcome.rewritten_args, expected_rewritten_args);
+
+        let expected_bc_digests = HashMap::from([
+            (format!("{d_pos}.bc"), (d_pos.clone(), bc_pos.len() as u64)),
+            (
+                format!("{d_small}.bc"),
+                (d_small.clone(), bc_small.len() as u64),
+            ),
+            (
+                format!("{d_small}_1.bc"),
+                (d_small, bc_small.len() as u64),
+            ),
+            (
+                format!("{d_large_1}.bc"),
+                (d_large_1, bc_large_1.len() as u64),
+            ),
+            (
+                format!("{d_large_2}.bc"),
+                (d_large_2, bc_large_2.len() as u64),
+            ),
+        ]);
+        assert_eq!(cold_out.staged_bc_digests, expected_bc_digests);
+
+        // 2. Warm pass: all 4 .rlib occurrences hit cache, pure-native hits == 1.
+        let warm_dir = tmp.path().join("dtlto_warm");
+        let warm_out = stage_dtlto_inputs_with_cache(
+            &args,
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &warm_dir,
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            false,
+            &roots,
+            &input_rlib_digests,
+            &cache,
+            &cancel,
+            None,
+        )
+        .expect("warm parallel staging must succeed");
+
+        assert_eq!(warm_out.cache_misses, 0);
+        assert_eq!(warm_out.cache_hits, 4);
+        assert_eq!(warm_out.pure_native_hits, 1);
+        assert_eq!(warm_out.pins.len(), 3);
+        assert_eq!(warm_out.outcome.rewritten_args, expected_rewritten_args);
+        assert_eq!(warm_out.staged_bc_digests, expected_bc_digests);
+        assert_eq!(
+            warm_out.outcome.staged_total_bytes,
+            cold_out.outcome.staged_total_bytes
+        );
+    }
+
+    #[test]
+    fn stage_dtlto_inputs_parallel_prewarm_preserves_earliest_error_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas_dir = tmp.path().join("cas");
+        let cache = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+        let roots = make_test_roots(tmp.path());
+        let cancel = AtomicBool::new(false);
+
+        let bc_valid = make_bitcode(b"valid-rlib-cgu");
+        let mut valid_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut valid_rlib, "valid.rcgu.o/", &bc_valid);
+        fs::write(roots.job_dir.join("deps/libvalid.rlib"), &valid_rlib).unwrap();
+        fs::write(
+            roots.job_dir.join("deps/libcorrupt.rlib"),
+            b"not-a-valid-ar-archive",
+        )
+        .unwrap();
+
+        // Subcase 1: [invalid.o, valid.rlib, corrupt.rlib] runs Phase 1 parallel pre-warm over 2
+        // read-only .rlibs and still reports arg 0's error rather than corrupt.rlib's worker error.
+        let subcase1_args = vec![
+            format!("{CANONICAL_PREFIX}/deps/missing_invalid.o"),
+            format!("{CANONICAL_PREFIX}/deps/libvalid.rlib"),
+            format!("{CANONICAL_PREFIX}/deps/libcorrupt.rlib"),
+        ];
+        let err1 = stage_dtlto_inputs_with_cache(
+            &subcase1_args,
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &tmp.path().join("dtlto_err1"),
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            false,
+            &roots,
+            &HashMap::new(),
+            &cache,
+            &cancel,
+            None,
+        )
+        .expect_err("arg 0 invalid.o must fail");
+        assert!(
+            matches!(
+                &err1,
+                UnpackRlibsError::Fallback(msg)
+                    if msg.contains("missing_invalid.o") && !msg.contains("invalid ar archive magic")
+            ),
+            "expected earliest arg 0 error, got: {err1}"
+        );
+
+        // Subcase 2: [--pop-state, rlib1.rlib, rlib2.rlib] breaks pre-scan on flag error and
+        // returns arg 0's unbalanced --pop-state error.
+        let subcase2_args = vec![
+            "--pop-state".to_string(),
+            format!("{CANONICAL_PREFIX}/deps/libvalid.rlib"),
+            format!("{CANONICAL_PREFIX}/deps/libcorrupt.rlib"),
+        ];
+        let err2 = stage_dtlto_inputs_with_cache(
+            &subcase2_args,
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &tmp.path().join("dtlto_err2"),
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            false,
+            &roots,
+            &HashMap::new(),
+            &cache,
+            &cancel,
+            None,
+        )
+        .expect_err("arg 0 --pop-state must fail");
+        assert!(
+            matches!(&err2, UnpackRlibsError::Fallback(msg) if msg.contains("unbalanced --pop-state")),
+            "expected unbalanced --pop-state error, got: {err2}"
+        );
     }
 }
