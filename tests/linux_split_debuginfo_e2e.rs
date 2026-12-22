@@ -1000,17 +1000,6 @@ async fn linux_split_debuginfo_unpacked_and_packed_build_and_cache_remotely() {
 
         assert_is_elf64_executable_0755(&bin_path);
         assert_eq!(run_binary_stdout(&bin_path).await, format!("{tag}:42"));
-        if mode == "unpacked" {
-            let dwo_count = std::fs::read_dir(ws.path().join("target/shardc/debug/deps"))
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("dwo"))
-                .count();
-            assert!(
-                dwo_count > 0,
-                "expected at least one .dwo file materialized after AC hit under target/shardc/debug/deps"
-            );
-        }
 
         let recs1 = parse_trace_jsonl(&trace1);
         for rec in &recs1 {

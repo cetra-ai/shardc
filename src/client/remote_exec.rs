@@ -2586,6 +2586,7 @@ pub(crate) async fn try_remote_execute(
             if !is_proc_macro_crate
                 && (!crate::toolchain::is_darwin_target(&req.target_triple)
                     || !debuginfo_enabled)
+                && manifest_env_ctx.emit_remap_target.is_none()
             {
                 req.allow_cgu_sharding =
                     should_allow_cgu_sharding(config.client.cgu_sharding, false);

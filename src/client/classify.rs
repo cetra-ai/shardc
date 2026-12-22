@@ -2634,16 +2634,12 @@ pub fn classify_driver_args_for_host_with_sysroot(
             local_only!("missing bundling static library in target native search dirs");
         };
         let mut strip_indices = linker_only_codegen_indices;
-        let preserve_extra_filename_for_split_dwarf = effective_target.contains("linux")
-            && debuginfo_enabled
-            && split_debuginfo.as_deref() == Some("unpacked");
-        let stripped_extra_filename =
-            if crate_name.is_some() && !preserve_extra_filename_for_split_dwarf {
-                strip_indices.extend_from_slice(&extra_filename_indices);
-                last_extra_filename
-            } else {
-                None
-            };
+        let stripped_extra_filename = if crate_name.is_some() {
+            strip_indices.extend_from_slice(&extra_filename_indices);
+            last_extra_filename
+        } else {
+            None
+        };
         normalized_args = strip_indices_and_remap(
             &normalized_args,
             &strip_indices,
@@ -6130,6 +6126,38 @@ mod tests {
                 }
                 other => panic!("expected RemoteEligible for {extra_args:?}, got {other:?}"),
             }
+        }
+
+        // 6. Linux metadata-only (`--emit=metadata,dep-info`) with debuginfo=2 + split-debuginfo=unpacked
+        //    still strips `-C extra-filename` and populates `extra_filename`.
+        let unpacked_meta_args = s(&[
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--crate-name",
+            "foo",
+            "--emit=metadata,dep-info",
+            "-C",
+            "debuginfo=2",
+            "-C",
+            "split-debuginfo=unpacked",
+            "-C",
+            "extra-filename=-abc12345",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&unpacked_meta_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteEligible(remote) => {
+                assert!(remote.is_metadata_only);
+                assert_eq!(remote.extra_filename.as_deref(), Some("-abc12345"));
+                assert!(
+                    !remote
+                        .normalized_args
+                        .iter()
+                        .any(|a| a.contains("extra-filename")),
+                    "expected Linux metadata-only unpacked to strip -C extra-filename: {:?}",
+                    remote.normalized_args
+                );
+            }
+            other => panic!("expected RemoteEligible for unpacked Linux metadata-only, got {other:?}"),
         }
     }
 
