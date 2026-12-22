@@ -26,3 +26,7 @@ pub const MAX_PRESIGNED_RPC_ITEMS: usize = 256;
 pub const MIN_BINARY_DELTA_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 pub const MAX_INLINE_DELTA_BYTES: usize = 4 * 1024 * 1024; // 4 MiB (matches HTTP2_STREAM_WINDOW_BYTES)
 pub const MAX_DELTA_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+/// Maximum number of `OutputFile` entries accepted in a single `JobCompleted` / `ActionResult`.
+/// Sized to hold up to `MAX_DTLTO_JOBS_PER_LINK` (8,192) remote `.dwo` sidecars plus the linked
+/// binary and Producer-A `.dwo` / metadata outputs.
+pub const MAX_JOB_COMPLETED_OUTPUTS: usize = 16_384;

@@ -609,9 +609,23 @@ fn verify_and_pin_outputs_or_live(
     is_linked_binary: bool,
     authorized_dwos: Option<&HashMap<String, u64>>,
 ) -> Result<VerifiedOutputs, CasError> {
+    if outputs.len() > crate::proto::MAX_JOB_COMPLETED_OUTPUTS {
+        return Err(CasError::NotFound(format!(
+            "output count {} exceeds max {}",
+            outputs.len(),
+            crate::proto::MAX_JOB_COMPLETED_OUTPUTS
+        )));
+    }
     let mut pins = Vec::with_capacity(outputs.len());
     let mut committed_outputs = Vec::with_capacity(outputs.len());
+    let mut seen_rel_paths: HashSet<&str> = HashSet::with_capacity(outputs.len());
     for output in outputs {
+        if !seen_rel_paths.insert(output.rel_path.as_str()) {
+            return Err(CasError::NotFound(format!(
+                "duplicate output rel_path: {}",
+                output.rel_path
+            )));
+        }
         if crate::stub::is_dwo_output(&output.rel_path)
             && let Some(allowlist) = authorized_dwos
             && let Some(&expected_size) = allowlist.get(&output.digest)
@@ -7442,10 +7456,11 @@ async fn run_bitcode_sharded_attempt(
                         .await
                         .unwrap_or_default();
 
-                        let skip_digests: HashSet<String> = out_inline_blobs
+                        let mut skip_digests: HashSet<String> = out_inline_blobs
                             .iter()
                             .map(|b| b.digest.clone())
                             .collect();
+                        skip_digests.extend(dwo_output_lease.authorized_dwos.keys().cloned());
                         let direct_blob_hints = state.mint_direct_blob_hints(
                             &shard0_worker_id,
                             shard0_session_id,
@@ -9781,6 +9796,7 @@ async fn run_execute_dispatch_body(
                                 .await
                                 .unwrap_or_default();
                                 skip_digests.extend(out_inline_blobs.iter().map(|b| b.digest.clone()));
+                                skip_digests.extend(dwo_output_lease.authorized_dwos.keys().cloned());
                                 let direct_blob_hints = state.mint_direct_blob_hints(
                                     &worker_id,
                                     worker_session_id,
@@ -10490,8 +10506,20 @@ impl WorkerService for WorkerServiceImpl {
                                         is_rust_oom_completion(r.exit_code, &r.stderr)
                                             .then(|| extract_rust_oom_message(&r.stderr))
                                     });
-                                    let missing_result = done.result.is_none();
+                                    let mut invalid_result_reason: Option<String> = None;
                                     let event = match done.result {
+                                        Some(res)
+                                            if res.outputs.len()
+                                                > crate::proto::MAX_JOB_COMPLETED_OUTPUTS =>
+                                        {
+                                            let reason = format!(
+                                                "worker reported {} outputs, exceeding max {}",
+                                                res.outputs.len(),
+                                                crate::proto::MAX_JOB_COMPLETED_OUTPUTS
+                                            );
+                                            invalid_result_reason = Some(reason.clone());
+                                            JobEvent::Failed(reason)
+                                        }
                                         Some(res) => JobEvent::Completed {
                                             result: res,
                                             inline_outputs: done.inline_outputs,
@@ -10501,9 +10529,12 @@ impl WorkerService for WorkerServiceImpl {
                                             binary_delta: done.binary_delta,
                                             dwo_output_lease: JobDwoOutputLease::default(),
                                         },
-                                        None => JobEvent::Failed(
-                                            "worker sent JobCompleted without result".to_string(),
-                                        ),
+                                        None => {
+                                            let reason = "worker sent JobCompleted without result"
+                                                .to_string();
+                                            invalid_result_reason = Some(reason.clone());
+                                            JobEvent::Failed(reason)
+                                        }
                                     };
                                     if let Some(meta) =
                                         state.finish_job(session_id, &done.job_id, event)
@@ -10517,14 +10548,14 @@ impl WorkerService for WorkerServiceImpl {
                                                 (!meta.label.is_empty()).then_some(meta.label),
                                                 stderr_text.trim(),
                                             );
-                                        } else if missing_result {
+                                        } else if let Some(reason) = invalid_result_reason {
                                             state.admin_events.record(
                                                 AdminEventSeverity::Warn,
                                                 AdminEventCategory::ExecError,
                                                 Some(meta.worker_id),
                                                 non_system_tenant_opt(&meta.namespace),
                                                 (!meta.label.is_empty()).then_some(meta.label),
-                                                "worker sent JobCompleted without result",
+                                                reason,
                                             );
                                         }
                                     }

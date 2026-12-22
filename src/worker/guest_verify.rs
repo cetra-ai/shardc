@@ -163,7 +163,7 @@ struct ActiveBitcodeEmit {
 
 /// Host-side streaming receiver for raw guest output blobs and chunked stdio:
 /// - Bounds `stdout` and `stderr` independently at `MAX_RUSTC_STDIO_BYTES` (16 MiB each).
-/// - Bounds blob count at `MAX_EMIT_DIR_FILES` (4096) and cumulative bytes at
+/// - Bounds blob count at `MAX_EMIT_DIR_FILES` (16384) and cumulative bytes at
 ///   `MAX_EMIT_DIR_TOTAL_BYTES` (4 GiB).
 /// - Bounds in-memory host RAM per job at `MAX_INLINE_OUTPUT_TOTAL_BYTES` (1 MiB):
 ///   spills to a lazily created `TempDir` under `staging_dir` (default `std::env::temp_dir()`)
@@ -496,7 +496,7 @@ impl HostOutputBlobReceiver {
                             path.display()
                         ))
                     })?;
-                    // Drop the file descriptor immediately so up to 4096 spilled outputs never hit RLIMIT_NOFILE.
+                    // Drop the file descriptor immediately so up to 16384 spilled outputs never hit RLIMIT_NOFILE.
                     drop(file);
                     ReceivedBlobPayload::File {
                         path,
@@ -1997,7 +1997,7 @@ mod tests {
             Err(GuestProtocolViolation::Policy(_))
         ));
 
-        // 4. > 4096 outputs -> Policy
+        // 4. > 16384 outputs -> Policy
         let mut r = HostOutputBlobReceiver::new(None);
         r.begin_blob(EMPTY_BLAKE3_HEX.to_string(), false, 0)
             .unwrap();
