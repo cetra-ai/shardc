@@ -81,6 +81,9 @@ pub struct Cli {
     /// Additional crate name to keep ThinLTO enabled on when `--thinlto-scope` is `workspace`, `workspace-libs`, or `allowlist` (repeatable or comma-separated).
     #[arg(long = "thinlto-crate", global = false)]
     pub thinlto_crates: Vec<String>,
+    /// Override `-C codegen-units=N` on ThinLTO-enabled `lib`/`rlib` crates (2..=256) to break up giant bitcode CGUs without changing third-party crates excluded by `--thinlto-scope`.
+    #[arg(long, global = false, value_parser = clap::value_parser!(u32).range(2..=256))]
+    pub thinlto_codegen_units: Option<u32>,
     #[arg(long, global = false)]
     pub tls_ca_cert: Option<PathBuf>,
     #[arg(long, global = false)]
@@ -3747,6 +3750,52 @@ mod tests {
                 }
             }
             other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_thinlto_codegen_units_and_rejects_out_of_range() {
+        let inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "--thinlto-codegen-units",
+                "64",
+                "cargo",
+                "build",
+                "--release",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv {
+            Invocation::Command(cli) => {
+                assert_eq!(cli.thinlto_codegen_units, Some(64));
+                match cli.command {
+                    Command::Cargo { args } => {
+                        assert_eq!(args, vec!["build", "--release"]);
+                    }
+                    other => panic!("expected Command::Cargo, got {other:?}"),
+                }
+            }
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        for bad in ["0", "1", "257"] {
+            assert!(
+                parse_invocation(
+                    &args(&[
+                        "shardc",
+                        "--thinlto-codegen-units",
+                        bad,
+                        "cargo",
+                        "build",
+                        "--release",
+                    ]),
+                    false,
+                )
+                .is_err(),
+                "expected --thinlto-codegen-units {bad} to fail"
+            );
         }
     }
 

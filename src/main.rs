@@ -736,6 +736,9 @@ fn run() -> anyhow::Result<i32> {
                 crates.dedup();
                 config.client.thinlto_crates = crates;
             }
+            if let Some(cgu) = cli.thinlto_codegen_units {
+                config.client.thinlto_codegen_units = Some(cgu);
+            }
             if let Some(ca_cert) = cli.tls_ca_cert {
                 config.client.tls_ca_cert = Some(ca_cert.clone());
                 config.worker.tls_ca_cert = Some(ca_cert);

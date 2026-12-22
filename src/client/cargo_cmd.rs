@@ -1029,6 +1029,7 @@ fn is_managed_target_subdir(name: &str) -> bool {
         || name.starts_with("shardc-ws-")
         || name.starts_with("shardc-wsl-")
         || name.starts_with("shardc-al-")
+        || name.starts_with("shardc-cgu")
 }
 
 fn apply_target_dir_subdir(target_dir: PathBuf, subdir: &str) -> PathBuf {
@@ -1075,31 +1076,40 @@ pub async fn resolve_cargo_thin_target_dir(
 /// - `ThinLtoScope::Workspace` -> `"shardc-ws"` (or `"shardc-ws-<8hex>"` with allowlist)
 /// - `ThinLtoScope::WorkspaceLibs` -> `"shardc-wsl"` (or `"shardc-wsl-<8hex>"` with allowlist)
 /// - `ThinLtoScope::Allowlist` -> `"shardc-al"` (or `"shardc-al-<8hex>"` with allowlist)
+/// Appends `"-cgu<N>"` when `client.thinlto_codegen_units` is `Some(N)`.
 pub(crate) fn thinlto_scope_target_subdir(client: &ClientConfig) -> String {
     let fp = client.thinlto_scope_fingerprint();
-    match client.thinlto_scope {
+    let scope_fp = client
+        .thinlto_codegen_units
+        .and_then(|cgu| fp.strip_suffix(&format!(":cgu{cgu}")))
+        .unwrap_or(fp.as_str());
+    let base = match client.thinlto_scope {
         ThinLtoScope::Full => "shardc".to_string(),
         ThinLtoScope::Workspace => {
-            if let Some(hex) = fp.strip_prefix("workspace:") {
+            if let Some(hex) = scope_fp.strip_prefix("workspace:") {
                 format!("shardc-ws-{hex}")
             } else {
                 "shardc-ws".to_string()
             }
         }
         ThinLtoScope::WorkspaceLibs => {
-            if let Some(hex) = fp.strip_prefix("workspace-libs:") {
+            if let Some(hex) = scope_fp.strip_prefix("workspace-libs:") {
                 format!("shardc-wsl-{hex}")
             } else {
                 "shardc-wsl".to_string()
             }
         }
         ThinLtoScope::Allowlist => {
-            if let Some(hex) = fp.strip_prefix("allowlist:") {
+            if let Some(hex) = scope_fp.strip_prefix("allowlist:") {
                 format!("shardc-al-{hex}")
             } else {
                 "shardc-al".to_string()
             }
         }
+    };
+    match client.thinlto_codegen_units {
+        Some(cgu) => format!("{base}-cgu{cgu}"),
+        None => base,
     }
 }
 
@@ -2056,6 +2066,14 @@ pub async fn run_cargo(
     cmd.env("SHARDC_THINLTO_SCOPE", config.client.thinlto_scope.as_str());
     cmd.env("SHARDC_THINLTO_LEADER", config.client.thinlto_leader.as_str());
     cmd.env("SHARDC_THINLTO_CRATES", config.client.thinlto_crates.join(","));
+    match config.client.thinlto_codegen_units {
+        Some(cgu) => {
+            cmd.env("SHARDC_THINLTO_CODEGEN_UNITS", cgu.to_string());
+        }
+        None => {
+            cmd.env("SHARDC_THINLTO_CODEGEN_UNITS", "off");
+        }
+    }
 
     let mut effective_target_dir: Option<PathBuf> = None;
     let mut hydration_run_id: Option<String> = None;
@@ -2081,7 +2099,7 @@ pub async fn run_cargo(
 
         let explicit_td = resolve_explicit_cargo_target_dir(cargo_args, cwd);
         let needs_managed_td =
-            thin_target_enabled || config.client.thinlto_scope != ThinLtoScope::Full;
+            thin_target_enabled || config.client.has_thinlto_rewrites();
         if let Some(explicit_td) = explicit_td {
             effective_target_dir = Some(explicit_td);
         } else if needs_managed_td && !cargo_args_specify_target_dir(cargo_args) {
@@ -2112,7 +2130,7 @@ pub async fn run_cargo(
 
         if !should_skip_thinlto_scope_marker(parsed.subcommand)
             && let Some(ref td) = effective_target_dir
-            && (config.client.thinlto_scope != ThinLtoScope::Full
+            && (config.client.has_thinlto_rewrites()
                 || td.join(THINLTO_SCOPE_MARKER_FILE).exists())
         {
             check_or_write_thinlto_scope_marker(td, &config.client.thinlto_scope_fingerprint())?;
@@ -5169,5 +5187,40 @@ mod tests {
         assert!(should_skip_thinlto_scope_marker(Some("clean")));
         assert!(should_skip_thinlto_scope_marker(Some("metadata")));
         assert!(!should_skip_thinlto_scope_marker(Some("build")));
+    }
+
+    #[test]
+    fn thinlto_codegen_units_target_subdir_and_managed_detection() {
+        let mut cfg = ClientConfig {
+            thinlto_codegen_units: Some(64),
+            ..ClientConfig::default()
+        };
+        assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc-cgu64");
+        assert!(is_managed_target_subdir("shardc-cgu64"));
+
+        cfg.thinlto_scope = ThinLtoScope::WorkspaceLibs;
+        assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc-wsl-cgu64");
+        assert!(is_managed_target_subdir("shardc-wsl-cgu64"));
+
+        cfg.thinlto_crates = vec!["arrow-arith".to_string()];
+        let subdir = thinlto_scope_target_subdir(&cfg);
+        assert!(
+            subdir.starts_with("shardc-wsl-") && subdir.ends_with("-cgu64"),
+            "got {subdir}"
+        );
+        assert_eq!(
+            subdir.len(),
+            "shardc-wsl-".len() + 8 + "-cgu64".len()
+        );
+        assert!(is_managed_target_subdir(&subdir));
+
+        assert_eq!(
+            apply_target_dir_subdir(PathBuf::from("/repo/target/shardc-cgu64"), "shardc"),
+            PathBuf::from("/repo/target/shardc")
+        );
+        assert_eq!(
+            apply_target_dir_subdir(PathBuf::from("/repo/target/shardc"), &subdir),
+            PathBuf::from(format!("/repo/target/{subdir}"))
+        );
     }
 }

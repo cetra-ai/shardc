@@ -218,6 +218,9 @@ impl std::str::FromStr for ThinLtoLeaderMode {
     }
 }
 
+pub const MIN_THINLTO_CODEGEN_UNITS: u32 = 2;
+pub const MAX_THINLTO_CODEGEN_UNITS: u32 = 256;
+
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct ClientConfig {
@@ -275,6 +278,7 @@ pub struct ClientConfig {
     pub thinlto_scope: ThinLtoScope,
     pub thinlto_crates: Vec<String>,
     pub thinlto_leader: ThinLtoLeaderMode,
+    pub thinlto_codegen_units: Option<u32>,
 }
 
 impl Default for ClientConfig {
@@ -334,30 +338,41 @@ impl Default for ClientConfig {
             thinlto_scope: ThinLtoScope::default(),
             thinlto_crates: Vec::new(),
             thinlto_leader: ThinLtoLeaderMode::default(),
+            thinlto_codegen_units: None,
         }
     }
 }
 
 impl ClientConfig {
+    pub fn has_thinlto_rewrites(&self) -> bool {
+        self.thinlto_scope != ThinLtoScope::Full || self.thinlto_codegen_units.is_some()
+    }
+
     pub fn thinlto_scope_fingerprint(&self) -> String {
-        if self.thinlto_scope == ThinLtoScope::Full {
-            return "full".to_string();
+        let base = if self.thinlto_scope == ThinLtoScope::Full {
+            "full".to_string()
+        } else {
+            let prefix = self.thinlto_scope.as_str();
+            let mut normalized = normalize_crate_name_list(&self.thinlto_crates);
+            normalized.sort();
+            normalized.dedup();
+            if normalized.is_empty() {
+                prefix.to_string()
+            } else {
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(b"shardc:thinlto-scope:v1\0");
+                for name in &normalized {
+                    hasher.update(&(name.len() as u64).to_le_bytes());
+                    hasher.update(name.as_bytes());
+                }
+                let hex = hasher.finalize().to_hex();
+                format!("{prefix}:{}", &hex[..8])
+            }
+        };
+        match self.thinlto_codegen_units {
+            Some(cgu) => format!("{base}:cgu{cgu}"),
+            None => base,
         }
-        let prefix = self.thinlto_scope.as_str();
-        let mut normalized = normalize_crate_name_list(&self.thinlto_crates);
-        normalized.sort();
-        normalized.dedup();
-        if normalized.is_empty() {
-            return prefix.to_string();
-        }
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"shardc:thinlto-scope:v1\0");
-        for name in &normalized {
-            hasher.update(&(name.len() as u64).to_le_bytes());
-            hasher.update(name.as_bytes());
-        }
-        let hex = hasher.finalize().to_hex();
-        format!("{prefix}:{}", &hex[..8])
     }
 }
 
@@ -986,6 +1001,17 @@ impl Config {
             config.client.thinlto_crates = normalize_crate_name_list(val.split(','));
             config.client.thinlto_crates.sort();
             config.client.thinlto_crates.dedup();
+        }
+        if let Some(val) = env("SHARDC_THINLTO_CODEGEN_UNITS") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "none") {
+                    config.client.thinlto_codegen_units = None;
+                } else {
+                    config.client.thinlto_codegen_units =
+                        Some(parse_env_int("SHARDC_THINLTO_CODEGEN_UNITS", trimmed)?);
+                }
+            }
         }
         if let Some(val) = env("SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES") {
             config.client.thin_target_max_local_hydrate_bytes =
@@ -1748,6 +1774,12 @@ impl Config {
             "client.wan_zstd_level must be in 0..=9, got {}",
             config.client.wan_zstd_level
         );
+        if let Some(cgu) = config.client.thinlto_codegen_units {
+            anyhow::ensure!(
+                (MIN_THINLTO_CODEGEN_UNITS..=MAX_THINLTO_CODEGEN_UNITS).contains(&cgu),
+                "client.thinlto_codegen_units must be in {MIN_THINLTO_CODEGEN_UNITS}..={MAX_THINLTO_CODEGEN_UNITS}, got {cgu}"
+            );
+        }
         if let Some(listen) = &config.worker.cas_listen {
             listen.parse::<std::net::SocketAddr>().with_context(|| {
                 format!("invalid worker.cas_listen socket address {listen:?}")
@@ -6993,6 +7025,95 @@ thinlto_crates = ["arrow-arith", "databend_common", "arrow_arith", " "]
         assert!(
             err.to_string().contains("SHARDC_THINLTO_LEADER"),
             "expected error to mention SHARDC_THINLTO_LEADER, got: {err}"
+        );
+    }
+
+    #[test]
+    fn thinlto_codegen_units_defaults_toml_env_validation_and_fingerprint() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(default_cfg.client.thinlto_codegen_units, None);
+        assert!(!default_cfg.client.has_thinlto_rewrites());
+        assert_eq!(default_cfg.client.thinlto_scope_fingerprint(), "full");
+
+        let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            toml_file,
+            "[client]\nthinlto_scope = \"workspace-libs\"\nthinlto_crates = [\"arrow-arith\"]\nthinlto_codegen_units = 64\n"
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(toml_file.path()), &|_| None).unwrap();
+        assert_eq!(toml_cfg.client.thinlto_codegen_units, Some(64));
+        assert!(toml_cfg.client.has_thinlto_rewrites());
+        let fp_wsl_cgu = toml_cfg.client.thinlto_scope_fingerprint();
+        assert!(
+            fp_wsl_cgu.starts_with("workspace-libs:")
+                && fp_wsl_cgu.ends_with(":cgu64")
+                && fp_wsl_cgu.len() == "workspace-libs:".len() + 8 + ":cgu64".len(),
+            "unexpected fingerprint: {fp_wsl_cgu}"
+        );
+
+        let full_cgu = ClientConfig {
+            thinlto_codegen_units: Some(64),
+            ..ClientConfig::default()
+        };
+        assert!(full_cgu.has_thinlto_rewrites());
+        assert_eq!(full_cgu.thinlto_scope_fingerprint(), "full:cgu64");
+
+        let wsl_no_crates = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_codegen_units: Some(64),
+            ..ClientConfig::default()
+        };
+        assert_eq!(
+            wsl_no_crates.thinlto_scope_fingerprint(),
+            "workspace-libs:cgu64"
+        );
+
+        let env_override = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_THINLTO_CODEGEN_UNITS" => Some("32".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_override.client.thinlto_codegen_units, Some(32));
+
+        let env_empty_ignored = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_THINLTO_CODEGEN_UNITS" => Some("   ".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_empty_ignored.client.thinlto_codegen_units, Some(64));
+
+        for clear_val in ["0", "off", "NONE", "Off"] {
+            let cleared = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+                "SHARDC_THINLTO_CODEGEN_UNITS" => Some(clear_val.to_string()),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(
+                cleared.client.thinlto_codegen_units, None,
+                "expected {clear_val:?} to clear thinlto_codegen_units"
+            );
+        }
+
+        for bad in ["1", "257", "abc"] {
+            let err = Config::load_with_env(None, &|k| match k {
+                "SHARDC_THINLTO_CODEGEN_UNITS" => Some(bad.to_string()),
+                _ => None,
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("thinlto_codegen_units")
+                    || err.to_string().contains("SHARDC_THINLTO_CODEGEN_UNITS"),
+                "expected error for {bad:?} to mention thinlto_codegen_units, got: {err}"
+            );
+        }
+
+        let mut bad_toml = tempfile::NamedTempFile::new().unwrap();
+        writeln!(bad_toml, "[client]\nthinlto_codegen_units = 1\n").unwrap();
+        let err_toml = Config::load_with_env(Some(bad_toml.path()), &|_| None).unwrap_err();
+        assert!(
+            err_toml.to_string().contains("client.thinlto_codegen_units"),
+            "got: {err_toml}"
         );
     }
 
