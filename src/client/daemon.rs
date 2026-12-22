@@ -2772,12 +2772,6 @@ struct CoordinatorLocalAcState {
     runner_active: bool,
 }
 
-fn total_output_bytes(outputs: &[OutputFile]) -> u64 {
-    outputs
-        .iter()
-        .fold(0u64, |acc, o| acc.saturating_add(o.size_bytes))
-}
-
 struct CasChannelPool {
     channel_gen: u64,
     channels: Vec<CoordinatorChannel>,
@@ -11698,7 +11692,8 @@ async fn maybe_store_local_ac_entry(
     }
     if ctx.is_linked_binary
         && (scope_meta.max_cached_binary_bytes == 0
-            || total_output_bytes(&result.outputs) > scope_meta.max_cached_binary_bytes)
+            || crate::stub::binary_cache_policy_output_bytes(&result.outputs)
+                > scope_meta.max_cached_binary_bytes)
     {
         return;
     }
@@ -12778,7 +12773,7 @@ async fn execute_remote_pipeline_with_delta(
             && linked_glibc_compatible_for_request(&req, &entry.result)
             && (!is_linked_binary
                 || (scope_meta.max_cached_binary_bytes > 0
-                    && total_output_bytes(&entry.result.outputs)
+                    && crate::stub::binary_cache_policy_output_bytes(&entry.result.outputs)
                         <= scope_meta.max_cached_binary_bytes))
         {
             let required_remote = crate::client::local_ac::required_remote_digests_for_entry(

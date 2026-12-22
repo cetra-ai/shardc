@@ -7866,6 +7866,7 @@ impl Executor for LocalProcessExecutor {
                     && rel_path == crate::doctest::DOCTEST_MANIFEST_FILENAME);
             let should_scan_leak = !is_depfile
                 && !rel_path.ends_with(".rmeta")
+                && !crate::stub::is_dwo_output(&rel_path)
                 && !(is_darwin_sysroot && rel_path.contains(".dSYM/"))
                 && !(is_msvc_sysroot && is_msvc_skip_leak_scan_ext(&rel_path))
                 && !path_leaks.both();
@@ -8328,9 +8329,10 @@ impl Executor for LocalProcessExecutor {
         let total_output_bytes: u64 = outputs
             .iter()
             .fold(0u64, |acc, o| acc.saturating_add(o.size_bytes));
+        let policy_output_bytes = crate::stub::binary_cache_policy_output_bytes(&outputs);
         if !to_upload.is_empty() {
             let upload_started = std::time::Instant::now();
-            let used_overlapped = cas_uploader.should_use_overlapped_upload(total_output_bytes);
+            let used_overlapped = cas_uploader.should_use_overlapped_upload(policy_output_bytes);
             let upload_fut = async {
                 if used_overlapped {
                     cas_uploader.upload_blob_entries_live(to_upload).await
@@ -14712,6 +14714,76 @@ lld-link: error: could not open '.lib': No such file or directory\n\
                 );
             }
             other => panic!("expected LinkFallback, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dwo_output_skips_canonical_path_leak_scan() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            16 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let mock_rustc_dwo = dir.path().join("mock-rustc-dwo.sh");
+        let large_pad_len = MAX_INLINE_OUTPUT_FILE_BYTES + 64;
+        std::fs::write(
+            &mock_rustc_dwo,
+            format!(
+                "#!/bin/sh\nset -e\nout_dir=''\nprev=''\nfor a in \"$@\"; do\n  if [ \"$prev\" = '--out-dir' ]; then out_dir=\"$a\"; fi\n  prev=\"$a\"\ndone\nprintf '!<arch>\\n' > \"$out_dir/libdemo.rlib\"\nprintf 'DWO_SRC_LEAK:{CANONICAL_PREFIX}/src/lib.rs' > \"$out_dir/demo.small.dwo\"\ndd if=/dev/zero bs={large_pad_len} count=1 2>/dev/null > \"$out_dir/demo.large.dwo\"\nprintf '{CANONICAL_PREFIX}/src/lib.rs' >> \"$out_dir/demo.large.dwo\"\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_rustc_dwo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sb = mgr.materialize("job_dwo_leak_skip", &[]).unwrap();
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let outcome = LocalProcessExecutor::new()
+            .execute(
+                ExecutionContext {
+                    job_id: "job_dwo_leak_skip".to_string(),
+                    rustc_bin: mock_rustc_dwo,
+                    sandbox: sb,
+                    normalized_args: vec![
+                        "--crate-type".to_string(),
+                        "rlib".to_string(),
+                        "--out-dir".to_string(),
+                        format!("{CANONICAL_PREFIX}/emit"),
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(10),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    min_memory_bytes: 0,
+                    dtlto_config: None,
+                    real_ws_manifest_root: None,
+                    slot_control_tx: None,
+                    rustdoc_test: None,
+                },
+                rx,
+                Arc::new(MockUploader::default()),
+            )
+            .await;
+
+        match outcome {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(result.exit_code, 0);
+                assert!(!result.embeds_canonical_src_path);
+                assert!(!result.embeds_canonical_out_path);
+                assert!(result.outputs.iter().any(|o| o.rel_path == "demo.small.dwo"));
+                assert!(result.outputs.iter().any(|o| o.rel_path == "demo.large.dwo"));
+            }
+            other => panic!("expected Completed, got {other:?}"),
         }
     }
 

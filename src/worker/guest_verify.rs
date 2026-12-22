@@ -1049,6 +1049,7 @@ impl HostOutputBlobReceiver {
                         is_msvc_sysroot && is_msvc_pe_image_candidate(rel_path);
                     let should_scan_leak = !is_depfile
                         && !rel_path.ends_with(".rmeta")
+                        && !crate::stub::is_dwo_output(rel_path)
                         && !(is_darwin_sysroot && rel_path.contains(".dSYM/"))
                         && !(is_msvc_sysroot && is_msvc_skip_leak_scan_ext(rel_path))
                         && !path_leaks.both();
@@ -2123,6 +2124,58 @@ mod tests {
                 assert!(result.embeds_canonical_src_path);
                 assert!(!result.embeds_canonical_out_path);
                 assert_eq!(inline_outputs.len(), 4);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dwo_output_skips_canonical_path_leak_scan() {
+        let mut r = HostOutputBlobReceiver::new(None);
+        let small_dwo = b"DWO_LEAK:/__shardc__/src/lib.rs".to_vec();
+        let small_digest = blake3::hash(&small_dwo).to_hex().to_string();
+        r.begin_blob(small_digest.clone(), false, small_dwo.len() as u64)
+            .unwrap();
+        r.push_chunk(&small_dwo, true).unwrap();
+
+        let mut large_dwo = vec![0u8; MAX_INLINE_OUTPUT_FILE_BYTES + 64];
+        let leak_slice = b"/__shardc__/src/large.rs";
+        large_dwo[..leak_slice.len()].copy_from_slice(leak_slice);
+        let large_digest = blake3::hash(&large_dwo).to_hex().to_string();
+        r.begin_blob(large_digest.clone(), false, large_dwo.len() as u64)
+            .unwrap();
+        r.push_chunk(&large_dwo, true).unwrap();
+
+        let done = RustcJobDone {
+            outcome_kind: RustcOutcomeKind::Completed as i32,
+            exit_code: 0,
+            outputs: vec![
+                OutputFile {
+                    rel_path: "deps/demo.small.dwo".to_string(),
+                    digest: small_digest,
+                    size_bytes: small_dwo.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "deps/demo.large.dwo".to_string(),
+                    digest: large_digest,
+                    size_bytes: large_dwo.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            error_or_fallback_reason: String::new(),
+            missing_native_libs: Vec::new(),
+            duration_ms: 4,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
+        };
+        let verified = r
+            .finish_and_verify_rustc(done, &default_rustc_spec())
+            .unwrap();
+        match verified.outcome {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert!(!result.embeds_canonical_src_path);
+                assert!(!result.embeds_canonical_out_path);
             }
             other => panic!("expected Completed, got {other:?}"),
         }

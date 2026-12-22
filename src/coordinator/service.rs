@@ -496,6 +496,71 @@ fn record_ingested_inline_blobs(
     )
 }
 
+fn record_output_visibility_for_job(
+    state: &CoordinatorState,
+    namespace: &str,
+    outputs: &[OutputFile],
+    committed_outputs: &[(String, u64)],
+    is_linked_binary: bool,
+) -> anyhow::Result<()> {
+    if !is_linked_binary {
+        return record_visibility_blobs_batch_with_kind_anyhow(
+            state,
+            namespace,
+            committed_outputs,
+            false,
+        );
+    }
+    let non_dwo_digests: HashSet<&str> = outputs
+        .iter()
+        .filter(|o| !crate::stub::is_dwo_output(&o.rel_path))
+        .map(|o| o.digest.as_str())
+        .collect();
+    let mut non_dwo_blobs = Vec::with_capacity(committed_outputs.len());
+    let mut dwo_only_blobs = Vec::new();
+    for (digest, size) in committed_outputs {
+        if non_dwo_digests.contains(digest.as_str()) {
+            non_dwo_blobs.push((digest.clone(), *size));
+        } else {
+            dwo_only_blobs.push((digest.clone(), *size));
+        }
+    }
+    if !non_dwo_blobs.is_empty() {
+        record_visibility_blobs_batch_with_kind_anyhow(state, namespace, &non_dwo_blobs, true)?;
+    }
+    if !dwo_only_blobs.is_empty() {
+        record_visibility_blobs_batch_with_kind_anyhow(state, namespace, &dwo_only_blobs, false)?;
+    }
+    Ok(())
+}
+
+fn record_ingested_inline_output_blobs(
+    state: &CoordinatorState,
+    caller_namespace: &str,
+    worker_token_id: Option<&str>,
+    outputs: &[OutputFile],
+    verified_bytes: &HashMap<String, Vec<u8>>,
+    is_linked_binary: bool,
+) -> anyhow::Result<()> {
+    if verified_bytes.is_empty() {
+        return Ok(());
+    }
+    let pairs: Vec<(String, u64)> = verified_bytes
+        .iter()
+        .map(|(d, raw)| (d.clone(), raw.len() as u64))
+        .collect();
+    if let Some(tid) = worker_token_id {
+        for (digest, _) in &pairs {
+            state.record_worker_uploaded_digest(tid, digest);
+        }
+    }
+    record_output_visibility_for_job(state, caller_namespace, outputs, &pairs, is_linked_binary)?;
+    for (d, sz) in pairs {
+        state.enqueue_s3_spill(d, sz);
+    }
+    Ok(())
+}
+
 fn non_system_tenant_opt(ns: &str) -> Option<String> {
     (!ns.is_empty() && ns != PUBLIC_NAMESPACE && ns != LEGACY_NAMESPACE).then(|| ns.to_string())
 }
@@ -565,13 +630,15 @@ fn verify_and_pin_outputs_or_live(
         if !allow_live {
             return Err(CasError::NotFound(output.digest.clone()));
         }
+        let output_is_linked_binary =
+            is_linked_binary && !crate::stub::is_dwo_output(&output.rel_path);
         if state.live_uploads.verify_and_authorize_for_worker(
             &output.digest,
             output.size_bytes,
             worker_token_ids,
             caller_namespace,
             state.is_multi_tenant(),
-            is_linked_binary,
+            output_is_linked_binary,
         ) {
             continue;
         }
@@ -783,12 +850,6 @@ fn store_linked_binary_action_cache_entry(
     }
 }
 
-fn total_output_bytes(outputs: &[OutputFile]) -> u64 {
-    outputs
-        .iter()
-        .fold(0u64, |acc, o| acc.saturating_add(o.size_bytes))
-}
-
 /// Evaluates whether a completed job may satisfy CAS verification via in-flight
 /// `UploadBlobLive` (`allow_live`) and whether its result should be written to
 /// Action Cache (`should_write_ac`).
@@ -812,7 +873,9 @@ fn evaluate_completion_cache_policy(
         // !omit_output_blobs; accept live completion and skip AC write.
         return (!req.omit_output_blobs, false);
     }
-    if max_cached_binary_bytes == 0 || total_output_bytes(outputs) > max_cached_binary_bytes {
+    if max_cached_binary_bytes == 0
+        || crate::stub::binary_cache_policy_output_bytes(outputs) > max_cached_binary_bytes
+    {
         // Oversized binary (or coordinator cap == 0): worker used UploadBlobLive;
         // accept live completion and skip AC write.
         return (!req.omit_output_blobs, false);
@@ -1036,6 +1099,9 @@ fn collect_inline_outputs_blocking(
         if omit_stub_eligible && crate::stub::is_stub_eligible_output(&out.rel_path) {
             continue;
         }
+        if crate::stub::is_dwo_output(&out.rel_path) {
+            continue;
+        }
         if out.size_bytes > MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
             continue;
         }
@@ -1192,7 +1258,9 @@ async fn try_lookup_single_key_in(
     let Some(result) = state.action_cache.get_in(hit_ns, key)? else {
         return Ok(None);
     };
-    if is_linked_binary && total_output_bytes(&result.outputs) > state.config.max_cached_binary_bytes
+    if is_linked_binary
+        && crate::stub::binary_cache_policy_output_bytes(&result.outputs)
+            > state.config.max_cached_binary_bytes
     {
         return Ok(None);
     }
@@ -7109,12 +7177,12 @@ async fn run_bitcode_sharded_attempt(
                             .await
                             {
                                 Ok(Ok((pins, bytes))) => {
-                                    if let Err(err) = record_ingested_inline_blobs(
+                                    if let Err(err) = record_ingested_inline_output_blobs(
                                         state,
                                         caller_namespace,
                                         shard0_owner_token.as_deref(),
+                                        &result.outputs,
                                         &bytes,
-                                        false,
                                         is_linked_bin,
                                     ) {
                                         let reason = format!(
@@ -7222,9 +7290,10 @@ async fn run_bitcode_sharded_attempt(
                                 .all(|o| committed_digests.contains(o.digest.as_str()))
                         };
                         let should_write_ac = should_write_ac && all_outputs_committed;
-                        if let Err(err) = record_visibility_blobs_batch_with_kind_anyhow(
+                        if let Err(err) = record_output_visibility_for_job(
                             state,
                             caller_namespace,
+                            &result.outputs,
                             &committed_outputs,
                             is_linked_bin,
                         ) {
@@ -7239,7 +7308,9 @@ async fn run_bitcode_sharded_attempt(
                         }
                         if !req.omit_output_blobs && is_linked_bin {
                             for out in &result.outputs {
-                                if out.size_bytes >= crate::proto::MIN_BINARY_DELTA_BYTES {
+                                if out.size_bytes >= crate::proto::MIN_BINARY_DELTA_BYTES
+                                    && !crate::stub::is_dwo_output(&out.rel_path)
+                                {
                                     state.record_binary_delta_base(
                                         caller_namespace,
                                         &out.digest,
@@ -9387,12 +9458,12 @@ async fn run_execute_dispatch_body(
                             .await
                             {
                                 Ok(Ok((pins, bytes))) => {
-                                    if let Err(err) = record_ingested_inline_blobs(
+                                    if let Err(err) = record_ingested_inline_output_blobs(
                                         &state,
                                         &caller_namespace,
                                         worker_owner_token.as_deref(),
+                                        &result.outputs,
                                         &bytes,
-                                        false,
                                         is_linked_bin,
                                     ) {
                                         tracing::warn!(%action_key, %worker_id, error = %err, "failed to persist inline output CAS visibility");
@@ -9497,9 +9568,10 @@ async fn run_execute_dispatch_body(
                                     })
                                 };
                                 let should_write_ac = should_write_ac && all_outputs_committed;
-                                if let Err(err) = record_visibility_blobs_batch_with_kind_anyhow(
+                                if let Err(err) = record_output_visibility_for_job(
                                     &state,
                                     &caller_namespace,
+                                    &result.outputs,
                                     &committed_outputs,
                                     is_linked_bin,
                                 ) {
@@ -9516,7 +9588,9 @@ async fn run_execute_dispatch_body(
                                 }
                                 if !req.omit_output_blobs && is_linked_bin {
                                     for out in &result.outputs {
-                                        if out.size_bytes >= crate::proto::MIN_BINARY_DELTA_BYTES {
+                                        if out.size_bytes >= crate::proto::MIN_BINARY_DELTA_BYTES
+                                            && !crate::stub::is_dwo_output(&out.rel_path)
+                                        {
                                             state.record_binary_delta_base(
                                                 &caller_namespace,
                                                 &out.digest,
@@ -35278,5 +35352,219 @@ mod tests {
             ..base_req
         };
         assert!(!should_record_prewarmed_rlib_for_request(&old_llvm_req));
+    }
+
+    #[tokio::test]
+    async fn binary_cache_policy_and_dwo_visibility_guards() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let vis = coord.state.cas_visibility.as_ref().unwrap();
+        let ns = "tenant-a";
+
+        // 1. evaluate_completion_cache_policy excludes .dwo sizes from max_cached_binary_bytes.
+        let mut req = sample_execute_request(vec![], None);
+        req.link_mode = LinkMode::SelfContained as i32;
+        req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+        assert!(request_is_linked_binary(&req));
+
+        let bin_digest = blake3::hash(b"binary-50").to_hex().to_string();
+        let dwo_digest = blake3::hash(b"dwo-500").to_hex().to_string();
+        let outputs_under_cap = vec![
+            OutputFile {
+                rel_path: "deps/app_bin".to_string(),
+                digest: bin_digest.clone(),
+                size_bytes: 50,
+                is_executable: true,
+            },
+            OutputFile {
+                rel_path: "deps/app_bin.a.dwo".to_string(),
+                digest: dwo_digest.clone(),
+                size_bytes: 500,
+                is_executable: false,
+            },
+        ];
+        assert_eq!(
+            evaluate_completion_cache_policy(&req, true, 100, &outputs_under_cap),
+            (false, true)
+        );
+        let outputs_over_cap = vec![
+            OutputFile {
+                rel_path: "deps/app_bin".to_string(),
+                digest: bin_digest.clone(),
+                size_bytes: 101,
+                is_executable: true,
+            },
+            OutputFile {
+                rel_path: "deps/app_bin.a.dwo".to_string(),
+                digest: dwo_digest.clone(),
+                size_bytes: 500,
+                is_executable: false,
+            },
+        ];
+        assert_eq!(
+            evaluate_completion_cache_policy(&req, true, 100, &outputs_over_cap),
+            (true, false)
+        );
+
+        // 2. record_output_visibility_for_job records binary as is_linked_binary=true and .dwo-only as false.
+        let committed = vec![(bin_digest.clone(), 50u64), (dwo_digest.clone(), 500u64)];
+        record_output_visibility_for_job(
+            &coord.state,
+            ns,
+            &outputs_under_cap,
+            &committed,
+            true,
+        )
+        .unwrap();
+        assert!(vis.is_visible(ns, &bin_digest));
+        assert!(vis.is_visible(ns, &dwo_digest));
+        assert!(
+            vis.remove_namespace_digest_if_linked_binary(ns, &dwo_digest)
+                .unwrap()
+                .is_none(),
+            ".dwo-only digest must have is_linked_binary = false"
+        );
+        assert!(
+            vis.remove_namespace_digest_if_linked_binary(ns, &bin_digest)
+                .unwrap()
+                .is_some(),
+            "linked binary digest must have is_linked_binary = true"
+        );
+
+        // 3. record_ingested_inline_output_blobs records binary as is_linked_binary=true and .dwo-only as false.
+        let inline_bin_bytes = b"inline-bin".to_vec();
+        let inline_dwo_bytes = b"inline-dwo".to_vec();
+        let inline_bin_digest = blake3::hash(&inline_bin_bytes).to_hex().to_string();
+        let inline_dwo_digest = blake3::hash(&inline_dwo_bytes).to_hex().to_string();
+        let inline_outputs_meta = vec![
+            OutputFile {
+                rel_path: "deps/inline_bin".to_string(),
+                digest: inline_bin_digest.clone(),
+                size_bytes: inline_bin_bytes.len() as u64,
+                is_executable: true,
+            },
+            OutputFile {
+                rel_path: "deps/inline_bin.0.dwo".to_string(),
+                digest: inline_dwo_digest.clone(),
+                size_bytes: inline_dwo_bytes.len() as u64,
+                is_executable: false,
+            },
+        ];
+        let mut verified_bytes = HashMap::new();
+        verified_bytes.insert(inline_bin_digest.clone(), inline_bin_bytes.clone());
+        verified_bytes.insert(inline_dwo_digest.clone(), inline_dwo_bytes.clone());
+        record_ingested_inline_output_blobs(
+            &coord.state,
+            ns,
+            None,
+            &inline_outputs_meta,
+            &verified_bytes,
+            true,
+        )
+        .unwrap();
+        assert!(vis.is_visible(ns, &inline_bin_digest));
+        assert!(vis.is_visible(ns, &inline_dwo_digest));
+        assert!(
+            vis.remove_namespace_digest_if_linked_binary(ns, &inline_dwo_digest)
+                .unwrap()
+                .is_none(),
+            "inline .dwo-only digest must have is_linked_binary = false"
+        );
+        assert!(
+            vis.remove_namespace_digest_if_linked_binary(ns, &inline_bin_digest)
+                .unwrap()
+                .is_some(),
+            "inline linked binary digest must have is_linked_binary = true"
+        );
+
+        // 4. collect_inline_outputs_blocking never inlines .dwo outputs even when small.
+        coord
+            .state
+            .cas
+            .put_bytes(Some(&inline_bin_digest), false, &inline_bin_bytes, CAS_PIN_GRACE)
+            .unwrap();
+        coord
+            .state
+            .cas
+            .put_bytes(Some(&inline_dwo_digest), false, &inline_dwo_bytes, CAS_PIN_GRACE)
+            .unwrap();
+        let inlined = collect_inline_outputs_blocking(
+            Arc::clone(&coord.state.cas),
+            Arc::clone(&coord.state.hot_cache),
+            &inline_outputs_meta,
+            HashMap::new(),
+            &HashSet::new(),
+            false,
+        );
+        assert_eq!(inlined.len(), 1);
+        assert_eq!(inlined[0].digest, inline_bin_digest);
+
+        // 5. verify_and_pin_outputs_or_live authorizes live .dwo uploads with is_linked_binary = false.
+        let live_bin_bytes = b"live-bin-payload".to_vec();
+        let live_dwo_bytes = b"live-dwo-payload".to_vec();
+        let live_bin_digest = blake3::hash(&live_bin_bytes).to_hex().to_string();
+        let live_dwo_digest = blake3::hash(&live_dwo_bytes).to_hex().to_string();
+        let live_bin_chunk = encode_blob_chunks(&live_bin_digest, &live_bin_bytes)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let live_dwo_chunk = encode_blob_chunks(&live_dwo_digest, &live_dwo_bytes)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let live_bin_entry = coord.state.live_uploads.register_for_worker(
+            live_bin_digest.clone(),
+            live_bin_bytes.len() as u64,
+            PathBuf::from("/tmp/live-bin.tmp"),
+            live_bin_chunk,
+            Some("worker-1".to_string()),
+            None,
+        );
+        let live_dwo_entry = coord.state.live_uploads.register_for_worker(
+            live_dwo_digest.clone(),
+            live_dwo_bytes.len() as u64,
+            PathBuf::from("/tmp/live-dwo.tmp"),
+            live_dwo_chunk,
+            Some("worker-1".to_string()),
+            None,
+        );
+        let live_outputs = vec![
+            OutputFile {
+                rel_path: "deps/live_bin".to_string(),
+                digest: live_bin_digest,
+                size_bytes: live_bin_bytes.len() as u64,
+                is_executable: true,
+            },
+            OutputFile {
+                rel_path: "deps/live_bin.0.dwo".to_string(),
+                digest: live_dwo_digest,
+                size_bytes: live_dwo_bytes.len() as u64,
+                is_executable: false,
+            },
+        ];
+        verify_and_pin_outputs_or_live(
+            &coord.state,
+            ns,
+            &["worker-1"],
+            &live_outputs,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            live_bin_entry.begin_commit_namespaces(),
+            vec![(ns.to_string(), true)]
+        );
+        assert_eq!(
+            live_dwo_entry.begin_commit_namespaces(),
+            vec![(ns.to_string(), false)]
+        );
     }
 }
