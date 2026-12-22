@@ -368,7 +368,8 @@ main() {
         -DLLVM_TARGETS_TO_BUILD="X86;AArch64" \
         -DLLVM_INCLUDE_TESTS=OFF \
         -DLLVM_INCLUDE_BENCHMARKS=OFF \
-        -DLLVM_INCLUDE_EXAMPLES=OFF
+        -DLLVM_INCLUDE_EXAMPLES=OFF \
+        -DLLVM_ENABLE_LIBXML2=OFF
     run_cmd cmake --build "${stage1_build_dir}" -j "${JOBS}"
     run_cmd cmake --install "${stage1_build_dir}"
 
@@ -443,6 +444,7 @@ main() {
         -DLLVM_INCLUDE_TESTS=OFF
         -DLLVM_INCLUDE_BENCHMARKS=OFF
         -DLLVM_INCLUDE_EXAMPLES=OFF
+        -DLLVM_ENABLE_LIBXML2=OFF
     )
     if (( ENABLE_BOLT == 1 )); then
         stage2_cmake_args+=(
