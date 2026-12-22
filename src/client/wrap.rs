@@ -16,7 +16,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use crate::action_key::{validate_clippy_args, validate_clippy_disable_docs_links};
 use crate::client::cache::{BinaryBaseLogicalKey, BinaryBaseStatEntry, BinaryFileIdentity};
-use crate::client::cargo_cmd::{THINLTO_SCOPE_MARKER_FILE, check_or_write_thinlto_scope_marker};
+use crate::client::cargo_cmd::{
+    SPLIT_DEBUGINFO_MARKER_FILE, THINLTO_SCOPE_MARKER_FILE,
+    check_or_write_split_debuginfo_marker, check_or_write_thinlto_scope_marker,
+};
 use crate::client::classify::{
     Classification, ClassifiedLocalLink, ClassifiedRemote, CrateTimeKind, DagLocalContext,
     RemoteLinkKind, args_contain_link_arg_b, args_contain_target_cpu_native,
@@ -1131,6 +1134,7 @@ fn resolve_thinlto_scope_target_dir(
             break;
         }
         if anc.join(THINLTO_SCOPE_MARKER_FILE).is_file()
+            || anc.join(SPLIT_DEBUGINFO_MARKER_FILE).is_file()
             || anc.join("CACHEDIR.TAG").is_file()
             || anc.join(".rustc_info.json").is_file()
         {
@@ -2383,18 +2387,28 @@ async fn run_wrap_traced(
         return res;
     }
 
-    if let Some(target_dir) = resolve_thinlto_scope_target_dir(args, cwd, client_env)
-        && (config.client.has_thinlto_rewrites()
+    if let Some(target_dir) = resolve_thinlto_scope_target_dir(args, cwd, client_env) {
+        if (config.client.has_thinlto_rewrites()
             || target_dir.join(THINLTO_SCOPE_MARKER_FILE).exists())
-        && let Err(err) = check_or_write_thinlto_scope_marker(
-            &target_dir,
-            &config.client.thinlto_scope_fingerprint(),
-        )
-    {
-        if let Some(t) = trace.as_mut() {
-            t.set_outcome("error", Some(err.to_string()));
+            && let Err(err) = check_or_write_thinlto_scope_marker(
+                &target_dir,
+                &config.client.thinlto_scope_fingerprint(),
+            )
+        {
+            if let Some(t) = trace.as_mut() {
+                t.set_outcome("error", Some(err.to_string()));
+            }
+            return Ok(error_wrap_output(format!("{err:#}\n"), stream_stdio));
         }
-        return Ok(error_wrap_output(format!("{err:#}\n"), stream_stdio));
+        if let Err(err) = check_or_write_split_debuginfo_marker(
+            &target_dir,
+            config.client.split_debuginfo_marker_value(),
+        ) {
+            if let Some(t) = trace.as_mut() {
+                t.set_outcome("error", Some(err.to_string()));
+            }
+            return Ok(error_wrap_output(format!("{err:#}\n"), stream_stdio));
+        }
     }
 
     let manifest_dir_norm = client_env
