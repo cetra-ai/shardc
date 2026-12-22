@@ -11220,7 +11220,7 @@ async fn run_assigned_job(
                                 split_tools.as_ref().map_or(0, |t| t.llvm_major);
                             let split_uniquified = split_tools
                                 .as_ref()
-                                .is_some_and(|t| t.llvm_major > 0 && t.libllvm_path.is_some());
+                                .is_some_and(|t| t.supports_uniquified_split());
                             for (pin, cas_path, digest) in pinned_rlibs {
                                 pctx.prewarmer.try_enqueue(
                                     crate::worker::rlib_unpack::ProactiveRlibUnpackJob {
