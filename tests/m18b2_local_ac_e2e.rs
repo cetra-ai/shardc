@@ -64,6 +64,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTUP_TOOLCHAIN",
     "SHARDC_DISABLE",
     "SHARDC_NO_CACHE",
+    "SHARDC_SPLIT_DEBUGINFO",
     "SHARDC_CONFIG",
     "SHARDC_WRAPPER_MODE",
     "SHARDC_COLOCATED_WORKER",
@@ -1146,7 +1147,7 @@ fn find_crate_trace<'a>(records: &'a [TraceRecord], crate_name: &str) -> &'a Tra
 fn write_three_crate_workspace(root: &Path, tag: &str) {
     write_file(
         &root.join("Cargo.toml"),
-        "[workspace]\nresolver = \"2\"\nmembers = [\"lib_a\", \"lib_b\", \"app_bin\"]\n",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"lib_a\", \"lib_b\", \"app_bin\"]\n\n[profile.dev]\nsplit-debuginfo = \"off\"\n",
     );
     write_file(
         &root.join("lib_a/Cargo.toml"),

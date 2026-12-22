@@ -739,6 +739,9 @@ fn run() -> anyhow::Result<i32> {
             if let Some(cgu) = cli.thinlto_codegen_units {
                 config.client.thinlto_codegen_units = Some(cgu);
             }
+            if let Some(mode) = cli.split_debuginfo {
+                config.client.split_debuginfo = mode;
+            }
             if let Some(ca_cert) = cli.tls_ca_cert {
                 config.client.tls_ca_cert = Some(ca_cert.clone());
                 config.worker.tls_ca_cert = Some(ca_cert);

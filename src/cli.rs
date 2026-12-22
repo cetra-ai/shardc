@@ -84,6 +84,9 @@ pub struct Cli {
     /// Override `-C codegen-units=N` on ThinLTO-enabled `lib`/`rlib` crates (2..=256) to break up giant bitcode CGUs without changing third-party crates excluded by `--thinlto-scope`.
     #[arg(long, global = false, value_parser = clap::value_parser!(u32).range(2..=256))]
     pub thinlto_codegen_units: Option<u32>,
+    /// Control transparent Linux `-C split-debuginfo=unpacked` activation on debuginfo builds (`auto` = enabled unless `--thinlto-leader local|auto` link, `unpacked` = force, `off` = disable).
+    #[arg(long, value_enum, global = false)]
+    pub split_debuginfo: Option<crate::config::SplitDebuginfoMode>,
     #[arg(long, global = false)]
     pub tls_ca_cert: Option<PathBuf>,
     #[arg(long, global = false)]
@@ -3846,6 +3849,56 @@ mod tests {
                 assert_eq!(args, vec!["dist-file.json"]);
             }
             other => panic!("expected InternalDtltoDistributor, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_split_debuginfo_before_cargo_preserving_passthrough() {
+        let inv_default =
+            parse_invocation(&args(&["shardc", "cargo", "build"]), false).unwrap();
+        match inv_default {
+            Invocation::Command(cli) => {
+                assert_eq!(cli.split_debuginfo, None);
+            }
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let inv_off = parse_invocation(
+            &args(&["shardc", "--split-debuginfo=off", "cargo", "build"]),
+            false,
+        )
+        .unwrap();
+        match inv_off {
+            Invocation::Command(cli) => {
+                assert_eq!(
+                    cli.split_debuginfo,
+                    Some(crate::config::SplitDebuginfoMode::Off)
+                );
+                match cli.command {
+                    Command::Cargo { args } => assert_eq!(args, vec!["build"]),
+                    other => panic!("expected Command::Cargo, got {other:?}"),
+                }
+            }
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let inv_unpacked = parse_invocation(
+            &args(&["shardc", "--split-debuginfo", "unpacked", "cargo", "build"]),
+            false,
+        )
+        .unwrap();
+        match inv_unpacked {
+            Invocation::Command(cli) => {
+                assert_eq!(
+                    cli.split_debuginfo,
+                    Some(crate::config::SplitDebuginfoMode::Unpacked)
+                );
+                match cli.command {
+                    Command::Cargo { args } => assert_eq!(args, vec!["build"]),
+                    other => panic!("expected Command::Cargo, got {other:?}"),
+                }
+            }
+            other => panic!("expected Invocation::Command, got {other:?}"),
         }
     }
 }

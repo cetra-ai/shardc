@@ -77,6 +77,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTUP_TOOLCHAIN",
     "SHARDC_DISABLE",
     "SHARDC_NO_CACHE",
+    "SHARDC_SPLIT_DEBUGINFO",
     "SHARDC_CONFIG",
     "SHARDC_WRAPPER_MODE",
     "SHARDC_COLOCATED_WORKER",
@@ -1310,6 +1311,298 @@ async fn linux_split_debuginfo_unpacked_and_packed_build_and_cache_remotely() {
             "expected app_bin from_action_cache=true ({mode}): {bin_rec2:?}"
         );
     }
+
+    drop(env);
+    drop(proxy);
+    worker.shutdown().await;
+    coord.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linux_split_debuginfo_transparent_default_on_opt_out_and_marker_isolation_e2e() {
+    let coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn(&coord.coord_url, "w-split-dbg-m4", 4);
+    coord
+        .wait_for_worker_sysroot_lld_ready("w-split-dbg-m4", None)
+        .await;
+
+    let proxy = ClientGrpcProxy::start(coord.channel.clone()).await;
+    let env = ClientTestEnv::new_with_stable_fallback().await;
+
+    // 2-crate workspace with ZERO split-debuginfo settings in Cargo.toml or RUSTFLAGS.
+    let ws = TempDir::new().unwrap();
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"math_lib\", \"app_bin\"]\n",
+    );
+    write_file(
+        &ws.path().join("math_lib/Cargo.toml"),
+        "[package]\nname = \"math_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws.path().join("math_lib/src/lib.rs"),
+        "#[inline(always)]\npub fn inline_boom() {\n    panic!(\"m4-transparent-boom\");\n}\n",
+    );
+    write_file(
+        &ws.path().join("app_bin/Cargo.toml"),
+        "[package]\nname = \"app_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmath_lib = { path = \"../math_lib\" }\n",
+    );
+    write_file(
+        &ws.path().join("app_bin/src/main.rs"),
+        "fn main() {\n    math_lib::inline_boom();\n}\n",
+    );
+    env.generate_lockfile(ws.path()).await;
+
+    let scratch = TempDir::new().unwrap();
+    let cfg_path = scratch.path().join("shardc.toml");
+    write_file(
+        &cfg_path,
+        &format!(
+            "[client]\ncoordinator_url = \"{}\"\nthin_target = true\n",
+            proxy.proxy_url
+        ),
+    );
+    let cfg_arg = cfg_path.to_str().unwrap();
+
+    // Case 1: Transparent default-on (zero `-C split-debuginfo` in RUSTFLAGS or Cargo.toml).
+    let _ = proxy.take_observed_execute_args();
+    let trace1 = scratch.path().join("trace-m4-case1.jsonl");
+    let out1 = env
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
+        .env("SHARDC_TRACE_FILE", &trace1)
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out1, "M4 Case 1 transparent default-on cargo build");
+
+    let recs1 = parse_trace_jsonl(&trace1);
+    assert_eq!(find_crate_trace(&recs1, "math_lib").outcome, "remote_miss");
+    assert_eq!(find_crate_trace(&recs1, "app_bin").outcome, "remote_miss");
+
+    let exec_args1 = proxy.take_observed_execute_args();
+    assert_eq!(
+        exec_args1.len(),
+        2,
+        "expected 2 Execute calls (math_lib + app_bin) in Case 1, got {}",
+        exec_args1.len()
+    );
+    let case1_deps_dir = ws.path().join("target/shardc/debug/deps");
+    let expected_emit_remap1 = format!("/__shardc__/emit={}", case1_deps_dir.display());
+    let mut saw_math_lib = false;
+    for args in &exec_args1 {
+        let has_unpacked = args
+            .windows(2)
+            .any(|w| w[0] == "-C" && w[1] == "split-debuginfo=unpacked")
+            || args.iter().any(|a| {
+                a == "-Csplit-debuginfo=unpacked" || a == "--codegen=split-debuginfo=unpacked"
+            });
+        assert!(
+            has_unpacked,
+            "expected `-C split-debuginfo=unpacked` transparently injected in Case 1: {args:?}"
+        );
+        let has_emit_remap = args
+            .windows(2)
+            .any(|w| w[0] == "--remap-path-prefix" && w[1] == expected_emit_remap1);
+        assert!(
+            has_emit_remap,
+            "expected `--remap-path-prefix {expected_emit_remap1}` in Case 1: {args:?}"
+        );
+        let is_math_lib = args
+            .windows(2)
+            .any(|w| w[0] == "--crate-name" && w[1] == "math_lib")
+            || args.iter().any(|a| a == "--crate-name=math_lib");
+        if is_math_lib {
+            saw_math_lib = true;
+            let has_extra_filename = args
+                .windows(2)
+                .any(|w| w[0] == "-C" && w[1].starts_with("extra-filename="))
+                || args.iter().any(|a| {
+                    a.starts_with("-Cextra-filename=") || a.starts_with("--codegen=extra-filename=")
+                });
+            assert!(
+                has_extra_filename,
+                "expected native Linux math_lib to preserve `-C extra-filename=...`: {args:?}"
+            );
+        }
+    }
+    assert!(saw_math_lib, "expected math_lib ExecuteRequest in Case 1");
+
+    let case1_dwo_count = WalkDir::new(&case1_deps_dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_type().is_file() && e.path().extension().and_then(|x| x.to_str()) == Some("dwo")
+        })
+        .count();
+    assert!(
+        case1_dwo_count > 0,
+        "expected materialized .dwo files under {} in Case 1",
+        case1_deps_dir.display()
+    );
+    let case1_marker_path = ws.path().join("target/shardc/.shardc-split-debuginfo");
+    assert_eq!(
+        fs::read_to_string(&case1_marker_path).unwrap().trim(),
+        "unpacked",
+        "expected target/shardc/.shardc-split-debuginfo == unpacked"
+    );
+
+    let bin1 = ws.path().join("target/shardc/debug/app_bin");
+    assert_is_elf64_executable_0755(&bin1);
+    let run1 = Command::new(&bin1)
+        .current_dir("/tmp")
+        .env("RUST_BACKTRACE", "1")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !run1.status.success(),
+        "expected Case 1 app_bin panic exit, got {:?}",
+        run1.status
+    );
+    let stderr1 = String::from_utf8_lossy(&run1.stderr);
+    assert!(
+        stderr1.contains("m4-transparent-boom"),
+        "expected panic payload in Case 1 stderr:\n{stderr1}"
+    );
+    assert!(
+        stderr1.contains("math_lib::inline_boom"),
+        "expected inlined frame `math_lib::inline_boom` in Case 1 RUST_BACKTRACE=1 stderr:\n{stderr1}"
+    );
+
+    // Case 2: Explicit user `-C split-debuginfo=off` in RUSTFLAGS is respected.
+    let case2_td = scratch.path().join("case2-target");
+    let _ = proxy.take_observed_execute_args();
+    let trace2 = scratch.path().join("trace-m4-case2.jsonl");
+    let out2 = env
+        .shardc_command(
+            ws.path(),
+            &[
+                "--config",
+                cfg_arg,
+                "cargo",
+                "build",
+                "--target-dir",
+                case2_td.to_str().unwrap(),
+            ],
+        )
+        .env("RUSTFLAGS", "-C split-debuginfo=off")
+        .env("SHARDC_TRACE_FILE", &trace2)
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out2, "M4 Case 2 explicit RUSTFLAGS -C split-debuginfo=off");
+
+    let exec_args2 = proxy.take_observed_execute_args();
+    assert_eq!(
+        exec_args2.len(),
+        2,
+        "expected 2 Execute calls in Case 2, got {}",
+        exec_args2.len()
+    );
+    for args in &exec_args2 {
+        let has_unpacked = args.iter().any(|a| a.contains("split-debuginfo=unpacked"));
+        assert!(
+            !has_unpacked,
+            "expected `-C split-debuginfo=unpacked` NOT injected when RUSTFLAGS=-C split-debuginfo=off: {args:?}"
+        );
+        let has_off = args
+            .windows(2)
+            .any(|w| w[0] == "-C" && w[1] == "split-debuginfo=off")
+            || args
+                .iter()
+                .any(|a| a == "-Csplit-debuginfo=off" || a == "--codegen=split-debuginfo=off");
+        assert!(
+            has_off,
+            "expected explicit `-C split-debuginfo=off` preserved in Case 2: {args:?}"
+        );
+    }
+    let case2_dwo_count = WalkDir::new(&case2_td)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_type().is_file() && e.path().extension().and_then(|x| x.to_str()) == Some("dwo")
+        })
+        .count();
+    assert_eq!(
+        case2_dwo_count, 0,
+        "expected 0 .dwo files in Case 2 under {}",
+        case2_td.display()
+    );
+
+    // Case 3: `--split-debuginfo=off` opt-out routes to `target/shardc-nosd` without colliding with Case 1.
+    let _ = proxy.take_observed_execute_args();
+    let trace3 = scratch.path().join("trace-m4-case3.jsonl");
+    let out3 = env
+        .shardc_command(
+            ws.path(),
+            &["--config", cfg_arg, "--split-debuginfo=off", "cargo", "build"],
+        )
+        .env("SHARDC_TRACE_FILE", &trace3)
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out3, "M4 Case 3 --split-debuginfo=off cargo build");
+
+    let nosd_dir = ws.path().join("target/shardc-nosd");
+    let bin3 = nosd_dir.join("debug/app_bin");
+    assert_is_elf64_executable_0755(&bin3);
+    assert_eq!(
+        fs::read_to_string(nosd_dir.join(".shardc-split-debuginfo"))
+            .unwrap()
+            .trim(),
+        "off",
+        "expected target/shardc-nosd/.shardc-split-debuginfo == off"
+    );
+    assert_eq!(
+        fs::read_to_string(&case1_marker_path).unwrap().trim(),
+        "unpacked",
+        "expected Case 1 target/shardc/.shardc-split-debuginfo to remain unpacked"
+    );
+    let case3_dwo_count = WalkDir::new(&nosd_dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_type().is_file() && e.path().extension().and_then(|x| x.to_str()) == Some("dwo")
+        })
+        .count();
+    assert_eq!(
+        case3_dwo_count, 0,
+        "expected 0 .dwo files under target/shardc-nosd in Case 3"
+    );
+
+    // Case 4: `.shardc-split-debuginfo` marker conflict rejection when mixing modes in the same target dir.
+    let case1_td = ws.path().join("target/shardc");
+    let out4 = env
+        .shardc_command(
+            ws.path(),
+            &[
+                "--config",
+                cfg_arg,
+                "--split-debuginfo=off",
+                "cargo",
+                "build",
+                "--target-dir",
+                case1_td.to_str().unwrap(),
+            ],
+        )
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !out4.status.success(),
+        "expected Case 4 marker conflict to fail, got success:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out4.stdout),
+        String::from_utf8_lossy(&out4.stderr),
+    );
+    let stderr4 = String::from_utf8_lossy(&out4.stderr);
+    assert!(
+        stderr4.contains(".shardc-split-debuginfo"),
+        "expected `.shardc-split-debuginfo` in Case 4 stderr:\n{stderr4}"
+    );
+    assert!(
+        stderr4.contains("conflicts with current split-debuginfo"),
+        "expected `conflicts with current split-debuginfo` in Case 4 stderr:\n{stderr4}"
+    );
 
     drop(env);
     drop(proxy);

@@ -2705,7 +2705,8 @@ pub fn classify_driver_args_for_host_with_sysroot(
             local_only!("missing bundling static library in target native search dirs");
         };
         let mut strip_indices = linker_only_codegen_indices;
-        let preserve_extra_filename_for_split_dwarf = effective_target.contains("linux")
+        let preserve_extra_filename_for_split_dwarf = (effective_target.contains("linux")
+            || (effective_target.is_empty() && cfg!(target_os = "linux")))
             && debuginfo_enabled
             && split_debuginfo.as_deref() == Some("unpacked");
         let stripped_extra_filename =
@@ -6158,6 +6159,41 @@ mod tests {
                 );
             }
             other => panic!("expected RemoteEligible for unpacked Linux metadata-only, got {other:?}"),
+        }
+
+        // 7. Native Linux host without `--target` (`default_target_triple = None`) with
+        //    debuginfo=2 + split-debuginfo=unpacked preserves `-C extra-filename` on `.rlib`.
+        if cfg!(target_os = "linux") {
+            let native_unpacked_rlib_args = s(&[
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "debuginfo=2",
+                "-C",
+                "split-debuginfo=unpacked",
+                "-C",
+                "extra-filename=-native123",
+                "src/lib.rs",
+            ]);
+            match classify_rustc_args(&native_unpacked_rlib_args, cwd, Some(cwd), None, None, &[])
+            {
+                Classification::RemoteEligible(remote) => {
+                    assert_eq!(remote.extra_filename, None);
+                    assert!(
+                        remote
+                            .normalized_args
+                            .windows(2)
+                            .any(|w| w == ["-C", "extra-filename=-native123"]),
+                        "expected native Linux unpacked rlib without --target to preserve -C extra-filename: {:?}",
+                        remote.normalized_args
+                    );
+                }
+                other => {
+                    panic!("expected RemoteEligible for native unpacked Linux rlib, got {other:?}")
+                }
+            }
         }
     }
 

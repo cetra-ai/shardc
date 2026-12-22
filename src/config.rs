@@ -224,6 +224,58 @@ impl std::str::FromStr for ThinLtoLeaderMode {
 pub const MIN_THINLTO_CODEGEN_UNITS: u32 = 2;
 pub const MAX_THINLTO_CODEGEN_UNITS: u32 = 256;
 
+/// Controls transparent Linux `-C split-debuginfo=unpacked` activation on debuginfo builds.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SplitDebuginfoMode {
+    /// Transparently inject `-C split-debuginfo=unpacked` on Linux debuginfo compiles unless
+    /// an explicit `-C split-debuginfo=...` flag is present (deferring on explicit
+    /// `--thinlto-leader local|auto` linker-plugin-lto links).
+    #[default]
+    Auto,
+    /// Force transparent `-C split-debuginfo=unpacked` on Linux debuginfo compiles (routing
+    /// `--thinlto-leader local|auto` to remote leader) unless an explicit `-C split-debuginfo=...`
+    /// flag is present.
+    Unpacked,
+    /// Disable transparent split-debuginfo injection (respects explicit user flags only).
+    Off,
+}
+
+impl SplitDebuginfoMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Unpacked => "unpacked",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl std::str::FromStr for SplitDebuginfoMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "unpacked" => Ok(Self::Unpacked),
+            "off" => Ok(Self::Off),
+            other => Err(format!(
+                "invalid split_debuginfo mode {other:?} (expected one of: auto, unpacked, off)"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct ClientConfig {
@@ -282,6 +334,7 @@ pub struct ClientConfig {
     pub thinlto_crates: Vec<String>,
     pub thinlto_leader: ThinLtoLeaderMode,
     pub thinlto_codegen_units: Option<u32>,
+    pub split_debuginfo: SplitDebuginfoMode,
 }
 
 impl Default for ClientConfig {
@@ -342,6 +395,7 @@ impl Default for ClientConfig {
             thinlto_crates: Vec::new(),
             thinlto_leader: ThinLtoLeaderMode::default(),
             thinlto_codegen_units: None,
+            split_debuginfo: SplitDebuginfoMode::default(),
         }
     }
 }
@@ -375,6 +429,16 @@ impl ClientConfig {
         match self.thinlto_codegen_units {
             Some(cgu) => format!("{base}:cgu{cgu}"),
             None => base,
+        }
+    }
+
+    /// Canonical target-dir marker value for `.shardc-split-debuginfo` on Linux.
+    /// Independent of `thinlto_leader` so switching between `--thinlto-leader local` and `remote`
+    /// in a shared target dir never false-positives.
+    pub const fn split_debuginfo_marker_value(&self) -> &'static str {
+        match self.split_debuginfo {
+            SplitDebuginfoMode::Auto | SplitDebuginfoMode::Unpacked => "unpacked",
+            SplitDebuginfoMode::Off => "off",
         }
     }
 }
@@ -1021,6 +1085,13 @@ impl Config {
                         Some(parse_env_int("SHARDC_THINLTO_CODEGEN_UNITS", trimmed)?);
                 }
             }
+        }
+        if let Some(val) = env("SHARDC_SPLIT_DEBUGINFO")
+            && !val.trim().is_empty()
+        {
+            config.client.split_debuginfo = val
+                .parse::<SplitDebuginfoMode>()
+                .map_err(|e| anyhow::anyhow!("invalid SHARDC_SPLIT_DEBUGINFO={val:?}: {e}"))?;
         }
         if let Some(val) = env("SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES") {
             config.client.thin_target_max_local_hydrate_bytes =
@@ -7263,6 +7334,59 @@ thinlto_crates = ["arrow-arith", "databend_common", "arrow_arith", " "]
             err.to_string()
                 .contains("SHARDC_WORKER_DELTA_BASE_CACHE_MAX_BYTES"),
             "expected error to mention SHARDC_WORKER_DELTA_BASE_CACHE_MAX_BYTES, got: {err}"
+        );
+    }
+
+    #[test]
+    fn split_debuginfo_defaults_toml_env_validation_and_marker_value() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(default_cfg.client.split_debuginfo, SplitDebuginfoMode::Auto);
+        assert_eq!(default_cfg.client.split_debuginfo_marker_value(), "unpacked");
+
+        for (raw, expected, expected_marker) in [
+            ("auto", SplitDebuginfoMode::Auto, "unpacked"),
+            ("unpacked", SplitDebuginfoMode::Unpacked, "unpacked"),
+            ("off", SplitDebuginfoMode::Off, "off"),
+        ] {
+            let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+            writeln!(toml_file, "[client]\nsplit_debuginfo = \"{raw}\"\n").unwrap();
+            let toml_cfg = Config::load_with_env(Some(toml_file.path()), &|_| None).unwrap();
+            assert_eq!(toml_cfg.client.split_debuginfo, expected);
+            assert_eq!(toml_cfg.client.split_debuginfo.as_str(), raw);
+            assert_eq!(
+                toml_cfg.client.split_debuginfo_marker_value(),
+                expected_marker
+            );
+        }
+
+        let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(toml_file, "[client]\nsplit_debuginfo = \"off\"\n").unwrap();
+
+        let env_unpacked = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_SPLIT_DEBUGINFO" => Some("unpacked".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            env_unpacked.client.split_debuginfo,
+            SplitDebuginfoMode::Unpacked
+        );
+
+        let empty_ignored = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_SPLIT_DEBUGINFO" => Some("   ".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(empty_ignored.client.split_debuginfo, SplitDebuginfoMode::Off);
+
+        let err = Config::load_with_env(None, &|k| match k {
+            "SHARDC_SPLIT_DEBUGINFO" => Some("packed".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SHARDC_SPLIT_DEBUGINFO"),
+            "expected error to mention SHARDC_SPLIT_DEBUGINFO, got: {err}"
         );
     }
 }
