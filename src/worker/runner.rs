@@ -214,7 +214,8 @@ const WORKER_CAS_POOL_SIZE: usize = 4;
 const MAX_WORKER_CONCURRENT_CAS_DOWNLOADS: usize = 16;
 const BATCH_DOWNLOAD_MAX_DIGESTS: usize = 64;
 const MAX_CONCURRENT_BG_UPLOADS: usize = 4;
-const MAX_BG_UPLOAD_STAGED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const MAX_BG_UPLOAD_STAGED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const DEFERRED_BG_UPLOAD_MAX_PAUSE: Duration = Duration::from_secs(60);
 const DELTA_DEFER_FULL_UPLOAD_MIN_BYTES: u64 = 64 * 1024 * 1024;
 const UPLOAD_STAGING_DIR_NAME: &str = ".upload-staging";
 
@@ -368,6 +369,46 @@ impl Drop for BgUploadReservation {
     }
 }
 
+struct ForegroundLinkGuard {
+    fg_link_tx: watch::Sender<usize>,
+}
+
+impl Drop for ForegroundLinkGuard {
+    fn drop(&mut self) {
+        self.fg_link_tx.send_modify(|c| *c = c.saturating_sub(1));
+    }
+}
+
+struct DeferredPauseGate {
+    fg_link_rx: watch::Receiver<usize>,
+    remaining_budget: Duration,
+}
+
+impl DeferredPauseGate {
+    async fn wait_if_paused(&mut self) {
+        if self.remaining_budget.is_zero() {
+            return;
+        }
+        if *self.fg_link_rx.borrow_and_update() == 0 {
+            return;
+        }
+        let started = tokio::time::Instant::now();
+        match tokio::time::timeout(
+            self.remaining_budget,
+            self.fg_link_rx.wait_for(|&active| active == 0),
+        )
+        .await
+        {
+            Ok(_) => {
+                self.remaining_budget = self.remaining_budget.saturating_sub(started.elapsed());
+            }
+            Err(_) => {
+                self.remaining_budget = Duration::ZERO;
+            }
+        }
+    }
+}
+
 struct BackgroundUploadSupervisor {
     staging_dir: PathBuf,
     max_staged_bytes: u64,
@@ -375,12 +416,15 @@ struct BackgroundUploadSupervisor {
     staged_bytes: Arc<AtomicU64>,
     tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     staged_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    fg_link_tx: watch::Sender<usize>,
+    max_deferred_pause: Mutex<Duration>,
     #[cfg(test)]
     force_rename: AtomicBool,
 }
 
 impl BackgroundUploadSupervisor {
     fn new(staging_dir: PathBuf) -> Self {
+        let (fg_link_tx, _) = watch::channel(0);
         Self {
             staging_dir,
             max_staged_bytes: MAX_BG_UPLOAD_STAGED_BYTES,
@@ -388,6 +432,8 @@ impl BackgroundUploadSupervisor {
             staged_bytes: Arc::new(AtomicU64::new(0)),
             tasks: Arc::new(Mutex::new(Vec::new())),
             staged_paths: Arc::new(Mutex::new(HashSet::new())),
+            fg_link_tx,
+            max_deferred_pause: Mutex::new(DEFERRED_BG_UPLOAD_MAX_PAUSE),
             #[cfg(test)]
             force_rename: AtomicBool::new(false),
         }
@@ -395,6 +441,7 @@ impl BackgroundUploadSupervisor {
 
     #[cfg(test)]
     fn with_limits(staging_dir: PathBuf, max_concurrent: usize, max_staged_bytes: u64) -> Self {
+        let (fg_link_tx, _) = watch::channel(0);
         Self {
             staging_dir,
             max_staged_bytes,
@@ -402,8 +449,36 @@ impl BackgroundUploadSupervisor {
             staged_bytes: Arc::new(AtomicU64::new(0)),
             tasks: Arc::new(Mutex::new(Vec::new())),
             staged_paths: Arc::new(Mutex::new(HashSet::new())),
+            fg_link_tx,
+            max_deferred_pause: Mutex::new(DEFERRED_BG_UPLOAD_MAX_PAUSE),
             force_rename: AtomicBool::new(false),
         }
+    }
+
+    fn acquire_foreground_link_guard(&self) -> ForegroundLinkGuard {
+        self.fg_link_tx.send_modify(|c| *c = c.saturating_add(1));
+        ForegroundLinkGuard {
+            fg_link_tx: self.fg_link_tx.clone(),
+        }
+    }
+
+    fn deferred_pause_gate(&self) -> DeferredPauseGate {
+        let budget = *self
+            .max_deferred_pause
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        DeferredPauseGate {
+            fg_link_rx: self.fg_link_tx.subscribe(),
+            remaining_budget: budget,
+        }
+    }
+
+    #[cfg(test)]
+    fn set_max_deferred_pause(&self, d: Duration) {
+        *self
+            .max_deferred_pause
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = d;
     }
 
     #[cfg(test)]
@@ -589,13 +664,15 @@ fn spawn_file_chunk_stream(
     digest: String,
     path: PathBuf,
     size_bytes: u64,
+    mut pause_gate: Option<DeferredPauseGate>,
 ) -> (
     mpsc::Receiver<BlobChunk>,
     Arc<Mutex<Option<String>>>,
     AbortOnDrop,
     AbortOnDrop,
 ) {
-    let (res_tx, mut res_rx) = mpsc::channel::<Result<BlobChunk, CasError>>(8);
+    let res_cap = if pause_gate.is_some() { 2 } else { 8 };
+    let (res_tx, mut res_rx) = mpsc::channel::<Result<BlobChunk, CasError>>(res_cap);
     let (chunk_tx, chunk_rx) = mpsc::channel::<BlobChunk>(8);
     let enc_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let enc_guard = AbortOnDrop(spawn_stream_encode_file_chunks(
@@ -608,12 +685,26 @@ fn spawn_file_chunk_stream(
     ));
     let enc_err_c = Arc::clone(&enc_err);
     let bridge_guard = AbortOnDrop(tokio::spawn(async move {
-        while let Some(res) = res_rx.recv().await {
+        let mut sent_first = false;
+        loop {
+            if sent_first
+                && let Some(gate) = pause_gate.as_mut()
+            {
+                tokio::select! {
+                    biased;
+                    () = chunk_tx.closed() => break,
+                    () = gate.wait_if_paused() => {}
+                }
+            }
+            let Some(res) = res_rx.recv().await else {
+                break;
+            };
             match res {
                 Ok(chunk) => {
                     if chunk_tx.send(chunk).await.is_err() {
                         break;
                     }
+                    sent_first = true;
                 }
                 Err(e) => {
                     *enc_err_c.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
@@ -1554,7 +1645,7 @@ impl GrpcOutputUploader {
                             }
                         }
                         let (chunk_rx, enc_err, mut enc_guard, mut bridge_guard) =
-                            spawn_file_chunk_stream(digest.clone(), path, size_bytes);
+                            spawn_file_chunk_stream(digest.clone(), path, size_bytes, None);
 
                         let rpc_res = task_client
                             .upload_blob(ReceiverStream::new(chunk_rx))
@@ -1802,12 +1893,14 @@ impl GrpcOutputUploader {
             let digest_c = digest.clone();
             let size_bytes_c = *size_bytes;
             let staged_file_c = Arc::clone(staged_file);
+            let pause_gate = force_live_for_delta.then(|| supervisor.deferred_pause_gate());
 
             join_set.spawn(async move {
                 let (chunk_rx, enc_err, enc_guard, bridge_guard) = spawn_file_chunk_stream(
                     digest_c.clone(),
                     staged_file_c.path.clone(),
                     size_bytes_c,
+                    pause_gate,
                 );
 
                 let resp = match task_client
@@ -10358,7 +10451,15 @@ async fn run_assigned_job(
         && crate::worker::executor::should_pipeline_rmeta(&req.normalized_args);
     let allow_overlapped_upload =
         crate::action_key::should_allow_overlapped_upload(&req) && validated_shard.is_none();
-    let conditional_overlapped_upload_cap = if crate::action_key::request_is_linked_binary(&req)
+    let is_linked_binary_job = crate::action_key::request_is_linked_binary(&req);
+    let _fg_link_guard = is_linked_binary_job
+        .then(|| {
+            bg_uploads
+                .as_ref()
+                .map(|sup| sup.acquire_foreground_link_guard())
+        })
+        .flatten();
+    let conditional_overlapped_upload_cap = if is_linked_binary_job
         && !crate::action_key::should_skip_action_cache(&req)
         && !req.omit_output_blobs
         && validated_shard.is_none()
@@ -10369,7 +10470,7 @@ async fn run_assigned_job(
     };
     let is_delta_eligible_job = !req.omit_output_blobs
         && validated_shard.is_none()
-        && crate::action_key::request_is_linked_binary(&req)
+        && is_linked_binary_job
         && sandbox_mgr.delta_base_cache.is_enabled();
     let binary_delta_ctx = is_delta_eligible_job.then(|| {
         let base_digest = (!req.delta_base_digest.is_empty()
@@ -18460,6 +18561,211 @@ mod tests {
             !staged_2_path.exists(),
             "expected shutdown() to abort stalled upload and clean staged file 2"
         );
+    }
+
+    #[tokio::test]
+    async fn deferred_pause_gate_pauses_chunks_after_first_until_foreground_link_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = BackgroundUploadSupervisor::new(dir.path().join(UPLOAD_STAGING_DIR_NAME));
+        let payload = make_prng_bytes(3 * CHUNK_SIZE_BYTES, 0x1122_3344_5566_7788);
+        let digest = blake3::hash(&payload).to_hex().to_string();
+        let path = dir.path().join("deferred-3m.bin");
+        std::fs::write(&path, &payload).unwrap();
+
+        let guard1 = Some(supervisor.acquire_foreground_link_guard());
+        let guard2 = Some(supervisor.acquire_foreground_link_guard());
+
+        let (mut chunk_rx, enc_err, _enc_guard, _bridge_guard) = spawn_file_chunk_stream(
+            digest,
+            path,
+            payload.len() as u64,
+            Some(supervisor.deferred_pause_gate()),
+        );
+
+        let chunk0 = tokio::time::timeout(Duration::from_secs(2), chunk_rx.recv())
+            .await
+            .expect("chunk 0 should arrive promptly while guards are held")
+            .expect("expected chunk 0");
+        assert_eq!(chunk0.offset, 0);
+
+        let mut reconstructed =
+            decompress_chunk(&chunk0.zstd_data, chunk0.raw_len as usize).unwrap();
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), chunk_rx.recv())
+                .await
+                .is_err(),
+            "chunk 1 must stay paused while both foreground link guards are held"
+        );
+
+        drop(guard1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), chunk_rx.recv())
+                .await
+                .is_err(),
+            "chunk 1 must stay paused while nested foreground link guard2 is still held"
+        );
+
+        drop(guard2);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(chunk) = chunk_rx.recv().await {
+                let bytes = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize).unwrap();
+                reconstructed.extend_from_slice(&bytes);
+            }
+        })
+        .await
+        .expect("remaining chunks should stream promptly after guard2 drops");
+
+        assert!(enc_err.lock().unwrap().is_none());
+        assert_eq!(reconstructed, payload);
+    }
+
+    #[tokio::test]
+    async fn deferred_pause_gate_respects_max_pause_budget_and_non_deferred_never_pauses() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = BackgroundUploadSupervisor::new(dir.path().join(UPLOAD_STAGING_DIR_NAME));
+        supervisor.set_max_deferred_pause(Duration::from_millis(200));
+
+        let _guard = supervisor.acquire_foreground_link_guard();
+        let payload = make_prng_bytes(3 * CHUNK_SIZE_BYTES, 0x99aa_bbcc_ddee_ff00);
+        let digest = blake3::hash(&payload).to_hex().to_string();
+        let path = dir.path().join("budget-3m.bin");
+        std::fs::write(&path, &payload).unwrap();
+
+        let (mut chunk_rx, enc_err, _enc_guard, _bridge_guard) = spawn_file_chunk_stream(
+            digest.clone(),
+            path.clone(),
+            payload.len() as u64,
+            Some(supervisor.deferred_pause_gate()),
+        );
+
+        let chunk0 = tokio::time::timeout(Duration::from_secs(2), chunk_rx.recv())
+            .await
+            .expect("chunk 0 should arrive immediately")
+            .expect("expected chunk 0");
+        assert_eq!(chunk0.offset, 0);
+        let mut reconstructed =
+            decompress_chunk(&chunk0.zstd_data, chunk0.raw_len as usize).unwrap();
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), chunk_rx.recv())
+                .await
+                .is_err(),
+            "chunk 1 must pause initially while foreground guard is held"
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(chunk) = chunk_rx.recv().await {
+                let bytes = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize).unwrap();
+                reconstructed.extend_from_slice(&bytes);
+            }
+        })
+        .await
+        .expect("deferred upload should resume once 200ms pause budget expires");
+
+        assert!(enc_err.lock().unwrap().is_none());
+        assert_eq!(reconstructed, payload);
+
+        supervisor.set_max_deferred_pause(Duration::from_secs(10));
+        let (mut non_deferred_rx, non_deferred_err, _enc2, _bridge2) =
+            spawn_file_chunk_stream(digest, path, payload.len() as u64, None);
+
+        let mut non_deferred = Vec::with_capacity(payload.len());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(chunk) = non_deferred_rx.recv().await {
+                let bytes = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize).unwrap();
+                non_deferred.extend_from_slice(&bytes);
+            }
+        })
+        .await
+        .expect("non-deferred chunk stream must never pause while guard is held");
+
+        assert!(non_deferred_err.lock().unwrap().is_none());
+        assert_eq!(non_deferred, payload);
+    }
+
+    #[tokio::test]
+    async fn upload_blob_entries_live_inner_force_live_for_delta_registers_while_guard_held_and_commits_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging_dir = dir.path().join(UPLOAD_STAGING_DIR_NAME);
+        let cas = CasStore::open(
+            dir.path().join("cas"),
+            crate::cas::CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+
+        let payload = make_prng_bytes(3 * CHUNK_SIZE_BYTES, 0x2468_ace0_1357_9bdf);
+        let digest = blake3::hash(&payload).to_hex().to_string();
+        let src_path = dir.path().join("deferred_live_bin");
+        std::fs::write(&src_path, &payload).unwrap();
+
+        let (_gate_tx, gate_rx) = tokio::sync::watch::channel(true);
+        let mock_cas = MockLiveCas::new(MockLiveUploadMode::AcceptWithCommitGate(gate_rx));
+        let (client, server_task) = spawn_mock_live_cas(mock_cas.clone()).await;
+
+        let cas_pool = Arc::new(WorkerCasPool::from_single(client));
+        let supervisor = Arc::new(BackgroundUploadSupervisor::new(staging_dir));
+        let guard = Some(supervisor.acquire_foreground_link_guard());
+
+        let uploader = GrpcOutputUploader {
+            cas_pool,
+            cas,
+            bg_uploads: Some(Arc::clone(&supervisor)),
+            allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
+            local_cas_for_direct_fetch: None,
+            binary_delta_ctx: None,
+            produced_binary_delta: std::sync::Mutex::new(None),
+            proactive_rlib_ctx: None,
+            produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            uploader.upload_blob_entries_live_inner(
+                vec![OutputUploadEntry {
+                    digest: digest.clone(),
+                    is_executable: true,
+                    is_linked_binary: true,
+                    rel_path: "deps/deferred_live_bin".to_string(),
+                    payload: OutputUploadPayload::File {
+                        path: src_path,
+                        size_bytes: payload.len() as u64,
+                    },
+                }],
+                true,
+            ),
+        )
+        .await
+        .expect("force_live_for_delta upload registration timed out while guard held")
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            supervisor.staged_bytes() > 0,
+            "expected deferred upload to remain staged while foreground link guard is held"
+        );
+        assert!(
+            mock_cas.live_uploads.lock().unwrap().is_empty(),
+            "expected deferred upload to remain uncommitted while foreground link guard is held"
+        );
+
+        drop(guard);
+        let drained = supervisor
+            .wait_drained_until(tokio::time::Instant::now() + Duration::from_secs(5))
+            .await;
+        assert!(drained, "expected deferred upload to drain after guard dropped");
+        assert_eq!(supervisor.staged_bytes(), 0);
+        {
+            let live = mock_cas.live_uploads.lock().unwrap();
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].0, digest);
+            assert_eq!(live[0].1, payload);
+        }
+
+        supervisor.shutdown().await;
+        server_task.abort();
     }
 
     #[derive(Clone)]
