@@ -12001,12 +12001,16 @@ enum ResolvedDeltaBase {
         digest: String,
         path: PathBuf,
         expected_identity: BinaryFileIdentity,
-        /// True ONLY when `path == cand.emit_path` (the exact output path Cargo is replacing in
-        /// this invocation), preventing cross-hash artifact theft of older fingerprinted binaries.
+        /// True ONLY when `entry.emit_path == cand.emit_path` (either on `entry.emit_path`
+        /// directly, or on its Cargo-uplifted `target/<profile>/<bin>` when both entry and
+        /// candidate have `crate_type == "bin"`), preventing cross-hash artifact theft.
         allow_in_place: bool,
         /// Optional Cargo-uplifted hardlink peer (`target/<profile>/<bin>`) sharing the exact
-        /// same `(dev, ino)` as `path` when `path == cand.emit_path` and `crate_type == "bin"`.
+        /// same `(dev, ino)` as `path` when `path == cand.emit_path` and both have `crate_type == "bin"`.
         cargo_peer_path: Option<PathBuf>,
+        /// Optional pinned immutable `LocalCas` copy of the exact same `digest`, used as a
+        /// transparent out-of-place fallback if `EmitFile` is removed, mutated, or fails decode.
+        cas_fallback: Option<(PinGuard, PathBuf)>,
     },
 }
 
@@ -12014,12 +12018,6 @@ impl ResolvedDeltaBase {
     fn digest(&self) -> &str {
         match self {
             Self::LocalCas { digest, .. } | Self::EmitFile { digest, .. } => digest,
-        }
-    }
-
-    fn path(&self) -> &Path {
-        match self {
-            Self::LocalCas { path, .. } | Self::EmitFile { path, .. } => path,
         }
     }
 }
@@ -12102,6 +12100,22 @@ fn resolve_delta_base_for_request(
     candidate: Option<&BinaryDeltaCandidate>,
     has_staging_target: bool,
 ) -> Option<ResolvedDeltaBase> {
+    resolve_delta_base_for_request_with_min_bytes(
+        state,
+        req,
+        candidate,
+        has_staging_target,
+        crate::binary_delta::DEFAULT_IN_PLACE_MIN_BYTES,
+    )
+}
+
+fn resolve_delta_base_for_request_with_min_bytes(
+    state: &DaemonState,
+    req: &ExecuteRequest,
+    candidate: Option<&BinaryDeltaCandidate>,
+    has_staging_target: bool,
+    in_place_min_bytes: u64,
+) -> Option<ResolvedDeltaBase> {
     if !has_staging_target
         || req.omit_output_blobs
         || !crate::action_key::request_is_linked_binary(req)
@@ -12113,7 +12127,8 @@ fn resolve_delta_base_for_request(
         .binary_base_cache
         .lookup(&cand.emit_path, Some(&cand.logical_key))?;
 
-    // Tier 1: prefer immutable local_cas held under a PinGuard across the RPC + decode.
+    // Tier 1: locate and pin any matching immutable local_cas copy across the RPC + decode.
+    let mut cas_base: Option<(PinGuard, PathBuf)> = None;
     if let Some(ref cas) = state.local_cas {
         for exec_flag in [entry.is_executable, !entry.is_executable] {
             if let Ok((pin, size)) = cas.pin_with_size(
@@ -12122,24 +12137,34 @@ fn resolve_delta_base_for_request(
             ) && size == entry.size_bytes
                 && let Ok(path) = pin.path()
             {
-                return Some(ResolvedDeltaBase::LocalCas {
-                    digest: entry.digest,
-                    path,
-                    _pin: pin,
-                });
+                cas_base = Some((pin, path));
+                break;
             }
         }
     }
 
-    // Tier 2: unmutated on-disk emit file (or Cargo-uplifted hardlink copy) verified via
-    // symlink-free lstat matching the exact `(dev, ino, mtime, size)` identity.
-    if !entry.mutated_by_postprocess {
+    let same_emit_path = entry.emit_path == cand.emit_path;
+    let both_bin =
+        entry.logical_key.crate_type == "bin" && cand.logical_key.crate_type == "bin";
+    let both_exec_crate = matches!(entry.logical_key.crate_type.as_str(), "bin" | "test")
+        && matches!(cand.logical_key.crate_type.as_str(), "bin" | "test");
+    let prefer_in_place_emit = cfg!(target_os = "linux")
+        && !cand.may_mutate_on_materialize
+        && !entry.mutated_by_postprocess
+        && entry.is_executable
+        && same_emit_path
+        && both_exec_crate
+        && entry.size_bytes >= in_place_min_bytes;
+
+    // Tier 2 (or preferred on Linux for in-place-eligible >= in_place_min_bytes binaries, with
+    // `cas_base` preserved as `cas_fallback`): unmutated on-disk emit file (or Cargo-uplifted
+    // hardlink copy) verified via symlink-free lstat matching `(dev, ino, mtime, size)`.
+    if (cas_base.is_none() || prefer_in_place_emit) && !entry.mutated_by_postprocess {
         let uplifted_paths = candidate_uplifted_binary_paths(&entry);
         if let Ok(Some(id)) = BinaryFileIdentity::from_path_no_follow(&entry.emit_path)
             && id == entry.identity
         {
-            let same_emit_path = entry.emit_path == cand.emit_path;
-            let cargo_peer_path = if same_emit_path && entry.logical_key.crate_type == "bin" {
+            let cargo_peer_path = if same_emit_path && both_bin {
                 uplifted_paths.into_iter().find(|p| {
                     p != &entry.emit_path
                         && BinaryFileIdentity::from_path_no_follow(p)
@@ -12156,21 +12181,34 @@ fn resolve_delta_base_for_request(
                 expected_identity: entry.identity,
                 allow_in_place: same_emit_path,
                 cargo_peer_path,
+                cas_fallback: cas_base,
             });
         }
-        for path in uplifted_paths {
-            if let Ok(Some(id)) = BinaryFileIdentity::from_path_no_follow(&path)
-                && id == entry.identity
-            {
-                return Some(ResolvedDeltaBase::EmitFile {
-                    digest: entry.digest,
-                    path,
-                    expected_identity: entry.identity,
-                    allow_in_place: false,
-                    cargo_peer_path: None,
-                });
+        let uplifted_allow_in_place = same_emit_path && both_bin;
+        if cas_base.is_none() || uplifted_allow_in_place {
+            for path in uplifted_paths {
+                if let Ok(Some(id)) = BinaryFileIdentity::from_path_no_follow(&path)
+                    && id == entry.identity
+                {
+                    return Some(ResolvedDeltaBase::EmitFile {
+                        digest: entry.digest,
+                        path,
+                        expected_identity: entry.identity,
+                        allow_in_place: uplifted_allow_in_place,
+                        cargo_peer_path: None,
+                        cas_fallback: cas_base,
+                    });
+                }
             }
         }
+    }
+
+    if let Some((pin, path)) = cas_base {
+        return Some(ResolvedDeltaBase::LocalCas {
+            digest: entry.digest,
+            path,
+            _pin: pin,
+        });
     }
 
     None
@@ -12416,6 +12454,36 @@ async fn apply_binary_delta_to_staged(
             },
         }
 
+        fn open_regular_base_file(path: &Path) -> anyhow::Result<std::fs::File> {
+            #[cfg(not(unix))]
+            {
+                let sym_meta = std::fs::symlink_metadata(path).with_context(|| {
+                    format!("failed to stat delta base {}", path.display())
+                })?;
+                anyhow::ensure!(
+                    !sym_meta.file_type().is_symlink(),
+                    "delta base {} is a symlink",
+                    path.display()
+                );
+            }
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            let file = opts.open(path).with_context(|| {
+                format!("failed to open delta base {}", path.display())
+            })?;
+            let meta = file.metadata().with_context(|| {
+                format!("failed to stat delta base {}", path.display())
+            })?;
+            anyhow::ensure!(
+                meta.is_file(),
+                "delta base {} is not a regular file",
+                path.display()
+            );
+            Ok(file)
+        }
+
         let out_target = if let Some(cas) = cas_opt {
             std::fs::create_dir_all(cas.temp_dir()).with_context(|| {
                 format!(
@@ -12459,46 +12527,64 @@ async fn apply_binary_delta_to_staged(
             }
         };
 
-        let base_file = {
-            #[cfg(not(unix))]
-            {
-                let sym_meta = std::fs::symlink_metadata(base.path()).with_context(|| {
-                    format!("failed to stat delta base {}", base.path().display())
-                })?;
-                anyhow::ensure!(
-                    !sym_meta.file_type().is_symlink(),
-                    "delta base {} is a symlink",
-                    base.path().display()
-                );
+        let (base_file, in_place_paths, used_emit_base, cas_fallback_path): (
+            std::fs::File,
+            Option<(PathBuf, Option<PathBuf>)>,
+            bool,
+            Option<PathBuf>,
+        ) = match &base {
+            ResolvedDeltaBase::LocalCas { path, .. } => {
+                (open_regular_base_file(path)?, None, false, None)
             }
-            let mut opts = std::fs::OpenOptions::new();
-            opts.read(true);
-            #[cfg(unix)]
-            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-            let file = opts.open(base.path()).with_context(|| {
-                format!("failed to open delta base {}", base.path().display())
-            })?;
-            let meta = file.metadata().with_context(|| {
-                format!("failed to stat delta base {}", base.path().display())
-            })?;
-            anyhow::ensure!(
-                meta.is_file(),
-                "delta base {} is not a regular file",
-                base.path().display()
-            );
-            file
+            ResolvedDeltaBase::EmitFile {
+                path,
+                expected_identity,
+                allow_in_place,
+                cargo_peer_path,
+                cas_fallback,
+                ..
+            } => {
+                let emit_open_res: anyhow::Result<std::fs::File> = (|| {
+                    let f = open_regular_base_file(path)?;
+                    let actual_identity = BinaryFileIdentity::from_file(&f)
+                        .with_context(|| format!("failed to fstat delta base {}", path.display()))?;
+                    if actual_identity.as_ref() != Some(expected_identity) {
+                        anyhow::bail!("base_file_mutated");
+                    }
+                    Ok(f)
+                })();
+                match emit_open_res {
+                    Ok(file) => {
+                        let in_place = if *allow_in_place
+                            && allow_in_place_patch
+                            && !may_mutate_on_materialize
+                            && matches!(out_target, DecodeOutTarget::DirectStaging { .. })
+                        {
+                            Some((path.clone(), cargo_peer_path.clone()))
+                        } else {
+                            None
+                        };
+                        (
+                            file,
+                            in_place,
+                            true,
+                            cas_fallback.as_ref().map(|(_, p)| p.clone()),
+                        )
+                    }
+                    Err(emit_err) => {
+                        if let Some((_, fallback_path)) = cas_fallback {
+                            tracing::debug!(
+                                error = %emit_err,
+                                "emit delta base unavailable or mutated before decode; falling back to pinned LocalCas base"
+                            );
+                            (open_regular_base_file(fallback_path)?, None, false, None)
+                        } else {
+                            return Err(emit_err);
+                        }
+                    }
+                }
+            }
         };
-
-        if let ResolvedDeltaBase::EmitFile {
-            expected_identity, ..
-        } = &base
-        {
-            let actual_identity = BinaryFileIdentity::from_file(&base_file)
-                .with_context(|| format!("failed to fstat delta base {}", base.path().display()))?;
-            if actual_identity.as_ref() != Some(expected_identity) {
-                anyhow::bail!("base_file_mutated");
-            }
-        }
 
         let decode_out_path: &Path = match &out_target {
             DecodeOutTarget::CasWriteback { tmp_path, .. } => tmp_path.as_ref(),
@@ -12510,34 +12596,14 @@ async fn apply_binary_delta_to_staged(
         };
 
         let decode_opts = DeltaDecodeOptions {
-            in_place_base_path: match (&base, &out_target) {
-                (
-                    ResolvedDeltaBase::EmitFile {
-                        path,
-                        allow_in_place: true,
-                        ..
-                    },
-                    DecodeOutTarget::DirectStaging { .. },
-                ) if allow_in_place_patch && !may_mutate_on_materialize => Some(path.clone()),
-                _ => None,
-            },
-            in_place_cargo_peer_path: match (&base, &out_target) {
-                (
-                    ResolvedDeltaBase::EmitFile {
-                        allow_in_place: true,
-                        cargo_peer_path: Some(peer),
-                        ..
-                    },
-                    DecodeOutTarget::DirectStaging { .. },
-                ) if allow_in_place_patch && !may_mutate_on_materialize => Some(peer.clone()),
-                _ => None,
-            },
+            in_place_base_path: in_place_paths.as_ref().map(|(p, _)| p.clone()),
+            in_place_cargo_peer_path: in_place_paths.and_then(|(_, peer)| peer),
             cancel: Some(tracker_c.cancel_token()),
             ..Default::default()
         };
 
         let apply_started = Instant::now();
-        crate::binary_delta::decode_delta_from_file(
+        let decode_res = crate::binary_delta::decode_delta_from_file(
             &base_file,
             &base_digest_owned,
             &target_digest_owned,
@@ -12545,11 +12611,40 @@ async fn apply_binary_delta_to_staged(
             delta_source,
             &decode_opts,
             decode_out_path,
-        )
-        .context("binary delta decode failed")?;
+        );
+        drop(base_file);
+        if let Err(decode_err) = decode_res {
+            if used_emit_base
+                && !tracker_c.cancel_token().load(Ordering::Acquire)
+                && let Some(fallback_path) = cas_fallback_path
+            {
+                tracing::debug!(
+                    error = %decode_err,
+                    "binary delta decode against EmitFile failed; retrying out-of-place against pinned LocalCas base"
+                );
+                let _ = std::fs::remove_file(decode_out_path);
+                let fallback_file = open_regular_base_file(&fallback_path)?;
+                let fallback_opts = DeltaDecodeOptions {
+                    cancel: Some(tracker_c.cancel_token()),
+                    ..Default::default()
+                };
+                crate::binary_delta::decode_delta_from_file(
+                    &fallback_file,
+                    &base_digest_owned,
+                    &target_digest_owned,
+                    target_size,
+                    delta_source,
+                    &fallback_opts,
+                    decode_out_path,
+                )
+                .context("binary delta decode failed (LocalCas fallback)")?;
+                drop(fallback_file);
+            } else {
+                return Err(decode_err).context("binary delta decode failed");
+            }
+        }
         let delta_apply_ms = apply_started.elapsed().as_millis() as u64;
 
-        drop(base_file);
         drop(base);
         drop(delta_payload);
 
@@ -49283,6 +49378,371 @@ esac
         let cands_classic = candidate_uplifted_binary_paths(&classic_entry);
         assert!(cands_classic.contains(&PathBuf::from("/ws/target/release/my_app")));
         assert!(cands_classic.contains(&PathBuf::from("/ws/target/release/my-app")));
+    }
+
+    #[tokio::test]
+    async fn resolve_delta_base_enables_in_place_for_same_hash_uplifted_bin_and_blocks_cross_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = make_daemon_state_for_test(dir.path());
+        let req = make_linked_bin_test_request();
+
+        // 1. Same-hash "bin" where Cargo unlinked `emit_path` (`build/.../out/app_bin`) and only
+        //    the uplifted `<profile>/app-bin` exists -> `EmitFile { allow_in_place: true, cargo_peer_path: None }`.
+        let profile_dir = dir.path().join("target/x86_64-unknown-linux-gnu/release");
+        let emit_dir_101 = profile_dir.join("build/app-pkg/hash101/out");
+        std::fs::create_dir_all(&emit_dir_101).unwrap();
+        let emit_path_101 = emit_dir_101.join("app_bin");
+        let uplifted_101 = profile_dir.join("app-bin");
+        let base_bytes = vec![0x5Au8; 2048];
+        let base_digest = blake3::hash(&base_bytes).to_hex().to_string();
+        std::fs::write(&uplifted_101, &base_bytes).unwrap();
+        let id_101 = BinaryFileIdentity::from_path_no_follow(&uplifted_101)
+            .unwrap()
+            .unwrap();
+        let lk_101 = BinaryBaseLogicalKey {
+            emit_dir: emit_dir_101,
+            crate_name: "app_bin".to_string(),
+            crate_type: "bin".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        };
+        state.binary_base_cache.record(BinaryBaseStatEntry {
+            emit_path: emit_path_101.clone(),
+            logical_key: lk_101.clone(),
+            identity: id_101,
+            digest: base_digest.clone(),
+            size_bytes: base_bytes.len() as u64,
+            mutated_by_postprocess: false,
+            is_executable: true,
+            last_used_seq: 0,
+        });
+        let cand_101 = BinaryDeltaCandidate {
+            emit_path: emit_path_101,
+            logical_key: lk_101,
+            may_mutate_on_materialize: false,
+        };
+        let res_101 = resolve_delta_base_for_request(&state, &req, Some(&cand_101), true);
+        assert!(
+            matches!(
+                res_101,
+                Some(ResolvedDeltaBase::EmitFile {
+                    allow_in_place: true,
+                    cargo_peer_path: None,
+                    cas_fallback: None,
+                    ref path,
+                    ..
+                }) if path == &uplifted_101
+            ),
+            "expected same-hash uplifted bin to allow in-place without peer"
+        );
+
+        // 2. Cross-hash "bin" (`entry.emit_path != cand.emit_path`) -> `allow_in_place: false`.
+        let deps_dir = profile_dir.join("deps");
+        std::fs::create_dir_all(&deps_dir).unwrap();
+        let emit_path_old = deps_dir.join("cross_bin-11111111");
+        let emit_path_new = deps_dir.join("cross_bin-22222222");
+        let uplifted_cross = profile_dir.join("cross-bin");
+        std::fs::write(&uplifted_cross, &base_bytes).unwrap();
+        let id_cross = BinaryFileIdentity::from_path_no_follow(&uplifted_cross)
+            .unwrap()
+            .unwrap();
+        let lk_cross = BinaryBaseLogicalKey {
+            emit_dir: deps_dir.clone(),
+            crate_name: "cross_bin".to_string(),
+            crate_type: "bin".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        };
+        state.binary_base_cache.record(BinaryBaseStatEntry {
+            emit_path: emit_path_old,
+            logical_key: lk_cross.clone(),
+            identity: id_cross,
+            digest: base_digest.clone(),
+            size_bytes: base_bytes.len() as u64,
+            mutated_by_postprocess: false,
+            is_executable: true,
+            last_used_seq: 0,
+        });
+        let cand_cross = BinaryDeltaCandidate {
+            emit_path: emit_path_new,
+            logical_key: lk_cross,
+            may_mutate_on_materialize: false,
+        };
+        let res_cross = resolve_delta_base_for_request(&state, &req, Some(&cand_cross), true);
+        assert!(
+            matches!(
+                res_cross,
+                Some(ResolvedDeltaBase::EmitFile {
+                    allow_in_place: false,
+                    cargo_peer_path: None,
+                    ref path,
+                    ..
+                }) if path == &uplifted_cross
+            ),
+            "cross-hash uplifted bin must never allow in-place"
+        );
+
+        // 3. Same-hash "cdylib" where `deps/libfoo.so` is unlinked and only `<profile>/libfoo.so`
+        //    exists -> `allow_in_place: false`.
+        let emit_cdylib = deps_dir.join("libfoo.so");
+        let uplifted_cdylib = profile_dir.join("libfoo.so");
+        std::fs::write(&uplifted_cdylib, &base_bytes).unwrap();
+        let id_cdylib = BinaryFileIdentity::from_path_no_follow(&uplifted_cdylib)
+            .unwrap()
+            .unwrap();
+        let lk_cdylib = BinaryBaseLogicalKey {
+            emit_dir: deps_dir,
+            crate_name: "foo".to_string(),
+            crate_type: "cdylib".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        };
+        state.binary_base_cache.record(BinaryBaseStatEntry {
+            emit_path: emit_cdylib.clone(),
+            logical_key: lk_cdylib.clone(),
+            identity: id_cdylib,
+            digest: base_digest.clone(),
+            size_bytes: base_bytes.len() as u64,
+            mutated_by_postprocess: false,
+            is_executable: true,
+            last_used_seq: 0,
+        });
+        let cand_cdylib = BinaryDeltaCandidate {
+            emit_path: emit_cdylib,
+            logical_key: lk_cdylib,
+            may_mutate_on_materialize: false,
+        };
+        let res_cdylib = resolve_delta_base_for_request(&state, &req, Some(&cand_cdylib), true);
+        assert!(
+            matches!(
+                res_cdylib,
+                Some(ResolvedDeltaBase::EmitFile {
+                    allow_in_place: false,
+                    cargo_peer_path: None,
+                    ref path,
+                    ..
+                }) if path == &uplifted_cdylib
+            ),
+            "uplifted cdylib must never allow in-place"
+        );
+
+        // 4. With `state.local_cas` also holding the exact blob:
+        //    - >= in_place_min_bytes (1024): Linux prefers EmitFile with `cas_fallback: Some(_)`,
+        //      non-Linux picks LocalCas.
+        //    - < DEFAULT_IN_PLACE_MIN_BYTES: all platforms pick LocalCas.
+        let cas = CasStore::open(
+            dir.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        cas.put_bytes(Some(&base_digest), true, &base_bytes, CLIENT_CAS_PIN_GRACE)
+            .unwrap();
+        Arc::get_mut(&mut state).unwrap().local_cas = Some(Arc::clone(&cas));
+
+        let res_above_min =
+            resolve_delta_base_for_request_with_min_bytes(&state, &req, Some(&cand_101), true, 1024);
+        #[cfg(target_os = "linux")]
+        assert!(
+            matches!(
+                res_above_min,
+                Some(ResolvedDeltaBase::EmitFile {
+                    allow_in_place: true,
+                    cas_fallback: Some(_),
+                    ref path,
+                    ..
+                }) if path == &uplifted_101
+            ),
+            "Linux must prefer in-place EmitFile with cas_fallback when >= min_bytes"
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            matches!(res_above_min, Some(ResolvedDeltaBase::LocalCas { .. })),
+            "non-Linux must stay on LocalCas"
+        );
+
+        let res_below_min = resolve_delta_base_for_request_with_min_bytes(
+            &state,
+            &req,
+            Some(&cand_101),
+            true,
+            crate::binary_delta::DEFAULT_IN_PLACE_MIN_BYTES,
+        );
+        assert!(
+            matches!(res_below_min, Some(ResolvedDeltaBase::LocalCas { .. })),
+            "binaries smaller than in_place_min_bytes must stay on LocalCas"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_binary_delta_falls_back_to_cas_fallback_when_emit_file_mutated() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let cas = CasStore::open(
+            dir.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let cas_client = CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(
+            Endpoint::from_static("http://127.0.0.1:1").connect_lazy(),
+        ));
+        let http_client = reqwest::Client::new();
+        let tracker = SharedStagedTracker::new();
+        let output_staging_dir = dir.path().join("staging_out");
+
+        let base_bytes = make_synthetic_binary_bytes(7, 64 * 1024, 1024, b"BASE-BINARY-1");
+        let target_bytes = make_synthetic_binary_bytes(7, 64 * 1024, 1024, b"TARGET-BIN-2");
+        let (base_digest, target_digest, delta_bytes, enc) =
+            encode_test_delta(dir.path(), "fallback", &base_bytes, &target_bytes);
+        let target_size = target_bytes.len() as u64;
+
+        let make_bd = || crate::proto::BinaryDeltaDelivery {
+            target_digest: target_digest.clone(),
+            base_digest: base_digest.clone(),
+            delta_digest: enc.delta_digest.clone(),
+            delta_size: enc.delta_size,
+            encode_ms: 4,
+            payload: Some(crate::proto::binary_delta_delivery::Payload::InlineBytes(
+                delta_bytes.clone(),
+            )),
+        };
+
+        let pin_cas_base = || {
+            let (_, pin) = cas
+                .put_bytes_and_pin(Some(&base_digest), true, &base_bytes, CLIENT_CAS_PIN_GRACE)
+                .unwrap();
+            let path = pin.path().unwrap();
+            (pin, path)
+        };
+
+        // 1. `emit_path` deleted (`NotFound`) + `cas_fallback: Some` -> succeeds out-of-place.
+        let deleted_emit = dir.path().join("emit_deleted");
+        std::fs::write(&deleted_emit, &base_bytes).unwrap();
+        let deleted_id = BinaryFileIdentity::from_path_no_follow(&deleted_emit)
+            .unwrap()
+            .unwrap();
+        std::fs::remove_file(&deleted_emit).unwrap();
+        let mut bd1 = make_bd();
+        let (pin1, out1, _) = apply_binary_delta_to_staged(
+            &state,
+            &cas_client,
+            &http_client,
+            &mut bd1,
+            ResolvedDeltaBase::EmitFile {
+                digest: base_digest.clone(),
+                path: deleted_emit,
+                expected_identity: deleted_id,
+                allow_in_place: true,
+                cargo_peer_path: None,
+                cas_fallback: Some(pin_cas_base()),
+            },
+            target_size,
+            true,
+            &output_staging_dir,
+            &tracker,
+            false,
+            true,
+        )
+        .await
+        .expect("deleted emit_path should fall back to cas_fallback");
+        assert!(pin1.is_none());
+        assert_eq!(std::fs::read(&out1).unwrap(), target_bytes);
+
+        // 2. `emit_path` mutated (size/mtime mismatch) + `cas_fallback: Some` -> succeeds out-of-place.
+        let mutated_emit = dir.path().join("emit_mutated");
+        std::fs::write(&mutated_emit, &base_bytes).unwrap();
+        let mutated_id = BinaryFileIdentity::from_path_no_follow(&mutated_emit)
+            .unwrap()
+            .unwrap();
+        std::fs::write(&mutated_emit, b"mutated-different-length").unwrap();
+        let mut bd2 = make_bd();
+        let (pin2, out2, _) = apply_binary_delta_to_staged(
+            &state,
+            &cas_client,
+            &http_client,
+            &mut bd2,
+            ResolvedDeltaBase::EmitFile {
+                digest: base_digest.clone(),
+                path: mutated_emit.clone(),
+                expected_identity: mutated_id,
+                allow_in_place: true,
+                cargo_peer_path: None,
+                cas_fallback: Some(pin_cas_base()),
+            },
+            target_size,
+            true,
+            &output_staging_dir,
+            &tracker,
+            false,
+            true,
+        )
+        .await
+        .expect("mutated emit_path should fall back to cas_fallback");
+        assert!(pin2.is_none());
+        assert_eq!(std::fs::read(&out2).unwrap(), target_bytes);
+
+        // 3. Decode-time failure: write same-length corrupted bytes and pass matching
+        //    `expected_identity` so `open_regular_base_file` + `BinaryFileIdentity::from_file`
+        //    pass and `decode_delta_from_file` fails with `TargetDigestMismatch`, triggering
+        //    the `cas_fallback` retry.
+        let corrupted_emit = dir.path().join("emit_corrupted");
+        let corrupted_bytes: Vec<u8> = base_bytes.iter().map(|b| b ^ 0xff).collect();
+        std::fs::write(&corrupted_emit, &corrupted_bytes).unwrap();
+        let corrupted_id = BinaryFileIdentity::from_path_no_follow(&corrupted_emit)
+            .unwrap()
+            .unwrap();
+        let mut bd3 = make_bd();
+        let (pin3, out3, _) = apply_binary_delta_to_staged(
+            &state,
+            &cas_client,
+            &http_client,
+            &mut bd3,
+            ResolvedDeltaBase::EmitFile {
+                digest: base_digest.clone(),
+                path: corrupted_emit,
+                expected_identity: corrupted_id,
+                allow_in_place: true,
+                cargo_peer_path: None,
+                cas_fallback: Some(pin_cas_base()),
+            },
+            target_size,
+            true,
+            &output_staging_dir,
+            &tracker,
+            false,
+            true,
+        )
+        .await
+        .expect("decode-time TargetDigestMismatch should retry against cas_fallback");
+        assert!(pin3.is_none());
+        assert_eq!(std::fs::read(&out3).unwrap(), target_bytes);
+
+        // 4. Regression check: `emit_path` mutated + `cas_fallback: None` -> Err("base_file_mutated").
+        let mut bd4 = make_bd();
+        let err4 = apply_binary_delta_to_staged(
+            &state,
+            &cas_client,
+            &http_client,
+            &mut bd4,
+            ResolvedDeltaBase::EmitFile {
+                digest: base_digest,
+                path: mutated_emit,
+                expected_identity: mutated_id,
+                allow_in_place: true,
+                cargo_peer_path: None,
+                cas_fallback: None,
+            },
+            target_size,
+            true,
+            &output_staging_dir,
+            &tracker,
+            false,
+            true,
+        )
+        .await
+        .expect_err("mutated emit_path without cas_fallback must fail");
+        assert!(
+            format!("{err4:#}").contains("base_file_mutated"),
+            "unexpected error: {err4:#}"
+        );
     }
 
     #[cfg(target_os = "linux")]

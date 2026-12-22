@@ -29,6 +29,7 @@ pub const MAX_DELTA_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 pub const DEFAULT_COMPRESSION_LEVEL: i32 = 1;
 pub const DEFAULT_MAX_ENCODE_THREADS: usize = 16;
 pub const DEFAULT_MAX_DECODE_THREADS: usize = 16;
+pub const DEFAULT_IN_PLACE_MIN_BYTES: u64 = 64 * 1024 * 1024;
 
 const VERIFY_HASH_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const IDENTICAL_CHECK_CHUNK_BYTES: usize = 512 * 1024;
@@ -215,7 +216,7 @@ impl Default for DeltaDecodeOptions {
             max_threads: DEFAULT_MAX_DECODE_THREADS,
             in_place_base_path: None,
             in_place_cargo_peer_path: None,
-            in_place_min_bytes: 64 * 1024 * 1024,
+            in_place_min_bytes: DEFAULT_IN_PLACE_MIN_BYTES,
             cancel: None,
         }
     }
