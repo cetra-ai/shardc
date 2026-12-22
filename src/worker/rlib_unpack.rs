@@ -1160,6 +1160,20 @@ pub enum CachedRlibMember {
 pub const CACHED_RLIB_MANIFEST_VERSION_UNSPLIT: u32 = 1;
 pub const CACHED_RLIB_MANIFEST_VERSION_SPLIT: u32 = 2;
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CachedRlibSplitSlice {
+    pub file_name: String,
+    pub digest: String,
+    pub raw_size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CachedRlibSplitMember {
+    pub member_idx: u32,
+    pub orig_bitcode_size: u64,
+    pub slices: Vec<CachedRlibSplitSlice>,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CachedRlibManifest {
     /// `1` for unsplit entries (`split_llvm_major == 0`), `2` for split entries
@@ -1169,6 +1183,82 @@ pub struct CachedRlibManifest {
     #[serde(default)]
     pub split_uniquified: bool,
     pub members: Vec<CachedRlibMember>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_members: Vec<CachedRlibSplitMember>,
+}
+
+impl CachedRlibManifest {
+    pub fn to_split_manifest_proto(&self) -> Option<crate::proto::RlibSplitManifestProto> {
+        if self.split_members.is_empty() {
+            return None;
+        }
+        Some(crate::proto::RlibSplitManifestProto {
+            members: self
+                .split_members
+                .iter()
+                .map(|m| crate::proto::RlibSplitMemberSpec {
+                    member_idx: m.member_idx,
+                    orig_bitcode_size: m.orig_bitcode_size,
+                    slices: m
+                        .slices
+                        .iter()
+                        .map(|s| crate::proto::RlibSplitSliceSpec {
+                            file_name: s.file_name.clone(),
+                            digest: s.digest.clone(),
+                            raw_size: s.raw_size,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        })
+    }
+}
+
+pub trait RlibSplitPublisher: Send + Sync + std::fmt::Debug {
+    /// Asynchronously publishes split slices for `key` from `entry_dir`.
+    /// Ownership of `pin` is transferred so `RlibUnpackCache` LRU eviction cannot delete
+    /// slice files while the async upload is paused or in progress.
+    fn publish_split(
+        &self,
+        key: RlibUnpackCacheKey,
+        entry_dir: PathBuf,
+        manifest: CachedRlibManifest,
+        pin: RlibUnpackPinGuard,
+    );
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteRlibSplitHit {
+    pub manifest: crate::proto::RlibSplitManifestProto,
+    pub downloads: Vec<crate::proto::RlibSplitSliceDownload>,
+}
+
+#[derive(Debug)]
+pub enum RemoteRlibSplitLookup {
+    Hit(RemoteRlibSplitHit),
+    /// Server miss (`grant_recorded == true` iff Coordinator returned `hit == false` cleanly,
+    /// recording a `(link_job_id, rlib_digest)` publish grant) or fail-open error (`grant_recorded == false`).
+    Miss { grant_recorded: bool },
+    Cancelled,
+}
+
+pub trait RlibSplitRemoteFetcher: Send + Sync + std::fmt::Debug {
+    fn lookup_split_manifest(
+        &self,
+        key: &RlibUnpackCacheKey,
+        cancel: &AtomicBool,
+    ) -> RemoteRlibSplitLookup;
+
+    /// Downloads every requested unique slice in parallel into `dest_dir` (e.g., `dl_<digest>.bc`),
+    /// verifying exact `raw_size`, BLAKE3 `digest`, and LLVM bitcode magic (`is_llvm_bitcode_reader`).
+    /// Returns `Ok(HashMap<digest, downloaded_path>)`, `Err(true)` if cancelled, or `Err(false)` on
+    /// fail-open download/verification failure.
+    fn download_split_slices(
+        &self,
+        downloads: &[crate::proto::RlibSplitSliceDownload],
+        dest_dir: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<HashMap<String, PathBuf>, bool>;
 }
 
 #[derive(Debug)]
@@ -2387,6 +2477,9 @@ impl RlibUnpackCache {
         if manifest.version != expected_version {
             return None;
         }
+        if !is_split_entry && !manifest.split_members.is_empty() {
+            return None;
+        }
         if manifest.pure_native && !manifest.members.is_empty() {
             return None;
         }
@@ -2401,18 +2494,19 @@ impl RlibUnpackCache {
 
         let mut total_bytes = manifest_bytes.len() as u64;
         let mut seen_files: HashSet<&str> = HashSet::with_capacity(manifest.members.len());
+        let mut bitcode_members_by_name: HashMap<&str, (&str, u64)> = HashMap::new();
         for member in &manifest.members {
-            let (file_name, digest, size_bytes) = match member {
+            let (file_name, digest, size_bytes, is_bitcode) = match member {
                 CachedRlibMember::Bitcode {
                     file_name,
                     digest,
                     size_bytes,
-                }
-                | CachedRlibMember::Native {
+                } => (file_name.as_str(), digest.as_str(), *size_bytes, true),
+                CachedRlibMember::Native {
                     file_name,
                     digest,
                     size_bytes,
-                } => (file_name.as_str(), digest.as_str(), *size_bytes),
+                } => (file_name.as_str(), digest.as_str(), *size_bytes, false),
             };
             if !is_valid_cached_member_file_name(file_name) || !seen_files.insert(file_name) {
                 return None;
@@ -2423,6 +2517,39 @@ impl RlibUnpackCache {
                 return None;
             }
             total_bytes = total_bytes.checked_add(size_bytes)?;
+            if is_bitcode {
+                bitcode_members_by_name.insert(file_name, (digest, size_bytes));
+            }
+        }
+
+        if !manifest.split_members.is_empty() {
+            if manifest.pure_native {
+                return None;
+            }
+            let mut seen_split_member_idxs: HashSet<u32> =
+                HashSet::with_capacity(manifest.split_members.len());
+            for sm in &manifest.split_members {
+                if !seen_split_member_idxs.insert(sm.member_idx)
+                    || sm.orig_bitcode_size == 0
+                    || sm.slices.is_empty()
+                {
+                    return None;
+                }
+                for (p, s) in sm.slices.iter().enumerate() {
+                    if s.file_name != format!("m{}_p{p}.bc", sm.member_idx)
+                        || !is_valid_cached_member_file_name(&s.file_name)
+                        || s.raw_size == 0
+                        || CasStore::validate_digest(&s.digest).is_err()
+                    {
+                        return None;
+                    }
+                    if bitcode_members_by_name.get(s.file_name.as_str())
+                        != Some(&(s.digest.as_str(), s.raw_size))
+                    {
+                        return None;
+                    }
+                }
+            }
         }
 
         Some((manifest, total_bytes))
@@ -2690,6 +2817,22 @@ impl RlibUnpackCache {
         Ok(result)
     }
 
+    /// Increments `pin_count` for an already-pinned entry without touching disk.
+    pub(crate) fn clone_pin(self: &Arc<Self>, pin: &RlibUnpackPinGuard) -> RlibUnpackPinGuard {
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("rlib unpack cache mutex poisoned");
+        if let Some(entry) = inner.entries.get_mut(&pin.key) {
+            entry.pin_count += 1;
+            entry.grace_until = entry.grace_until.max(Instant::now() + self.pin_grace);
+        }
+        RlibUnpackPinGuard {
+            cache: Arc::clone(self),
+            key: pin.key.clone(),
+        }
+    }
+
     fn acquire_in_flight_or_wait(
         &self,
         key: &RlibUnpackCacheKey,
@@ -2750,6 +2893,8 @@ impl RlibUnpackCache {
             max_rlib_extract_bytes,
             None,
             GIANT_BITCODE_SPLIT_THRESHOLD_BYTES,
+            None,
+            None,
             cancel,
         )
     }
@@ -2768,12 +2913,38 @@ impl RlibUnpackCache {
             max_rlib_extract_bytes,
             split_tools,
             GIANT_BITCODE_SPLIT_THRESHOLD_BYTES,
+            None,
+            None,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_unpack_and_pin_with_split_and_remote(
+        self: &Arc<Self>,
+        rlib_host_path: &Path,
+        key: &RlibUnpackCacheKey,
+        max_rlib_extract_bytes: u64,
+        split_tools: Option<&crate::worker::clang::LlvmSplitTools>,
+        remote_fetcher: Option<&dyn RlibSplitRemoteFetcher>,
+        split_publisher: Option<&Arc<dyn RlibSplitPublisher>>,
+        cancel: &AtomicBool,
+    ) -> Result<(PathBuf, CachedRlibManifest, RlibUnpackPinGuard, bool), UnpackRlibsError> {
+        self.get_or_unpack_and_pin_inner(
+            rlib_host_path,
+            key,
+            max_rlib_extract_bytes,
+            split_tools,
+            GIANT_BITCODE_SPLIT_THRESHOLD_BYTES,
+            remote_fetcher,
+            split_publisher,
             cancel,
         )
     }
 
     /// Internal seam allowing unit tests to exercise splitting with a small threshold (e.g. 16 bytes)
     /// without allocating a 128 MiB `.rlib` fixture.
+    #[allow(clippy::too_many_arguments)]
     fn get_or_unpack_and_pin_inner(
         self: &Arc<Self>,
         rlib_host_path: &Path,
@@ -2781,6 +2952,8 @@ impl RlibUnpackCache {
         max_rlib_extract_bytes: u64,
         split_tools: Option<&crate::worker::clang::LlvmSplitTools>,
         split_threshold_bytes: u64,
+        remote_fetcher: Option<&dyn RlibSplitRemoteFetcher>,
+        split_publisher: Option<&Arc<dyn RlibSplitPublisher>>,
         cancel: &AtomicBool,
     ) -> Result<(PathBuf, CachedRlibManifest, RlibUnpackPinGuard, bool), UnpackRlibsError> {
         if cancel.load(Ordering::Acquire) {
@@ -2837,6 +3010,193 @@ impl RlibUnpackCache {
             Some(cancel),
         )?;
 
+        let has_giant_bitcode = cached_members.iter().any(|(kind, _, payload_len)| match kind {
+            RlibMemberKind::RawBitcode => *payload_len >= split_threshold_bytes,
+            RlibMemberKind::EmbeddedLlvmbc { len, .. } => *len >= split_threshold_bytes,
+            RlibMemberKind::NativeElf => false,
+        });
+        let mut remote_covered: HashMap<usize, (u64, Vec<CachedRlibMember>, CachedRlibSplitMember)> =
+            HashMap::new();
+        let mut should_publish_on_miss = false;
+
+        if bitcode_members > 0
+            && key.split_llvm_major > 0
+            && split_tools.is_some()
+            && has_giant_bitcode
+            && let Some(fetcher) = remote_fetcher
+        {
+            match fetcher.lookup_split_manifest(key, cancel) {
+                RemoteRlibSplitLookup::Cancelled => {
+                    return Err(UnpackRlibsError::Fallback(
+                        "DTLTO input staging cancelled".to_string(),
+                    ));
+                }
+                RemoteRlibSplitLookup::Miss { grant_recorded } => {
+                    should_publish_on_miss = grant_recorded;
+                }
+                RemoteRlibSplitLookup::Hit(hit) => {
+                    match validate_remote_split_hit(&hit, &cached_members, max_rlib_extract_bytes) {
+                        Err(reason) => {
+                            tracing::warn!(
+                                rlib_digest = %key.rlib_digest,
+                                error = %reason,
+                                "invalid remote rlib split hit; failing open to local split"
+                            );
+                        }
+                        Ok((validated, needed_downloads)) => {
+                            let dl_dir = temp_dir.join("remote_dl");
+                            let dl_dir_created = {
+                                let mut builder = fs::DirBuilder::new();
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::DirBuilderExt;
+                                    builder.mode(0o700);
+                                }
+                                builder.create(&dl_dir)
+                            };
+                            match dl_dir_created {
+                                Err(e) => {
+                                    tracing::warn!(
+                                        rlib_digest = %key.rlib_digest,
+                                        error = %e,
+                                        "failed creating remote split download dir; failing open to local split"
+                                    );
+                                }
+                                Ok(()) => {
+                                    let dl_guard = TempDirGuard::new(dl_dir.clone());
+                                    match fetcher.download_split_slices(
+                                        &needed_downloads,
+                                        &dl_dir,
+                                        cancel,
+                                    ) {
+                                        Err(true) => {
+                                            return Err(UnpackRlibsError::Fallback(
+                                                "DTLTO input staging cancelled".to_string(),
+                                            ));
+                                        }
+                                        Err(false) => {
+                                            tracing::warn!(
+                                                rlib_digest = %key.rlib_digest,
+                                                "remote rlib split slice download failed; failing open to local split"
+                                            );
+                                        }
+                                        Ok(mut downloaded_by_digest) => {
+                                            let all_present = validated.unique_slices.iter().all(|s| {
+                                                downloaded_by_digest.get(&s.digest).is_some_and(|p| {
+                                                    p.parent() == Some(dl_dir.as_path())
+                                                        && fs::symlink_metadata(p).is_ok_and(|m| {
+                                                            m.file_type().is_file()
+                                                                && m.len() == s.raw_size
+                                                        })
+                                                })
+                                            });
+                                            if !all_present {
+                                                tracing::warn!(
+                                                    rlib_digest = %key.rlib_digest,
+                                                    "downloaded remote rlib split slices failed local verification; failing open to local split"
+                                                );
+                                            } else {
+                                                let mut ref_counts: HashMap<&str, usize> =
+                                                    HashMap::new();
+                                                for m in &hit.manifest.members {
+                                                    for s in &m.slices {
+                                                        *ref_counts
+                                                            .entry(s.digest.as_str())
+                                                            .or_insert(0) += 1;
+                                                    }
+                                                }
+                                                let mut placed_files: Vec<PathBuf> = Vec::new();
+                                                let mut placement_err: Option<std::io::Error> =
+                                                    None;
+                                                'place: for m in &hit.manifest.members {
+                                                    for s in &m.slices {
+                                                        let rem = ref_counts
+                                                            .get_mut(s.digest.as_str())
+                                                            .expect("ref count initialized");
+                                                        *rem -= 1;
+                                                        let dst = temp_dir.join(&s.file_name);
+                                                        let res = if *rem > 0 {
+                                                            let src = downloaded_by_digest
+                                                                .get(&s.digest)
+                                                                .expect("verified present");
+                                                            fs::hard_link(src, &dst)
+                                                        } else {
+                                                            let src = downloaded_by_digest
+                                                                .remove(&s.digest)
+                                                                .expect("verified present");
+                                                            fs::rename(&src, &dst)
+                                                        };
+                                                        if let Err(e) = res {
+                                                            placement_err = Some(e);
+                                                            break 'place;
+                                                        }
+                                                        placed_files.push(dst);
+                                                    }
+                                                }
+                                                if let Some(e) = placement_err {
+                                                    for p in placed_files {
+                                                        let _ = fs::remove_file(p);
+                                                    }
+                                                    tracing::warn!(
+                                                        rlib_digest = %key.rlib_digest,
+                                                        error = %e,
+                                                        "failed placing remote rlib split slices; failing open to local split"
+                                                    );
+                                                } else {
+                                                    for m in &hit.manifest.members {
+                                                        let slice_total_bytes: u64 = m
+                                                            .slices
+                                                            .iter()
+                                                            .map(|s| s.raw_size)
+                                                            .sum();
+                                                        let remote_members = m
+                                                            .slices
+                                                            .iter()
+                                                            .map(|s| CachedRlibMember::Bitcode {
+                                                                file_name: s.file_name.clone(),
+                                                                digest: s.digest.clone(),
+                                                                size_bytes: s.raw_size,
+                                                            })
+                                                            .collect();
+                                                        let remote_split_meta =
+                                                            CachedRlibSplitMember {
+                                                                member_idx: m.member_idx,
+                                                                orig_bitcode_size: m
+                                                                    .orig_bitcode_size,
+                                                                slices: m
+                                                                    .slices
+                                                                    .iter()
+                                                                    .map(|s| CachedRlibSplitSlice {
+                                                                        file_name: s
+                                                                            .file_name
+                                                                            .clone(),
+                                                                        digest: s.digest.clone(),
+                                                                        raw_size: s.raw_size,
+                                                                    })
+                                                                    .collect(),
+                                                            };
+                                                        remote_covered.insert(
+                                                            m.member_idx as usize,
+                                                            (
+                                                                slice_total_bytes,
+                                                                remote_members,
+                                                                remote_split_meta,
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    drop(dl_guard);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let manifest_version = if key.split_llvm_major > 0 {
             CACHED_RLIB_MANIFEST_VERSION_SPLIT
         } else {
@@ -2849,14 +3209,24 @@ impl RlibUnpackCache {
                 pure_native: true,
                 split_uniquified: key.split_uniquified,
                 members: Vec::new(),
+                split_members: Vec::new(),
             }
         } else {
+            enum ExtractedMemberPayload {
+                Local {
+                    dst: PathBuf,
+                    member: CachedRlibMember,
+                    written_bytes: u64,
+                    eligible_for_split: bool,
+                },
+                RemoteSplit {
+                    members: Vec<CachedRlibMember>,
+                    split_meta: CachedRlibSplitMember,
+                },
+            }
             struct ExtractedEntry {
                 member_idx: usize,
-                dst: PathBuf,
-                member: CachedRlibMember,
-                written_bytes: u64,
-                eligible_for_split: bool,
+                payload: ExtractedMemberPayload,
             }
             let mut entries: Vec<ExtractedEntry> = Vec::with_capacity(cached_members.len());
             let mut raw_extracted_bytes: u64 = 0;
@@ -2867,6 +3237,28 @@ impl RlibUnpackCache {
                     return Err(UnpackRlibsError::Fallback(
                         "DTLTO input staging cancelled".to_string(),
                     ));
+                }
+                if let Some((slice_total_bytes, remote_members, remote_split_meta)) =
+                    remote_covered.remove(&cur_member_idx)
+                {
+                    raw_extracted_bytes = raw_extracted_bytes
+                        .checked_add(slice_total_bytes)
+                        .ok_or_else(|| {
+                            UnpackRlibsError::Fallback("rlib unpack byte overflow".to_string())
+                        })?;
+                    if raw_extracted_bytes > max_rlib_extract_bytes {
+                        return Err(UnpackRlibsError::Fallback(format!(
+                            "DTLTO staged bytes exceeded cap ({raw_extracted_bytes} > {max_rlib_extract_bytes})"
+                        )));
+                    }
+                    entries.push(ExtractedEntry {
+                        member_idx: cur_member_idx,
+                        payload: ExtractedMemberPayload::RemoteSplit {
+                            members: remote_members,
+                            split_meta: remote_split_meta,
+                        },
+                    });
+                    continue;
                 }
                 let (is_bitcode, src_offset, src_len) = match kind {
                     RlibMemberKind::RawBitcode => (true, payload_offset, payload_len),
@@ -2921,17 +3313,25 @@ impl RlibUnpackCache {
                 };
                 entries.push(ExtractedEntry {
                     member_idx: cur_member_idx,
-                    dst,
-                    member,
-                    written_bytes,
-                    eligible_for_split,
+                    payload: ExtractedMemberPayload::Local {
+                        dst,
+                        member,
+                        written_bytes,
+                        eligible_for_split,
+                    },
                 });
             }
 
             let giant_indices: Vec<usize> = entries
                 .iter()
                 .enumerate()
-                .filter_map(|(pos, e)| e.eligible_for_split.then_some(pos))
+                .filter_map(|(pos, e)| match &e.payload {
+                    ExtractedMemberPayload::Local {
+                        eligible_for_split: true,
+                        ..
+                    } => Some(pos),
+                    _ => None,
+                })
                 .collect();
 
             let mut split_results: Vec<Option<Vec<CachedRlibMember>>> = vec![None; entries.len()];
@@ -2963,16 +3363,22 @@ impl RlibUnpackCache {
                                     break;
                                 }
                                 let entry = &entries[giant_indices[slot_idx]];
-                                let budget = entry.written_bytes.saturating_add(per_giant_extra);
+                                let ExtractedMemberPayload::Local {
+                                    dst, written_bytes, ..
+                                } = &entry.payload
+                                else {
+                                    continue;
+                                };
+                                let budget = written_bytes.saturating_add(per_giant_extra);
                                 let unique_suffix =
                                     format!("{digest_prefix}_{}", entry.member_idx);
                                 let res = try_split_giant_bitcode_member(
-                                    &entry.dst,
+                                    dst,
                                     temp_dir,
                                     entry.member_idx,
                                     &unique_suffix,
                                     tools,
-                                    giant_bitcode_split_ways(entry.written_bytes),
+                                    giant_bitcode_split_ways(*written_bytes),
                                     budget,
                                     &self.opt_pool,
                                     cancel,
@@ -2993,38 +3399,105 @@ impl RlibUnpackCache {
             }
 
             let mut members = Vec::with_capacity(entries.len());
+            let mut split_members: Vec<CachedRlibSplitMember> = Vec::new();
             for (entry, maybe_split) in entries.into_iter().zip(split_results.into_iter()) {
-                if let Some(split_members) = maybe_split {
-                    let split_total: u64 = split_members
-                        .iter()
-                        .try_fold(0u64, |acc, m| match m {
-                            CachedRlibMember::Bitcode { size_bytes, .. }
-                            | CachedRlibMember::Native { size_bytes, .. } => {
-                                acc.checked_add(*size_bytes)
-                            }
-                        })
-                        .ok_or_else(|| {
-                            UnpackRlibsError::Fallback(
-                                "rlib unpack split byte overflow".to_string(),
-                            )
-                        })?;
-                    extracted_bytes = extracted_bytes.checked_add(split_total).ok_or_else(|| {
-                        UnpackRlibsError::Fallback("rlib unpack byte overflow".to_string())
-                    })?;
-                    members.extend(split_members);
-                } else {
-                    extracted_bytes =
-                        extracted_bytes.checked_add(entry.written_bytes).ok_or_else(|| {
-                            UnpackRlibsError::Fallback("rlib unpack byte overflow".to_string())
-                        })?;
-                    members.push(entry.member);
+                match entry.payload {
+                    ExtractedMemberPayload::RemoteSplit {
+                        members: remote_members,
+                        split_meta,
+                    } => {
+                        let split_total: u64 = remote_members
+                            .iter()
+                            .try_fold(0u64, |acc, m| match m {
+                                CachedRlibMember::Bitcode { size_bytes, .. }
+                                | CachedRlibMember::Native { size_bytes, .. } => {
+                                    acc.checked_add(*size_bytes)
+                                }
+                            })
+                            .ok_or_else(|| {
+                                UnpackRlibsError::Fallback(
+                                    "rlib unpack split byte overflow".to_string(),
+                                )
+                            })?;
+                        extracted_bytes =
+                            extracted_bytes.checked_add(split_total).ok_or_else(|| {
+                                UnpackRlibsError::Fallback("rlib unpack byte overflow".to_string())
+                            })?;
+                        members.extend(remote_members);
+                        split_members.push(split_meta);
+                    }
+                    ExtractedMemberPayload::Local {
+                        member,
+                        written_bytes,
+                        ..
+                    } => {
+                        if let Some(local_split_members) = maybe_split {
+                            let split_total: u64 = local_split_members
+                                .iter()
+                                .try_fold(0u64, |acc, m| match m {
+                                    CachedRlibMember::Bitcode { size_bytes, .. }
+                                    | CachedRlibMember::Native { size_bytes, .. } => {
+                                        acc.checked_add(*size_bytes)
+                                    }
+                                })
+                                .ok_or_else(|| {
+                                    UnpackRlibsError::Fallback(
+                                        "rlib unpack split byte overflow".to_string(),
+                                    )
+                                })?;
+                            extracted_bytes =
+                                extracted_bytes.checked_add(split_total).ok_or_else(|| {
+                                    UnpackRlibsError::Fallback(
+                                        "rlib unpack byte overflow".to_string(),
+                                    )
+                                })?;
+                            let member_idx_u32 = u32::try_from(entry.member_idx).map_err(|_| {
+                                UnpackRlibsError::Fallback("rlib member_idx overflow".to_string())
+                            })?;
+                            let slices = local_split_members
+                                .iter()
+                                .filter_map(|m| match m {
+                                    CachedRlibMember::Bitcode {
+                                        file_name,
+                                        digest,
+                                        size_bytes,
+                                    } => Some(CachedRlibSplitSlice {
+                                        file_name: file_name.clone(),
+                                        digest: digest.clone(),
+                                        raw_size: *size_bytes,
+                                    }),
+                                    CachedRlibMember::Native { .. } => None,
+                                })
+                                .collect();
+                            split_members.push(CachedRlibSplitMember {
+                                member_idx: member_idx_u32,
+                                orig_bitcode_size: written_bytes,
+                                slices,
+                            });
+                            members.extend(local_split_members);
+                        } else {
+                            extracted_bytes =
+                                extracted_bytes.checked_add(written_bytes).ok_or_else(|| {
+                                    UnpackRlibsError::Fallback(
+                                        "rlib unpack byte overflow".to_string(),
+                                    )
+                                })?;
+                            members.push(member);
+                        }
+                    }
                 }
+            }
+            if extracted_bytes > max_rlib_extract_bytes {
+                return Err(UnpackRlibsError::Fallback(format!(
+                    "DTLTO staged bytes exceeded cap ({extracted_bytes} > {max_rlib_extract_bytes})"
+                )));
             }
             CachedRlibManifest {
                 version: manifest_version,
                 pure_native: false,
                 split_uniquified: key.split_uniquified,
                 members,
+                split_members,
             }
         };
 
@@ -3173,15 +3646,19 @@ impl RlibUnpackCache {
 
         drop(_leader_guard);
         Self::cleanup_trash_dirs(trash_dirs);
-        Ok((
-            final_dir,
-            manifest,
-            RlibUnpackPinGuard {
-                cache: Arc::clone(self),
-                key: key.clone(),
-            },
-            false,
-        ))
+        let pin = RlibUnpackPinGuard {
+            cache: Arc::clone(self),
+            key: key.clone(),
+        };
+        if should_publish_on_miss
+            && !manifest.split_members.is_empty()
+            && !cancel.load(Ordering::Acquire)
+            && let Some(publisher) = split_publisher
+        {
+            let pub_pin = self.clone_pin(&pin);
+            publisher.publish_split(key.clone(), final_dir.clone(), manifest.clone(), pub_pin);
+        }
+        Ok((final_dir, manifest, pin, false))
     }
 
     pub(crate) fn contains_key(&self, key: &RlibUnpackCacheKey) -> bool {
@@ -3200,12 +3677,116 @@ impl RlibUnpackCache {
     }
 }
 
+fn validate_remote_split_hit(
+    hit: &RemoteRlibSplitHit,
+    scanned_members: &[(RlibMemberKind, u64, u64)],
+    max_rlib_extract_bytes: u64,
+) -> Result<
+    (
+        crate::dtlto_validate::ValidatedRlibSplitManifest,
+        Vec<crate::proto::RlibSplitSliceDownload>,
+    ),
+    String,
+> {
+    let validated = crate::dtlto_validate::validate_rlib_split_manifest(&hit.manifest)?;
+
+    for member in &hit.manifest.members {
+        let idx = usize::try_from(member.member_idx)
+            .map_err(|_| format!("member_idx {} out of usize range", member.member_idx))?;
+        let Some((kind, _payload_offset, payload_len)) = scanned_members.get(idx) else {
+            return Err(format!(
+                "remote split member_idx {idx} out of bounds (scanned {})",
+                scanned_members.len()
+            ));
+        };
+        let local_src_len = match kind {
+            RlibMemberKind::RawBitcode => *payload_len,
+            RlibMemberKind::EmbeddedLlvmbc { len, .. } => *len,
+            RlibMemberKind::NativeElf => {
+                return Err(format!(
+                    "remote split member_idx {idx} targets native ELF member"
+                ));
+            }
+        };
+        if local_src_len != member.orig_bitcode_size {
+            return Err(format!(
+                "remote split member_idx {idx} orig_bitcode_size mismatch: local {local_src_len} != remote {}",
+                member.orig_bitcode_size
+            ));
+        }
+    }
+
+    let mut downloads_by_digest: HashMap<&str, &crate::proto::RlibSplitSliceDownload> =
+        HashMap::with_capacity(hit.downloads.len());
+    for dl in &hit.downloads {
+        if let Some(prev) = downloads_by_digest.get(dl.digest.as_str()) {
+            if prev.raw_size != dl.raw_size || prev.presigned_get_url != dl.presigned_get_url {
+                return Err(format!(
+                    "conflicting duplicate download entry for split slice {}",
+                    dl.digest
+                ));
+            }
+        } else {
+            downloads_by_digest.insert(dl.digest.as_str(), dl);
+        }
+    }
+
+    let mut needed_downloads = Vec::with_capacity(validated.unique_slices.len());
+    for slice in &validated.unique_slices {
+        let Some(dl) = downloads_by_digest.get(slice.digest.as_str()) else {
+            return Err(format!(
+                "missing download entry for split slice {}",
+                slice.digest
+            ));
+        };
+        if dl.raw_size != slice.raw_size {
+            return Err(format!(
+                "download raw_size mismatch for {}: {} != {}",
+                slice.digest, dl.raw_size, slice.raw_size
+            ));
+        }
+        needed_downloads.push((*dl).clone());
+    }
+
+    let covered: HashSet<usize> = hit
+        .manifest
+        .members
+        .iter()
+        .map(|m| m.member_idx as usize)
+        .collect();
+    let mut non_covered_bytes: u64 = 0;
+    for (idx, (kind, _, payload_len)) in scanned_members.iter().enumerate() {
+        if covered.contains(&idx) {
+            continue;
+        }
+        let src_len = match kind {
+            RlibMemberKind::RawBitcode => *payload_len,
+            RlibMemberKind::EmbeddedLlvmbc { len, .. } => *len,
+            RlibMemberKind::NativeElf => *payload_len,
+        };
+        non_covered_bytes = non_covered_bytes
+            .checked_add(src_len)
+            .ok_or_else(|| "non-covered rlib member byte overflow".to_string())?;
+    }
+    let total_projected = non_covered_bytes
+        .checked_add(validated.total_manifest_bytes)
+        .ok_or_else(|| "remote split projected byte overflow".to_string())?;
+    if total_projected > max_rlib_extract_bytes {
+        return Err(format!(
+            "remote split projected bytes ({total_projected}) exceed cap ({max_rlib_extract_bytes})"
+        ));
+    }
+
+    Ok((validated, needed_downloads))
+}
+
 #[derive(Debug)]
 pub struct ProactiveRlibUnpackJob {
     pub rlib_path: PathBuf,
     pub key: RlibUnpackCacheKey,
     pub max_rlib_extract_bytes: u64,
     pub split_tools: Option<crate::worker::clang::LlvmSplitTools>,
+    pub split_publisher: Option<Arc<dyn RlibSplitPublisher>>,
     /// Keeps the source `.rlib` pinned in `CasStore` until unpack finishes or is cancelled.
     pub _cas_pin: crate::cas::PinGuard,
 }
@@ -3295,14 +3876,22 @@ impl ProactiveRlibPrewarmer {
                     );
                     let elapsed_ms = started.elapsed().as_millis();
                     match res {
-                        Ok((_dir, _manifest, pin, cache_hit)) => {
+                        Ok((dir, manifest, pin, cache_hit)) => {
                             tracing::debug!(
                                 rlib_digest = %job.key.rlib_digest,
                                 cache_hit,
                                 elapsed_ms,
                                 "proactive rlib pre-unpack completed"
                             );
-                            drop(pin);
+                            if !cancel.load(Ordering::Acquire)
+                                && job.key.split_llvm_major > 0
+                                && !manifest.split_members.is_empty()
+                                && let Some(publisher) = job.split_publisher
+                            {
+                                publisher.publish_split(job.key, dir, manifest, pin);
+                            } else {
+                                drop(pin);
+                            }
                         }
                         Err(err) => {
                             tracing::debug!(
@@ -3718,6 +4307,39 @@ pub fn stage_dtlto_inputs_with_cache(
     cancel: &AtomicBool,
     split_tools: Option<&crate::worker::clang::LlvmSplitTools>,
 ) -> Result<HostStageOutcome, UnpackRlibsError> {
+    stage_dtlto_inputs_with_cache_and_remote(
+        lld_args,
+        sandbox_cwd,
+        dtlto_host_dir,
+        canonical_dtlto_dir,
+        max_staged_bytes,
+        extract_embedded_llvmbc,
+        roots,
+        input_rlib_digests,
+        cache,
+        cancel,
+        split_tools,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stage_dtlto_inputs_with_cache_and_remote(
+    lld_args: &[String],
+    sandbox_cwd: &str,
+    dtlto_host_dir: &Path,
+    canonical_dtlto_dir: &str,
+    max_staged_bytes: u64,
+    extract_embedded_llvmbc: bool,
+    roots: &HostStagePathRoots,
+    input_rlib_digests: &HashMap<String, String>,
+    cache: &Arc<RlibUnpackCache>,
+    cancel: &AtomicBool,
+    split_tools: Option<&crate::worker::clang::LlvmSplitTools>,
+    remote_fetcher: Option<&Arc<dyn RlibSplitRemoteFetcher>>,
+    split_publisher: Option<&Arc<dyn RlibSplitPublisher>>,
+) -> Result<HostStageOutcome, UnpackRlibsError> {
     let canonical_base = canonical_dtlto_dir.trim_end_matches('/');
     let mut rewritten_args = Vec::with_capacity(lld_args.len());
     let mut flags = LldLinkFlagState::default();
@@ -3744,8 +4366,9 @@ pub fn stage_dtlto_inputs_with_cache(
     // read-only .rlib inputs by cache key, and unpack/split in parallel in LPT order.
     let mut scan_flags = LldLinkFlagState::default();
     let mut sink = Vec::new();
-    let mut resolved_by_arg_idx: HashMap<usize, (PathBuf, RlibUnpackCacheKey)> = HashMap::new();
-    let mut unique_rlibs: Vec<(usize, PathBuf, RlibUnpackCacheKey, u64)> = Vec::new();
+    let mut resolved_by_arg_idx: HashMap<usize, (PathBuf, RlibUnpackCacheKey, bool)> =
+        HashMap::new();
+    let mut unique_rlibs: Vec<(usize, PathBuf, RlibUnpackCacheKey, u64, bool)> = Vec::new();
     let mut seen_keys: HashSet<RlibUnpackCacheKey> = HashSet::new();
     let mut scan_i = 0;
     while scan_i < lld_args.len() {
@@ -3769,6 +4392,9 @@ pub fn stage_dtlto_inputs_with_cache(
                     host_path,
                     canonical_manifest_key,
                 }) => {
+                    let in_input_manifest = canonical_manifest_key
+                        .as_deref()
+                        .is_some_and(|k| input_rlib_digests.contains_key(k));
                     let rlib_digest = match canonical_manifest_key
                         .as_deref()
                         .and_then(|k| input_rlib_digests.get(k))
@@ -3789,10 +4415,23 @@ pub fn stage_dtlto_inputs_with_cache(
                         split_llvm_major,
                         split_uniquified,
                     };
-                    resolved_by_arg_idx.insert(arg_idx, (host_path.clone(), key.clone()));
+                    resolved_by_arg_idx.insert(
+                        arg_idx,
+                        (host_path.clone(), key.clone(), in_input_manifest),
+                    );
                     if seen_keys.insert(key.clone()) {
                         let file_len = fs::metadata(&host_path).map_or(0, |m| m.len());
-                        unique_rlibs.push((arg_idx, host_path, key, file_len));
+                        unique_rlibs.push((
+                            arg_idx,
+                            host_path,
+                            key,
+                            file_len,
+                            in_input_manifest,
+                        ));
+                    } else if in_input_manifest
+                        && let Some(existing) = unique_rlibs.iter_mut().find(|u| u.2 == key)
+                    {
+                        existing.4 = true;
                     }
                 }
                 Ok(ResolvedSandboxFile::Writable { .. }) => continue,
@@ -3830,14 +4469,27 @@ pub fn stage_dtlto_inputs_with_cache(
                 s.spawn(move || {
                     while !local_stop.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) {
                         let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        let Some((_, host_path, key, _)) = unique_rlibs.get(idx) else {
+                        let Some((_, host_path, key, _, in_input_manifest)) = unique_rlibs.get(idx)
+                        else {
                             break;
                         };
-                        match cache.get_or_unpack_and_pin_with_split(
+                        let fetcher_ref = if *in_input_manifest {
+                            remote_fetcher.map(|f| f.as_ref())
+                        } else {
+                            None
+                        };
+                        let publisher_ref = if *in_input_manifest {
+                            split_publisher
+                        } else {
+                            None
+                        };
+                        match cache.get_or_unpack_and_pin_with_split_and_remote(
                             host_path,
                             key,
                             max_staged_bytes,
                             split_tools,
+                            fetcher_ref,
+                            publisher_ref,
                             cancel,
                         ) {
                             Ok((entry_dir, manifest, pin, cache_hit)) => {
@@ -3900,7 +4552,8 @@ pub fn stage_dtlto_inputs_with_cache(
             }
 
             let (host_path, entry, effective_hit) =
-                if let Some((host_path, key)) = resolved_by_arg_idx.remove(&i) {
+                if let Some((host_path, key, in_input_manifest)) = resolved_by_arg_idx.remove(&i)
+                {
                     if let Some((entry_dir, manifest, was_hit)) = prewarmed_by_key.get(&key) {
                         let effective_hit = if counted_first_touch.insert(key) {
                             *was_hit
@@ -3914,11 +4567,21 @@ pub fn stage_dtlto_inputs_with_cache(
                         )
                     } else {
                         let (entry_dir, manifest, pin, cache_hit) = cache
-                            .get_or_unpack_and_pin_with_split(
+                            .get_or_unpack_and_pin_with_split_and_remote(
                                 &host_path,
                                 &key,
                                 max_staged_bytes,
                                 split_tools,
+                                if in_input_manifest {
+                                    remote_fetcher.map(|f| f.as_ref())
+                                } else {
+                                    None
+                                },
+                                if in_input_manifest {
+                                    split_publisher
+                                } else {
+                                    None
+                                },
                                 cancel,
                             )?;
                         pins.push(pin);
@@ -3934,6 +4597,9 @@ pub fn stage_dtlto_inputs_with_cache(
                             host_path,
                             canonical_manifest_key,
                         } => {
+                            let in_input_manifest = canonical_manifest_key
+                                .as_deref()
+                                .is_some_and(|k| input_rlib_digests.contains_key(k));
                             let rlib_digest = match canonical_manifest_key
                                 .as_deref()
                                 .and_then(|k| input_rlib_digests.get(k))
@@ -3952,11 +4618,21 @@ pub fn stage_dtlto_inputs_with_cache(
                                 split_uniquified,
                             };
                             let (entry_dir, manifest, pin, cache_hit) = cache
-                                .get_or_unpack_and_pin_with_split(
+                                .get_or_unpack_and_pin_with_split_and_remote(
                                     &host_path,
                                     &key,
                                     max_staged_bytes,
                                     split_tools,
+                                    if in_input_manifest {
+                                        remote_fetcher.map(|f| f.as_ref())
+                                    } else {
+                                        None
+                                    },
+                                    if in_input_manifest {
+                                        split_publisher
+                                    } else {
+                                        None
+                                    },
                                     cancel,
                                 )?;
                             pins.push(pin);
@@ -5973,6 +6649,8 @@ cat "$in" > "$out"
                 DEFAULT_MAX_DTLTO_STAGED_BYTES,
                 Some(&tools_ok),
                 16,
+                None,
+                None,
                 &cancel,
             )
             .expect("split unpack should succeed");
@@ -6044,6 +6722,8 @@ cat "$in" > "$out"
                 DEFAULT_MAX_DTLTO_STAGED_BYTES,
                 Some(&tools_fail),
                 16,
+                None,
+                None,
                 &cancel,
             )
             .expect("failing opt must fail open to unsplit bitcode");
@@ -6078,6 +6758,8 @@ cat "$in" > "$out"
                 bc.len() as u64,
                 Some(&tools_ok),
                 16,
+                None,
+                None,
                 &cancel,
             )
             .expect("over-budget split must fail open cleanly");
@@ -6201,6 +6883,8 @@ cat "$in" > "$out"
                         DEFAULT_MAX_DTLTO_STAGED_BYTES,
                         Some(&tools_c),
                         16,
+                        None,
+                        None,
                         &c,
                     )
                     .expect("singleflight concurrent call must succeed");
@@ -6599,6 +7283,7 @@ cat "$in" > "$out"
             key: key.clone(),
             max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
             split_tools: None,
+            split_publisher: None,
             _cas_pin: pin_a,
         }));
         assert!(
@@ -6607,6 +7292,7 @@ cat "$in" > "$out"
                 key: key.clone(),
                 max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
                 split_tools: None,
+                split_publisher: None,
                 _cas_pin: pin_b,
             }),
             "duplicate key already in queue must be rejected"
@@ -6630,6 +7316,7 @@ cat "$in" > "$out"
             key: key.clone(),
             max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
             split_tools: None,
+            split_publisher: None,
             _cas_pin: pin_worker,
         }));
         assert_eq!(prewarmer.workers.lock().unwrap().len(), PROACTIVE_PREWARM_MAX_WORKERS);
@@ -6661,6 +7348,7 @@ cat "$in" > "$out"
             key,
             max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
             split_tools: None,
+            split_publisher: None,
             _cas_pin: pin_skip,
         }));
         assert!(!cas.is_pinned(&digest));
@@ -6700,6 +7388,7 @@ cat "$in" > "$out"
                     },
                     max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
                     split_tools: None,
+                    split_publisher: None,
                     _cas_pin: pin,
                 }),
                 "job {idx} within queue capacity must be accepted"
@@ -6728,6 +7417,7 @@ cat "$in" > "$out"
                 },
                 max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
                 split_tools: None,
+                split_publisher: None,
                 _cas_pin: pin_extra,
             }),
             "33rd job exceeding PROACTIVE_PREWARM_MAX_QUEUE must be rejected"
@@ -6761,6 +7451,7 @@ cat "$in" > "$out"
             },
             max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
             split_tools: None,
+            split_publisher: None,
             _cas_pin: pin_after_close,
         }));
         assert!(!cas.is_pinned(&digest_extra));
@@ -6781,6 +7472,7 @@ cat "$in" > "$out"
             },
             max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
             split_tools: None,
+            split_publisher: None,
             _cas_pin: pin_live,
         }));
         assert_eq!(pool.workers.lock().unwrap().len(), 2);
@@ -6830,6 +7522,7 @@ cat "$in" > "$out"
                 key: key1.clone(),
                 max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
                 split_tools: None,
+                split_publisher: None,
                 _cas_pin: pin1,
             }),
             "in-flight key must be skipped by try_enqueue"
@@ -6896,6 +7589,7 @@ cat "$in" > "$out"
             key: key2.clone(),
             max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
             split_tools: None,
+            split_publisher: None,
             _cas_pin: pin2,
         }));
 
@@ -6943,5 +7637,930 @@ cat "$in" > "$out"
         assert!(cache.in_flight.lock().unwrap().is_empty());
 
         prewarmer.shutdown();
+    }
+
+    fn write_exec_script_for_test(path: &Path, body: &str) {
+        let parent = path.parent().unwrap();
+        let tmp_path = parent.join(format!(
+            ".tmp.{}.{}",
+            path.file_name().unwrap().to_string_lossy(),
+            Uuid::new_v4()
+        ));
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .unwrap();
+            f.write_all(body.as_bytes()).unwrap();
+            f.flush().unwrap();
+        }
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&tmp_path, path).unwrap();
+    }
+
+    fn write_sparse_128mib_rlib(
+        path: &Path,
+        small_bc: Option<&[u8]>,
+        native_elf: Option<&[u8]>,
+    ) -> String {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .unwrap();
+        f.write_all(b"!<arch>\n").unwrap();
+
+        let write_ar_header = |file: &mut File, raw_name: &str, data_len: u64| {
+            let mut hdr = [b' '; 60];
+            let name_bytes = raw_name.as_bytes();
+            assert!(name_bytes.len() <= 16);
+            hdr[..name_bytes.len()].copy_from_slice(name_bytes);
+            let size_str = format!("{data_len}");
+            hdr[48..48 + size_str.len()].copy_from_slice(size_str.as_bytes());
+            hdr[58..60].copy_from_slice(b"`\n");
+            file.write_all(&hdr).unwrap();
+        };
+
+        // Member 0: 128 MiB sparse raw bitcode (even length, no ar padding needed).
+        let giant_len = GIANT_BITCODE_SPLIT_THRESHOLD_BYTES;
+        write_ar_header(&mut f, "giant.rcgu.o/", giant_len);
+        let giant_start = f.stream_position().unwrap();
+        f.write_all(&LLVM_BITCODE_MAGIC).unwrap();
+        let mut end_pos = giant_start + giant_len;
+        f.set_len(end_pos).unwrap();
+        f.seek(SeekFrom::Start(end_pos)).unwrap();
+
+        if let Some(bc) = small_bc {
+            write_ar_header(&mut f, "small.rcgu.o/", bc.len() as u64);
+            f.write_all(bc).unwrap();
+            if (bc.len() & 1) == 1 {
+                f.write_all(b"\n").unwrap();
+            }
+            end_pos = f.stream_position().unwrap();
+        }
+        if let Some(elf) = native_elf {
+            write_ar_header(&mut f, "native.o/", elf.len() as u64);
+            f.write_all(elf).unwrap();
+            if (elf.len() & 1) == 1 {
+                f.write_all(b"\n").unwrap();
+            }
+            end_pos = f.stream_position().unwrap();
+        }
+        f.flush().unwrap();
+        assert_eq!(f.metadata().unwrap().len(), end_pos);
+
+        f.seek(SeekFrom::Start(0)).unwrap();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_reader(&mut f).unwrap();
+        hasher.finalize().to_hex().to_string()
+    }
+
+    struct MockRemoteSplitFetcher {
+        lookup_count: AtomicUsize,
+        download_count: AtomicUsize,
+        lookup_fn: Box<dyn Fn(&RlibUnpackCacheKey, &AtomicBool) -> RemoteRlibSplitLookup + Send + Sync>,
+        download_fn: Box<
+            dyn Fn(&[crate::proto::RlibSplitSliceDownload], &Path, &AtomicBool) -> Result<HashMap<String, PathBuf>, bool>
+                + Send
+                + Sync,
+        >,
+    }
+
+    impl fmt::Debug for MockRemoteSplitFetcher {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("MockRemoteSplitFetcher")
+                .field("lookup_count", &self.lookup_count)
+                .field("download_count", &self.download_count)
+                .finish()
+        }
+    }
+
+    impl RlibSplitRemoteFetcher for MockRemoteSplitFetcher {
+        fn lookup_split_manifest(
+            &self,
+            key: &RlibUnpackCacheKey,
+            cancel: &AtomicBool,
+        ) -> RemoteRlibSplitLookup {
+            self.lookup_count.fetch_add(1, Ordering::SeqCst);
+            (self.lookup_fn)(key, cancel)
+        }
+
+        fn download_split_slices(
+            &self,
+            downloads: &[crate::proto::RlibSplitSliceDownload],
+            dest_dir: &Path,
+            cancel: &AtomicBool,
+        ) -> Result<HashMap<String, PathBuf>, bool> {
+            self.download_count.fetch_add(1, Ordering::SeqCst);
+            (self.download_fn)(downloads, dest_dir, cancel)
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct MockSplitPublisher {
+        published: Mutex<Vec<(RlibUnpackCacheKey, PathBuf, CachedRlibManifest, RlibUnpackPinGuard)>>,
+    }
+
+    impl RlibSplitPublisher for MockSplitPublisher {
+        fn publish_split(
+            &self,
+            key: RlibUnpackCacheKey,
+            entry_dir: PathBuf,
+            manifest: CachedRlibManifest,
+            pin: RlibUnpackPinGuard,
+        ) {
+            self.published
+                .lock()
+                .unwrap()
+                .push((key, entry_dir, manifest, pin));
+        }
+    }
+
+    #[test]
+    fn cached_rlib_manifest_split_members_backward_compat_and_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Legacy manifest.json without split_members deserializes cleanly.
+        let legacy_json =
+            r#"{"version":1,"pure_native":false,"split_uniquified":false,"members":[]}"#;
+        let legacy: CachedRlibManifest = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.split_members.is_empty());
+        assert!(legacy.to_split_manifest_proto().is_none());
+
+        // 2. Split unpack persists split_members and survives reopen.
+        let tools_dir = tmp.path().join("tools");
+        fs::create_dir_all(&tools_dir).unwrap();
+        let fake_split = tools_dir.join("llvm-split-23");
+        write_exec_script_for_test(
+            &fake_split,
+            r#"#!/bin/sh
+j=0; prefix=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in -j=*) j="${1#-j=}" ;; -o) shift; prefix="$1" ;; esac
+  shift
+done
+i=0
+while [ "$i" -lt "$j" ]; do
+  printf 'BC\300\336compat-part-%s' "$i" > "${prefix}${i}"
+  i=$((i + 1))
+done
+"#,
+        );
+        let fake_opt = tools_dir.join("opt-23");
+        write_exec_script_for_test(
+            &fake_opt,
+            r#"#!/bin/sh
+out=""; in=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in --thinlto-bc|-passes=*) ;; -o) shift; out="$1" ;; *) in="$1" ;; esac
+  shift
+done
+cat "$in" > "$out"
+"#,
+        );
+
+        let bc = make_bitcode(b"split-compat-giant-bitcode-payload");
+        let mut rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut rlib, "giant.rcgu.o/", &bc);
+        let rlib_path = tmp.path().join("libcompat.rlib");
+        fs::write(&rlib_path, &rlib).unwrap();
+        let key = RlibUnpackCacheKey {
+            rlib_digest: blake3::hash(&rlib).to_hex().to_string(),
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 23,
+            split_uniquified: false,
+        };
+        let tools = crate::worker::clang::LlvmSplitTools {
+            llvm_major: 23,
+            llvm_split_bin: fake_split,
+            opt_bin: fake_opt,
+            libllvm_path: None,
+        };
+
+        let cas_dir = tmp.path().join("cas");
+        let cache = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (entry_dir, manifest, pin, hit) = cache
+            .get_or_unpack_and_pin_inner(
+                &rlib_path,
+                &key,
+                DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                Some(&tools),
+                16,
+                None,
+                None,
+                &cancel,
+            )
+            .unwrap();
+        assert!(!hit);
+        assert_eq!(manifest.split_members.len(), 1);
+        assert_eq!(manifest.split_members[0].member_idx, 0);
+        assert_eq!(manifest.split_members[0].orig_bitcode_size, bc.len() as u64);
+        assert_eq!(manifest.split_members[0].slices.len(), GIANT_BITCODE_SPLIT_WAYS);
+        for (p, slice) in manifest.split_members[0].slices.iter().enumerate() {
+            assert_eq!(slice.file_name, format!("m0_p{p}.bc"));
+            let data = fs::read(entry_dir.join(&slice.file_name)).unwrap();
+            assert_eq!(slice.raw_size, data.len() as u64);
+            assert_eq!(slice.digest, blake3::hash(&data).to_hex().to_string());
+        }
+        assert!(manifest.to_split_manifest_proto().is_some());
+        drop(pin);
+        drop(cache);
+
+        let reopened = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+        let (_d2, reloaded, pin2) = reopened.get_and_pin(&key).unwrap().unwrap();
+        assert_eq!(reloaded.split_members, manifest.split_members);
+        drop(pin2);
+
+        // 3. Tampered split_members cases are rejected by load_and_validate_manifest.
+        let copy_entry = |name: &str, m: &CachedRlibManifest| -> PathBuf {
+            let dir = tmp.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            for member in &manifest.members {
+                let fname = match member {
+                    CachedRlibMember::Bitcode { file_name, .. }
+                    | CachedRlibMember::Native { file_name, .. } => file_name,
+                };
+                fs::copy(entry_dir.join(fname), dir.join(fname)).unwrap();
+            }
+            fs::write(dir.join("manifest.json"), serde_json::to_vec(m).unwrap()).unwrap();
+            dir
+        };
+
+        let mut bad_digest = manifest.clone();
+        bad_digest.split_members[0].slices[0].digest = "0".repeat(64);
+        let dir_bad_digest = copy_entry("tamper_digest", &bad_digest);
+        assert!(RlibUnpackCache::load_and_validate_manifest(&dir_bad_digest, true).is_none());
+
+        let mut bad_fname = manifest.clone();
+        bad_fname.split_members[0].slices[0].file_name = "unknown.bc".to_string();
+        let dir_bad_fname = copy_entry("tamper_fname", &bad_fname);
+        assert!(RlibUnpackCache::load_and_validate_manifest(&dir_bad_fname, true).is_none());
+
+        let mut dup_idx = manifest.clone();
+        let dup_clone = dup_idx.split_members[0].clone();
+        dup_idx.split_members.push(dup_clone);
+        let dir_dup = copy_entry("tamper_dup", &dup_idx);
+        assert!(RlibUnpackCache::load_and_validate_manifest(&dir_dup, true).is_none());
+
+        let mut unsplit_with_split = manifest.clone();
+        unsplit_with_split.version = CACHED_RLIB_MANIFEST_VERSION_UNSPLIT;
+        let dir_unsplit = copy_entry("tamper_unsplit", &unsplit_with_split);
+        assert!(RlibUnpackCache::load_and_validate_manifest(&dir_unsplit, false).is_none());
+    }
+
+    #[test]
+    fn remote_split_hit_skips_local_split_and_extracts_small_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let small_bc = make_bitcode(&[b'S'; 28]); // 32 bytes
+        let native_elf = make_minimal_elf64_le_rel(&[]); // 64 bytes
+        let rlib_path = tmp.path().join("libremote_hit.rlib");
+        let rlib_digest = write_sparse_128mib_rlib(&rlib_path, Some(&small_bc), Some(&native_elf));
+
+        let tools_dir = tmp.path().join("tools");
+        fs::create_dir_all(&tools_dir).unwrap();
+        let split_log = tmp.path().join("split_should_not_run.log");
+        let fail_split = tools_dir.join("llvm-split-23");
+        write_exec_script_for_test(
+            &fail_split,
+            &format!("#!/bin/sh\necho ran >> \"{}\"\nexit 1\n", split_log.display()),
+        );
+        let fail_opt = tools_dir.join("opt-23");
+        write_exec_script_for_test(&fail_opt, "#!/bin/sh\nexit 1\n");
+        let tools = crate::worker::clang::LlvmSplitTools {
+            llvm_major: 23,
+            llvm_split_bin: fail_split,
+            opt_bin: fail_opt,
+            libllvm_path: None,
+        };
+
+        // 8 slices where p=0 and p=1 share identical content/digest to test hardlink placement.
+        let mut slice_bytes_by_digest: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut slice_specs = Vec::with_capacity(GIANT_BITCODE_SPLIT_WAYS);
+        let mut downloads = Vec::new();
+        for p in 0..GIANT_BITCODE_SPLIT_WAYS {
+            let payload = if p <= 1 {
+                make_bitcode(b"shared-slice-0-and-1")
+            } else {
+                make_bitcode(format!("remote-slice-{p}").as_bytes())
+            };
+            let digest = blake3::hash(&payload).to_hex().to_string();
+            let raw_size = payload.len() as u64;
+            if !slice_bytes_by_digest.contains_key(&digest) {
+                slice_bytes_by_digest.insert(digest.clone(), payload);
+                downloads.push(crate::proto::RlibSplitSliceDownload {
+                    digest: digest.clone(),
+                    raw_size,
+                    presigned_get_url: String::new(),
+                    expires_at_unix_secs: 0,
+                });
+            }
+            slice_specs.push(crate::proto::RlibSplitSliceSpec {
+                file_name: format!("m0_p{p}.bc"),
+                digest,
+                raw_size,
+            });
+        }
+        let expected_slice_bytes = slice_bytes_by_digest.clone();
+        let hit_manifest = crate::proto::RlibSplitManifestProto {
+            members: vec![crate::proto::RlibSplitMemberSpec {
+                member_idx: 0,
+                orig_bitcode_size: GIANT_BITCODE_SPLIT_THRESHOLD_BYTES,
+                slices: slice_specs.clone(),
+            }],
+        };
+
+        let fetcher = MockRemoteSplitFetcher {
+            lookup_count: AtomicUsize::new(0),
+            download_count: AtomicUsize::new(0),
+            lookup_fn: Box::new(move |_, _| {
+                RemoteRlibSplitLookup::Hit(RemoteRlibSplitHit {
+                    manifest: hit_manifest.clone(),
+                    downloads: downloads.clone(),
+                })
+            }),
+            download_fn: Box::new(move |reqs, dest_dir, _| {
+                let mut out = HashMap::new();
+                for dl in reqs {
+                    let bytes = expected_slice_bytes.get(&dl.digest).unwrap();
+                    let p = dest_dir.join(format!("dl_{}.bc", dl.digest));
+                    fs::write(&p, bytes).unwrap();
+                    out.insert(dl.digest.clone(), p);
+                }
+                Ok(out)
+            }),
+        };
+
+        let cas_dir = tmp.path().join("cas");
+        let cache = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+        let key = RlibUnpackCacheKey {
+            rlib_digest,
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 23,
+            split_uniquified: false,
+        };
+        let cancel = AtomicBool::new(false);
+        let (entry_dir, manifest, pin, hit) = cache
+            .get_or_unpack_and_pin_with_split_and_remote(
+                &rlib_path,
+                &key,
+                DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                Some(&tools),
+                Some(&fetcher),
+                None,
+                &cancel,
+            )
+            .expect("remote split hit must succeed without running llvm-split");
+        assert!(!hit);
+        assert!(!split_log.exists(), "llvm-split must not be invoked on remote hit");
+        assert_eq!(fetcher.lookup_count.load(Ordering::SeqCst), 1);
+        assert_eq!(fetcher.download_count.load(Ordering::SeqCst), 1);
+        assert!(!entry_dir.join("m0.bc").exists());
+        assert!(!entry_dir.join("remote_dl").exists());
+
+        for spec in &slice_specs {
+            let actual = fs::read(entry_dir.join(&spec.file_name)).unwrap();
+            assert_eq!(actual, slice_bytes_by_digest[&spec.digest]);
+        }
+        assert_eq!(fs::read(entry_dir.join("m1.bc")).unwrap(), small_bc);
+        assert_eq!(fs::read(entry_dir.join("m2.o")).unwrap(), native_elf);
+
+        assert_eq!(manifest.split_members.len(), 1);
+        assert_eq!(manifest.split_members[0].member_idx, 0);
+        assert_eq!(
+            manifest.split_members[0].orig_bitcode_size,
+            GIANT_BITCODE_SPLIT_THRESHOLD_BYTES
+        );
+        assert_eq!(manifest.split_members[0].slices.len(), GIANT_BITCODE_SPLIT_WAYS);
+        drop(pin);
+        drop(cache);
+
+        let reopened = RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+        let (_d2, reloaded, pin2) = reopened.get_and_pin(&key).unwrap().unwrap();
+        assert_eq!(reloaded.split_members, manifest.split_members);
+        drop(pin2);
+    }
+
+    #[test]
+    fn remote_split_validation_rejects_corrupt_or_mismatched_manifests_and_fails_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let native_elf = make_minimal_elf64_le_rel(&[]);
+        let giant_rlib_path = tmp.path().join("libfailopen.rlib");
+        let giant_digest = write_sparse_128mib_rlib(&giant_rlib_path, None, Some(&native_elf));
+
+        let tools_dir = tmp.path().join("tools");
+        fs::create_dir_all(&tools_dir).unwrap();
+        let split_log = tmp.path().join("split_runs.log");
+        let fake_split = tools_dir.join("llvm-split-23");
+        write_exec_script_for_test(
+            &fake_split,
+            &format!(
+                r#"#!/bin/sh
+echo ran >> "{}"
+j=0; prefix=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in -j=*) j="${{1#-j=}}" ;; -o) shift; prefix="$1" ;; esac
+  shift
+done
+i=0
+while [ "$i" -lt "$j" ]; do
+  printf 'BC\300\336local-part-%s' "$i" > "${{prefix}}${{i}}"
+  i=$((i + 1))
+done
+"#,
+                split_log.display()
+            ),
+        );
+        let fake_opt = tools_dir.join("opt-23");
+        write_exec_script_for_test(
+            &fake_opt,
+            r#"#!/bin/sh
+out=""; in=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in --thinlto-bc|-passes=*) ;; -o) shift; out="$1" ;; *) in="$1" ;; esac
+  shift
+done
+cat "$in" > "$out"
+"#,
+        );
+        let tools = crate::worker::clang::LlvmSplitTools {
+            llvm_major: 23,
+            llvm_split_bin: fake_split,
+            opt_bin: fake_opt,
+            libllvm_path: None,
+        };
+
+        let make_valid_hit = |member_idx: u32, orig_size: u64, slice_size: u64| {
+            let mut slices = Vec::with_capacity(GIANT_BITCODE_SPLIT_WAYS);
+            let mut downloads = Vec::with_capacity(GIANT_BITCODE_SPLIT_WAYS);
+            for p in 0..GIANT_BITCODE_SPLIT_WAYS {
+                let d = format!("{:064x}", p + 1);
+                slices.push(crate::proto::RlibSplitSliceSpec {
+                    file_name: format!("m{member_idx}_p{p}.bc"),
+                    digest: d.clone(),
+                    raw_size: slice_size,
+                });
+                downloads.push(crate::proto::RlibSplitSliceDownload {
+                    digest: d,
+                    raw_size: slice_size,
+                    presigned_get_url: String::new(),
+                    expires_at_unix_secs: 0,
+                });
+            }
+            RemoteRlibSplitHit {
+                manifest: crate::proto::RlibSplitManifestProto {
+                    members: vec![crate::proto::RlibSplitMemberSpec {
+                        member_idx,
+                        orig_bitcode_size: orig_size,
+                        slices,
+                    }],
+                },
+                downloads,
+            }
+        };
+
+        let cancel = AtomicBool::new(false);
+
+        // 1. Corrupt/mismatched hits and download errors all fail open cleanly to local split.
+        let cases: Vec<(&str, u64, RemoteRlibSplitHit, bool)> = vec![
+            (
+                "native_member",
+                DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                make_valid_hit(1, GIANT_BITCODE_SPLIT_THRESHOLD_BYTES, 32),
+                false,
+            ),
+            (
+                "size_mismatch",
+                DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                make_valid_hit(0, GIANT_BITCODE_SPLIT_THRESHOLD_BYTES + 1, 32),
+                false,
+            ),
+            (
+                "oob_member",
+                DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                make_valid_hit(99, GIANT_BITCODE_SPLIT_THRESHOLD_BYTES, 32),
+                false,
+            ),
+            (
+                "dl_err",
+                DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                make_valid_hit(0, GIANT_BITCODE_SPLIT_THRESHOLD_BYTES, 32),
+                true,
+            ),
+            (
+                "exceeds_cap",
+                GIANT_BITCODE_SPLIT_THRESHOLD_BYTES + native_elf.len() as u64,
+                make_valid_hit(
+                    0,
+                    GIANT_BITCODE_SPLIT_THRESHOLD_BYTES,
+                    (GIANT_BITCODE_SPLIT_THRESHOLD_BYTES / 8) + 16,
+                ),
+                false,
+            ),
+        ];
+
+        for (idx, (label, cap, hit, allow_dl)) in cases.into_iter().enumerate() {
+            let cas_dir = tmp.path().join(format!("cas_{label}"));
+            let cache = RlibUnpackCache::open(&cas_dir, 256 * 1024 * 1024).unwrap();
+            let hit_c = hit.clone();
+            let fetcher = MockRemoteSplitFetcher {
+                lookup_count: AtomicUsize::new(0),
+                download_count: AtomicUsize::new(0),
+                lookup_fn: Box::new(move |_, _| RemoteRlibSplitLookup::Hit(hit_c.clone())),
+                download_fn: Box::new(|_, _, _| Err(false)),
+            };
+            let key = RlibUnpackCacheKey {
+                rlib_digest: giant_digest.clone(),
+                extract_embedded_llvmbc: false,
+                split_llvm_major: 23,
+                split_uniquified: false,
+            };
+            let (_dir, manifest, pin, cache_hit) = cache
+                .get_or_unpack_and_pin_with_split_and_remote(
+                    &giant_rlib_path,
+                    &key,
+                    cap,
+                    Some(&tools),
+                    Some(&fetcher),
+                    None,
+                    &cancel,
+                )
+                .unwrap_or_else(|e| panic!("case {label} must fail open: {e}"));
+            assert!(!cache_hit);
+            assert_eq!(fetcher.lookup_count.load(Ordering::SeqCst), 1, "{label}");
+            assert_eq!(
+                fetcher.download_count.load(Ordering::SeqCst),
+                usize::from(allow_dl),
+                "{label}"
+            );
+            assert_eq!(manifest.split_members.len(), 1, "{label}");
+            assert_eq!(
+                fs::read_to_string(&split_log).unwrap().lines().count(),
+                idx + 1,
+                "case {label} must fall back to local llvm-split"
+            );
+            drop(pin);
+        }
+
+        // 2. split_llvm_major == 0 never calls lookup_split_manifest.
+        let never_fetcher = MockRemoteSplitFetcher {
+            lookup_count: AtomicUsize::new(0),
+            download_count: AtomicUsize::new(0),
+            lookup_fn: Box::new(|_, _| panic!("must not call lookup_split_manifest")),
+            download_fn: Box::new(|_, _, _| panic!("must not call download_split_slices")),
+        };
+        let cas_unsplit = tmp.path().join("cas_unsplit");
+        let cache_unsplit = RlibUnpackCache::open(&cas_unsplit, 256 * 1024 * 1024).unwrap();
+        let key_unsplit = RlibUnpackCacheKey {
+            rlib_digest: giant_digest,
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 0,
+            split_uniquified: false,
+        };
+        let (_d, _m, pin, _) = cache_unsplit
+            .get_or_unpack_and_pin_with_split_and_remote(
+                &giant_rlib_path,
+                &key_unsplit,
+                DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                Some(&tools),
+                Some(&never_fetcher),
+                None,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(never_fetcher.lookup_count.load(Ordering::SeqCst), 0);
+        drop(pin);
+
+        // 3. No member >= split_threshold_bytes never calls lookup_split_manifest.
+        let small_bc = make_bitcode(b"under-threshold-bitcode");
+        let mut small_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut small_rlib, "small.rcgu.o/", &small_bc);
+        let small_rlib_path = tmp.path().join("libsmall_no_lookup.rlib");
+        fs::write(&small_rlib_path, &small_rlib).unwrap();
+        let key_small = RlibUnpackCacheKey {
+            rlib_digest: blake3::hash(&small_rlib).to_hex().to_string(),
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 23,
+            split_uniquified: false,
+        };
+        let (_d, _m, pin, _) = cache_unsplit
+            .get_or_unpack_and_pin_with_split_and_remote(
+                &small_rlib_path,
+                &key_small,
+                DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                Some(&tools),
+                Some(&never_fetcher),
+                None,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(never_fetcher.lookup_count.load(Ordering::SeqCst), 0);
+        drop(pin);
+    }
+
+    #[test]
+    fn remote_split_cancel_aborts_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rlib_path = tmp.path().join("libcancel.rlib");
+        let rlib_digest = write_sparse_128mib_rlib(&rlib_path, None, None);
+
+        let tools_dir = tmp.path().join("tools");
+        fs::create_dir_all(&tools_dir).unwrap();
+        let split_log = tmp.path().join("split_cancel.log");
+        let fake_split = tools_dir.join("llvm-split-23");
+        write_exec_script_for_test(
+            &fake_split,
+            &format!("#!/bin/sh\necho ran >> \"{}\"\nexit 1\n", split_log.display()),
+        );
+        let fake_opt = tools_dir.join("opt-23");
+        write_exec_script_for_test(&fake_opt, "#!/bin/sh\nexit 1\n");
+        let tools = crate::worker::clang::LlvmSplitTools {
+            llvm_major: 23,
+            llvm_split_bin: fake_split,
+            opt_bin: fake_opt,
+            libllvm_path: None,
+        };
+
+        let key = RlibUnpackCacheKey {
+            rlib_digest,
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 23,
+            split_uniquified: false,
+        };
+        let cancel = AtomicBool::new(false);
+
+        // 1. Cancelled during lookup_split_manifest.
+        let cas1 = tmp.path().join("cas1");
+        let cache1 = RlibUnpackCache::open(&cas1, 64 * 1024 * 1024).unwrap();
+        let fetcher_lookup_cancel = MockRemoteSplitFetcher {
+            lookup_count: AtomicUsize::new(0),
+            download_count: AtomicUsize::new(0),
+            lookup_fn: Box::new(|_, _| RemoteRlibSplitLookup::Cancelled),
+            download_fn: Box::new(|_, _, _| panic!("must not download after lookup cancel")),
+        };
+        let err1 = cache1
+            .get_or_unpack_and_pin_with_split_and_remote(
+                &rlib_path,
+                &key,
+                DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                Some(&tools),
+                Some(&fetcher_lookup_cancel),
+                None,
+                &cancel,
+            )
+            .expect_err("lookup cancellation must abort");
+        assert!(
+            matches!(&err1, UnpackRlibsError::Fallback(msg) if msg.contains("cancelled")),
+            "unexpected error: {err1}"
+        );
+        assert!(!split_log.exists());
+        assert!(!cache1.contains_key(&key));
+
+        // 2. Cancelled during download_split_slices (Err(true)).
+        let cas2 = tmp.path().join("cas2");
+        let cache2 = RlibUnpackCache::open(&cas2, 64 * 1024 * 1024).unwrap();
+        let mut slices = Vec::with_capacity(GIANT_BITCODE_SPLIT_WAYS);
+        let mut downloads = Vec::with_capacity(GIANT_BITCODE_SPLIT_WAYS);
+        for p in 0..GIANT_BITCODE_SPLIT_WAYS {
+            let d = format!("{:064x}", p + 10);
+            slices.push(crate::proto::RlibSplitSliceSpec {
+                file_name: format!("m0_p{p}.bc"),
+                digest: d.clone(),
+                raw_size: 32,
+            });
+            downloads.push(crate::proto::RlibSplitSliceDownload {
+                digest: d,
+                raw_size: 32,
+                presigned_get_url: String::new(),
+                expires_at_unix_secs: 0,
+            });
+        }
+        let hit = RemoteRlibSplitHit {
+            manifest: crate::proto::RlibSplitManifestProto {
+                members: vec![crate::proto::RlibSplitMemberSpec {
+                    member_idx: 0,
+                    orig_bitcode_size: GIANT_BITCODE_SPLIT_THRESHOLD_BYTES,
+                    slices,
+                }],
+            },
+            downloads,
+        };
+        let fetcher_dl_cancel = MockRemoteSplitFetcher {
+            lookup_count: AtomicUsize::new(0),
+            download_count: AtomicUsize::new(0),
+            lookup_fn: Box::new(move |_, _| RemoteRlibSplitLookup::Hit(hit.clone())),
+            download_fn: Box::new(|_, _, _| Err(true)),
+        };
+        let err2 = cache2
+            .get_or_unpack_and_pin_with_split_and_remote(
+                &rlib_path,
+                &key,
+                DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                Some(&tools),
+                Some(&fetcher_dl_cancel),
+                None,
+                &cancel,
+            )
+            .expect_err("download cancellation must abort");
+        assert!(
+            matches!(&err2, UnpackRlibsError::Fallback(msg) if msg.contains("cancelled")),
+            "unexpected error: {err2}"
+        );
+        assert!(!split_log.exists());
+        assert!(!cache2.contains_key(&key));
+    }
+
+    #[test]
+    fn proactive_prewarmer_and_link_miss_transfer_pin_guard_to_publisher() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas_dir = tmp.path().join("cas");
+        let cas = CasStore::open(
+            cas_dir.clone(),
+            crate::cas::CasKeyMode::DigestOnly,
+            256 * 1024 * 1024,
+        )
+        .unwrap();
+        let cache = RlibUnpackCache::open(&cas_dir, 256 * 1024 * 1024).unwrap();
+
+        let tools_dir = tmp.path().join("tools");
+        fs::create_dir_all(&tools_dir).unwrap();
+        let fake_split = tools_dir.join("llvm-split-23");
+        write_exec_script_for_test(
+            &fake_split,
+            r#"#!/bin/sh
+j=0; prefix=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in -j=*) j="${1#-j=}" ;; -o) shift; prefix="$1" ;; esac
+  shift
+done
+i=0
+while [ "$i" -lt "$j" ]; do
+  printf 'BC\300\336pub-part-%s' "$i" > "${prefix}${i}"
+  i=$((i + 1))
+done
+"#,
+        );
+        let fake_opt = tools_dir.join("opt-23");
+        write_exec_script_for_test(
+            &fake_opt,
+            r#"#!/bin/sh
+out=""; in=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in --thinlto-bc|-passes=*) ;; -o) shift; out="$1" ;; *) in="$1" ;; esac
+  shift
+done
+cat "$in" > "$out"
+"#,
+        );
+        let tools = crate::worker::clang::LlvmSplitTools {
+            llvm_major: 23,
+            llvm_split_bin: fake_split,
+            opt_bin: fake_opt,
+            libllvm_path: None,
+        };
+
+        // 1. ProactiveRlibPrewarmer transfers pin only for split entries.
+        let giant_src = tmp.path().join("libgiant_src.rlib");
+        let giant_digest = write_sparse_128mib_rlib(&giant_src, None, None);
+        let (giant_cas_pin, giant_cas_path, _) = cas
+            .put_verified_file_and_pin(&giant_digest, false, &giant_src, Duration::ZERO)
+            .unwrap();
+        let key_giant = RlibUnpackCacheKey {
+            rlib_digest: giant_digest.clone(),
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 23,
+            split_uniquified: false,
+        };
+
+        let small_bc = make_bitcode(b"small-prewarm-no-split");
+        let mut small_rlib = b"!<arch>\n".to_vec();
+        push_ar_member(&mut small_rlib, "small.rcgu.o/", &small_bc);
+        let (small_digest, small_cas_pin) = cas
+            .put_bytes_and_pin(None, false, &small_rlib, Duration::ZERO)
+            .unwrap();
+        let small_cas_path = small_cas_pin.path().unwrap();
+        let key_small = RlibUnpackCacheKey {
+            rlib_digest: small_digest.clone(),
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 23,
+            split_uniquified: false,
+        };
+
+        let publisher = Arc::new(MockSplitPublisher::default());
+        let prewarmer = ProactiveRlibPrewarmer::new(Arc::clone(&cache));
+        assert!(prewarmer.try_enqueue(ProactiveRlibUnpackJob {
+            rlib_path: giant_cas_path,
+            key: key_giant.clone(),
+            max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            split_tools: Some(tools.clone()),
+            split_publisher: Some(Arc::clone(&publisher) as Arc<dyn RlibSplitPublisher>),
+            _cas_pin: giant_cas_pin,
+        }));
+        assert!(prewarmer.try_enqueue(ProactiveRlibUnpackJob {
+            rlib_path: small_cas_path,
+            key: key_small.clone(),
+            max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            split_tools: Some(tools.clone()),
+            split_publisher: Some(Arc::clone(&publisher) as Arc<dyn RlibSplitPublisher>),
+            _cas_pin: small_cas_pin,
+        }));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (!cache.contains_key(&key_giant)
+            || !cache.contains_key(&key_small)
+            || cas.is_pinned(&giant_digest)
+            || cas.is_pinned(&small_digest)
+            || publisher.published.lock().unwrap().is_empty())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cache.contains_key(&key_giant));
+        assert!(cache.contains_key(&key_small));
+        assert!(!cas.is_pinned(&giant_digest));
+        assert!(!cas.is_pinned(&small_digest));
+
+        // Wait briefly to confirm small entry did not trigger publish_split.
+        std::thread::sleep(Duration::from_millis(50));
+        {
+            let published = publisher.published.lock().unwrap();
+            assert_eq!(published.len(), 1);
+            assert_eq!(published[0].0, key_giant);
+            assert!(!published[0].2.split_members.is_empty());
+        }
+        assert!(
+            cache.inner.lock().unwrap().entries[&key_giant].pin_count >= 1,
+            "publisher must hold pin_count >= 1 across handoff"
+        );
+        publisher.published.lock().unwrap().clear();
+        assert_eq!(
+            cache.inner.lock().unwrap().entries[&key_giant].pin_count,
+            0,
+            "dropping publisher pin must release pin_count to 0"
+        );
+        prewarmer.shutdown();
+
+        // 2. Link-leader miss (grant_recorded == true) triggers publish_split with cloned pin.
+        let cas_dir2 = tmp.path().join("cas_link_miss");
+        let cache2 = RlibUnpackCache::open(&cas_dir2, 256 * 1024 * 1024).unwrap();
+        let roots = make_test_roots(tmp.path());
+        let link_rlib_path = roots.job_dir.join("deps/liblink_miss-1111.rlib");
+        let link_digest = write_sparse_128mib_rlib(&link_rlib_path, None, None);
+        let key_link = RlibUnpackCacheKey {
+            rlib_digest: link_digest.clone(),
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 23,
+            split_uniquified: false,
+        };
+        let input_digests = HashMap::from([(
+            format!("{CANONICAL_PREFIX}/deps/liblink_miss-1111.rlib"),
+            link_digest,
+        )]);
+        let miss_fetcher: Arc<dyn RlibSplitRemoteFetcher> = Arc::new(MockRemoteSplitFetcher {
+            lookup_count: AtomicUsize::new(0),
+            download_count: AtomicUsize::new(0),
+            lookup_fn: Box::new(|_, _| RemoteRlibSplitLookup::Miss {
+                grant_recorded: true,
+            }),
+            download_fn: Box::new(|_, _, _| panic!("must not download on miss")),
+        });
+        let link_publisher = Arc::new(MockSplitPublisher::default());
+        let link_publisher_dyn: Arc<dyn RlibSplitPublisher> = link_publisher.clone();
+        let cancel = AtomicBool::new(false);
+        let mut outcome = stage_dtlto_inputs_with_cache_and_remote(
+            &[format!("{CANONICAL_PREFIX}/deps/liblink_miss-1111.rlib")],
+            &format!("{CANONICAL_PREFIX}/emit"),
+            &tmp.path().join("dtlto_miss_stage"),
+            "/__shardc__/dtlto",
+            DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            false,
+            &roots,
+            &input_digests,
+            &cache2,
+            &cancel,
+            Some(&tools),
+            Some(&miss_fetcher),
+            Some(&link_publisher_dyn),
+        )
+        .expect("link-leader miss must unpack, locally split, and publish");
+
+        {
+            let published = link_publisher.published.lock().unwrap();
+            assert_eq!(published.len(), 1);
+            assert_eq!(published[0].0, key_link);
+            assert!(!published[0].2.split_members.is_empty());
+        }
+        assert_eq!(cache2.inner.lock().unwrap().entries[&key_link].pin_count, 2);
+        outcome.pins.clear();
+        assert_eq!(
+            cache2.inner.lock().unwrap().entries[&key_link].pin_count,
+            1,
+            "cloned publisher pin must remain held after caller drops stage pins"
+        );
+        link_publisher.published.lock().unwrap().clear();
+        assert_eq!(cache2.inner.lock().unwrap().entries[&key_link].pin_count, 0);
     }
 }

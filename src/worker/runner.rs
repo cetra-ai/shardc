@@ -11234,6 +11234,7 @@ async fn run_assigned_job(
                                         max_rlib_extract_bytes:
                                             crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
                                         split_tools: split_tools.clone(),
+                                        split_publisher: None,
                                         _cas_pin: pin,
                                     },
                                 );
