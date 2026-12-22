@@ -22532,6 +22532,7 @@ mod tests {
                 max_job_memory_bytes: 0,
                 dtlto_clang_backends: Vec::new(),
                 supports_binary_delta: false,
+                supports_dtlto_split_debuginfo: false,
             })),
         })
         .await
@@ -23278,6 +23279,7 @@ mod tests {
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
                     supports_binary_delta: false,
+                    supports_dtlto_split_debuginfo: false,
                 })),
             })
             .await
@@ -23572,6 +23574,7 @@ mod tests {
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
                     supports_binary_delta: false,
+                    supports_dtlto_split_debuginfo: false,
                 })),
             })
             .await
@@ -25662,6 +25665,7 @@ mod tests {
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
                     supports_binary_delta: false,
+                    supports_dtlto_split_debuginfo: false,
                 })),
             })
             .await
@@ -26544,6 +26548,7 @@ mod tests {
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
                     supports_binary_delta: false,
+                    supports_dtlto_split_debuginfo: false,
                 },
             )),
         })
@@ -26831,6 +26836,7 @@ mod tests {
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
                     supports_binary_delta: false,
+                    supports_dtlto_split_debuginfo: false,
                 },
             )),
         })
@@ -27260,6 +27266,7 @@ mod tests {
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
                     supports_binary_delta: false,
+                    supports_dtlto_split_debuginfo: false,
                 },
             )),
         })
@@ -30314,6 +30321,7 @@ mod tests {
                             imports: Vec::new(),
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
+                            dwo_file_name: String::new(),
                         }],
                         input_sizes: Vec::new(),
                     },
@@ -30547,6 +30555,7 @@ mod tests {
                             imports: Vec::new(),
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
+                            dwo_file_name: String::new(),
                         }],
                         input_sizes: Vec::new(),
                     },
@@ -30659,6 +30668,7 @@ mod tests {
                             imports: Vec::new(),
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
+                            dwo_file_name: String::new(),
                         }],
                         input_sizes: Vec::new(),
                     },
@@ -30851,6 +30861,7 @@ mod tests {
                             imports: Vec::new(),
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
+                            dwo_file_name: String::new(),
                         }],
                         input_sizes: Vec::new(),
                     },
@@ -30999,6 +31010,8 @@ mod tests {
                         oom_killed: false,
                         oom_limit_bytes: 0,
                         obj_is_transient_s3: false,
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     },
                 )),
             })
@@ -31229,6 +31242,7 @@ mod tests {
                             imports: Vec::new(),
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
+                            dwo_file_name: String::new(),
                         }],
                         input_sizes: Vec::new(),
                     },
@@ -31413,6 +31427,7 @@ mod tests {
                         imports: Vec::new(),
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
+                        dwo_file_name: String::new(),
                     }],
                     input_sizes: Vec::new(),
                 },
@@ -31646,6 +31661,7 @@ mod tests {
             imports: Vec::new(),
             primary_bc_raw_size: 0,
             cluster_affinity_digest: String::new(),
+            dwo_file_name: String::new(),
         };
 
         // 1. Cold miss round-trip -> inline `.o` ingested into cloud cache.
@@ -32320,6 +32336,7 @@ mod tests {
                                 imports: Vec::new(),
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
+                                dwo_file_name: String::new(),
                             },
                             ThinLtoJobSpec {
                                 job_index: 1,
@@ -32330,6 +32347,7 @@ mod tests {
                                 imports: Vec::new(),
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
+                                dwo_file_name: String::new(),
                             },
                         ],
                         input_sizes: vec![
@@ -32414,6 +32432,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: task_a1_0.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap_err();
@@ -32427,6 +32446,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: "nonexistent-task".to_string(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap_err();
@@ -32441,6 +32461,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: task_a1_0.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -32458,6 +32479,7 @@ mod tests {
                 obj_raw_size: obj_raw.len() as u64,
                 is_transient_fallback: false,
                 task_id: task_a1_0.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -32481,6 +32503,8 @@ mod tests {
                         oom_killed: false,
                         oom_limit_bytes: 0,
                         obj_is_transient_s3: false,
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     },
                 )),
             })
@@ -32516,6 +32540,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: task_a1_1.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -32539,6 +32564,8 @@ mod tests {
                         oom_killed: false,
                         oom_limit_bytes: 0,
                         obj_is_transient_s3: false,
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     },
                 )),
             })
@@ -32609,6 +32636,7 @@ mod tests {
                             imports: Vec::new(),
                             primary_bc_raw_size: 512,
                             cluster_affinity_digest: String::new(),
+                            dwo_file_name: String::new(),
                         }],
                         input_sizes: vec![
                             DtltoInputSize {
@@ -32667,6 +32695,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: task_b_attempt1.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -32695,6 +32724,8 @@ mod tests {
                         oom_killed: false,
                         oom_limit_bytes: 0,
                         obj_is_transient_s3: false,
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     },
                 )),
             })
@@ -32722,6 +32753,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: task_b_attempt1.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap_err();
@@ -32735,6 +32767,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: task_b_attempt2.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -32754,6 +32787,7 @@ mod tests {
                 obj_raw_size: obj_raw.len() as u64,
                 is_transient_fallback: true,
                 task_id: task_b_attempt2.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -32777,6 +32811,8 @@ mod tests {
                         oom_killed: false,
                         oom_limit_bytes: 0,
                         obj_is_transient_s3: true,
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     },
                 )),
             })
@@ -32901,6 +32937,7 @@ mod tests {
                             imports: Vec::new(),
                             primary_bc_raw_size: 512,
                             cluster_affinity_digest: String::new(),
+                            dwo_file_name: String::new(),
                         }],
                         input_sizes: vec![
                             DtltoInputSize {
@@ -32957,6 +32994,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: task_a2.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -32985,6 +33023,8 @@ mod tests {
                         oom_killed: false,
                         oom_limit_bytes: 0,
                         obj_is_transient_s3: false,
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     },
                 )),
             })
@@ -33205,6 +33245,7 @@ mod tests {
                                 imports: Vec::new(),
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
+                                dwo_file_name: String::new(),
                             },
                             ThinLtoJobSpec {
                                 job_index: 1,
@@ -33215,6 +33256,7 @@ mod tests {
                                 imports: Vec::new(),
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
+                                dwo_file_name: String::new(),
                             },
                         ],
                         input_sizes: vec![
@@ -33297,6 +33339,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: task0.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             }),
             peer_dtlto_1.request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
                 batch_id: "batch-conc".to_string(),
@@ -33305,6 +33348,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: task1.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
         );
         let url0 = resp0.unwrap().into_inner();
@@ -33332,6 +33376,7 @@ mod tests {
                 obj_raw_size: obj_raw.len() as u64,
                 is_transient_fallback: false,
                 task_id: task0.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -33347,6 +33392,7 @@ mod tests {
                 obj_raw_size: obj_raw.len() as u64,
                 is_transient_fallback: false,
                 task_id: task1.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -33371,6 +33417,8 @@ mod tests {
                             oom_killed: false,
                             oom_limit_bytes: 0,
                             obj_is_transient_s3: false,
+                            dwo_digest: String::new(),
+                            dwo_raw_size: 0,
                         },
                     )),
                 })
@@ -33637,6 +33685,7 @@ mod tests {
                                 imports: Vec::new(),
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
+                                dwo_file_name: String::new(),
                             },
                             ThinLtoJobSpec {
                                 job_index: 1,
@@ -33647,6 +33696,7 @@ mod tests {
                                 imports: Vec::new(),
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
+                                dwo_file_name: String::new(),
                             },
                         ],
                         input_sizes: vec![
@@ -33731,6 +33781,7 @@ mod tests {
                 obj_digest: digest_toctou.clone(),
                 obj_raw_size: obj_toctou.len() as u64,
                 task_id: task0.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -33760,6 +33811,7 @@ mod tests {
                     obj_raw_size: obj_len,
                     is_transient_fallback: false,
                     task_id: task0_id,
+                    artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
                 })
                 .await
                 .unwrap()
@@ -33807,6 +33859,7 @@ mod tests {
                 obj_digest: digest_pre.clone(),
                 obj_raw_size: obj_pre.len() as u64,
                 task_id: task1.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -33835,6 +33888,7 @@ mod tests {
                 obj_raw_size: obj_pre.len() as u64,
                 is_transient_fallback: false,
                 task_id: task1.task_id,
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()

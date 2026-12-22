@@ -1072,6 +1072,8 @@ impl DtltoHostBridge for VsockDtltoHostBridge {
                     error: hdr.error,
                     from_cache: hdr.from_cache,
                     transient_obj_presigned_get_url: String::new(),
+                    dwo_digest: String::new(),
+                    dwo_raw_size: 0,
                 });
                 continue;
             }
@@ -1236,6 +1238,8 @@ impl DtltoHostBridge for VsockDtltoHostBridge {
                 error: hdr.error,
                 from_cache: hdr.from_cache,
                 transient_obj_presigned_get_url: String::new(),
+                dwo_digest: String::new(),
+                dwo_raw_size: 0,
             });
         }
 
@@ -3707,6 +3711,7 @@ async fn execute_dtlto_backend_job(task: DtltoBackendJobTask) {
         tenant_id: String::new(),
         min_memory_bytes: req.min_memory_bytes,
         s3_download_plans: Vec::new(),
+        dwo_file_name: String::new(),
     };
     let validated_common_args =
         match crate::dtlto_validate::validate_dtlto_backend_task(&proto_task) {
@@ -5876,6 +5881,7 @@ mod tests {
                         imports: vec![],
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
+                        dwo_file_name: String::new(),
                     },
                     crate::proto::ThinLtoJobSpec {
                         job_index: 1,
@@ -5886,6 +5892,7 @@ mod tests {
                         imports: vec![],
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
+                        dwo_file_name: String::new(),
                     },
                     crate::proto::ThinLtoJobSpec {
                         job_index: 2,
@@ -5896,6 +5903,7 @@ mod tests {
                         imports: vec![],
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
+                        dwo_file_name: String::new(),
                     },
                 ],
                 input_sizes: Vec::new(),

@@ -2064,6 +2064,7 @@ async fn m13d_prewarmer_darwin_target_demand_queue_e2e() {
                 max_job_memory_bytes: 0,
                 dtlto_clang_backends: Vec::new(),
                 supports_binary_delta: false,
+                supports_dtlto_split_debuginfo: false,
             })),
         })
         .await

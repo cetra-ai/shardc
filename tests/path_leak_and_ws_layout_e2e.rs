@@ -1510,6 +1510,7 @@ pub fn leaked_dir() -> &'static str {
                 max_job_memory_bytes: 0,
                 dtlto_clang_backends: Vec::new(),
                 supports_binary_delta: false,
+                supports_dtlto_split_debuginfo: false,
             })),
         })
         .await
@@ -2191,6 +2192,7 @@ fn main() {
                 max_job_memory_bytes: 0,
                 dtlto_clang_backends: Vec::new(),
                 supports_binary_delta: false,
+                supports_dtlto_split_debuginfo: false,
             })),
         })
         .await

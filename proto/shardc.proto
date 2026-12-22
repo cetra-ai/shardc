@@ -634,6 +634,7 @@ message WorkerRegister {
   bool supports_ws_extra_files = 25;
   repeated DtltoClangBackend dtlto_clang_backends = 26;
   bool supports_binary_delta = 27;
+  bool supports_dtlto_split_debuginfo = 28;
 }
 
 message WorkerHeartbeat {
@@ -964,6 +965,7 @@ message ThinLtoJobSpec {
   // Optional 64-hex BLAKE3 digest of the job's heaviest imported .bc module
   // (empty = no imports or unspecified). Pure scheduling hint; NEVER hashed into cache keys.
   string cluster_affinity_digest = 8;
+  string dwo_file_name = 9;
 }
 
 message DtltoInputSize {
@@ -1042,6 +1044,7 @@ message ThinLtoBackendTask {
   string tenant_id = 13;
   uint64 min_memory_bytes = 14;
   repeated DtltoS3DownloadPlan s3_download_plans = 15;
+  string dwo_file_name = 16;
 }
 
 message ThinLtoBackendDone {
@@ -1058,6 +1061,8 @@ message ThinLtoBackendDone {
   bool oom_killed = 11;
   uint64 oom_limit_bytes = 12;
   bool obj_is_transient_s3 = 13;
+  string dwo_digest = 14;
+  uint64 dwo_raw_size = 15;
 }
 
 message ThinLtoJobResult {
@@ -1071,6 +1076,8 @@ message ThinLtoJobResult {
   string error = 8;
   bool from_cache = 9;
   string transient_obj_presigned_get_url = 10;
+  string dwo_digest = 11;
+  uint64 dwo_raw_size = 12;
 }
 
 message DtltoLeaderParkRequest {
@@ -1108,6 +1115,11 @@ message DtltoTransientUploadResponse {
   uint64 bytes_uploaded = 2;
 }
 
+enum DtltoOutputArtifactKind {
+  DTLTO_OUTPUT_ARTIFACT_KIND_OBJ = 0;
+  DTLTO_OUTPUT_ARTIFACT_KIND_DWO = 1;
+}
+
 message RequestDtltoOutputUploadUrlRequest {
   string batch_id = 1;
   string parent_job_id = 2;
@@ -1115,6 +1127,7 @@ message RequestDtltoOutputUploadUrlRequest {
   string obj_digest = 4;
   uint64 obj_raw_size = 5;
   string task_id = 6;
+  DtltoOutputArtifactKind artifact_kind = 7;
 }
 
 message RequestDtltoOutputUploadUrlResponse {
@@ -1132,6 +1145,7 @@ message ConfirmDtltoOutputUploadRequest {
   uint64 obj_raw_size = 5;
   bool is_transient_fallback = 6;
   string task_id = 7;
+  DtltoOutputArtifactKind artifact_kind = 8;
 }
 
 message ConfirmDtltoOutputUploadResponse {

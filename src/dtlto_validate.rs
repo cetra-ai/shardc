@@ -15,6 +15,8 @@ pub const MAX_DTLTO_SINGLE_INPUT_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const DTLTO_TASK_TIMEOUT_SECS: u64 = 300;
 pub const DTLTO_MAX_PEER_ATTEMPTS: u32 = 3; // attempt 1 (4 GiB) -> OOM retry 2 (8 GiB) -> OOM retry 3 (16 GiB)
 pub const DTLTO_OBJECT_CACHE_KEY_DOMAIN: &[u8] = b"shardc-dtlto-obj-v1\0";
+pub const MAX_DTLTO_DWO_FILE_NAME_BYTES: usize = 4_096;
+pub const DTLTO_DWO_CACHE_KEY_TAG: &[u8] = b"dwo-file-name-v1\0";
 
 const MIN_DTLTO_LLVM_MAJOR: u32 = 22;
 const MAX_DTLTO_LLVM_MAJOR: u32 = 1000;
@@ -83,6 +85,48 @@ pub fn validate_dtlto_stage_filename(name: &str) -> Result<(), String> {
     {
         return Err(format!(
             "DTLTO stage filename {name:?} contains disallowed characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an optional DTLTO `-split-dwarf-file` path embedded into `DW_AT_GNU_dwo_name`.
+/// Empty string means Split DWARF is disabled for this job.
+pub fn validate_dtlto_dwo_file_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Ok(());
+    }
+    if name.len() > MAX_DTLTO_DWO_FILE_NAME_BYTES {
+        return Err(format!(
+            "DTLTO dwo_file_name length ({}) exceeds max ({MAX_DTLTO_DWO_FILE_NAME_BYTES})",
+            name.len()
+        ));
+    }
+    if name.starts_with('-') || name.starts_with('@') {
+        return Err(format!(
+            "DTLTO dwo_file_name {name:?} must not start with '-' or '@'"
+        ));
+    }
+    if !name.ends_with(".dwo") {
+        return Err(format!(
+            "DTLTO dwo_file_name {name:?} must end with '.dwo'"
+        ));
+    }
+    if name.bytes().any(|b| b == 0 || b.is_ascii_control())
+        || name.chars().any(char::is_whitespace)
+    {
+        return Err(format!(
+            "DTLTO dwo_file_name {name:?} contains disallowed control or whitespace characters"
+        ));
+    }
+    if name.contains('\\') || name.split('/').any(|seg| seg == "__shardc__") {
+        return Err(format!(
+            "DTLTO dwo_file_name {name:?} contains disallowed backslash or sandbox prefix"
+        ));
+    }
+    if name.split('/').any(|seg| seg == "..") {
+        return Err(format!(
+            "DTLTO dwo_file_name {name:?} must not contain '..' path traversal"
         ));
     }
     Ok(())
@@ -298,6 +342,7 @@ pub fn validate_dtlto_batch_submit(
             &job.index_bc_digest,
             &job.imports,
         )?;
+        validate_dtlto_dwo_file_name(&job.dwo_file_name)?;
         if job.primary_bc_raw_size > MAX_DTLTO_SINGLE_INPUT_BYTES {
             return Err(format!(
                 "DTLTO job {} primary_bc_raw_size ({}) exceeds max ({MAX_DTLTO_SINGLE_INPUT_BYTES})",
@@ -382,6 +427,7 @@ pub fn validate_dtlto_backend_task(task: &ThinLtoBackendTask) -> Result<Vec<Stri
         &task.index_bc_digest,
         &task.imports,
     )?;
+    validate_dtlto_dwo_file_name(&task.dwo_file_name)?;
     if task.s3_download_plans.len() > MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH {
         return Err(format!(
             "DTLTO task s3_download_plans count ({}) exceeds max ({MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH})",
@@ -499,6 +545,11 @@ pub fn compute_dtlto_object_cache_key(
         feed_len_prefixed_str(&mut h, imp_digest);
     }
 
+    if !job.dwo_file_name.is_empty() {
+        feed_len_prefixed_bytes(&mut h, DTLTO_DWO_CACHE_KEY_TAG);
+        feed_len_prefixed_str(&mut h, &job.dwo_file_name);
+    }
+
     Ok(h.finalize().to_hex().to_string())
 }
 
@@ -524,6 +575,7 @@ mod tests {
             }],
             primary_bc_raw_size: 0,
             cluster_affinity_digest: String::new(),
+            dwo_file_name: String::new(),
         }
     }
 
@@ -710,6 +762,7 @@ mod tests {
             tenant_id: "legacy".to_string(),
             min_memory_bytes: 0,
             s3_download_plans: Vec::new(),
+            dwo_file_name: String::new(),
         };
         assert!(validate_dtlto_backend_task(&task).is_ok());
     }
@@ -734,6 +787,7 @@ mod tests {
             ],
             primary_bc_raw_size: 0,
             cluster_affinity_digest: String::new(),
+            dwo_file_name: String::new(),
         };
         let args = vec![
             "--target=x86_64-unknown-linux-gnu".to_string(),
@@ -919,6 +973,7 @@ mod tests {
             }],
             primary_bc_raw_size: 0,
             cluster_affinity_digest: String::new(),
+            dwo_file_name: String::new(),
         };
         let mut hinted = base.clone();
         hinted.primary_bc_raw_size = 123_456_789;
@@ -1071,6 +1126,7 @@ mod tests {
             tenant_id: "acme".to_string(),
             min_memory_bytes: 0,
             s3_download_plans,
+            dwo_file_name: String::new(),
         };
 
         // Valid pack + standalone plans pass.

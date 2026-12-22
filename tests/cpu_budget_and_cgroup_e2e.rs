@@ -517,6 +517,7 @@ async fn connect_mock_worker(
             max_job_memory_bytes: 0,
             dtlto_clang_backends: Vec::new(),
             supports_binary_delta: false,
+            supports_dtlto_split_debuginfo: false,
         })),
     })
     .await
@@ -2898,6 +2899,7 @@ async fn coordinator_oom_retries_on_higher_memory_worker_with_min_memory_bytes_a
                     max_job_memory_bytes,
                     dtlto_clang_backends: Vec::new(),
                     supports_binary_delta: false,
+                    supports_dtlto_split_debuginfo: false,
                 })),
             })
             .await
@@ -3136,6 +3138,7 @@ async fn client_falls_back_locally_when_all_workers_oom() {
             max_job_memory_bytes: 3584 * 1024 * 1024,
             dtlto_clang_backends: Vec::new(),
             supports_binary_delta: false,
+            supports_dtlto_split_debuginfo: false,
         })),
     })
     .await
@@ -3305,6 +3308,7 @@ async fn high_memory_lto_compile_soft_prefers_large_worker_and_sets_8gib_attempt
                 max_job_memory_bytes,
                 dtlto_clang_backends: Vec::new(),
                 supports_binary_delta: false,
+                supports_dtlto_split_debuginfo: false,
             })),
         })
         .await
@@ -3535,6 +3539,7 @@ async fn bitcode_shard0_attempt0_floor_and_sharded_oom_retry_e2e() {
                 max_job_memory_bytes,
                 dtlto_clang_backends: Vec::new(),
                 supports_binary_delta: false,
+                supports_dtlto_split_debuginfo: false,
             })),
         })
         .await

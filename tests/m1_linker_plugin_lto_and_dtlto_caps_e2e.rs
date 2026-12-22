@@ -1701,6 +1701,7 @@ async fn m1_linker_plugin_lto_rejects_worker_without_bundled_rust_lld() {
             max_job_memory_bytes: 0,
             dtlto_clang_backends: Vec::new(),
             supports_binary_delta: false,
+            supports_dtlto_split_debuginfo: false,
         })),
     })
     .await
@@ -1998,6 +1999,7 @@ async fn m1_multitenant_cluster_status_propagates_and_clamps_dtlto_capabilities(
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends,
                     supports_binary_delta: false,
+                    supports_dtlto_split_debuginfo: false,
                 })),
             })
             .await

@@ -6397,6 +6397,7 @@ async fn run_worker_inner(
                 max_job_memory_bytes: advertised_max_job_memory_bytes,
                 dtlto_clang_backends: advertised_dtlto_clang_backends,
                 supports_binary_delta: sandbox_mgr.delta_base_cache.is_enabled(),
+                supports_dtlto_split_debuginfo: false,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -8976,6 +8977,8 @@ async fn send_thin_lto_backend_done_err(
                     oom_killed,
                     oom_limit_bytes,
                     obj_is_transient_s3: false,
+                    dwo_digest: String::new(),
+                    dwo_raw_size: 0,
                 },
             )),
         })
@@ -9060,6 +9063,7 @@ async fn upload_dtlto_output_object(
                 obj_digest: obj_digest.clone(),
                 obj_raw_size,
                 task_id: task.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
         {
@@ -9087,6 +9091,7 @@ async fn upload_dtlto_output_object(
                         obj_raw_size,
                         is_transient_fallback: inner.is_transient_fallback,
                         task_id: task.task_id.clone(),
+                        artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
                     })
                     .await
                     .map_err(|s| {
@@ -9578,6 +9583,8 @@ async fn run_dtlto_backend_task(
                     oom_killed: false,
                     oom_limit_bytes: 0,
                     obj_is_transient_s3,
+                    dwo_digest: String::new(),
+                    dwo_raw_size: 0,
                 },
             )),
         })
@@ -21424,6 +21431,7 @@ mod tests {
             dtlto_clang_backends: Vec::new(),
             supports_dtlto_leader: false,
             supports_dtlto_peer: false,
+            supports_dtlto_split_debuginfo: false,
         };
         apply_guest_capabilities_to_toolchain(&mut kvm_tc_legacy, &legacy_guest_caps);
         assert!(kvm_tc_legacy.info.supports_bundled_rust_lld);
@@ -21514,6 +21522,7 @@ mod tests {
             dtlto_clang_backends: Vec::new(),
             supports_dtlto_leader: false,
             supports_dtlto_peer: false,
+            supports_dtlto_split_debuginfo: false,
         };
         apply_guest_capabilities_to_toolchain(&mut legacy, &legacy_caps);
         assert!(legacy.info.supports_bundled_rust_lld);
@@ -21832,6 +21841,7 @@ mod tests {
             tenant_id: String::new(),
             min_memory_bytes: 0,
             s3_download_plans: Vec::new(),
+            dwo_file_name: String::new(),
         };
 
         // 1. Disallowed backend flag (-Xclang) fails closed with ok = false.
@@ -22919,6 +22929,7 @@ mod tests {
                 tenant_id: String::new(),
                 min_memory_bytes: 0,
                 s3_download_plans: download_plans.clone(),
+                dwo_file_name: String::new(),
             };
             peer_tasks.spawn(async move {
                 pull_dtlto_task_inputs(&pool_c, &sandbox_c, &task).await
@@ -23238,6 +23249,8 @@ mod tests {
                 error: String::new(),
                 from_cache: false,
                 transient_obj_presigned_get_url: format!("http://{addr}/valid"),
+                dwo_digest: String::new(),
+                dwo_raw_size: 0,
             },
         )
         .await

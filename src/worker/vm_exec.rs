@@ -1134,6 +1134,7 @@ mod tests {
                     dtlto_clang_backends: Vec::new(),
                     supports_dtlto_leader: false,
                     supports_dtlto_peer: false,
+                    supports_dtlto_split_debuginfo: false,
                 },
                 vcpu_count: 4,
                 mem_size_mib: 2048,

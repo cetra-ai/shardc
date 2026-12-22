@@ -1158,6 +1158,7 @@ pub mod tests {
                                 dtlto_clang_backends: Vec::new(),
                                 supports_dtlto_leader: false,
                                 supports_dtlto_peer: false,
+                                supports_dtlto_split_debuginfo: false,
                             },
                         )),
                     }

@@ -2134,6 +2134,7 @@ fn parse_and_validate_dist_file(
             imports,
             primary_bc_raw_size,
             cluster_affinity_digest,
+            dwo_file_name: String::new(),
         });
     }
 
@@ -15767,6 +15768,8 @@ done
                         error: String::new(),
                         from_cache: false,
                         transient_obj_presigned_get_url: String::new(),
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     });
                 }
                 Ok(DtltoBatchExecutionOutcome { results })
@@ -16656,6 +16659,8 @@ with open(out_dir + "/output.o", "wb") as f:
                         error: String::new(),
                         from_cache: false,
                         transient_obj_presigned_get_url: String::new(),
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     })
                     .await
                     .map_err(|_| "receiver dropped before job 0".to_string())?;
@@ -16677,6 +16682,8 @@ with open(out_dir + "/output.o", "wb") as f:
                         error: String::new(),
                         from_cache: false,
                         transient_obj_presigned_get_url: String::new(),
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     })
                     .await
                     .map_err(|_| "receiver dropped before job 1".to_string())?;
@@ -16887,6 +16894,8 @@ with open(out_dir + "/output.o", "wb") as f:
                         error: String::new(),
                         from_cache: false,
                         transient_obj_presigned_get_url: String::new(),
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     })
                     .await
                     .map_err(|_| "receiver dropped".to_string())?;
@@ -17077,6 +17086,8 @@ with open(out_dir + "/output.o", "wb") as f:
                         error: String::new(),
                         from_cache: false,
                         transient_obj_presigned_get_url: String::new(),
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     })
                     .await
                     .map_err(|_| "receiver dropped".to_string())?;
@@ -17093,6 +17104,8 @@ with open(out_dir + "/output.o", "wb") as f:
                         error: String::new(),
                         from_cache: false,
                         transient_obj_presigned_get_url: String::new(),
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     })
                     .await
                     .map_err(|_| "receiver dropped".to_string())?;
@@ -17317,6 +17330,8 @@ with open(out_dir + "/output.o", "wb") as f:
                         error: String::new(),
                         from_cache: false,
                         transient_obj_presigned_get_url: String::new(),
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     })
                     .await
                     .map_err(|_| "receiver dropped".to_string())?;

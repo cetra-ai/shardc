@@ -151,6 +151,8 @@ pub struct LinkedBinaryPutOutcome {
 pub struct DtltoCachedObject {
     pub obj_digest: String,
     pub obj_raw_size: u64,
+    pub dwo_digest: Option<String>,
+    pub dwo_raw_size: u64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -258,6 +260,8 @@ impl ActionCache {
                  cache_key TEXT NOT NULL,
                  obj_digest TEXT NOT NULL,
                  obj_raw_size INTEGER NOT NULL,
+                 dwo_digest TEXT NOT NULL DEFAULT '',
+                 dwo_raw_size INTEGER NOT NULL DEFAULT 0,
                  last_accessed_ns INTEGER NOT NULL,
                  PRIMARY KEY (namespace, cache_key)
              );
@@ -292,6 +296,34 @@ impl ActionCache {
             "CREATE INDEX IF NOT EXISTS idx_action_cache_ns_bin_lru
                  ON action_cache(namespace, binary_group, last_accessed_ns)
                  WHERE binary_group != '';",
+        )?;
+
+        let (has_dwo_digest, has_dwo_raw_size) = {
+            let mut stmt = conn.prepare("PRAGMA table_info(dtlto_object_cache)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            (
+                cols.iter().any(|c| c == "dwo_digest"),
+                cols.iter().any(|c| c == "dwo_raw_size"),
+            )
+        };
+        if !has_dwo_digest {
+            conn.execute(
+                "ALTER TABLE dtlto_object_cache ADD COLUMN dwo_digest TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        if !has_dwo_raw_size {
+            conn.execute(
+                "ALTER TABLE dtlto_object_cache ADD COLUMN dwo_raw_size INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_dtlto_obj_ns_dwo_digest
+                 ON dtlto_object_cache(namespace, dwo_digest)
+                 WHERE dwo_digest != '';",
         )?;
 
         let last_ts_ns: i64 = conn.query_row(
@@ -995,7 +1027,7 @@ impl ActionCache {
         let mut out = HashMap::new();
         {
             let mut select_stmt = tx.prepare(
-                "SELECT obj_digest, obj_raw_size
+                "SELECT obj_digest, obj_raw_size, dwo_digest, dwo_raw_size
                  FROM dtlto_object_cache
                  WHERE namespace = ?1 AND cache_key = ?2",
             )?;
@@ -1008,19 +1040,35 @@ impl ActionCache {
                 if out.contains_key(key) {
                     continue;
                 }
-                let row: Option<(String, i64)> = select_stmt
-                    .query_row(params![namespace, key], |r| Ok((r.get(0)?, r.get(1)?)))
+                let row: Option<(String, i64, String, i64)> = select_stmt
+                    .query_row(params![namespace, key], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })
                     .optional()?;
-                if let Some((obj_digest, size_raw)) = row {
+                if let Some((obj_digest, size_raw, dwo_digest_str, dwo_size_raw)) = row {
                     let obj_raw_size = u64::try_from(size_raw).map_err(|_| {
                         anyhow::anyhow!("negative obj_raw_size {size_raw} in dtlto_object_cache")
                     })?;
+                    let dwo_raw_size = u64::try_from(dwo_size_raw).map_err(|_| {
+                        anyhow::anyhow!("negative dwo_raw_size {dwo_size_raw} in dtlto_object_cache")
+                    })?;
+                    anyhow::ensure!(
+                        dwo_digest_str.is_empty() == (dwo_raw_size == 0),
+                        "inconsistent dwo_digest/dwo_raw_size in dtlto_object_cache for key {key:?}"
+                    );
+                    let dwo_digest = if dwo_digest_str.is_empty() {
+                        None
+                    } else {
+                        Some(dwo_digest_str)
+                    };
                     touch_stmt.execute(params![ts, namespace, key])?;
                     out.insert(
                         key.clone(),
                         DtltoCachedObject {
                             obj_digest,
                             obj_raw_size,
+                            dwo_digest,
+                            dwo_raw_size,
                         },
                     );
                 }
@@ -1054,33 +1102,40 @@ impl ActionCache {
         Ok(deleted)
     }
 
-    /// O(1) indexed reference check via `idx_dtlto_obj_ns_digest` (used under
-    /// `pin_evict_gate.write()` in `reclaim_evicted_dtlto_blobs` to close the read->write TOCTOU window).
+    /// O(1) indexed reference check via `idx_dtlto_obj_ns_digest` and
+    /// `idx_dtlto_obj_ns_dwo_digest` (used under `pin_evict_gate.write()` in
+    /// `reclaim_evicted_dtlto_blobs` to close the read->write TOCTOU window).
     pub fn is_dtlto_digest_referenced(
         &self,
         namespace: &str,
         obj_digest: &str,
     ) -> anyhow::Result<bool> {
-        if namespace.is_empty() || namespace == PUBLIC_NAMESPACE {
+        if namespace.is_empty() || namespace == PUBLIC_NAMESPACE || obj_digest.is_empty() {
             return Ok(false);
         }
         let inner = self.inner.lock().expect("action cache mutex poisoned");
         let exists: i64 = inner.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM dtlto_object_cache WHERE namespace = ?1 AND obj_digest = ?2)",
+            "SELECT EXISTS(
+                 SELECT 1 FROM dtlto_object_cache WHERE namespace = ?1 AND obj_digest = ?2
+                 UNION ALL
+                 SELECT 1 FROM dtlto_object_cache WHERE namespace = ?1 AND dwo_digest = ?2 AND dwo_digest != ''
+             )",
             params![namespace, obj_digest],
             |row| row.get(0),
         )?;
         Ok(exists != 0)
     }
 
-    /// Inserts/updates `(namespace, cache_key) -> (obj_digest, obj_raw_size)` and enforces
-    /// dedicated `max_entries_per_tenant` and `max_bytes_per_tenant` LRU limits for `namespace`.
+    /// Inserts/updates `(namespace, cache_key) -> (obj_digest, obj_raw_size, dwo_digest, dwo_raw_size)`
+    /// and enforces dedicated `max_entries_per_tenant` and `max_bytes_per_tenant` LRU limits for `namespace`.
+    #[allow(clippy::too_many_arguments)]
     pub fn put_dtlto_object(
         &self,
         namespace: &str,
         cache_key: &str,
         obj_digest: &str,
         obj_raw_size: u64,
+        dwo: Option<(&str, u64)>,
         max_entries_per_tenant: u64,
         max_bytes_per_tenant: u64,
     ) -> anyhow::Result<DtltoPutOutcome> {
@@ -1088,12 +1143,29 @@ impl ActionCache {
             !namespace.is_empty() && namespace != PUBLIC_NAMESPACE,
             "dtlto_object_cache rejects empty or public namespace {namespace:?}"
         );
+        let (dwo_digest_str, dwo_raw_size) = dwo.unwrap_or(("", 0));
+        if dwo.is_some() {
+            anyhow::ensure!(
+                !dwo_digest_str.is_empty() && dwo_raw_size > 0,
+                "dtlto_object_cache requires non-empty dwo_digest and positive dwo_raw_size when dwo is Some"
+            );
+        }
         let obj_raw_size_i64 = i64::try_from(obj_raw_size).map_err(|_| {
             anyhow::anyhow!("dtlto_object_cache obj_raw_size ({obj_raw_size}) exceeds i64::MAX")
         })?;
+        let dwo_raw_size_i64 = i64::try_from(dwo_raw_size).map_err(|_| {
+            anyhow::anyhow!("dtlto_object_cache dwo_raw_size ({dwo_raw_size}) exceeds i64::MAX")
+        })?;
+        let entry_total_bytes = obj_raw_size.checked_add(dwo_raw_size).ok_or_else(|| {
+            anyhow::anyhow!("dtlto_object_cache combined obj+dwo size overflows u64")
+        })?;
+        anyhow::ensure!(
+            i64::try_from(entry_total_bytes).is_ok(),
+            "dtlto_object_cache combined obj+dwo size ({entry_total_bytes}) exceeds i64::MAX"
+        );
         if max_entries_per_tenant == 0
             || max_bytes_per_tenant == 0
-            || obj_raw_size > max_bytes_per_tenant
+            || entry_total_bytes > max_bytes_per_tenant
         {
             return Ok(DtltoPutOutcome::default());
         }
@@ -1103,28 +1175,39 @@ impl ActionCache {
         let tx = inner.conn.transaction()?;
 
         let mut candidate_digests: Vec<String> = Vec::new();
-        let old_digest: Option<String> = tx
+        let old_digests: Option<(String, String)> = tx
             .query_row(
-                "SELECT obj_digest FROM dtlto_object_cache WHERE namespace = ?1 AND cache_key = ?2",
+                "SELECT obj_digest, dwo_digest FROM dtlto_object_cache WHERE namespace = ?1 AND cache_key = ?2",
                 params![namespace, cache_key],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        if let Some(old) = old_digest
-            && old != obj_digest
-        {
-            candidate_digests.push(old);
+        if let Some((old_obj, old_dwo)) = old_digests {
+            if !old_obj.is_empty() && old_obj != obj_digest && old_obj != dwo_digest_str {
+                candidate_digests.push(old_obj);
+            }
+            if !old_dwo.is_empty() && old_dwo != obj_digest && old_dwo != dwo_digest_str {
+                candidate_digests.push(old_dwo);
+            }
         }
 
         tx.execute(
             "INSERT OR REPLACE INTO dtlto_object_cache
-             (namespace, cache_key, obj_digest, obj_raw_size, last_accessed_ns)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![namespace, cache_key, obj_digest, obj_raw_size_i64, ts],
+             (namespace, cache_key, obj_digest, obj_raw_size, dwo_digest, dwo_raw_size, last_accessed_ns)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                namespace,
+                cache_key,
+                obj_digest,
+                obj_raw_size_i64,
+                dwo_digest_str,
+                dwo_raw_size_i64,
+                ts
+            ],
         )?;
 
         let (count_raw, total_bytes_raw): (i64, i64) = tx.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(obj_raw_size), 0)
+            "SELECT COUNT(*), COALESCE(SUM(obj_raw_size + dwo_raw_size), 0)
              FROM dtlto_object_cache
              WHERE namespace = ?1",
             params![namespace],
@@ -1135,18 +1218,25 @@ impl ActionCache {
         let mut evicted_entries = 0u64;
 
         while count_u64 > max_entries_per_tenant || bytes_u64 > max_bytes_per_tenant {
-            let victim: Option<(String, String, i64)> = tx
+            let victim: Option<(String, String, i64, String, i64)> = tx
                 .query_row(
-                    "SELECT cache_key, obj_digest, obj_raw_size
+                    "SELECT cache_key, obj_digest, obj_raw_size, dwo_digest, dwo_raw_size
                      FROM dtlto_object_cache
                      WHERE namespace = ?1 AND cache_key != ?2
                      ORDER BY last_accessed_ns ASC, rowid ASC
                      LIMIT 1",
                     params![namespace, cache_key],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
                 )
                 .optional()?;
-            let Some((victim_key, victim_digest, victim_size_raw)) = victim else {
+            let Some((
+                victim_key,
+                victim_obj_digest,
+                victim_obj_size_raw,
+                victim_dwo_digest,
+                victim_dwo_size_raw,
+            )) = victim
+            else {
                 break;
             };
             let deleted = tx.execute(
@@ -1157,10 +1247,16 @@ impl ActionCache {
                 break;
             }
             count_u64 = count_u64.saturating_sub(1);
-            let victim_size = u64::try_from(victim_size_raw).unwrap_or(0);
-            bytes_u64 = bytes_u64.saturating_sub(victim_size);
+            let victim_obj_size = u64::try_from(victim_obj_size_raw).unwrap_or(0);
+            let victim_dwo_size = u64::try_from(victim_dwo_size_raw).unwrap_or(0);
+            bytes_u64 = bytes_u64.saturating_sub(victim_obj_size.saturating_add(victim_dwo_size));
             evicted_entries += 1;
-            candidate_digests.push(victim_digest);
+            if !victim_obj_digest.is_empty() {
+                candidate_digests.push(victim_obj_digest);
+            }
+            if !victim_dwo_digest.is_empty() {
+                candidate_digests.push(victim_dwo_digest);
+            }
         }
 
         let mut seen = HashSet::new();
@@ -1169,6 +1265,8 @@ impl ActionCache {
             let mut exists_stmt = tx.prepare(
                 "SELECT EXISTS(
                      SELECT 1 FROM dtlto_object_cache WHERE namespace = ?1 AND obj_digest = ?2
+                     UNION ALL
+                     SELECT 1 FROM dtlto_object_cache WHERE namespace = ?1 AND dwo_digest = ?2 AND dwo_digest != ''
                  )",
             )?;
             for digest in candidate_digests {
@@ -2453,28 +2551,44 @@ mod tests {
 
         // Rejects empty / "public" namespace and oversized u64 > i64::MAX.
         assert!(
-            ac.put_dtlto_object("", "k", "d", 10, 20_000, 4 * 1024 * 1024 * 1024)
+            ac.put_dtlto_object("", "k", "d", 10, None, 20_000, 4 * 1024 * 1024 * 1024)
                 .is_err()
         );
         assert!(
-            ac.put_dtlto_object(PUBLIC_NAMESPACE, "k", "d", 10, 20_000, 4 * 1024 * 1024 * 1024)
-                .is_err()
+            ac.put_dtlto_object(
+                PUBLIC_NAMESPACE,
+                "k",
+                "d",
+                10,
+                None,
+                20_000,
+                4 * 1024 * 1024 * 1024
+            )
+            .is_err()
         );
         assert!(
-            ac.put_dtlto_object("acme", "k", "d", (i64::MAX as u64) + 1, 20_000, u64::MAX)
-                .is_err()
+            ac.put_dtlto_object(
+                "acme",
+                "k",
+                "d",
+                (i64::MAX as u64) + 1,
+                None,
+                20_000,
+                u64::MAX
+            )
+            .is_err()
         );
 
         // Disabled caps or single oversized object skip insert without wiping existing rows.
-        ac.put_dtlto_object("acme", "k_keep", "d_keep", 100, 10, 250)
+        ac.put_dtlto_object("acme", "k_keep", "d_keep", 100, None, 10, 250)
             .unwrap();
         let disabled = ac
-            .put_dtlto_object("acme", "k_skip1", "d_skip1", 10, 0, 250)
+            .put_dtlto_object("acme", "k_skip1", "d_skip1", 10, None, 0, 250)
             .unwrap();
         assert!(disabled.unreferenced_evicted_digests.is_empty());
         assert_eq!(disabled.evicted_entries, 0);
         let oversized = ac
-            .put_dtlto_object("acme", "k_skip2", "d_skip2", 251, 10, 250)
+            .put_dtlto_object("acme", "k_skip2", "d_skip2", 251, None, 10, 250)
             .unwrap();
         assert!(oversized.unreferenced_evicted_digests.is_empty());
         assert_eq!(oversized.evicted_entries, 0);
@@ -2482,10 +2596,26 @@ mod tests {
 
         // Entry cap (max_entries = 2): inserting k1, k2 (shared digest d_shared), touching k_keep,
         // then inserting k3 evicts oldest k1 WITHOUT reporting d_shared as unreferenced because k2 still holds it.
-        ac.put_dtlto_object("acme", "k1", "d_shared", 50, 20_000, 4 * 1024 * 1024 * 1024)
-            .unwrap();
-        ac.put_dtlto_object("acme", "k2", "d_shared", 50, 20_000, 4 * 1024 * 1024 * 1024)
-            .unwrap();
+        ac.put_dtlto_object(
+            "acme",
+            "k1",
+            "d_shared",
+            50,
+            None,
+            20_000,
+            4 * 1024 * 1024 * 1024,
+        )
+        .unwrap();
+        ac.put_dtlto_object(
+            "acme",
+            "k2",
+            "d_shared",
+            50,
+            None,
+            20_000,
+            4 * 1024 * 1024 * 1024,
+        )
+        .unwrap();
         let touched = ac
             .get_dtlto_objects_batch(
                 "acme",
@@ -2497,12 +2627,14 @@ mod tests {
             Some(&DtltoCachedObject {
                 obj_digest: "d_keep".to_string(),
                 obj_raw_size: 100,
+                dwo_digest: None,
+                dwo_raw_size: 0,
             })
         );
         assert!(!touched.contains_key("missing"));
 
         let evict_entry = ac
-            .put_dtlto_object("acme", "k3", "d3", 50, 3, 4 * 1024 * 1024 * 1024)
+            .put_dtlto_object("acme", "k3", "d3", 50, None, 3, 4 * 1024 * 1024 * 1024)
             .unwrap();
         assert_eq!(evict_entry.evicted_entries, 1);
         assert!(
@@ -2515,7 +2647,7 @@ mod tests {
         // Putting k4(60) with max_entries=10, max_bytes=150 must evict k2 (oldest) AND k_keep (next oldest)
         // leaving k3(50) + k4(60) = 110 <= 150, reporting both d_shared and d_keep as unreferenced.
         let evict_bytes = ac
-            .put_dtlto_object("acme", "k4", "d4", 60, 10, 150)
+            .put_dtlto_object("acme", "k4", "d4", 60, None, 10, 150)
             .unwrap();
         assert_eq!(evict_bytes.evicted_entries, 2);
         let mut unref = evict_bytes.unreferenced_evicted_digests.clone();
@@ -2528,7 +2660,7 @@ mod tests {
 
         // Overwrite k3 with a different digest d3_v2: returns old d3 as unreferenced.
         let overwrite = ac
-            .put_dtlto_object("acme", "k3", "d3_v2", 40, 10, 150)
+            .put_dtlto_object("acme", "k3", "d3_v2", 40, None, 10, 150)
             .unwrap();
         assert_eq!(overwrite.evicted_entries, 0);
         assert_eq!(
@@ -2564,7 +2696,15 @@ mod tests {
 
         // Tenant isolation & purge_namespace_detailed.
         reopened
-            .put_dtlto_object("globex", "k_g", "d_g", 25, 20_000, 4 * 1024 * 1024 * 1024)
+            .put_dtlto_object(
+                "globex",
+                "k_g",
+                "d_g",
+                25,
+                None,
+                20_000,
+                4 * 1024 * 1024 * 1024,
+            )
             .unwrap();
         let purge = reopened.purge_namespace_detailed("acme").unwrap();
         assert_eq!(
