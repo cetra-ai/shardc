@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::proto::{ClangTargetCapability, ClangToolchainInfo, DtltoClangBackend, ToolchainInfo};
 use crate::worker::clang::{
     DEFAULT_CLANG_DIRS, DEFAULT_CLANG_NAMES, DEFAULT_DTLTO_CLANG_NAMES, DiscoveredClang,
-    DiscoveredDtltoClang, discover_clang, discover_dtlto_clang_backends, is_executable_file,
+    DiscoveredDtltoClang, discover_clang, discover_dtlto_clang_backends,
+    dtlto_clang_search_dirs_with_env, is_executable_file,
 };
 use crate::worker::toolchain::{
     DEFAULT_DARWIN_DSYMUTIL_NAMES, DEFAULT_DARWIN_LLVM_AR_NAMES, DEFAULT_LLVM_TOOL_DIRS,
@@ -509,11 +510,14 @@ fn snapshot_clang_candidates(
     out
 }
 
-fn snapshot_dtlto_clang_candidates() -> Vec<PathFingerprint> {
-    let mut out = Vec::with_capacity(DEFAULT_DTLTO_CLANG_NAMES.len() * DEFAULT_CLANG_DIRS.len());
+fn snapshot_dtlto_clang_candidates(
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Vec<PathFingerprint> {
+    let dirs = dtlto_clang_search_dirs_with_env(env);
+    let mut out = Vec::with_capacity(DEFAULT_DTLTO_CLANG_NAMES.len() * dirs.len());
     for &name in DEFAULT_DTLTO_CLANG_NAMES {
-        for &dir in DEFAULT_CLANG_DIRS {
-            out.push(path_fingerprint(&Path::new(dir).join(name)));
+        for dir in &dirs {
+            out.push(path_fingerprint(&dir.join(name)));
         }
     }
     out
@@ -594,7 +598,7 @@ fn capture_env_snapshot(
             DEFAULT_DARWIN_LLVM_AR_NAMES,
             env,
         ),
-        dtlto_clang_candidates: snapshot_dtlto_clang_candidates(),
+        dtlto_clang_candidates: snapshot_dtlto_clang_candidates(env),
     }
 }
 

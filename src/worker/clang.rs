@@ -495,11 +495,51 @@ pub(crate) fn discover_dtlto_clang_backends_in_dirs(
     discovered
 }
 
-/// Discovers DTLTO-capable `clang-22+` backends in `DEFAULT_CLANG_DIRS` using
-/// `DEFAULT_DTLTO_CLANG_NAMES`, sorted by `llvm_major` ascending.
+pub const ENV_SHARDC_DTLTO_CLANG_DIR: &str = "SHARDC_DTLTO_CLANG_DIR";
+pub(crate) const DEFAULT_DTLTO_LLVM_DIRS: &[&str] = &[
+    "/opt/shardc-llvm-25/bin",
+    "/opt/shardc-llvm-24/bin",
+    "/opt/shardc-llvm-23/bin",
+    "/opt/shardc-llvm-22/bin",
+];
+
+/// Returns ordered DTLTO `clang` search directories:
+/// 1. Any non-empty entries from `SHARDC_DTLTO_CLANG_DIR` (colon/path-list separated),
+/// 2. `/opt/shardc-llvm-{25,24,23,22}/bin` (PGO+BOLT toolchain installs),
+/// 3. `DEFAULT_CLANG_DIRS` (`/usr/bin`, `/usr/local/bin`).
+pub(crate) fn dtlto_clang_search_dirs_with_env(
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(raw) = env(ENV_SHARDC_DTLTO_CLANG_DIR) {
+        for p in std::env::split_paths(&raw) {
+            if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    for &d in DEFAULT_DTLTO_LLVM_DIRS {
+        let p = PathBuf::from(d);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    for &d in DEFAULT_CLANG_DIRS {
+        let p = PathBuf::from(d);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+/// Discovers DTLTO-capable `clang-22+` backends in `SHARDC_DTLTO_CLANG_DIR`,
+/// `/opt/shardc-llvm-*/bin`, and `DEFAULT_CLANG_DIRS` using `DEFAULT_DTLTO_CLANG_NAMES`,
+/// sorted by `llvm_major` ascending.
 pub fn discover_dtlto_clang_backends() -> Vec<DiscoveredDtltoClang> {
-    let dirs: Vec<&Path> = DEFAULT_CLANG_DIRS.iter().map(Path::new).collect();
-    discover_dtlto_clang_backends_in_dirs(&dirs, DEFAULT_DTLTO_CLANG_NAMES)
+    let dirs = dtlto_clang_search_dirs_with_env(&|k| std::env::var_os(k));
+    let dir_refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+    discover_dtlto_clang_backends_in_dirs(&dir_refs, DEFAULT_DTLTO_CLANG_NAMES)
 }
 
 pub const ENV_SHARDC_BC_SPLIT_BIN: &str = "SHARDC_BC_SPLIT_BIN";
@@ -884,19 +924,24 @@ fn discover_llvm_split_tools_in_dirs_with_libs(
     Some(tools)
 }
 
-/// Production wrapper passing `/usr/lib/llvm-{major}/bin` + `DEFAULT_CLANG_DIRS` and `std::env::var_os("PATH")`.
+/// Production wrapper passing `/opt/shardc-llvm-{major}/bin` + `/usr/lib/llvm-{major}/bin` +
+/// `DEFAULT_CLANG_DIRS` and `std::env::var_os("PATH")`.
 pub fn discover_llvm_split_tools(
     llvm_major: u32,
     clang_bin: Option<&Path>,
 ) -> Option<LlvmSplitTools> {
+    let opt_llvm_dir = PathBuf::from(format!("/opt/shardc-llvm-{llvm_major}/bin"));
+    let opt_llvm_lib_dir = PathBuf::from(format!("/opt/shardc-llvm-{llvm_major}/lib"));
     let llvm_dir = PathBuf::from(format!("/usr/lib/llvm-{llvm_major}/bin"));
     let llvm_lib_dir = PathBuf::from(format!("/usr/lib/llvm-{llvm_major}/lib"));
-    let mut system_dirs: Vec<&Path> = Vec::with_capacity(1 + DEFAULT_CLANG_DIRS.len());
+    let mut system_dirs: Vec<&Path> = Vec::with_capacity(2 + DEFAULT_CLANG_DIRS.len());
+    system_dirs.push(opt_llvm_dir.as_path());
     system_dirs.push(llvm_dir.as_path());
     for &d in DEFAULT_CLANG_DIRS {
         system_dirs.push(Path::new(d));
     }
-    let extra_lib_dirs: [&Path; 5] = [
+    let extra_lib_dirs: [&Path; 6] = [
+        opt_llvm_lib_dir.as_path(),
         llvm_lib_dir.as_path(),
         Path::new("/usr/lib/x86_64-linux-gnu"),
         Path::new("/usr/lib/aarch64-linux-gnu"),
@@ -2386,5 +2431,42 @@ exit 0
         )
         .expect("should discover base tools even when no fused binary matches");
         assert_eq!(tools_fallthrough_none.fused_split_bin, None);
+    }
+
+    #[test]
+    fn dtlto_clang_search_dirs_prefers_env_then_opt_shardc_llvm_then_default() {
+        let joined = std::env::join_paths([
+            Path::new("/custom/llvm23/bin"),
+            Path::new("/opt/shardc-llvm-23/bin"),
+            Path::new("/custom/llvm23/bin"),
+        ])
+        .unwrap();
+        let dirs = dtlto_clang_search_dirs_with_env(&|k| {
+            (k == ENV_SHARDC_DTLTO_CLANG_DIR).then(|| joined.clone())
+        });
+        assert_eq!(dirs[0], PathBuf::from("/custom/llvm23/bin"));
+        assert_eq!(dirs[1], PathBuf::from("/opt/shardc-llvm-23/bin"));
+        let pos_opt25 = dirs
+            .iter()
+            .position(|p| p == Path::new("/opt/shardc-llvm-25/bin"))
+            .unwrap();
+        let pos_usr_bin = dirs
+            .iter()
+            .position(|p| p == Path::new("/usr/bin"))
+            .unwrap();
+        assert!(pos_opt25 < pos_usr_bin);
+        // Deduplicated: /custom/llvm23/bin and /opt/shardc-llvm-23/bin each appear once.
+        assert_eq!(
+            dirs.iter()
+                .filter(|p| *p == Path::new("/custom/llvm23/bin"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            dirs.iter()
+                .filter(|p| *p == Path::new("/opt/shardc-llvm-23/bin"))
+                .count(),
+            1
+        );
     }
 }
