@@ -18204,4 +18204,813 @@ with open(out_dir + "/output.o", "wb") as f:
             assert!(std::fs::read_dir(job_dir.join("dtlto")).unwrap().next().is_none());
         }
     }
+
+    #[test]
+    fn resolve_dtlto_split_dwarf_config_validates_target_flags_and_paths() {
+        let base_args: Vec<String> = vec![
+            "--crate-name",
+            "app_bin",
+            "-C",
+            "extra-filename=-abc123",
+            "-C",
+            "debuginfo=2",
+            "-C",
+            "split-debuginfo=unpacked",
+            "--remap-path-prefix",
+            "/__shardc__/emit=/ws/target/release/deps/",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        assert_eq!(
+            resolve_dtlto_split_dwarf_config("x86_64-unknown-linux-gnu", &base_args),
+            Some(DtltoSplitDwarfConfig {
+                target_out_dir: "/ws/target/release/deps".to_string(),
+                scope_dir: "app_bin-abc123".to_string(),
+            })
+        );
+
+        // Non-Linux target -> None.
+        assert_eq!(
+            resolve_dtlto_split_dwarf_config("aarch64-apple-darwin", &base_args),
+            None
+        );
+
+        // -C debuginfo=0 -> None.
+        let mut no_dbg = base_args.clone();
+        no_dbg.extend(["-C".to_string(), "debuginfo=0".to_string()]);
+        assert_eq!(
+            resolve_dtlto_split_dwarf_config("x86_64-unknown-linux-gnu", &no_dbg),
+            None
+        );
+
+        // -C split-debuginfo=off -> None.
+        let mut split_off = base_args.clone();
+        split_off.extend(["-C".to_string(), "split-debuginfo=off".to_string()]);
+        assert_eq!(
+            resolve_dtlto_split_dwarf_config("x86_64-unknown-linux-gnu", &split_off),
+            None
+        );
+
+        // Missing /__shardc__/emit= remap -> None.
+        let no_remap: Vec<String> = base_args[..base_args.len() - 2].to_vec();
+        assert_eq!(
+            resolve_dtlto_split_dwarf_config("x86_64-unknown-linux-gnu", &no_remap),
+            None
+        );
+
+        // Whitespace in target_out_dir fails validate_dtlto_dwo_file_name probe -> None.
+        let mut space_remap = base_args;
+        *space_remap.last_mut().unwrap() = "/__shardc__/emit=/ws/my target/deps".to_string();
+        assert_eq!(
+            resolve_dtlto_split_dwarf_config("x86_64-unknown-linux-gnu", &space_remap),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dtlto_ipc_split_dwarf_sets_dwo_names_bypasses_prelink_v4_records_zero_touch_dwos_and_cleans_tier1_fallback() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as TokioBufReader};
+
+        struct SplitDwarfMockBridge {
+            compile_locally: bool,
+            obj0: Vec<u8>,
+            obj0_digest: String,
+            obj1: Vec<u8>,
+            obj1_digest: String,
+            dwo0_digest: String,
+            dwo0_raw_size: u64,
+            send_unexpected_dwo: bool,
+            submitted: std::sync::Mutex<Vec<crate::proto::ThinLtoBatchSubmit>>,
+            downloaded_digests: std::sync::Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl DtltoHostBridge for SplitDwarfMockBridge {
+            async fn submit_and_upload_missing(
+                &self,
+                submit: crate::proto::ThinLtoBatchSubmit,
+                _digest_to_host_file: HashMap<String, ConfinedHostFile>,
+            ) -> Result<(), String> {
+                self.submitted.lock().unwrap().push(submit);
+                Ok(())
+            }
+
+            async fn run_batch_and_collect_results(
+                &self,
+                batch_id: &str,
+                parent_job_id: &str,
+                job_count: usize,
+            ) -> Result<DtltoBatchExecutionOutcome, String> {
+                let mut results = Vec::with_capacity(job_count);
+                for idx in 0..job_count {
+                    if self.compile_locally {
+                        results.push(crate::proto::ThinLtoJobResult {
+                            batch_id: batch_id.to_string(),
+                            parent_job_id: parent_job_id.to_string(),
+                            job_index: idx as u32,
+                            compile_locally: true,
+                            obj_digest: String::new(),
+                            obj_raw_size: 0,
+                            obj_zstd_inline: Vec::new(),
+                            error: String::new(),
+                            from_cache: false,
+                            transient_obj_presigned_get_url: String::new(),
+                            dwo_digest: String::new(),
+                            dwo_raw_size: 0,
+                        });
+                    } else if idx == 0 {
+                        results.push(crate::proto::ThinLtoJobResult {
+                            batch_id: batch_id.to_string(),
+                            parent_job_id: parent_job_id.to_string(),
+                            job_index: 0,
+                            compile_locally: false,
+                            obj_digest: self.obj0_digest.clone(),
+                            obj_raw_size: self.obj0.len() as u64,
+                            obj_zstd_inline: Vec::new(),
+                            error: String::new(),
+                            from_cache: false,
+                            transient_obj_presigned_get_url: String::new(),
+                            dwo_digest: if self.send_unexpected_dwo || self.dwo0_raw_size > 0 {
+                                self.dwo0_digest.clone()
+                            } else {
+                                String::new()
+                            },
+                            dwo_raw_size: self.dwo0_raw_size,
+                        });
+                    } else {
+                        // Job 1: valid debuginfo-free module (empty dwo_digest, dwo_raw_size=0).
+                        results.push(crate::proto::ThinLtoJobResult {
+                            batch_id: batch_id.to_string(),
+                            parent_job_id: parent_job_id.to_string(),
+                            job_index: idx as u32,
+                            compile_locally: false,
+                            obj_digest: self.obj1_digest.clone(),
+                            obj_raw_size: self.obj1.len() as u64,
+                            obj_zstd_inline: Vec::new(),
+                            error: String::new(),
+                            from_cache: false,
+                            transient_obj_presigned_get_url: String::new(),
+                            dwo_digest: String::new(),
+                            dwo_raw_size: 0,
+                        });
+                    }
+                }
+                Ok(DtltoBatchExecutionOutcome { results })
+            }
+
+            async fn download_output_object(
+                &self,
+                digest: &str,
+                _expected_raw_size: u64,
+            ) -> Result<Vec<u8>, String> {
+                self.downloaded_digests
+                    .lock()
+                    .unwrap()
+                    .push(digest.to_string());
+                if digest == self.obj0_digest {
+                    Ok(self.obj0.clone())
+                } else if digest == self.obj1_digest {
+                    Ok(self.obj1.clone())
+                } else {
+                    Err(format!("unexpected download for digest {digest}"))
+                }
+            }
+
+            async fn cancel_batch(&self, _batch_id: &str, _parent_job_id: &str, _reason: &str) {}
+        }
+
+        fn build_ar(members: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut out = b"!<arch>\n".to_vec();
+            for (name, data) in members {
+                let hdr = format!(
+                    "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                    name,
+                    0,
+                    0,
+                    0,
+                    "100644",
+                    data.len()
+                );
+                assert_eq!(hdr.len(), 60);
+                out.extend_from_slice(hdr.as_bytes());
+                out.extend_from_slice(data);
+                if data.len() % 2 == 1 {
+                    out.push(b'\n');
+                }
+            }
+            out
+        }
+
+        let spawn_slot_mgr = || {
+            let (slot_tx, mut slot_rx) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Some(msg) = slot_rx.recv().await {
+                    match msg {
+                        SlotControlMsg::ParkDtlto { reply_tx } => {
+                            let _ = reply_tx.send(true);
+                        }
+                        SlotControlMsg::ResumeDtlto { reply_tx, .. } => {
+                            let _ = reply_tx.send(2);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            slot_tx
+        };
+
+        let send_ipc_req = |stream: tokio::net::UnixStream,
+                            req: crate::worker::lld_driver::LldDtltoIpcRequest| async move {
+            let (mut client_stream, mut _unused) = (stream, ());
+            let json = serde_json::to_string(&req).unwrap();
+            client_stream
+                .write_all(format!("{json}\n").as_bytes())
+                .await
+                .unwrap();
+            client_stream.flush().await.unwrap();
+            let mut reader = TokioBufReader::new(client_stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            serde_json::from_str::<crate::worker::lld_driver::LldDtltoIpcResponse>(line.trim())
+                .unwrap()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas_dir = dir.path().join("cas");
+        let work_dir = dir.path().join("work");
+        let job_dir = dir.path().join("job");
+        let sysroot = dir.path().join("sysroot");
+        let dummy_lld = dir.path().join("rust-lld");
+        for p in [
+            &work_dir,
+            &sysroot,
+            &job_dir.join("src"),
+            &job_dir.join("deps"),
+            &job_dir.join("emit"),
+            &job_dir.join("tmp"),
+            &job_dir.join("dtlto"),
+        ] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(&dummy_lld, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        let cas = Arc::new(
+            crate::cas::CasStore::open(
+                cas_dir.clone(),
+                crate::cas::CasKeyMode::DigestAndExec,
+                64 * 1024 * 1024,
+            )
+            .unwrap(),
+        );
+        let prelink_cache =
+            crate::worker::thinlto_prelink_cache::ThinLtoPrelinkCache::open(&cas_dir).unwrap();
+        let rlib_cache =
+            crate::worker::rlib_unpack::RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+
+        let mut bc0 = crate::worker::bitcode::LLVM_BITCODE_MAGIC.to_vec();
+        bc0.extend_from_slice(b"primary-0-bitcode");
+        let mut bc1 = crate::worker::bitcode::LLVM_BITCODE_MAGIC.to_vec();
+        bc1.extend_from_slice(b"primary-1-bitcode");
+        let bc0_digest = blake3::hash(&bc0).to_hex().to_string();
+        let bc1_digest = blake3::hash(&bc1).to_hex().to_string();
+
+        let rlib_bytes = build_ar(&[("cgu0.rcgu.o/", &bc0)]);
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+        std::fs::write(job_dir.join("deps/libdep.rlib"), &rlib_bytes).unwrap();
+        let mut rlib_digests = HashMap::new();
+        rlib_digests.insert(
+            format!("{CANONICAL_PREFIX}/deps/libdep.rlib"),
+            rlib_digest,
+        );
+        let rlib_digests = Arc::new(rlib_digests);
+
+        let split_cfg = DtltoSplitDwarfConfig {
+            target_out_dir: "/ws/target/release/deps".to_string(),
+            scope_dir: "app_bin-1234".to_string(),
+        };
+
+        let obj0 = make_valid_elf64_x86_64_obj_for_test(0x11, 128);
+        let obj1 = make_valid_elf64_x86_64_obj_for_test(0x22, 160);
+        let dwo0 = make_valid_elf64_x86_64_obj_for_test(0x33, 256);
+        let obj0_digest = blake3::hash(&obj0).to_hex().to_string();
+        let obj1_digest = blake3::hash(&obj1).to_hex().to_string();
+        let dwo0_digest = blake3::hash(&dwo0).to_hex().to_string();
+
+        // 1. StageInputs with split_dwarf armed must bypass thinlto_prelink_v4 (pending_prelink stays None).
+        let remote_bridge = Arc::new(SplitDwarfMockBridge {
+            compile_locally: false,
+            obj0: obj0.clone(),
+            obj0_digest: obj0_digest.clone(),
+            obj1: obj1.clone(),
+            obj1_digest: obj1_digest.clone(),
+            dwo0_digest: dwo0_digest.clone(),
+            dwo0_raw_size: dwo0.len() as u64,
+            send_unexpected_dwo: false,
+            submitted: std::sync::Mutex::new(Vec::new()),
+            downloaded_digests: std::sync::Mutex::new(Vec::new()),
+        });
+        let tracked_remote = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let abort_remote = Arc::new(DtltoAbortState::default());
+        let leader_cfg_remote = DtltoLinkLeaderConfig {
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            tenant_id: String::new(),
+            bridge: remote_bridge.clone(),
+            local_clang_bin: None,
+            work_dir: work_dir.clone(),
+            transparent_dtlto: false,
+            scoped_rlib_dtlto: false,
+            prelink_cache: Some(Arc::clone(&prelink_cache)),
+            cas: Some(Arc::clone(&cas)),
+            mold_bin: None,
+            rlib_unpack_cache: Some(Arc::clone(&rlib_cache)),
+            input_rlib_digests: Arc::clone(&rlib_digests),
+            split_dwarf: Some(split_cfg.clone()),
+        };
+        let host_ctx = Some(DtltoHostStageContext {
+            roots: crate::worker::rlib_unpack::HostStagePathRoots {
+                job_dir: job_dir.clone(),
+                rustc_sysroot: sysroot.clone(),
+                canonical_ws_rel_dir: None,
+                real_manifest_dir_mount: None,
+                real_out_dir_mount: None,
+            },
+            tenant_id: String::new(),
+            input_rlib_digests: Arc::clone(&rlib_digests),
+            cache: Arc::clone(&rlib_cache),
+            split_tools: None,
+            lld_bin: dummy_lld.clone(),
+            prelink_cache: Some(Arc::clone(&prelink_cache)),
+            cas: Some(Arc::clone(&cas)),
+        });
+
+        let (cli_stage, srv_stage) = tokio::net::UnixStream::pair().unwrap();
+        let (_, resp_stage) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv_stage,
+                "job-sd-remote".to_string(),
+                job_dir.join("emit"),
+                job_dir.join("dtlto"),
+                leader_cfg_remote.clone(),
+                WorkerSandboxMode::None,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::clone(&tracked_remote),
+                Arc::clone(&abort_remote),
+                host_ctx,
+                false,
+                false,
+            ),
+            send_ipc_req(
+                cli_stage,
+                crate::worker::lld_driver::LldDtltoIpcRequest::StageInputs {
+                    lld_args: vec![
+                        format!("--sysroot={CANONICAL_PREFIX}/sysroot"),
+                        "-pie".to_string(),
+                        format!("{CANONICAL_PREFIX}/deps/libdep.rlib"),
+                    ],
+                    cwd: format!("{CANONICAL_PREFIX}/src"),
+                    extract_embedded_llvmbc: false,
+                },
+            ),
+        );
+        assert!(resp_stage.ok, "StageInputs failed: {}", resp_stage.error);
+        assert_eq!(resp_stage.staged_bitcode_count, 1);
+        assert!(
+            abort_remote.pending_prelink.lock().unwrap().is_none(),
+            "thinlto_prelink_v4 must be bypassed when split_dwarf is armed"
+        );
+
+        // 2. Distribute with split_dwarf armed:
+        //    - sets ThinLtoJobSpec.dwo_file_name = <target_out_dir>/dwo/<scope>/<primary_bc_stem>.dwo
+        //    - records remote dwo_digest in abort_state.remote_dwo_outputs WITHOUT downloading dwo_digest
+        let dtlto_dir = job_dir.join("dtlto");
+        let emit_dir = job_dir.join("emit");
+        let p0_name = format!("{bc0_digest}.bc");
+        let p1_name = format!("{bc1_digest}.bc");
+        assert!(
+            dtlto_dir.join(&p0_name).is_file(),
+            "StageInputs must have staged {p0_name}"
+        );
+        std::fs::write(dtlto_dir.join(&p1_name), &bc1).unwrap();
+        std::fs::write(emit_dir.join("m0.thinlto.bc"), b"idx-0").unwrap();
+        std::fs::write(emit_dir.join("m1.thinlto.bc"), b"idx-1").unwrap();
+        let dist_json = serde_json::json!({
+            "common": {
+                "args": [
+                    crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER,
+                    "-c",
+                    "--target=x86_64-unknown-linux-gnu",
+                    "-O2"
+                ],
+                "inputs": []
+            },
+            "jobs": [
+                {
+                    "args": [
+                        format!("/__shardc__/dtlto/{p0_name}"),
+                        "-fthinlto-index=/__shardc__/emit/m0.thinlto.bc",
+                        "-o",
+                        "/__shardc__/emit/m0.native.o"
+                    ],
+                    "inputs": [
+                        format!("/__shardc__/dtlto/{p0_name}"),
+                        "/__shardc__/emit/m0.thinlto.bc"
+                    ],
+                    "outputs": ["/__shardc__/emit/m0.native.o"]
+                },
+                {
+                    "args": [
+                        format!("/__shardc__/dtlto/{p1_name}"),
+                        "-fthinlto-index=/__shardc__/emit/m1.thinlto.bc",
+                        "-o",
+                        "/__shardc__/emit/m1.native.o"
+                    ],
+                    "inputs": [
+                        format!("/__shardc__/dtlto/{p1_name}"),
+                        "/__shardc__/emit/m1.thinlto.bc"
+                    ],
+                    "outputs": ["/__shardc__/emit/m1.native.o"]
+                }
+            ]
+        });
+        std::fs::write(
+            emit_dir.join("out.dist-file.json"),
+            serde_json::to_vec(&dist_json).unwrap(),
+        )
+        .unwrap();
+
+        let (cli_dist, srv_dist) = tokio::net::UnixStream::pair().unwrap();
+        let (conn_dist, resp_dist) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv_dist,
+                "job-sd-remote".to_string(),
+                emit_dir.clone(),
+                dtlto_dir.clone(),
+                leader_cfg_remote,
+                WorkerSandboxMode::None,
+                0,
+                Duration::from_secs(10),
+                Some(spawn_slot_mgr()),
+                None,
+                Arc::clone(&tracked_remote),
+                Arc::clone(&abort_remote),
+                None,
+                true,
+                false,
+            ),
+            send_ipc_req(
+                cli_dist,
+                crate::worker::lld_driver::LldDtltoIpcRequest::Distribute {
+                    dist_file_path: "/__shardc__/emit/out.dist-file.json".to_string(),
+                },
+            ),
+        );
+        assert!(resp_dist.ok, "Distribute failed: {}", resp_dist.error);
+        assert!(matches!(
+            conn_dist,
+            DtltoConnOutcome::Done {
+                distribute_handled: true,
+                local_fallback_jobs: 0,
+                fallback_reason: None,
+                ..
+            }
+        ));
+
+        let submitted_batches = remote_bridge.submitted.lock().unwrap();
+        assert_eq!(submitted_batches.len(), 1);
+        assert_eq!(
+            submitted_batches[0].jobs[0].dwo_file_name,
+            format!("/ws/target/release/deps/dwo/app_bin-1234/{bc0_digest}.dwo")
+        );
+        assert_eq!(
+            submitted_batches[0].jobs[1].dwo_file_name,
+            format!("/ws/target/release/deps/dwo/app_bin-1234/{bc1_digest}.dwo")
+        );
+        drop(submitted_batches);
+
+        let downloaded = remote_bridge.downloaded_digests.lock().unwrap();
+        assert!(downloaded.contains(&obj0_digest));
+        assert!(downloaded.contains(&obj1_digest));
+        assert!(
+            !downloaded.contains(&dwo0_digest),
+            "zero-touch link leader must NEVER download remote dwo_digest: {downloaded:?}"
+        );
+        drop(downloaded);
+
+        let recorded_dwos = abort_remote.remote_dwo_outputs.lock().unwrap();
+        assert_eq!(recorded_dwos.len(), 1);
+        assert_eq!(
+            recorded_dwos[0],
+            crate::proto::OutputFile {
+                rel_path: format!("dwo/app_bin-1234/{bc0_digest}.dwo"),
+                digest: dwo0_digest.clone(),
+                size_bytes: dwo0.len() as u64,
+                is_executable: false,
+            }
+        );
+        drop(recorded_dwos);
+        assert!(emit_dir.join("m0.native.o").is_file());
+        assert!(emit_dir.join("m1.native.o").is_file());
+        assert!(!emit_dir.join("dwo").exists());
+
+        // 3. Tier-1 local fallback writes .dwo to emit_dir/dwo/<scope>/<stem>.dwo,
+        //    preserves it across cleanup_dtlto_intermediates_async, and deletes it + prunes
+        //    empty dwo/<scope> & dwo/ dirs on CleanupForFallback.
+        let t1_dtlto = dir.path().join("t1_dtlto");
+        let t1_emit = dir.path().join("t1_emit");
+        std::fs::create_dir_all(&t1_dtlto).unwrap();
+        std::fs::create_dir_all(&t1_emit).unwrap();
+        std::fs::write(t1_dtlto.join(&p0_name), &bc0).unwrap();
+        std::fs::write(t1_emit.join("m0.thinlto.bc"), b"idx-t1").unwrap();
+        let t1_dist_json = serde_json::json!({
+            "common": {
+                "args": [
+                    crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER,
+                    "-c",
+                    "--target=x86_64-unknown-linux-gnu",
+                    "-O2"
+                ],
+                "inputs": []
+            },
+            "jobs": [{
+                "args": [
+                    format!("/__shardc__/dtlto/{p0_name}"),
+                    "-fthinlto-index=/__shardc__/emit/m0.thinlto.bc",
+                    "-o",
+                    "/__shardc__/emit/m0.native.o"
+                ],
+                "inputs": [
+                    format!("/__shardc__/dtlto/{p0_name}"),
+                    "/__shardc__/emit/m0.thinlto.bc"
+                ],
+                "outputs": ["/__shardc__/emit/m0.native.o"]
+            }]
+        });
+        std::fs::write(
+            t1_emit.join("t1.dist-file.json"),
+            serde_json::to_vec(&t1_dist_json).unwrap(),
+        )
+        .unwrap();
+
+        let fake_clang = dir.path().join("clang-22");
+        std::fs::write(&fake_clang, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_clang, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_bwrap = dir.path().join("fake_bwrap_sd.sh");
+        std::fs::write(
+            &fake_bwrap,
+            r#"#!/bin/sh
+OUT_DIR=""
+PREV=""
+PREV2=""
+HAS_GSPLIT=0
+HAS_FILE=0
+HAS_OUTPUT=0
+for arg in "$@"; do
+  if [ "$PREV2" = "--bind" ] && [ "$arg" = "/__shardc__/emit" ]; then
+    OUT_DIR="$PREV"
+  fi
+  [ "$arg" = "-gsplit-dwarf" ] && HAS_GSPLIT=1
+  [ "$arg" = "-split-dwarf-file" ] && HAS_FILE=1
+  [ "$arg" = "-split-dwarf-output" ] && HAS_OUTPUT=1
+  PREV2="$PREV"
+  PREV="$arg"
+done
+[ -n "$OUT_DIR" ] && [ "$HAS_GSPLIT" = 1 ] && [ "$HAS_FILE" = 1 ] && [ "$HAS_OUTPUT" = 1 ] || exit 2
+/usr/bin/python3 -c '
+import sys
+out_dir = sys.argv[1]
+buf = bytearray(64)
+buf[0:4] = b"\x7fELF"
+buf[4] = 2
+buf[5] = 1
+buf[6] = 1
+buf[16:18] = (1).to_bytes(2, "little")
+buf[18:20] = (62).to_bytes(2, "little")
+buf[20:24] = (1).to_bytes(4, "little")
+with open(out_dir + "/output.o", "wb") as f:
+    f.write(buf)
+with open(out_dir + "/output.dwo", "wb") as f:
+    f.write(buf)
+' "$OUT_DIR"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let t1_bridge = Arc::new(SplitDwarfMockBridge {
+            compile_locally: true,
+            obj0: Vec::new(),
+            obj0_digest: String::new(),
+            obj1: Vec::new(),
+            obj1_digest: String::new(),
+            dwo0_digest: String::new(),
+            dwo0_raw_size: 0,
+            send_unexpected_dwo: false,
+            submitted: std::sync::Mutex::new(Vec::new()),
+            downloaded_digests: std::sync::Mutex::new(Vec::new()),
+        });
+        let tracked_t1 = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let abort_t1 = Arc::new(DtltoAbortState::default());
+        let leader_cfg_t1 = DtltoLinkLeaderConfig {
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            tenant_id: String::new(),
+            bridge: t1_bridge,
+            local_clang_bin: Some(fake_clang),
+            work_dir: work_dir.clone(),
+            transparent_dtlto: false,
+            scoped_rlib_dtlto: false,
+            prelink_cache: None,
+            cas: None,
+            mold_bin: None,
+            rlib_unpack_cache: None,
+            input_rlib_digests: Arc::new(HashMap::new()),
+            split_dwarf: Some(split_cfg),
+        };
+        let sandbox_t1 = WorkerSandboxMode::LinuxNs {
+            bwrap_bin: fake_bwrap,
+            max_job_fsize_bytes: 0,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        };
+
+        let (cli_t1, srv_t1) = tokio::net::UnixStream::pair().unwrap();
+        let (conn_t1, resp_t1) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv_t1,
+                "job-sd-t1".to_string(),
+                t1_emit.clone(),
+                t1_dtlto.clone(),
+                leader_cfg_t1.clone(),
+                sandbox_t1.clone(),
+                0,
+                Duration::from_secs(10),
+                Some(spawn_slot_mgr()),
+                None,
+                Arc::clone(&tracked_t1),
+                Arc::clone(&abort_t1),
+                None,
+                false,
+                false,
+            ),
+            send_ipc_req(
+                cli_t1,
+                crate::worker::lld_driver::LldDtltoIpcRequest::Distribute {
+                    dist_file_path: "/__shardc__/emit/t1.dist-file.json".to_string(),
+                },
+            ),
+        );
+        assert!(resp_t1.ok, "Tier-1 Distribute failed: {}", resp_t1.error);
+        assert!(matches!(
+            conn_t1,
+            DtltoConnOutcome::Done {
+                local_fallback_jobs: 1,
+                fallback_reason: None,
+                ..
+            }
+        ));
+
+        let t1_dwo_rel = PathBuf::from(format!("dwo/app_bin-1234/{bc0_digest}.dwo"));
+        let t1_dwo_abs = t1_emit.join(&t1_dwo_rel);
+        assert!(
+            t1_dwo_abs.is_file(),
+            "expected Tier-1 fallback .dwo at {}",
+            t1_dwo_abs.display()
+        );
+        assert!(crate::worker::clang::is_valid_object_for_target(
+            &std::fs::read(&t1_dwo_abs).unwrap(),
+            "x86_64-unknown-linux-gnu"
+        ));
+
+        // cleanup_dtlto_intermediates_async on success preserves Tier-1 .dwo files.
+        cleanup_dtlto_intermediates_async(&t1_dtlto, &t1_emit, &tracked_t1)
+            .await
+            .unwrap();
+        assert!(
+            t1_dwo_abs.is_file(),
+            "cleanup_dtlto_intermediates_async must preserve Tier-1 .dwo"
+        );
+        assert!(!t1_emit.join("m0.native.o").exists());
+
+        // CleanupForFallback removes Tier-1 .dwo files and prunes empty dwo/<scope> and dwo/.
+        let (cli_fb, srv_fb) = tokio::net::UnixStream::pair().unwrap();
+        let (_, resp_fb) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv_fb,
+                "job-sd-t1".to_string(),
+                t1_emit.clone(),
+                t1_dtlto.clone(),
+                leader_cfg_t1,
+                sandbox_t1,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::clone(&tracked_t1),
+                Arc::clone(&abort_t1),
+                None,
+                true,
+                true,
+            ),
+            send_ipc_req(
+                cli_fb,
+                crate::worker::lld_driver::LldDtltoIpcRequest::CleanupForFallback {
+                    reason: "test tier-2 fallback".to_string(),
+                },
+            ),
+        );
+        assert!(resp_fb.ok, "CleanupForFallback failed: {}", resp_fb.error);
+        assert!(!t1_dwo_abs.exists());
+        assert!(!t1_emit.join("dwo/app_bin-1234").exists());
+        assert!(!t1_emit.join("dwo").exists());
+        assert!(abort_t1.tier1_dwo_rels.lock().unwrap().is_empty());
+
+        // 4. split_dwarf: None (KVM parity) leaves dwo_file_name == "" and rejects unexpected dwo_digest.
+        let kvm_dtlto = dir.path().join("kvm_dtlto");
+        let kvm_emit = dir.path().join("kvm_emit");
+        std::fs::create_dir_all(&kvm_dtlto).unwrap();
+        std::fs::create_dir_all(&kvm_emit).unwrap();
+        std::fs::write(kvm_dtlto.join(&p0_name), &bc0).unwrap();
+        std::fs::write(kvm_emit.join("m0.thinlto.bc"), b"idx-kvm").unwrap();
+        std::fs::write(
+            kvm_emit.join("kvm.dist-file.json"),
+            serde_json::to_vec(&t1_dist_json).unwrap(),
+        )
+        .unwrap();
+
+        let kvm_bridge = Arc::new(SplitDwarfMockBridge {
+            compile_locally: false,
+            obj0: obj0.clone(),
+            obj0_digest,
+            obj1: Vec::new(),
+            obj1_digest: String::new(),
+            dwo0_digest,
+            dwo0_raw_size: dwo0.len() as u64,
+            send_unexpected_dwo: true,
+            submitted: std::sync::Mutex::new(Vec::new()),
+            downloaded_digests: std::sync::Mutex::new(Vec::new()),
+        });
+        let tracked_kvm = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let abort_kvm = Arc::new(DtltoAbortState::default());
+        let leader_cfg_kvm = DtltoLinkLeaderConfig {
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            tenant_id: String::new(),
+            bridge: kvm_bridge.clone(),
+            local_clang_bin: None,
+            work_dir,
+            transparent_dtlto: false,
+            scoped_rlib_dtlto: false,
+            prelink_cache: None,
+            cas: None,
+            mold_bin: None,
+            rlib_unpack_cache: None,
+            input_rlib_digests: Arc::new(HashMap::new()),
+            split_dwarf: None,
+        };
+        let (cli_kvm, srv_kvm) = tokio::net::UnixStream::pair().unwrap();
+        let (_, resp_kvm) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv_kvm,
+                "job-sd-kvm".to_string(),
+                kvm_emit,
+                kvm_dtlto,
+                leader_cfg_kvm,
+                WorkerSandboxMode::None,
+                0,
+                Duration::from_secs(10),
+                Some(spawn_slot_mgr()),
+                None,
+                tracked_kvm,
+                abort_kvm,
+                None,
+                false,
+                false,
+            ),
+            send_ipc_req(
+                cli_kvm,
+                crate::worker::lld_driver::LldDtltoIpcRequest::Distribute {
+                    dist_file_path: "/__shardc__/emit/kvm.dist-file.json".to_string(),
+                },
+            ),
+        );
+        assert!(!resp_kvm.ok);
+        assert!(resp_kvm.fallback_whole_link);
+        assert!(
+            resp_kvm.error.contains("unexpected .dwo"),
+            "expected unexpected .dwo rejection, got: {}",
+            resp_kvm.error
+        );
+        let kvm_sub = kvm_bridge.submitted.lock().unwrap();
+        assert_eq!(kvm_sub.len(), 1);
+        assert_eq!(kvm_sub[0].jobs[0].dwo_file_name, "");
+    }
 }

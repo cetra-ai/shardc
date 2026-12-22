@@ -6062,4 +6062,73 @@ exit 0
             ]
         );
     }
+
+    #[test]
+    fn translate_cc_args_strips_all_linux_dwo_dir_flag_forms() {
+        let dir = TempDir::new().unwrap();
+        let sandbox_dir = dir.path().join("job_1");
+        let sysroot_dir = sandbox_dir.join("sysroot");
+        let rustc_sysroot = dir.path().join("toolchain");
+        let rustlib_target = rustc_sysroot
+            .join("lib")
+            .join("rustlib")
+            .join("x86_64-unknown-linux-gnu")
+            .join("lib");
+        std::fs::create_dir_all(&sysroot_dir).unwrap();
+        std::fs::create_dir_all(&rustlib_target).unwrap();
+
+        let rust_lld = PathBuf::from("/opt/rust/bin/rust-lld");
+        let meta = sample_meta(true);
+
+        let args: Vec<String> = vec![
+            "-pie",
+            "-Wl,-plugin-opt=dwo_dir=/__shardc__/emit",
+            "-Wl,-plugin-opt,dwo_dir=/__shardc__/emit",
+            "-Xlinker",
+            "-plugin-opt=dwo_dir=/__shardc__/emit",
+            "-Xlinker",
+            "-plugin-opt",
+            "-Xlinker",
+            "dwo_dir=/__shardc__/emit",
+            "-plugin-opt=dwo_dir=/__shardc__/emit",
+            "--plugin-opt=dwo_dir=/__shardc__/emit",
+            "-lto-dwo-dir=/__shardc__/emit",
+            "--lto-dwo-dir=/__shardc__/emit",
+            "-lto-dwo-dir",
+            "/__shardc__/emit",
+            "--lto-dwo-dir",
+            "/__shardc__/emit",
+            "-Wl,-plugin-opt=mcpu=x86-64-v3",
+            "-Wl,-plugin-opt=O2",
+            "main.o",
+            "-o",
+            "app",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let (prefix, lld_args) =
+            translate_cc_args_to_lld(&args, &rust_lld, &sysroot_dir, &rustc_sysroot, &meta)
+                .unwrap();
+        assert_eq!(prefix, vec!["-flavor", "gnu"]);
+        assert!(
+            !lld_args
+                .iter()
+                .any(|a| a.contains("dwo_dir") || a.contains("lto-dwo-dir")),
+            "expected all dwo_dir forms stripped, got {lld_args:?}"
+        );
+        assert!(
+            !lld_args.iter().any(|a| a == "/__shardc__/emit"),
+            "expected dangling dwo_dir value stripped, got {lld_args:?}"
+        );
+        assert!(
+            lld_args.contains(&"-plugin-opt=mcpu=x86-64-v3".to_string()),
+            "expected unrelated -plugin-opt=mcpu=... preserved: {lld_args:?}"
+        );
+        assert!(
+            lld_args.contains(&"-plugin-opt=O2".to_string()),
+            "expected unrelated -plugin-opt=O2 preserved: {lld_args:?}"
+        );
+    }
 }

@@ -23844,4 +23844,151 @@ exit 0
         assert_eq!(after_create.emit_path, linux_bin.emit_path);
         assert_eq!(after_create.logical_key, linux_bin.logical_key);
     }
+
+    #[test]
+    fn wrap_linux_dtlto_split_debuginfo_unpacked_guard_lifted_and_gates_preserved() {
+        let linux_target = "x86_64-unknown-linux-gnu";
+        let cwd = Path::new("/ws");
+        let valid_out = Path::new("/ws/target/release/deps");
+
+        // 1. Linux -C split-debuginfo=unpacked + debuginfo_enabled=true + valid client_out_dir
+        //    yields Some(<abs_out_dir>), lifting the M1 DTLTO guard cleanly.
+        let remap = compute_linux_unpacked_emit_remap(
+            false,
+            linux_target,
+            true,
+            Some("unpacked"),
+            valid_out,
+            cwd,
+        );
+        assert_eq!(remap.as_deref(), Some("/ws/target/release/deps"));
+        let allow_linux_unpacked = remap.is_some();
+        assert_eq!(
+            forced_remote_split_debuginfo_mode(
+                Some("unpacked"),
+                linux_target,
+                false,
+                true,
+                true,
+                allow_linux_unpacked,
+            ),
+            None
+        );
+
+        // Relative client_out_dir resolves cleanly against cwd.
+        assert_eq!(
+            compute_linux_unpacked_emit_remap(
+                false,
+                linux_target,
+                true,
+                Some("unpacked"),
+                Path::new("target/release/deps"),
+                cwd,
+            )
+            .as_deref(),
+            Some("/ws/target/release/deps")
+        );
+
+        // 2. Linux packed, metadata-only, debuginfo_enabled=false, and unsafe '=' paths are gated.
+        assert_eq!(
+            compute_linux_unpacked_emit_remap(
+                false,
+                linux_target,
+                true,
+                Some("packed"),
+                valid_out,
+                cwd,
+            ),
+            None
+        );
+        assert_eq!(
+            forced_remote_split_debuginfo_mode(
+                Some("packed"),
+                linux_target,
+                false,
+                true,
+                true,
+                false,
+            ),
+            Some("off")
+        );
+        assert_eq!(
+            compute_linux_unpacked_emit_remap(
+                true,
+                linux_target,
+                true,
+                Some("unpacked"),
+                valid_out,
+                cwd,
+            ),
+            None
+        );
+        assert_eq!(
+            compute_linux_unpacked_emit_remap(
+                false,
+                linux_target,
+                false,
+                Some("unpacked"),
+                valid_out,
+                cwd,
+            ),
+            None
+        );
+        assert_eq!(
+            forced_remote_split_debuginfo_mode(
+                Some("unpacked"),
+                linux_target,
+                false,
+                true,
+                false,
+                false,
+            ),
+            Some("off")
+        );
+        assert_eq!(
+            compute_linux_unpacked_emit_remap(
+                false,
+                linux_target,
+                true,
+                Some("unpacked"),
+                Path::new("/ws/bad=dir/deps"),
+                cwd,
+            ),
+            None
+        );
+        assert_eq!(
+            forced_remote_split_debuginfo_mode(
+                Some("unpacked"),
+                linux_target,
+                false,
+                true,
+                true,
+                false,
+            ),
+            Some("off")
+        );
+
+        // 3. decide_local_dtlto_leader still routes linux_split_debuginfo_unpacked to remote leader.
+        let ready_caps = ClusterCapabilities {
+            supports_client_dtlto: true,
+            dtlto_peer_targets: vec![(22, linux_target.to_string())],
+            ..ClusterCapabilities::default()
+        };
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Auto,
+                true,
+                true,
+                false,
+                true,
+                true,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("linux_split_debuginfo_unpacked")
+        );
+    }
 }

@@ -36373,4 +36373,452 @@ mod tests {
 
         srv_handle.abort();
     }
+
+    #[tokio::test]
+    async fn job_completed_rejects_excess_outputs_duplicate_rel_paths_and_excludes_zero_touch_dwos_from_direct_hints() {
+        use crate::direct_fetch::{current_unix_secs, verify_direct_fetch_token};
+        use crate::proto::{
+            DtltoClangBackend, DtltoTransientChunk, ThinLtoBackendDone, ThinLtoBatchInputsReady,
+            ThinLtoBatchSubmit, ThinLtoJobSpec,
+        };
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        // 1. verify_and_pin_outputs_or_live rejects > MAX_JOB_COMPLETED_OUTPUTS and duplicate rel_paths.
+        let sample_bytes = b"sample-cas-output".to_vec();
+        let sample_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &sample_bytes, CAS_PIN_GRACE)
+            .unwrap();
+        let excess_outputs: Vec<OutputFile> = (0..=crate::proto::MAX_JOB_COMPLETED_OUTPUTS)
+            .map(|i| OutputFile {
+                rel_path: format!("deps/out_{i}.dwo"),
+                digest: sample_digest.clone(),
+                size_bytes: sample_bytes.len() as u64,
+                is_executable: false,
+            })
+            .collect();
+        match verify_and_pin_outputs_or_live(
+            &coord.state,
+            LEGACY_NAMESPACE,
+            &[],
+            &excess_outputs,
+            false,
+            false,
+            None,
+        ) {
+            Err(CasError::NotFound(msg)) => assert!(
+                msg.contains("exceeds max"),
+                "expected exceeds max error, got: {msg}"
+            ),
+            other => panic!("expected CasError::NotFound for excess outputs, got {other:?}"),
+        }
+
+        let dup_outputs = vec![
+            OutputFile {
+                rel_path: "deps/dup.dwo".to_string(),
+                digest: sample_digest.clone(),
+                size_bytes: sample_bytes.len() as u64,
+                is_executable: false,
+            },
+            OutputFile {
+                rel_path: "deps/dup.dwo".to_string(),
+                digest: sample_digest.clone(),
+                size_bytes: sample_bytes.len() as u64,
+                is_executable: false,
+            },
+        ];
+        match verify_and_pin_outputs_or_live(
+            &coord.state,
+            LEGACY_NAMESPACE,
+            &[],
+            &dup_outputs,
+            false,
+            false,
+            None,
+        ) {
+            Err(CasError::NotFound(msg)) => assert!(
+                msg.contains("duplicate output rel_path"),
+                "expected duplicate rel_path error, got: {msg}"
+            ),
+            other => panic!("expected CasError::NotFound for duplicate rel_path, got {other:?}"),
+        }
+
+        // 2. Connect leader (with cas_advertise_url for direct hints) and peer worker.
+        let mut tc_leader = sample_toolchain();
+        tc_leader.llvm_version = "22.1.0".to_string();
+        tc_leader.supports_sysroot_lld_linking = true;
+        tc_leader.supports_bundled_rust_lld = true;
+        tc_leader.supports_dtlto_leader = true;
+
+        let mut w_cli = worker_client(coord.channel.clone());
+        let (leader_tx, leader_rx_init) = mpsc::channel(32);
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: "w-cap-leader".to_string(),
+                    cpu_cores: 2,
+                    max_concurrent_jobs: 2,
+                    toolchains: vec![tc_leader],
+                    glibc_version: Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    }),
+                    auto_install_toolchains: false,
+                    speed_score: 100.0,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: false,
+                    cas_advertise_url: "http://192.168.10.20:9900/".to_string(),
+                    supports_conditional_overlapped_upload: true,
+                    sandbox_mode: "linux-ns".to_string(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+        let mut leader_rx = w_cli
+            .worker_session(ReceiverStream::new(leader_rx_init))
+            .await
+            .unwrap()
+            .into_inner();
+        let leader_secret_bytes: [u8; 32] = match leader_rx.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::Registered(reg)) => reg
+                .direct_fetch_hmac_secret
+                .try_into()
+                .expect("expected 32-byte direct_fetch_hmac_secret"),
+            other => panic!("expected Registered for leader, got {other:?}"),
+        };
+
+        let mut w_cli2 = worker_client(coord.channel.clone());
+        let (peer_tx, peer_rx_init) = mpsc::channel(32);
+        peer_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: "w-cap-peer".to_string(),
+                    cpu_cores: 2,
+                    max_concurrent_jobs: 2,
+                    toolchains: Vec::new(),
+                    auto_install_toolchains: false,
+                    speed_score: 1.0,
+                    sandbox_mode: "linux-ns".to_string(),
+                    dtlto_clang_backends: vec![DtltoClangBackend {
+                        llvm_major: 22,
+                        supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                    }],
+                    supports_dtlto_split_debuginfo: true,
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+        let mut peer_rx = w_cli2
+            .worker_session(ReceiverStream::new(peer_rx_init))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            peer_rx.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+
+        // 3. JobCompleted with MAX_JOB_COMPLETED_OUTPUTS + 1 outputs fails cleanly (JobEvent::Failed).
+        let mut req_excess = make_rs_request(&coord, b"pub fn excess_outputs_test() {}", true);
+        req_excess.llvm_version = "22.1.0".to_string();
+        let mut excess_stream = exec.execute(req_excess).await.unwrap().into_inner();
+        let aj_excess = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob for excess test, got {other:?}"),
+        };
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_excess.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        outputs: excess_outputs,
+                        ..Default::default()
+                    }),
+                    duration_ms: 5,
+                    inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: None,
+                })),
+            })
+            .await
+            .unwrap();
+        let excess_terminal = recv_terminal_event(&mut excess_stream).await;
+        assert!(
+            matches!(excess_terminal, execute_event::Event::UnavailableReason(_)),
+            "expected UnavailableReason after JobCompleted output cap failure, got {excess_terminal:?}"
+        );
+        let (events, _) = coord.state.admin_events.list(None, None, 20);
+        assert!(
+            events.iter().any(|e| e.message.contains("exceeding max")),
+            "expected admin_event recording excess outputs: {events:?}"
+        );
+
+        // 4. Zero-touch .dwo digests in dwo_output_lease are excluded from mint_direct_blob_hints,
+        //    while leader-uploaded linked binary outputs still receive direct-fetch hints.
+        let sysroot_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, b"cap-sysroot-bundle", CAS_PIN_GRACE)
+            .unwrap();
+        let bin_bytes = vec![0x7fu8; MAX_INLINE_OUTPUT_FILE_BYTES + 1024];
+        let bin_digest = coord
+            .state
+            .cas
+            .put_bytes(None, true, &bin_bytes, CAS_PIN_GRACE)
+            .unwrap();
+        let dwo_bytes = vec![0x55u8; MAX_INLINE_OUTPUT_FILE_BYTES + 2048];
+        let dwo_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &dwo_bytes, CAS_PIN_GRACE)
+            .unwrap();
+
+        let mut req_dtlto = sample_execute_request(
+            vec![InputFile {
+                canonical_path: "sysroot".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: sysroot_digest,
+                symlink_target: String::new(),
+            }],
+            None,
+        );
+        req_dtlto.llvm_version = "22.1.0".to_string();
+        req_dtlto.link_mode = LinkMode::ClientVirtualSysroot as i32;
+        req_dtlto.thinlto_mode = crate::proto::ThinLtoMode::TransparentDtlto as i32;
+        req_dtlto.normalized_args = vec![
+            "--crate-name".to_string(),
+            "app_hints".to_string(),
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "--out-dir".to_string(),
+            "/__shardc__/emit".to_string(),
+            "-C".to_string(),
+            "debuginfo=2".to_string(),
+            "-C".to_string(),
+            "split-debuginfo=unpacked".to_string(),
+            "-C".to_string(),
+            "lto=thin".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+
+        let mut dtlto_stream = exec.execute(req_dtlto).await.unwrap().into_inner();
+        let aj_dtlto = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob for DTLTO direct hints test, got {other:?}"),
+        };
+
+        let bc_bytes = b"hints-primary-bc".to_vec();
+        let idx_bytes = b"hints-index-bc".to_vec();
+        let bc_digest = blake3::hash(&bc_bytes).to_hex().to_string();
+        let idx_digest = blake3::hash(&idx_bytes).to_hex().to_string();
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(
+                    ThinLtoBatchSubmit {
+                        batch_id: "batch-hints".to_string(),
+                        parent_job_id: aj_dtlto.job_id.clone(),
+                        llvm_major: 22,
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        common_backend_args: vec!["-O2".to_string()],
+                        jobs: vec![ThinLtoJobSpec {
+                            job_index: 0,
+                            primary_bc_name: format!("{bc_digest}.0.bc"),
+                            primary_bc_digest: bc_digest.clone(),
+                            index_bc_name: format!("{idx_digest}.0.thinlto.bc"),
+                            index_bc_digest: idx_digest.clone(),
+                            imports: Vec::new(),
+                            primary_bc_raw_size: bc_bytes.len() as u64,
+                            cluster_affinity_digest: String::new(),
+                            dwo_file_name: "/ws/target/debug/deps/dwo/app_hints/0.dwo".to_string(),
+                        }],
+                        input_sizes: Vec::new(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .msg,
+            Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(_))
+        ));
+
+        let mut chunks = Vec::new();
+        for (i, (digest, data)) in [(&bc_digest, &bc_bytes), (&idx_digest, &idx_bytes)]
+            .into_iter()
+            .enumerate()
+        {
+            let c = encode_blob_chunks(digest, data).unwrap().pop().unwrap();
+            chunks.push(DtltoTransientChunk {
+                batch_id: if i == 0 {
+                    "batch-hints".to_string()
+                } else {
+                    String::new()
+                },
+                digest: digest.clone(),
+                total_size: data.len() as u64,
+                offset: 0,
+                zstd_data: c.zstd_data,
+                raw_len: u64::from(c.raw_len),
+            });
+        }
+        let mut dtlto_cli = crate::proto::dtlto_service_client::DtltoServiceClient::new(
+            coord.channel.clone(),
+        );
+        let up = dtlto_cli
+            .upload_transient_blobs(tokio_stream::iter(chunks))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(up.blobs_uploaded, 2);
+
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(
+                    ThinLtoBatchInputsReady {
+                        batch_id: "batch-hints".to_string(),
+                        parent_job_id: aj_dtlto.job_id.clone(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let task = match tokio::time::timeout(Duration::from_secs(3), peer_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoBackendTask(t)) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+
+        let obj_bytes = b"\x7fELF-hints-obj".to_vec();
+        let obj_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+        let obj_inline = zstd::bulk::compress(&obj_bytes, ZSTD_LEVEL_DEFAULT).unwrap();
+        peer_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBackendDone(
+                    ThinLtoBackendDone {
+                        task_id: task.task_id,
+                        batch_id: task.batch_id,
+                        parent_job_id: task.parent_job_id,
+                        job_index: 0,
+                        ok: true,
+                        obj_digest,
+                        obj_raw_size: obj_bytes.len() as u64,
+                        obj_zstd_inline: obj_inline,
+                        error: String::new(),
+                        duration_ms: 4,
+                        oom_killed: false,
+                        oom_limit_bytes: 0,
+                        obj_is_transient_s3: false,
+                        dwo_digest: dwo_digest.clone(),
+                        dwo_raw_size: dwo_bytes.len() as u64,
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .msg,
+            Some(coordinator_to_worker::Msg::ThinLtoJobResult(_))
+        ));
+
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_dtlto.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        outputs: vec![
+                            OutputFile {
+                                rel_path: "app_hints".to_string(),
+                                digest: bin_digest.clone(),
+                                size_bytes: bin_bytes.len() as u64,
+                                is_executable: true,
+                            },
+                            OutputFile {
+                                rel_path: "dwo/app_hints/0.dwo".to_string(),
+                                digest: dwo_digest.clone(),
+                                size_bytes: dwo_bytes.len() as u64,
+                                is_executable: false,
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                    duration_ms: 25,
+                    inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: None,
+                })),
+            })
+            .await
+            .unwrap();
+
+        let completed_ev = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), dtlto_stream.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match msg.event {
+                Some(
+                    execute_event::Event::AcceptedJobId(_)
+                    | execute_event::Event::InstallingToolchain(_),
+                ) => continue,
+                Some(execute_event::Event::Completed(_)) => break msg,
+                other => panic!("expected Completed, got {other:?}"),
+            }
+        };
+        assert_eq!(
+            completed_ev.direct_blob_hints.len(),
+            1,
+            "zero-touch .dwo must be excluded from direct_blob_hints, keeping only binary output: {:?}",
+            completed_ev.direct_blob_hints
+        );
+        assert_eq!(completed_ev.direct_blob_hints[0].digest, bin_digest);
+        assert!(verify_direct_fetch_token(
+            &leader_secret_bytes,
+            "w-cap-leader",
+            &bin_digest,
+            &completed_ev.direct_blob_hints[0].token,
+            current_unix_secs(),
+        ));
+    }
 }

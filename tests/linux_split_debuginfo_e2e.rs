@@ -1,37 +1,49 @@
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use shardc::client::daemon::DaemonRequest;
 use shardc::client::trace::TraceRecord;
-use shardc::config::Config;
+use shardc::config::{Config, SANDBOX_MODE_LINUX_NS};
 use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
 use shardc::proto::cas_service_client::CasServiceClient;
 use shardc::proto::cas_service_server::{CasService, CasServiceServer};
+use shardc::proto::dtlto_service_client::DtltoServiceClient;
+use shardc::proto::dtlto_service_server::{DtltoService, DtltoServiceServer};
 use shardc::proto::execution_service_client::ExecutionServiceClient;
 use shardc::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+use shardc::proto::worker_service_client::WorkerServiceClient;
+use shardc::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use shardc::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse, BlobChunk,
-    ClusterStatus, DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent,
-    ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
-    GetActionResultRequest, GetActionResultResponse, GetCObjectResultRequest,
-    GetCObjectResultResponse, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES,
-    PrepareActionRequest, PrepareActionResponse, PutCObjectResultRequest,
-    PutCObjectResultResponse, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
-    RenewSessionLeaseRequest, RenewSessionLeaseResponse, UploadBlobLiveAck, UploadBlobResponse,
-    VerifyAndPinOutputsRequest, VerifyAndPinOutputsResponse, WorkerSummary,
+    ClusterStatus, ConfirmDtltoOutputUploadRequest, ConfirmDtltoOutputUploadResponse,
+    CoordinatorToWorker, DownloadBlobRequest, DtltoTransientChunk, DtltoTransientUploadResponse,
+    ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
+    FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
+    GetActionResultResponse, GetCObjectResultRequest, GetCObjectResultResponse,
+    GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES, PrepareActionRequest, PrepareActionResponse,
+    PutCObjectResultRequest, PutCObjectResultResponse, ReleaseSessionLeaseRequest,
+    ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
+    RequestDtltoOutputUploadUrlRequest, RequestDtltoOutputUploadUrlResponse, UploadBlobLiveAck,
+    UploadBlobResponse, VerifyAndPinOutputsRequest, VerifyAndPinOutputsResponse, WorkerSummary,
+    WorkerToCoordinator, coordinator_to_worker, worker_to_coordinator,
 };
 use shardc::stub::STUB_FILE_LEN;
 use shardc::transport::{AuthTokenSecret, BearerAuthInterceptor};
 use shardc::version::CLIENT_VERSION_HEADER;
+use shardc::worker::bwrap::probe_bwrap_sandbox;
+use shardc::worker::clang::{DiscoveredDtltoClang, discover_dtlto_clang_backends};
 use shardc::worker::run_worker_with_shutdown_with_driver_exe;
+use shardc::worker::toolchain::{DiscoveredToolchain, discover_toolchains};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -93,6 +105,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
     "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
     "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_THINLTO_LEADER",
     "SHARDC_DIRECT_FETCH",
     "SHARDC_BUILD_ID",
     "SHARDC_AUTH_TOKEN",
@@ -242,8 +255,81 @@ impl ClientTestEnv {
 
 type AuthedChannel = InterceptedService<Channel, BearerAuthInterceptor>;
 
+struct DtltoHostPair {
+    toolchain: DiscoveredToolchain,
+    rustup_name: String,
+    llvm_major: u32,
+    bwrap_bin: PathBuf,
+}
+
+fn parse_llvm_major(llvm_version: &str) -> Option<u32> {
+    llvm_version.split('.').next()?.parse::<u32>().ok()
+}
+
+fn discover_dtlto_host_pair() -> Option<DtltoHostPair> {
+    let bwrap_bin = match probe_bwrap_sandbox(None) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("linux_split_debuginfo_e2e: bwrap unavailable, skipping DTLTO test: {e}");
+            return None;
+        }
+    };
+    let clangs = discover_dtlto_clang_backends();
+    if clangs.is_empty() {
+        eprintln!("linux_split_debuginfo_e2e: no clang-22+ DTLTO backend found, skipping DTLTO test");
+        return None;
+    }
+    let toolchains = discover_toolchains();
+    let mut candidates: Vec<(DiscoveredToolchain, String, u32, DiscoveredDtltoClang)> = Vec::new();
+    for tc in toolchains {
+        if !tc.info.supports_dtlto_leader || !tc.info.supports_bundled_rust_lld {
+            continue;
+        }
+        let Some(ref rustup_name) = tc.rustup_toolchain_name else {
+            continue;
+        };
+        let Some(major) = parse_llvm_major(&tc.info.llvm_version) else {
+            continue;
+        };
+        if major < 22 {
+            continue;
+        }
+        if let Some(clang) = clangs.iter().find(|c| {
+            c.info.llvm_major == major
+                && c.info
+                    .supported_targets
+                    .iter()
+                    .any(|t| t == &tc.info.host_triple)
+        }) {
+            candidates.push((tc.clone(), rustup_name.clone(), major, clang.clone()));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.info.rustc_release.cmp(&a.0.info.rustc_release));
+    let Some((toolchain, rustup_name, llvm_major, clang)) = candidates.into_iter().next() else {
+        eprintln!(
+            "linux_split_debuginfo_e2e: no matching (supports_dtlto_leader rustup toolchain, clang-<major>) pair found, skipping DTLTO test"
+        );
+        return None;
+    };
+    eprintln!(
+        "linux_split_debuginfo_e2e: using rustup toolchain {:?} (rustc {}, LLVM {}, clang {} at {})",
+        rustup_name,
+        toolchain.info.rustc_release,
+        toolchain.info.llvm_version,
+        clang.info.llvm_major,
+        clang.clang_bin.display(),
+    );
+    Some(DtltoHostPair {
+        toolchain,
+        rustup_name,
+        llvm_major,
+        bwrap_bin,
+    })
+}
+
 struct TestCoordinator {
     _owned_dir: TempDir,
+    state: Arc<CoordinatorState>,
     coord_url: String,
     channel: Channel,
     coord_task: Option<JoinHandle<()>>,
@@ -284,9 +370,43 @@ impl TestCoordinator {
 
         Self {
             _owned_dir: dir,
+            state,
             coord_url,
             channel,
             coord_task: Some(coord_task),
+        }
+    }
+
+    async fn wait_for_dtlto_role_workers(
+        &self,
+        leader_id: &str,
+        peer_id: &str,
+        peer_supports_split: &AtomicBool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let st = self
+                .state
+                .cluster_status(None)
+                .expect("cluster_status failed");
+            let leader_ready = st.workers.iter().any(|w| {
+                w.worker_id == leader_id
+                    && w.supports_tree_bundles
+                    && w.toolchains.iter().any(|tc| tc.supports_dtlto_leader)
+            });
+            let peer_ready = st
+                .workers
+                .iter()
+                .any(|w| w.worker_id == peer_id && !w.dtlto_clang_backends.is_empty())
+                && peer_supports_split.load(Ordering::Acquire);
+            if leader_ready && peer_ready {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for DTLTO role workers ({leader_id}, {peer_id}); last status: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
@@ -423,6 +543,46 @@ impl RealWorkerHandle {
         }
     }
 
+    fn spawn_linux_ns(
+        coord_url: &str,
+        worker_id: &str,
+        max_concurrent_jobs: u32,
+        bwrap_path: PathBuf,
+    ) -> Self {
+        let owned = WritableTempDir::new();
+        let data_dir = owned.path().to_path_buf();
+
+        let mut worker_cfg = Config {
+            data_dir: Some(data_dir),
+            ..Config::default()
+        };
+        worker_cfg.worker.coordinator_url = coord_url.to_string();
+        worker_cfg.worker.worker_id = Some(worker_id.to_string());
+        worker_cfg.worker.max_concurrent_jobs = max_concurrent_jobs;
+        worker_cfg.worker.sandbox_mode = SANDBOX_MODE_LINUX_NS.to_string();
+        worker_cfg.worker.bwrap_path = Some(bwrap_path);
+        worker_cfg.worker.allow_root = true;
+        worker_cfg.worker.enable_cgu_sharding = false;
+        worker_cfg.worker.auto_install_toolchains = false;
+        worker_cfg.worker.drain_timeout_secs = 15;
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            run_worker_with_shutdown_with_driver_exe(
+                &worker_cfg,
+                shutdown_rx,
+                Some(PathBuf::from(SHARDC_BIN)),
+            )
+            .await
+        });
+
+        Self {
+            _owned_dir: owned,
+            shutdown_tx: Some(shutdown_tx),
+            task: Some(task),
+        }
+    }
+
     async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -454,6 +614,7 @@ fn forward_request<T>(req: Request<T>) -> Request<T> {
 struct ClientGrpcProxy {
     proxy_url: String,
     observed_execute_args: Arc<Mutex<Vec<Vec<String>>>>,
+    client_downloaded_digests: Arc<Mutex<Vec<String>>>,
     task: JoinHandle<()>,
 }
 
@@ -471,9 +632,11 @@ impl ClientGrpcProxy {
 
         let upstream = Arc::new(RwLock::new(initial_upstream));
         let observed_execute_args = Arc::new(Mutex::new(Vec::new()));
+        let client_downloaded_digests = Arc::new(Mutex::new(Vec::new()));
 
         let cas_svc = CasServiceServer::new(ProxyCasService {
             upstream: Arc::clone(&upstream),
+            downloaded_digests: Arc::clone(&client_downloaded_digests),
         })
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
@@ -497,6 +660,7 @@ impl ClientGrpcProxy {
         Self {
             proxy_url,
             observed_execute_args,
+            client_downloaded_digests,
             task,
         }
     }
@@ -504,10 +668,15 @@ impl ClientGrpcProxy {
     fn take_observed_execute_args(&self) -> Vec<Vec<String>> {
         std::mem::take(&mut self.observed_execute_args.lock().unwrap())
     }
+
+    fn take_client_downloaded_digests(&self) -> Vec<String> {
+        std::mem::take(&mut self.client_downloaded_digests.lock().unwrap())
+    }
 }
 
 struct ProxyCasService {
     upstream: Arc<RwLock<Channel>>,
+    downloaded_digests: Arc<Mutex<Vec<String>>>,
 }
 
 impl ProxyCasService {
@@ -603,6 +772,10 @@ impl CasService for ProxyCasService {
         &self,
         request: Request<DownloadBlobRequest>,
     ) -> Result<Response<Self::DownloadBlobStream>, Status> {
+        self.downloaded_digests
+            .lock()
+            .unwrap()
+            .push(request.get_ref().digest.clone());
         let mut upstream = self
             .client()
             .await
@@ -635,6 +808,10 @@ impl CasService for ProxyCasService {
         &self,
         request: Request<BatchDownloadBlobsRequest>,
     ) -> Result<Response<Self::BatchDownloadBlobsStream>, Status> {
+        self.downloaded_digests
+            .lock()
+            .unwrap()
+            .extend(request.get_ref().digests.iter().cloned());
         let mut upstream = self
             .client()
             .await
@@ -1132,5 +1309,726 @@ async fn linux_split_debuginfo_unpacked_and_packed_build_and_cache_remotely() {
     drop(env);
     drop(proxy);
     worker.shutdown().await;
+    coord.shutdown().await;
+}
+
+struct WorkerDtltoCasProxy {
+    proxy_url: String,
+    peer_supports_split_debuginfo: Arc<AtomicBool>,
+    submitted_dwo_file_names: Arc<Mutex<Vec<String>>>,
+    returned_dwo_digests: Arc<Mutex<HashSet<String>>>,
+    worker_downloaded_digests: Arc<Mutex<HashSet<String>>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for WorkerDtltoCasProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl WorkerDtltoCasProxy {
+    async fn start(upstream: Channel, leader_id: &str, peer_id: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let proxy_url = format!("http://{addr}");
+
+        let peer_supports_split_debuginfo = Arc::new(AtomicBool::new(false));
+        let submitted_dwo_file_names = Arc::new(Mutex::new(Vec::new()));
+        let returned_dwo_digests = Arc::new(Mutex::new(HashSet::new()));
+        let worker_downloaded_digests = Arc::new(Mutex::new(HashSet::new()));
+
+        let worker_svc = WorkerServiceServer::new(ProxyDtltoWorkerService {
+            upstream: upstream.clone(),
+            leader_id: leader_id.to_string(),
+            peer_id: peer_id.to_string(),
+            peer_supports_split_debuginfo: Arc::clone(&peer_supports_split_debuginfo),
+            submitted_dwo_file_names: Arc::clone(&submitted_dwo_file_names),
+            returned_dwo_digests: Arc::clone(&returned_dwo_digests),
+        })
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        let dtlto_svc = DtltoServiceServer::new(ProxyWorkerDtltoService {
+            upstream: upstream.clone(),
+        })
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        let cas_svc = CasServiceServer::new(ProxyWorkerCasService {
+            upstream,
+            downloaded_digests: Arc::clone(&worker_downloaded_digests),
+        })
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(worker_svc)
+                .add_service(dtlto_svc)
+                .add_service(cas_svc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        Self {
+            proxy_url,
+            peer_supports_split_debuginfo,
+            submitted_dwo_file_names,
+            returned_dwo_digests,
+            worker_downloaded_digests,
+            task,
+        }
+    }
+}
+
+struct ProxyDtltoWorkerService {
+    upstream: Channel,
+    leader_id: String,
+    peer_id: String,
+    peer_supports_split_debuginfo: Arc<AtomicBool>,
+    submitted_dwo_file_names: Arc<Mutex<Vec<String>>>,
+    returned_dwo_digests: Arc<Mutex<HashSet<String>>>,
+}
+
+#[tonic::async_trait]
+impl WorkerService for ProxyDtltoWorkerService {
+    type WorkerSessionStream = ReceiverStream<Result<CoordinatorToWorker, Status>>;
+
+    async fn worker_session(
+        &self,
+        request: Request<Streaming<WorkerToCoordinator>>,
+    ) -> Result<Response<Self::WorkerSessionStream>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut worker_in = request.into_inner();
+        let (to_coord_tx, to_coord_rx) = mpsc::channel::<WorkerToCoordinator>(64);
+
+        let leader_id = self.leader_id.clone();
+        let peer_id = self.peer_id.clone();
+        let peer_supports_split = Arc::clone(&self.peer_supports_split_debuginfo);
+        let submitted_dwo_file_names = Arc::clone(&self.submitted_dwo_file_names);
+
+        tokio::spawn(async move {
+            while let Ok(Some(mut msg)) = worker_in.message().await {
+                match msg.msg {
+                    Some(worker_to_coordinator::Msg::Register(ref mut reg)) => {
+                        if reg.worker_id == leader_id {
+                            reg.dtlto_clang_backends.clear();
+                        } else if reg.worker_id == peer_id {
+                            peer_supports_split
+                                .store(reg.supports_dtlto_split_debuginfo, Ordering::Release);
+                            reg.toolchains.clear();
+                        }
+                    }
+                    Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(ref submit)) => {
+                        let mut guard = submitted_dwo_file_names.lock().unwrap();
+                        for job in &submit.jobs {
+                            guard.push(job.dwo_file_name.clone());
+                        }
+                    }
+                    _ => {}
+                }
+                if to_coord_tx.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut worker_client = WorkerServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let mut out_req = Request::new(ReceiverStream::new(to_coord_rx));
+        if let Some(val) = auth {
+            out_req.metadata_mut().insert("authorization", val);
+        }
+        let mut coord_out = worker_client.worker_session(out_req).await?.into_inner();
+
+        let (to_worker_tx, to_worker_rx) = mpsc::channel::<Result<CoordinatorToWorker, Status>>(64);
+        let returned_dwo_digests = Arc::clone(&self.returned_dwo_digests);
+        tokio::spawn(async move {
+            loop {
+                match coord_out.message().await {
+                    Ok(Some(msg)) => {
+                        if let Some(coordinator_to_worker::Msg::ThinLtoJobResult(ref res)) = msg.msg
+                            && !res.dwo_digest.is_empty()
+                        {
+                            returned_dwo_digests
+                                .lock()
+                                .unwrap()
+                                .insert(res.dwo_digest.clone());
+                        }
+                        if to_worker_tx.send(Ok(msg)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(status) => {
+                        let _ = to_worker_tx.send(Err(status)).await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Response::new(ReceiverStream::new(to_worker_rx)))
+    }
+
+    async fn request_binary_delta_upload_url(
+        &self,
+        _request: Request<shardc::proto::RequestBinaryDeltaUploadUrlRequest>,
+    ) -> Result<Response<shardc::proto::RequestBinaryDeltaUploadUrlResponse>, Status> {
+        Err(Status::unimplemented(
+            "binary delta upload url not yet wired",
+        ))
+    }
+}
+
+struct ProxyWorkerDtltoService {
+    upstream: Channel,
+}
+
+#[tonic::async_trait]
+impl DtltoService for ProxyWorkerDtltoService {
+    async fn upload_transient_blobs(
+        &self,
+        request: Request<Streaming<DtltoTransientChunk>>,
+    ) -> Result<Response<DtltoTransientUploadResponse>, Status> {
+        let (metadata, _ext, mut inbound) = request.into_parts();
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            while let Ok(Some(chunk)) = inbound.message().await {
+                if tx.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut out = Request::new(ReceiverStream::new(rx));
+        copy_forwarded_headers(&metadata, out.metadata_mut());
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.upload_transient_blobs(out).await
+    }
+
+    async fn request_dtlto_output_upload_url(
+        &self,
+        request: Request<RequestDtltoOutputUploadUrlRequest>,
+    ) -> Result<Response<RequestDtltoOutputUploadUrlResponse>, Status> {
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client
+            .request_dtlto_output_upload_url(forward_request(request))
+            .await
+    }
+
+    async fn confirm_dtlto_output_upload(
+        &self,
+        request: Request<ConfirmDtltoOutputUploadRequest>,
+    ) -> Result<Response<ConfirmDtltoOutputUploadResponse>, Status> {
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client
+            .confirm_dtlto_output_upload(forward_request(request))
+            .await
+    }
+}
+
+struct ProxyWorkerCasService {
+    upstream: Channel,
+    downloaded_digests: Arc<Mutex<HashSet<String>>>,
+}
+
+impl ProxyWorkerCasService {
+    fn client(&self) -> CasServiceClient<Channel> {
+        CasServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+    }
+}
+
+#[tonic::async_trait]
+impl CasService for ProxyWorkerCasService {
+    async fn find_missing_blobs(
+        &self,
+        request: Request<FindMissingBlobsRequest>,
+    ) -> Result<Response<FindMissingBlobsResponse>, Status> {
+        self.client()
+            .find_missing_blobs(forward_request(request))
+            .await
+    }
+
+    async fn upload_blob(
+        &self,
+        request: Request<Streaming<BlobChunk>>,
+    ) -> Result<Response<UploadBlobResponse>, Status> {
+        let (metadata, _ext, mut stream) = request.into_parts();
+        let mut chunks = Vec::new();
+        while let Some(chunk) = stream.message().await? {
+            chunks.push(chunk);
+        }
+        let mut out = Request::new(tokio_stream::iter(chunks));
+        copy_forwarded_headers(&metadata, out.metadata_mut());
+        self.client().upload_blob(out).await
+    }
+
+    async fn batch_upload_blobs(
+        &self,
+        request: Request<Streaming<BlobChunk>>,
+    ) -> Result<Response<BatchUploadBlobsResponse>, Status> {
+        let (metadata, _ext, mut stream) = request.into_parts();
+        let mut chunks = Vec::new();
+        while let Some(chunk) = stream.message().await? {
+            chunks.push(chunk);
+        }
+        let mut out = Request::new(tokio_stream::iter(chunks));
+        copy_forwarded_headers(&metadata, out.metadata_mut());
+        self.client().batch_upload_blobs(out).await
+    }
+
+    type UploadBlobLiveStream = ReceiverStream<Result<UploadBlobLiveAck, Status>>;
+
+    async fn upload_blob_live(
+        &self,
+        request: Request<Streaming<BlobChunk>>,
+    ) -> Result<Response<Self::UploadBlobLiveStream>, Status> {
+        let (metadata, _ext, mut inbound) = request.into_parts();
+        let (up_tx, up_rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            while let Ok(Some(chunk)) = inbound.message().await {
+                if up_tx.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut out = Request::new(ReceiverStream::new(up_rx));
+        copy_forwarded_headers(&metadata, out.metadata_mut());
+        let mut down_stream = self.client().upload_blob_live(out).await?.into_inner();
+        let (down_tx, down_rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            loop {
+                match down_stream.message().await {
+                    Ok(Some(ack)) => {
+                        if down_tx.send(Ok(ack)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(status) => {
+                        let _ = down_tx.send(Err(status)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(down_rx)))
+    }
+
+    type DownloadBlobStream = ReceiverStream<Result<BlobChunk, Status>>;
+
+    async fn download_blob(
+        &self,
+        request: Request<DownloadBlobRequest>,
+    ) -> Result<Response<Self::DownloadBlobStream>, Status> {
+        self.downloaded_digests
+            .lock()
+            .unwrap()
+            .insert(request.get_ref().digest.clone());
+        let mut upstream = self
+            .client()
+            .download_blob(forward_request(request))
+            .await?
+            .into_inner();
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            loop {
+                match upstream.message().await {
+                    Ok(Some(chunk)) => {
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(status) => {
+                        let _ = tx.send(Err(status)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    type BatchDownloadBlobsStream = ReceiverStream<Result<BatchDownloadBlobEvent, Status>>;
+
+    async fn batch_download_blobs(
+        &self,
+        request: Request<BatchDownloadBlobsRequest>,
+    ) -> Result<Response<Self::BatchDownloadBlobsStream>, Status> {
+        self.downloaded_digests
+            .lock()
+            .unwrap()
+            .extend(request.get_ref().digests.iter().cloned());
+        let mut upstream = self
+            .client()
+            .batch_download_blobs(forward_request(request))
+            .await?
+            .into_inner();
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            loop {
+                match upstream.message().await {
+                    Ok(Some(ev)) => {
+                        if tx.send(Ok(ev)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(status) => {
+                        let _ = tx.send(Err(status)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn renew_session_lease(
+        &self,
+        request: Request<RenewSessionLeaseRequest>,
+    ) -> Result<Response<RenewSessionLeaseResponse>, Status> {
+        self.client()
+            .renew_session_lease(forward_request(request))
+            .await
+    }
+
+    async fn release_session_lease(
+        &self,
+        request: Request<ReleaseSessionLeaseRequest>,
+    ) -> Result<Response<ReleaseSessionLeaseResponse>, Status> {
+        self.client()
+            .release_session_lease(forward_request(request))
+            .await
+    }
+
+    async fn get_presigned_download_urls(
+        &self,
+        _request: Request<shardc::proto::GetPresignedDownloadUrlsRequest>,
+    ) -> Result<Response<shardc::proto::GetPresignedDownloadUrlsResponse>, Status> {
+        Err(Status::unimplemented("presigned S3 CAS RPC not implemented"))
+    }
+
+    async fn request_presigned_upload_urls(
+        &self,
+        _request: Request<shardc::proto::RequestPresignedUploadUrlsRequest>,
+    ) -> Result<Response<shardc::proto::RequestPresignedUploadUrlsResponse>, Status> {
+        Err(Status::unimplemented("presigned S3 CAS RPC not implemented"))
+    }
+
+    async fn confirm_presigned_uploads(
+        &self,
+        _request: Request<shardc::proto::ConfirmPresignedUploadsRequest>,
+    ) -> Result<Response<shardc::proto::ConfirmPresignedUploadsResponse>, Status> {
+        Err(Status::unimplemented("presigned S3 CAS RPC not implemented"))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linux_split_debuginfo_dtlto_zero_touch_leader_and_backtrace_e2e() {
+    let Some(pair) = discover_dtlto_host_pair() else {
+        return;
+    };
+    eprintln!(
+        "linux_split_debuginfo_dtlto_zero_touch_leader_and_backtrace_e2e: running with rustc {} (LLVM {})",
+        pair.toolchain.info.rustc_release, pair.llvm_major
+    );
+
+    let coord = TestCoordinator::start().await;
+    let worker_proxy = WorkerDtltoCasProxy::start(
+        coord.channel.clone(),
+        "w-split-dtlto-leader",
+        "w-split-dtlto-peer",
+    )
+    .await;
+
+    let w_leader = RealWorkerHandle::spawn_linux_ns(
+        &worker_proxy.proxy_url,
+        "w-split-dtlto-leader",
+        2,
+        pair.bwrap_bin.clone(),
+    );
+    let w_peer = RealWorkerHandle::spawn_linux_ns(
+        &worker_proxy.proxy_url,
+        "w-split-dtlto-peer",
+        2,
+        pair.bwrap_bin.clone(),
+    );
+
+    coord
+        .wait_for_dtlto_role_workers(
+            "w-split-dtlto-leader",
+            "w-split-dtlto-peer",
+            &worker_proxy.peer_supports_split_debuginfo,
+        )
+        .await;
+
+    let client_proxy = ClientGrpcProxy::start(coord.channel.clone()).await;
+    let env = ClientTestEnv::new(Some(pair.rustup_name));
+
+    let ws = TempDir::new().unwrap();
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"helper_lib\", \"app_bin\"]\n",
+    );
+    write_file(
+        &ws.path().join("helper_lib/Cargo.toml"),
+        "[package]\nname = \"helper_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws.path().join("helper_lib/src/lib.rs"),
+        "#[inline(always)]\npub fn boom() {\n    panic!(\"dtlto-split-dwarf-boom\");\n}\n",
+    );
+    write_file(
+        &ws.path().join("app_bin/Cargo.toml"),
+        "[package]\nname = \"app_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nhelper_lib = { path = \"../helper_lib\" }\n",
+    );
+    write_file(
+        &ws.path().join("app_bin/src/main.rs"),
+        "fn main() {\n    helper_lib::boom();\n}\n",
+    );
+    env.generate_lockfile(ws.path()).await;
+
+    let scratch = TempDir::new().unwrap();
+    let cfg_path = scratch.path().join("shardc.toml");
+    write_file(
+        &cfg_path,
+        &format!(
+            "[client]\ncoordinator_url = \"{}\"\nthin_target = true\n",
+            client_proxy.proxy_url
+        ),
+    );
+    let cfg_arg = cfg_path.to_str().unwrap();
+
+    let rustflags = "-C linker-plugin-lto -C debuginfo=2 -C split-debuginfo=unpacked";
+
+    // Build 1 (cold): remote DTLTO with zero-touch split-debuginfo=unpacked.
+    let trace1 = scratch.path().join("trace-dtlto-1.jsonl");
+    let out1 = env
+        .shardc_command(
+            ws.path(),
+            &[
+                "--config",
+                cfg_arg,
+                "--thin-target",
+                "--thinlto-leader",
+                "remote",
+                "cargo",
+                "build",
+            ],
+        )
+        .env("RUSTFLAGS", rustflags)
+        .env("SHARDC_TRACE_FILE", &trace1)
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out1, "DTLTO split-debuginfo=unpacked build 1 (cold)");
+
+    let bin_path = ws.path().join("target/shardc/debug/app_bin");
+    assert_is_elf64_executable_0755(&bin_path);
+
+    let recs1 = parse_trace_jsonl(&trace1);
+    let lib_rec1 = find_crate_trace(&recs1, "helper_lib");
+    let bin_rec1 = find_crate_trace(&recs1, "app_bin");
+    assert_eq!(lib_rec1.outcome, "remote_miss", "helper_lib trace: {lib_rec1:?}");
+    assert_eq!(bin_rec1.outcome, "remote_miss", "app_bin trace: {bin_rec1:?}");
+
+    // 1. Verify submitted dwo_file_name paths are under client's absolute deps/dwo/app_bin*/*.dwo.
+    let expected_deps_dir = ws.path().join("target/shardc/debug/deps");
+    let expected_deps_prefix = format!("{}/dwo/app_bin", expected_deps_dir.display());
+    let submitted_dwo_names = worker_proxy
+        .submitted_dwo_file_names
+        .lock()
+        .unwrap()
+        .clone();
+    assert!(
+        !submitted_dwo_names.is_empty(),
+        "expected non-empty ThinLtoBatchSubmit.jobs[].dwo_file_name"
+    );
+    for dwo_name in &submitted_dwo_names {
+        assert!(
+            dwo_name.ends_with(".dwo") && dwo_name.starts_with(&expected_deps_prefix),
+            "expected dwo_file_name under {expected_deps_prefix}*.dwo, got {dwo_name:?}"
+        );
+    }
+
+    // 2. Zero-touch link leader proof: returned_dwo_digests is non-empty and none were downloaded by workers.
+    let returned_dwo_digests = worker_proxy.returned_dwo_digests.lock().unwrap().clone();
+    assert!(
+        !returned_dwo_digests.is_empty(),
+        "expected non-empty ThinLtoJobResult.dwo_digest"
+    );
+    let worker_downloaded = worker_proxy
+        .worker_downloaded_digests
+        .lock()
+        .unwrap()
+        .clone();
+    for dwo_digest in &returned_dwo_digests {
+        assert!(
+            !worker_downloaded.contains(dwo_digest),
+            "zero-touch link leader violation: worker downloaded .dwo digest {dwo_digest}"
+        );
+    }
+
+    // 3. Local target/.../deps/dwo/app_bin*/ exists and contains .dwo files; snapshot (ino, mtime).
+    let dwo_root = expected_deps_dir.join("dwo");
+    assert!(
+        dwo_root.is_dir(),
+        "expected dwo root dir at {}",
+        dwo_root.display()
+    );
+    let mut dwo_snapshots: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    for entry in WalkDir::new(&dwo_root).into_iter().filter_map(|e| e.ok()) {
+        let p = entry.path();
+        if entry.file_type().is_file() && p.extension().and_then(|x| x.to_str()) == Some("dwo") {
+            assert!(
+                p.to_string_lossy().contains("/dwo/app_bin"),
+                "expected .dwo inside dwo/app_bin*/, got {}",
+                p.display()
+            );
+            let meta = fs::symlink_metadata(p).unwrap();
+            dwo_snapshots.push((p.to_path_buf(), meta.ino(), meta.modified().unwrap()));
+        }
+    }
+    assert!(
+        !dwo_snapshots.is_empty(),
+        "expected at least one materialized .dwo file under {}",
+        dwo_root.display()
+    );
+
+    // 4. Execute app_bin from /tmp with RUST_BACKTRACE=1 and verify inlined helper_lib::boom frame + source location.
+    let run_out = Command::new(&bin_path)
+        .current_dir("/tmp")
+        .env("RUST_BACKTRACE", "1")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !run_out.status.success(),
+        "expected app_bin panic exit, got {:?}",
+        run_out.status
+    );
+    let run_stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        run_stderr.contains("dtlto-split-dwarf-boom"),
+        "expected panic payload in stderr:\n{run_stderr}"
+    );
+    assert!(
+        run_stderr.contains("helper_lib::boom"),
+        "expected inlined frame `helper_lib::boom` in RUST_BACKTRACE=1 stderr:\n{run_stderr}"
+    );
+    assert!(
+        run_stderr.contains("lib.rs:3"),
+        "expected source filename/line `lib.rs:3` in RUST_BACKTRACE=1 stderr:\n{run_stderr}"
+    );
+
+    // 5. Shut down client daemon (flushing output_stat_cache_v1.json), wait for socket exit,
+    //    wipe client cas-* dirs (preserving output_stat_cache_v1.json and deps/dwo/),
+    //    bump app_bin/src/main.rs mtime without changing contents, and run Build 2 with
+    //    SHARDC_CLIENT_LOCAL_AC_ENABLED=0 -> remote AC hit + zero .dwo downloads + unchanged (ino, mtime).
+    send_sync_daemon_shutdown(&env.daemon_socket);
+    let daemon_exit_deadline = Instant::now() + Duration::from_secs(10);
+    while std::os::unix::net::UnixStream::connect(&env.daemon_socket).is_ok() {
+        assert!(
+            Instant::now() < daemon_exit_deadline,
+            "timed out waiting for client daemon socket {} to close",
+            env.daemon_socket.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let client_sub = env.client_data_dir.join("client");
+    assert!(
+        client_sub.join("output_stat_cache_v1.json").is_file(),
+        "expected output_stat_cache_v1.json under {}",
+        client_sub.display()
+    );
+    for entry in fs::read_dir(&client_sub).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with("cas-") && entry.file_type().unwrap().is_dir() {
+            fs::remove_dir_all(entry.path()).unwrap();
+        }
+    }
+    let _ = client_proxy.take_client_downloaded_digests();
+
+    let main_rs = ws.path().join("app_bin/src/main.rs");
+    let main_file = fs::OpenOptions::new().write(true).open(&main_rs).unwrap();
+    main_file
+        .set_modified(SystemTime::now() + Duration::from_secs(2))
+        .unwrap();
+    drop(main_file);
+
+    let trace2 = scratch.path().join("trace-dtlto-2.jsonl");
+    let out2 = env
+        .shardc_command(
+            ws.path(),
+            &[
+                "--config",
+                cfg_arg,
+                "--thin-target",
+                "--thinlto-leader",
+                "remote",
+                "cargo",
+                "build",
+            ],
+        )
+        .env("RUSTFLAGS", rustflags)
+        .env("SHARDC_CLIENT_LOCAL_AC_ENABLED", "0")
+        .env("SHARDC_TRACE_FILE", &trace2)
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out2, "DTLTO split-debuginfo=unpacked build 2 (remote AC + stat-cache skip)");
+
+    let recs2 = parse_trace_jsonl(&trace2);
+    let bin_rec2 = find_crate_trace(&recs2, "app_bin");
+    assert_eq!(bin_rec2.outcome, "remote_hit", "app_bin build 2 trace: {bin_rec2:?}");
+    assert!(
+        bin_rec2.from_action_cache,
+        "expected app_bin build 2 from_action_cache=true: {bin_rec2:?}"
+    );
+
+    let client_downloaded_2 = client_proxy.take_client_downloaded_digests();
+    for dwo_digest in &returned_dwo_digests {
+        assert!(
+            !client_downloaded_2.contains(dwo_digest),
+            "expected stat-cache skip on .dwo digest {dwo_digest}, but client downloaded it: {client_downloaded_2:?}"
+        );
+    }
+
+    for (path, orig_ino, orig_mtime) in &dwo_snapshots {
+        let meta = fs::symlink_metadata(path).unwrap();
+        assert_eq!(
+            meta.ino(),
+            *orig_ino,
+            "expected unchanged inode on stat-cache skipped {}",
+            path.display()
+        );
+        assert_eq!(
+            meta.modified().unwrap(),
+            *orig_mtime,
+            "expected unchanged mtime on stat-cache skipped {}",
+            path.display()
+        );
+    }
+
+    drop(env);
+    drop(client_proxy);
+    w_leader.shutdown().await;
+    w_peer.shutdown().await;
+    drop(worker_proxy);
     coord.shutdown().await;
 }
