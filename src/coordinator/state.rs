@@ -68,6 +68,31 @@ const MAX_BINARY_DELTA_BASE_ENTRIES: usize = 4_096;
 const MAX_PREWARMED_RLIB_ENTRIES: usize = 4_096;
 const MAX_DEFERRED_BINARY_DELTA_DELETES: usize = 4_096;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlannedRlibSplitDisposition {
+    AlreadyPresent,
+    PresignedPut,
+    GrpcUpload,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PlannedRlibSplitSliceEntry {
+    pub(crate) digest: String,
+    pub(crate) raw_size: u64,
+    pub(crate) disposition: PlannedRlibSplitDisposition,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingRlibSplitUploadTicket {
+    pub(crate) owner_token_id: Option<String>,
+    pub(crate) namespace: String,
+    pub(crate) cache_key: String,
+    pub(crate) manifest: crate::proto::RlibSplitManifestProto,
+    pub(crate) unique_slices: Vec<PlannedRlibSplitSliceEntry>,
+    pub(crate) unique_slice_bytes: u64,
+    pub(crate) expires_at: Instant,
+}
+
 #[derive(Debug, Clone)]
 struct RlibSplitPublishGrant {
     owner_token_id: Option<String>,
@@ -78,6 +103,7 @@ struct RlibSplitPublishGrant {
 #[derive(Debug, Default)]
 struct RlibSplitAuthState {
     publish_grants: HashMap<(String, String), RlibSplitPublishGrant>,
+    pending_upload_tickets: HashMap<String, PendingRlibSplitUploadTicket>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1685,6 +1711,7 @@ struct InFlightJob {
     require_microvm: bool,
     leader_token_id: Option<String>,
     dtlto_lease: DtltoLeaderOutputLease,
+    input_rlib_digests: HashSet<String>,
     sticky_link_key: Option<StickyLinkLeaderKey>,
     delta_base_digest: Option<String>,
     pending_binary_delta_grant: Option<PendingBinaryDeltaGrant>,
@@ -4545,6 +4572,7 @@ impl CoordinatorState {
                 require_microvm: access.require_microvm,
                 leader_token_id: owner_token_id.clone(),
                 dtlto_lease: DtltoLeaderOutputLease::default(),
+                input_rlib_digests: dtlto_input_rlib_digests.into_iter().collect(),
                 sticky_link_key,
                 delta_base_digest,
                 pending_binary_delta_grant: None,
@@ -4768,6 +4796,7 @@ impl CoordinatorState {
                 require_microvm: access.require_microvm,
                 leader_token_id: owner_token_id.clone(),
                 dtlto_lease: DtltoLeaderOutputLease::default(),
+                input_rlib_digests: HashSet::new(),
                 sticky_link_key: None,
                 delta_base_digest: None,
                 pending_binary_delta_grant: None,
@@ -4914,6 +4943,7 @@ impl CoordinatorState {
                     require_microvm: access.require_microvm,
                     leader_token_id: owner_token_id.clone(),
                     dtlto_lease: DtltoLeaderOutputLease::default(),
+                    input_rlib_digests: HashSet::new(),
                     sticky_link_key: None,
                     delta_base_digest: None,
                     pending_binary_delta_grant: None,
@@ -5076,6 +5106,7 @@ impl CoordinatorState {
                     require_microvm: access.require_microvm,
                     leader_token_id: owner_token_id.clone(),
                     dtlto_lease: DtltoLeaderOutputLease::default(),
+                    input_rlib_digests: HashSet::new(),
                     sticky_link_key: None,
                     delta_base_digest: None,
                     pending_binary_delta_grant: None,
@@ -5331,6 +5362,7 @@ impl CoordinatorState {
                 require_microvm: access.require_microvm,
                 leader_token_id: owner_token_id.clone(),
                 dtlto_lease: DtltoLeaderOutputLease::default(),
+                input_rlib_digests: extract_dtlto_input_rlib_digests(req).into_iter().collect(),
                 sticky_link_key,
                 delta_base_digest,
                 pending_binary_delta_grant: None,
@@ -11752,6 +11784,8 @@ impl CoordinatorState {
                 .lock()
                 .expect("rlib_split_auth mutex poisoned");
             auth.publish_grants.retain(|_, v| v.namespace != tenant_id);
+            auth.pending_upload_tickets
+                .retain(|_, v| v.namespace != tenant_id);
         }
 
         let mut cas_visibility_entries_removed = 0u64;
@@ -11984,6 +12018,173 @@ impl CoordinatorState {
             return None;
         }
         Some(grant.namespace.clone())
+    }
+
+    pub(crate) fn insert_pending_rlib_split_ticket(
+        &self,
+        ticket: PendingRlibSplitUploadTicket,
+    ) -> Result<String, String> {
+        let now = Instant::now();
+        let mut auth = self
+            .rlib_split_auth
+            .lock()
+            .expect("rlib_split_auth mutex poisoned");
+        if auth.pending_upload_tickets.len() >= RLIB_SPLIT_AUTH_PRUNE_THRESHOLD {
+            auth.pending_upload_tickets
+                .retain(|_, v| v.expires_at > now);
+        }
+        if auth.pending_upload_tickets.len() >= RLIB_SPLIT_AUTH_MAX_ENTRIES {
+            return Err("too many pending rlib split upload tickets".to_string());
+        }
+        let ticket_id = format!("rsplit-{}", Uuid::new_v4());
+        auth.pending_upload_tickets
+            .insert(ticket_id.clone(), ticket);
+        Ok(ticket_id)
+    }
+
+    pub(crate) fn peek_pending_rlib_split_ticket(
+        &self,
+        ticket_id: &str,
+        caller_worker_token_id: Option<&str>,
+    ) -> Option<PendingRlibSplitUploadTicket> {
+        let now = Instant::now();
+        let auth = self
+            .rlib_split_auth
+            .lock()
+            .expect("rlib_split_auth mutex poisoned");
+        let ticket = auth.pending_upload_tickets.get(ticket_id)?;
+        if now > ticket.expires_at {
+            return None;
+        }
+        if ticket.owner_token_id.as_deref() != caller_worker_token_id {
+            return None;
+        }
+        Some(ticket.clone())
+    }
+
+    pub(crate) fn take_pending_rlib_split_ticket(
+        &self,
+        ticket_id: &str,
+        caller_worker_token_id: Option<&str>,
+    ) -> Option<PendingRlibSplitUploadTicket> {
+        let now = Instant::now();
+        let mut auth = self
+            .rlib_split_auth
+            .lock()
+            .expect("rlib_split_auth mutex poisoned");
+        let (is_expired, owner_matches) = {
+            let ticket = auth.pending_upload_tickets.get(ticket_id)?;
+            (
+                now > ticket.expires_at,
+                ticket.owner_token_id.as_deref() == caller_worker_token_id,
+            )
+        };
+        if is_expired {
+            auth.pending_upload_tickets.remove(ticket_id);
+            return None;
+        }
+        if !owner_matches {
+            return None;
+        }
+        auth.pending_upload_tickets.remove(ticket_id)
+    }
+
+    pub(crate) fn authorize_active_link_rlib_lookup(
+        &self,
+        link_job_id: &str,
+        rlib_digest: &str,
+        caller_worker_token_id: Option<&str>,
+    ) -> Result<String, Status> {
+        if self.is_multi_tenant() && caller_worker_token_id.is_none() {
+            return Err(Status::permission_denied(
+                "missing worker token in multi-tenant mode",
+            ));
+        }
+        let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let job = inner
+            .in_flight_jobs
+            .get(link_job_id)
+            .ok_or_else(|| Status::not_found("unknown or finished link_job_id"))?;
+        if job.leader_token_id.as_deref() != caller_worker_token_id {
+            return Err(Status::permission_denied(
+                "link job belongs to another worker",
+            ));
+        }
+        if !job.input_rlib_digests.contains(rlib_digest) {
+            return Err(Status::permission_denied(
+                "rlib_digest is not an input to active link job",
+            ));
+        }
+        let normalized_ns = if job.namespace.is_empty() && !self.is_multi_tenant() {
+            LEGACY_NAMESPACE.to_string()
+        } else {
+            job.namespace.clone()
+        };
+        if normalized_ns.is_empty() || normalized_ns == PUBLIC_NAMESPACE {
+            return Err(Status::permission_denied(
+                "rlib split lookup requires a non-public namespace",
+            ));
+        }
+        Ok(normalized_ns)
+    }
+
+    /// Extends `job.dtlto_lease` for an active link leader without modifying `dtlto_jobs` /
+    /// `dtlto_hits`. Caller MUST invoke `add_worker_digest_auth_for_split` before calling this
+    /// (while holding no locks). If the link job vanished concurrently, drops `self.inner` BEFORE
+    /// rolling back `local_pins`, `s3_pins`, and `worker_cas_auth`.
+    pub(crate) fn attach_rlib_split_lookup_lease(
+        &self,
+        link_job_id: &str,
+        caller_worker_token_id: Option<&str>,
+        local_pins: Vec<PinGuard>,
+        s3_pins: Vec<String>,
+        authed_digests: Vec<String>,
+    ) -> bool {
+        {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            if let Some(job) = inner.in_flight_jobs.get_mut(link_job_id)
+                && job.leader_token_id.as_deref() == caller_worker_token_id
+            {
+                job.dtlto_lease.attach_batch_hits(
+                    0,
+                    0,
+                    0,
+                    local_pins,
+                    s3_pins,
+                    authed_digests,
+                );
+                return true;
+            }
+        }
+        self.rollback_dtlto_hit_pins(local_pins, s3_pins);
+        if let Some(tok) = caller_worker_token_id
+            && !authed_digests.is_empty()
+        {
+            self.remove_worker_digest_auth(tok, &authed_digests);
+        }
+        false
+    }
+
+    pub(crate) fn pin_evict_gate_read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.pin_evict_gate
+            .read()
+            .expect("pin_evict_gate poisoned")
+    }
+
+    pub(crate) fn add_worker_digest_auth_for_split(
+        &self,
+        worker_token_id: &str,
+        digests: &[String],
+    ) {
+        self.add_worker_digest_auth(worker_token_id, digests);
+    }
+
+    pub(crate) fn add_dtlto_s3_pins_for_split(&self, digests: &[String]) {
+        self.add_dtlto_s3_pins(digests);
+    }
+
+    pub(crate) fn remove_dtlto_s3_pins_for_split(&self, digests: &[String]) {
+        self.remove_dtlto_s3_pins(digests);
     }
 
     pub fn enqueue_s3_spill(&self, digest: String, raw_size_bytes: u64) {
@@ -34577,5 +34778,134 @@ mod tests {
             legacy_state.verify_rlib_split_publish_grant("job-leg", &rlib_d, Some("tok")),
             None
         );
+    }
+
+    #[test]
+    fn rlib_split_tickets_and_lease_rollback() {
+        use crate::proto::{RlibSplitManifestProto, RlibSplitMemberSpec, RlibSplitSliceSpec};
+
+        let (_dir, state, _, _) = build_binary_delta_test_state(true, None);
+        let slice_bytes = b"split-slice-bytes";
+        let (slice_digest, pin) = state
+            .cas
+            .put_bytes_and_pin(None, false, slice_bytes, Duration::ZERO)
+            .unwrap();
+        let s3_digest = blake3::hash(b"s3-split-slice").to_hex().to_string();
+
+        let make_ticket = |ns: &str, tok: Option<&str>| PendingRlibSplitUploadTicket {
+            owner_token_id: tok.map(str::to_string),
+            namespace: ns.to_string(),
+            cache_key: blake3::hash(ns.as_bytes()).to_hex().to_string(),
+            manifest: RlibSplitManifestProto {
+                members: vec![RlibSplitMemberSpec {
+                    member_idx: 0,
+                    orig_bitcode_size: 128 * 1024 * 1024,
+                    slices: vec![RlibSplitSliceSpec {
+                        file_name: "m0_p0.bc".to_string(),
+                        digest: slice_digest.clone(),
+                        raw_size: slice_bytes.len() as u64,
+                    }],
+                }],
+            },
+            unique_slices: vec![PlannedRlibSplitSliceEntry {
+                digest: slice_digest.clone(),
+                raw_size: slice_bytes.len() as u64,
+                disposition: PlannedRlibSplitDisposition::GrpcUpload,
+            }],
+            unique_slice_bytes: slice_bytes.len() as u64,
+            expires_at: Instant::now() + Duration::from_secs(300),
+        };
+
+        let tid_acme = state
+            .insert_pending_rlib_split_ticket(make_ticket("acme", Some("tok_a")))
+            .unwrap();
+        let tid_globex = state
+            .insert_pending_rlib_split_ticket(make_ticket("globex", Some("tok_g")))
+            .unwrap();
+
+        // Peek does not consume; mismatched owner cannot peek or take.
+        assert!(
+            state
+                .peek_pending_rlib_split_ticket(&tid_acme, Some("tok_a"))
+                .is_some()
+        );
+        assert!(
+            state
+                .peek_pending_rlib_split_ticket(&tid_acme, Some("tok_other"))
+                .is_none()
+        );
+        assert!(
+            state
+                .take_pending_rlib_split_ticket(&tid_acme, Some("tok_other"))
+                .is_none()
+        );
+        // Real owner's ticket is still intact after mismatched take attempt.
+        assert!(
+            state
+                .peek_pending_rlib_split_ticket(&tid_acme, Some("tok_a"))
+                .is_some()
+        );
+
+        // Matching take consumes once.
+        let consumed = state
+            .take_pending_rlib_split_ticket(&tid_acme, Some("tok_a"))
+            .unwrap();
+        assert_eq!(consumed.namespace, "acme");
+        assert!(
+            state
+                .take_pending_rlib_split_ticket(&tid_acme, Some("tok_a"))
+                .is_none()
+        );
+
+        // Re-insert acme ticket and verify purge_tenant_cache("acme") revokes it without touching "globex".
+        let tid_acme_2 = state
+            .insert_pending_rlib_split_ticket(make_ticket("acme", Some("tok_a")))
+            .unwrap();
+        let _ = state.purge_tenant_cache("acme").unwrap();
+        assert!(
+            state
+                .peek_pending_rlib_split_ticket(&tid_acme_2, Some("tok_a"))
+                .is_none()
+        );
+        assert!(
+            state
+                .peek_pending_rlib_split_ticket(&tid_globex, Some("tok_g"))
+                .is_some()
+        );
+
+        // Expired ticket is removed on take.
+        let mut expired = make_ticket("globex", Some("tok_g"));
+        expired.expires_at = Instant::now() - Duration::from_secs(1);
+        let tid_exp = state.insert_pending_rlib_split_ticket(expired).unwrap();
+        assert!(
+            state
+                .peek_pending_rlib_split_ticket(&tid_exp, Some("tok_g"))
+                .is_none()
+        );
+        assert!(
+            state
+                .take_pending_rlib_split_ticket(&tid_exp, Some("tok_g"))
+                .is_none()
+        );
+
+        // Lease rollback when link_job_id is missing/finished cleans up local pins, S3 pins, and worker_cas_auth.
+        let authed = vec![slice_digest.clone(), s3_digest.clone()];
+        state.add_worker_digest_auth_for_split("tok_leader", &authed);
+        state.add_dtlto_s3_pins_for_split(std::slice::from_ref(&s3_digest));
+        assert!(state.can_worker_download_digest("tok_leader", &slice_digest));
+        assert!(state.is_dtlto_s3_pinned(&s3_digest));
+        assert!(state.cas.is_pinned(&slice_digest));
+
+        let attached = state.attach_rlib_split_lookup_lease(
+            "nonexistent-link-job",
+            Some("tok_leader"),
+            vec![pin],
+            vec![s3_digest.clone()],
+            authed,
+        );
+        assert!(!attached);
+        assert!(!state.can_worker_download_digest("tok_leader", &slice_digest));
+        assert!(!state.is_dtlto_s3_pinned(&s3_digest));
+        assert!(!state.cas.is_pinned(&slice_digest));
     }
 }
