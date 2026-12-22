@@ -37,6 +37,7 @@ const VERIFY_HASH_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const IDENTICAL_CHECK_CHUNK_BYTES: usize = 512 * 1024;
 const IDENTICAL_COPY_HASH_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const PARALLEL_FILE_HASH_SUBTREE_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg_attr(not(unix), allow(dead_code))]
 const PARALLEL_FILE_HASH_CHUNK_BYTES: usize = 512 * 1024;
 
 fn merge_blake3_subtree_cvs_non_root(cvs: &[[u8; 32]]) -> [u8; 32] {
@@ -63,6 +64,7 @@ pub(crate) fn merge_blake3_subtree_cvs_root(cvs: &[[u8; 32]]) -> blake3::Hash {
 /// Computes the exact BLAKE3 hash of an immutable regular file of length `total_len`
 /// using parallel `pread` across `16 MiB` power-of-two subtrees (no `mmap`, fd-confined,
 /// L3-cache-friendly `512 KiB` read buffers).
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn hash_file_parallel_pread(
     file: &File,
     total_len: u64,
@@ -74,6 +76,7 @@ pub(crate) fn hash_file_parallel_pread(
 /// Computes the exact BLAKE3 hash of an immutable regular file of length `total_len`
 /// together with its `16 MiB` subtree chaining values (populated whenever
 /// `total_len > PARALLEL_FILE_HASH_SUBTREE_BYTES`, i.e., `subtree_count >= 2`).
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn hash_file_parallel_pread_with_subtrees(
     file: &File,
     total_len: u64,
@@ -1016,7 +1019,7 @@ struct DecodedStripePlan {
     base_offset: u64,
 }
 
-/// Decodes a `SHARDC_DELTA_V1` delta from `delta_source` against `base_path` into
+/// Decodes a `SHDCBD01`/`SHDCBD02`/`SHDCBD03` delta from `delta_source` against `base_path` into
 /// `output_target_path` in parallel, then verifies exact target size and BLAKE3 digest.
 pub fn decode_delta_to_file(
     base_path: &Path,
@@ -3525,6 +3528,68 @@ mod tests {
             .unwrap();
             assert_eq!(fs::read(&out_path).unwrap(), target_bytes);
         }
+
+        // 4. Non-power-of-two stripe_size (1.5 MiB) with CopyShifted (!can_inline_blake3 path).
+        {
+            let non_pow2_opts = DeltaEncodeOptions {
+                stripe_size: 3 * 512 * 1024, // 1.5 MiB
+                overlap_bytes: 256 * 1024,
+                window_log: DEFAULT_WINDOW_LOG,
+                compression_level: DEFAULT_COMPRESSION_LEVEL,
+                max_threads: 4,
+                max_delta_bytes: MAX_DELTA_PAYLOAD_BYTES,
+            };
+            let base_bytes = make_deterministic_bytes(4 * 1024 * 1024, 0x7171);
+            let base_digest = hash_bytes(&base_bytes);
+            let base_path = tmp.path().join("base_non_pow2_4m.bin");
+            fs::write(&base_path, &base_bytes).unwrap();
+
+            let insert_off = 100 * 1024;
+            let insert_bytes = make_deterministic_bytes(8 * 1024, 0x8282);
+            let mut target_bytes = Vec::with_capacity(base_bytes.len() + insert_bytes.len());
+            target_bytes.extend_from_slice(&base_bytes[..insert_off]);
+            target_bytes.extend_from_slice(&insert_bytes);
+            target_bytes.extend_from_slice(&base_bytes[insert_off..]);
+            let target_digest = hash_bytes(&target_bytes);
+
+            let target_path = tmp.path().join("target_non_pow2.bin");
+            let delta_path = tmp.path().join("delta_non_pow2.shdcbd");
+            let out_path = tmp.path().join("out_non_pow2.bin");
+            fs::write(&target_path, &target_bytes).unwrap();
+
+            let encoded = match encode_delta_to_file(
+                &base_path,
+                &base_digest,
+                &target_path,
+                &target_digest,
+                &non_pow2_opts,
+                &delta_path,
+            )
+            .unwrap()
+            {
+                DeltaEncodeOutcome::Encoded(e) => e,
+                DeltaEncodeOutcome::AbortedBudgetExceeded => panic!("unexpected abort"),
+            };
+            assert!(
+                encoded.delta_size < 64 * 1024,
+                "expected < 64 KiB V3 non-pow2 delta, got {}",
+                encoded.delta_size
+            );
+            let delta_bytes = fs::read(&delta_path).unwrap();
+            assert_eq!(&delta_bytes[..8], DELTA_MAGIC_V3);
+
+            decode_delta_to_file(
+                &base_path,
+                &base_digest,
+                &target_digest,
+                target_bytes.len() as u64,
+                DeltaSource::Bytes(&delta_bytes),
+                &dec_opts,
+                &out_path,
+            )
+            .unwrap();
+            assert_eq!(fs::read(&out_path).unwrap(), target_bytes);
+        }
     }
 
     #[test]
@@ -3622,6 +3687,23 @@ mod tests {
                 &target_digest,
                 target_size,
                 DeltaSource::Bytes(&delta_bytes[..truncated_len]),
+                &dec_opts,
+                &out_path,
+            ),
+            Err(DeltaError::InvalidHeader(_))
+        ));
+
+        // (d) Copy stripe (stripe 1: compressed_len == 0) with base_offset == u64::MAX (overflow check).
+        let mut overflow_copy_offset = delta_bytes.clone();
+        overflow_copy_offset[stripe1_off + 8..stripe1_off + 16]
+            .copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_delta_to_file(
+                &base_path,
+                &base_digest,
+                &target_digest,
+                target_size,
+                DeltaSource::Bytes(&overflow_copy_offset),
                 &dec_opts,
                 &out_path,
             ),

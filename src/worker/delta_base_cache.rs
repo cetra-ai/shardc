@@ -1227,10 +1227,7 @@ mod tests {
         }
 
         // 5. When CacheEntry is LRU-evicted, re-ingesting without recording starts with None.
-        // Currently ("ten_a", d2) is the newest entry (12 MiB) and ("ten_b", d1) is older (12 MiB),
-        // wait: total_bytes is 24 MiB? No, ingesting d2 evicted d1 for ten_a; let's ingest d3 (12 MiB)
-        // which evicts ("ten_b", d1), and then ingest d1 again for ten_a (evicting d2), then
-        // re-ingest d2 without recording -> must have subtree_cvs().is_none().
+        // Ingesting d3 (12 MiB) evicts d2 (12 MiB) under the 20 MiB cap; re-ingesting d2 without recording must clear subtree_cvs.
         let pin_a3 = cache
             .ingest_and_pin("ten_a", &d3, &src3, size_12m as u64)
             .unwrap()
