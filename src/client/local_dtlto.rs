@@ -1602,6 +1602,7 @@ fn parse_local_dist_file(
     let mut job_index_host_paths = Vec::with_capacity(dist.jobs.len());
     let mut unique_inputs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut seen_inputs: HashSet<(PathBuf, PathBuf)> = HashSet::new();
+    let mut seen_indexes: HashSet<(PathBuf, PathBuf)> = HashSet::new();
 
     for (idx, job) in dist.jobs.iter().enumerate() {
         let (primary, idx_path, out_path) = parse_single_dtlto_job_args(&job.args)?;
@@ -1683,6 +1684,7 @@ fn parse_local_dist_file(
         };
         job_index_host_paths.push(idx_bwrap_path);
         let idx_key = (idx_root.clone(), idx_rel.clone());
+        seen_indexes.insert(idx_key.clone());
         if seen_inputs.insert(idx_key.clone()) {
             unique_inputs.push(idx_key);
         }
@@ -1721,12 +1723,25 @@ fn parse_local_dist_file(
         });
     }
 
-    let mut hashed_cache: HashMap<(PathBuf, PathBuf), (String, u64)> =
+    let mut hashed_cache: HashMap<(PathBuf, PathBuf), (String, u64, String)> =
         HashMap::with_capacity(unique_inputs.len());
+    let resolve_hash_and_canon =
+        |root_dir: &Path, rel_path: &Path| -> Result<(String, u64, String), String> {
+            let (digest, size_bytes) =
+                resolve_or_hash_confined_input(root_dir, rel_path, stage_dir, staged_bc_digests)?;
+            let canonical_index_digest =
+                if seen_indexes.contains(&(root_dir.to_path_buf(), rel_path.to_path_buf())) {
+                    crate::worker::executor::compute_confined_canonical_thinlto_index_digest(
+                        root_dir, rel_path,
+                    )
+                } else {
+                    String::new()
+                };
+            Ok((digest, size_bytes, canonical_index_digest))
+        };
     if unique_inputs.len() <= 1 {
         for (root_dir, rel_path) in &unique_inputs {
-            let resolved =
-                resolve_or_hash_confined_input(root_dir, rel_path, stage_dir, staged_bc_digests)?;
+            let resolved = resolve_hash_and_canon(root_dir, rel_path)?;
             hashed_cache.insert((root_dir.clone(), rel_path.clone()), resolved);
         }
     } else {
@@ -1737,7 +1752,7 @@ fn parse_local_dist_file(
             .min(unique_inputs.len());
         let next_idx = AtomicUsize::new(0);
         let abort = AtomicBool::new(false);
-        let slots: Vec<ParallelSlot<(String, u64)>> =
+        let slots: Vec<ParallelSlot<(String, u64, String)>> =
             (0..unique_inputs.len()).map(|_| Mutex::new(None)).collect();
 
         std::thread::scope(|s| {
@@ -1752,12 +1767,7 @@ fn parse_local_dist_file(
                             break;
                         }
                         let (root_dir, rel_path) = &unique_inputs[idx];
-                        let res = resolve_or_hash_confined_input(
-                            root_dir,
-                            rel_path,
-                            stage_dir,
-                            staged_bc_digests,
-                        );
+                        let res = resolve_hash_and_canon(root_dir, rel_path);
                         if res.is_err() {
                             abort.store(true, Ordering::Release);
                         }
@@ -1782,7 +1792,7 @@ fn parse_local_dist_file(
     let mut digest_to_host_file: HashMap<String, LocalConfinedFile> =
         HashMap::with_capacity(unique_inputs.len());
     for (root_dir, rel_path) in &unique_inputs {
-        let (digest, size_bytes) = &hashed_cache[&(root_dir.clone(), rel_path.clone())];
+        let (digest, size_bytes, _) = &hashed_cache[&(root_dir.clone(), rel_path.clone())];
         if !digest_to_host_file.contains_key(digest) {
             if digest_to_host_file.len() >= MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH {
                 return Err(format!(
@@ -1802,16 +1812,16 @@ fn parse_local_dist_file(
 
     let mut job_specs = Vec::with_capacity(parsed_jobs.len());
     for (idx, job) in parsed_jobs.into_iter().enumerate() {
-        let (primary_bc_digest, primary_bc_raw_size) =
+        let (primary_bc_digest, primary_bc_raw_size, _) =
             hashed_cache[&(stage_dir.to_path_buf(), job.primary_rel)].clone();
-        let (index_bc_digest, _index_bc_raw_size) =
+        let (index_bc_digest, _index_bc_raw_size, canonical_index_digest) =
             hashed_cache[&(job.idx_root, job.idx_rel)].clone();
         let index_bc_name = format!("{index_bc_digest}.thinlto.bc");
 
         let mut imports = Vec::with_capacity(job.imp_rels.len());
         let mut heaviest_import: Option<(u64, String)> = None;
         for (imp_rel, imp_name) in job.imp_rels {
-            let (imp_digest, imp_size) =
+            let (imp_digest, imp_size, _) =
                 hashed_cache[&(stage_dir.to_path_buf(), imp_rel)].clone();
             let replace_heaviest = match &heaviest_import {
                 None => true,
@@ -1839,7 +1849,7 @@ fn parse_local_dist_file(
             primary_bc_raw_size,
             cluster_affinity_digest,
             dwo_file_name: String::new(),
-            canonical_index_digest: String::new(),
+            canonical_index_digest,
         });
     }
 
@@ -5217,6 +5227,198 @@ mod tests {
             fs::read_dir(&err_spill_dir).unwrap().count(),
             0,
             "spill files created by successful siblings must be cleaned up on error"
+        );
+    }
+
+    #[test]
+    fn parse_local_dist_file_populates_canonical_index_digest_cross_leader_parity() {
+        struct MiniBitWriter {
+            bytes: Vec<u8>,
+            cur_byte: u8,
+            cur_bits: u32,
+        }
+        impl MiniBitWriter {
+            fn new() -> Self {
+                Self {
+                    bytes: b"BC\xc0\xde".to_vec(),
+                    cur_byte: 0,
+                    cur_bits: 0,
+                }
+            }
+            fn write_bits(&mut self, val: u64, n: u32) {
+                for i in 0..n {
+                    let bit = ((val >> i) & 1) as u8;
+                    self.cur_byte |= bit << self.cur_bits;
+                    self.cur_bits += 1;
+                    if self.cur_bits == 8 {
+                        self.bytes.push(self.cur_byte);
+                        self.cur_byte = 0;
+                        self.cur_bits = 0;
+                    }
+                }
+            }
+            fn write_vbr(&mut self, mut val: u64, width: u32) {
+                let cont = 1u64 << (width - 1);
+                let mask = cont - 1;
+                loop {
+                    let chunk = val & mask;
+                    val >>= width - 1;
+                    if val == 0 {
+                        self.write_bits(chunk, width);
+                        break;
+                    }
+                    self.write_bits(chunk | cont, width);
+                }
+            }
+            fn align32(&mut self) {
+                let bit_pos = self.bytes.len() * 8 + self.cur_bits as usize;
+                let rem = bit_pos % 32;
+                if rem != 0 {
+                    self.write_bits(0, (32 - rem) as u32);
+                }
+            }
+            fn enter_subblock(&mut self, cur_w: u32, id: u64, child_w: u32) -> usize {
+                self.write_bits(1, cur_w);
+                self.write_vbr(id, 8);
+                self.write_vbr(u64::from(child_w), 4);
+                self.align32();
+                let pos = self.bytes.len();
+                self.write_bits(0, 32);
+                pos
+            }
+            fn end_block(&mut self, cur_w: u32, word_pos: usize) {
+                self.write_bits(0, cur_w);
+                self.align32();
+                let words = ((self.bytes.len() - (word_pos + 4)) / 4) as u32;
+                self.bytes[word_pos..word_pos + 4].copy_from_slice(&words.to_le_bytes());
+            }
+            fn write_unabbrev(&mut self, cur_w: u32, code: u64, ops: &[u64]) {
+                self.write_bits(3, cur_w);
+                self.write_vbr(code, 6);
+                self.write_vbr(ops.len() as u64, 6);
+                for &op in ops {
+                    self.write_vbr(op, 6);
+                }
+            }
+        }
+        let make_index = |swap_value_ids: bool| -> Vec<u8> {
+            let (vid_a, vid_b) = if swap_value_ids { (2u64, 1u64) } else { (1u64, 2u64) };
+            let guid_a = 0x1111_2222_3333_4444u64;
+            let guid_b = 0xaaaa_bbbb_cccc_ddddu64;
+            let mut w = MiniBitWriter::new();
+            let mb = w.enter_subblock(2, 8, 4);
+            w.write_unabbrev(4, 1, &[2]);
+            let mst = w.enter_subblock(4, 19, 4);
+            w.write_unabbrev(4, 1, &[0, b'a' as u64, b'.' as u64, b'b' as u64, b'c' as u64]);
+            w.write_unabbrev(4, 2, &[1, 2, 3, 4, 5]);
+            w.end_block(4, mst);
+            let gs = w.enter_subblock(4, 20, 5);
+            w.write_unabbrev(5, 10, &[13]);
+            w.write_unabbrev(5, 20, &[0]);
+            w.write_unabbrev(5, 24, &[12]);
+            w.write_unabbrev(5, 16, &[vid_a, guid_a >> 32, guid_a & 0xffff_ffff]);
+            w.write_unabbrev(5, 16, &[vid_b, guid_b >> 32, guid_b & 0xffff_ffff]);
+            w.write_unabbrev(5, 4, &[vid_a, 0, 0x42, 15, 0x10, 0, 1, 0, 0, vid_b, vid_b]);
+            w.end_block(5, gs);
+            w.end_block(4, mb);
+            w.align32();
+            w.bytes
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let host_cwd = tmp.path().join("workspace");
+        let emit_dir = host_cwd.join("target/release/deps");
+        let stage_dir = tmp.path().join("stage_dtlto");
+        fs::create_dir_all(&emit_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        let primary_bytes = b"BC\xc0\xdeprimary-local";
+        let primary_digest = blake3::hash(primary_bytes).to_hex().to_string();
+        fs::write(stage_dir.join(format!("{primary_digest}.bc")), primary_bytes).unwrap();
+        let mut staged_bc_digests = HashMap::new();
+        staged_bc_digests.insert(
+            format!("{primary_digest}.bc"),
+            (primary_digest.clone(), primary_bytes.len() as u64),
+        );
+
+        let idx_orig = make_index(false);
+        let idx_perm = make_index(true);
+        let idx_dummy = b"BC\xc0\xdedummy-index";
+        assert_ne!(idx_orig, idx_perm);
+        fs::write(emit_dir.join("j0.thinlto.bc"), &idx_orig).unwrap();
+        fs::write(emit_dir.join("j1.thinlto.bc"), &idx_perm).unwrap();
+        fs::write(emit_dir.join("j2.thinlto.bc"), idx_dummy).unwrap();
+
+        let dist_rel = "target/release/deps/app.dist-file.json";
+        let dist_json = serde_json::json!({
+            "common": {
+                "args": ["/__shardc__/dtlto-clang", "-c", "--target=x86_64-unknown-linux-gnu", "-O2"],
+                "inputs": []
+            },
+            "jobs": [
+                {
+                    "args": [format!("/__shardc__/dtlto/{primary_digest}.bc"), "-fthinlto-index=target/release/deps/j0.thinlto.bc", "-o", "target/release/deps/j0.o"],
+                    "inputs": [format!("/__shardc__/dtlto/{primary_digest}.bc"), "target/release/deps/j0.thinlto.bc"],
+                    "outputs": ["target/release/deps/j0.o"]
+                },
+                {
+                    "args": [format!("/__shardc__/dtlto/{primary_digest}.bc"), "-fthinlto-index=target/release/deps/j1.thinlto.bc", "-o", "target/release/deps/j1.o"],
+                    "inputs": [format!("/__shardc__/dtlto/{primary_digest}.bc"), "target/release/deps/j1.thinlto.bc"],
+                    "outputs": ["target/release/deps/j1.o"]
+                },
+                {
+                    "args": [format!("/__shardc__/dtlto/{primary_digest}.bc"), "-fthinlto-index=target/release/deps/j2.thinlto.bc", "-o", "target/release/deps/j2.o"],
+                    "inputs": [format!("/__shardc__/dtlto/{primary_digest}.bc"), "target/release/deps/j2.thinlto.bc"],
+                    "outputs": ["target/release/deps/j2.o"]
+                }
+            ]
+        });
+        fs::write(host_cwd.join(dist_rel), serde_json::to_vec(&dist_json).unwrap()).unwrap();
+
+        let parsed = parse_local_dist_file(
+            dist_rel,
+            &host_cwd,
+            &stage_dir,
+            "x86_64-unknown-linux-gnu",
+            22,
+            &staged_bc_digests,
+            &Mutex::new(None),
+            &Mutex::new(HashSet::new()),
+        )
+        .expect("parse_local_dist_file must succeed");
+
+        let j0 = &parsed.submit.jobs[0];
+        let j1 = &parsed.submit.jobs[1];
+        let j2 = &parsed.submit.jobs[2];
+        assert_ne!(j0.index_bc_digest, j1.index_bc_digest);
+        assert!(!j0.canonical_index_digest.is_empty());
+        assert_eq!(j0.canonical_index_digest, j1.canonical_index_digest);
+        // Cross-leader parity: matches remote worker helper on the same confined index file.
+        assert_eq!(
+            j0.canonical_index_digest,
+            crate::worker::executor::compute_confined_canonical_thinlto_index_digest(
+                &parsed.emit_dir_canon,
+                Path::new("j0.thinlto.bc"),
+            )
+        );
+        assert!(j2.canonical_index_digest.is_empty(), "dummy index must fail open to empty");
+
+        let args = vec!["--target=x86_64-unknown-linux-gnu".to_string(), "-O2".to_string()];
+        let k0 = compute_dtlto_object_cache_key("", 22, "x86_64-unknown-linux-gnu", &args, j0);
+        let k1 = compute_dtlto_object_cache_key("", 22, "x86_64-unknown-linux-gnu", &args, j1);
+        assert_eq!(k0, k1, "ValueID-permuted index must yield identical DTLTO cache key");
+
+        // build_filtered_dtlto_submit preserves canonical_index_digest without requiring it in input_sizes.
+        let filtered = build_filtered_dtlto_submit(&parsed.submit, &[1]);
+        assert_eq!(filtered.jobs.len(), 1);
+        assert_eq!(filtered.jobs[0].job_index, 0);
+        assert_eq!(filtered.jobs[0].canonical_index_digest, j1.canonical_index_digest);
+        assert!(
+            !filtered
+                .input_sizes
+                .iter()
+                .any(|entry| entry.digest == j1.canonical_index_digest),
+            "canonical_index_digest must not be added to filtered input_sizes"
         );
     }
 }
