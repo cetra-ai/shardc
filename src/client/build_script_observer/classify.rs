@@ -2043,6 +2043,7 @@ mod tests {
             daemon_socket_parent_dir: Some(root.join("runtime")),
             outer_path_entries: Vec::new(),
             allow_tier2: true,
+            private_jobserver_tokens: None,
         }
     }
 

@@ -1,6 +1,6 @@
 #![cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
-use std::ffi::{CString, OsStr};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, DirBuilder, File};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -63,9 +63,16 @@ pub(crate) fn run_observed(
 
     let tmp_guard = TempDirGuard::create(&config.private_tmp_parent)?;
     let private_tmp_dir = tmp_guard.path.clone();
+    let jobserver =
+        setup_private_jobserver(&private_tmp_dir, &cmd.env, config.private_jobserver_tokens)?;
 
     let bpf_insns = build_observer_bpf_insns().context("build observer cBPF program")?;
-    let exec_data = PreparedExecData::from_command(cmd, &private_tmp_dir)?;
+    let exec_data = PreparedExecData::from_command(
+        cmd,
+        &private_tmp_dir,
+        jobserver.as_ref().map(|(_, repl)| repl),
+    )?;
+    let inherit_jobserver_fds = jobserver.as_ref().and_then(|(_, repl)| repl.pipe_fds);
 
     // SAFETY: PR_SET_CHILD_SUBREAPER takes integer arguments only.
     let subreaper_rc = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
@@ -106,6 +113,7 @@ pub(crate) fn run_observed(
                     stderr_w_raw,
                     wake_pipe_r_raw,
                     wake_pipe_w,
+                    inherit_jobserver_fds,
                 );
             })
             .context("spawn seccomp spawner thread")?,
@@ -394,6 +402,7 @@ pub(crate) fn run_observed(
     drop(stdout_w);
     drop(stderr_w);
     drop(wake_pipe_r);
+    drop(jobserver);
 
     if let Some(pid) = child_pid
         && !direct_child_exited
@@ -737,6 +746,209 @@ fn make_dirs_writable_recursive(dir: &Path) {
     }
 }
 
+const PRIVATE_JOBSERVER_FIFO_NAME: &str = ".shardc-jobserver-fifo";
+const MAX_PRIVATE_JOBSERVER_TOKENS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JobserverReplacement {
+    fifo_path: Option<PathBuf>,
+    pipe_fds: Option<(RawFd, RawFd)>,
+}
+
+struct PrivateJobserverGuard {
+    /// Anchor O_RDWR | O_NONBLOCK | O_CLOEXEC fd keeping the private FIFO open
+    /// for the lifetime of the observed child (prevents ENXIO/EOF races).
+    _fifo_anchor: Option<OwnedFd>,
+    /// Parent-held O_CLOEXEC pipe ends (cleared of FD_CLOEXEC in forked child
+    /// right before execve) for `--jobserver-auth=<r>,<w>` / `--jobserver-fds=<r>,<w>`.
+    _pipe_ends: Option<(OwnedFd, OwnedFd)>,
+}
+
+fn is_valid_jobserver_fd_pair(s: &str) -> bool {
+    let Some((r, w)) = s.split_once(',') else {
+        return false;
+    };
+    !r.is_empty()
+        && !w.is_empty()
+        && r.bytes().all(|b| b.is_ascii_digit())
+        && w.bytes().all(|b| b.is_ascii_digit())
+        && r.parse::<u32>().is_ok()
+        && w.parse::<u32>().is_ok()
+}
+
+fn detect_makeflags_jobserver_modes(env: &[(OsString, OsString)]) -> (bool, bool) {
+    let mut needs_fifo = false;
+    let mut needs_pipe = false;
+    for (k, v) in env {
+        let Some(k_str) = k.to_str() else {
+            continue;
+        };
+        if k_str != "CARGO_MAKEFLAGS" && k_str != "MAKEFLAGS" {
+            continue;
+        }
+        let Some(v_str) = v.to_str() else {
+            continue;
+        };
+        for tok in v_str.split_ascii_whitespace() {
+            if tok.starts_with("--jobserver-auth=fifo:") {
+                needs_fifo = true;
+            } else if let Some(pair) = tok
+                .strip_prefix("--jobserver-auth=")
+                .or_else(|| tok.strip_prefix("--jobserver-fds="))
+                && is_valid_jobserver_fd_pair(pair)
+            {
+                needs_pipe = true;
+            }
+        }
+    }
+    (needs_fifo, needs_pipe)
+}
+
+fn rewrite_makeflags_value(val: &str, repl: &JobserverReplacement) -> Option<String> {
+    let mut changed = false;
+    let mut rewritten = Vec::new();
+    for tok in val.split_ascii_whitespace() {
+        if tok.starts_with("--jobserver-auth=fifo:")
+            && let Some(ref p) = repl.fifo_path
+        {
+            rewritten.push(format!("--jobserver-auth=fifo:{}", p.display()));
+            changed = true;
+        } else if let Some(pair) = tok.strip_prefix("--jobserver-auth=")
+            && is_valid_jobserver_fd_pair(pair)
+            && let Some((pr, pw)) = repl.pipe_fds
+        {
+            rewritten.push(format!("--jobserver-auth={pr},{pw}"));
+            changed = true;
+        } else if let Some(pair) = tok.strip_prefix("--jobserver-fds=")
+            && is_valid_jobserver_fd_pair(pair)
+            && let Some((pr, pw)) = repl.pipe_fds
+        {
+            rewritten.push(format!("--jobserver-fds={pr},{pw}"));
+            changed = true;
+        } else {
+            rewritten.push(tok.to_string());
+        }
+    }
+    if changed {
+        Some(rewritten.join(" "))
+    } else {
+        None
+    }
+}
+
+fn write_all_fd_retry(fd: RawFd, data: &[u8]) -> io::Result<()> {
+    let mut written = 0usize;
+    while written < data.len() {
+        // SAFETY: `fd` is a valid open descriptor and `data[written..]` is valid.
+        let n = unsafe {
+            libc::write(
+                fd,
+                data[written..].as_ptr().cast::<libc::c_void>(),
+                data.len() - written,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "write() to private jobserver returned 0",
+            ));
+        }
+        written += n as usize;
+    }
+    Ok(())
+}
+
+fn setup_private_jobserver(
+    private_tmp_dir: &Path,
+    env: &[(OsString, OsString)],
+    tokens_opt: Option<usize>,
+) -> anyhow::Result<Option<(PrivateJobserverGuard, JobserverReplacement)>> {
+    let Some(raw_tokens) = tokens_opt.filter(|&n| n >= 1) else {
+        return Ok(None);
+    };
+    let tokens = raw_tokens.clamp(1, MAX_PRIVATE_JOBSERVER_TOKENS);
+    let token_count = tokens - 1;
+    let (needs_fifo, needs_pipe) = detect_makeflags_jobserver_modes(env);
+    if !needs_fifo && !needs_pipe {
+        return Ok(None);
+    }
+
+    let mut guard = PrivateJobserverGuard {
+        _fifo_anchor: None,
+        _pipe_ends: None,
+    };
+    let mut repl = JobserverReplacement {
+        fifo_path: None,
+        pipe_fds: None,
+    };
+
+    if needs_fifo {
+        let fifo_path = private_tmp_dir.join(PRIVATE_JOBSERVER_FIFO_NAME);
+        if fifo_path
+            .to_str()
+            .is_some_and(|s| !s.bytes().any(|b| b.is_ascii_whitespace()))
+        {
+            let c_fifo = CString::new(fifo_path.as_os_str().as_bytes())
+                .context("private jobserver fifo path contains NUL")?;
+            // SAFETY: `c_fifo` is a valid NUL-terminated path inside `private_tmp_dir`.
+            let mk_rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            if mk_rc != 0 {
+                return Err(io::Error::last_os_error())
+                    .with_context(|| format!("mkfifo {} failed", fifo_path.display()));
+            }
+            // SAFETY: Open anchor fd with O_RDWR | O_NONBLOCK | O_CLOEXEC to keep FIFO alive.
+            let anchor_raw = unsafe {
+                libc::open(
+                    c_fifo.as_ptr(),
+                    libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if anchor_raw < 0 {
+                return Err(io::Error::last_os_error()).with_context(|| {
+                    format!("open private jobserver fifo {} failed", fifo_path.display())
+                });
+            }
+            // SAFETY: `anchor_raw` is a newly opened descriptor owned by `PrivateJobserverGuard`.
+            let anchor_fd = unsafe { OwnedFd::from_raw_fd(anchor_raw) };
+            if token_count > 0 {
+                let buf = vec![b'+'; token_count];
+                write_all_fd_retry(anchor_fd.as_raw_fd(), &buf)
+                    .context("write tokens to private jobserver fifo")?;
+            }
+            guard._fifo_anchor = Some(anchor_fd);
+            repl.fifo_path = Some(fifo_path);
+        }
+    }
+
+    if needs_pipe {
+        let (read_opt, write_opt) = create_cloexec_pipe(false, false)?;
+        let read_fd = ensure_fd_ge_3(read_opt.expect("jobserver pipe read"))
+            .context("F_DUPFD_CLOEXEC on jobserver pipe read end")?;
+        let write_fd = ensure_fd_ge_3(write_opt.expect("jobserver pipe write"))
+            .context("F_DUPFD_CLOEXEC on jobserver pipe write end")?;
+        if token_count > 0 {
+            let buf = vec![b'+'; token_count];
+            write_all_fd_retry(write_fd.as_raw_fd(), &buf)
+                .context("write tokens to private jobserver pipe")?;
+        }
+        repl.pipe_fds = Some((read_fd.as_raw_fd(), write_fd.as_raw_fd()));
+        guard._pipe_ends = Some((read_fd, write_fd));
+    }
+
+    if repl.fifo_path.is_none() && repl.pipe_fds.is_none() {
+        return Ok(None);
+    }
+
+    Ok(Some((guard, repl)))
+}
+
 struct PreparedExecData {
     program: CString,
     argv: Vec<CString>,
@@ -745,7 +957,11 @@ struct PreparedExecData {
 }
 
 impl PreparedExecData {
-    fn from_command(cmd: &ObservedCommand, private_tmp_dir: &Path) -> anyhow::Result<Self> {
+    fn from_command(
+        cmd: &ObservedCommand,
+        private_tmp_dir: &Path,
+        jobserver_repl: Option<&JobserverReplacement>,
+    ) -> anyhow::Result<Self> {
         let program = CString::new(cmd.program.as_os_str().as_bytes())
             .context("command program contains interior NUL")?;
 
@@ -762,10 +978,23 @@ impl PreparedExecData {
             if k == OsStr::new("TMPDIR") || k == OsStr::new(ENV_IN_BUILD_SCRIPT_OBSERVER) {
                 continue;
             }
-            let mut bytes = Vec::with_capacity(k.len() + 1 + v.len());
+            let rewritten_val = if (k == OsStr::new("CARGO_MAKEFLAGS")
+                || k == OsStr::new("MAKEFLAGS"))
+                && let Some(repl) = jobserver_repl
+                && let Some(v_str) = v.to_str()
+            {
+                rewrite_makeflags_value(v_str, repl)
+            } else {
+                None
+            };
+            let val_bytes = rewritten_val
+                .as_deref()
+                .map(str::as_bytes)
+                .unwrap_or_else(|| v.as_bytes());
+            let mut bytes = Vec::with_capacity(k.len() + 1 + val_bytes.len());
             bytes.extend_from_slice(k.as_bytes());
             bytes.push(b'=');
-            bytes.extend_from_slice(v.as_bytes());
+            bytes.extend_from_slice(val_bytes);
             envp.push(CString::new(bytes).context("env entry contains interior NUL")?);
         }
 
@@ -883,6 +1112,7 @@ fn spawner_thread_exec(
     stderr_w: RawFd,
     wake_pipe_r: RawFd,
     wake_pipe_w: OwnedFd,
+    inherit_jobserver_fds: Option<(RawFd, RawFd)>,
 ) {
     let mut guard = SpawnerDropGuard {
         bootstrap: std::sync::Arc::clone(&bootstrap),
@@ -948,6 +1178,12 @@ fn spawner_thread_exec(
 
             if libc::chdir(exec_data.cwd.as_ptr()) != 0 {
                 libc::_exit(127);
+            }
+
+            if let Some((jr, jw)) = inherit_jobserver_fds {
+                if libc::fcntl(jr, libc::F_SETFD, 0) < 0 || libc::fcntl(jw, libc::F_SETFD, 0) < 0 {
+                    libc::_exit(127);
+                }
             }
 
             libc::execve(
@@ -2745,6 +2981,7 @@ mod tests {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: true,
+            private_jobserver_tokens: None,
         }
     }
 
@@ -2810,5 +3047,46 @@ mod tests {
         assert!(!run.private_tmp_dir.exists());
         assert_eq!(run.stdout.len(), 70 * 4097);
         assert_eq!(run.stderr.len(), 70 * 4097);
+    }
+
+    #[test]
+    fn rewrite_makeflags_value_handles_fifo_pipe_and_passthrough() {
+        let fifo_path = PathBuf::from("/tmp/private-run/.shardc-jobserver-fifo");
+        let repl = JobserverReplacement {
+            fifo_path: Some(fifo_path.clone()),
+            pipe_fds: Some((11, 12)),
+        };
+
+        assert_eq!(
+            rewrite_makeflags_value("-j --jobserver-auth=fifo:/tmp/ext -s", &repl),
+            Some(format!("-j --jobserver-auth=fifo:{} -s", fifo_path.display()))
+        );
+        assert_eq!(
+            rewrite_makeflags_value(
+                "-j --jobserver-fds=7,8 --jobserver-auth=7,8 V=1",
+                &repl
+            ),
+            Some("-j --jobserver-fds=11,12 --jobserver-auth=11,12 V=1".to_string())
+        );
+        assert_eq!(
+            rewrite_makeflags_value("-j --jobserver-auth=-2,-2 -s", &repl),
+            None
+        );
+        assert_eq!(rewrite_makeflags_value("-j4 -s", &repl), None);
+
+        // Whitespace in private_tmp_dir skips FIFO creation while preserving non-whitespace pipe setup.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let space_dir = tmp.path().join("dir with space");
+        fs::create_dir_all(&space_dir).expect("create space_dir");
+        let env_fifo_only = vec![(
+            OsString::from("CARGO_MAKEFLAGS"),
+            OsString::from("-j --jobserver-auth=fifo:/tmp/outer-fifo"),
+        )];
+        assert!(
+            setup_private_jobserver(&space_dir, &env_fifo_only, Some(4))
+                .expect("setup_private_jobserver")
+                .is_none()
+        );
+        assert!(!space_dir.join(PRIVATE_JOBSERVER_FIFO_NAME).exists());
     }
 }
