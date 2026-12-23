@@ -1615,6 +1615,17 @@ fn has_explicit_std_flag(flags: &[String]) -> bool {
         .any(|f| f == "-ansi" || f.starts_with("-std=") || f.starts_with("--std="))
 }
 
+/// Returns `true` when GCC-preprocessed input references GCC-private header builtins that
+/// remote Clang either rejects (`__builtin_ia32_*`, `__builtin_aarch64_*` from GCC's private
+/// SIMD intrinsic headers) or would silently lower to an undefined external call in C
+/// (`__builtin_c23_va_start` from GCC 15's `<stdarg.h>`). Bailing out upfront avoids both
+/// wasted remote round-trips and silent miscompilation.
+fn has_gcc_only_remote_clang_incompatible_builtins(input: &[u8]) -> bool {
+    contains_subslice(input, b"__builtin_c23_")
+        || contains_subslice(input, b"__builtin_ia32_")
+        || contains_subslice(input, b"__builtin_aarch64_")
+}
+
 /// Strips GCC 11+ glibc `__attr_dealloc` expansions (`__attribute__ ((__malloc__ (dealloc, N)))`)
 /// that Clang <= 19 rejects with `error: '__malloc__' attribute takes no arguments`.
 /// Replaces each matched span in-place with ASCII spaces (preserving `\n` bytes) so all
@@ -1828,12 +1839,35 @@ pub fn build_remote_c_request<'a>(
             target_triple.as_str(),
             "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
         ) {
-        if inv.language_mode == "c"
-            && !has_explicit_std_flag(&remote_compile_flags)
-            && (contains_subslice(normalized_preprocessed, b"typeof(nullptr)")
-                || contains_subslice(normalized_preprocessed, b"__typeof__(nullptr)"))
-        {
-            remote_compile_flags.push("-std=gnu23".to_string());
+        if has_gcc_only_remote_clang_incompatible_builtins(normalized_preprocessed) {
+            tracing::debug!(
+                "GCC-preprocessed input uses GCC-private builtins incompatible with remote Clang; falling back locally"
+            );
+            return None;
+        }
+        if inv.language_mode == "c" {
+            if !has_explicit_std_flag(&remote_compile_flags)
+                && (contains_subslice(normalized_preprocessed, b"typeof(nullptr)")
+                    || contains_subslice(normalized_preprocessed, b"__typeof__(nullptr)"))
+            {
+                remote_compile_flags.push("-std=gnu23".to_string());
+            }
+            // Never allow an unknown GCC builtin to silently compile into an undefined
+            // external symbol call on remote Clang; turn it into a hard error so we fall
+            // back cleanly to local GCC.
+            remote_compile_flags.push("-Werror=implicit-function-declaration".to_string());
+        }
+        // Suppress benign GCC-vs-Clang cross-compiler warning noise (unknown GCC -Wno-*
+        // flags, gnu_printf format attribute, macro-expanded parenthesized equality) so
+        // build scripts stay clean and under build-script stderr cache caps.
+        for warn_flag in [
+            "-Wno-unknown-warning-option",
+            "-Wno-ignored-attributes",
+            "-Wno-parentheses-equality",
+        ] {
+            if !remote_compile_flags.iter().any(|f| f == warn_flag) {
+                remote_compile_flags.push(warn_flag.to_string());
+            }
         }
         let scrubbed = scrub_gcc_dealloc_malloc_attrs(normalized_preprocessed);
         let preamble = build_gcc_to_clang_compat_preamble(
@@ -5230,6 +5264,61 @@ mod tests {
             remote_pp_clang_dealloc.as_ref(),
             b"__builtin_free"
         ));
+
+        // 8. GCC-private builtins (`__builtin_c23_`, `__builtin_ia32_`, `__builtin_aarch64_`)
+        //    bail out immediately (None -> local GCC), and GCC C requests carry
+        //    `-Werror=implicit-function-declaration` + benign cross-compiler `-Wno-*` flags.
+        for bad_pp in [
+            b"# 1 \"a.c\"\nvoid f(int x, ...) { __builtin_c23_va_start(ap, x); }\n".as_slice(),
+            b"# 1 \"b.c\"\nint g(void) { return __builtin_ia32_packsswb(a, b); }\n".as_slice(),
+            b"# 1 \"c.c\"\nint h(void) { return __builtin_aarch64_im_lane_boundsi(1, 0); }\n"
+                .as_slice(),
+        ] {
+            assert!(
+                build_remote_c_request(
+                    &base_args,
+                    &inv,
+                    &gcc_x86_identity,
+                    &roots,
+                    &env,
+                    bad_pp,
+                    "bad.o",
+                    false,
+                )
+                .is_none(),
+                "GCC-private builtin input must bail out locally"
+            );
+        }
+        assert!(
+            req_dealloc
+                .compile_flags
+                .iter()
+                .any(|f| f == "-Werror=implicit-function-declaration")
+        );
+        assert!(
+            req_dealloc
+                .compile_flags
+                .iter()
+                .any(|f| f == "-Wno-unknown-warning-option")
+        );
+        assert!(
+            req_dealloc
+                .compile_flags
+                .iter()
+                .any(|f| f == "-Wno-ignored-attributes")
+        );
+        assert!(
+            req_dealloc
+                .compile_flags
+                .iter()
+                .any(|f| f == "-Wno-parentheses-equality")
+        );
+        assert!(
+            !req_clang
+                .compile_flags
+                .iter()
+                .any(|f| f == "-Werror=implicit-function-declaration")
+        );
     }
 
     #[tokio::test]
