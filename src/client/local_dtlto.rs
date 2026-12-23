@@ -5404,9 +5404,19 @@ mod tests {
         assert!(j2.canonical_index_digest.is_empty(), "dummy index must fail open to empty");
 
         let args = vec!["--target=x86_64-unknown-linux-gnu".to_string(), "-O2".to_string()];
-        let k0 = compute_dtlto_object_cache_key("", 22, "x86_64-unknown-linux-gnu", &args, j0);
-        let k1 = compute_dtlto_object_cache_key("", 22, "x86_64-unknown-linux-gnu", &args, j1);
+        let k0 = compute_dtlto_object_cache_key("local", 22, "x86_64-unknown-linux-gnu", &args, j0)
+            .unwrap();
+        let k1 = compute_dtlto_object_cache_key("local", 22, "x86_64-unknown-linux-gnu", &args, j1)
+            .unwrap();
         assert_eq!(k0, k1, "ValueID-permuted index must yield identical DTLTO cache key");
+
+        let mut j0_raw = j0.clone();
+        j0_raw.canonical_index_digest.clear();
+        let k_raw = compute_dtlto_object_cache_key(
+            "local", 22, "x86_64-unknown-linux-gnu", &args, &j0_raw,
+        )
+        .unwrap();
+        assert_ne!(k0, k_raw, "canonical cache key must be domain-separated from raw key");
 
         // build_filtered_dtlto_submit preserves canonical_index_digest without requiring it in input_sizes.
         let filtered = build_filtered_dtlto_submit(&parsed.submit, &[1]);

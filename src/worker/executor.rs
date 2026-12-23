@@ -20040,12 +20040,22 @@ with open(out_dir + "/output.dwo", "wb") as f:
 
         let args = vec!["--target=x86_64-unknown-linux-gnu".to_string(), "-O2".to_string()];
         let k0 = crate::dtlto_validate::compute_dtlto_object_cache_key(
-            "", 22, "x86_64-unknown-linux-gnu", &args, j0,
-        );
+            "acme", 22, "x86_64-unknown-linux-gnu", &args, j0,
+        )
+        .unwrap();
         let k1 = crate::dtlto_validate::compute_dtlto_object_cache_key(
-            "", 22, "x86_64-unknown-linux-gnu", &args, j1,
-        );
+            "acme", 22, "x86_64-unknown-linux-gnu", &args, j1,
+        )
+        .unwrap();
         assert_eq!(k0, k1, "ValueID-permuted index must yield identical DTLTO cache key");
+
+        let mut j0_raw = j0.clone();
+        j0_raw.canonical_index_digest.clear();
+        let k_raw = crate::dtlto_validate::compute_dtlto_object_cache_key(
+            "acme", 22, "x86_64-unknown-linux-gnu", &args, &j0_raw,
+        )
+        .unwrap();
+        assert_ne!(k0, k_raw, "canonical cache key must be domain-separated from raw key");
 
         // Helper fail-open checks: missing file, symlink, and oversize file.
         assert_eq!(

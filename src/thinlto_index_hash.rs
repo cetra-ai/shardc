@@ -58,6 +58,13 @@ const MAX_ABBREVS: usize = 4_096;
 const MAX_ABBREV_OPS: usize = 256;
 const MAX_RECORDS: usize = 524_288;
 const MAX_NESTING: usize = 8;
+const MAX_BLOCKS: usize = 64;
+
+#[derive(Clone, Default)]
+struct BlockInfoTable {
+    by_bid: HashMap<u64, Vec<Vec<AbbrevOp>>>,
+    total_abbrevs: usize,
+}
 
 type ModuleKey = (Vec<u8>, Option<[u32; 5]>);
 
@@ -374,8 +381,13 @@ fn enter_subblock(
     r: &mut BitReader<'_>,
     parent_end_bit: usize,
     depth: usize,
+    block_count: &mut usize,
 ) -> Option<(u64, u32, usize)> {
     if depth >= MAX_NESTING {
+        return None;
+    }
+    *block_count = block_count.checked_add(1)?;
+    if *block_count > MAX_BLOCKS {
         return None;
     }
     let block_id = r.read_vbr(8, parent_end_bit)?;
@@ -402,7 +414,7 @@ fn parse_blockinfo_block(
     r: &mut BitReader<'_>,
     abbrev_width: u32,
     block_end_bit: usize,
-    blockinfo: &mut HashMap<u64, Vec<Vec<AbbrevOp>>>,
+    blockinfo: &mut BlockInfoTable,
     record_count: &mut usize,
 ) -> Option<()> {
     let mut cur_bid: Option<u64> = None;
@@ -412,12 +424,12 @@ fn parse_blockinfo_block(
             END_BLOCK => return finish_end_block(r, block_end_bit),
             DEFINE_ABBREV => {
                 let bid = cur_bid?;
-                let ops = parse_abbrev(r, block_end_bit)?;
-                let list = blockinfo.entry(bid).or_default();
-                if list.len() >= MAX_ABBREVS {
+                if blockinfo.total_abbrevs >= MAX_ABBREVS {
                     return None;
                 }
-                list.push(ops);
+                let ops = parse_abbrev(r, block_end_bit)?;
+                blockinfo.by_bid.entry(bid).or_default().push(ops);
+                blockinfo.total_abbrevs += 1;
             }
             UNABBREV_RECORD => {
                 let (code, ops) = read_unabbrev_record(r, block_end_bit, record_count)?;
@@ -439,10 +451,10 @@ fn parse_blockinfo_block(
 }
 
 fn seeded_abbrevs_for(
-    blockinfo: &HashMap<u64, Vec<Vec<AbbrevOp>>>,
+    blockinfo: &BlockInfoTable,
     block_id: u64,
 ) -> Option<Vec<Vec<AbbrevOp>>> {
-    let abbrevs = blockinfo.get(&block_id).cloned().unwrap_or_default();
+    let abbrevs = blockinfo.by_bid.get(&block_id).cloned().unwrap_or_default();
     if abbrevs.len() > MAX_ABBREVS {
         return None;
     }
@@ -465,7 +477,7 @@ fn parse_identification_block(
     r: &mut BitReader<'_>,
     abbrev_width: u32,
     block_end_bit: usize,
-    blockinfo: &HashMap<u64, Vec<Vec<AbbrevOp>>>,
+    blockinfo: &BlockInfoTable,
     record_count: &mut usize,
 ) -> Option<Vec<IdentificationRecord>> {
     let mut abbrevs = seeded_abbrevs_for(blockinfo, IDENTIFICATION_BLOCK_ID)?;
@@ -501,7 +513,7 @@ fn parse_strtab_block(
     r: &mut BitReader<'_>,
     abbrev_width: u32,
     block_end_bit: usize,
-    blockinfo: &HashMap<u64, Vec<Vec<AbbrevOp>>>,
+    blockinfo: &BlockInfoTable,
     record_count: &mut usize,
 ) -> Option<()> {
     let mut abbrevs = seeded_abbrevs_for(blockinfo, STRTAB_BLOCK_ID)?;
@@ -533,7 +545,7 @@ fn parse_module_strtab_block(
     r: &mut BitReader<'_>,
     abbrev_width: u32,
     block_end_bit: usize,
-    blockinfo: &HashMap<u64, Vec<Vec<AbbrevOp>>>,
+    blockinfo: &BlockInfoTable,
     record_count: &mut usize,
     modules: &mut HashMap<u64, ModuleKey>,
 ) -> Option<()> {
@@ -615,7 +627,7 @@ fn parse_globalval_summary_block(
     r: &mut BitReader<'_>,
     abbrev_width: u32,
     block_end_bit: usize,
-    blockinfo: &HashMap<u64, Vec<Vec<AbbrevOp>>>,
+    blockinfo: &BlockInfoTable,
     record_count: &mut usize,
     modules: &HashMap<u64, ModuleKey>,
 ) -> Option<ParsedSummaryBlock> {
@@ -844,8 +856,9 @@ fn parse_module_block(
     abbrev_width: u32,
     block_end_bit: usize,
     depth: usize,
-    top_blockinfo: &HashMap<u64, Vec<Vec<AbbrevOp>>>,
+    top_blockinfo: &BlockInfoTable,
     record_count: &mut usize,
+    block_count: &mut usize,
 ) -> Option<ParsedModuleBlock> {
     let mut local_blockinfo = top_blockinfo.clone();
     let mut abbrevs = seeded_abbrevs_for(&local_blockinfo, MODULE_BLOCK_ID)?;
@@ -867,7 +880,7 @@ fn parse_module_block(
             }
             ENTER_SUBBLOCK => {
                 let (child_id, child_abbrev, child_end) =
-                    enter_subblock(r, block_end_bit, depth)?;
+                    enter_subblock(r, block_end_bit, depth, block_count)?;
                 match child_id {
                     BLOCKINFO_BLOCK_ID => {
                         parse_blockinfo_block(
@@ -1027,8 +1040,10 @@ pub fn compute_canonical_thinlto_index_digest(bytes: &[u8]) -> Option<String> {
     let mut reader = BitReader::new(stream)?;
     let total_bits = reader.total_bits;
     let mut record_count: usize = 0;
-    let mut blockinfo: HashMap<u64, Vec<Vec<AbbrevOp>>> = HashMap::new();
+    let mut block_count: usize = 0;
+    let mut blockinfo = BlockInfoTable::default();
     let mut identification_records: Option<Vec<IdentificationRecord>> = None;
+    let mut saw_strtab = false;
     let mut module_block: Option<ParsedModuleBlock> = None;
 
     while reader.bit_pos < total_bits {
@@ -1036,7 +1051,8 @@ pub fn compute_canonical_thinlto_index_digest(bytes: &[u8]) -> Option<String> {
         if id != ENTER_SUBBLOCK {
             return None;
         }
-        let (block_id, abbrev_width, block_end_bit) = enter_subblock(&mut reader, total_bits, 0)?;
+        let (block_id, abbrev_width, block_end_bit) =
+            enter_subblock(&mut reader, total_bits, 0, &mut block_count)?;
         match block_id {
             BLOCKINFO_BLOCK_ID => {
                 parse_blockinfo_block(
@@ -1060,6 +1076,10 @@ pub fn compute_canonical_thinlto_index_digest(bytes: &[u8]) -> Option<String> {
                 )?);
             }
             STRTAB_BLOCK_ID => {
+                if saw_strtab {
+                    return None;
+                }
+                saw_strtab = true;
                 parse_strtab_block(
                     &mut reader,
                     abbrev_width,
@@ -1079,6 +1099,7 @@ pub fn compute_canonical_thinlto_index_digest(bytes: &[u8]) -> Option<String> {
                     1,
                     &blockinfo,
                     &mut record_count,
+                    &mut block_count,
                 )?);
             }
             _ => return None,
@@ -1839,6 +1860,99 @@ mod tests {
         w.align32();
         w.end_block(4, sb);
         assert_eq!(compute_canonical_thinlto_index_digest(&w.finish()), None);
+
+        // Duplicate STRTAB_BLOCK at top level must fail open
+        let write_minimal_module = |w: &mut BitWriter| {
+            let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+            let mst = w.enter_subblock(4, MODULE_STRTAB_BLOCK_ID, 4);
+            w.write_unabbrev(4, MST_CODE_ENTRY, &[0, b'a' as u64]);
+            w.end_block(4, mst);
+            let gs = w.enter_subblock(4, GLOBALVAL_SUMMARY_BLOCK_ID, 4);
+            w.write_unabbrev(4, FS_VERSION, &[13]);
+            w.end_block(4, gs);
+            w.end_block(4, mb);
+        };
+        let mut w_dup_strtab = BitWriter::new();
+        write_minimal_module(&mut w_dup_strtab);
+        let sb1 = w_dup_strtab.enter_subblock(2, STRTAB_BLOCK_ID, 4);
+        w_dup_strtab.end_block(4, sb1);
+        assert!(
+            compute_canonical_thinlto_index_digest(&w_dup_strtab.bytes).is_some(),
+            "single empty STRTAB_BLOCK must succeed"
+        );
+        let sb2 = w_dup_strtab.enter_subblock(2, STRTAB_BLOCK_ID, 4);
+        w_dup_strtab.end_block(4, sb2);
+        assert_eq!(
+            compute_canonical_thinlto_index_digest(&w_dup_strtab.finish()),
+            None,
+            "duplicate STRTAB_BLOCK must fail open"
+        );
+
+        // Excessive BLOCKINFO blocks (> MAX_BLOCKS) must fail open (both top-level and inside MODULE_BLOCK)
+        let mut w_many_blocks = BitWriter::new();
+        // Top-level BLOCKINFO blocks + 3 blocks in write_minimal_module exceeds MAX_BLOCKS
+        for _ in 0..=(MAX_BLOCKS - 3) {
+            let bi = w_many_blocks.enter_subblock(2, BLOCKINFO_BLOCK_ID, 4);
+            w_many_blocks.end_block(4, bi);
+        }
+        write_minimal_module(&mut w_many_blocks);
+        assert_eq!(
+            compute_canonical_thinlto_index_digest(&w_many_blocks.finish()),
+            None,
+            "exceeding MAX_BLOCKS via BLOCKINFO must fail open"
+        );
+
+        let mut w_many_nested_blocks = BitWriter::new();
+        let mb = w_many_nested_blocks.enter_subblock(2, MODULE_BLOCK_ID, 4);
+        for _ in 0..=(MAX_BLOCKS - 3) {
+            let bi = w_many_nested_blocks.enter_subblock(4, BLOCKINFO_BLOCK_ID, 4);
+            w_many_nested_blocks.end_block(4, bi);
+        }
+        let mst = w_many_nested_blocks.enter_subblock(4, MODULE_STRTAB_BLOCK_ID, 4);
+        w_many_nested_blocks.write_unabbrev(4, MST_CODE_ENTRY, &[0, b'a' as u64]);
+        w_many_nested_blocks.end_block(4, mst);
+        let gs = w_many_nested_blocks.enter_subblock(4, GLOBALVAL_SUMMARY_BLOCK_ID, 4);
+        w_many_nested_blocks.write_unabbrev(4, FS_VERSION, &[13]);
+        w_many_nested_blocks.end_block(4, gs);
+        w_many_nested_blocks.end_block(4, mb);
+        assert_eq!(
+            compute_canonical_thinlto_index_digest(&w_many_nested_blocks.finish()),
+            None,
+            "exceeding MAX_BLOCKS via nested BLOCKINFO inside MODULE_BLOCK must fail open"
+        );
+
+        // Global BLOCKINFO abbrev cap across distinct bid's: MAX_ABBREVS passes, MAX_ABBREVS + 1 fails open
+        let build_blockinfo_abbrevs = |count_a: usize, count_b: usize| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            let bi = w.enter_subblock(2, BLOCKINFO_BLOCK_ID, 4);
+            w.write_unabbrev(4, BLOCKINFO_CODE_SETBID, &[100]);
+            for _ in 0..count_a {
+                w.write_define_abbrev_lit_plus_blob(4, 1);
+            }
+            w.write_unabbrev(4, BLOCKINFO_CODE_SETBID, &[101]);
+            for _ in 0..count_b {
+                w.write_define_abbrev_lit_plus_blob(4, 1);
+            }
+            w.end_block(4, bi);
+            write_minimal_module(&mut w);
+            w.finish()
+        };
+        assert!(
+            compute_canonical_thinlto_index_digest(&build_blockinfo_abbrevs(
+                MAX_ABBREVS / 2,
+                MAX_ABBREVS - MAX_ABBREVS / 2,
+            ))
+            .is_some(),
+            "exactly MAX_ABBREVS across distinct bids must succeed"
+        );
+        assert_eq!(
+            compute_canonical_thinlto_index_digest(&build_blockinfo_abbrevs(
+                MAX_ABBREVS / 2 + 1,
+                MAX_ABBREVS - MAX_ABBREVS / 2,
+            )),
+            None,
+            "exceeding MAX_ABBREVS across distinct bids must fail open"
+        );
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
