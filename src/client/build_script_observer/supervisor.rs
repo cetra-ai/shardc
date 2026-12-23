@@ -1,5 +1,6 @@
 #![cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
+use std::collections::HashMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, DirBuilder, File};
 use std::io;
@@ -34,6 +35,43 @@ const LINUX_O_ACCMODE: libc::c_int = 0o3;
 const MAX_SENDMMSG_VLEN: u32 = 1024;
 const MAX_ENVP_SCAN_ENTRIES: usize = 1024;
 const GRACE_WINDOW_MS: u64 = 50;
+const MAX_NOTIFS_PER_POLL: usize = 64;
+const MAX_TID_TGID_CACHE_ENTRIES: usize = 4_096;
+const ENVP_PTR_CHUNK_ENTRIES: usize = 64;
+
+#[derive(Default)]
+struct SupervisorCache {
+    tid_to_tgid: HashMap<u32, u32>,
+}
+
+impl SupervisorCache {
+    /// Looks up `tid`'s `tgid` from cache or `/proc/{tid}/status` WITHOUT committing a
+    /// freshly read entry yet. Returns `(tgid, pending_commit)` where `pending_commit` is
+    /// `Some((tid, tgid))` iff `/proc/{tid}/status` was just read and should be committed
+    /// ONLY after `validate_notif_or_discard` succeeds.
+    fn lookup_tgid(&self, tid: u32, force_refresh: bool) -> (u32, Option<(u32, u32)>) {
+        if !force_refresh
+            && let Some(&tgid) = self.tid_to_tgid.get(&tid)
+        {
+            return (tgid, None);
+        }
+        match read_tracee_tgid(tid) {
+            Some(tgid) => (tgid, Some((tid, tgid))),
+            None => (tid, None),
+        }
+    }
+
+    fn commit_tgid(&mut self, pending: Option<(u32, u32)>) {
+        if let Some((tid, tgid)) = pending {
+            if self.tid_to_tgid.len() >= MAX_TID_TGID_CACHE_ENTRIES
+                && !self.tid_to_tgid.contains_key(&tid)
+            {
+                self.tid_to_tgid.clear();
+            }
+            self.tid_to_tgid.insert(tid, tgid);
+        }
+    }
+}
 
 static PROBE_RESULT: OnceLock<ObserverSupportStatus> = OnceLock::new();
 
@@ -151,6 +189,8 @@ pub(crate) fn run_observed(
         Stderr,
     }
 
+    let mut sup_cache = SupervisorCache::default();
+
     let loop_res: anyhow::Result<()> = (|| {
         loop {
             if direct_child_exited
@@ -175,50 +215,60 @@ pub(crate) fn run_observed(
                 break;
             }
 
-            let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(5);
-            let mut tags: Vec<PollTag> = Vec::with_capacity(5);
+            let mut pollfds = [libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            }; 5];
+            let mut tags = [PollTag::Listener; 5];
+            let mut nfds: usize = 0;
 
             if let Some(ref fd) = listener_fd {
-                pollfds.push(libc::pollfd {
+                pollfds[nfds] = libc::pollfd {
                     fd: fd.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
-                });
-                tags.push(PollTag::Listener);
+                };
+                tags[nfds] = PollTag::Listener;
+                nfds += 1;
             }
             if let Some(ref fd) = wake_pipe_r {
-                pollfds.push(libc::pollfd {
+                pollfds[nfds] = libc::pollfd {
                     fd: fd.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
-                });
-                tags.push(PollTag::WakePipe);
+                };
+                tags[nfds] = PollTag::WakePipe;
+                nfds += 1;
             }
             if let Some(ref fd) = pidfd
                 && !direct_child_exited
             {
-                pollfds.push(libc::pollfd {
+                pollfds[nfds] = libc::pollfd {
                     fd: fd.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
-                });
-                tags.push(PollTag::Pidfd);
+                };
+                tags[nfds] = PollTag::Pidfd;
+                nfds += 1;
             }
             if let Some(ref fd) = stdout_r {
-                pollfds.push(libc::pollfd {
+                pollfds[nfds] = libc::pollfd {
                     fd: fd.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
-                });
-                tags.push(PollTag::Stdout);
+                };
+                tags[nfds] = PollTag::Stdout;
+                nfds += 1;
             }
             if let Some(ref fd) = stderr_r {
-                pollfds.push(libc::pollfd {
+                pollfds[nfds] = libc::pollfd {
                     fd: fd.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
-                });
-                tags.push(PollTag::Stderr);
+                };
+                tags[nfds] = PollTag::Stderr;
+                nfds += 1;
             }
 
             let timeout_ms: libc::c_int = if direct_child_exited {
@@ -242,11 +292,11 @@ pub(crate) fn run_observed(
                 -1
             };
 
-            // SAFETY: `pollfds` is valid for `pollfds.len()` elements.
+            // SAFETY: `pollfds` is valid for `nfds` elements.
             let poll_rc = unsafe {
                 libc::poll(
                     pollfds.as_mut_ptr(),
-                    pollfds.len() as libc::nfds_t,
+                    nfds as libc::nfds_t,
                     timeout_ms,
                 )
             };
@@ -260,7 +310,7 @@ pub(crate) fn run_observed(
 
             let mut check_waitpid = pidfd.is_none() && child_pid.is_some() && !direct_child_exited;
 
-            for (pfd, tag) in pollfds.iter().zip(tags.iter().copied()) {
+            for (pfd, tag) in pollfds[..nfds].iter().zip(tags[..nfds].iter().copied()) {
                 let revents = pfd.revents;
                 match tag {
                     PollTag::Stdout => {
@@ -312,26 +362,47 @@ pub(crate) fn run_observed(
                     }
                     PollTag::Listener => {
                         if (revents & libc::POLLIN) != 0 {
-                            match recv_retry(pfd.fd) {
-                                Ok(Some(notif)) => {
-                                    notifications_handled += 1;
-                                    let reply = if notif.pid != spawner_tid && !state.is_disqualified() {
-                                        handle_notification(pfd.fd, &notif, &mut state)
-                                    } else {
-                                        SyscallReply::Continue
+                            for iter in 0..MAX_NOTIFS_PER_POLL {
+                                if iter > 0 {
+                                    let mut one = libc::pollfd {
+                                        fd: pfd.fd,
+                                        events: libc::POLLIN,
+                                        revents: 0,
                                     };
-                                    match reply {
-                                        SyscallReply::Continue => {
-                                            let _ = notif_continue(pfd.fd, notif.id);
-                                        }
-                                        SyscallReply::ReplyErrno(errno) => {
-                                            let _ = notif_reply_errno(pfd.fd, notif.id, errno);
-                                        }
+                                    // SAFETY: `one` is a single stack-allocated `pollfd`.
+                                    let rc = unsafe { libc::poll(&mut one, 1, 0) };
+                                    if rc <= 0 || (one.revents & libc::POLLIN) == 0 {
+                                        break;
                                     }
                                 }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    return Err(err).context("SECCOMP_IOCTL_NOTIF_RECV failed");
+                                match recv_retry(pfd.fd) {
+                                    Ok(Some(notif)) => {
+                                        notifications_handled += 1;
+                                        let reply = if notif.pid != spawner_tid
+                                            && !state.is_disqualified()
+                                        {
+                                            handle_notification(
+                                                pfd.fd,
+                                                &notif,
+                                                &mut state,
+                                                &mut sup_cache,
+                                            )
+                                        } else {
+                                            SyscallReply::Continue
+                                        };
+                                        match reply {
+                                            SyscallReply::Continue => {
+                                                let _ = notif_continue(pfd.fd, notif.id);
+                                            }
+                                            SyscallReply::ReplyErrno(errno) => {
+                                                let _ = notif_reply_errno(pfd.fd, notif.id, errno);
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => break,
+                                    Err(err) => {
+                                        return Err(err).context("SECCOMP_IOCTL_NOTIF_RECV failed");
+                                    }
                                 }
                             }
                         }
@@ -1544,27 +1615,44 @@ fn read_tracee_path_env(tid: u32, envp_ptr: u64) -> Option<String> {
     }
     let _ = i64::try_from(envp_ptr).ok()?;
     let mem_file = File::open(format!("/proc/{tid}/mem")).ok()?;
-    let mut ptr_buf = [0u8; 8];
+    let mut chunk_buf = [0u8; ENVP_PTR_CHUNK_ENTRIES * 8];
     let mut prefix = [0u8; 5];
 
-    for idx in 0..MAX_ENVP_SCAN_ENTRIES {
-        let entry_addr = envp_ptr.checked_add((idx * 8) as u64)?;
-        let _ = i64::try_from(entry_addr).ok()?;
-        pread_exact_file(&mem_file, &mut ptr_buf, entry_addr)?;
-        let str_ptr = u64::from_ne_bytes(ptr_buf);
-        if str_ptr == 0 {
+    let mut idx = 0usize;
+    while idx < MAX_ENVP_SCAN_ENTRIES {
+        let chunk_addr = envp_ptr.checked_add((idx * 8) as u64)?;
+        let _ = i64::try_from(chunk_addr).ok()?;
+        let max_by_entries = (MAX_ENVP_SCAN_ENTRIES - idx).min(ENVP_PTR_CHUNK_ENTRIES) * 8;
+        let max_by_addr = usize::try_from((i64::MAX as u64).saturating_sub(chunk_addr))
+            .unwrap_or(usize::MAX)
+            & !7usize;
+        let want_bytes = max_by_entries.min(max_by_addr);
+        if want_bytes < 8 {
             return None;
         }
-        let _ = i64::try_from(str_ptr).ok()?;
-        // Tolerant non-exact pread of up to 5 bytes so short entries like "A=1\0" near
-        // page boundaries never fail.
-        let n = pread_retry(&mem_file, &mut prefix, str_ptr).ok()?;
-        if n < 5 || &prefix != b"PATH=" {
-            continue;
+        let n = pread_retry(&mem_file, &mut chunk_buf[..want_bytes], chunk_addr).ok()?;
+        let count = n / 8;
+        if count == 0 {
+            return None;
         }
-        let val_ptr = str_ptr.checked_add(5)?;
-        let val_bytes = read_tracee_cstr_from_file(&mem_file, val_ptr, MAX_TRACEE_PATH_BYTES)?;
-        return String::from_utf8(val_bytes).ok();
+        for slot in 0..count {
+            let str_ptr =
+                u64::from_ne_bytes(chunk_buf[slot * 8..(slot + 1) * 8].try_into().unwrap());
+            if str_ptr == 0 {
+                return None;
+            }
+            let _ = i64::try_from(str_ptr).ok()?;
+            // Tolerant non-exact pread of up to 5 bytes so short entries like "A=1\0" near
+            // page boundaries never fail.
+            let pn = pread_retry(&mem_file, &mut prefix, str_ptr).ok()?;
+            if pn < 5 || &prefix != b"PATH=" {
+                continue;
+            }
+            let val_ptr = str_ptr.checked_add(5)?;
+            let val_bytes = read_tracee_cstr_from_file(&mem_file, val_ptr, MAX_TRACEE_PATH_BYTES)?;
+            return String::from_utf8(val_bytes).ok();
+        }
+        idx += count;
     }
     None
 }
@@ -1683,6 +1771,7 @@ fn dispatch_single_path(
     notif_id: u64,
     tid: u32,
     state: &mut ObserverState,
+    sup_cache: &mut SupervisorCache,
     base_kind: PathBaseKind,
     path_ptr: u64,
     null_means_empty: bool,
@@ -1690,12 +1779,13 @@ fn dispatch_single_path(
     tty_ctx: TtyPathContext,
     restricted_openat2_resolve: bool,
 ) -> SyscallReply {
-    let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+    let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
     let resolved = read_tracee_path_with_base(tid, base_kind, path_ptr, null_means_empty);
 
     if !validate_notif_or_discard(listener_fd, notif_id, state) {
         return SyscallReply::Continue;
     }
+    sup_cache.commit_tgid(pending_tgid);
 
     match resolved {
         Ok(ResolvedTraceePath::NullEfaultNoOp | ResolvedTraceePath::NonFilesystemPseudo) => {
@@ -1723,6 +1813,7 @@ fn dispatch_at_path_maybe_empty(
     notif_id: u64,
     tid: u32,
     state: &mut ObserverState,
+    sup_cache: &mut SupervisorCache,
     dirfd: i32,
     path_ptr: u64,
     null_means_empty: bool,
@@ -1731,7 +1822,7 @@ fn dispatch_at_path_maybe_empty(
     kind_if_nonempty: AccessKind,
     tty_ctx: TtyPathContext,
 ) -> SyscallReply {
-    let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+    let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
     let raw_bytes_res = if null_means_empty && path_ptr == 0 {
         Ok(Vec::new())
     } else if path_ptr == 0 {
@@ -1801,6 +1892,7 @@ fn dispatch_at_path_maybe_empty(
     if !validate_notif_or_discard(listener_fd, notif_id, state) {
         return SyscallReply::Continue;
     }
+    sup_cache.commit_tgid(pending_tgid);
 
     match prep_res {
         Ok(Prep::Pseudo | Prep::EmptyNoOp) => SyscallReply::Continue,
@@ -1829,10 +1921,11 @@ fn dispatch_fd_only(
     notif_id: u64,
     tid: u32,
     state: &mut ObserverState,
+    sup_cache: &mut SupervisorCache,
     fd: i32,
     kind: AccessKind,
 ) {
-    let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+    let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
     // Pure-fd syscalls (getdents*, fchmod, fchown, ftruncate, f*xattr, futimens/futimes)
     // operate strictly on open fds, never AT_FDCWD.
     let target = read_tracee_real_fd(tid, fd);
@@ -1840,6 +1933,7 @@ fn dispatch_fd_only(
     if !validate_notif_or_discard(listener_fd, notif_id, state) {
         return;
     }
+    sup_cache.commit_tgid(pending_tgid);
 
     match target {
         Some(FdTargetKind::NonFilesystemPseudo) => {}
@@ -1860,6 +1954,7 @@ fn dispatch_dual_path(
     notif_id: u64,
     tid: u32,
     state: &mut ObserverState,
+    sup_cache: &mut SupervisorCache,
     old_base_kind: PathBaseKind,
     old_ptr: u64,
     old_follow_symlinks: bool,
@@ -1867,13 +1962,14 @@ fn dispatch_dual_path(
     new_ptr: u64,
     is_rename: bool,
 ) {
-    let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+    let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
     let old_res = read_tracee_path_with_base(tid, old_base_kind, old_ptr, false);
     let new_res = read_tracee_path_with_base(tid, new_base_kind, new_ptr, false);
 
     if !validate_notif_or_discard(listener_fd, notif_id, state) {
         return;
     }
+    sup_cache.commit_tgid(pending_tgid);
 
     let (old_base, old_raw) = match old_res {
         Ok(ResolvedTraceePath::NullEfaultNoOp) => return,
@@ -1917,17 +2013,19 @@ fn dispatch_dual_path(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_socket_addr(
     listener_fd: RawFd,
     notif_id: u64,
     tid: u32,
     state: &mut ObserverState,
+    sup_cache: &mut SupervisorCache,
     op_name: &'static str,
     is_bind: bool,
     addr_ptr: u64,
     addrlen: u32,
 ) {
-    let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+    let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
     let endpoint = read_sockaddr_endpoint(tid, addr_ptr, addrlen);
     let cwd = match endpoint {
         Some(SocketEndpoint::UnixPath(ref p)) if !p.is_absolute() => read_tracee_cwd(tid),
@@ -1937,6 +2035,7 @@ fn dispatch_socket_addr(
     if !validate_notif_or_discard(listener_fd, notif_id, state) {
         return;
     }
+    sup_cache.commit_tgid(pending_tgid);
 
     let Some(endpoint) = endpoint else {
         state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(format!(
@@ -1975,6 +2074,7 @@ fn handle_notification(
     listener_fd: RawFd,
     notif: &libc::seccomp_notif,
     state: &mut ObserverState,
+    sup_cache: &mut SupervisorCache,
 ) -> SyscallReply {
     if notif.data.arch != AUDIT_ARCH_NATIVE {
         state.disqualify(DisqualificationReason::UnsupportedCompatSyscall(format!(
@@ -2008,10 +2108,11 @@ fn handle_notification(
     match nr {
         // Sockets
         libc::SYS_socket => {
-            let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+            let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
                 return SyscallReply::Continue;
             }
+            sup_cache.commit_tgid(pending_tgid);
             state.observe_socket_op(
                 tgid,
                 tid,
@@ -2028,6 +2129,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 "connect",
                 false,
                 args[1],
@@ -2041,6 +2143,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 "bind",
                 true,
                 args[1],
@@ -2054,6 +2157,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 "sendto",
                 false,
                 args[4],
@@ -2062,7 +2166,7 @@ fn handle_notification(
             SyscallReply::Continue
         }
         libc::SYS_sendmsg => {
-            let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+            let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
             let hdr_bytes = read_tracee_bytes(tid, args[1], std::mem::size_of::<RawUserMsghdr>());
             let endpoint = hdr_bytes.as_ref().and_then(|b| {
                 // SAFETY: `b` has exact size_of::<RawUserMsghdr>() bytes.
@@ -2078,6 +2182,7 @@ fn handle_notification(
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
                 return SyscallReply::Continue;
             }
+            sup_cache.commit_tgid(pending_tgid);
             let Some(endpoint) = endpoint else {
                 state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(
                     "failed reading RawUserMsghdr/sockaddr in sendmsg".to_string(),
@@ -2094,7 +2199,7 @@ fn handle_notification(
             SyscallReply::Continue
         }
         libc::SYS_sendmmsg => {
-            let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+            let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
             let vlen = args[2] as u32;
             if vlen > MAX_SENDMMSG_VLEN {
                 if validate_notif_or_discard(listener_fd, notif.id, state) {
@@ -2106,6 +2211,7 @@ fn handle_notification(
             }
             if vlen == 0 {
                 if validate_notif_or_discard(listener_fd, notif.id, state) {
+                    sup_cache.commit_tgid(pending_tgid);
                     state.observe_socket_op(
                         tgid,
                         tid,
@@ -2154,6 +2260,7 @@ fn handle_notification(
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
                 return SyscallReply::Continue;
             }
+            sup_cache.commit_tgid(pending_tgid);
             let Some(endpoints) = endpoints else {
                 state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(
                     "failed reading mmsghdr array in sendmmsg".to_string(),
@@ -2185,6 +2292,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 dirfd,
                 args[1],
                 false,
@@ -2227,6 +2335,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 dirfd,
                 args[1],
                 false,
@@ -2248,6 +2357,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 dirfd,
                 args[1],
                 false,
@@ -2269,6 +2379,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 dirfd,
                 args[1],
                 allow_empty,
@@ -2285,6 +2396,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             args[0] as i32,
             args[1],
             false,
@@ -2303,6 +2415,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 args[0] as i32,
                 args[1],
                 false,
@@ -2319,6 +2432,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             args[0] as i32,
             args[1],
             false,
@@ -2334,6 +2448,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             PathBaseKind::Cwd,
             args[0],
             false,
@@ -2349,6 +2464,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 args[0] as i32,
                 AccessKind::DirListing,
             );
@@ -2361,6 +2477,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             args[0] as i32,
             args[1],
             false,
@@ -2376,6 +2493,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             args[1] as i32,
             args[2],
             false,
@@ -2396,6 +2514,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 args[0] as i32,
                 AccessKind::Mutation {
                     follow_symlinks: false,
@@ -2408,6 +2527,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             args[0] as i32,
             args[1],
             false,
@@ -2427,6 +2547,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 args[0] as i32,
                 args[1],
                 false,
@@ -2447,6 +2568,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 args[0] as i32,
                 args[1],
                 false,
@@ -2467,6 +2589,7 @@ fn handle_notification(
                     notif.id,
                     tid,
                     state,
+                    sup_cache,
                     dirfd,
                     AccessKind::Mutation {
                         follow_symlinks: false,
@@ -2480,6 +2603,7 @@ fn handle_notification(
                     notif.id,
                     tid,
                     state,
+                    sup_cache,
                     dirfd,
                     args[1],
                     false,
@@ -2497,6 +2621,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             PathBaseKind::Cwd,
             args[0],
             false,
@@ -2511,6 +2636,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             PathBaseKind::Cwd,
             args[0],
             false,
@@ -2531,7 +2657,7 @@ fn handle_notification(
             let allow_empty = (flags & libc::AT_EMPTY_PATH) != 0;
             let old_follow = (flags & libc::AT_SYMLINK_FOLLOW) != 0;
 
-            let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+            let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
             let old_resolved = if old_ptr == 0 {
                 Ok((ResolvedTraceePath::NullEfaultNoOp, false))
             } else {
@@ -2598,6 +2724,7 @@ fn handle_notification(
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
                 return SyscallReply::Continue;
             }
+            sup_cache.commit_tgid(pending_tgid);
 
             let (old_base, old_raw, effective_old_follow) = match old_resolved {
                 Ok((ResolvedTraceePath::NullEfaultNoOp, _)) => return SyscallReply::Continue,
@@ -2647,6 +2774,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 PathBaseKind::At {
                     dirfd: args[0] as i32,
                     allow_empty_path: false,
@@ -2667,7 +2795,7 @@ fn handle_notification(
 
         // Exec
         libc::SYS_execve => {
-            let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+            let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, true);
             let path_res = read_tracee_path_with_base(tid, PathBaseKind::Cwd, args[0], false);
             let tracee_cwd = read_tracee_cwd(tid);
             let child_path_env = read_tracee_path_env(tid, args[2]);
@@ -2675,6 +2803,7 @@ fn handle_notification(
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
                 return SyscallReply::Continue;
             }
+            sup_cache.commit_tgid(pending_tgid);
             match path_res {
                 Ok(ResolvedTraceePath::NullEfaultNoOp) => {}
                 Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => {
@@ -2700,7 +2829,7 @@ fn handle_notification(
             let dirfd = args[0] as i32;
             let flags = args[4] as libc::c_int;
             let allow_empty = (flags & libc::AT_EMPTY_PATH) != 0;
-            let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+            let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, true);
             let path_res = read_tracee_path_with_base(
                 tid,
                 PathBaseKind::At {
@@ -2717,6 +2846,7 @@ fn handle_notification(
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
                 return SyscallReply::Continue;
             }
+            sup_cache.commit_tgid(pending_tgid);
             match path_res {
                 Ok(ResolvedTraceePath::NullEfaultNoOp) => {}
                 Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => {
@@ -2749,6 +2879,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 PathBaseKind::Cwd,
                 args[0],
                 false,
@@ -2763,6 +2894,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             PathBaseKind::Cwd,
             args[0],
             false,
@@ -2778,6 +2910,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             PathBaseKind::Cwd,
             args[0],
             false,
@@ -2793,6 +2926,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             PathBaseKind::Cwd,
             args[0],
             false,
@@ -2808,6 +2942,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             PathBaseKind::Cwd,
             args[0],
             false,
@@ -2824,6 +2959,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 args[0] as i32,
                 AccessKind::DirListing,
             );
@@ -2839,6 +2975,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             PathBaseKind::Cwd,
             args[0],
             false,
@@ -2854,6 +2991,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             PathBaseKind::Cwd,
             args[1],
             false,
@@ -2870,6 +3008,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 PathBaseKind::Cwd,
                 args[0],
                 false,
@@ -2889,6 +3028,7 @@ fn handle_notification(
                     notif.id,
                     tid,
                     state,
+                    sup_cache,
                     dirfd,
                     AccessKind::Mutation {
                         follow_symlinks: false,
@@ -2901,6 +3041,7 @@ fn handle_notification(
                     notif.id,
                     tid,
                     state,
+                    sup_cache,
                     dirfd,
                     args[1],
                     false,
@@ -2920,6 +3061,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 PathBaseKind::Cwd,
                 args[0],
                 false,
@@ -2936,6 +3078,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 PathBaseKind::Cwd,
                 args[0],
                 false,
@@ -3088,5 +3231,99 @@ mod tests {
                 .is_none()
         );
         assert!(!space_dir.join(PRIVATE_JOBSERVER_FIFO_NAME).exists());
+    }
+
+    #[test]
+    fn supervisor_cache_validated_commit_refresh_and_cap() {
+        // SAFETY: SYS_gettid takes no arguments.
+        let cur_tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+        let pid = std::process::id();
+
+        let mut cache = SupervisorCache::default();
+
+        let (tgid, pending) = cache.lookup_tgid(cur_tid, false);
+        assert_eq!(tgid, pid);
+        assert_eq!(pending, Some((cur_tid, pid)));
+        assert!(
+            cache.tid_to_tgid.is_empty(),
+            "lookup_tgid must not insert before commit_tgid"
+        );
+
+        cache.commit_tgid(pending);
+        assert_eq!(cache.tid_to_tgid.get(&cur_tid), Some(&pid));
+
+        let (tgid_hit, pending_hit) = cache.lookup_tgid(cur_tid, false);
+        assert_eq!(tgid_hit, pid);
+        assert_eq!(pending_hit, None);
+
+        let (tgid_refresh, pending_refresh) = cache.lookup_tgid(cur_tid, true);
+        assert_eq!(tgid_refresh, pid);
+        assert_eq!(pending_refresh, Some((cur_tid, pid)));
+
+        let mut cap_cache = SupervisorCache::default();
+        for i in 0..MAX_TID_TGID_CACHE_ENTRIES as u32 {
+            cap_cache.commit_tgid(Some((1_000_000 + i, 2_000_000 + i)));
+        }
+        assert_eq!(cap_cache.tid_to_tgid.len(), MAX_TID_TGID_CACHE_ENTRIES);
+
+        // Updating an already-cached key at capacity does not trigger a clear.
+        cap_cache.commit_tgid(Some((1_000_000, 9_999_999)));
+        assert_eq!(cap_cache.tid_to_tgid.len(), MAX_TID_TGID_CACHE_ENTRIES);
+
+        // Inserting a new key at capacity clears the map before inserting.
+        cap_cache.commit_tgid(Some((3_000_000, 42)));
+        assert_eq!(cap_cache.tid_to_tgid.len(), 1);
+        assert_eq!(cap_cache.tid_to_tgid.get(&3_000_000), Some(&42));
+    }
+
+    #[test]
+    fn read_tracee_path_env_chunked_finds_path_across_chunk_boundary() {
+        // SAFETY: SYS_gettid takes no arguments.
+        let cur_tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+
+        // (a) NULL envp_ptr returns None.
+        assert_eq!(read_tracee_path_env(cur_tid, 0), None);
+
+        // (b) Short NULL-terminated envp (< 64 entries).
+        let short_strings = vec![
+            CString::new("A=1").expect("CString"),
+            CString::new("PATH=/short").expect("CString"),
+        ];
+        let mut short_ptrs: Vec<u64> = short_strings.iter().map(|s| s.as_ptr() as u64).collect();
+        short_ptrs.push(0);
+        assert_eq!(
+            read_tracee_path_env(cur_tid, short_ptrs.as_ptr() as u64),
+            Some("/short".to_string())
+        );
+
+        // (c) >70 entries with "PATH=/custom/bin" at index 68 (past the first 64-entry chunk).
+        let long_with_path: Vec<CString> = (0..75)
+            .map(|i| {
+                if i == 68 {
+                    CString::new("PATH=/custom/bin").expect("CString")
+                } else {
+                    CString::new(format!("VAR_{i}=val_{i}")).expect("CString")
+                }
+            })
+            .collect();
+        let mut long_with_path_ptrs: Vec<u64> =
+            long_with_path.iter().map(|s| s.as_ptr() as u64).collect();
+        long_with_path_ptrs.push(0);
+        assert_eq!(
+            read_tracee_path_env(cur_tid, long_with_path_ptrs.as_ptr() as u64),
+            Some("/custom/bin".to_string())
+        );
+
+        // (d) >70 entries without "PATH=" returns None.
+        let long_no_path: Vec<CString> = (0..75)
+            .map(|i| CString::new(format!("OTHER_{i}=val_{i}")).expect("CString"))
+            .collect();
+        let mut long_no_path_ptrs: Vec<u64> =
+            long_no_path.iter().map(|s| s.as_ptr() as u64).collect();
+        long_no_path_ptrs.push(0);
+        assert_eq!(
+            read_tracee_path_env(cur_tid, long_no_path_ptrs.as_ptr() as u64),
+            None
+        );
     }
 }
