@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -47,7 +47,7 @@ pub(crate) const DTLTO_IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MAX_DTLTO_IPC_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_DTLTO_IPC_ACCEPTS_PER_JOB: usize = 6;
 pub(crate) const MAX_DIST_FILE_JSON_BYTES: usize = 64 * 1024 * 1024;
-const DTLTO_MATERIALIZE_CONCURRENCY: usize = 8;
+const DTLTO_MATERIALIZE_CONCURRENCY: usize = 32;
 const DTLTO_RESULT_CHANNEL_CAP: usize = 64;
 
 #[derive(Debug)]
@@ -1874,6 +1874,7 @@ struct DtltoAbortState {
     /// preserves them for `collect_emit_dir_entries`), and cleaned up asynchronously on
     /// `CleanupForFallback`, `Distribute` error, or transparent DTLTO retry.
     tier1_dwo_rels: std::sync::Mutex<Vec<PathBuf>>,
+    staged_bc_digests: std::sync::Mutex<HashMap<String, (String, u64)>>,
 }
 
 enum DtltoConnOutcome {
@@ -2017,6 +2018,53 @@ pub(crate) fn compute_confined_canonical_thinlto_index_digest(
     crate::thinlto_index_hash::compute_canonical_thinlto_index_digest(&bytes).unwrap_or_default()
 }
 
+type ParallelSlot<T> = std::sync::Mutex<Option<Result<T, String>>>;
+
+struct ParsedDistJobPaths {
+    primary_rel: PathBuf,
+    primary_bc_name: String,
+    idx_root: PathBuf,
+    idx_rel: PathBuf,
+    imp_rels: Vec<(PathBuf, String)>,
+    dwo_file_name: String,
+}
+
+fn resolve_or_hash_confined_dtlto_input(
+    root_dir: &Path,
+    rel_path: &Path,
+    dtlto_dir: &Path,
+    precomputed_bc_digests: &HashMap<String, (String, u64)>,
+) -> Result<(String, u64), String> {
+    if root_dir == dtlto_dir
+        && rel_path.components().count() == 1
+        && let Some(file_name) = rel_path.to_str()
+        && let Some((digest, expected_size)) = precomputed_bc_digests.get(file_name)
+        && crate::dtlto_validate::is_valid_blake3_hex(digest)
+        && *expected_size <= crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES
+    {
+        let file = safe_fs::open_confined_regular_file(dtlto_dir, rel_path).map_err(|e| {
+            format!(
+                "failed opening confined DTLTO input {}: {e}",
+                rel_path.display()
+            )
+        })?;
+        let meta_len = file
+            .metadata()
+            .map_err(|e| {
+                format!(
+                    "failed stat on confined DTLTO input {}: {e}",
+                    rel_path.display()
+                )
+            })?
+            .len();
+        if meta_len == *expected_size {
+            return Ok((digest.clone(), *expected_size));
+        }
+    }
+    hash_confined_dtlto_input_bounded(root_dir, rel_path)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parse_and_validate_dist_file(
     dist_file_path: &str,
     emit_dir: &Path,
@@ -2026,6 +2074,7 @@ fn parse_and_validate_dist_file(
     parent_job_id: &str,
     tracked_emit_intermediates: &std::sync::Mutex<HashSet<PathBuf>>,
     split_dwarf: Option<&DtltoSplitDwarfConfig>,
+    precomputed_bc_digests: &HashMap<String, (String, u64)>,
 ) -> Result<ParsedDistFile, String> {
     let raw_path = Path::new(dist_file_path);
     let (dist_root, dist_rel) = if let Some(rel) =
@@ -2080,39 +2129,14 @@ fn parse_and_validate_dist_file(
         target_triple,
     )?;
 
-    let mut hashed_cache: HashMap<(PathBuf, PathBuf), (String, u64)> = HashMap::new();
-    let mut canonical_index_cache: HashMap<(PathBuf, PathBuf), String> = HashMap::new();
-    let mut digest_to_host_file: HashMap<String, ConfinedHostFile> = HashMap::new();
-    let mut job_specs = Vec::with_capacity(dist.jobs.len());
+    // Pass 1: structural validation and deterministic unique input collection.
+    let mut parsed_jobs = Vec::with_capacity(dist.jobs.len());
     let mut job_out_rels = Vec::with_capacity(dist.jobs.len());
     let mut seen_dwo_rels: HashSet<String> = HashSet::new();
     let mut job_dwo_rel_paths: Vec<Option<String>> = Vec::with_capacity(dist.jobs.len());
-
-    let mut hash_or_cached = |root_dir: &Path, rel_path: &Path| -> Result<(String, u64), String> {
-        let cache_key = (root_dir.to_path_buf(), rel_path.to_path_buf());
-        if let Some((digest, size_bytes)) = hashed_cache.get(&cache_key) {
-            return Ok((digest.clone(), *size_bytes));
-        }
-        let (digest, size_bytes) = hash_confined_dtlto_input_bounded(root_dir, rel_path)?;
-        if !digest_to_host_file.contains_key(&digest) {
-            if digest_to_host_file.len() >= crate::dtlto_validate::MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH {
-                return Err(format!(
-                    "DTLTO unique inputs exceed max ({})",
-                    crate::dtlto_validate::MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH
-                ));
-            }
-            digest_to_host_file.insert(
-                digest.clone(),
-                ConfinedHostFile {
-                    root_dir: root_dir.to_path_buf(),
-                    rel_path: rel_path.to_path_buf(),
-                    size_bytes,
-                },
-            );
-        }
-        hashed_cache.insert(cache_key, (digest.clone(), size_bytes));
-        Ok((digest, size_bytes))
-    };
+    let mut unique_inputs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut seen_inputs: HashSet<(PathBuf, PathBuf)> = HashSet::new();
+    let mut seen_indexes: HashSet<(PathBuf, PathBuf)> = HashSet::new();
 
     for (idx, job) in dist.jobs.iter().enumerate() {
         let (primary, idx_path, out_path) = parse_single_dtlto_job_args(&job.args)?;
@@ -2186,7 +2210,10 @@ fn parse_and_validate_dist_file(
             job_dwo_rel_paths.push(None);
             String::new()
         };
-        let (primary_bc_digest, primary_bc_raw_size) = hash_or_cached(dtlto_dir, &primary_rel)?;
+        let primary_key = (dtlto_dir.to_path_buf(), primary_rel.clone());
+        if seen_inputs.insert(primary_key.clone()) {
+            unique_inputs.push(primary_key);
+        }
 
         let (idx_root, idx_rel) = if let Some(rel) =
             safe_fs::resolve_rel_under_root(emit_dir, "/__shardc__/emit", Path::new(idx_path))
@@ -2212,15 +2239,13 @@ fn parse_and_validate_dist_file(
                 "DTLTO job {idx} index {idx_path:?} escapes emit/dtlto roots"
             ));
         };
-        let (index_bc_digest, _index_bc_raw_size) = hash_or_cached(idx_root, &idx_rel)?;
-        let index_bc_name = format!("{index_bc_digest}.thinlto.bc");
-        let canonical_index_digest = canonical_index_cache
-            .entry((idx_root.to_path_buf(), idx_rel.clone()))
-            .or_insert_with(|| compute_confined_canonical_thinlto_index_digest(idx_root, &idx_rel))
-            .clone();
+        let idx_key = (idx_root.to_path_buf(), idx_rel.clone());
+        seen_indexes.insert(idx_key.clone());
+        if seen_inputs.insert(idx_key.clone()) {
+            unique_inputs.push(idx_key);
+        }
 
-        let mut imports = Vec::with_capacity(job.inputs.len() - 2);
-        let mut heaviest_import: Option<(u64, String)> = None;
+        let mut imp_rels = Vec::with_capacity(job.inputs.len() - 2);
         for imp_path in &job.inputs[2..] {
             let imp_rel = safe_fs::resolve_rel_under_root(
                 dtlto_dir,
@@ -2239,7 +2264,143 @@ fn parse_and_validate_dist_file(
                 .to_str()
                 .ok_or_else(|| format!("DTLTO job {idx} import filename is not UTF-8"))?
                 .to_string();
-            let (imp_digest, imp_size) = hash_or_cached(dtlto_dir, &imp_rel)?;
+            let imp_key = (dtlto_dir.to_path_buf(), imp_rel.clone());
+            if seen_inputs.insert(imp_key.clone()) {
+                unique_inputs.push(imp_key);
+            }
+            imp_rels.push((imp_rel, imp_name));
+        }
+
+        parsed_jobs.push(ParsedDistJobPaths {
+            primary_rel,
+            primary_bc_name,
+            idx_root: idx_root.to_path_buf(),
+            idx_rel,
+            imp_rels,
+            dwo_file_name,
+        });
+    }
+
+    // Pass 2: parallel resolve/hash + .thinlto.bc index canonicalization.
+    let resolve_hash_and_canon =
+        |root_dir: &Path, rel_path: &Path| -> Result<(String, u64, Option<String>), String> {
+            let (digest, size_bytes) = resolve_or_hash_confined_dtlto_input(
+                root_dir,
+                rel_path,
+                dtlto_dir,
+                precomputed_bc_digests,
+            )?;
+            let canonical_index_digest =
+                if seen_indexes.contains(&(root_dir.to_path_buf(), rel_path.to_path_buf())) {
+                    Some(compute_confined_canonical_thinlto_index_digest(
+                        root_dir, rel_path,
+                    ))
+                } else {
+                    None
+                };
+            Ok((digest, size_bytes, canonical_index_digest))
+        };
+
+    let mut resolved_slots: Vec<Result<(String, u64, Option<String>), String>> =
+        Vec::with_capacity(unique_inputs.len());
+    if unique_inputs.len() < 2 {
+        for (root_dir, rel_path) in &unique_inputs {
+            resolved_slots.push(resolve_hash_and_canon(root_dir, rel_path));
+        }
+    } else {
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(unique_inputs.len());
+        let next_idx = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let slots: Vec<ParallelSlot<(String, u64, Option<String>)>> = (0..unique_inputs.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+
+        std::thread::scope(|s| {
+            for _ in 0..worker_count {
+                s.spawn(|| {
+                    loop {
+                        if abort.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= unique_inputs.len() {
+                            break;
+                        }
+                        let (root_dir, rel_path) = &unique_inputs[idx];
+                        let res = resolve_hash_and_canon(root_dir, rel_path);
+                        if res.is_err() {
+                            abort.store(true, Ordering::Release);
+                        }
+                        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    }
+                });
+            }
+        });
+
+        for slot in &slots {
+            let slot_res = slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_else(|| Err("parallel DTLTO input hashing aborted".to_string()));
+            resolved_slots.push(slot_res);
+        }
+    }
+
+    // Pass 3: deterministic assembly (first-appearance order & error selection).
+    let mut hashed_cache: HashMap<(PathBuf, PathBuf), (String, u64)> =
+        HashMap::with_capacity(unique_inputs.len());
+    let mut canonical_index_cache: HashMap<(PathBuf, PathBuf), String> =
+        HashMap::with_capacity(seen_indexes.len());
+    let mut digest_to_host_file: HashMap<String, ConfinedHostFile> =
+        HashMap::with_capacity(unique_inputs.len());
+
+    for (key, slot_res) in unique_inputs.into_iter().zip(resolved_slots) {
+        let (digest, size_bytes, canonical_opt) = slot_res?;
+        if !digest_to_host_file.contains_key(&digest) {
+            if digest_to_host_file.len() >= crate::dtlto_validate::MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH
+            {
+                return Err(format!(
+                    "DTLTO unique inputs exceed max ({})",
+                    crate::dtlto_validate::MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH
+                ));
+            }
+            digest_to_host_file.insert(
+                digest.clone(),
+                ConfinedHostFile {
+                    root_dir: key.0.clone(),
+                    rel_path: key.1.clone(),
+                    size_bytes,
+                },
+            );
+        }
+        if let Some(canon_digest) = canonical_opt {
+            canonical_index_cache.insert(key.clone(), canon_digest);
+        }
+        hashed_cache.insert(key, (digest, size_bytes));
+    }
+
+    let mut job_specs = Vec::with_capacity(parsed_jobs.len());
+    for (idx, job) in parsed_jobs.into_iter().enumerate() {
+        let (primary_bc_digest, primary_bc_raw_size) =
+            hashed_cache[&(dtlto_dir.to_path_buf(), job.primary_rel)].clone();
+        let idx_key = (job.idx_root, job.idx_rel);
+        let (index_bc_digest, _index_bc_raw_size) = hashed_cache[&idx_key].clone();
+        let index_bc_name = format!("{index_bc_digest}.thinlto.bc");
+        let canonical_index_digest = canonical_index_cache
+            .get(&idx_key)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut imports = Vec::with_capacity(job.imp_rels.len());
+        let mut heaviest_import: Option<(u64, String)> = None;
+        for (imp_rel, imp_name) in job.imp_rels {
+            let (imp_digest, imp_size) =
+                hashed_cache[&(dtlto_dir.to_path_buf(), imp_rel)].clone();
             let replace_heaviest = match &heaviest_import {
                 None => true,
                 Some((best_size, best_digest)) => {
@@ -2258,14 +2419,14 @@ fn parse_and_validate_dist_file(
 
         job_specs.push(crate::proto::ThinLtoJobSpec {
             job_index: idx as u32,
-            primary_bc_name,
+            primary_bc_name: job.primary_bc_name,
             primary_bc_digest,
             index_bc_name,
             index_bc_digest,
             imports,
             primary_bc_raw_size,
             cluster_affinity_digest,
-            dwo_file_name,
+            dwo_file_name: job.dwo_file_name,
             canonical_index_digest,
         });
     }
@@ -2491,6 +2652,11 @@ async fn cleanup_dtlto_abort_state(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    state
+        .staged_bc_digests
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     let batch_id = {
         let mut guard = state
             .active_batch_id
@@ -2605,6 +2771,11 @@ async fn handle_dtlto_ipc_connection(
 
     let dist_file_path = match req {
         crate::worker::lld_driver::LldDtltoIpcRequest::CleanupForFallback { reason } => {
+            abort_state
+                .staged_bc_digests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             let cleanup_res =
                 cleanup_dtlto_intermediates_async(&dtlto_dir, &emit_dir, &tracked_emit_intermediates)
                     .await;
@@ -2977,6 +3148,17 @@ async fn handle_dtlto_ipc_connection(
                                                     .lock()
                                                     .unwrap_or_else(|e| e.into_inner()) =
                                                     pending_remote_dwos;
+                                                abort_state
+                                                    .staged_bc_digests
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .clear();
+                                            } else {
+                                                *abort_state
+                                                    .staged_bc_digests
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner()) =
+                                                    staged.staged_bc_digests;
                                             }
                                             serialized.push('\n');
                                             Ok((serialized, staged.pins))
@@ -3083,6 +3265,12 @@ async fn handle_dtlto_ipc_connection(
     }
 
     let distribute_start = std::time::Instant::now();
+    let precomputed_bc_digests = std::mem::take(
+        &mut *abort_state
+            .staged_bc_digests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
     let parse_res = {
         let emit_dir_c = emit_dir.clone();
         let dtlto_dir_c = dtlto_dir.clone();
@@ -3101,6 +3289,7 @@ async fn handle_dtlto_ipc_connection(
                 &job_id_c,
                 &tracked_c,
                 split_dwarf_c.as_ref(),
+                &precomputed_bc_digests,
             )
         })
         .await
@@ -7754,6 +7943,11 @@ impl Executor for LocalProcessExecutor {
                             .clear();
                         dtlto_abort_state
                             .tier1_dwo_rels
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear();
+                        dtlto_abort_state
+                            .staged_bc_digests
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clear();
@@ -16433,6 +16627,7 @@ done
 
         // 1. Valid dist-file.json parsing & flag stripping.
         let tracked = std::sync::Mutex::new(HashSet::new());
+        let empty_digests = HashMap::new();
         let parsed = parse_and_validate_dist_file(
             "/__shardc__/emit/bin.dist-file.json",
             &emit_dir,
@@ -16442,6 +16637,7 @@ done
             "job-1",
             &tracked,
             None,
+            &empty_digests,
         )
         .expect("valid dist-file.json must parse");
         assert_eq!(
@@ -16507,6 +16703,7 @@ done
                     "job-1",
                     &tracked,
                     None,
+                    &empty_digests,
                 )
                 .is_err()
             );
@@ -16536,6 +16733,7 @@ done
                 "job-1",
                 &tracked,
                 None,
+                &empty_digests,
             )
             .is_err()
         );
@@ -16567,6 +16765,7 @@ done
                 "job-1",
                 &tracked,
                 None,
+                &empty_digests,
             )
             .is_err()
         );
@@ -17133,6 +17332,7 @@ with open(out_dir + "/output.o", "wb") as f:
         .unwrap();
 
         let tracked = std::sync::Mutex::new(HashSet::new());
+        let empty_digests = HashMap::new();
         let parsed = parse_and_validate_dist_file(
             "/__shardc__/emit/out.dist-file.json",
             &emit_dir,
@@ -17142,6 +17342,7 @@ with open(out_dir + "/output.o", "wb") as f:
             "job-dist-hints",
             &tracked,
             None,
+            &empty_digests,
         )
         .expect("dist-file.json must parse");
 
@@ -20037,6 +20238,7 @@ with open(out_dir + "/output.dwo", "wb") as f:
         std::fs::write(emit_dir.join("bin.dist-file.json"), serde_json::to_vec(&dist_json).unwrap()).unwrap();
 
         let tracked = std::sync::Mutex::new(HashSet::new());
+        let empty_digests = HashMap::new();
         let parsed = parse_and_validate_dist_file(
             "/__shardc__/emit/bin.dist-file.json",
             &emit_dir,
@@ -20046,6 +20248,7 @@ with open(out_dir + "/output.dwo", "wb") as f:
             "job-canon",
             &tracked,
             None,
+            &empty_digests,
         )
         .expect("dist-file with valid and dummy indexes must parse");
 
@@ -20099,6 +20302,318 @@ with open(out_dir + "/output.dwo", "wb") as f:
         assert_eq!(
             compute_confined_canonical_thinlto_index_digest(&emit_dir, Path::new("oversize.thinlto.bc")),
             ""
+        );
+    }
+
+    #[tokio::test]
+    async fn parse_and_validate_dist_file_reuses_precomputed_bc_digests_and_falls_back_on_size_mismatch() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as TokioBufReader};
+
+        struct NoopDtltoBridge;
+
+        #[async_trait::async_trait]
+        impl DtltoHostBridge for NoopDtltoBridge {
+            async fn submit_and_upload_missing(
+                &self,
+                _submit: crate::proto::ThinLtoBatchSubmit,
+                _digest_to_host_file: HashMap<String, ConfinedHostFile>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+
+            async fn run_batch_and_collect_results(
+                &self,
+                _batch_id: &str,
+                _parent_job_id: &str,
+                _job_count: usize,
+            ) -> Result<DtltoBatchExecutionOutcome, String> {
+                Ok(DtltoBatchExecutionOutcome {
+                    results: Vec::new(),
+                })
+            }
+
+            async fn download_output_object(
+                &self,
+                _digest: &str,
+                _expected_raw_size: u64,
+            ) -> Result<Vec<u8>, String> {
+                Err("not used".to_string())
+            }
+
+            async fn cancel_batch(&self, _batch_id: &str, _parent_job_id: &str, _reason: &str) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let emit_dir = dir.path().join("emit");
+        let dtlto_dir = dir.path().join("dtlto");
+        let work_dir = dir.path().join("work");
+        std::fs::create_dir_all(&emit_dir).unwrap();
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let matched_bytes = b"BC\xc0\xde-matched-bitcode";
+        let mismatch_bytes = b"BC\xc0\xde-mismatched-bitcode";
+        let import_bytes = b"BC\xc0\xde-imported-bitcode";
+        let idx0_bytes = b"BC\xc0\xde-index-zero";
+        let idx1_bytes = b"BC\xc0\xde-index-one";
+
+        let matched_real_digest = blake3::hash(matched_bytes).to_hex().to_string();
+        let mismatch_real_digest = blake3::hash(mismatch_bytes).to_hex().to_string();
+        let import_real_digest = blake3::hash(import_bytes).to_hex().to_string();
+
+        std::fs::write(dtlto_dir.join("matched.bc"), matched_bytes).unwrap();
+        std::fs::write(dtlto_dir.join("mismatch.bc"), mismatch_bytes).unwrap();
+        std::fs::write(dtlto_dir.join("import.bc"), import_bytes).unwrap();
+        std::fs::write(emit_dir.join("j0.thinlto.bc"), idx0_bytes).unwrap();
+        std::fs::write(emit_dir.join("j1.thinlto.bc"), idx1_bytes).unwrap();
+
+        let dist_json = serde_json::json!({
+            "common": {
+                "args": [
+                    crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER,
+                    "-c",
+                    "--target=x86_64-unknown-linux-gnu",
+                    "-O2"
+                ],
+                "inputs": []
+            },
+            "jobs": [
+                {
+                    "args": [
+                        "/__shardc__/dtlto/matched.bc",
+                        "-fthinlto-index=/__shardc__/emit/j0.thinlto.bc",
+                        "-o",
+                        "/__shardc__/emit/j0.o"
+                    ],
+                    "inputs": [
+                        "/__shardc__/dtlto/matched.bc",
+                        "/__shardc__/emit/j0.thinlto.bc",
+                        "/__shardc__/dtlto/import.bc"
+                    ],
+                    "outputs": ["/__shardc__/emit/j0.o"]
+                },
+                {
+                    "args": [
+                        "/__shardc__/dtlto/mismatch.bc",
+                        "-fthinlto-index=/__shardc__/emit/j1.thinlto.bc",
+                        "-o",
+                        "/__shardc__/emit/j1.o"
+                    ],
+                    "inputs": [
+                        "/__shardc__/dtlto/mismatch.bc",
+                        "/__shardc__/emit/j1.thinlto.bc"
+                    ],
+                    "outputs": ["/__shardc__/emit/j1.o"]
+                }
+            ]
+        });
+        std::fs::write(
+            emit_dir.join("bin.dist-file.json"),
+            serde_json::to_vec(&dist_json).unwrap(),
+        )
+        .unwrap();
+
+        // 1. Sentinel valid digest on matched.bc proves precomputed digest is reused without
+        //    reading file contents; size mismatch on mismatch.bc falls back to real BLAKE3 hash.
+        let sentinel_digest = "a".repeat(64);
+        let stale_digest = "b".repeat(64);
+        let mut precomputed_sentinel = HashMap::new();
+        precomputed_sentinel.insert(
+            "matched.bc".to_string(),
+            (sentinel_digest.clone(), matched_bytes.len() as u64),
+        );
+        precomputed_sentinel.insert(
+            "mismatch.bc".to_string(),
+            (stale_digest, mismatch_bytes.len() as u64 + 7),
+        );
+
+        let tracked = std::sync::Mutex::new(HashSet::new());
+        let parsed_sentinel = parse_and_validate_dist_file(
+            "/__shardc__/emit/bin.dist-file.json",
+            &emit_dir,
+            &dtlto_dir,
+            "x86_64-unknown-linux-gnu",
+            22,
+            "job-precomputed",
+            &tracked,
+            None,
+            &precomputed_sentinel,
+        )
+        .expect("dist-file with precomputed and mismatched entries must parse");
+        assert_eq!(parsed_sentinel.submit.jobs[0].primary_bc_digest, sentinel_digest);
+        assert_eq!(
+            parsed_sentinel.submit.jobs[0].primary_bc_raw_size,
+            matched_bytes.len() as u64
+        );
+        assert_eq!(
+            parsed_sentinel.submit.jobs[1].primary_bc_digest,
+            mismatch_real_digest
+        );
+        assert_eq!(
+            parsed_sentinel.submit.jobs[1].primary_bc_raw_size,
+            mismatch_bytes.len() as u64
+        );
+
+        // 2. Real precomputed digests + parallel index canonicalization produce identical
+        //    ThinLtoBatchSubmit (ignoring random batch_id) as an empty precomputed map.
+        let mut precomputed_real = HashMap::new();
+        precomputed_real.insert(
+            "matched.bc".to_string(),
+            (matched_real_digest, matched_bytes.len() as u64),
+        );
+        precomputed_real.insert(
+            "import.bc".to_string(),
+            (import_real_digest, import_bytes.len() as u64),
+        );
+        precomputed_real.insert(
+            "mismatch.bc".to_string(),
+            ("c".repeat(64), mismatch_bytes.len() as u64 + 1),
+        );
+        let parsed_precomputed = parse_and_validate_dist_file(
+            "/__shardc__/emit/bin.dist-file.json",
+            &emit_dir,
+            &dtlto_dir,
+            "x86_64-unknown-linux-gnu",
+            22,
+            "job-compare",
+            &tracked,
+            None,
+            &precomputed_real,
+        )
+        .expect("real precomputed map must parse");
+        let empty_digests = HashMap::new();
+        let mut parsed_empty = parse_and_validate_dist_file(
+            "/__shardc__/emit/bin.dist-file.json",
+            &emit_dir,
+            &dtlto_dir,
+            "x86_64-unknown-linux-gnu",
+            22,
+            "job-compare",
+            &tracked,
+            None,
+            &empty_digests,
+        )
+        .expect("empty precomputed map must parse");
+        parsed_empty.submit.batch_id = parsed_precomputed.submit.batch_id.clone();
+        assert_eq!(parsed_precomputed.submit, parsed_empty.submit);
+
+        // 3. Oversized (> MAX_DTLTO_SINGLE_INPUT_BYTES) precomputed entry falls through to
+        //    hash_confined_dtlto_input_bounded and fails cleanly.
+        let oversize_len = crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES + 1;
+        {
+            let f = std::fs::File::create(dtlto_dir.join("oversize.bc")).unwrap();
+            f.set_len(oversize_len).unwrap();
+        }
+        let oversize_json = serde_json::json!({
+            "common": {
+                "args": [crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER, "-c", "-O2"],
+                "inputs": []
+            },
+            "jobs": [{
+                "args": [
+                    "/__shardc__/dtlto/oversize.bc",
+                    "-fthinlto-index=/__shardc__/emit/j0.thinlto.bc",
+                    "-o",
+                    "/__shardc__/emit/oversize.o"
+                ],
+                "inputs": [
+                    "/__shardc__/dtlto/oversize.bc",
+                    "/__shardc__/emit/j0.thinlto.bc"
+                ],
+                "outputs": ["/__shardc__/emit/oversize.o"]
+            }]
+        });
+        std::fs::write(
+            emit_dir.join("oversize.dist-file.json"),
+            serde_json::to_vec(&oversize_json).unwrap(),
+        )
+        .unwrap();
+        let mut precomputed_oversize = HashMap::new();
+        precomputed_oversize.insert("oversize.bc".to_string(), ("d".repeat(64), oversize_len));
+        let oversize_err = parse_and_validate_dist_file(
+            "/__shardc__/emit/oversize.dist-file.json",
+            &emit_dir,
+            &dtlto_dir,
+            "x86_64-unknown-linux-gnu",
+            22,
+            "job-oversize",
+            &tracked,
+            None,
+            &precomputed_oversize,
+        )
+        .err()
+        .expect("oversize precomputed entry must fall back to bounded hashing and fail");
+        assert!(
+            oversize_err.contains("exceeds cap"),
+            "unexpected oversize error: {oversize_err}"
+        );
+
+        // 4. CleanupForFallback clears abort_state.staged_bc_digests.
+        let abort_state = Arc::new(DtltoAbortState::default());
+        abort_state.staged_bc_digests.lock().unwrap().insert(
+            "matched.bc".to_string(),
+            ("e".repeat(64), matched_bytes.len() as u64),
+        );
+        let leader_cfg = DtltoLinkLeaderConfig {
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            tenant_id: String::new(),
+            bridge: Arc::new(NoopDtltoBridge),
+            local_clang_bin: None,
+            work_dir,
+            transparent_dtlto: false,
+            scoped_rlib_dtlto: false,
+            prelink_cache: None,
+            cas: None,
+            mold_bin: None,
+            rlib_unpack_cache: None,
+            input_rlib_digests: Arc::new(HashMap::new()),
+            split_dwarf: None,
+            rlib_split_fetcher: None,
+            rlib_split_publisher: None,
+        };
+        let (cli, srv) = tokio::net::UnixStream::pair().unwrap();
+        let tracked_arc = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let (_, resp_fb) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv,
+                "job-fb".to_string(),
+                emit_dir,
+                dtlto_dir,
+                leader_cfg,
+                WorkerSandboxMode::None,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                tracked_arc,
+                Arc::clone(&abort_state),
+                None,
+                true,
+                false,
+            ),
+            async move {
+                let mut client_stream = cli;
+                let req = crate::worker::lld_driver::LldDtltoIpcRequest::CleanupForFallback {
+                    reason: "test cleanup".to_string(),
+                };
+                let json = serde_json::to_string(&req).unwrap();
+                client_stream
+                    .write_all(format!("{json}\n").as_bytes())
+                    .await
+                    .unwrap();
+                client_stream.flush().await.unwrap();
+                let mut reader = TokioBufReader::new(client_stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                serde_json::from_str::<crate::worker::lld_driver::LldDtltoIpcResponse>(line.trim())
+                    .unwrap()
+            }
+        );
+        assert!(resp_fb.ok, "CleanupForFallback failed: {}", resp_fb.error);
+        assert!(
+            abort_state.staged_bc_digests.lock().unwrap().is_empty(),
+            "CleanupForFallback must clear staged_bc_digests"
         );
     }
 }

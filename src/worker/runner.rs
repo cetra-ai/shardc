@@ -214,7 +214,7 @@ impl Drop for ActiveToolchainUseGuard {
 }
 
 const WORKER_CAS_POOL_SIZE: usize = 4;
-const MAX_WORKER_CONCURRENT_CAS_DOWNLOADS: usize = 16;
+const MAX_WORKER_CONCURRENT_CAS_DOWNLOADS: usize = 32;
 const BATCH_DOWNLOAD_MAX_DIGESTS: usize = 64;
 const MAX_CONCURRENT_BG_UPLOADS: usize = 4;
 const MAX_BG_UPLOAD_STAGED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -223,8 +223,8 @@ const DELTA_DEFER_FULL_UPLOAD_MIN_BYTES: u64 = 64 * 1024 * 1024;
 const UPLOAD_STAGING_DIR_NAME: &str = ".upload-staging";
 
 const COMPLETED_DTLTO_PACK_CACHE_CAP: usize = 1024;
-const DTLTO_S3_UPLOAD_CONCURRENCY: usize = 16;
-const DTLTO_S3_DOWNLOAD_CONCURRENCY: usize = 8;
+const DTLTO_S3_UPLOAD_CONCURRENCY: usize = 32;
+const DTLTO_S3_DOWNLOAD_CONCURRENCY: usize = 16;
 const DTLTO_S3_STANDALONE_STREAM_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 const DTLTO_S3_ZSTD_WINDOW_LOG_MAX: u32 = 27;
 const DTLTO_S3_PUT_MAX_ATTEMPTS: usize = 3;
@@ -26681,7 +26681,7 @@ mod tests {
                 };
 
                 let giant_len =
-                    crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_THRESHOLD_BYTES;
+                    crate::worker::rlib_unpack::LARGE_BITCODE_SPLIT_THRESHOLD_BYTES;
                 write_ar_hdr(&mut f, "giant.rcgu.o/", giant_len);
                 let giant_start = f.stream_position().unwrap();
                 f.write_all(&crate::worker::bitcode::LLVM_BITCODE_MAGIC)
