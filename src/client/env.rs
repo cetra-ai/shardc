@@ -672,12 +672,34 @@ fn scan_balanced_macro_span(bytes: &[u8], delim_idx: usize) -> Option<usize> {
 /// Scans Rust source bytes in a single linear pass for `env!("...")` and
 /// `option_env!("...")` keys, handling line comments, nested block comments,
 /// char/byte-char literals, lifetimes, raw identifiers, and raw strings.
+#[cfg(test)]
 fn scan_rs_bytes_for_env_macros(
     bytes: &[u8],
     scan_doc_comments: bool,
     out_keys: &mut HashSet<String>,
     found_bin_exe_prefix: &mut bool,
     found_tmpdir: &mut bool,
+) {
+    let mut has_non_include_out_dir_env = false;
+    scan_rs_bytes_for_env_macros_inner(
+        bytes,
+        scan_doc_comments,
+        false,
+        out_keys,
+        found_bin_exe_prefix,
+        found_tmpdir,
+        &mut has_non_include_out_dir_env,
+    );
+}
+
+fn scan_rs_bytes_for_env_macros_inner(
+    bytes: &[u8],
+    scan_doc_comments: bool,
+    in_include_macro: bool,
+    out_keys: &mut HashSet<String>,
+    found_bin_exe_prefix: &mut bool,
+    found_tmpdir: &mut bool,
+    has_non_include_out_dir_env: &mut bool,
 ) {
     let mut i = 0;
     while i < bytes.len() {
@@ -692,12 +714,14 @@ fn scan_rs_bytes_for_env_macros(
                     .iter()
                     .position(|&b| b == b'\n')
                     .map_or(bytes.len(), |off| i + 3 + off);
-                scan_rs_bytes_for_env_macros(
+                scan_rs_bytes_for_env_macros_inner(
                     &bytes[i + 3..line_end],
                     false,
+                    in_include_macro,
                     out_keys,
                     found_bin_exe_prefix,
                     found_tmpdir,
+                    has_non_include_out_dir_env,
                 );
                 i = line_end;
                 continue;
@@ -712,12 +736,14 @@ fn scan_rs_bytes_for_env_macros(
                 let end_i = try_skip_rust_non_code(bytes, i).unwrap_or(bytes.len());
                 if end_i >= i + 5 && &bytes[end_i - 2..end_i] == b"*/" {
                     for line in bytes[i + 3..end_i - 2].split(|&b| b == b'\n') {
-                        scan_rs_bytes_for_env_macros(
+                        scan_rs_bytes_for_env_macros_inner(
                             line,
                             false,
+                            in_include_macro,
                             out_keys,
                             found_bin_exe_prefix,
                             found_tmpdir,
+                            has_non_include_out_dir_env,
                         );
                     }
                 }
@@ -728,6 +754,28 @@ fn scan_rs_bytes_for_env_macros(
 
         if let Some(next_i) = try_skip_rust_non_code(bytes, i) {
             i = next_i;
+            continue;
+        }
+
+        if bytes[i] == b'i'
+            && is_ident_boundary(bytes, i)
+            && let Some(delim_idx) = match_include_macro_delimiter(bytes, i)
+        {
+            if let Some(after_close) = scan_balanced_macro_span(bytes, delim_idx) {
+                scan_rs_bytes_for_env_macros_inner(
+                    &bytes[delim_idx + 1..after_close - 1],
+                    scan_doc_comments,
+                    true,
+                    out_keys,
+                    found_bin_exe_prefix,
+                    found_tmpdir,
+                    has_non_include_out_dir_env,
+                );
+                i = after_close;
+            } else {
+                // Fail closed on unclosed/oversized include! span: scan remainder with in_include_macro = false.
+                i = delim_idx + 1;
+            }
             continue;
         }
 
@@ -749,6 +797,9 @@ fn scan_rs_bytes_for_env_macros(
                     }
                     if key == "CARGO_TARGET_TMPDIR" {
                         *found_tmpdir = true;
+                    }
+                    if key == "OUT_DIR" && !in_include_macro {
+                        *has_non_include_out_dir_env = true;
                     }
                     out_keys.insert(key);
                 }
@@ -790,6 +841,7 @@ struct RsEnvScanState {
     scan_doc_comments: bool,
     found_bin_exe: bool,
     found_tmpdir: bool,
+    has_non_include_out_dir_env: bool,
     discovered_keys: HashSet<String>,
     files_scanned: usize,
     bytes_scanned: usize,
@@ -848,12 +900,14 @@ impl RsEnvScanState {
         }
         self.files_scanned += 1;
         self.bytes_scanned += buf.len();
-        scan_rs_bytes_for_env_macros(
+        scan_rs_bytes_for_env_macros_inner(
             &buf,
             self.scan_doc_comments,
+            false,
             &mut self.discovered_keys,
             &mut self.found_bin_exe,
             &mut self.found_tmpdir,
+            &mut self.has_non_include_out_dir_env,
         );
         if partial && !self.on_demand_satisfied() {
             self.truncated = true;
@@ -889,6 +943,7 @@ impl RsEnvScanState {
 struct RsScanOutcome {
     include_bin_exe: bool,
     include_target_tmpdir: bool,
+    has_non_include_out_dir_env: bool,
     discovered_keys: HashSet<String>,
     truncated: bool,
 }
@@ -928,6 +983,7 @@ fn scan_crate_rs_for_env_with_limits(
         return RsScanOutcome {
             include_bin_exe: has_bin_exe_env,
             include_target_tmpdir: has_tmpdir_env,
+            has_non_include_out_dir_env: false,
             discovered_keys: HashSet::new(),
             truncated: false,
         };
@@ -937,6 +993,7 @@ fn scan_crate_rs_for_env_with_limits(
         return RsScanOutcome {
             include_bin_exe: false,
             include_target_tmpdir: false,
+            has_non_include_out_dir_env: false,
             discovered_keys: HashSet::new(),
             truncated: false,
         };
@@ -949,6 +1006,7 @@ fn scan_crate_rs_for_env_with_limits(
         scan_doc_comments,
         found_bin_exe: false,
         found_tmpdir: false,
+        has_non_include_out_dir_env: false,
         discovered_keys: HashSet::new(),
         files_scanned: 0,
         bytes_scanned: 0,
@@ -990,6 +1048,7 @@ fn scan_crate_rs_for_env_with_limits(
     RsScanOutcome {
         include_bin_exe: has_bin_exe_env && state.found_bin_exe,
         include_target_tmpdir: has_tmpdir_env && state.found_tmpdir,
+        has_non_include_out_dir_env: collect_general_keys && state.has_non_include_out_dir_env,
         discovered_keys: if collect_general_keys {
             state.discovered_keys
         } else {
@@ -1662,7 +1721,7 @@ pub fn collect_normalized_env_with_clippy_options(
 
     let uses_canonical_path_env_macro = rs_scan.discovered_keys.contains("CARGO_MANIFEST_DIR")
         || rs_scan.discovered_keys.contains("CARGO_MANIFEST_PATH")
-        || rs_scan.discovered_keys.contains("OUT_DIR")
+        || rs_scan.has_non_include_out_dir_env
         || options
             .direct_extern_crates
             .iter()
@@ -3052,6 +3111,125 @@ fn main() {
             },
         );
         assert!(with_rust_embed_impl.uses_canonical_path_env_macro);
+    }
+
+    #[test]
+    fn include_concat_env_out_dir_does_not_set_uses_canonical_path_env_macro_while_runtime_env_does() {
+        let tmp = TempDir::new().unwrap();
+        let include_crate = tmp.path().join("include_only");
+        let sibling_crate = tmp.path().join("include_with_sibling");
+        let runtime_crate = tmp.path().join("runtime_out");
+        let unclosed_crate = tmp.path().join("unclosed_include");
+        for d in [&include_crate, &sibling_crate, &runtime_crate, &unclosed_crate] {
+            fs::create_dir_all(d.join("src")).unwrap();
+        }
+        let include_rs = include_crate.join("src/lib.rs");
+        let sibling_rs = sibling_crate.join("src/lib.rs");
+        let runtime_rs = runtime_crate.join("src/lib.rs");
+        let unclosed_rs = unclosed_crate.join("src/lib.rs");
+
+        fs::write(
+            &include_rs,
+            "include!(concat!(env!(\"OUT_DIR\"), \"/foo.rs\"));\n",
+        )
+        .unwrap();
+        fs::write(
+            &sibling_rs,
+            "include!(concat!(env!(\"OUT_DIR\"), \"/\", env!(\"FOO\"), \".rs\"));\n\
+             include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/README.md\"));\n",
+        )
+        .unwrap();
+        fs::write(
+            &runtime_rs,
+            "pub fn f() -> &'static str { let p = env!(\"OUT_DIR\"); p }\n",
+        )
+        .unwrap();
+        fs::write(
+            &unclosed_rs,
+            "include!(concat!(env!(\"OUT_DIR\"), \"/foo.rs\";\n",
+        )
+        .unwrap();
+
+        let mut client_env = HashMap::new();
+        client_env.insert("OUT_DIR".to_string(), "/tmp/fake-out".to_string());
+        client_env.insert("FOO".to_string(), "bar".to_string());
+        client_env.insert("CARGO_MANIFEST_DIR".to_string(), "/tmp/fake-manifest".to_string());
+
+        let include_scan = scan_crate_rs_for_env(
+            Some(&include_crate),
+            Some(&include_rs),
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(include_scan.discovered_keys.contains("OUT_DIR"));
+        assert!(!include_scan.has_non_include_out_dir_env);
+
+        let include_res = collect_normalized_env_with_options(
+            &client_env,
+            Some(&include_crate),
+            Some(Path::new("/tmp/fake-out")),
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&include_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(!include_res.uses_canonical_path_env_macro);
+
+        let sibling_scan = scan_crate_rs_for_env(
+            Some(&sibling_crate),
+            Some(&sibling_rs),
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(sibling_scan.discovered_keys.contains("OUT_DIR"));
+        assert!(sibling_scan.discovered_keys.contains("FOO"));
+        assert!(sibling_scan.discovered_keys.contains("CARGO_MANIFEST_DIR"));
+        assert!(!sibling_scan.has_non_include_out_dir_env);
+
+        let sibling_res = collect_normalized_env_with_options(
+            &client_env,
+            Some(&sibling_crate),
+            Some(Path::new("/tmp/fake-out")),
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&sibling_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(sibling_res.uses_canonical_path_env_macro);
+
+        let runtime_res = collect_normalized_env_with_options(
+            &client_env,
+            Some(&runtime_crate),
+            Some(Path::new("/tmp/fake-out")),
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&runtime_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(runtime_res.uses_canonical_path_env_macro);
+
+        let unclosed_res = collect_normalized_env_with_options(
+            &client_env,
+            Some(&unclosed_crate),
+            Some(Path::new("/tmp/fake-out")),
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&unclosed_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(unclosed_res.uses_canonical_path_env_macro);
     }
 
     #[test]

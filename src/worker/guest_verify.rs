@@ -32,8 +32,8 @@ use crate::worker::bwrap::ClangCompileOutcome;
 use crate::worker::clang::{MAX_C_OBJECT_STDIO_BYTES, is_valid_object_for_target};
 use crate::worker::executor::{
     ElfGlibcTracker, ExecutionOutcome, MAX_EMIT_DIR_DIRS, MAX_EMIT_DIR_FILES,
-    MAX_EMIT_DIR_TOTAL_BYTES, MAX_MISSING_NATIVE_LIBS, MAX_PIPELINED_METADATA_EVENTS,
-    MAX_PIPELINED_RMETA_BYTES, MAX_RUSTC_STDIO_BYTES, MAX_STDERR_LINE_BYTES, OutputUploadEntry,
+    MAX_EMIT_DIR_TOTAL_BYTES, MAX_GUEST_PIPELINED_RMETA_BYTES, MAX_MISSING_NATIVE_LIBS,
+    MAX_PIPELINED_METADATA_EVENTS, MAX_RUSTC_STDIO_BYTES, MAX_STDERR_LINE_BYTES, OutputUploadEntry,
     OutputUploadPayload, inspect_opened_elf, is_msvc_pe_image_candidate,
     is_msvc_skip_leak_scan_ext, is_valid_missing_native_lib_component,
     validate_macho_arm64_executable_header, validate_pe32plus_amd64_image_bytes,
@@ -537,9 +537,9 @@ impl HostOutputBlobReceiver {
                 hdr.json_artifact_line.len()
             )));
         }
-        if hdr.total_size_bytes > MAX_PIPELINED_RMETA_BYTES as u64 {
+        if hdr.total_size_bytes > MAX_GUEST_PIPELINED_RMETA_BYTES as u64 {
             return Err(GuestProtocolViolation::Policy(format!(
-                "pipelined .rmeta size {} exceeds max {MAX_PIPELINED_RMETA_BYTES}",
+                "pipelined .rmeta size {} exceeds max {MAX_GUEST_PIPELINED_RMETA_BYTES}",
                 hdr.total_size_bytes
             )));
         }
@@ -2450,13 +2450,13 @@ mod tests {
     #[test]
     fn pipelined_metadata_verifier_enforces_rmeta_extension_size_cap_confirmation_and_non_zero_exit()
     {
-        // 1. > 64 MiB -> Policy
+        // 1. > MAX_GUEST_PIPELINED_RMETA_BYTES (64 MiB) -> Policy
         let mut r = HostOutputBlobReceiver::new(None);
         let err = r
             .begin_pipelined_metadata(RustcPipelinedMetadataHeader {
                 rel_path: "libfoo.rmeta".to_string(),
                 digest: EMPTY_BLAKE3_HEX.to_string(),
-                total_size_bytes: MAX_PIPELINED_RMETA_BYTES as u64 + 1,
+                total_size_bytes: MAX_GUEST_PIPELINED_RMETA_BYTES as u64 + 1,
                 json_artifact_line: Vec::new(),
             })
             .unwrap_err();
