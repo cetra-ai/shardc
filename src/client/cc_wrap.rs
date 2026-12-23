@@ -1484,9 +1484,11 @@ fn normalize_darwin_triple(raw: &str) -> Option<(&'static str, Option<String>)> 
 }
 
 fn normalize_linux_host_triple(raw: &str) -> Option<&'static str> {
-    if raw == "x86_64-linux-gnu" || (raw.starts_with("x86_64-") && raw.ends_with("-linux-gnu")) {
+    if matches!(raw, "x86_64-linux-gnu" | "x86_64-redhat-linux")
+        || (raw.starts_with("x86_64-") && raw.ends_with("-linux-gnu"))
+    {
         Some("x86_64-unknown-linux-gnu")
-    } else if raw == "aarch64-linux-gnu"
+    } else if matches!(raw, "aarch64-linux-gnu" | "aarch64-redhat-linux")
         || (raw.starts_with("aarch64-") && raw.ends_with("-linux-gnu"))
     {
         Some("aarch64-unknown-linux-gnu")
@@ -1495,20 +1497,138 @@ fn normalize_linux_host_triple(raw: &str) -> Option<&'static str> {
     }
 }
 
+fn is_gcc_compiler_banner(version_banner: &str) -> bool {
+    let lower = version_banner.to_ascii_lowercase();
+    !lower.contains("clang")
+        && (lower.contains("gcc")
+            || lower.contains("g++")
+            || lower.contains("free software foundation"))
+}
+
+fn is_c_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')
+}
+
+/// Returns `true` iff `ident` appears as a whole C identifier token in `haystack`.
+fn contains_c_ident(haystack: &[u8], ident: &[u8]) -> bool {
+    if ident.is_empty() || haystack.len() < ident.len() {
+        return false;
+    }
+    let mut pos = 0;
+    while let Some(rel) = haystack[pos..].windows(ident.len()).position(|w| w == ident) {
+        let start = pos + rel;
+        let end = start + ident.len();
+        let left_ok = start == 0 || !is_c_ident_byte(haystack[start - 1]);
+        let right_ok = end == haystack.len() || !is_c_ident_byte(haystack[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+/// Returns `true` if `haystack` already contains an explicit `typedef ... <ident>;`
+/// declaration on a single statement (e.g. from C++ or custom compat headers).
+fn has_existing_typedef_for_ident(haystack: &[u8], ident: &[u8]) -> bool {
+    // Look for whole-token `typedef` followed by ASCII whitespace and within 64 bytes
+    // (without `;`) by whole-token `ident` + optional whitespace + `;`.
+    let needle = b"typedef";
+    let mut pos = 0;
+    while let Some(rel) = haystack[pos..].windows(needle.len()).position(|w| w == needle) {
+        let start = pos + rel;
+        let after_kw = start + needle.len();
+        let left_ok = start == 0 || !is_c_ident_byte(haystack[start - 1]);
+        let right_ws = haystack
+            .get(after_kw)
+            .is_some_and(u8::is_ascii_whitespace);
+        if left_ok && right_ws {
+            let window_end = (after_kw + 64).min(haystack.len());
+            let slice = &haystack[after_kw..window_end];
+            if let Some(semi) = slice.iter().position(|&b| b == b';') {
+                let stmt = &slice[..semi];
+                let trimmed_end = stmt
+                    .iter()
+                    .rposition(|b| !b.is_ascii_whitespace())
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                let trimmed = &stmt[..trimmed_end];
+                if trimmed.len() >= ident.len()
+                    && trimmed.ends_with(ident)
+                    && (trimmed.len() == ident.len()
+                        || !is_c_ident_byte(trimmed[trimmed.len() - ident.len() - 1]))
+                {
+                    return true;
+                }
+            }
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+/// Builds a single-line `__extension__ typedef` compatibility preamble for Linux C
+/// translation units preprocessed by GCC whose glibc headers emit GCC-only TS 18661-3
+/// keywords (`_Float32`, `_Float64`, `_Float32x`, `_Float64x`, `_Float128`) rejected
+/// by Clang in `-x cpp-output` mode. Emitted before line 1 (`# 1 "..."`) so all
+/// subsequent line numbers in diagnostics and DWARF debug info remain unchanged.
+fn build_gcc_to_clang_compat_preamble(
+    target_triple: &str,
+    language: &str,
+    normalized_preprocessed: &[u8],
+) -> Vec<u8> {
+    if language != "c" {
+        return Vec::new();
+    }
+    let f128_typedef: &[u8] = match target_triple {
+        "x86_64-unknown-linux-gnu" => b"__extension__ typedef __float128 _Float128;",
+        "aarch64-unknown-linux-gnu" => b"__extension__ typedef long double _Float128;",
+        _ => return Vec::new(),
+    };
+    let specs: &[(&[u8], &[u8])] = &[
+        (b"_Float32", b"__extension__ typedef float _Float32;"),
+        (b"_Float64", b"__extension__ typedef double _Float64;"),
+        (b"_Float32x", b"__extension__ typedef double _Float32x;"),
+        (b"_Float64x", b"__extension__ typedef long double _Float64x;"),
+        (b"_Float128", f128_typedef),
+    ];
+    let mut out = Vec::new();
+    for &(ident, decl) in specs {
+        if contains_c_ident(normalized_preprocessed, ident)
+            && !has_existing_typedef_for_ident(normalized_preprocessed, ident)
+        {
+            if !out.is_empty() {
+                out.push(b' ');
+            }
+            out.extend_from_slice(decl);
+        }
+    }
+    if !out.is_empty() {
+        out.push(b'\n');
+    }
+    out
+}
+
+fn has_explicit_std_flag(flags: &[String]) -> bool {
+    flags
+        .iter()
+        .any(|f| f == "-ansi" || f.starts_with("-std=") || f.starts_with("--std="))
+}
+
 /// Builds a pre-validated remote `ExecuteCRequest` when the invocation targets an
 /// allowlisted Darwin or Linux target with remote-safe flags, or returns `None`
 /// to stay on the local compiler.
 #[allow(clippy::too_many_arguments)]
-pub fn build_remote_c_request(
+pub fn build_remote_c_request<'a>(
     args: &[String],
     inv: &CcInvocation,
     identity: &CompilerIdentity,
     roots: &[(String, Cow<'static, str>)],
     env: &HashMap<String, String>,
-    normalized_preprocessed: &[u8],
+    normalized_preprocessed: &'a [u8],
     output_rel_path: &str,
     no_cache: bool,
-) -> Option<crate::proto::ExecuteCRequest> {
+) -> Option<(crate::proto::ExecuteCRequest, Cow<'a, [u8]>)> {
     for var in [
         "IPHONEOS_DEPLOYMENT_TARGET",
         "TVOS_DEPLOYMENT_TARGET",
@@ -1596,7 +1716,38 @@ pub fn build_remote_c_request(
         idx += 1;
     }
 
-    let preprocessed_digest = blake3::hash(normalized_preprocessed).to_hex().to_string();
+    let remote_preprocessed: Cow<'a, [u8]> = if is_gcc_compiler_banner(&identity.version_banner)
+        && inv.language_mode == "c"
+        && matches!(
+            target_triple.as_str(),
+            "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
+        ) {
+        if !has_explicit_std_flag(&remote_compile_flags)
+            && (contains_subslice(normalized_preprocessed, b"typeof(nullptr)")
+                || contains_subslice(normalized_preprocessed, b"__typeof__(nullptr)"))
+        {
+            remote_compile_flags.push("-std=gnu23".to_string());
+        }
+        let preamble = build_gcc_to_clang_compat_preamble(
+            &target_triple,
+            &inv.language_mode,
+            normalized_preprocessed,
+        );
+        if preamble.is_empty() {
+            Cow::Borrowed(normalized_preprocessed)
+        } else {
+            let mut combined = Vec::with_capacity(preamble.len() + normalized_preprocessed.len());
+            combined.extend_from_slice(&preamble);
+            combined.extend_from_slice(normalized_preprocessed);
+            Cow::Owned(combined)
+        }
+    } else {
+        Cow::Borrowed(normalized_preprocessed)
+    };
+
+    let preprocessed_digest = blake3::hash(remote_preprocessed.as_ref())
+        .to_hex()
+        .to_string();
     let req = crate::proto::ExecuteCRequest {
         protocol_version: crate::proto::PROTOCOL_VERSION,
         target_triple,
@@ -1604,7 +1755,7 @@ pub fn build_remote_c_request(
         language: inv.language_mode.clone(),
         compile_flags: remote_compile_flags,
         preprocessed_digest,
-        preprocessed_size_bytes: normalized_preprocessed.len() as u64,
+        preprocessed_size_bytes: remote_preprocessed.len() as u64,
         inline_preprocessed: None,
         output_rel_path: output_rel_path.to_string(),
         no_cache,
@@ -1622,7 +1773,7 @@ pub fn build_remote_c_request(
         return None;
     }
 
-    Some(req)
+    Some((req, remote_preprocessed))
 }
 
 fn write_stdio(stdout: &[u8], stderr: &[u8]) -> std::io::Result<()> {
@@ -1953,7 +2104,7 @@ async fn execute_cc_with_daemon_client(
     let mut remote_target: Option<String> = None;
     let c_fallback_reason: Option<String> = if !allow_remote_c {
         Some("remote_c_disabled".to_string())
-    } else if let Some(remote_req) = build_remote_c_request(
+    } else if let Some((remote_req, remote_pp)) = build_remote_c_request(
         args,
         inv,
         identity,
@@ -1977,7 +2128,7 @@ async fn execute_cc_with_daemon_client(
                 .execute_c_remote(
                     &config.client.coordinator_url,
                     &remote_req,
-                    normalized_pp,
+                    remote_pp.as_ref(),
                     staging_dir,
                 )
                 .await
@@ -4474,7 +4625,7 @@ mod tests {
             CcClassification::Eligible(inv) => inv,
             other => panic!("expected Eligible, got {other:?}"),
         };
-        let req_darwin = build_remote_c_request(
+        let (req_darwin, _) = build_remote_c_request(
             &args_darwin,
             &inv_darwin,
             &darwin_identity,
@@ -4512,7 +4663,7 @@ mod tests {
             CcClassification::Eligible(inv) => inv,
             other => panic!("expected Eligible, got {other:?}"),
         };
-        let req_macos = build_remote_c_request(
+        let (req_macos, _) = build_remote_c_request(
             &args_macos,
             &inv_macos,
             &darwin_identity,
@@ -4546,7 +4697,7 @@ mod tests {
             CcClassification::Eligible(inv) => inv,
             other => panic!("expected Eligible, got {other:?}"),
         };
-        let req_mtarget = build_remote_c_request(
+        let (req_mtarget, _) = build_remote_c_request(
             &args_mtarget,
             &inv_mtarget,
             &darwin_identity,
@@ -4641,7 +4792,7 @@ mod tests {
             CcClassification::Eligible(inv) => inv,
             other => panic!("expected Eligible, got {other:?}"),
         };
-        let req_linux = build_remote_c_request(
+        let (req_linux, _) = build_remote_c_request(
             &args_linux,
             &inv_linux,
             &linux_identity,
@@ -4693,6 +4844,224 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn gcc_to_clang_compat_preamble_and_gnu23_propagation() {
+        assert_eq!(
+            normalize_linux_host_triple("x86_64-redhat-linux"),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(
+            normalize_linux_host_triple("aarch64-redhat-linux"),
+            Some("aarch64-unknown-linux-gnu")
+        );
+
+        let gcc_x86_identity = CompilerIdentity {
+            version_banner: "gcc (GCC) 15.1.1 20250425 (Red Hat 15.1.1-1)".to_string(),
+            target_triple: "x86_64-redhat-linux".to_string(),
+            default_defines_digest: "c".repeat(64),
+            supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
+        };
+        let gcc_aarch64_identity = CompilerIdentity {
+            version_banner: "gcc (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0".to_string(),
+            target_triple: "aarch64-redhat-linux".to_string(),
+            default_defines_digest: "d".repeat(64),
+            supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
+        };
+        let clang_identity = CompilerIdentity {
+            version_banner: "Ubuntu clang version 19.1.1".to_string(),
+            target_triple: "x86_64-linux-gnu".to_string(),
+            default_defines_digest: "e".repeat(64),
+            supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
+        };
+
+        let env = HashMap::new();
+        let roots = vec![("/ws".to_string(), Cow::Borrowed("/__mr_cwd__"))];
+        let base_args = sargs(&["-O2", "-c", "src/jemalloc.c", "-o", "jemalloc.o"]);
+        let inv = match classify_cc_args(&base_args, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+
+        // 1. GCC x86_64 + C + _Float32/_Float64/_Float128 (with non-matching _Float32_t)
+        let pp_x86 = b"# 1 \"src/jemalloc.c\"\ntypedef _Float32 f32;\ntypedef _Float64 f64;\ntypedef _Float128 f128;\ntypedef float _Float32_t;\n";
+        let (req_x86, remote_pp_x86) = build_remote_c_request(
+            &base_args,
+            &inv,
+            &gcc_x86_identity,
+            &roots,
+            &env,
+            pp_x86,
+            "jemalloc.o",
+            false,
+        )
+        .expect("GCC x86_64 invocation should produce remote request");
+        let expected_preamble_x86 = b"__extension__ typedef float _Float32; __extension__ typedef double _Float64; __extension__ typedef __float128 _Float128;\n";
+        assert!(remote_pp_x86.starts_with(expected_preamble_x86));
+        assert_eq!(
+            &remote_pp_x86[expected_preamble_x86.len()..],
+            pp_x86.as_slice()
+        );
+        assert_eq!(
+            req_x86.preprocessed_digest,
+            blake3::hash(remote_pp_x86.as_ref()).to_hex().to_string()
+        );
+        assert_eq!(req_x86.preprocessed_size_bytes, remote_pp_x86.len() as u64);
+
+        // 2. GCC aarch64 + C + _Float128 emits `long double _Float128;` (not `__float128`)
+        let pp_arm = b"# 1 \"src/jemalloc.c\"\ntypedef _Float128 f128;\n";
+        let (req_arm, remote_pp_arm) = build_remote_c_request(
+            &base_args,
+            &inv,
+            &gcc_aarch64_identity,
+            &roots,
+            &env,
+            pp_arm,
+            "jemalloc.o",
+            false,
+        )
+        .expect("GCC aarch64 invocation should produce remote request");
+        assert_eq!(req_arm.target_triple, "aarch64-unknown-linux-gnu");
+        let expected_preamble_arm = b"__extension__ typedef long double _Float128;\n";
+        assert!(remote_pp_arm.starts_with(expected_preamble_arm));
+        assert_eq!(
+            &remote_pp_arm[expected_preamble_arm.len()..],
+            pp_arm.as_slice()
+        );
+
+        // 3. Already-defined `typedef float _Float32;` is NOT duplicated
+        let pp_existing = b"# 1 \"src/jemalloc.c\"\ntypedef float _Float32;\ntypedef _Float32 my_f32;\ntypedef _Float64 my_f64;\n";
+        let (_req_existing, remote_pp_existing) = build_remote_c_request(
+            &base_args,
+            &inv,
+            &gcc_x86_identity,
+            &roots,
+            &env,
+            pp_existing,
+            "jemalloc.o",
+            false,
+        )
+        .expect("existing typedef case should succeed");
+        let expected_preamble_existing = b"__extension__ typedef double _Float64;\n";
+        assert!(remote_pp_existing.starts_with(expected_preamble_existing));
+        assert_eq!(
+            &remote_pp_existing[expected_preamble_existing.len()..],
+            pp_existing.as_slice()
+        );
+
+        // 4. Clang banner returns borrowed normalized_preprocessed with no preamble and no -std=gnu23
+        let pp_c23 = b"# 1 \"src/ring.c\"\ntypedef typeof(nullptr) nullptr_t;\ntypedef _Float32 f32;\n";
+        let (req_clang, remote_pp_clang) = build_remote_c_request(
+            &base_args,
+            &inv,
+            &clang_identity,
+            &roots,
+            &env,
+            pp_c23,
+            "ring.o",
+            false,
+        )
+        .expect("Clang invocation should succeed");
+        assert!(matches!(remote_pp_clang, Cow::Borrowed(_)));
+        assert_eq!(remote_pp_clang.as_ref(), pp_c23.as_slice());
+        assert!(!req_clang.compile_flags.iter().any(|f| f == "-std=gnu23"));
+
+        // 5. GCC 15 `<stddef.h>` `typeof(nullptr)` without `-std=` appends `-std=gnu23`;
+        //    with explicit `-std=gnu11` does NOT append `-std=gnu23`.
+        let (req_gnu23, _) = build_remote_c_request(
+            &base_args,
+            &inv,
+            &gcc_x86_identity,
+            &roots,
+            &env,
+            pp_c23,
+            "ring.o",
+            false,
+        )
+        .expect("GCC C23 propagation case should succeed");
+        assert!(req_gnu23.compile_flags.iter().any(|f| f == "-std=gnu23"));
+
+        let gnu11_args = sargs(&["-std=gnu11", "-O2", "-c", "src/ring.c", "-o", "ring.o"]);
+        let inv_gnu11 = match classify_cc_args(&gnu11_args, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        let (req_gnu11, _) = build_remote_c_request(
+            &gnu11_args,
+            &inv_gnu11,
+            &gcc_x86_identity,
+            &roots,
+            &env,
+            pp_c23,
+            "ring.o",
+            false,
+        )
+        .expect("explicit -std=gnu11 case should succeed");
+        assert_eq!(
+            req_gnu11
+                .compile_flags
+                .iter()
+                .filter(|f| f.starts_with("-std="))
+                .collect::<Vec<_>>(),
+            vec!["-std=gnu11"]
+        );
+
+        // 6. If `clang` is available on the test host, verify a synthetic GCC-style `.i`
+        //    compiles cleanly under `clang -x cpp-output -c` with the generated preamble + flags.
+        if cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+            && std::process::Command::new("clang")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        {
+            let host_gcc_identity = if cfg!(target_arch = "aarch64") {
+                &gcc_aarch64_identity
+            } else {
+                &gcc_x86_identity
+            };
+            let synthetic_pp = b"# 1 \"synthetic.c\"\ntypedef _Float32 f32_t;\ntypedef _Float64 f64_t;\ntypedef _Float128 f128_t;\ntypedef typeof(nullptr) my_np_t;\nint f(void) { return 42; }\n";
+            let (req_compile, remote_pp_compile) = build_remote_c_request(
+                &base_args,
+                &inv,
+                host_gcc_identity,
+                &roots,
+                &env,
+                synthetic_pp,
+                "synthetic.o",
+                false,
+            )
+            .expect("synthetic GCC C23 + float compat request should succeed");
+            assert!(
+                req_compile
+                    .compile_flags
+                    .iter()
+                    .any(|f| f == "-std=gnu23")
+            );
+            let tmp = tempfile::tempdir().unwrap();
+            let pp_file = tmp.path().join("synthetic.i");
+            let obj_file = tmp.path().join("synthetic.o");
+            std::fs::write(&pp_file, remote_pp_compile.as_ref()).unwrap();
+            let out = std::process::Command::new("clang")
+                .args(&req_compile.compile_flags)
+                .arg("-x")
+                .arg("cpp-output")
+                .arg("-c")
+                .arg(&pp_file)
+                .arg("-o")
+                .arg(&obj_file)
+                .output()
+                .expect("failed to invoke host clang");
+            assert!(
+                out.status.success(),
+                "host clang failed on compat-preambled .i (exit {:?}):\nstderr:\n{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     #[tokio::test]
