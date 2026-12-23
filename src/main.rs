@@ -335,6 +335,25 @@ fn run() -> anyhow::Result<i32> {
         }
     }
 
+    if let Invocation::CcWrapper {
+        is_cxx,
+        is_msvc,
+        ref args,
+    } = invocation
+    {
+        let cwd = std::env::current_dir()?;
+        let invoked_arg0 = raw_args.first().map(Path::new);
+        if let Some(res) = shardc::client::cc_wrap::try_sync_cc_passthrough_fast_path(
+            is_cxx,
+            is_msvc,
+            invoked_arg0,
+            args,
+            &cwd,
+        ) {
+            return res;
+        }
+    }
+
     let is_wrapper = matches!(
         invocation,
         Invocation::Wrapper { .. }
@@ -446,6 +465,20 @@ fn run() -> anyhow::Result<i32> {
     }
 
     let cwd = std::env::current_dir()?;
+    if let Invocation::CcWrapper {
+        is_cxx,
+        is_msvc,
+        args,
+    } = invocation
+    {
+        let config = Config::load(None)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        return rt.block_on(shardc::client::cc_wrap::run_cc_wrapper_with_mode(
+            &config, is_cxx, is_msvc, &args, &cwd,
+        ));
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -459,15 +492,8 @@ fn run() -> anyhow::Result<i32> {
             let config = Config::load(None)?;
             rt.block_on(run_rustdoc_wrapper(&config, &args, &cwd))
         }
-        Invocation::CcWrapper {
-            is_cxx,
-            is_msvc,
-            args,
-        } => {
-            let config = Config::load(None)?;
-            rt.block_on(shardc::client::cc_wrap::run_cc_wrapper_with_mode(
-                &config, is_cxx, is_msvc, &args, &cwd,
-            ))
+        Invocation::CcWrapper { .. } => {
+            unreachable!("handled above with single-threaded Tokio runtime")
         }
         Invocation::LldDriver { .. } => unreachable!("handled synchronously before Tokio runtime"),
         Invocation::DoctestCapture { .. } => {

@@ -1635,3 +1635,61 @@ fn main() {
     );
     assert_eq!(coord.state.action_cache.c_entry_count().unwrap(), 0);
 }
+
+#[test]
+fn m8c1_e2e_sync_cc_passthrough_fast_path_execs_and_strips_auth_token() {
+    let tmp = TempDir::new().unwrap();
+    let cc_wrap_dir = tmp.path().join("cc-wrap");
+    let real_bin_dir = tmp.path().join("real-bin");
+    let xdg_dir = tmp.path().join("xdg");
+    fs::create_dir_all(&cc_wrap_dir).unwrap();
+    fs::create_dir_all(&real_bin_dir).unwrap();
+    fs::create_dir_all(&xdg_dir).unwrap();
+
+    let shim_cc = cc_wrap_dir.join("cc");
+    std::os::unix::fs::symlink(SHARDC_BIN, &shim_cc).unwrap();
+
+    let real_cc = real_bin_dir.join("cc");
+    write_file(
+        &real_cc,
+        "#!/bin/sh\nprintf 'AUTH=%s ARGS=%s\\n' \"${SHARDC_AUTH_TOKEN:-}\" \"$*\"\n",
+    );
+    fs::set_permissions(&real_cc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let malformed_cfg = tmp.path().join("malformed.toml");
+    write_file(&malformed_cfg, "not = [valid toml\n");
+
+    let path_env = std::env::join_paths([&cc_wrap_dir, &real_bin_dir]).unwrap();
+
+    for (extra_disable, args) in [
+        (None, &["-c", "conftest.c", "-o", "conftest.o"][..]),
+        (None, &["--version"][..]),
+        (Some("1"), &["-c", "foo.c", "-o", "foo.o"][..]),
+    ] {
+        let mut cmd = std::process::Command::new(&shim_cc);
+        cmd.current_dir(tmp.path())
+            .args(args)
+            .env("PATH", &path_env)
+            .env("SHARDC_AUTH_TOKEN", "secret-token")
+            .env("SHARDC_CONFIG", &malformed_cfg)
+            .env("XDG_CONFIG_HOME", &xdg_dir)
+            .env_remove("SHARDC_WRAPPER_MODE");
+        match extra_disable {
+            Some(v) => {
+                cmd.env("SHARDC_DISABLE", v);
+            }
+            None => {
+                cmd.env_remove("SHARDC_DISABLE");
+            }
+        }
+        let out = cmd.output().unwrap();
+        assert_output_ok(&out, &format!("sync cc passthrough {args:?}"));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let expected_line = format!("AUTH= ARGS={}\n", args.join(" "));
+        assert_eq!(
+            stdout.as_ref(),
+            expected_line,
+            "unexpected stdout for {args:?} (SHARDC_DISABLE={extra_disable:?})"
+        );
+    }
+}

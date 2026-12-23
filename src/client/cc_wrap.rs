@@ -211,6 +211,116 @@ pub(crate) fn is_shardc_cc_wrapper_path(
     false
 }
 
+fn is_shardc_cc_wrapper_no_config(
+    candidate: &Path,
+    invoked_arg0: Option<&Path>,
+    cwd: &Path,
+    self_exe: &Path,
+) -> bool {
+    let base_lower = candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| crate::platform::strip_exe_suffix(n).to_ascii_lowercase());
+    if matches!(base_lower.as_deref(), Some("shardc-cc" | "shardc-cxx")) {
+        return true;
+    }
+    if let Some(arg0) = invoked_arg0
+        && !arg0.as_os_str().is_empty()
+    {
+        let arg0_lossy = arg0.to_string_lossy();
+        if arg0_lossy.contains('/') || arg0_lossy.contains('\\') {
+            let arg0_abs = lexical_normalize(&cwd.join(arg0));
+            if candidate == arg0_abs || lexical_normalize(candidate) == arg0_abs {
+                return true;
+            }
+            if let Some(arg0_parent) = arg0_abs.parent()
+                && arg0_parent.file_name().and_then(|n| n.to_str()) == Some(CC_WRAP_SUBDIR)
+            {
+                if candidate.parent().map(lexical_normalize).as_deref() == Some(arg0_parent) {
+                    return true;
+                }
+                if let (Some(cand_parent), Ok(canon_arg0_parent)) = (
+                    candidate
+                        .parent()
+                        .and_then(|p| crate::platform::canonicalize_clean(p).ok()),
+                    crate::platform::canonicalize_clean(arg0_parent),
+                ) && cand_parent == canon_arg0_parent
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if !self_exe.as_os_str().is_empty() {
+        if candidate == self_exe || lexical_normalize(candidate) == lexical_normalize(self_exe) {
+            return true;
+        }
+        // Check canonical equality before files_match_by_identity_or_hash to avoid
+        // unnecessary openat syscalls on symlinks to self_exe inside build_script_observer.
+        if let (Ok(canon_cand), Ok(canon_self)) = (
+            crate::platform::canonicalize_clean(candidate),
+            crate::platform::canonicalize_clean(self_exe),
+        ) && canon_cand == canon_self
+        {
+            return true;
+        }
+        if crate::platform::files_match_by_identity_or_hash(candidate, self_exe) {
+            return true;
+        }
+    }
+    if cfg!(windows) && crate::platform::is_likely_shardc_binary(candidate) {
+        return true;
+    }
+    false
+}
+
+/// Resolves the real C or C++ compiler on `PATH` without loading `Config`.
+/// Skips `self_exe` (by path, canonical path, and identity/hash), `shardc-cc`/`shardc-cxx`,
+/// any sibling shim in the `cc-wrap` directory of `invoked_arg0`, and competing wrappers.
+pub fn resolve_real_compiler_no_config(
+    is_cxx: bool,
+    cwd: &Path,
+    invoked_arg0: Option<&Path>,
+    self_exe: &Path,
+    path_env: Option<&OsStr>,
+) -> anyhow::Result<PathBuf> {
+    let candidates: &[&str] = if is_cxx {
+        &["c++", "g++", "clang++"]
+    } else {
+        &["cc", "gcc", "clang"]
+    };
+    let Some(path_val) = path_env.filter(|s| !s.is_empty()) else {
+        anyhow::bail!(
+            "failed to locate real {} compiler: PATH is empty",
+            if is_cxx { "C++" } else { "C" }
+        );
+    };
+    let dirs: Vec<PathBuf> = std::env::split_paths(path_val).collect();
+    for name in candidates {
+        for dir in &dirs {
+            let base = if dir.as_os_str().is_empty() {
+                cwd.to_path_buf()
+            } else if dir.is_relative() {
+                cwd.join(dir)
+            } else {
+                dir.clone()
+            };
+            let candidate = lexical_normalize(&base.join(name));
+            if is_executable_file(&candidate)
+                && !crate::client::cargo_cmd::is_competing_wrapper_path(&candidate)
+                && !is_shardc_cc_wrapper_no_config(&candidate, invoked_arg0, cwd, self_exe)
+            {
+                return Ok(candidate);
+            }
+        }
+    }
+    anyhow::bail!(
+        "failed to locate real {} compiler on PATH (tried {})",
+        if is_cxx { "C++" } else { "C" },
+        candidates.join(", ")
+    )
+}
+
 fn is_wrapper_compiler_path(
     candidate: &Path,
     client_bin_dir: &Path,
@@ -342,6 +452,24 @@ fn is_darwin_deployment_cli_flag(arg: &str) -> bool {
     arg.starts_with("-mmacosx-version-min=")
         || arg.starts_with("-mmacos-version-min=")
         || arg.starts_with("-mtargetos=macos")
+}
+
+/// Returns `true` when `input_path` is an ephemeral configure/CMake feature-probe
+/// source file (`conftest.*`, `CMakeTmp`, or `cmTC_*`) that should always pass
+/// through directly to the local compiler.
+fn is_ephemeral_probe_input(input_path: &Path) -> bool {
+    if input_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem == "conftest")
+    {
+        return true;
+    }
+    input_path.components().any(|comp| {
+        comp.as_os_str()
+            .to_str()
+            .is_some_and(|s| s == "CMakeTmp" || s.starts_with("cmTC_"))
+    })
 }
 
 /// Classifies a C/C++/Objective-C compiler invocation as eligible for `-E`
@@ -547,6 +675,9 @@ pub fn classify_cc_args(
         .unwrap_or("");
     if !matches!(ext, "c" | "cc" | "cpp" | "cxx" | "C" | "m" | "mm") {
         return CcClassification::PassThrough("non-C/C++ input extension");
+    }
+    if is_ephemeral_probe_input(&input_path) {
+        return CcClassification::PassThrough("ephemeral configure probe");
     }
     if has_md_or_mmd && depfile_path.is_none() {
         return CcClassification::PassThrough("-MD/-MMD without -MF");
@@ -1742,6 +1873,92 @@ pub async fn run_cc_wrapper(
     cwd: &Path,
 ) -> anyhow::Result<i32> {
     run_cc_wrapper_with_mode(config, is_cxx, false, args, cwd).await
+}
+
+fn should_sync_cc_passthrough(
+    is_cxx: bool,
+    is_msvc: bool,
+    args: &[String],
+    env: &HashMap<String, String>,
+) -> bool {
+    if is_msvc {
+        return false;
+    }
+    if env.get("SHARDC_DISABLE").is_some_and(|v| {
+        crate::config::parse_env_bool("SHARDC_DISABLE", v.trim()).unwrap_or(false)
+    }) {
+        return true;
+    }
+    matches!(
+        classify_cc_args(args, is_cxx, env),
+        CcClassification::PassThrough(_)
+    )
+}
+
+/// Synchronous fast-path invoked by `main.rs` before initializing tracing, `Config`,
+/// or a Tokio runtime.
+///
+/// Returns `None` when the invocation is MSVC (`is_msvc == true`), when the invocation
+/// is eligible for caching/remote execution (and `SHARDC_DISABLE` is not truthy), or
+/// when `resolve_real_compiler_no_config` cannot locate the real compiler (failing open
+/// to the standard `Config`-backed path).
+///
+/// On Unix, replaces the current process via `CommandExt::exec` (returning `Some(Err(..))`
+/// only if `exec` itself fails). On non-Unix, spawns synchronously and returns the exit code.
+pub fn try_sync_cc_passthrough_fast_path(
+    is_cxx: bool,
+    is_msvc: bool,
+    invoked_arg0: Option<&Path>,
+    args: &[String],
+    cwd: &Path,
+) -> Option<anyhow::Result<i32>> {
+    if is_msvc {
+        return None;
+    }
+    let mut minimal_env = HashMap::with_capacity(4);
+    for key in [
+        "SHARDC_DISABLE",
+        "DEPENDENCIES_OUTPUT",
+        "SUNPRO_DEPENDENCIES",
+        "MACOSX_DEPLOYMENT_TARGET",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            minimal_env.insert(key.to_string(), val);
+        }
+    }
+    if !should_sync_cc_passthrough(is_cxx, is_msvc, args, &minimal_env) {
+        return None;
+    }
+    let self_exe = std::env::current_exe().unwrap_or_default();
+    let path_env = std::env::var_os("PATH");
+    let Ok(real_compiler) = resolve_real_compiler_no_config(
+        is_cxx,
+        cwd,
+        invoked_arg0,
+        &self_exe,
+        path_env.as_deref(),
+    ) else {
+        return None;
+    };
+    let mut cmd = std::process::Command::new(&real_compiler);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_remove("SHARDC_AUTH_TOKEN");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        let err = cmd.exec();
+        Some(Err(err).with_context(|| format!("failed to exec {}", real_compiler.display())))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = cmd.status();
+        Some(
+            status
+                .map(exit_code_from_status)
+                .with_context(|| format!("failed to execute {}", real_compiler.display())),
+        )
+    }
 }
 
 /// Entry point for C/C++ compiler wrapper shims (`cc`, `c++`, `cl`, `clang-cl`).
@@ -4803,5 +5020,150 @@ mod tests {
         let rewritten: HashMap<String, CompilerIdentity> =
             serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
         assert_eq!(rewritten.get(&key), Some(&id));
+    }
+
+    #[test]
+    fn classify_cc_args_treats_conftest_and_cmake_tmp_as_passthrough() {
+        let env = HashMap::new();
+        for probe in [
+            sargs(&["-c", "conftest.c", "-o", "conftest.o"]),
+            sargs(&["-c", "conftest.cpp", "-o", "conftest.o"]),
+            sargs(&["-c", "/tmp/foo/CMakeTmp/testCCompiler.c", "-o", "test.o"]),
+            sargs(&["-c", "build/CMakeFiles/cmTC_12ab3.dir/src.c", "-o", "src.o"]),
+        ] {
+            assert_eq!(
+                classify_cc_args(&probe, false, &env),
+                CcClassification::PassThrough("ephemeral configure probe"),
+                "expected ephemeral configure probe passthrough for {probe:?}"
+            );
+        }
+
+        // Non-C/C++ conftest.S must keep its extension passthrough reason.
+        assert_eq!(
+            classify_cc_args(&sargs(&["-c", "conftest.S", "-o", "conftest.o"]), false, &env),
+            CcClassification::PassThrough("non-C/C++ input extension")
+        );
+
+        for normal in [
+            sargs(&["-c", "src/conftest_helper.c", "-o", "conftest_helper.o"]),
+            sargs(&["-c", "src/jemalloc.c", "-o", "jemalloc.o"]),
+        ] {
+            assert!(
+                matches!(
+                    classify_cc_args(&normal, false, &env),
+                    CcClassification::Eligible(_)
+                ),
+                "expected Eligible for {normal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_real_compiler_no_config_skips_self_exe_and_cc_wrap_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+
+        let self_exe = cwd.join("shardc");
+        make_executable(&self_exe, "#!/bin/sh\n# shardc-self\nexit 0\n");
+
+        let cc_wrap_dir = cwd.join("bin/cc-wrap");
+        std::fs::create_dir_all(&cc_wrap_dir).unwrap();
+        let wrap_cc = cc_wrap_dir.join("cc");
+        let wrap_cxx = cc_wrap_dir.join("c++");
+        std::os::unix::fs::symlink(&self_exe, &wrap_cc).unwrap();
+        // Distinct target inside cc-wrap/ must still be skipped via sibling check.
+        make_executable(&wrap_cxx, "#!/bin/sh\n# wrap-cxx\nexit 0\n");
+
+        let shardc_dir = cwd.join("shardc_dir");
+        let shardc_cc = shardc_dir.join("shardc-cc");
+        let shardc_cxx = shardc_dir.join("shardc-cxx");
+        make_executable(&shardc_cc, "#!/bin/sh\n# shardc-cc\nexit 0\n");
+        make_executable(&shardc_cxx, "#!/bin/sh\n# shardc-cxx\nexit 0\n");
+        assert!(is_shardc_cc_wrapper_no_config(
+            &shardc_cc,
+            Some(&wrap_cc),
+            cwd,
+            &self_exe
+        ));
+        assert!(is_shardc_cc_wrapper_no_config(
+            &shardc_cxx,
+            Some(&wrap_cc),
+            cwd,
+            &self_exe
+        ));
+
+        let self_copy_dir = cwd.join("self_copy");
+        let copied_cc = self_copy_dir.join("cc");
+        std::fs::create_dir_all(&self_copy_dir).unwrap();
+        std::fs::copy(&self_exe, &copied_cc).unwrap();
+        let mut perms = std::fs::metadata(&copied_cc).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&copied_cc, perms).unwrap();
+
+        let real_dir = cwd.join("real");
+        let real_cc = real_dir.join("cc");
+        let real_cxx = real_dir.join("c++");
+        make_executable(&real_cc, "#!/bin/sh\n# real-cc\nexit 0\n");
+        make_executable(&real_cxx, "#!/bin/sh\n# real-cxx\nexit 0\n");
+
+        let path_env =
+            std::env::join_paths([&cc_wrap_dir, &shardc_dir, &self_copy_dir, &real_dir]).unwrap();
+        assert_eq!(
+            resolve_real_compiler_no_config(
+                false,
+                cwd,
+                Some(&wrap_cc),
+                &self_exe,
+                Some(path_env.as_os_str()),
+            )
+            .unwrap(),
+            real_cc
+        );
+        assert_eq!(
+            resolve_real_compiler_no_config(
+                true,
+                cwd,
+                Some(&wrap_cc),
+                &self_exe,
+                Some(path_env.as_os_str()),
+            )
+            .unwrap(),
+            real_cxx
+        );
+    }
+
+    #[test]
+    fn should_sync_cc_passthrough_handles_disable_eligible_passthrough_and_msvc() {
+        let eligible_args = sargs(&["-c", "foo.c", "-o", "foo.o"]);
+        let empty_env = HashMap::new();
+        assert!(!should_sync_cc_passthrough(false, false, &eligible_args, &empty_env));
+
+        let mut disable_one = HashMap::new();
+        disable_one.insert("SHARDC_DISABLE".to_string(), "1".to_string());
+        assert!(should_sync_cc_passthrough(false, false, &eligible_args, &disable_one));
+
+        let mut disable_zero = HashMap::new();
+        disable_zero.insert("SHARDC_DISABLE".to_string(), "0".to_string());
+        assert!(!should_sync_cc_passthrough(false, false, &eligible_args, &disable_zero));
+
+        for pt_args in [
+            sargs(&["-E", "foo.c"]),
+            sargs(&["--version"]),
+            sargs(&["-c", "conftest.c", "-o", "conftest.o"]),
+        ] {
+            assert!(
+                should_sync_cc_passthrough(false, false, &pt_args, &empty_env),
+                "expected sync passthrough for {pt_args:?}"
+            );
+        }
+
+        // MSVC invocations never use the GNU/Clang sync fast-path.
+        assert!(!should_sync_cc_passthrough(false, true, &eligible_args, &disable_one));
+        assert!(!should_sync_cc_passthrough(
+            false,
+            true,
+            &sargs(&["-E", "foo.c"]),
+            &empty_env
+        ));
     }
 }
