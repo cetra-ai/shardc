@@ -1839,6 +1839,7 @@ fn parse_local_dist_file(
             primary_bc_raw_size,
             cluster_affinity_digest,
             dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         });
     }
 
@@ -4585,6 +4586,7 @@ mod tests {
             primary_bc_raw_size: 128,
             cluster_affinity_digest: String::new(),
             dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         };
 
         let mut input_sizes = vec![
@@ -4805,6 +4807,7 @@ mod tests {
                 primary_bc_raw_size: bc.len() as u64,
                 cluster_affinity_digest: String::new(),
                 dwo_file_name: String::new(),
+                canonical_index_digest: String::new(),
             });
         }
         let dist_rel = "target/release/deps/app.dist-file.json";

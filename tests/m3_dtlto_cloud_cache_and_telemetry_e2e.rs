@@ -606,6 +606,7 @@ async fn m3_cloud_thinlto_cache_cold_miss_then_full_hit_zero_upload_and_pr_edit_
         primary_bc_raw_size: 0,
         cluster_affinity_digest: String::new(),
         dwo_file_name: String::new(),
+        canonical_index_digest: String::new(),
     };
     let spec_b = ThinLtoJobSpec {
         job_index: 1,
@@ -617,6 +618,7 @@ async fn m3_cloud_thinlto_cache_cold_miss_then_full_hit_zero_upload_and_pr_edit_
         primary_bc_raw_size: 0,
         cluster_affinity_digest: String::new(),
         dwo_file_name: String::new(),
+        canonical_index_digest: String::new(),
     };
 
     // --- Batch 1: Cold miss (2 modules -> 0 hits, 2 misses, both compiled by mock peer) ---
@@ -823,6 +825,7 @@ async fn m3_cloud_thinlto_cache_cold_miss_then_full_hit_zero_upload_and_pr_edit_
         primary_bc_raw_size: 0,
         cluster_affinity_digest: String::new(),
         dwo_file_name: String::new(),
+        canonical_index_digest: String::new(),
     };
 
     let (mut exec_s3, job3_id) =
@@ -1079,6 +1082,7 @@ async fn m3_tenant_isolation_quota_isolation_and_purge_tenant_cache() {
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
                             dwo_file_name: String::new(),
+                            canonical_index_digest: String::new(),
                         }],
                         input_sizes: Vec::new(),
                     },
@@ -1384,6 +1388,7 @@ async fn m3_stale_evicted_row_self_heals_as_miss() {
         primary_bc_raw_size: 0,
         cluster_affinity_digest: String::new(),
         dwo_file_name: String::new(),
+        canonical_index_digest: String::new(),
     };
 
     // 1. Batch 1 populates the cache and completes its parent job to release `.o` pins.

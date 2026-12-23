@@ -27781,6 +27781,7 @@ mod tests {
                 primary_bc_raw_size: 0,
                 cluster_affinity_digest: String::new(),
                 dwo_file_name: String::new(),
+                canonical_index_digest: String::new(),
             })
             .collect();
         let (req_blobs, _hits) = state.submit_dtlto_batch(
@@ -28114,6 +28115,7 @@ mod tests {
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
                         dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     },
                     ThinLtoJobSpec {
                         job_index: 1,
@@ -28125,6 +28127,7 @@ mod tests {
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
                         dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     },
                 ],
                 input_sizes: Vec::new(),
@@ -28162,6 +28165,7 @@ mod tests {
                     primary_bc_raw_size: 0,
                     cluster_affinity_digest: String::new(),
                     dwo_file_name: String::new(),
+                    canonical_index_digest: String::new(),
                 }],
                 input_sizes: Vec::new(),
             },
@@ -28450,6 +28454,7 @@ mod tests {
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
                         dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     },
                     ThinLtoJobSpec {
                         job_index: 1,
@@ -28461,6 +28466,7 @@ mod tests {
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
                         dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     },
                 ],
                 input_sizes: Vec::new(),
@@ -28753,6 +28759,7 @@ mod tests {
             primary_bc_raw_size: 0,
             cluster_affinity_digest: String::new(),
             dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         };
 
         // Keep an unrelated `.rlib` in `cas_visibility` for `acme` to prove DTLTO LRU reclamation
@@ -29747,6 +29754,7 @@ mod tests {
                 primary_bc_raw_size: sz,
                 cluster_affinity_digest: String::new(),
                 dwo_file_name: String::new(),
+                canonical_index_digest: String::new(),
             })
             .collect();
 
@@ -29943,6 +29951,7 @@ mod tests {
                 primary_bc_raw_size: 0,
                 cluster_affinity_digest: String::new(),
                 dwo_file_name: String::new(),
+                canonical_index_digest: String::new(),
             })
             .collect();
 
@@ -30162,6 +30171,7 @@ mod tests {
             primary_bc_raw_size: size,
             cluster_affinity_digest: cluster_c.clone(),
             dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         };
 
         // 1. Dispatch job 0 with cluster C -> goes to w-peer-a (tiebreak w-peer-a < w-peer-b), recording C.
@@ -30489,6 +30499,7 @@ mod tests {
                         primary_bc_raw_size: 1024,
                         cluster_affinity_digest: String::new(),
                         dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     },
                     ThinLtoJobSpec {
                         job_index: 1,
@@ -30500,6 +30511,7 @@ mod tests {
                         primary_bc_raw_size: 1024,
                         cluster_affinity_digest: String::new(),
                         dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     },
                 ],
                 input_sizes: vec![
@@ -30977,6 +30989,7 @@ mod tests {
                         primary_bc_raw_size: 2048,
                         cluster_affinity_digest: String::new(),
                         dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     },
                     ThinLtoJobSpec {
                         job_index: 1,
@@ -30988,6 +31001,7 @@ mod tests {
                         primary_bc_raw_size: 2048,
                         cluster_affinity_digest: String::new(),
                         dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     },
                 ],
                 input_sizes: vec![
@@ -31862,6 +31876,7 @@ mod tests {
                 primary_bc_raw_size: 1024,
                 cluster_affinity_digest: String::new(),
                 dwo_file_name: String::new(),
+                canonical_index_digest: String::new(),
             },
             ThinLtoJobSpec {
                 job_index: 1,
@@ -31873,6 +31888,7 @@ mod tests {
                 primary_bc_raw_size: 1024,
                 cluster_affinity_digest: String::new(),
                 dwo_file_name: String::new(),
+                canonical_index_digest: String::new(),
             },
         ];
 
@@ -32316,6 +32332,7 @@ mod tests {
             primary_bc_raw_size: 256,
             cluster_affinity_digest: String::new(),
             dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         };
         let job1 = ThinLtoJobSpec {
             job_index: 1,
@@ -32327,6 +32344,7 @@ mod tests {
             primary_bc_raw_size: 256,
             cluster_affinity_digest: String::new(),
             dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         };
         let args = vec!["-O2".to_string()];
         let k0 = crate::dtlto_validate::compute_dtlto_object_cache_key(
@@ -32579,6 +32597,7 @@ mod tests {
                     primary_bc_raw_size: 400 * MIB,
                     cluster_affinity_digest: String::new(),
                     dwo_file_name: String::new(),
+                    canonical_index_digest: String::new(),
                 }],
                 input_sizes: Vec::new(),
             },
@@ -32631,6 +32650,7 @@ mod tests {
                     primary_bc_raw_size: 400 * MIB,
                     cluster_affinity_digest: String::new(),
                     dwo_file_name: String::new(),
+                    canonical_index_digest: String::new(),
                 }],
                 input_sizes: Vec::new(),
             },
@@ -32764,6 +32784,7 @@ mod tests {
                         primary_bc_raw_size: 20 * MIB,
                         cluster_affinity_digest: String::new(),
                         dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     },
                     ThinLtoJobSpec {
                         job_index: 1,
@@ -32775,6 +32796,7 @@ mod tests {
                         primary_bc_raw_size: 25 * MIB,
                         cluster_affinity_digest: String::new(),
                         dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     },
                 ],
                 input_sizes: Vec::new(),
@@ -32953,6 +32975,7 @@ mod tests {
                     primary_bc_raw_size: 0,
                     cluster_affinity_digest: String::new(),
                     dwo_file_name: String::new(),
+                    canonical_index_digest: String::new(),
                 }],
                 input_sizes: Vec::new(),
             },
@@ -34372,6 +34395,7 @@ mod tests {
                         primary_bc_raw_size: raw_size,
                         cluster_affinity_digest: String::new(),
                         dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     }],
                     input_sizes: Vec::new(),
                 },
@@ -34606,6 +34630,7 @@ mod tests {
                     primary_bc_raw_size: raw_size,
                     cluster_affinity_digest: String::new(),
                     dwo_file_name: String::new(),
+                    canonical_index_digest: String::new(),
                 });
             }
             let (resp, _) = state.submit_dtlto_batch(
@@ -35439,6 +35464,7 @@ mod tests {
                     primary_bc_raw_size: 1024,
                     cluster_affinity_digest: String::new(),
                     dwo_file_name: "/abs/out/dwo/app/mod0.dwo".to_string(),
+                    canonical_index_digest: String::new(),
                 }],
                 input_sizes: Vec::new(),
             },
@@ -35517,6 +35543,7 @@ mod tests {
                     primary_bc_raw_size: 1024,
                     cluster_affinity_digest: String::new(),
                     dwo_file_name: "/abs/out/dwo/app/mod0.dwo".to_string(),
+                    canonical_index_digest: String::new(),
                 }],
                 input_sizes: Vec::new(),
             },
@@ -35839,6 +35866,7 @@ mod tests {
                     primary_bc_raw_size: 128,
                     cluster_affinity_digest: String::new(),
                     dwo_file_name: "/abs/out/dwo/app/mod0.dwo".to_string(),
+                    canonical_index_digest: String::new(),
                 }],
                 input_sizes: vec![
                     DtltoInputSize {
@@ -36052,6 +36080,7 @@ mod tests {
             primary_bc_raw_size: 0,
             cluster_affinity_digest: String::new(),
             dwo_file_name: dwo_name.to_string(),
+            canonical_index_digest: String::new(),
         };
 
         let bc0 = b"sd-bc-0";

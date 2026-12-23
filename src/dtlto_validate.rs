@@ -17,6 +17,7 @@ pub const DTLTO_MAX_PEER_ATTEMPTS: u32 = 3; // attempt 1 (4 GiB) -> OOM retry 2 
 pub const DTLTO_OBJECT_CACHE_KEY_DOMAIN: &[u8] = b"shardc-dtlto-obj-v1\0";
 pub const MAX_DTLTO_DWO_FILE_NAME_BYTES: usize = 4_096;
 pub const DTLTO_DWO_CACHE_KEY_TAG: &[u8] = b"dwo-file-name-v1\0";
+pub const DTLTO_CANONICAL_INDEX_CACHE_KEY_TAG: &[u8] = b"shardc.dtlto.canonical_index.v1\0";
 pub const RLIB_SPLIT_CACHE_KEY_DOMAIN: &[u8] = b"shardc-rlib-split-v1\0";
 pub const RLIB_SPLIT_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const RLIB_SPLIT_MIN_MEMBER_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
@@ -365,6 +366,14 @@ pub fn validate_dtlto_batch_submit(
                 job.job_index
             ));
         }
+        if !job.canonical_index_digest.is_empty()
+            && !is_valid_blake3_hex(&job.canonical_index_digest)
+        {
+            return Err(format!(
+                "DTLTO job {} has invalid canonical_index_digest",
+                job.job_index
+            ));
+        }
         unique_digests.insert(job.primary_bc_digest.clone());
         unique_digests.insert(job.index_bc_digest.clone());
         for imp in &job.imports {
@@ -540,7 +549,12 @@ pub fn compute_dtlto_object_cache_key(
 
     feed_len_prefixed_str(&mut h, &job.primary_bc_name);
     feed_len_prefixed_str(&mut h, &job.primary_bc_digest);
-    feed_len_prefixed_str(&mut h, &job.index_bc_digest);
+    if job.canonical_index_digest.is_empty() {
+        feed_len_prefixed_str(&mut h, &job.index_bc_digest);
+    } else {
+        feed_len_prefixed_bytes(&mut h, DTLTO_CANONICAL_INDEX_CACHE_KEY_TAG);
+        feed_len_prefixed_str(&mut h, &job.canonical_index_digest);
+    }
 
     let sorted_imports: BTreeSet<(&str, &str)> = job
         .imports
@@ -756,6 +770,7 @@ mod tests {
             primary_bc_raw_size: 0,
             cluster_affinity_digest: String::new(),
             dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         }
     }
 
@@ -968,6 +983,7 @@ mod tests {
             primary_bc_raw_size: 0,
             cluster_affinity_digest: String::new(),
             dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         };
         let args = vec![
             "--target=x86_64-unknown-linux-gnu".to_string(),
@@ -1154,6 +1170,7 @@ mod tests {
             primary_bc_raw_size: 0,
             cluster_affinity_digest: String::new(),
             dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         };
         let mut hinted = base.clone();
         hinted.primary_bc_raw_size = 123_456_789;
@@ -1539,6 +1556,201 @@ mod tests {
         assert_ne!(k_empty, k_dwo_a);
         assert_ne!(k_empty, k_dwo_b);
         assert_ne!(k_dwo_a, k_dwo_b);
+    }
+
+    #[test]
+    fn validate_dtlto_batch_submit_canonical_index_digest_bounds() {
+        use crate::proto::DtltoInputSize;
+
+        let make_submit = |canonical_index_digest: String, input_sizes: Vec<DtltoInputSize>| {
+            let mut job = sample_job(0, 'c');
+            job.canonical_index_digest = canonical_index_digest;
+            ThinLtoBatchSubmit {
+                batch_id: "batch-canon".to_string(),
+                parent_job_id: "job-canon".to_string(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![job],
+                input_sizes,
+            }
+        };
+
+        // Empty canonical_index_digest accepted.
+        let validated_empty =
+            validate_dtlto_batch_submit(&make_submit(String::new(), Vec::new())).unwrap();
+        assert_eq!(
+            validated_empty.unique_digests,
+            vec![digest('a'), digest('b'), digest('c')]
+        );
+
+        // Valid 64-hex lowercase canonical_index_digest accepted and NOT added to unique_digests
+        // or expected in input_sizes.
+        let canon = digest('e');
+        let sizes = vec![
+            DtltoInputSize {
+                digest: digest('a'),
+                raw_size: 100,
+            },
+            DtltoInputSize {
+                digest: digest('b'),
+                raw_size: 200,
+            },
+            DtltoInputSize {
+                digest: digest('c'),
+                raw_size: 300,
+            },
+        ];
+        let validated_canon = validate_dtlto_batch_submit(&make_submit(canon.clone(), sizes)).unwrap();
+        assert_eq!(
+            validated_canon.unique_digests,
+            vec![digest('a'), digest('b'), digest('c')]
+        );
+        assert!(!validated_canon.unique_digests.contains(&canon));
+
+        // Including canonical_index_digest in input_sizes fails because it is not a batch input.
+        let bad_sizes = vec![
+            DtltoInputSize {
+                digest: digest('a'),
+                raw_size: 100,
+            },
+            DtltoInputSize {
+                digest: digest('b'),
+                raw_size: 200,
+            },
+            DtltoInputSize {
+                digest: digest('c'),
+                raw_size: 300,
+            },
+            DtltoInputSize {
+                digest: canon,
+                raw_size: 400,
+            },
+        ];
+        assert!(
+            validate_dtlto_batch_submit(&make_submit(digest('e'), bad_sizes)).is_err()
+        );
+
+        // Malformed canonical_index_digest (uppercase, wrong length, non-hex) rejected.
+        for bad in [
+            "E".repeat(64),
+            "e".repeat(63),
+            "e".repeat(65),
+            format!("{}g", "e".repeat(63)),
+            "not-hex".to_string(),
+        ] {
+            let err = validate_dtlto_batch_submit(&make_submit(bad.clone(), Vec::new()))
+                .unwrap_err();
+            assert!(
+                err.contains("canonical_index_digest"),
+                "expected canonical_index_digest error for {bad:?}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_dtlto_object_cache_key_canonical_index_invariants() {
+        let mut job_legacy = sample_job(0, 'c');
+        job_legacy.imports.push(ThinLtoImportInput {
+            name: "imp_a.bc".to_string(),
+            digest: digest('d'),
+        });
+        let args = vec![
+            "--target=x86_64-unknown-linux-gnu".to_string(),
+            "-O2".to_string(),
+        ];
+
+        // 1. Legacy parity: empty canonical_index_digest matches exact legacy preimage.
+        let expected_legacy = {
+            let mut h = blake3::Hasher::new();
+            feed_len_prefixed_bytes(&mut h, DTLTO_OBJECT_CACHE_KEY_DOMAIN);
+            feed_len_prefixed_str(&mut h, "acme");
+            h.update(&22u32.to_le_bytes());
+            feed_len_prefixed_str(&mut h, "x86_64-unknown-linux-gnu");
+            h.update(&(args.len() as u64).to_le_bytes());
+            for a in &args {
+                feed_len_prefixed_str(&mut h, a);
+            }
+            feed_len_prefixed_str(&mut h, &job_legacy.primary_bc_name);
+            feed_len_prefixed_str(&mut h, &job_legacy.primary_bc_digest);
+            feed_len_prefixed_str(&mut h, &job_legacy.index_bc_digest);
+            let sorted: BTreeSet<(&str, &str)> = job_legacy
+                .imports
+                .iter()
+                .map(|i| (i.name.as_str(), i.digest.as_str()))
+                .collect();
+            h.update(&(sorted.len() as u64).to_le_bytes());
+            for (n, d) in sorted {
+                feed_len_prefixed_str(&mut h, n);
+                feed_len_prefixed_str(&mut h, d);
+            }
+            h.finalize().to_hex().to_string()
+        };
+        let k_legacy = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &job_legacy,
+        )
+        .unwrap();
+        assert_eq!(k_legacy, expected_legacy);
+
+        // 2. Invariance: different raw index_bc_digest + index_bc_name, same canonical_index_digest.
+        let mut job_canon_1 = job_legacy.clone();
+        job_canon_1.index_bc_name = "perm1.thinlto.bc".to_string();
+        job_canon_1.index_bc_digest = digest('1');
+        job_canon_1.canonical_index_digest = digest('e');
+
+        let mut job_canon_2 = job_legacy.clone();
+        job_canon_2.index_bc_name = "perm2.thinlto.bc".to_string();
+        job_canon_2.index_bc_digest = digest('2');
+        job_canon_2.canonical_index_digest = digest('e');
+
+        let k_canon_1 = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &job_canon_1,
+        )
+        .unwrap();
+        let k_canon_2 = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &job_canon_2,
+        )
+        .unwrap();
+        assert_eq!(k_canon_1, k_canon_2);
+
+        // 3. Domain separation: canonical_index_digest = X differs from empty + index_bc_digest = X.
+        let mut job_raw_x = job_legacy.clone();
+        job_raw_x.index_bc_digest = digest('e');
+        job_raw_x.canonical_index_digest = String::new();
+        let k_raw_x = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &job_raw_x,
+        )
+        .unwrap();
+        assert_ne!(k_canon_1, k_raw_x);
+
+        // 4. Sensitivity: different canonical_index_digest produces a different cache key.
+        let mut job_canon_diff = job_canon_1;
+        job_canon_diff.canonical_index_digest = digest('f');
+        let k_canon_diff = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &job_canon_diff,
+        )
+        .unwrap();
+        assert_ne!(k_canon_1, k_canon_diff);
     }
 
     #[test]

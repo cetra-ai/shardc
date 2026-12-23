@@ -2237,6 +2237,7 @@ fn parse_and_validate_dist_file(
             primary_bc_raw_size,
             cluster_affinity_digest,
             dwo_file_name,
+            canonical_index_digest: String::new(),
         });
     }
 

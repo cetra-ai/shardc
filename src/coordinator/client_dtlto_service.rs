@@ -850,6 +850,7 @@ mod tests {
                         primary_bc_raw_size: bc_miss.len() as u64,
                         cluster_affinity_digest: String::new(),
                         dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     }],
                     input_sizes: vec![
                         DtltoInputSize {
@@ -1034,6 +1035,7 @@ mod tests {
             primary_bc_raw_size: 128,
             cluster_affinity_digest: String::new(),
             dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         };
         let hit_spec_b = ThinLtoJobSpec {
             job_index: 1,
@@ -1045,6 +1047,7 @@ mod tests {
             primary_bc_raw_size: 128,
             cluster_affinity_digest: String::new(),
             dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         };
         let ka = crate::dtlto_validate::compute_dtlto_object_cache_key(
             "tenant-a",
@@ -1107,6 +1110,7 @@ mod tests {
             primary_bc_raw_size: bc_miss.len() as u64,
             cluster_affinity_digest: String::new(),
             dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         });
 
         let (tx, rx) = mpsc::channel::<ClientDtltoToCoordinator>(8);
@@ -1392,6 +1396,7 @@ mod tests {
                     primary_bc_raw_size: bc_bytes.len() as u64,
                     cluster_affinity_digest: String::new(),
                     dwo_file_name: String::new(),
+                    canonical_index_digest: String::new(),
                 }],
                 input_sizes: vec![
                     DtltoInputSize {

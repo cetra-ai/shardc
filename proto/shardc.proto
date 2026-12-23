@@ -966,6 +966,11 @@ message ThinLtoJobSpec {
   // (empty = no imports or unspecified). Pure scheduling hint; NEVER hashed into cache keys.
   string cluster_affinity_digest = 8;
   string dwo_file_name = 9;
+  // Optional canonical semantic BLAKE3 digest of index_bc (64-hex lowercase, empty = unspecified).
+  // When non-empty, used by compute_dtlto_object_cache_key in place of raw index_bc_digest
+  // (domain-separated) so non-canonical LLVM ValueID permutations still hit the object cache.
+  // Raw index_bc_digest is still used for CAS/transient blob identity and upload/download.
+  string canonical_index_digest = 10;
 }
 
 message DtltoInputSize {

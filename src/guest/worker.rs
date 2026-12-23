@@ -5886,6 +5886,7 @@ mod tests {
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
                         dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     },
                     crate::proto::ThinLtoJobSpec {
                         job_index: 1,
@@ -5897,6 +5898,7 @@ mod tests {
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
                         dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     },
                     crate::proto::ThinLtoJobSpec {
                         job_index: 2,
@@ -5908,6 +5910,7 @@ mod tests {
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
                         dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     },
                 ],
                 input_sizes: Vec::new(),

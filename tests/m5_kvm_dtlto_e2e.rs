@@ -2609,6 +2609,7 @@ async fn m5_kvm_link_leader_vsock_bridge_enforces_trust_boundary_parks_zero_slot
                 primary_bc_raw_size: 0,
                 cluster_affinity_digest: String::new(),
                 dwo_file_name: String::new(),
+                canonical_index_digest: String::new(),
             }],
             input_sizes: Vec::new(),
         };
@@ -2710,6 +2711,7 @@ async fn m5_kvm_link_leader_vsock_bridge_enforces_trust_boundary_parks_zero_slot
                 primary_bc_raw_size: 0,
                 cluster_affinity_digest: String::new(),
                 dwo_file_name: String::new(),
+                canonical_index_digest: String::new(),
             }],
             input_sizes: Vec::new(),
         };
