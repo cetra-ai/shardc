@@ -41,6 +41,33 @@ const STB_GNU_UNIQUE: u8 = 10;
 const STV_DEFAULT: u8 = 0;
 const STV_HIDDEN: u8 = 2;
 
+#[cfg_attr(not(test), allow(dead_code))]
+const LLVM_BITCODE_STRTAB_BLOCK_ID: u64 = 23;
+#[cfg_attr(not(test), allow(dead_code))]
+const LLVM_BITCODE_SYMTAB_BLOCK_ID: u64 = 25;
+#[cfg_attr(not(test), allow(dead_code))]
+const LLVM_SYMTAB_BLOB_CODE: u64 = 1;
+#[cfg_attr(not(test), allow(dead_code))]
+const LLVM_STRTAB_BLOB_CODE: u64 = 1;
+#[cfg_attr(not(test), allow(dead_code))]
+const LLVM_IRSYMTAB_HEADER_BYTES: usize = 76;
+#[cfg_attr(not(test), allow(dead_code))]
+const LLVM_IRSYMTAB_COMDAT_ENTRY_BYTES: usize = 12; // Name(u32, u32), SelectionKind(u32)
+#[cfg_attr(not(test), allow(dead_code))]
+const LLVM_IRSYMTAB_SYMBOL_ENTRY_BYTES: usize = 24; // Name(u32, u32), IRName(u32, u32), ComdatIdx(u32), Flags(u32)
+#[cfg_attr(not(test), allow(dead_code))]
+const MAX_BC_STRTAB_BYTES: usize = 256 * 1024 * 1024;
+#[cfg_attr(not(test), allow(dead_code))]
+const MAX_BC_SYMTAB_BYTES: usize = 128 * 1024 * 1024;
+#[cfg_attr(not(test), allow(dead_code))]
+const SHT_DYNSYM: u32 = 11;
+const SHT_GROUP: u32 = 17;
+#[cfg_attr(not(test), allow(dead_code))]
+const ET_DYN: u16 = 3;
+#[cfg_attr(not(test), allow(dead_code))]
+const SHF_COMPRESSED: u64 = 0x800;
+const STT_SECTION: u8 = 3;
+
 /// Returns `true` for LLVM crate-local ThinLTO promoted internal symbols
 /// (`<name>.llvm.<canonical-u64-module-hash>`, `STB_GLOBAL`, `STV_HIDDEN`).
 /// Upstream pre-ThinLTO `.rlib` bitcode modules never reference a downstream binary crate's
@@ -211,10 +238,32 @@ pub struct ElfRelSymbols {
 }
 
 pub fn sym_name_hash128(name: &str) -> [u8; 16] {
-    let h = blake3::hash(name.as_bytes());
+    sym_bytes_hash128(name.as_bytes())
+}
+
+fn sym_bytes_hash128(bytes: &[u8]) -> [u8; 16] {
+    let h = blake3::hash(bytes);
     let mut out = [0u8; 16];
     out.copy_from_slice(&h.as_bytes()[..16]);
     out
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn push_sym_bytes_and_base_hash(out: &mut Vec<[u8; 16]>, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    out.push(sym_bytes_hash128(bytes));
+    if let Some(pos) = bytes.iter().position(|&b| b == b'@')
+        && pos > 0
+    {
+        out.push(sym_bytes_hash128(&bytes[..pos]));
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn push_sym_and_base_hash(out: &mut Vec<[u8; 16]>, name: &str) {
+    push_sym_bytes_and_base_hash(out, name.as_bytes());
 }
 
 fn read_u16_le(buf: &[u8], off: usize) -> u16 {
@@ -234,10 +283,232 @@ fn read_exact_at_file(file: &mut File, offset: u64, buf: &mut [u8]) -> std::io::
     file.read_exact(buf)
 }
 
+fn read_exact_at_slice(
+    file: &mut File,
+    base_off: u64,
+    slice_len: u64,
+    rel_off: u64,
+    buf: &mut [u8],
+) -> std::io::Result<bool> {
+    let Some(end) = rel_off.checked_add(buf.len() as u64) else {
+        return Ok(false);
+    };
+    if end > slice_len {
+        return Ok(false);
+    }
+    let Some(abs_off) = base_off.checked_add(rel_off) else {
+        return Ok(false);
+    };
+    if !buf.is_empty() {
+        read_exact_at_file(file, abs_off, buf)?;
+    }
+    Ok(true)
+}
+
 fn cstr_at(table: &[u8], offset: usize) -> Option<&str> {
     let tail = table.get(offset..)?;
     let nul = tail.iter().position(|&b| b == 0)?;
     std::str::from_utf8(&tail[..nul]).ok()
+}
+
+struct Elf64Headers {
+    e_type: u16,
+    e_shnum: u64,
+    e_shstrndx: u32,
+    e_shentsize: u64,
+    sh_buf: Vec<u8>,
+}
+
+impl Elf64Headers {
+    fn parse(file: &mut File, base_off: u64, slice_len: u64) -> std::io::Result<Option<Self>> {
+        if slice_len < 64 {
+            return Ok(None);
+        }
+        let mut ehdr = [0u8; 64];
+        if !read_exact_at_slice(file, base_off, slice_len, 0, &mut ehdr)? {
+            return Ok(None);
+        }
+        if ehdr[0..4] != ELF_MAGIC || ehdr[4] != ELFCLASS64 || ehdr[5] != ELFDATA2LSB {
+            return Ok(None);
+        }
+        let e_type = read_u16_le(&ehdr, 16);
+        let e_shoff = read_u64_le(&ehdr, 40);
+        let e_shentsize = read_u16_le(&ehdr, 58) as u64;
+        let e_shnum_raw = read_u16_le(&ehdr, 60);
+        let e_shstrndx_raw = read_u16_le(&ehdr, 62);
+
+        if e_shoff == 0 || e_shentsize < 64 {
+            return Ok(None);
+        }
+
+        let mut sh0 = [0u8; 64];
+        if !read_exact_at_slice(file, base_off, slice_len, e_shoff, &mut sh0)? {
+            return Ok(None);
+        }
+
+        let e_shnum: u64 = if e_shnum_raw == 0 {
+            read_u64_le(&sh0, 32)
+        } else {
+            u64::from(e_shnum_raw)
+        };
+        let e_shstrndx: u32 = if e_shstrndx_raw == SHN_XINDEX {
+            read_u32_le(&sh0, 40)
+        } else {
+            u32::from(e_shstrndx_raw)
+        };
+
+        let Some(sh_table_bytes) = e_shnum.checked_mul(e_shentsize) else {
+            return Ok(None);
+        };
+        if sh_table_bytes == 0 || sh_table_bytes > MAX_ELF_SECTION_TABLE_BYTES {
+            return Ok(None);
+        }
+        let Ok(sh_table_len) = usize::try_from(sh_table_bytes) else {
+            return Ok(None);
+        };
+        let mut sh_buf = vec![0u8; sh_table_len];
+        if !read_exact_at_slice(file, base_off, slice_len, e_shoff, &mut sh_buf)? {
+            return Ok(None);
+        }
+
+        Ok(Some(Self {
+            e_type,
+            e_shnum,
+            e_shstrndx,
+            e_shentsize,
+            sh_buf,
+        }))
+    }
+
+    fn sh_entry(&self, idx: u64) -> Option<&[u8]> {
+        if idx >= self.e_shnum {
+            return None;
+        }
+        let start = usize::try_from(idx.checked_mul(self.e_shentsize)?).ok()?;
+        let end = start.checked_add(64)?;
+        self.sh_buf.get(start..end)
+    }
+
+    fn read_section_bytes(
+        &self,
+        file: &mut File,
+        base_off: u64,
+        slice_len: u64,
+        hdr: &[u8],
+        max_bytes: u64,
+    ) -> std::io::Result<Option<Vec<u8>>> {
+        let off = read_u64_le(hdr, 24);
+        let size = read_u64_le(hdr, 32);
+        if size > max_bytes {
+            return Ok(None);
+        }
+        let Ok(size_usize) = usize::try_from(size) else {
+            return Ok(None);
+        };
+        let mut buf = vec![0u8; size_usize];
+        if !read_exact_at_slice(file, base_off, slice_len, off, &mut buf)? {
+            return Ok(None);
+        }
+        Ok(Some(buf))
+    }
+
+    fn read_shstrtab(
+        &self,
+        file: &mut File,
+        base_off: u64,
+        slice_len: u64,
+    ) -> std::io::Result<Option<Vec<u8>>> {
+        if self.e_shstrndx == 0 || u64::from(self.e_shstrndx) >= self.e_shnum {
+            return Ok(None);
+        }
+        let Some(shstr_hdr) = self.sh_entry(u64::from(self.e_shstrndx)) else {
+            return Ok(None);
+        };
+        self.read_section_bytes(file, base_off, slice_len, shstr_hdr, MAX_ELF_SECTION_TABLE_BYTES)
+    }
+}
+
+struct ElfSymtabData {
+    sym_buf: Vec<u8>,
+    stride: usize,
+    str_buf: Vec<u8>,
+}
+
+fn load_elf_symtab_section(
+    elf: &Elf64Headers,
+    file: &mut File,
+    base_off: u64,
+    slice_len: u64,
+    hdr: &[u8],
+) -> std::io::Result<Option<ElfSymtabData>> {
+    let sym_size = read_u64_le(hdr, 32);
+    let strtab_idx = read_u32_le(hdr, 40);
+    let sym_entsize = read_u64_le(hdr, 56);
+    if sym_entsize < 24 || sym_size % sym_entsize != 0 {
+        return Ok(None);
+    }
+    let Ok(stride) = usize::try_from(sym_entsize) else {
+        return Ok(None);
+    };
+    let Some(sym_buf) =
+        elf.read_section_bytes(file, base_off, slice_len, hdr, MAX_ELF_SYMTAB_BYTES)?
+    else {
+        return Ok(None);
+    };
+    let Some(str_hdr) = elf.sh_entry(u64::from(strtab_idx)) else {
+        return Ok(None);
+    };
+    let Some(str_buf) =
+        elf.read_section_bytes(file, base_off, slice_len, str_hdr, MAX_ELF_SYMTAB_BYTES)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ElfSymtabData {
+        sym_buf,
+        stride,
+        str_buf,
+    }))
+}
+
+fn resolve_sht_group_signature<'a>(
+    elf: &Elf64Headers,
+    shstrtab: &'a [u8],
+    symtabs: &'a HashMap<u32, ElfSymtabData>,
+    hdr: &[u8],
+) -> Option<(&'a str, u8, u8)> {
+    let symtab_idx = read_u32_le(hdr, 40);
+    let sym_idx = read_u32_le(hdr, 44);
+    let sym_data = symtabs.get(&symtab_idx)?;
+    if sym_idx == 0 {
+        return None;
+    }
+    let count = sym_data.sym_buf.len() / sym_data.stride;
+    let sym_idx_usize = usize::try_from(sym_idx).ok()?;
+    if sym_idx_usize >= count {
+        return None;
+    }
+    let base = sym_idx_usize * sym_data.stride;
+    let st_name = read_u32_le(&sym_data.sym_buf, base) as usize;
+    let st_info = sym_data.sym_buf[base + 4];
+    let st_other = sym_data.sym_buf[base + 5];
+    let st_shndx = read_u16_le(&sym_data.sym_buf, base + 6);
+    let binding = st_info >> 4;
+    let st_type = st_info & 0xf;
+    let visibility = st_other & 0x3;
+
+    let sig_name = if st_type == STT_SECTION {
+        if st_shndx == SHN_UNDEF || st_shndx >= 0xff00 || u64::from(st_shndx) >= elf.e_shnum {
+            return None;
+        }
+        let target_hdr = elf.sh_entry(u64::from(st_shndx))?;
+        let name_off = read_u32_le(target_hdr, 0) as usize;
+        cstr_at(shstrtab, name_off)?
+    } else if st_name == 0 {
+        ""
+    } else {
+        cstr_at(&sym_data.str_buf, st_name)?
+    };
+    Some((sig_name, binding, visibility))
 }
 
 /// Parses an ELF64 little-endian `ET_REL` object file's `.symtab` + `.strtab`.
@@ -262,160 +533,58 @@ fn extract_elf64_rel_symbols_from_file(
         return Ok(None);
     }
     let file_len = meta.len();
-    if file_len < 64 {
-        return Ok(None);
-    }
-
-    let mut ehdr = [0u8; 64];
-    read_exact_at_file(&mut file, 0, &mut ehdr)?;
-    if ehdr[0..4] != ELF_MAGIC || ehdr[4] != ELFCLASS64 || ehdr[5] != ELFDATA2LSB {
-        return Ok(None);
-    }
-    let e_type = read_u16_le(&ehdr, 16);
-    if e_type != ET_REL {
-        return Ok(None);
-    }
-
-    let e_shoff = read_u64_le(&ehdr, 40);
-    let e_shentsize = read_u16_le(&ehdr, 58) as u64;
-    let e_shnum_raw = read_u16_le(&ehdr, 60);
-    let e_shstrndx_raw = read_u16_le(&ehdr, 62);
-
-    if e_shoff == 0 || e_shentsize < 64 {
-        return Ok(None);
-    }
-
-    let mut sh0 = [0u8; 64];
-    if e_shoff.checked_add(64).is_none_or(|end| end > file_len) {
-        return Ok(None);
-    }
-    read_exact_at_file(&mut file, e_shoff, &mut sh0)?;
-
-    let e_shnum: u64 = if e_shnum_raw == 0 {
-        read_u64_le(&sh0, 32)
-    } else {
-        u64::from(e_shnum_raw)
-    };
-    let e_shstrndx: u32 = if e_shstrndx_raw == SHN_XINDEX {
-        read_u32_le(&sh0, 40)
-    } else {
-        u32::from(e_shstrndx_raw)
-    };
-
-    let Some(sh_table_bytes) = e_shnum.checked_mul(e_shentsize) else {
+    let Some(elf) = Elf64Headers::parse(&mut file, 0, file_len)? else {
         return Ok(None);
     };
-    if sh_table_bytes == 0
-        || sh_table_bytes > MAX_ELF_SECTION_TABLE_BYTES
-        || e_shoff
-            .checked_add(sh_table_bytes)
-            .is_none_or(|end| end > file_len)
-    {
+    if elf.e_type != ET_REL {
         return Ok(None);
     }
-
-    let mut sh_buf = vec![0u8; sh_table_bytes as usize];
-    read_exact_at_file(&mut file, e_shoff, &mut sh_buf)?;
-
-    let sh_entry = |idx: u64| -> Option<&[u8]> {
-        if idx >= e_shnum {
-            return None;
-        }
-        let start = usize::try_from(idx.checked_mul(e_shentsize)?).ok()?;
-        let end = start.checked_add(64)?;
-        sh_buf.get(start..end)
-    };
 
     // Inspect section names to reject any `.llvmbc` embedded-bitcode object (fail closed if
     // `.shstrtab` is missing or out of bounds).
-    if e_shstrndx == 0 || u64::from(e_shstrndx) >= e_shnum {
-        return Ok(None);
-    }
-    let Some(shstr_hdr) = sh_entry(u64::from(e_shstrndx)) else {
+    let Some(shstrtab) = elf.read_shstrtab(&mut file, 0, file_len)? else {
         return Ok(None);
     };
-    {
-        let shstr_off = read_u64_le(shstr_hdr, 24);
-        let shstr_size = read_u64_le(shstr_hdr, 32);
-        if shstr_size > MAX_ELF_SECTION_TABLE_BYTES
-            || shstr_off
-                .checked_add(shstr_size)
-                .is_none_or(|end| end > file_len)
+    for idx in 0..elf.e_shnum {
+        let Some(hdr) = elf.sh_entry(idx) else {
+            return Ok(None);
+        };
+        let name_off = read_u32_le(hdr, 0) as usize;
+        let Some(sec_name) = cstr_at(&shstrtab, name_off) else {
+            return Ok(None);
+        };
+        if sec_name == ".llvmbc"
+            || sec_name == ".llvm.lto"
+            || sec_name.starts_with(".llvm.lto.")
         {
             return Ok(None);
-        }
-        let mut shstrtab = vec![0u8; shstr_size as usize];
-        read_exact_at_file(&mut file, shstr_off, &mut shstrtab)?;
-        for idx in 0..e_shnum {
-            let Some(hdr) = sh_entry(idx) else {
-                return Ok(None);
-            };
-            let name_off = read_u32_le(hdr, 0) as usize;
-            let Some(sec_name) = cstr_at(&shstrtab, name_off) else {
-                return Ok(None);
-            };
-            if sec_name == ".llvmbc"
-                || sec_name == ".llvm.lto"
-                || sec_name.starts_with(".llvm.lto.")
-            {
-                return Ok(None);
-            }
         }
     }
 
     let mut undef_syms: Vec<(String, u8, u8)> = Vec::new();
     let mut defined_syms: Vec<(String, u8, u8, bool)> = Vec::new();
     let mut all_sym_hashes: Vec<[u8; 16]> = Vec::new();
+    let mut symtabs: HashMap<u32, ElfSymtabData> = HashMap::new();
 
-    for idx in 0..e_shnum {
-        let Some(hdr) = sh_entry(idx) else {
+    for idx in 0..elf.e_shnum {
+        let Some(hdr) = elf.sh_entry(idx) else {
             return Ok(None);
         };
-        let sh_type = read_u32_le(hdr, 4);
-        if sh_type != SHT_SYMTAB {
+        if read_u32_le(hdr, 4) != SHT_SYMTAB {
             continue;
         }
-        let sym_off = read_u64_le(hdr, 24);
-        let sym_size = read_u64_le(hdr, 32);
-        let strtab_idx = read_u32_le(hdr, 40);
-        let sym_entsize = read_u64_le(hdr, 56);
-        if sym_entsize < 24 || sym_size % sym_entsize != 0 {
-            return Ok(None);
-        }
-        if sym_size > MAX_ELF_SYMTAB_BYTES
-            || sym_off
-                .checked_add(sym_size)
-                .is_none_or(|end| end > file_len)
-        {
-            return Ok(None);
-        }
-        let Some(str_hdr) = sh_entry(u64::from(strtab_idx)) else {
+        let Some(sym_data) = load_elf_symtab_section(&elf, &mut file, 0, file_len, hdr)? else {
             return Ok(None);
         };
-        let str_off = read_u64_le(str_hdr, 24);
-        let str_size = read_u64_le(str_hdr, 32);
-        if str_size > MAX_ELF_SYMTAB_BYTES
-            || str_off
-                .checked_add(str_size)
-                .is_none_or(|end| end > file_len)
-        {
-            return Ok(None);
-        }
 
-        let mut sym_buf = vec![0u8; sym_size as usize];
-        let mut str_buf = vec![0u8; str_size as usize];
-        read_exact_at_file(&mut file, sym_off, &mut sym_buf)?;
-        read_exact_at_file(&mut file, str_off, &mut str_buf)?;
-
-        let count = (sym_size / sym_entsize) as usize;
-        let stride = sym_entsize as usize;
+        let count = sym_data.sym_buf.len() / sym_data.stride;
         for s_idx in 0..count {
-            let base = s_idx * stride;
-            let st_name = read_u32_le(&sym_buf, base) as usize;
+            let base = s_idx * sym_data.stride;
+            let st_name = read_u32_le(&sym_data.sym_buf, base) as usize;
             if st_name == 0 {
                 continue;
             }
-            let Some(name) = cstr_at(&str_buf, st_name) else {
+            let Some(name) = cstr_at(&sym_data.str_buf, st_name) else {
                 return Ok(None);
             };
             if name.is_empty() {
@@ -424,9 +593,9 @@ fn extract_elf64_rel_symbols_from_file(
             if collect_all_hashes {
                 all_sym_hashes.push(sym_name_hash128(name));
             }
-            let st_info = sym_buf[base + 4];
-            let st_other = sym_buf[base + 5];
-            let st_shndx = read_u16_le(&sym_buf, base + 6);
+            let st_info = sym_data.sym_buf[base + 4];
+            let st_other = sym_data.sym_buf[base + 5];
+            let st_shndx = read_u16_le(&sym_data.sym_buf, base + 6);
             let binding = st_info >> 4;
             if binding == STB_LOCAL
                 || !matches!(binding, STB_GLOBAL | STB_WEAK | STB_GNU_UNIQUE)
@@ -439,6 +608,27 @@ fn extract_elf64_rel_symbols_from_file(
             } else {
                 let is_common = st_shndx == SHN_COMMON;
                 defined_syms.push((name.to_string(), binding, visibility, is_common));
+            }
+        }
+        symtabs.insert(idx as u32, sym_data);
+    }
+
+    for idx in 0..elf.e_shnum {
+        let Some(hdr) = elf.sh_entry(idx) else {
+            return Ok(None);
+        };
+        if read_u32_le(hdr, 4) != SHT_GROUP {
+            continue;
+        }
+        let Some((sig_name, binding, visibility)) =
+            resolve_sht_group_signature(&elf, &shstrtab, &symtabs, hdr)
+        else {
+            return Ok(None);
+        };
+        if binding == STB_LOCAL && !sig_name.is_empty() {
+            defined_syms.push((sig_name.to_string(), STB_LOCAL, visibility, false));
+            if collect_all_hashes {
+                all_sym_hashes.push(sym_name_hash128(sig_name));
             }
         }
     }
@@ -457,6 +647,249 @@ fn extract_elf64_rel_symbols_from_file(
         defined_syms,
         all_sym_hashes,
     }))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn extract_upstream_elf_sym_hashes(
+    file: &mut File,
+    base_off: u64,
+    slice_len: u64,
+) -> std::io::Result<Option<Vec<[u8; 16]>>> {
+    let Some(elf) = Elf64Headers::parse(file, base_off, slice_len)? else {
+        return Ok(None);
+    };
+    let mut out: Vec<[u8; 16]> = Vec::new();
+    match elf.e_type {
+        ET_REL => {
+            let Some(shstrtab) = elf.read_shstrtab(file, base_off, slice_len)? else {
+                return Ok(None);
+            };
+            let mut symtabs: HashMap<u32, ElfSymtabData> = HashMap::new();
+            for idx in 0..elf.e_shnum {
+                let Some(hdr) = elf.sh_entry(idx) else {
+                    return Ok(None);
+                };
+                let name_off = read_u32_le(hdr, 0) as usize;
+                let Some(sec_name) = cstr_at(&shstrtab, name_off) else {
+                    return Ok(None);
+                };
+                if sec_name == ".llvmbc"
+                    || sec_name == ".llvm.lto"
+                    || sec_name.starts_with(".llvm.lto.")
+                {
+                    let sh_flags = read_u64_le(hdr, 8);
+                    let sh_offset = read_u64_le(hdr, 24);
+                    let sh_size = read_u64_le(hdr, 32);
+                    if sh_size == 0 {
+                        continue;
+                    }
+                    if (sh_flags & SHF_COMPRESSED) != 0 {
+                        return Ok(None);
+                    }
+                    if sh_offset
+                        .checked_add(sh_size)
+                        .is_none_or(|end| end > slice_len)
+                    {
+                        return Ok(None);
+                    }
+                    let Some(abs_off) = base_off.checked_add(sh_offset) else {
+                        return Ok(None);
+                    };
+                    let bc_res = scan_bc_summary_and_irsymtab(&mut *file, abs_off, sh_size);
+                    let Some(bc_syms) = bc_res.sym_hashes else {
+                        return Ok(None);
+                    };
+                    out.extend(bc_syms);
+                    continue;
+                }
+                if read_u32_le(hdr, 4) != SHT_SYMTAB {
+                    continue;
+                }
+                let Some(sym_data) =
+                    load_elf_symtab_section(&elf, file, base_off, slice_len, hdr)?
+                else {
+                    return Ok(None);
+                };
+                let count = sym_data.sym_buf.len() / sym_data.stride;
+                for s_idx in 0..count {
+                    let base = s_idx * sym_data.stride;
+                    let st_name = read_u32_le(&sym_data.sym_buf, base) as usize;
+                    if st_name == 0 {
+                        continue;
+                    }
+                    let Some(name) = cstr_at(&sym_data.str_buf, st_name) else {
+                        return Ok(None);
+                    };
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let binding = sym_data.sym_buf[base + 4] >> 4;
+                    if binding != STB_LOCAL {
+                        push_sym_and_base_hash(&mut out, name);
+                    }
+                }
+                symtabs.insert(idx as u32, sym_data);
+            }
+            for idx in 0..elf.e_shnum {
+                let Some(hdr) = elf.sh_entry(idx) else {
+                    return Ok(None);
+                };
+                if read_u32_le(hdr, 4) != SHT_GROUP {
+                    continue;
+                }
+                let Some((sig_name, _binding, _visibility)) =
+                    resolve_sht_group_signature(&elf, &shstrtab, &symtabs, hdr)
+                else {
+                    return Ok(None);
+                };
+                if !sig_name.is_empty() {
+                    push_sym_and_base_hash(&mut out, sig_name);
+                }
+            }
+            Ok(Some(out))
+        }
+        ET_DYN => {
+            let mut saw_dynsym = false;
+            for idx in 0..elf.e_shnum {
+                let Some(hdr) = elf.sh_entry(idx) else {
+                    return Ok(None);
+                };
+                if read_u32_le(hdr, 4) != SHT_DYNSYM {
+                    continue;
+                }
+                saw_dynsym = true;
+                let Some(sym_data) =
+                    load_elf_symtab_section(&elf, file, base_off, slice_len, hdr)?
+                else {
+                    return Ok(None);
+                };
+                let count = sym_data.sym_buf.len() / sym_data.stride;
+                for s_idx in 0..count {
+                    let base = s_idx * sym_data.stride;
+                    let st_name = read_u32_le(&sym_data.sym_buf, base) as usize;
+                    if st_name == 0 {
+                        continue;
+                    }
+                    let Some(name) = cstr_at(&sym_data.str_buf, st_name) else {
+                        return Ok(None);
+                    };
+                    if !name.is_empty() {
+                        push_sym_and_base_hash(&mut out, name);
+                    }
+                }
+            }
+            if !saw_dynsym {
+                return Ok(None);
+            }
+            Ok(Some(out))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn extract_upstream_file_sym_hashes(
+    path: &Path,
+) -> anyhow::Result<Option<Vec<[u8; 16]>>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    const BITCODE_WRAPPER_MAGIC: [u8; 4] = [0xde, 0xc0, 0x17, 0x0b];
+    const LLVM_BC_MAGIC: [u8; 4] = *b"BC\xc0\xde";
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let mut file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let file_len = meta.len();
+    if file_len < 4 {
+        return Ok(None);
+    }
+
+    let head_len = file_len.min(8) as usize;
+    let mut head = [0u8; 8];
+    read_exact_at_file(&mut file, 0, &mut head[..head_len])?;
+
+    let mut out: Vec<[u8; 16]> = if head[0..4] == ELF_MAGIC {
+        let Some(syms) = extract_upstream_elf_sym_hashes(&mut file, 0, file_len)? else {
+            return Ok(None);
+        };
+        syms
+    } else if head[0..4] == LLVM_BC_MAGIC || head[0..4] == BITCODE_WRAPPER_MAGIC {
+        let res = scan_bc_summary_and_irsymtab(&mut file, 0, file_len);
+        let Some(syms) = res.sym_hashes else {
+            return Ok(None);
+        };
+        syms
+    } else if head_len == 8 && head == AR_MAGIC {
+        let mut ar_syms: Vec<[u8; 16]> = Vec::new();
+        let scan_res = crate::worker::rlib_unpack::scan_ar_members(
+            &mut file,
+            file_len,
+            |reader, span| {
+                if span.payload_len == 0
+                    || crate::worker::rlib_unpack::is_skipped_rlib_member(&span.name)
+                {
+                    return Ok(());
+                }
+                if span.payload_len < 4 {
+                    return Err(crate::worker::rlib_unpack::ArScanError::InvalidFormat(
+                        format!("archive member {} too small", span.name),
+                    ));
+                }
+                reader.seek(SeekFrom::Start(span.payload_offset))?;
+                let mut m_magic = [0u8; 4];
+                reader.read_exact(&mut m_magic)?;
+                if m_magic == ELF_MAGIC {
+                    let Some(syms) = extract_upstream_elf_sym_hashes(
+                        reader,
+                        span.payload_offset,
+                        span.payload_len,
+                    )?
+                    else {
+                        return Err(crate::worker::rlib_unpack::ArScanError::InvalidFormat(
+                            format!("malformed ELF archive member {}", span.name),
+                        ));
+                    };
+                    ar_syms.extend(syms);
+                } else if m_magic == LLVM_BC_MAGIC || m_magic == BITCODE_WRAPPER_MAGIC {
+                    let bc_res = scan_bc_summary_and_irsymtab(
+                        &mut *reader,
+                        span.payload_offset,
+                        span.payload_len,
+                    );
+                    let Some(syms) = bc_res.sym_hashes else {
+                        return Err(crate::worker::rlib_unpack::ArScanError::InvalidFormat(
+                            format!("malformed bitcode archive member {}", span.name),
+                        ));
+                    };
+                    ar_syms.extend(syms);
+                } else {
+                    return Err(crate::worker::rlib_unpack::ArScanError::InvalidFormat(
+                        format!("unknown archive member magic in {}", span.name),
+                    ));
+                }
+                Ok(())
+            },
+        );
+        match scan_res {
+            Ok(()) => ar_syms,
+            Err(
+                crate::worker::rlib_unpack::ArScanError::ThinArchive
+                | crate::worker::rlib_unpack::ArScanError::InvalidFormat(_),
+            ) => return Ok(None),
+            Err(crate::worker::rlib_unpack::ArScanError::Io(e)) => return Err(e.into()),
+        }
+    } else {
+        return Ok(None);
+    };
+
+    out.sort_unstable();
+    out.dedup();
+    Ok(Some(out))
 }
 
 #[derive(Debug, Clone)]
@@ -1708,6 +2141,998 @@ fn bc_reader_has_thinlto_summary<R: Read + Seek>(mut src: R, total_len: u64) -> 
         }
     }
     saw_module && all_modules_thin
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // live caller wired in Phase 4B.2
+pub(crate) struct BcSummaryAndSymbols {
+    pub has_thinlto_summary: bool,
+    /// `None` if `SYMTAB_BLOCK` / `STRTAB_BLOCK` was absent, duplicate, `Version` not in `3 | 4`, or malformed.
+    pub sym_hashes: Option<Vec<[u8; 16]>>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // live caller wired in Phase 4B.2
+pub(crate) fn scan_bc_file_summary_and_irsymtab(path: &Path) -> BcSummaryAndSymbols {
+    let Ok(file) = File::open(path) else {
+        return BcSummaryAndSymbols {
+            has_thinlto_summary: false,
+            sym_hashes: None,
+        };
+    };
+    let Ok(meta) = file.metadata() else {
+        return BcSummaryAndSymbols {
+            has_thinlto_summary: false,
+            sym_hashes: None,
+        };
+    };
+    if !meta.is_file() {
+        return BcSummaryAndSymbols {
+            has_thinlto_summary: false,
+            sym_hashes: None,
+        };
+    }
+    scan_bc_summary_and_irsymtab(file, 0, meta.len())
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // live caller wired in Phase 4B.2
+pub(crate) fn scan_bc_summary_and_irsymtab<R: Read + Seek>(
+    mut src: R,
+    base_off: u64,
+    total_len: u64,
+) -> BcSummaryAndSymbols {
+    const BITCODE_WRAPPER_MAGIC: [u8; 4] = [0xde, 0xc0, 0x17, 0x0b];
+    const LLVM_BC_MAGIC: [u8; 4] = *b"BC\xc0\xde";
+    const BLOCKINFO_BLOCK_ID: u64 = 0;
+    const BLOCKINFO_CODE_SETBID: u64 = 1;
+    const MODULE_BLOCK_ID: u64 = 8;
+    const GLOBALVAL_SUMMARY_BLOCK_ID: u64 = 20;
+    const FULLLTO_GLOBALVAL_SUMMARY_BLOCK_ID: u64 = 24;
+    const BUF_SIZE: usize = 64 * 1024;
+
+    let fail = || BcSummaryAndSymbols {
+        has_thinlto_summary: false,
+        sym_hashes: None,
+    };
+
+    if total_len < 4 {
+        return fail();
+    }
+    if src.seek(SeekFrom::Start(base_off)).is_err() {
+        return fail();
+    }
+    let mut head = [0u8; 20];
+    let head_read = (total_len.min(20)) as usize;
+    if src.read_exact(&mut head[..head_read]).is_err() {
+        return fail();
+    }
+
+    let (stream_off, stream_len) =
+        if head_read >= 20 && head[0..4] == BITCODE_WRAPPER_MAGIC {
+            let rel_off = u64::from(read_u32_le(&head, 8));
+            let sz = u64::from(read_u32_le(&head, 12));
+            let Some(end) = rel_off.checked_add(sz) else {
+                return fail();
+            };
+            if end > total_len {
+                return fail();
+            }
+            let Some(abs_off) = base_off.checked_add(rel_off) else {
+                return fail();
+            };
+            (abs_off, sz)
+        } else {
+            (base_off, total_len)
+        };
+
+    if stream_len < 4 {
+        return fail();
+    }
+    if src.seek(SeekFrom::Start(stream_off)).is_err() {
+        return fail();
+    }
+    let mut magic = [0u8; 4];
+    if src.read_exact(&mut magic).is_err() || magic != LLVM_BC_MAGIC {
+        return fail();
+    }
+
+    struct BcBitReader<S: Read + Seek> {
+        src: S,
+        base_off: u64,
+        stream_len: u64,
+        bit_pos: u64,
+        buf: Vec<u8>,
+        buf_start: u64,
+        buf_len: usize,
+    }
+
+    impl<S: Read + Seek> BcBitReader<S> {
+        fn new(src: S, base_off: u64, stream_len: u64) -> Self {
+            Self {
+                src,
+                base_off,
+                stream_len,
+                bit_pos: 0,
+                buf: vec![0u8; BUF_SIZE],
+                buf_start: 0,
+                buf_len: 0,
+            }
+        }
+        fn total_bits(&self) -> Option<u64> {
+            self.stream_len.checked_mul(8)
+        }
+        fn remaining_bits(&self) -> u64 {
+            self.total_bits().unwrap_or(0).saturating_sub(self.bit_pos)
+        }
+        fn byte_at(&mut self, rel_byte: u64) -> Option<u8> {
+            if rel_byte >= self.stream_len {
+                return None;
+            }
+            if rel_byte >= self.buf_start && rel_byte < self.buf_start + self.buf_len as u64 {
+                return Some(self.buf[(rel_byte - self.buf_start) as usize]);
+            }
+            let abs_off = self.base_off.checked_add(rel_byte)?;
+            self.src.seek(SeekFrom::Start(abs_off)).ok()?;
+            let to_read = ((self.stream_len - rel_byte).min(self.buf.len() as u64)) as usize;
+            let mut filled = 0usize;
+            while filled < to_read {
+                match self.src.read(&mut self.buf[filled..to_read]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return None,
+                }
+            }
+            if filled == 0 {
+                return None;
+            }
+            self.buf_start = rel_byte;
+            self.buf_len = filled;
+            Some(self.buf[0])
+        }
+        fn read_bytes_at(&mut self, rel_byte: u64, len: usize) -> Option<Vec<u8>> {
+            let end_byte = rel_byte.checked_add(len as u64)?;
+            if end_byte > self.stream_len {
+                return None;
+            }
+            let abs_off = self.base_off.checked_add(rel_byte)?;
+            self.src.seek(SeekFrom::Start(abs_off)).ok()?;
+            let mut out = vec![0u8; len];
+            self.src.read_exact(&mut out).ok()?;
+            Some(out)
+        }
+        fn read_bits(&mut self, n: u32) -> Option<u64> {
+            if n == 0 {
+                return Some(0);
+            }
+            if n > 64 || u64::from(n) > self.remaining_bits() {
+                return None;
+            }
+            let mut val = 0u64;
+            let mut shift = 0u32;
+            let mut rem = n;
+            while rem > 0 {
+                let byte_idx = self.bit_pos / 8;
+                let bit_off = (self.bit_pos % 8) as u32;
+                let avail = (8 - bit_off).min(rem);
+                let mask = ((1u16 << avail) - 1) as u8;
+                let b = self.byte_at(byte_idx)?;
+                let bits = ((b >> bit_off) & mask) as u64;
+                val |= bits << shift;
+                self.bit_pos = self.bit_pos.checked_add(u64::from(avail))?;
+                shift += avail;
+                rem -= avail;
+            }
+            Some(val)
+        }
+        fn read_vbr(&mut self, width: u32) -> Option<u64> {
+            if !(2..=32).contains(&width) {
+                return None;
+            }
+            let cont_bit = 1u64 << (width - 1);
+            let data_mask = cont_bit - 1;
+            let mut result = 0u64;
+            let mut shift = 0u32;
+            loop {
+                let piece = self.read_bits(width)?;
+                let payload = piece & data_mask;
+                if shift >= 64 || (shift > 0 && (payload >> (64 - shift)) != 0) {
+                    return None;
+                }
+                result |= payload << shift;
+                if (piece & cont_bit) == 0 {
+                    return Some(result);
+                }
+                shift = shift.checked_add(width - 1)?;
+            }
+        }
+        fn align32(&mut self) -> Option<()> {
+            let rem = self.bit_pos % 32;
+            if rem != 0 {
+                let pad = 32 - rem;
+                if pad > self.remaining_bits() {
+                    return None;
+                }
+                self.bit_pos = self.bit_pos.checked_add(pad)?;
+            }
+            Some(())
+        }
+        fn skip_bytes(&mut self, bytes: u64) -> Option<()> {
+            let bits = bytes.checked_mul(8)?;
+            if bits > self.remaining_bits() {
+                return None;
+            }
+            self.bit_pos = self.bit_pos.checked_add(bits)?;
+            Some(())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum BcAbbrevOp {
+        Literal(u64),
+        Fixed(u32),
+        Vbr(u32),
+        Array,
+        Char6,
+        Blob,
+    }
+
+    fn parse_bc_abbrev<S: Read + Seek>(r: &mut BcBitReader<S>) -> Option<Vec<BcAbbrevOp>> {
+        let num_ops = r.read_vbr(5)? as usize;
+        if num_ops > 1024 {
+            return None;
+        }
+        let mut ops = Vec::with_capacity(num_ops);
+        for _ in 0..num_ops {
+            let is_lit = r.read_bits(1)?;
+            if is_lit == 1 {
+                let lit = r.read_vbr(8)?;
+                ops.push(BcAbbrevOp::Literal(lit));
+            } else {
+                let enc = r.read_bits(3)?;
+                match enc {
+                    1 => {
+                        let w = u32::try_from(r.read_vbr(5)?).ok()?;
+                        if w > 64 {
+                            return None;
+                        }
+                        ops.push(BcAbbrevOp::Fixed(w));
+                    }
+                    2 => {
+                        let w = u32::try_from(r.read_vbr(5)?).ok()?;
+                        if !(2..=32).contains(&w) {
+                            return None;
+                        }
+                        ops.push(BcAbbrevOp::Vbr(w));
+                    }
+                    3 => ops.push(BcAbbrevOp::Array),
+                    4 => ops.push(BcAbbrevOp::Char6),
+                    5 => ops.push(BcAbbrevOp::Blob),
+                    _ => return None,
+                }
+            }
+        }
+        Some(ops)
+    }
+
+    fn parse_bc_blockinfo_block<S: Read + Seek>(
+        r: &mut BcBitReader<S>,
+        abbrev_width: u32,
+        block_end_bit: u64,
+        blockinfo_abbrevs: &mut HashMap<u64, Vec<Vec<BcAbbrevOp>>>,
+        total_abbrev_ops: &mut usize,
+    ) -> Option<()> {
+        let mut current_bid: Option<u64> = None;
+        while r.bit_pos < block_end_bit {
+            let id = r.read_bits(abbrev_width)?;
+            match id {
+                0 => {
+                    r.align32()?;
+                    return (r.bit_pos <= block_end_bit).then_some(());
+                }
+                2 => {
+                    let bid = current_bid?;
+                    let ops = parse_bc_abbrev(r)?;
+                    *total_abbrev_ops = total_abbrev_ops.checked_add(ops.len())?;
+                    if *total_abbrev_ops > MAX_BITCODE_ABBREV_OPS {
+                        return None;
+                    }
+                    let list = blockinfo_abbrevs.entry(bid).or_default();
+                    if list.len() >= MAX_BITCODE_ABBREVS {
+                        return None;
+                    }
+                    list.push(ops);
+                }
+                3 => {
+                    let code = r.read_vbr(6)?;
+                    let num_ops = r.read_vbr(6)?;
+                    if num_ops.checked_mul(6).is_none_or(|b| b > r.remaining_bits()) {
+                        return None;
+                    }
+                    if code == BLOCKINFO_CODE_SETBID {
+                        if num_ops == 0 {
+                            return None;
+                        }
+                        current_bid = Some(r.read_vbr(6)?);
+                        for _ in 1..num_ops {
+                            r.read_vbr(6)?;
+                        }
+                    } else {
+                        for _ in 0..num_ops {
+                            r.read_vbr(6)?;
+                        }
+                    }
+                }
+                _ => return None,
+            }
+            if r.bit_pos > block_end_bit {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn read_bc_scalar_op<S: Read + Seek>(r: &mut BcBitReader<S>, op: BcAbbrevOp) -> Option<u64> {
+        match op {
+            BcAbbrevOp::Literal(v) => Some(v),
+            BcAbbrevOp::Fixed(w) => r.read_bits(w),
+            BcAbbrevOp::Vbr(w) => r.read_vbr(w),
+            BcAbbrevOp::Char6 => r.read_bits(6),
+            BcAbbrevOp::Array | BcAbbrevOp::Blob => None,
+        }
+    }
+
+    fn consume_bc_abbrev_tail_skip<S: Read + Seek>(
+        r: &mut BcBitReader<S>,
+        tail: &[BcAbbrevOp],
+    ) -> Option<()> {
+        let mut i = 0usize;
+        while i < tail.len() {
+            match tail[i] {
+                BcAbbrevOp::Literal(_) => {}
+                BcAbbrevOp::Fixed(w) => {
+                    r.read_bits(w)?;
+                }
+                BcAbbrevOp::Vbr(w) => {
+                    r.read_vbr(w)?;
+                }
+                BcAbbrevOp::Char6 => {
+                    r.read_bits(6)?;
+                }
+                BcAbbrevOp::Array => {
+                    let elem = *tail.get(i + 1)?;
+                    let min_elem_bits: u64 = match elem {
+                        BcAbbrevOp::Fixed(w) if w > 0 => u64::from(w),
+                        BcAbbrevOp::Vbr(w) if w >= 2 => u64::from(w),
+                        BcAbbrevOp::Char6 => 6,
+                        _ => return None,
+                    };
+                    let count = r.read_vbr(6)?;
+                    if count
+                        .checked_mul(min_elem_bits)
+                        .is_none_or(|b| b > r.remaining_bits())
+                    {
+                        return None;
+                    }
+                    for _ in 0..count {
+                        read_bc_scalar_op(r, elem)?;
+                    }
+                    i += 1;
+                }
+                BcAbbrevOp::Blob => {
+                    let len = r.read_vbr(6)?;
+                    r.align32()?;
+                    r.skip_bytes(len)?;
+                    r.align32()?;
+                }
+            }
+            i += 1;
+        }
+        Some(())
+    }
+
+    fn scan_module_block_summary<S: Read + Seek>(
+        r: &mut BcBitReader<S>,
+        abbrev_width: u32,
+        block_end_bit: u64,
+        blockinfo_abbrevs: &HashMap<u64, Vec<Vec<BcAbbrevOp>>>,
+    ) -> Option<bool> {
+        let mut saw_thin_summary = false;
+        let mut saw_full_summary = false;
+        let mut local_blockinfo: HashMap<u64, Vec<Vec<BcAbbrevOp>>> = blockinfo_abbrevs.clone();
+        let mut abbrevs: Vec<Vec<BcAbbrevOp>> = local_blockinfo
+            .get(&MODULE_BLOCK_ID)
+            .cloned()
+            .unwrap_or_default();
+        let mut total_abbrev_ops: usize = abbrevs.iter().map(Vec::len).sum::<usize>()
+            + local_blockinfo
+                .values()
+                .flat_map(|v| v.iter())
+                .map(Vec::len)
+                .sum::<usize>();
+        while r.bit_pos < block_end_bit {
+            let id = r.read_bits(abbrev_width)?;
+            match id {
+                0 => {
+                    r.align32()?;
+                    return (r.bit_pos <= block_end_bit)
+                        .then_some(saw_thin_summary && !saw_full_summary);
+                }
+                1 => {
+                    let child_id = r.read_vbr(8)?;
+                    let child_abbrev = r.read_vbr(4)?;
+                    if !(2..=32).contains(&child_abbrev) {
+                        return None;
+                    }
+                    r.align32()?;
+                    let words = r.read_bits(32)?;
+                    let bytes = words.checked_mul(4)?;
+                    let sub_end = bytes.checked_mul(8).and_then(|b| r.bit_pos.checked_add(b))?;
+                    if sub_end > block_end_bit {
+                        return None;
+                    }
+                    if child_id == FULLLTO_GLOBALVAL_SUMMARY_BLOCK_ID {
+                        saw_full_summary = true;
+                    } else if child_id == GLOBALVAL_SUMMARY_BLOCK_ID {
+                        saw_thin_summary = true;
+                    }
+                    if child_id == BLOCKINFO_BLOCK_ID {
+                        parse_bc_blockinfo_block(
+                            r,
+                            child_abbrev as u32,
+                            sub_end,
+                            &mut local_blockinfo,
+                            &mut total_abbrev_ops,
+                        )?;
+                        r.bit_pos = sub_end;
+                    } else {
+                        r.skip_bytes(bytes)?;
+                    }
+                }
+                2 => {
+                    if abbrevs.len() >= MAX_BITCODE_ABBREVS {
+                        return None;
+                    }
+                    let ops = parse_bc_abbrev(r)?;
+                    total_abbrev_ops = total_abbrev_ops.checked_add(ops.len())?;
+                    if total_abbrev_ops > MAX_BITCODE_ABBREV_OPS {
+                        return None;
+                    }
+                    abbrevs.push(ops);
+                }
+                3 => {
+                    let _code = r.read_vbr(6)?;
+                    let num_ops = r.read_vbr(6)?;
+                    if num_ops.checked_mul(6).is_none_or(|b| b > r.remaining_bits()) {
+                        return None;
+                    }
+                    for _ in 0..num_ops {
+                        r.read_vbr(6)?;
+                    }
+                }
+                other => {
+                    let idx = usize::try_from(other.checked_sub(4)?).ok()?;
+                    let ops = abbrevs.get(idx)?;
+                    let first = *ops.first()?;
+                    read_bc_scalar_op(r, first)?;
+                    consume_bc_abbrev_tail_skip(r, &ops[1..])?;
+                }
+            }
+            if r.bit_pos > block_end_bit {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn read_blob_block<S: Read + Seek>(
+        r: &mut BcBitReader<S>,
+        abbrev_width: u32,
+        block_end_bit: u64,
+        seeded_abbrevs: &[Vec<BcAbbrevOp>],
+        expected_blob_code: u64,
+        max_blob_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        let mut blob_out: Option<Vec<u8>> = None;
+        let mut abbrevs: Vec<Vec<BcAbbrevOp>> = seeded_abbrevs.to_vec();
+        let mut total_abbrev_ops: usize = abbrevs.iter().map(Vec::len).sum();
+        while r.bit_pos < block_end_bit {
+            let id = r.read_bits(abbrev_width)?;
+            match id {
+                0 => {
+                    r.align32()?;
+                    if r.bit_pos > block_end_bit {
+                        return None;
+                    }
+                    return blob_out;
+                }
+                1 => return None,
+                2 => {
+                    if abbrevs.len() >= MAX_BITCODE_ABBREVS {
+                        return None;
+                    }
+                    let ops = parse_bc_abbrev(r)?;
+                    total_abbrev_ops = total_abbrev_ops.checked_add(ops.len())?;
+                    if total_abbrev_ops > MAX_BITCODE_ABBREV_OPS {
+                        return None;
+                    }
+                    abbrevs.push(ops);
+                }
+                3 => {
+                    let code = r.read_vbr(6)?;
+                    let num_ops = r.read_vbr(6)?;
+                    if num_ops.checked_mul(6).is_none_or(|b| b > r.remaining_bits()) {
+                        return None;
+                    }
+                    if code == expected_blob_code {
+                        if blob_out.is_some() {
+                            return None;
+                        }
+                        let cap = usize::try_from(num_ops).ok()?;
+                        if cap > max_blob_bytes {
+                            return None;
+                        }
+                        let mut bytes = Vec::with_capacity(cap);
+                        for _ in 0..num_ops {
+                            bytes.push(u8::try_from(r.read_vbr(6)?).ok()?);
+                        }
+                        blob_out = Some(bytes);
+                    } else {
+                        for _ in 0..num_ops {
+                            r.read_vbr(6)?;
+                        }
+                    }
+                }
+                other => {
+                    let idx = usize::try_from(other.checked_sub(4)?).ok()?;
+                    let ops = abbrevs.get(idx)?;
+                    let first = *ops.first()?;
+                    let code = read_bc_scalar_op(r, first)?;
+                    if code == expected_blob_code {
+                        if blob_out.is_some() {
+                            return None;
+                        }
+                        let mut bytes: Vec<u8> = Vec::new();
+                        let tail = &ops[1..];
+                        let mut i = 0usize;
+                        while i < tail.len() {
+                            match tail[i] {
+                                BcAbbrevOp::Literal(v) => {
+                                    if bytes.len() >= max_blob_bytes {
+                                        return None;
+                                    }
+                                    bytes.push(u8::try_from(v).ok()?);
+                                }
+                                BcAbbrevOp::Fixed(w) => {
+                                    if bytes.len() >= max_blob_bytes {
+                                        return None;
+                                    }
+                                    bytes.push(u8::try_from(r.read_bits(w)?).ok()?);
+                                }
+                                BcAbbrevOp::Vbr(w) => {
+                                    if bytes.len() >= max_blob_bytes {
+                                        return None;
+                                    }
+                                    bytes.push(u8::try_from(r.read_vbr(w)?).ok()?);
+                                }
+                                BcAbbrevOp::Char6 => {
+                                    if bytes.len() >= max_blob_bytes {
+                                        return None;
+                                    }
+                                    bytes.push(decode_bitcode_char6(r.read_bits(6)?)?);
+                                }
+                                BcAbbrevOp::Array => {
+                                    let elem = *tail.get(i + 1)?;
+                                    let min_elem_bits: u64 = match elem {
+                                        BcAbbrevOp::Fixed(w) if w > 0 => u64::from(w),
+                                        BcAbbrevOp::Vbr(w) if w >= 2 => u64::from(w),
+                                        BcAbbrevOp::Char6 => 6,
+                                        _ => return None,
+                                    };
+                                    let count = r.read_vbr(6)?;
+                                    if count
+                                        .checked_mul(min_elem_bits)
+                                        .is_none_or(|b| b > r.remaining_bits())
+                                    {
+                                        return None;
+                                    }
+                                    let count_usize = usize::try_from(count).ok()?;
+                                    if bytes
+                                        .len()
+                                        .checked_add(count_usize)
+                                        .is_none_or(|t| t > max_blob_bytes)
+                                    {
+                                        return None;
+                                    }
+                                    bytes.reserve(count_usize);
+                                    for _ in 0..count {
+                                        let b = match elem {
+                                            BcAbbrevOp::Char6 => {
+                                                decode_bitcode_char6(r.read_bits(6)?)?
+                                            }
+                                            _ => u8::try_from(read_bc_scalar_op(r, elem)?).ok()?,
+                                        };
+                                        bytes.push(b);
+                                    }
+                                    i += 1;
+                                }
+                                BcAbbrevOp::Blob => {
+                                    let len = r.read_vbr(6)?;
+                                    r.align32()?;
+                                    let len_usize = usize::try_from(len).ok()?;
+                                    if bytes
+                                        .len()
+                                        .checked_add(len_usize)
+                                        .is_none_or(|t| t > max_blob_bytes)
+                                    {
+                                        return None;
+                                    }
+                                    let avail_bytes = block_end_bit.saturating_sub(r.bit_pos) / 8;
+                                    if len > avail_bytes {
+                                        return None;
+                                    }
+                                    let start_byte = r.bit_pos / 8;
+                                    let chunk = r.read_bytes_at(start_byte, len_usize)?;
+                                    if bytes.is_empty() {
+                                        bytes = chunk;
+                                    } else {
+                                        bytes.extend_from_slice(&chunk);
+                                    }
+                                    r.skip_bytes(len)?;
+                                    r.align32()?;
+                                }
+                            }
+                            i += 1;
+                        }
+                        blob_out = Some(bytes);
+                    } else {
+                        consume_bc_abbrev_tail_skip(r, &ops[1..])?;
+                    }
+                }
+            }
+            if r.bit_pos > block_end_bit {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn parse_irsymtab_and_strtab(symtab: &[u8], strtab: &[u8]) -> Option<Vec<[u8; 16]>> {
+        if symtab.len() < LLVM_IRSYMTAB_HEADER_BYTES {
+            return None;
+        }
+        let version = read_u32_le(symtab, 0);
+        if !matches!(version, 3 | 4) {
+            return None;
+        }
+        let comdats_off = usize::try_from(read_u32_le(symtab, 20)).ok()?;
+        let comdats_cnt = usize::try_from(read_u32_le(symtab, 24)).ok()?;
+        let symbols_off = usize::try_from(read_u32_le(symtab, 28)).ok()?;
+        let symbols_cnt = usize::try_from(read_u32_le(symtab, 32)).ok()?;
+
+        if comdats_cnt > 0 {
+            if comdats_off < LLVM_IRSYMTAB_HEADER_BYTES {
+                return None;
+            }
+            let span = comdats_cnt.checked_mul(LLVM_IRSYMTAB_COMDAT_ENTRY_BYTES)?;
+            let end = comdats_off.checked_add(span)?;
+            if end > symtab.len() {
+                return None;
+            }
+        }
+        if symbols_cnt > 0 {
+            if symbols_off < LLVM_IRSYMTAB_HEADER_BYTES {
+                return None;
+            }
+            let span = symbols_cnt.checked_mul(LLVM_IRSYMTAB_SYMBOL_ENTRY_BYTES)?;
+            let end = symbols_off.checked_add(span)?;
+            if end > symtab.len() {
+                return None;
+            }
+        }
+
+        let slice_strtab = |off: u32, size: u32| -> Option<&[u8]> {
+            let start = usize::try_from(off).ok()?;
+            let len = usize::try_from(size).ok()?;
+            let end = start.checked_add(len)?;
+            strtab.get(start..end)
+        };
+
+        let mut out: Vec<[u8; 16]> = Vec::with_capacity(comdats_cnt.saturating_add(symbols_cnt));
+        for idx in 0..comdats_cnt {
+            let base = comdats_off + idx * LLVM_IRSYMTAB_COMDAT_ENTRY_BYTES;
+            let name_off = read_u32_le(symtab, base);
+            let name_sz = read_u32_le(symtab, base + 4);
+            let name = slice_strtab(name_off, name_sz)?;
+            push_sym_bytes_and_base_hash(&mut out, name);
+        }
+        for idx in 0..symbols_cnt {
+            let base = symbols_off + idx * LLVM_IRSYMTAB_SYMBOL_ENTRY_BYTES;
+            let name_off = read_u32_le(symtab, base);
+            let name_sz = read_u32_le(symtab, base + 4);
+            let ir_name_off = read_u32_le(symtab, base + 8);
+            let ir_name_sz = read_u32_le(symtab, base + 12);
+            let name = slice_strtab(name_off, name_sz)?;
+            push_sym_bytes_and_base_hash(&mut out, name);
+            let ir_name = slice_strtab(ir_name_off, ir_name_sz)?;
+            push_sym_bytes_and_base_hash(&mut out, ir_name);
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
+
+    let mut reader = BcBitReader::new(src, stream_off + 4, stream_len - 4);
+    let Some(total_bits) = reader.total_bits() else {
+        return fail();
+    };
+    let mut blockinfo_abbrevs: HashMap<u64, Vec<Vec<BcAbbrevOp>>> = HashMap::new();
+    let mut blockinfo_total_ops: usize = 0;
+    let mut saw_module = false;
+    let mut all_modules_thin = true;
+    let mut symtab_blob: Option<Vec<u8>> = None;
+    let mut strtab_blob: Option<Vec<u8>> = None;
+
+    while reader.remaining_bits() >= 2 {
+        let Some(id) = reader.read_bits(2) else {
+            break;
+        };
+        if id != 1 {
+            return fail();
+        }
+        let Some(block_id) = reader.read_vbr(8) else {
+            return fail();
+        };
+        let Some(new_abbrev_width) = reader.read_vbr(4) else {
+            return fail();
+        };
+        if !(2..=32).contains(&new_abbrev_width) {
+            return fail();
+        }
+        if reader.align32().is_none() {
+            return fail();
+        }
+        let Some(words) = reader.read_bits(32) else {
+            return fail();
+        };
+        let Some(bytes) = words.checked_mul(4) else {
+            return fail();
+        };
+        let Some(end_bit) = bytes.checked_mul(8).and_then(|b| reader.bit_pos.checked_add(b)) else {
+            return fail();
+        };
+        if end_bit > total_bits {
+            return fail();
+        }
+
+        if block_id == BLOCKINFO_BLOCK_ID {
+            if parse_bc_blockinfo_block(
+                &mut reader,
+                new_abbrev_width as u32,
+                end_bit,
+                &mut blockinfo_abbrevs,
+                &mut blockinfo_total_ops,
+            )
+            .is_none()
+            {
+                return fail();
+            }
+            reader.bit_pos = end_bit;
+        } else if block_id == MODULE_BLOCK_ID {
+            saw_module = true;
+            let Some(is_thin) = scan_module_block_summary(
+                &mut reader,
+                new_abbrev_width as u32,
+                end_bit,
+                &blockinfo_abbrevs,
+            ) else {
+                return fail();
+            };
+            if !is_thin {
+                all_modules_thin = false;
+            }
+            reader.bit_pos = end_bit;
+        } else if block_id == LLVM_BITCODE_SYMTAB_BLOCK_ID {
+            if symtab_blob.is_some() {
+                return fail();
+            }
+            let seeded = blockinfo_abbrevs
+                .get(&LLVM_BITCODE_SYMTAB_BLOCK_ID)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let Some(blob) = read_blob_block(
+                &mut reader,
+                new_abbrev_width as u32,
+                end_bit,
+                seeded,
+                LLVM_SYMTAB_BLOB_CODE,
+                MAX_BC_SYMTAB_BYTES,
+            ) else {
+                return fail();
+            };
+            symtab_blob = Some(blob);
+            reader.bit_pos = end_bit;
+        } else if block_id == LLVM_BITCODE_STRTAB_BLOCK_ID {
+            if strtab_blob.is_some() {
+                return fail();
+            }
+            let seeded = blockinfo_abbrevs
+                .get(&LLVM_BITCODE_STRTAB_BLOCK_ID)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let Some(blob) = read_blob_block(
+                &mut reader,
+                new_abbrev_width as u32,
+                end_bit,
+                seeded,
+                LLVM_STRTAB_BLOB_CODE,
+                MAX_BC_STRTAB_BYTES,
+            ) else {
+                return fail();
+            };
+            strtab_blob = Some(blob);
+            reader.bit_pos = end_bit;
+        } else {
+            reader.bit_pos = end_bit;
+        }
+    }
+
+    let has_thinlto_summary = saw_module && all_modules_thin;
+    let sym_hashes = match (symtab_blob.as_deref(), strtab_blob.as_deref()) {
+        (Some(symtab), Some(strtab)) => parse_irsymtab_and_strtab(symtab, strtab),
+        _ => None,
+    };
+    BcSummaryAndSymbols {
+        has_thinlto_summary,
+        sym_hashes,
+    }
+}
+
+#[cfg(test)]
+fn make_synthetic_bc_with_irsymtab_version(
+    version: u32,
+    has_thinlto_summary: bool,
+    syms: &[&str],
+    comdats: &[&str],
+) -> Vec<u8> {
+    struct Bw {
+        bytes: Vec<u8>,
+        bit_len: usize,
+    }
+    impl Bw {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                bit_len: 0,
+            }
+        }
+        fn push_bits(&mut self, val: u64, n: u32) {
+            for b in 0..n {
+                let bit = ((val >> b) & 1) as u8;
+                let idx = self.bit_len / 8;
+                let off = self.bit_len % 8;
+                if idx >= self.bytes.len() {
+                    self.bytes.push(0);
+                }
+                self.bytes[idx] |= bit << off;
+                self.bit_len += 1;
+            }
+        }
+        fn push_vbr(&mut self, mut val: u64, width: u32) {
+            let data_bits = width - 1;
+            let mask = (1u64 << data_bits) - 1;
+            let cont = 1u64 << data_bits;
+            loop {
+                let chunk = val & mask;
+                val >>= data_bits;
+                if val == 0 {
+                    self.push_bits(chunk, width);
+                    break;
+                } else {
+                    self.push_bits(chunk | cont, width);
+                }
+            }
+        }
+        fn align32(&mut self) {
+            while !self.bit_len.is_multiple_of(32) {
+                self.push_bits(0, 1);
+            }
+        }
+        fn push_subblock(&mut self, parent_abw: u32, bid: u64, child_abw: u64, body: &[u8]) {
+            assert!(body.len().is_multiple_of(4));
+            self.push_bits(1, parent_abw);
+            self.push_vbr(bid, 8);
+            self.push_vbr(child_abw, 4);
+            self.align32();
+            self.push_bits((body.len() / 4) as u64, 32);
+            for &b in body {
+                self.push_bits(u64::from(b), 8);
+            }
+        }
+        fn push_end_block(&mut self, abw: u32) {
+            self.push_bits(0, abw);
+            self.align32();
+        }
+        fn finish_aligned(mut self) -> Vec<u8> {
+            self.align32();
+            self.bytes
+        }
+    }
+
+    let build_blob_block = |payload: &[u8]| -> Vec<u8> {
+        let mut b = Bw::new();
+        b.push_bits(2, 3);
+        b.push_vbr(2, 5);
+        b.push_bits(1, 1);
+        b.push_vbr(1, 8); // Literal(1)
+        b.push_bits(0, 1);
+        b.push_bits(5, 3); // Blob
+        b.push_bits(4, 3);
+        b.push_vbr(payload.len() as u64, 6);
+        b.align32();
+        for &byte in payload {
+            b.push_bits(u64::from(byte), 8);
+        }
+        b.align32();
+        b.push_end_block(3);
+        b.finish_aligned()
+    };
+
+    let mut strtab = vec![0u8];
+    let push_str = |st: &mut Vec<u8>, s: &str| -> (u32, u32) {
+        let off = st.len() as u32;
+        st.extend_from_slice(s.as_bytes());
+        (off, s.len() as u32)
+    };
+
+    let mut symtab = vec![0u8; LLVM_IRSYMTAB_HEADER_BYTES];
+    let comdats_off = symtab.len() as u32;
+    for c in comdats {
+        let (off, sz) = push_str(&mut strtab, c);
+        symtab.extend_from_slice(&off.to_le_bytes());
+        symtab.extend_from_slice(&sz.to_le_bytes());
+        symtab.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let symbols_off = symtab.len() as u32;
+    for s in syms {
+        let (off, sz) = push_str(&mut strtab, s);
+        symtab.extend_from_slice(&off.to_le_bytes());
+        symtab.extend_from_slice(&sz.to_le_bytes());
+        symtab.extend_from_slice(&0u32.to_le_bytes());
+        symtab.extend_from_slice(&0u32.to_le_bytes());
+        symtab.extend_from_slice(&u32::MAX.to_le_bytes());
+        symtab.extend_from_slice(&0u32.to_le_bytes());
+    }
+    symtab[0..4].copy_from_slice(&version.to_le_bytes());
+    symtab[20..24].copy_from_slice(&comdats_off.to_le_bytes());
+    symtab[24..28].copy_from_slice(&(comdats.len() as u32).to_le_bytes());
+    symtab[28..32].copy_from_slice(&symbols_off.to_le_bytes());
+    symtab[32..36].copy_from_slice(&(syms.len() as u32).to_le_bytes());
+
+    let mut mod_bw = Bw::new();
+    if has_thinlto_summary {
+        let mut sum = Bw::new();
+        sum.push_end_block(2);
+        mod_bw.push_subblock(3, 20, 2, &sum.finish_aligned());
+    }
+    mod_bw.push_end_block(3);
+    let mod_body = mod_bw.finish_aligned();
+
+    let mut out = Bw::new();
+    for &b in b"BC\xc0\xde" {
+        out.push_bits(u64::from(b), 8);
+    }
+    out.push_subblock(2, 8, 3, &mod_body);
+    out.push_subblock(2, LLVM_BITCODE_SYMTAB_BLOCK_ID, 3, &build_blob_block(&symtab));
+    out.push_subblock(2, LLVM_BITCODE_STRTAB_BLOCK_ID, 3, &build_blob_block(&strtab));
+    out.finish_aligned()
+}
+
+#[cfg(test)]
+pub(crate) fn make_synthetic_bc_with_irsymtab(
+    has_thinlto_summary: bool,
+    syms: &[&str],
+    comdats: &[&str],
+) -> Vec<u8> {
+    make_synthetic_bc_with_irsymtab_version(4, has_thinlto_summary, syms, comdats)
 }
 
 fn feed_str(h: &mut blake3::Hasher, tag: &str, value: &str) {
@@ -5743,5 +7168,565 @@ mod tests {
                 "real rustc MODULE_CODE_ASM (code 4) must reject .llvm.12345 even with STRTAB_BLOCK stripped"
             );
         }
+    }
+
+    #[test]
+    fn scan_bc_summary_and_irsymtab_extracts_symbols_comdats_and_inline_asm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rs_path = tmp.path().join("irsymtab_probe.rs");
+        let bc_path = tmp.path().join("irsymtab_probe.bc");
+        fs::write(
+            &rs_path,
+            r#"
+extern "C" {
+    fn my_undef_fn();
+}
+
+#[no_mangle]
+pub extern "C" fn my_exported_fn() {
+    unsafe { my_undef_fn(); }
+}
+
+core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
+"#,
+        )
+        .unwrap();
+        let st = std::process::Command::new("rustc")
+            .args([
+                "--crate-type=rlib",
+                "-C",
+                "lto=thin",
+                "-C",
+                "embed-bitcode=yes",
+                "--emit=llvm-bc",
+                "-o",
+            ])
+            .arg(&bc_path)
+            .arg(&rs_path)
+            .status()
+            .unwrap();
+        assert!(st.success(), "rustc --emit=llvm-bc failed");
+
+        let res = scan_bc_file_summary_and_irsymtab(&bc_path);
+        assert!(res.has_thinlto_summary);
+        let hashes = res.sym_hashes.expect("irsymtab hashes must be extracted");
+        for sym in ["my_undef_fn", "my_exported_fn", "my_asm_sym"] {
+            assert!(
+                hashes.binary_search(&sym_name_hash128(sym)).is_ok(),
+                "missing symbol {sym} from real rustc bitcode irsymtab"
+            );
+        }
+
+        // Verify comdat names are also extracted from irsymtab.
+        let syn_bc = make_synthetic_bc_with_irsymtab(
+            false,
+            &["syn_sym@VER_1"],
+            &["my_comdat_group"],
+        );
+        let syn_res = scan_bc_summary_and_irsymtab(
+            std::io::Cursor::new(&syn_bc),
+            0,
+            syn_bc.len() as u64,
+        );
+        assert!(!syn_res.has_thinlto_summary);
+        let syn_hashes = syn_res
+            .sym_hashes
+            .expect("non-ThinLTO bitcode must still extract SYMTAB_BLOCK");
+        assert!(syn_hashes.binary_search(&sym_name_hash128("my_comdat_group")).is_ok());
+        assert!(syn_hashes.binary_search(&sym_name_hash128("syn_sym@VER_1")).is_ok());
+        assert!(syn_hashes.binary_search(&sym_name_hash128("syn_sym")).is_ok());
+    }
+
+    #[test]
+    fn scan_bc_summary_and_irsymtab_accepts_v3_and_v4_and_fails_closed_on_bad_version_or_truncated() {
+        let v3 = make_synthetic_bc_with_irsymtab_version(3, true, &["sym_v3"], &["comdat_v3"]);
+        let r3 = scan_bc_summary_and_irsymtab(std::io::Cursor::new(&v3), 0, v3.len() as u64);
+        assert!(r3.has_thinlto_summary);
+        let h3 = r3.sym_hashes.expect("irsymtab v3 must be accepted");
+        assert!(h3.binary_search(&sym_name_hash128("sym_v3")).is_ok());
+        assert!(h3.binary_search(&sym_name_hash128("comdat_v3")).is_ok());
+
+        let v4 = make_synthetic_bc_with_irsymtab(true, &["sym_v4"], &["comdat_v4"]);
+        let r4 = scan_bc_summary_and_irsymtab(std::io::Cursor::new(&v4), 0, v4.len() as u64);
+        assert!(r4.has_thinlto_summary);
+        let h4 = r4.sym_hashes.expect("irsymtab v4 must be accepted");
+        assert!(h4.binary_search(&sym_name_hash128("sym_v4")).is_ok());
+        assert!(h4.binary_search(&sym_name_hash128("comdat_v4")).is_ok());
+
+        for bad_ver in [2u32, 5u32] {
+            let bad = make_synthetic_bc_with_irsymtab_version(bad_ver, true, &["s"], &[]);
+            let r = scan_bc_summary_and_irsymtab(std::io::Cursor::new(&bad), 0, bad.len() as u64);
+            assert!(
+                r.sym_hashes.is_none(),
+                "irsymtab version {bad_ver} must fail closed"
+            );
+        }
+
+        // Duplicate STRTAB_BLOCK (append the second block of `v4` after `v4`).
+        let mut dup_block = v4.clone();
+        // Append the trailing STRTAB_BLOCK bytes (re-find second top-level block offset by re-building
+        // a 2-STRTAB stream directly).
+        let v4_extra = make_synthetic_bc_with_irsymtab_version(4, true, &["a"], &[]);
+        // Top-level blocks start at byte 4: block 0 = MODULE (8), block 1 = SYMTAB (25), block 2 = STRTAB (23).
+        let mut pos_bits = 32usize;
+        let read_bits_raw = |data: &[u8], bp: &mut usize, n: usize| -> u64 {
+            let mut val = 0u64;
+            for b in 0..n {
+                val |= u64::from((data[*bp / 8] >> (*bp % 8)) & 1) << b;
+                *bp += 1;
+            }
+            val
+        };
+        let read_vbr_raw = |data: &[u8], bp: &mut usize, w: usize| -> u64 {
+            let cont = 1u64 << (w - 1);
+            let mask = cont - 1;
+            let mut res = 0u64;
+            let mut sh = 0usize;
+            loop {
+                let p = read_bits_raw(data, bp, w);
+                res |= (p & mask) << sh;
+                if (p & cont) == 0 {
+                    return res;
+                }
+                sh += w - 1;
+            }
+        };
+        let mut strtab_slice = None;
+        while pos_bits + 2 <= v4_extra.len() * 8 {
+            let start_byte = pos_bits / 8;
+            let _id = read_bits_raw(&v4_extra, &mut pos_bits, 2);
+            let bid = read_vbr_raw(&v4_extra, &mut pos_bits, 8);
+            let _abw = read_vbr_raw(&v4_extra, &mut pos_bits, 4);
+            while !pos_bits.is_multiple_of(32) {
+                pos_bits += 1;
+            }
+            let words = read_bits_raw(&v4_extra, &mut pos_bits, 32) as usize;
+            let end_byte = (pos_bits / 8) + words * 4;
+            pos_bits = end_byte * 8;
+            if bid == LLVM_BITCODE_STRTAB_BLOCK_ID {
+                strtab_slice = Some(&v4_extra[start_byte..end_byte]);
+            }
+        }
+        dup_block.extend_from_slice(strtab_slice.unwrap());
+        let r_dup = scan_bc_summary_and_irsymtab(
+            std::io::Cursor::new(&dup_block),
+            0,
+            dup_block.len() as u64,
+        );
+        assert!(r_dup.sym_hashes.is_none(), "duplicate STRTAB_BLOCK must fail closed");
+
+        // Truncated bitcode stream -> fail closed.
+        let r_trunc = scan_bc_summary_and_irsymtab(
+            std::io::Cursor::new(&v4[..v4.len() - 4]),
+            0,
+            (v4.len() - 4) as u64,
+        );
+        assert!(r_trunc.sym_hashes.is_none());
+
+        // Out-of-bounds strtab offset inside irsymtab blob -> fail closed.
+        // Construct an irsymtab where Symbols[0].Name.Offset points past STRTAB length.
+        let oob_offset_bc = {
+            let mut strtab = b"\0ok\0".to_vec();
+            let mut symtab = vec![0u8; LLVM_IRSYMTAB_HEADER_BYTES + LLVM_IRSYMTAB_SYMBOL_ENTRY_BYTES];
+            symtab[0..4].copy_from_slice(&4u32.to_le_bytes());
+            symtab[28..32].copy_from_slice(&(LLVM_IRSYMTAB_HEADER_BYTES as u32).to_le_bytes());
+            symtab[32..36].copy_from_slice(&1u32.to_le_bytes());
+            // Name.Offset = 9999 (out of bounds for 4-byte strtab), Name.Size = 2
+            symtab[LLVM_IRSYMTAB_HEADER_BYTES..LLVM_IRSYMTAB_HEADER_BYTES + 4]
+                .copy_from_slice(&9999u32.to_le_bytes());
+            symtab[LLVM_IRSYMTAB_HEADER_BYTES + 4..LLVM_IRSYMTAB_HEADER_BYTES + 8]
+                .copy_from_slice(&2u32.to_le_bytes());
+            let mut out = Vec::new();
+            out.extend_from_slice(b"BC\xc0\xde");
+            let push_blk = |dst: &mut Vec<u8>, bid: u64, payload: &[u8]| {
+                let mut bits = Vec::new();
+                let push_b = |v: u64, n: u32, buf: &mut Vec<u8>, bl: &mut usize| {
+                    for b in 0..n {
+                        let idx = *bl / 8;
+                        let off = *bl % 8;
+                        if idx >= buf.len() {
+                            buf.push(0);
+                        }
+                        buf[idx] |= (((v >> b) & 1) as u8) << off;
+                        *bl += 1;
+                    }
+                };
+                let push_v = |mut v: u64, w: u32, buf: &mut Vec<u8>, bl: &mut usize| {
+                    let db = w - 1;
+                    let mask = (1u64 << db) - 1;
+                    let cont = 1u64 << db;
+                    loop {
+                        let c = v & mask;
+                        v >>= db;
+                        if v == 0 {
+                            push_b(c, w, buf, bl);
+                            break;
+                        } else {
+                            push_b(c | cont, w, buf, bl);
+                        }
+                    }
+                };
+                let mut body = Vec::new();
+                let mut bbl = 0usize;
+                push_b(2, 3, &mut body, &mut bbl);
+                push_v(2, 5, &mut body, &mut bbl);
+                push_b(1, 1, &mut body, &mut bbl);
+                push_v(1, 8, &mut body, &mut bbl);
+                push_b(0, 1, &mut body, &mut bbl);
+                push_b(5, 3, &mut body, &mut bbl);
+                push_b(4, 3, &mut body, &mut bbl);
+                push_v(payload.len() as u64, 6, &mut body, &mut bbl);
+                while !bbl.is_multiple_of(32) {
+                    push_b(0, 1, &mut body, &mut bbl);
+                }
+                for &byte in payload {
+                    push_b(u64::from(byte), 8, &mut body, &mut bbl);
+                }
+                while !bbl.is_multiple_of(32) {
+                    push_b(0, 1, &mut body, &mut bbl);
+                }
+                push_b(0, 3, &mut body, &mut bbl);
+                while !bbl.is_multiple_of(32) {
+                    push_b(0, 1, &mut body, &mut bbl);
+                }
+                let mut hdr_bl = 0usize;
+                push_b(1, 2, &mut bits, &mut hdr_bl);
+                push_v(bid, 8, &mut bits, &mut hdr_bl);
+                push_v(3, 4, &mut bits, &mut hdr_bl);
+                while !hdr_bl.is_multiple_of(32) {
+                    push_b(0, 1, &mut bits, &mut hdr_bl);
+                }
+                push_b((body.len() / 4) as u64, 32, &mut bits, &mut hdr_bl);
+                dst.extend_from_slice(&bits);
+                dst.extend_from_slice(&body);
+            };
+            push_blk(&mut out, LLVM_BITCODE_SYMTAB_BLOCK_ID, &symtab);
+            push_blk(&mut out, LLVM_BITCODE_STRTAB_BLOCK_ID, &strtab);
+            strtab.clear();
+            out
+        };
+        let r_oob = scan_bc_summary_and_irsymtab(
+            std::io::Cursor::new(&oob_offset_bc),
+            0,
+            oob_offset_bc.len() as u64,
+        );
+        assert!(
+            r_oob.sym_hashes.is_none(),
+            "out-of-bounds strtab offset must fail closed"
+        );
+    }
+
+    #[test]
+    fn extract_upstream_file_sym_hashes_handles_et_rel_et_dyn_rlib_and_versioned_symbols() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Real cdylib (.so / ET_DYN) compiled by rustc.
+        let cdylib_rs = tmp.path().join("cdylib_up.rs");
+        let cdylib_so = tmp.path().join("libcdylib_up.so");
+        fs::write(
+            &cdylib_rs,
+            "#[no_mangle]\npub extern \"C\" fn up_cdylib_fn(x: u32) -> u32 { x + 7 }\n",
+        )
+        .unwrap();
+        let st_so = std::process::Command::new("rustc")
+            .args(["--crate-type=cdylib", "-o"])
+            .arg(&cdylib_so)
+            .arg(&cdylib_rs)
+            .status()
+            .unwrap();
+        assert!(st_so.success());
+        let so_hashes = extract_upstream_file_sym_hashes(&cdylib_so)
+            .unwrap()
+            .expect("cdylib .so must extract dynsym hashes");
+        assert!(so_hashes.binary_search(&sym_name_hash128("up_cdylib_fn")).is_ok());
+
+        // 2. Synthetic ET_DYN without .shstrtab (e_shstrndx = 0) + versioned symbol name.
+        // Build a minimal ELF64 ET_DYN with [NULL, .dynstr, .dynsym] and e_shstrndx = 0.
+        let no_shstr_dyn = {
+            let mut dynstr = vec![0u8];
+            let push_dyn = |buf: &mut Vec<u8>, s: &str| -> u32 {
+                let off = buf.len() as u32;
+                buf.extend_from_slice(s.as_bytes());
+                buf.push(0);
+                off
+            };
+            let ver_off = push_dyn(&mut dynstr, "ver_sym@GLIBC_2.2.5");
+            let plain_off = push_dyn(&mut dynstr, "plain_dyn_sym");
+            let mut dynsym = vec![0u8; 24];
+            for off in [ver_off, plain_off] {
+                let mut ent = [0u8; 24];
+                ent[0..4].copy_from_slice(&off.to_le_bytes());
+                ent[4] = (STB_GLOBAL << 4) | 2;
+                ent[6..8].copy_from_slice(&1u16.to_le_bytes());
+                dynsym.extend_from_slice(&ent);
+            }
+            let mut body = vec![0u8; 64];
+            let dynstr_off = body.len() as u64;
+            body.extend_from_slice(&dynstr);
+            let dynsym_off = body.len() as u64;
+            body.extend_from_slice(&dynsym);
+            let shoff = body.len() as u64;
+            let mut sh_null = [0u8; 64];
+            sh_null[0..4].copy_from_slice(&0u32.to_le_bytes());
+            let mut sh_str = [0u8; 64];
+            sh_str[4..8].copy_from_slice(&3u32.to_le_bytes());
+            sh_str[24..32].copy_from_slice(&dynstr_off.to_le_bytes());
+            sh_str[32..40].copy_from_slice(&(dynstr.len() as u64).to_le_bytes());
+            let mut sh_sym = [0u8; 64];
+            sh_sym[4..8].copy_from_slice(&SHT_DYNSYM.to_le_bytes());
+            sh_sym[24..32].copy_from_slice(&dynsym_off.to_le_bytes());
+            sh_sym[32..40].copy_from_slice(&(dynsym.len() as u64).to_le_bytes());
+            sh_sym[40..44].copy_from_slice(&1u32.to_le_bytes()); // sh_link = .dynstr
+            sh_sym[56..64].copy_from_slice(&24u64.to_le_bytes());
+            body.extend_from_slice(&sh_null);
+            body.extend_from_slice(&sh_str);
+            body.extend_from_slice(&sh_sym);
+            body[0..4].copy_from_slice(&ELF_MAGIC);
+            body[4] = ELFCLASS64;
+            body[5] = ELFDATA2LSB;
+            body[6] = 1;
+            body[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+            body[40..48].copy_from_slice(&shoff.to_le_bytes());
+            body[58..60].copy_from_slice(&64u16.to_le_bytes());
+            body[60..62].copy_from_slice(&3u16.to_le_bytes());
+            body[62..64].copy_from_slice(&0u16.to_le_bytes()); // no .shstrtab
+            body
+        };
+        let no_shstr_so = tmp.path().join("no_shstr.so");
+        fs::write(&no_shstr_so, &no_shstr_dyn).unwrap();
+        let dyn_hashes = extract_upstream_file_sym_hashes(&no_shstr_so)
+            .unwrap()
+            .expect("ET_DYN without .shstrtab must succeed");
+        assert!(dyn_hashes.binary_search(&sym_name_hash128("ver_sym@GLIBC_2.2.5")).is_ok());
+        assert!(dyn_hashes.binary_search(&sym_name_hash128("ver_sym")).is_ok());
+        assert!(dyn_hashes.binary_search(&sym_name_hash128("plain_dyn_sym")).is_ok());
+
+        // 3. ET_REL with SHT_GROUP (local named + STT_SECTION) & embedded `.llvmbc`.
+        let make_group_rel = |with_llvmbc: bool| -> Vec<u8> {
+            let mut shstrtab = vec![0u8];
+            let mut strtab = vec![0u8];
+            let mut symtab = vec![0u8; 24]; // STN_UNDEF
+            let mut push_sym = |name: &str, bind: u8, typ: u8, shndx: u16| -> u32 {
+                let idx = (symtab.len() / 24) as u32;
+                let off = if name.is_empty() {
+                    0u32
+                } else {
+                    let o = strtab.len() as u32;
+                    strtab.extend_from_slice(name.as_bytes());
+                    strtab.push(0);
+                    o
+                };
+                let mut ent = [0u8; 24];
+                ent[0..4].copy_from_slice(&off.to_le_bytes());
+                ent[4] = (bind << 4) | typ;
+                ent[6..8].copy_from_slice(&shndx.to_le_bytes());
+                symtab.extend_from_slice(&ent);
+                idx
+            };
+            let _global_idx = push_sym("rel_global_fn", STB_GLOBAL, 2, 1);
+            let _plain_local_idx = push_sym("rel_plain_local", STB_LOCAL, 2, 1);
+            let grp_local_idx = push_sym("grp_local_sig", STB_LOCAL, 1, 1);
+            let grp_sec_idx = push_sym("", STB_LOCAL, STT_SECTION, 1);
+
+            let mut body = vec![0u8; 64];
+            let mut shdrs = vec![[0u8; 64]];
+            let mut push_sec =
+                |name: &str, stype: u32, data: &[u8], link: u32, info: u32, entsz: u64| -> u32 {
+                    let idx = shdrs.len() as u32;
+                    let name_off = shstrtab.len() as u32;
+                    shstrtab.extend_from_slice(name.as_bytes());
+                    shstrtab.push(0);
+                    let off = body.len() as u64;
+                    body.extend_from_slice(data);
+                    let mut h = [0u8; 64];
+                    h[0..4].copy_from_slice(&name_off.to_le_bytes());
+                    h[4..8].copy_from_slice(&stype.to_le_bytes());
+                    h[24..32].copy_from_slice(&off.to_le_bytes());
+                    h[32..40].copy_from_slice(&(data.len() as u64).to_le_bytes());
+                    h[40..44].copy_from_slice(&link.to_le_bytes());
+                    h[44..48].copy_from_slice(&info.to_le_bytes());
+                    h[56..64].copy_from_slice(&entsz.to_le_bytes());
+                    shdrs.push(h);
+                    idx
+                };
+            // Section 1: .text.grp_sec
+            push_sec(".text.grp_sec", 1, &[0xc3], 0, 0, 0);
+            // Section 2: .strtab
+            let strtab_idx = push_sec(".strtab", 3, &strtab, 0, 0, 0);
+            // Section 3: .symtab
+            let symtab_idx = push_sec(".symtab", SHT_SYMTAB, &symtab, strtab_idx, 0, 24);
+            // Section 4 & 5: SHT_GROUP
+            let grp_payload = [1u32, 1u32]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<u8>>();
+            push_sec(".group", SHT_GROUP, &grp_payload, symtab_idx, grp_local_idx, 4);
+            push_sec(".group", SHT_GROUP, &grp_payload, symtab_idx, grp_sec_idx, 4);
+            if with_llvmbc {
+                let emb_bc = make_synthetic_bc_with_irsymtab(
+                    false,
+                    &["embedded_bc_sym"],
+                    &["embedded_comdat"],
+                );
+                push_sec(".llvmbc", 1, &emb_bc, 0, 0, 0);
+            }
+            drop(push_sec);
+
+            let shstrtab_idx = shdrs.len() as u16;
+            let shstr_name_off = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(b".shstrtab\0");
+            let shstr_off = body.len() as u64;
+            body.extend_from_slice(&shstrtab);
+            let mut shstr_h = [0u8; 64];
+            shstr_h[0..4].copy_from_slice(&shstr_name_off.to_le_bytes());
+            shstr_h[4..8].copy_from_slice(&3u32.to_le_bytes());
+            shstr_h[24..32].copy_from_slice(&shstr_off.to_le_bytes());
+            shstr_h[32..40].copy_from_slice(&(shstrtab.len() as u64).to_le_bytes());
+            shdrs.push(shstr_h);
+
+            let shoff = body.len() as u64;
+            for h in &shdrs {
+                body.extend_from_slice(h);
+            }
+            body[0..4].copy_from_slice(&ELF_MAGIC);
+            body[4] = ELFCLASS64;
+            body[5] = ELFDATA2LSB;
+            body[6] = 1;
+            body[16..18].copy_from_slice(&ET_REL.to_le_bytes());
+            body[40..48].copy_from_slice(&shoff.to_le_bytes());
+            body[58..60].copy_from_slice(&64u16.to_le_bytes());
+            body[60..62].copy_from_slice(&(shdrs.len() as u16).to_le_bytes());
+            body[62..64].copy_from_slice(&shstrtab_idx.to_le_bytes());
+            body
+        };
+
+        // Check `extract_elf64_rel_symbols` captures SHT_GROUP STB_LOCAL & STT_SECTION in defined_syms.
+        let local_grp_o = tmp.path().join("local_grp.o");
+        fs::write(&local_grp_o, make_group_rel(false)).unwrap();
+        let local_syms = extract_elf64_rel_symbols(&local_grp_o, true)
+            .unwrap()
+            .expect("ET_REL without .llvmbc");
+        assert!(
+            local_syms
+                .defined_syms
+                .contains(&("grp_local_sig".to_string(), STB_LOCAL, 0, false))
+        );
+        assert!(
+            local_syms
+                .defined_syms
+                .contains(&(".text.grp_sec".to_string(), STB_LOCAL, 0, false))
+        );
+        assert!(
+            local_syms
+                .all_sym_hashes
+                .binary_search(&sym_name_hash128(".text.grp_sec"))
+                .is_ok()
+        );
+
+        // Check upstream ET_REL with embedded `.llvmbc`.
+        let up_grp_o = tmp.path().join("up_grp.o");
+        let up_grp_bytes = make_group_rel(true);
+        fs::write(&up_grp_o, &up_grp_bytes).unwrap();
+        let rel_hashes = extract_upstream_file_sym_hashes(&up_grp_o)
+            .unwrap()
+            .expect("upstream ET_REL with .llvmbc");
+        for sym in [
+            "rel_global_fn",
+            "grp_local_sig",
+            ".text.grp_sec",
+            "embedded_bc_sym",
+            "embedded_comdat",
+        ] {
+            assert!(
+                rel_hashes.binary_search(&sym_name_hash128(sym)).is_ok(),
+                "missing {sym} from upstream ET_REL"
+            );
+        }
+        assert!(
+            rel_hashes
+                .binary_search(&sym_name_hash128("rel_plain_local"))
+                .is_err(),
+            "non-group STB_LOCAL symbol must not be in upstream ET_REL hashes"
+        );
+
+        // 4. Real `.rlib` compiled by rustc + synthetic `.rlib` containing `lib.rmeta-link`.
+        let rlib_rs = tmp.path().join("up_rlib.rs");
+        let rlib_path = tmp.path().join("libup_rlib.rlib");
+        fs::write(
+            &rlib_rs,
+            "#[no_mangle]\npub extern \"C\" fn up_rlib_fn(x: u64) -> u64 { x.wrapping_mul(3) }\n",
+        )
+        .unwrap();
+        let st_rlib = std::process::Command::new("rustc")
+            .args(["--crate-type=rlib", "-o"])
+            .arg(&rlib_path)
+            .arg(&rlib_rs)
+            .status()
+            .unwrap();
+        assert!(st_rlib.success());
+        let rlib_hashes = extract_upstream_file_sym_hashes(&rlib_path)
+            .unwrap()
+            .expect("real .rlib must extract member symbol hashes");
+        assert!(rlib_hashes.binary_search(&sym_name_hash128("up_rlib_fn")).is_ok());
+
+        let build_ar = |members: &[(&str, &[u8])]| -> Vec<u8> {
+            let mut ar = b"!<arch>\n".to_vec();
+            for &(name, data) in members {
+                let hdr = format!(
+                    "{:<16}0           0     0     100644  {:<10}`\n",
+                    format!("{name}/"),
+                    data.len()
+                );
+                assert_eq!(hdr.len(), 60);
+                ar.extend_from_slice(hdr.as_bytes());
+                ar.extend_from_slice(data);
+                if data.len() % 2 == 1 {
+                    ar.push(b'\n');
+                }
+            }
+            ar
+        };
+        let ar_bc = make_synthetic_bc_with_irsymtab(false, &["ar_bc_sym@V2"], &["ar_comdat"]);
+        let ar_bytes = build_ar(&[
+            ("lib.rmeta-link", b"NOT-ELF-OR-BC"),
+            ("empty.o", b""),
+            ("up_grp.o", &up_grp_bytes),
+            ("mod.bc", &ar_bc),
+        ]);
+        let syn_rlib = tmp.path().join("libsyn.rlib");
+        fs::write(&syn_rlib, &ar_bytes).unwrap();
+        let syn_ar_hashes = extract_upstream_file_sym_hashes(&syn_rlib)
+            .unwrap()
+            .expect("synthetic archive with lib.rmeta-link + ET_REL + BC");
+        for sym in [
+            "rel_global_fn",
+            "embedded_bc_sym",
+            "ar_bc_sym@V2",
+            "ar_bc_sym",
+            "ar_comdat",
+        ] {
+            assert!(
+                syn_ar_hashes.binary_search(&sym_name_hash128(sym)).is_ok(),
+                "missing {sym} from synthetic archive"
+            );
+        }
+
+        // 5. Fail-closed checks: unknown magic, unknown archive member, SHF_COMPRESSED .llvmbc.
+        let bad_magic = tmp.path().join("unknown.bin");
+        fs::write(&bad_magic, b"UNKNOWN_MAGIC_BYTES").unwrap();
+        assert!(extract_upstream_file_sym_hashes(&bad_magic).unwrap().is_none());
+
+        let bad_ar = tmp.path().join("bad_member.a");
+        fs::write(&bad_ar, build_ar(&[("junk.o", b"JUNK_MEMBER")])).unwrap();
+        assert!(extract_upstream_file_sym_hashes(&bad_ar).unwrap().is_none());
+
+        // SHF_COMPRESSED `.llvmbc` in ET_REL -> fail closed (`Ok(None)`).
+        let mut comp_elf = make_elf64_rel(&[(".llvmbc", 1, b"BC\xc0\xde", 0, 0)], &[]);
+        let shoff = read_u64_le(&comp_elf, 40) as usize;
+        // Section 1 header starts at shoff + 64; sh_flags is at +8..+16.
+        comp_elf[shoff + 64 + 8..shoff + 64 + 16].copy_from_slice(&SHF_COMPRESSED.to_le_bytes());
+        let comp_o = tmp.path().join("compressed_bc.o");
+        fs::write(&comp_o, &comp_elf).unwrap();
+        assert!(extract_upstream_file_sym_hashes(&comp_o).unwrap().is_none());
     }
 }
