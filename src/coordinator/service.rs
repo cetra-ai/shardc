@@ -1206,6 +1206,8 @@ async fn send_execute_event_with_blobs(
         matched_action_key: None,
         dtlto_telemetry: None,
         binary_delta: None,
+        assigned_parallel_frontend_threads: 0,
+        assigned_cpu_slots: 0,
     }))
     .await
     .is_ok()
@@ -1247,6 +1249,8 @@ async fn send_completed_event(
     matched_action_key: Option<String>,
     dtlto_telemetry: Option<crate::proto::DtltoJobTelemetry>,
     binary_delta: Option<crate::proto::BinaryDeltaDelivery>,
+    assigned_parallel_frontend_threads: u32,
+    assigned_cpu_slots: u32,
 ) -> bool {
     tx.send(Ok(ExecuteEvent {
         event: Some(execute_event::Event::Completed(result)),
@@ -1260,6 +1264,8 @@ async fn send_completed_event(
         matched_action_key,
         dtlto_telemetry,
         binary_delta,
+        assigned_parallel_frontend_threads,
+        assigned_cpu_slots,
     }))
     .await
     .is_ok()
@@ -1283,6 +1289,8 @@ async fn send_accepted_event(
         matched_action_key: None,
         dtlto_telemetry: None,
         binary_delta: None,
+        assigned_parallel_frontend_threads: 0,
+        assigned_cpu_slots: 0,
     }))
     .await
     .is_ok()
@@ -6261,6 +6269,8 @@ async fn handle_w0_terminal_event(
                     None,
                     None,
                     None,
+                    0,
+                    0,
                 )
                 .await;
                 return ShardedAttemptOutcome::Done;
@@ -6428,6 +6438,8 @@ async fn handle_w0_terminal_event(
                 matched_action_key,
                 None,
                 None,
+                0,
+                0,
             )
             .await;
             ShardedAttemptOutcome::Done
@@ -7222,6 +7234,8 @@ async fn run_bitcode_sharded_attempt(
                                 None,
                                 None,
                                 None,
+                                shard0_parallel_frontend_threads,
+                                shard0_cpu_slots,
                             )
                             .await;
                             return ShardedAttemptOutcome::Done;
@@ -7511,6 +7525,8 @@ async fn run_bitcode_sharded_attempt(
                             matched_action_key,
                             None,
                             binary_delta,
+                            shard0_parallel_frontend_threads,
+                            shard0_cpu_slots,
                         )
                         .await;
                         drop(dwo_output_lease);
@@ -8019,6 +8035,8 @@ async fn run_sharded_attempt(
                                     None,
                                     None,
                                     None,
+                                    0,
+                                    0,
                                 )
                                 .await;
                                 return ShardedAttemptOutcome::Done;
@@ -8304,6 +8322,8 @@ async fn drive_rust_singleflight_follower(
                             comp.matched_action_key,
                             None,
                             follower_delta,
+                            0,
+                            0,
                         )
                         .await;
                     } else {
@@ -8319,6 +8339,8 @@ async fn drive_rust_singleflight_follower(
                             None,
                             None,
                             None,
+                            0,
+                            0,
                         )
                         .await;
                     }
@@ -8575,6 +8597,8 @@ async fn run_execute_task(
                     Some(matched_key),
                     None,
                     None,
+                    0,
+                    0,
                 )
                 .await;
                 return;
@@ -9118,6 +9142,8 @@ async fn run_execute_dispatch_body(
                                 None,
                                 oom_dtlto_telemetry,
                                 None,
+                                0,
+                                0,
                             )
                             .await;
                             return;
@@ -9178,6 +9204,8 @@ async fn run_execute_dispatch_body(
                                         None,
                                         oom_dtlto_telemetry,
                                         None,
+                                        0,
+                                        0,
                                     )
                                     .await;
                                     return;
@@ -9221,6 +9249,8 @@ async fn run_execute_dispatch_body(
                                     None,
                                     oom_dtlto_telemetry,
                                     None,
+                                    0,
+                                    0,
                                 )
                                 .await;
                                 return;
@@ -9286,6 +9316,8 @@ async fn run_execute_dispatch_body(
                             None,
                             oom_dtlto_telemetry,
                             None,
+                            0,
+                            0,
                         )
                         .await;
                         return;
@@ -9853,6 +9885,8 @@ async fn run_execute_dispatch_body(
                                     matched_action_key,
                                     dtlto_telemetry,
                                     binary_delta,
+                                    assigned_parallel_frontend_threads,
+                                    assigned_cpu_slots,
                                 )
                                 .await;
                                 drop(dwo_output_lease);
@@ -9952,6 +9986,8 @@ async fn run_execute_dispatch_body(
                             None,
                             dtlto_telemetry,
                             None,
+                            assigned_parallel_frontend_threads,
+                            assigned_cpu_slots,
                         )
                         .await;
                         return;

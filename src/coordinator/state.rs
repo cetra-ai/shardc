@@ -67,6 +67,9 @@ const RLIB_SPLIT_AUTH_MAX_ENTRIES: usize = 16_384;
 const MAX_BINARY_DELTA_BASE_ENTRIES: usize = 4_096;
 const MAX_PREWARMED_RLIB_ENTRIES: usize = 4_096;
 const MAX_DEFERRED_BINARY_DELTA_DELETES: usize = 4_096;
+const HEAVY_WORKSPACE_PF_MIN_SOURCE_BYTES: u64 = 256 * 1024;
+const HEAVY_WORKSPACE_PF_MIN_DURATION_MS: u64 = 10_000;
+const BUSY_NON_HEAVY_MAX_CODEGEN_SLOTS: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlannedRlibSplitDisposition {
@@ -1308,17 +1311,16 @@ pub(crate) fn effective_requested_parallel_frontend_threads(
     {
         return 0;
     }
-    let coord = if (2..=crate::config::MAX_PARALLEL_FRONTEND_THREADS)
-        .contains(&config.parallel_frontend_threads)
-    {
-        config.parallel_frontend_threads
+    let coord = if config.parallel_frontend_threads >= 2 {
+        config
+            .parallel_frontend_threads
+            .min(crate::config::MAX_PARALLEL_FRONTEND_THREADS)
     } else {
         0
     };
-    let client = if (2..=crate::config::MAX_PARALLEL_FRONTEND_THREADS)
-        .contains(&req.parallel_frontend_threads)
-    {
+    let client = if req.parallel_frontend_threads >= 2 {
         req.parallel_frontend_threads
+            .min(crate::config::MAX_PARALLEL_FRONTEND_THREADS)
     } else {
         0
     };
@@ -1328,6 +1330,13 @@ pub(crate) fn effective_requested_parallel_frontend_threads(
         (0, cl) => cl,
         (c, cl) => c.min(cl),
     }
+}
+
+fn is_heavy_workspace_crate(req: &ExecuteRequest) -> bool {
+    req.is_workspace_crate
+        && (req.estimated_duration_ms >= HEAVY_WORKSPACE_PF_MIN_DURATION_MS
+            || (req.estimated_duration_ms == 0
+                && req.source_bytes >= HEAVY_WORKSPACE_PF_MIN_SOURCE_BYTES))
 }
 
 pub(crate) fn effective_codegen_slot_cap(args: &[String]) -> u32 {
@@ -4493,6 +4502,8 @@ impl CoordinatorState {
             &inner.prewarmed_rlibs,
             &free_candidates,
         );
+        let heavy_ws = is_heavy_workspace_crate(req);
+        let desired_pf = effective_requested_parallel_frontend_threads(&self.config, req);
         let chosen_id = free_candidates
             .iter()
             .copied()
@@ -4510,22 +4521,41 @@ impl CoordinatorState {
                                 ))
                         })
                 };
+                let raw_free_for = |w: &WorkerSessionEntry| -> usize {
+                    (w.max_concurrent_jobs as usize)
+                        .saturating_sub(worker_active_load(w))
+                        .saturating_sub(pending_resume_waiters_for_worker(
+                            &inner.dtlto_resume_waiters,
+                            &w.worker_id,
+                        ))
+                };
                 let mem_ord = if min_job_memory_bytes > 0 || prefer_high_memory {
                     b.max_job_memory_bytes.cmp(&a.max_job_memory_bytes)
                 } else {
                     std::cmp::Ordering::Equal
                 };
-                mem_ord.then_with(|| {
-                    cmp_single_job_worker(
-                        a,
-                        free_for(a),
-                        b,
-                        free_for(b),
-                        unit_work_ms,
-                        Some(access.namespace.as_str()),
-                        preferred_worker_id,
-                    )
-                })
+                let pf_floor_ord = if heavy_ws && allow_parallel_frontend && desired_pf >= 2 {
+                    let a_meets = worker_supports_parallel_frontend(a, req, None)
+                        && raw_free_for(a) >= desired_pf as usize;
+                    let b_meets = worker_supports_parallel_frontend(b, req, None)
+                        && raw_free_for(b) >= desired_pf as usize;
+                    b_meets.cmp(&a_meets)
+                } else {
+                    std::cmp::Ordering::Equal
+                };
+                mem_ord
+                    .then_with(|| pf_floor_ord)
+                    .then_with(|| {
+                        cmp_single_job_worker(
+                            a,
+                            free_for(a),
+                            b,
+                            free_for(b),
+                            unit_work_ms,
+                            Some(access.namespace.as_str()),
+                            preferred_worker_id,
+                        )
+                    })
             })
             .map(|w| w.worker_id.clone())
             .expect("free_candidates non-empty");
@@ -4593,9 +4623,30 @@ impl CoordinatorState {
         let tenant_free_after_waiters = tenant_free
             .saturating_sub(unsimulated_same_tenant_waiters)
             .max(1);
-        let codegen_available_free = worker_free_after_waiters
-            .min(tenant_free_after_waiters)
+        let (available_free_for_pf, codegen_available_free) = if heavy_ws {
+            let raw_pf_free = raw_worker_free.min(tenant_free).max(1);
+            let base_cg = worker_free_after_waiters
+                .min(tenant_free_after_waiters)
+                .max(1);
+            let cg_free = if allow_parallel_frontend && desired_pf >= 2 {
+                base_cg.max(raw_pf_free.min(desired_pf as usize))
+            } else {
+                base_cg
+            }
+            .min(raw_pf_free)
             .max(1);
+            (raw_pf_free, cg_free)
+        } else {
+            let base = worker_free_after_waiters
+                .min(tenant_free_after_waiters)
+                .max(1);
+            let capped = if unsimulated_worker_waiters > 0 || had_simulated_worker_waiters {
+                base.min(BUSY_NON_HEAVY_MAX_CODEGEN_SLOTS as usize)
+            } else {
+                base
+            };
+            (capped, capped)
+        };
         let is_solo = worker_active_load(worker) == 0
             && pending_w == 0
             && effective_tenant_active == 0
@@ -4607,7 +4658,7 @@ impl CoordinatorState {
                 worker,
                 req,
                 &job_id,
-                codegen_available_free,
+                available_free_for_pf,
                 codegen_available_free,
                 is_solo,
                 access.max_concurrent_jobs,
@@ -37345,5 +37396,341 @@ mod tests {
         assert!(!state.can_worker_download_digest("tok_leader", &slice_digest));
         assert!(!state.is_dtlto_s3_pinned(&s3_digest));
         assert!(!state.cas.is_pinned(&slice_digest));
+    }
+
+    #[tokio::test]
+    async fn heavy_workspace_crate_keeps_parallel_frontend_threads_when_wait_queue_non_empty() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let mut tc = sharding_toolchain(true);
+        tc.bitcode_sharding_supported = true;
+        tc.llvm_targets = vec!["aarch64".to_string()];
+        tc.parallel_frontend_supported = true;
+
+        let sid = state.alloc_session_id();
+        let (tx, _rx) = mpsc::channel(128);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        state.register_worker(
+            sid,
+            WorkerRegister {
+                worker_id: "w-48c".to_string(),
+                cpu_cores: 48,
+                max_concurrent_jobs: 48,
+                toolchains: vec![tc],
+                sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                tenant_pool: crate::config::DEFAULT_TENANT_POOL.to_string(),
+                supports_darwin_llvm_ar: true,
+                ..Default::default()
+            },
+            tx,
+            sd_tx,
+        );
+
+        let mut light_req = sharding_request();
+        light_req.estimated_duration_ms = 500;
+        light_req.is_workspace_crate = false;
+        light_req.source_bytes = 4 * 1024;
+
+        // Occupy 32 slots on the 48-core worker -> raw_worker_free = 16.
+        let mut active_blockers = Vec::new();
+        for _ in 0..32 {
+            match state.try_assign_job(&light_req, None) {
+                AssignDecision::Assigned(j) => active_blockers.push(j),
+                other => panic!("expected Assigned blocker, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            worker_active_load(&state.inner.lock().unwrap().workers["w-48c"]),
+            32
+        );
+
+        // Enqueue 20 small waiters that would starve a naive worker_free_after_waiters calculation.
+        let mut small_waiters = Vec::new();
+        for _ in 0..20 {
+            small_waiters.push(state.register_queue_waiter(&light_req, None));
+        }
+
+        // 1. Warm heavy -C linker-plugin-lto workspace crate (512 KiB, est 20s) wins simulation first
+        //    and leaves the 20 small waiters in unsimulated_worker_waiters; it must still get -Z threads=8.
+        let mut heavy_req = sharding_request();
+        heavy_req.is_workspace_crate = true;
+        heavy_req.source_bytes = 512 * 1024;
+        heavy_req.estimated_duration_ms = 20_000;
+        heavy_req.parallel_frontend_threads = crate::config::DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS;
+        heavy_req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "-C".to_string(),
+            "linker-plugin-lto".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
+        ];
+        assert!(is_heavy_workspace_crate(&heavy_req));
+
+        let heavy_warm = match state.try_assign_job(&heavy_req, None) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned heavy_warm, got {other:?}"),
+        };
+        assert_eq!(heavy_warm.parallel_frontend_threads, 8);
+        assert!(heavy_warm.cpu_slots >= 8);
+        state.finish_job(
+            heavy_warm.session_id,
+            &heavy_warm.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        drop(small_waiters);
+
+        // 2. Cold heavy workspace crate (estimated_duration_ms == 0, source_bytes = 512 KiB) registered
+        //    first in wait_queue ahead of 20 cold small waiters also receives -Z threads=8 and >= 8 slots.
+        let mut cold_heavy_req = heavy_req.clone();
+        cold_heavy_req.estimated_duration_ms = 0;
+        let mut cold_light_req = light_req.clone();
+        cold_light_req.estimated_duration_ms = 0;
+        assert!(is_heavy_workspace_crate(&cold_heavy_req));
+
+        let heavy_waiter = state.register_queue_waiter(&cold_heavy_req, None);
+        let mut cold_small_waiters = Vec::new();
+        for _ in 0..20 {
+            cold_small_waiters.push(state.register_queue_waiter(&cold_light_req, None));
+        }
+        let heavy_cold = match state.try_assign_job_for_waiter(
+            &cold_heavy_req,
+            None,
+            Some(&heavy_waiter),
+            true,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned heavy_cold, got {other:?}"),
+        };
+        assert_eq!(heavy_cold.parallel_frontend_threads, 8);
+        assert!(heavy_cold.cpu_slots >= 8);
+
+        state.finish_job(
+            heavy_cold.session_id,
+            &heavy_cold.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        drop(cold_small_waiters);
+        drop(heavy_waiter);
+        for b in active_blockers {
+            state.finish_job(b.session_id, &b.job_id, JobEvent::Failed("done".to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn heavy_workspace_crate_prefers_worker_meeting_pf_floor_over_congested_worker() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let mut tc = sharding_toolchain(true);
+        tc.bitcode_sharding_supported = true;
+        tc.llvm_targets = vec!["aarch64".to_string()];
+        tc.parallel_frontend_supported = true;
+
+        let reg_worker = |wid: &str, speed_score: f64| {
+            let sid = state.alloc_session_id();
+            let (tx, _rx) = mpsc::channel(128);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state.register_worker(
+                sid,
+                WorkerRegister {
+                    worker_id: wid.to_string(),
+                    cpu_cores: 48,
+                    max_concurrent_jobs: 48,
+                    speed_score,
+                    toolchains: vec![tc.clone()],
+                    sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                    tenant_pool: crate::config::DEFAULT_TENANT_POOL.to_string(),
+                    supports_darwin_llvm_ar: true,
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            );
+            sid
+        };
+        let _sid_a = reg_worker("w-congested", 100.0);
+        let _sid_b = reg_worker("w-free", 10.0);
+
+        let mut light_req = sharding_request();
+        light_req.estimated_duration_ms = 500;
+        light_req.is_workspace_crate = false;
+        light_req.source_bytes = 4 * 1024;
+
+        let mut blockers = Vec::new();
+        // Fill 47/48 slots on Worker A -> raw_worker_free = 1.
+        for _ in 0..47 {
+            match state.try_assign_job(&light_req, Some("w-free")) {
+                AssignDecision::Assigned(j) => blockers.push(j),
+                other => panic!("expected Assigned on w-congested, got {other:?}"),
+            }
+        }
+        // Fill 24/48 slots on Worker B -> raw_worker_free = 24.
+        for _ in 0..24 {
+            match state.try_assign_job(&light_req, Some("w-congested")) {
+                AssignDecision::Assigned(j) => blockers.push(j),
+                other => panic!("expected Assigned on w-free, got {other:?}"),
+            }
+        }
+        {
+            let inner = state.inner.lock().unwrap();
+            assert_eq!(worker_active_load(&inner.workers["w-congested"]), 47);
+            assert_eq!(worker_active_load(&inner.workers["w-free"]), 24);
+        }
+
+        let mut heavy_req = sharding_request();
+        heavy_req.is_workspace_crate = true;
+        heavy_req.source_bytes = 512 * 1024;
+        heavy_req.estimated_duration_ms = 20_000;
+        heavy_req.parallel_frontend_threads = crate::config::DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS;
+
+        let assigned = match state.try_assign_job(&heavy_req, None) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned heavy crate, got {other:?}"),
+        };
+        assert_eq!(assigned.worker_id, "w-free");
+        assert_eq!(assigned.parallel_frontend_threads, 8);
+        assert!(assigned.cpu_slots >= 8);
+
+        state.finish_job(
+            assigned.session_id,
+            &assigned.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        for b in blockers {
+            state.finish_job(b.session_id, &b.job_id, JobEvent::Failed("done".to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn medium_crates_under_queue_pressure_cap_codegen_slots_leaving_headroom() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let mut tc = sharding_toolchain(true);
+        tc.bitcode_sharding_supported = true;
+        tc.llvm_targets = vec!["aarch64".to_string()];
+        tc.parallel_frontend_supported = true;
+
+        let sid = state.alloc_session_id();
+        let (tx, _rx) = mpsc::channel(64);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        state.register_worker(
+            sid,
+            WorkerRegister {
+                worker_id: "w-48c-cap".to_string(),
+                cpu_cores: 48,
+                max_concurrent_jobs: 48,
+                toolchains: vec![tc],
+                sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                tenant_pool: crate::config::DEFAULT_TENANT_POOL.to_string(),
+                supports_darwin_llvm_ar: true,
+                ..Default::default()
+            },
+            tx,
+            sd_tx,
+        );
+
+        let mut light_req = sharding_request();
+        light_req.estimated_duration_ms = 500;
+        light_req.is_workspace_crate = false;
+        light_req.source_bytes = 4 * 1024;
+
+        let mut waiters = Vec::new();
+        for _ in 0..4 {
+            waiters.push(state.register_queue_waiter(&light_req, None));
+        }
+
+        // Medium workspace crate (below heavy duration & source_bytes floors) under queue pressure
+        // must cap at BUSY_NON_HEAVY_MAX_CODEGEN_SLOTS (4) instead of consuming 16-32 slots.
+        let mut medium_ws_req = sharding_request();
+        medium_ws_req.is_workspace_crate = true;
+        medium_ws_req.source_bytes = 128 * 1024;
+        medium_ws_req.estimated_duration_ms = 5_000;
+        medium_ws_req.parallel_frontend_threads =
+            crate::config::DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS;
+        assert!(!is_heavy_workspace_crate(&medium_ws_req));
+
+        let assigned_ws = match state.try_assign_job(&medium_ws_req, None) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned medium_ws_req, got {other:?}"),
+        };
+        assert_eq!(assigned_ws.cpu_slots, BUSY_NON_HEAVY_MAX_CODEGEN_SLOTS);
+        assert_eq!(assigned_ws.parallel_frontend_threads, BUSY_NON_HEAVY_MAX_CODEGEN_SLOTS);
+        assert_eq!(
+            worker_active_load(&state.inner.lock().unwrap().workers["w-48c-cap"]),
+            4
+        );
+
+        // Non-workspace crate (even with large duration/source_bytes) also caps at 4 under queue pressure.
+        let mut registry_req = sharding_request();
+        registry_req.is_workspace_crate = false;
+        registry_req.source_bytes = 512 * 1024;
+        registry_req.estimated_duration_ms = 20_000;
+        registry_req.parallel_frontend_threads =
+            crate::config::DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS;
+        assert!(!is_heavy_workspace_crate(&registry_req));
+
+        let assigned_reg = match state.try_assign_job(&registry_req, None) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned registry_req, got {other:?}"),
+        };
+        assert_eq!(assigned_reg.cpu_slots, BUSY_NON_HEAVY_MAX_CODEGEN_SLOTS);
+        assert_eq!(
+            worker_active_load(&state.inner.lock().unwrap().workers["w-48c-cap"]),
+            8
+        );
+
+        state.finish_job(
+            assigned_ws.session_id,
+            &assigned_ws.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        state.finish_job(
+            assigned_reg.session_id,
+            &assigned_reg.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        drop(waiters);
+    }
+
+    #[test]
+    fn effective_requested_parallel_frontend_threads_clamps_above_max() {
+        let mut cfg = CoordinatorConfig::default();
+        let mut req = sharding_request();
+
+        cfg.parallel_frontend_threads = 0;
+        req.parallel_frontend_threads = 32;
+        assert_eq!(
+            effective_requested_parallel_frontend_threads(&cfg, &req),
+            crate::config::MAX_PARALLEL_FRONTEND_THREADS
+        );
+
+        cfg.parallel_frontend_threads = 32;
+        req.parallel_frontend_threads = 32;
+        assert_eq!(
+            effective_requested_parallel_frontend_threads(&cfg, &req),
+            crate::config::MAX_PARALLEL_FRONTEND_THREADS
+        );
+
+        cfg.parallel_frontend_threads = 8;
+        req.parallel_frontend_threads = 32;
+        assert_eq!(effective_requested_parallel_frontend_threads(&cfg, &req), 8);
+
+        cfg.parallel_frontend_threads = 0;
+        req.parallel_frontend_threads = 1;
+        assert_eq!(effective_requested_parallel_frontend_threads(&cfg, &req), 0);
     }
 }

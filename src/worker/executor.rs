@@ -6893,8 +6893,9 @@ impl Executor for LocalProcessExecutor {
                     let data = match read_res {
                         Ok(Ok(d)) => d,
                         Ok(Err(e)) => {
-                            tracing::debug!(
+                            tracing::warn!(
                                 rel_path = %rel_path,
+                                max_bytes = MAX_PIPELINED_RMETA_BYTES,
                                 error = %e,
                                 "skipping pipelined .rmeta artifact"
                             );
@@ -6915,8 +6916,9 @@ impl Executor for LocalProcessExecutor {
                         Some(encode_inline_blob(digest.clone(), data))
                     } else {
                         if let Err(e) = uploader_c.upload_pipelined_blob(&digest, data).await {
-                            tracing::debug!(
+                            tracing::warn!(
                                 %digest,
+                                max_bytes = MAX_PIPELINED_RMETA_BYTES,
                                 error = %e,
                                 "failed uploading pipelined .rmeta artifact"
                             );

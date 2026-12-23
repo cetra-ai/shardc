@@ -60,6 +60,8 @@ pub struct RemoteTraceStats {
     pub delta_apply_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_fallback_reason: Option<String>,
+    pub assigned_parallel_frontend_threads: u32,
+    pub assigned_cpu_slots: u32,
 }
 
 impl RemoteTraceStats {
@@ -97,6 +99,12 @@ impl RemoteTraceStats {
             self.delta_fallback_reason = None;
         } else if other.delta_fallback_reason.is_some() && !self.delta_applied {
             self.delta_fallback_reason = other.delta_fallback_reason.clone();
+        }
+        if other.assigned_parallel_frontend_threads > 0 {
+            self.assigned_parallel_frontend_threads = other.assigned_parallel_frontend_threads;
+        }
+        if other.assigned_cpu_slots > 0 {
+            self.assigned_cpu_slots = other.assigned_cpu_slots;
         }
     }
 }
@@ -162,6 +170,16 @@ pub struct TraceRecord {
     pub delta_apply_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_parallel_frontend_threads: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_cpu_slots: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipelined_metadata_emitted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipelined_metadata_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipelined_metadata_deferred_reason: Option<String>,
 }
 
 fn take_flag_value<'a>(args: &'a [String], i: usize, flag: &str) -> Option<(&'a str, usize)> {
@@ -476,6 +494,11 @@ impl TraceSession {
                 delta_encode_ms: 0,
                 delta_apply_ms: 0,
                 delta_fallback_reason: None,
+                assigned_parallel_frontend_threads: None,
+                assigned_cpu_slots: None,
+                pipelined_metadata_emitted: None,
+                pipelined_metadata_ms: None,
+                pipelined_metadata_deferred_reason: None,
             },
         }
     }
@@ -679,6 +702,23 @@ impl TraceSession {
         } else if stats.delta_fallback_reason.is_some() && !self.record.delta_applied {
             self.record.delta_fallback_reason = stats.delta_fallback_reason.clone();
         }
+        if stats.assigned_parallel_frontend_threads > 0 {
+            self.record.assigned_parallel_frontend_threads =
+                Some(stats.assigned_parallel_frontend_threads);
+        }
+        if stats.assigned_cpu_slots > 0 {
+            self.record.assigned_cpu_slots = Some(stats.assigned_cpu_slots);
+        }
+    }
+
+    pub fn set_pipelined_metadata_deferred_reason(&mut self, reason: Option<&str>) {
+        self.record.pipelined_metadata_deferred_reason = reason.map(ToString::to_string);
+    }
+
+    pub fn record_pipelined_metadata_emitted(&mut self) {
+        self.record.pipelined_metadata_emitted = Some(true);
+        self.record.pipelined_metadata_ms = Some(self.elapsed_ms());
+        self.record.pipelined_metadata_deferred_reason = None;
     }
 
     pub fn set_outcome(&mut self, outcome: &str, fallback_reason: Option<String>) {
@@ -893,6 +933,11 @@ mod tests {
                         delta_encode_ms: 0,
                         delta_apply_ms: 0,
                         delta_fallback_reason: None,
+                        assigned_parallel_frontend_threads: None,
+                        assigned_cpu_slots: None,
+                        pipelined_metadata_emitted: None,
+                        pipelined_metadata_ms: None,
+                        pipelined_metadata_deferred_reason: None,
                     };
                     write_trace_record(&path, &rec).unwrap();
                 }
@@ -942,6 +987,8 @@ mod tests {
             delta_encode_ms: 0,
             delta_apply_ms: 0,
             delta_fallback_reason: None,
+            assigned_parallel_frontend_threads: 0,
+            assigned_cpu_slots: 0,
         };
         let next = RemoteTraceStats {
             ac_lookup_ms: 2,
@@ -965,6 +1012,8 @@ mod tests {
             delta_encode_ms: 0,
             delta_apply_ms: 0,
             delta_fallback_reason: None,
+            assigned_parallel_frontend_threads: 0,
+            assigned_cpu_slots: 0,
         };
         acc.merge_from(&next);
         assert_eq!(
@@ -991,6 +1040,8 @@ mod tests {
                 delta_encode_ms: 0,
                 delta_apply_ms: 0,
                 delta_fallback_reason: None,
+                assigned_parallel_frontend_threads: 0,
+                assigned_cpu_slots: 0,
             }
         );
 
@@ -1358,5 +1409,99 @@ mod tests {
         assert!(json.contains("\"delta_encode_ms\":30"), "{json}");
         assert!(json.contains("\"delta_apply_ms\":9"), "{json}");
         assert!(!json.contains("delta_fallback_reason"), "{json}");
+    }
+
+    #[test]
+    fn zthreads_cpu_slots_and_pipelined_metadata_telemetry() {
+        // 1. Default values are None and omitted from serialized JSON.
+        let default_session = TraceSession::start(None, &vec_args(&["--crate-name", "plain"]));
+        let default_rec = default_session.into_record(0);
+        let default_json = serde_json::to_string(&default_rec).unwrap();
+        assert!(!default_json.contains("assigned_parallel_frontend_threads"), "{default_json}");
+        assert!(!default_json.contains("assigned_cpu_slots"), "{default_json}");
+        assert!(!default_json.contains("pipelined_metadata_emitted"), "{default_json}");
+        assert!(!default_json.contains("pipelined_metadata_ms"), "{default_json}");
+        assert!(!default_json.contains("pipelined_metadata_deferred_reason"), "{default_json}");
+
+        // 2. Legacy JSON without the 5 fields deserializes cleanly to None.
+        let legacy_json = r#"{"crate_name":"legacy","crate_type":"lib","opt_level":"2","target_triple":"x86_64-unknown-linux-gnu","is_build_script":false,"is_proc_macro":false,"pid":1,"start_unix_ms":1700000000000,"total_ms":42,"exit_code":0,"classify_ms":1,"collect_ms":2,"ac_lookup_ms":1,"find_missing_ms":3,"upload_ms":4,"queue_wait_ms":5,"remote_exec_ms":20,"download_ms":7,"local_exec_ms":0,"bytes_uploaded":1024,"bytes_downloaded":2048,"thin_target_bytes_avoided":0,"input_files":10,"output_files":2,"outcome":"remote_hit","fallback_reason":null,"cgu_sharded":false,"from_action_cache":true,"link_mode":null}"#;
+        let legacy_rec: TraceRecord = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy_rec.assigned_parallel_frontend_threads, None);
+        assert_eq!(legacy_rec.assigned_cpu_slots, None);
+        assert_eq!(legacy_rec.pipelined_metadata_emitted, None);
+        assert_eq!(legacy_rec.pipelined_metadata_ms, None);
+        assert_eq!(legacy_rec.pipelined_metadata_deferred_reason, None);
+
+        // 3. RemoteTraceStats::merge_from overwrites > 0 and ignores 0.
+        let mut stats = RemoteTraceStats {
+            assigned_parallel_frontend_threads: 4,
+            assigned_cpu_slots: 8,
+            ..Default::default()
+        };
+        stats.merge_from(&RemoteTraceStats {
+            assigned_parallel_frontend_threads: 0,
+            assigned_cpu_slots: 0,
+            ..Default::default()
+        });
+        assert_eq!(stats.assigned_parallel_frontend_threads, 4);
+        assert_eq!(stats.assigned_cpu_slots, 8);
+        stats.merge_from(&RemoteTraceStats {
+            assigned_parallel_frontend_threads: 8,
+            assigned_cpu_slots: 16,
+            ..Default::default()
+        });
+        assert_eq!(stats.assigned_parallel_frontend_threads, 8);
+        assert_eq!(stats.assigned_cpu_slots, 16);
+
+        // 4. TraceSession merges remote stats, sets/clears deferred reason, records emitted, and serializes.
+        let mut session = TraceSession::start(None, &vec_args(&["--crate-name", "heavy"]));
+        session.set_pipelined_metadata_deferred_reason(Some("forced_split_debuginfo"));
+        assert_eq!(
+            session.record.pipelined_metadata_deferred_reason.as_deref(),
+            Some("forced_split_debuginfo")
+        );
+        // Un-deferring on retry clears stale reason.
+        session.set_pipelined_metadata_deferred_reason(None);
+        assert_eq!(session.record.pipelined_metadata_deferred_reason, None);
+
+        // Even if a deferred reason was set, record_pipelined_metadata_emitted clears it.
+        session.set_pipelined_metadata_deferred_reason(Some("stale_reason"));
+        session.record_pipelined_metadata_emitted();
+        session.merge_remote_stats(&stats);
+        session.set_outcome("remote_miss", None);
+        let rec = session.into_record(0);
+        assert_eq!(rec.assigned_parallel_frontend_threads, Some(8));
+        assert_eq!(rec.assigned_cpu_slots, Some(16));
+        assert_eq!(rec.pipelined_metadata_emitted, Some(true));
+        assert!(rec.pipelined_metadata_ms.is_some());
+        assert_eq!(rec.pipelined_metadata_deferred_reason, None);
+
+        let json = serde_json::to_string(&rec).unwrap();
+        assert!(json.contains("\"assigned_parallel_frontend_threads\":8"), "{json}");
+        assert!(json.contains("\"assigned_cpu_slots\":16"), "{json}");
+        assert!(json.contains("\"pipelined_metadata_emitted\":true"), "{json}");
+        assert!(json.contains("\"pipelined_metadata_ms\":"), "{json}");
+        assert!(!json.contains("pipelined_metadata_deferred_reason"), "{json}");
+
+        let roundtrip: TraceRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.assigned_parallel_frontend_threads, Some(8));
+        assert_eq!(roundtrip.assigned_cpu_slots, Some(16));
+        assert_eq!(roundtrip.pipelined_metadata_emitted, Some(true));
+        assert_eq!(roundtrip.pipelined_metadata_ms, rec.pipelined_metadata_ms);
+        assert_eq!(roundtrip.pipelined_metadata_deferred_reason, None);
+
+        // 5. Deferred reason serializes when populated.
+        let mut deferred_session =
+            TraceSession::start(None, &vec_args(&["--crate-name", "deferred"]));
+        deferred_session.set_pipelined_metadata_deferred_reason(Some("has_any_user_remap_prefix"));
+        deferred_session.set_outcome("remote_miss", None);
+        let deferred_rec = deferred_session.into_record(0);
+        let deferred_json = serde_json::to_string(&deferred_rec).unwrap();
+        assert!(
+            deferred_json.contains("\"pipelined_metadata_deferred_reason\":\"has_any_user_remap_prefix\""),
+            "{deferred_json}"
+        );
+        assert!(!deferred_json.contains("pipelined_metadata_emitted"), "{deferred_json}");
+        assert!(!deferred_json.contains("pipelined_metadata_ms"), "{deferred_json}");
     }
 }

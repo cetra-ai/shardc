@@ -24,7 +24,7 @@ pub const MAX_C_OBJECT_STDIO_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES: u64 = 512 * 1024;
-pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 8;
+pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 16;
 pub const DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS: u32 = 8;
 pub const DEFAULT_TENANT_POOL: &str = "default";
 pub const DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
@@ -4043,7 +4043,7 @@ max_cached_binaries_per_target = 5
 
     #[test]
     fn m8d_config_env_overrides_and_validation() {
-        for valid in ["0", "2", "8"] {
+        for valid in ["0", "2", "8", "16"] {
             let cfg = Config::load_with_env(None, &|k| match k {
                 "SHARDC_CLIENT_PARALLEL_FRONTEND_THREADS" => Some(valid.to_string()),
                 "SHARDC_COORDINATOR_PARALLEL_FRONTEND_THREADS" => Some(valid.to_string()),
@@ -4055,7 +4055,8 @@ max_cached_binaries_per_target = 5
             assert_eq!(cfg.coordinator.parallel_frontend_threads, expected);
         }
 
-        for invalid in ["1", "9", "abc", "-1"] {
+        let too_high = (MAX_PARALLEL_FRONTEND_THREADS + 1).to_string();
+        for invalid in ["1", too_high.as_str(), "abc", "-1"] {
             assert!(
                 Config::load_with_env(None, &|k| match k {
                     "SHARDC_CLIENT_PARALLEL_FRONTEND_THREADS" => Some(invalid.to_string()),
@@ -4074,8 +4075,8 @@ max_cached_binaries_per_target = 5
             );
         }
 
-        // TOML validation also rejects 1 and 9.
-        for invalid in [1u32, 9u32] {
+        // TOML validation also rejects 1 and MAX_PARALLEL_FRONTEND_THREADS + 1.
+        for invalid in [1u32, MAX_PARALLEL_FRONTEND_THREADS + 1] {
             let mut bad_client = tempfile::NamedTempFile::new().unwrap();
             writeln!(bad_client, "[client]\nparallel_frontend_threads = {invalid}\n").unwrap();
             assert!(Config::load_with_env(Some(bad_client.path()), &|_| None).is_err());
