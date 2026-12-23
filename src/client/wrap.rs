@@ -18,7 +18,8 @@ use crate::action_key::{validate_clippy_args, validate_clippy_disable_docs_links
 use crate::client::cache::{BinaryBaseLogicalKey, BinaryBaseStatEntry, BinaryFileIdentity};
 use crate::client::cargo_cmd::{
     SPLIT_DEBUGINFO_MARKER_FILE, THINLTO_SCOPE_MARKER_FILE,
-    check_or_write_split_debuginfo_marker, check_or_write_thinlto_scope_marker,
+    check_or_write_default_thinlto_scope_marker, check_or_write_split_debuginfo_marker,
+    check_or_write_thinlto_scope_marker,
 };
 use crate::client::classify::{
     Classification, ClassifiedLocalLink, ClassifiedRemote, CrateTimeKind, DagLocalContext,
@@ -2752,13 +2753,22 @@ async fn run_wrap_traced(
     }
 
     if let Some(target_dir) = resolve_thinlto_scope_target_dir(args, cwd, client_env) {
-        if (config.client.has_thinlto_rewrites()
-            || target_dir.join(THINLTO_SCOPE_MARKER_FILE).exists())
-            && let Err(err) = check_or_write_thinlto_scope_marker(
+        let marker_res = if config.client.has_thinlto_rewrites()
+            || target_dir.join(THINLTO_SCOPE_MARKER_FILE).exists()
+        {
+            check_or_write_thinlto_scope_marker(
                 &target_dir,
                 &config.client.thinlto_scope_fingerprint(),
             )
-        {
+        } else if config.client.thinlto_scope == ThinLtoScope::WorkspaceLibs {
+            check_or_write_default_thinlto_scope_marker(
+                &target_dir,
+                &config.client.thinlto_scope_fingerprint(),
+            )
+        } else {
+            Ok(())
+        };
+        if let Err(err) = marker_res {
             if let Some(t) = trace.as_mut() {
                 t.set_outcome("error", Some(err.to_string()));
             }

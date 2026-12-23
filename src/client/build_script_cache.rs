@@ -30,7 +30,7 @@ use crate::tree_bundle::{
 
 pub const MAX_BUILD_SCRIPT_STDOUT_BYTES: usize = 1024 * 1024;
 pub const MAX_BUILD_SCRIPT_STDERR_BYTES: usize = 256 * 1024;
-pub const MAX_BUILD_SCRIPT_OUT_DIR_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_BUILD_SCRIPT_OUT_DIR_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_BUILD_SCRIPT_WATCHED_ENV_VARS: usize = 64;
 pub const MAX_BUILD_SCRIPT_EMPTY_DIRS: usize = 4_096;
 pub const MAX_BUILD_SCRIPT_REWRITE_REL_PATHS: usize = 4_096;

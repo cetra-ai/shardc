@@ -72,7 +72,7 @@ pub struct Cli {
     pub thin_target: bool,
     #[arg(long, global = false, conflicts_with = "thin_target")]
     pub no_thin_target: bool,
-    /// Control which crates emit ThinLTO bitcode (`full-libs` = all libs keep ThinLTO bitcode while `bin` crates with `-C linker-plugin-lto` compile native `.o` and link via DTLTO [default], `full` = all crates including `bin` CGUs, `workspace` = workspace + allowlisted crates only, `workspace-libs` = workspace libraries + allowlisted crates only, `allowlist` = allowlisted crates only).
+    /// Control which crates emit ThinLTO bitcode (`workspace-libs` = workspace libraries + allowlisted crates only [default], `full-libs` = all third-party + workspace libs keep ThinLTO bitcode while `bin` crates with `-C linker-plugin-lto` compile native `.o` and link via DTLTO, `full` = all crates including `bin` CGUs, `workspace` = workspace + allowlisted crates only, `allowlist` = allowlisted crates only).
     #[arg(long, value_enum, global = false)]
     pub thinlto_scope: Option<crate::config::ThinLtoScope>,
     /// Control where the ThinLTO DTLTO leader runs (`remote` = remote worker, `local` = local Linux workstation, `auto` = local when eligible).

@@ -2486,7 +2486,7 @@ async fn linux_split_debuginfo_prelink_v5_warm_edit_and_eviction_fallback_e2e() 
         "cargo",
         "build",
     ];
-    let bin_path = ws.path().join("target/shardc-wsl/debug/app_bin");
+    let bin_path = ws.path().join("target/shardc/debug/app_bin");
 
     // Build 1 (cold DTLTO Split-DWARF): populates thinlto_prelink_v5 on w-v5-leader.
     let trace1 = scratch.path().join("trace-v5-1.jsonl");

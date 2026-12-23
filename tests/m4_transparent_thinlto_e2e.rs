@@ -2218,7 +2218,7 @@ async fn m4_transparent_thinlto_kill_switch_and_disqualifiers_bypass_dtlto() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn m4_default_full_libs_and_auto_cgu_uses_scoped_rlib_dtlto_and_prelink_hit() {
+async fn m4_default_workspace_libs_and_auto_cgu_uses_scoped_rlib_dtlto_and_prelink_hit() {
     let pair = discover_dtlto_host_pair();
 
     let coord = MultiTenantTestCoordinator::start_with_config(|_| {}).await;
@@ -2289,7 +2289,7 @@ async fn m4_default_full_libs_and_auto_cgu_uses_scoped_rlib_dtlto_and_prelink_hi
         .unwrap();
     assert_output_ok(
         &cold_out,
-        "Test 4 cold default FullLibs + Auto CGU release build",
+        "Test 4 cold default WorkspaceLibs + Auto CGU release build",
     );
 
     let cold_recs = parse_trace_jsonl(&cold_trace_path);
@@ -2322,7 +2322,7 @@ async fn m4_default_full_libs_and_auto_cgu_uses_scoped_rlib_dtlto_and_prelink_hi
             .normalized_args
             .iter()
             .any(|a| a.contains("linker-plugin-lto")),
-        "FullLibs must preserve Cargo's linker-plugin-lto on lib_dep .rlib: {:?}",
+        "WorkspaceLibs must preserve Cargo's linker-plugin-lto on workspace lib_dep .rlib: {:?}",
         lib_exec.request.normalized_args
     );
     assert!(
@@ -2342,7 +2342,7 @@ async fn m4_default_full_libs_and_auto_cgu_uses_scoped_rlib_dtlto_and_prelink_hi
     assert_eq!(
         bin_cold_exec.request.thinlto_mode,
         ThinLtoMode::ScopedRlibDtlto as i32,
-        "default FullLibs must select ThinLtoMode::ScopedRlibDtlto for bin_app"
+        "default WorkspaceLibs must select ThinLtoMode::ScopedRlibDtlto for bin_app"
     );
     let bin_cold_ev = bin_cold_exec
         .completed_event()
@@ -2396,7 +2396,7 @@ async fn m4_default_full_libs_and_auto_cgu_uses_scoped_rlib_dtlto_and_prelink_hi
         .unwrap();
     assert_output_ok(
         &pr_out,
-        "Test 4 warm 1-line PR edit default FullLibs build",
+        "Test 4 warm 1-line PR edit default WorkspaceLibs build",
     );
 
     let pr_recs = parse_trace_jsonl(&pr_trace_path);

@@ -21,7 +21,7 @@ pub const DEFAULT_MAX_CACHED_BINARY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_CACHED_BINARIES_PER_TARGET: u64 = 3;
 pub const DEFAULT_MAX_CACHED_C_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_C_OBJECT_STDIO_BYTES: usize = 64 * 1024;
-pub const DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES: u64 = 256 * 1024 * 1024;
+pub const DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES: u64 = 512 * 1024;
 pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 8;
@@ -141,12 +141,12 @@ impl Default for ThinBinariesMode {
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum ThinLtoScope {
-    #[default]
     #[serde(alias = "full_libs")]
     #[value(alias = "full_libs")]
     FullLibs,
     Full,
     Workspace,
+    #[default]
     #[serde(alias = "workspace_libs")]
     #[value(alias = "workspace_libs")]
     WorkspaceLibs,
@@ -524,8 +524,10 @@ impl ClientConfig {
     pub fn has_thinlto_rewrites(&self) -> bool {
         matches!(
             self.thinlto_scope,
-            ThinLtoScope::Workspace | ThinLtoScope::WorkspaceLibs | ThinLtoScope::Allowlist
-        ) || matches!(self.thinlto_codegen_units, ThinLtoCodegenUnits::Fixed(_))
+            ThinLtoScope::FullLibs | ThinLtoScope::Workspace | ThinLtoScope::Allowlist
+        ) || (self.thinlto_scope == ThinLtoScope::WorkspaceLibs
+            && self.thinlto_crates.iter().any(|s| !s.trim().is_empty()))
+            || matches!(self.thinlto_codegen_units, ThinLtoCodegenUnits::Fixed(_))
     }
 
     pub fn thinlto_scope_fingerprint(&self) -> String {
@@ -6757,7 +6759,7 @@ async_c_cache_puts = false
             default_cfg.coordinator.max_cached_build_script_bytes,
             DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES
         );
-        assert_eq!(DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES, 256 * 1024 * 1024);
+        assert_eq!(DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES, 512 * 1024 * 1024);
         assert!(
             default_cfg
                 .coordinator
@@ -7012,10 +7014,10 @@ allow_client_build_script_cache_writes = false
     #[test]
     fn thinlto_scope_defaults_toml_env_normalization_and_fingerprint() {
         let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
-        assert_eq!(default_cfg.client.thinlto_scope, ThinLtoScope::FullLibs);
-        assert_eq!(default_cfg.client.thinlto_scope.as_str(), "full-libs");
+        assert_eq!(default_cfg.client.thinlto_scope, ThinLtoScope::WorkspaceLibs);
+        assert_eq!(default_cfg.client.thinlto_scope.as_str(), "workspace-libs");
         assert!(default_cfg.client.thinlto_crates.is_empty());
-        assert_eq!(default_cfg.client.thinlto_scope_fingerprint(), "full-libs");
+        assert_eq!(default_cfg.client.thinlto_scope_fingerprint(), "workspace-libs");
         assert_eq!("full-libs".parse::<ThinLtoScope>().unwrap(), ThinLtoScope::FullLibs);
         assert_eq!("full_libs".parse::<ThinLtoScope>().unwrap(), ThinLtoScope::FullLibs);
         assert_eq!("full".parse::<ThinLtoScope>().unwrap(), ThinLtoScope::Full);
@@ -7296,14 +7298,30 @@ thinlto_crates = ["arrow-arith", "databend_common", "arrow_arith", " "]
             ThinLtoCodegenUnits::Auto
         );
         assert!(!default_cfg.client.has_thinlto_rewrites());
-        assert_eq!(default_cfg.client.thinlto_scope_fingerprint(), "full-libs");
+        assert_eq!(default_cfg.client.thinlto_scope_fingerprint(), "workspace-libs");
+
+        let wsl_off = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Off,
+            ..ClientConfig::default()
+        };
+        assert!(!wsl_off.has_thinlto_rewrites());
+        assert_eq!(wsl_off.thinlto_scope_fingerprint(), "workspace-libs:cgu-off");
+
+        let wsl_blank_crates = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_crates: vec!["  ".to_string()],
+            thinlto_codegen_units: ThinLtoCodegenUnits::Auto,
+            ..ClientConfig::default()
+        };
+        assert!(!wsl_blank_crates.has_thinlto_rewrites());
 
         let full_libs_off = ClientConfig {
             thinlto_scope: ThinLtoScope::FullLibs,
             thinlto_codegen_units: ThinLtoCodegenUnits::Off,
             ..ClientConfig::default()
         };
-        assert!(!full_libs_off.has_thinlto_rewrites());
+        assert!(full_libs_off.has_thinlto_rewrites());
         assert_eq!(full_libs_off.thinlto_scope_fingerprint(), "full-libs:cgu-off");
 
         let full_auto = ClientConfig {
@@ -7335,11 +7353,20 @@ thinlto_crates = ["arrow-arith", "databend_common", "arrow_arith", " "]
         );
 
         let full_libs_cgu = ClientConfig {
+            thinlto_scope: ThinLtoScope::FullLibs,
             thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(64),
             ..ClientConfig::default()
         };
         assert!(full_libs_cgu.has_thinlto_rewrites());
         assert_eq!(full_libs_cgu.thinlto_scope_fingerprint(), "full-libs:cgu64");
+
+        let wsl_crates = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_crates: vec!["foo".to_string()],
+            thinlto_codegen_units: ThinLtoCodegenUnits::Auto,
+            ..ClientConfig::default()
+        };
+        assert!(wsl_crates.has_thinlto_rewrites());
 
         let full_cgu = ClientConfig {
             thinlto_scope: ThinLtoScope::Full,
