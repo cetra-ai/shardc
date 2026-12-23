@@ -587,6 +587,9 @@ fn parse_prefer_dynamic_opt(opt: &str) -> Option<bool> {
 }
 
 /// Rewrites `rustc` arguments according to `config.thinlto_scope`:
+/// - `FullLibs`: keeps all `lib`/`rlib` crates (workspace and third-party) untouched, and
+///   rewrites `bin` crates when `-C linker-plugin-lto` is active (so LLD still runs ThinLTO across
+///   `.rlib` bitcode without importing into the binary's own codegen units / `#[global_allocator]`).
 /// - `Full`: never rewrites.
 /// - `Workspace`: rewrites third-party `lib`/`rlib` crates (not workspace, not allowlisted).
 /// - `WorkspaceLibs`: rewrites third-party `lib`/`rlib` crates (not allowlisted), plus `bin`
@@ -709,6 +712,9 @@ pub(crate) fn rewrite_thinlto_scope_args(
     let is_allowlisted = crate_matches_hydrate_list(crate_name, &config.thinlto_crates);
     let should_rewrite = match config.thinlto_scope {
         ThinLtoScope::Full => false,
+        ThinLtoScope::FullLibs => {
+            is_bin_only && crate::action_key::args_have_linker_plugin_lto(args)
+        }
         ThinLtoScope::Workspace => !is_workspace && is_rlib_only && !is_allowlisted,
         ThinLtoScope::WorkspaceLibs => {
             (!is_workspace && is_rlib_only && !is_allowlisted)
@@ -798,13 +804,18 @@ fn is_codegen_units_opt(opt: &str) -> bool {
 }
 
 /// Rewrites `-C codegen-units=<N>` on Cargo-invoked optimized `lib`/`rlib` crates that still
-/// emit ThinLTO bitcode when their existing CGU count is absent or `< N`.
+/// emit ThinLTO bitcode:
+/// - `ThinLtoCodegenUnits::Auto`: rewrites only when an explicit `-C codegen-units=<C>` with
+///   `C < 16` is present.
+/// - `ThinLtoCodegenUnits::Off`: never rewrites.
+/// - `ThinLtoCodegenUnits::Fixed(N)`: rewrites when the existing CGU count is absent or `< N`.
 pub(crate) fn rewrite_thinlto_codegen_units_args(
     args: &[String],
     config: &ClientConfig,
     manifest_dir: Option<&Path>,
 ) -> Option<Vec<String>> {
-    let target_cgu = config.thinlto_codegen_units?;
+    let target_cgu = config.thinlto_codegen_units.target_cgu()?;
+    let rewrite_when_absent = config.thinlto_codegen_units.rewrite_when_absent();
     manifest_dir?;
 
     let mut double_dash_idx: Option<usize> = None;
@@ -1005,8 +1016,10 @@ pub(crate) fn rewrite_thinlto_codegen_units_args(
     if !(has_linker_plugin_lto || has_lto_thin || is_optimized_opt_level) {
         return None;
     }
-    if existing_cgu.is_some_and(|c| c >= target_cgu) {
-        return None;
+    match existing_cgu {
+        Some(c) if c >= target_cgu => return None,
+        None if !rewrite_when_absent => return None,
+        _ => {}
     }
 
     let scan_end = double_dash_idx.unwrap_or(args.len());
@@ -4157,7 +4170,7 @@ async fn run_wrap_traced(
             external_framework_search_dirs: &classified.external_framework_search_dirs,
             in_target_native_dirs: &in_target_native_dirs,
             needs_external_sysroot,
-            requires_bundled_rust_lld: classified.linker_plugin_lto,
+            requires_bundled_rust_lld: classified.linker_plugin_lto || stripped_linker_plugin_lto,
             proactive_libs: &proactive_libs,
             max_external_static_bytes: config.client.thin_target_max_external_static_bytes,
             min_macos_version_override: min_macos_version_override.as_deref(),
@@ -4392,7 +4405,7 @@ async fn run_wrap_traced(
         stripped_linker_plugin_lto,
         matches!(
             config.client.thinlto_scope,
-            ThinLtoScope::WorkspaceLibs | ThinLtoScope::Allowlist
+            ThinLtoScope::FullLibs | ThinLtoScope::WorkspaceLibs | ThinLtoScope::Allowlist
         ),
         selected_link_mode,
         &target_triple,
@@ -5968,7 +5981,8 @@ async fn run_wrap_traced(
                                         .external_framework_search_dirs,
                                     in_target_native_dirs: &in_target_native_dirs,
                                     needs_external_sysroot,
-                                    requires_bundled_rust_lld: classified.linker_plugin_lto,
+                                    requires_bundled_rust_lld: classified.linker_plugin_lto
+                                        || stripped_linker_plugin_lto,
                                     proactive_libs: &proactive_libs,
                                     max_external_static_bytes: config
                                         .client
@@ -11043,6 +11057,8 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
+
+    use crate::config::ThinLtoCodegenUnits;
 
     use crate::client::classify::{SearchDir, classify_rustc_args};
     use crate::client::daemon::{CachedBaseSysrootMeta, RemoteDaemonOutcome};
@@ -22388,6 +22404,120 @@ exit 0
             "src/main.rs",
         ]);
 
+        // --- ThinLtoScope::FullLibs ---
+        let fl_cfg = ClientConfig {
+            thinlto_scope: ThinLtoScope::FullLibs,
+            thinlto_crates: vec!["arrow-arith".to_string()],
+            ..ClientConfig::default()
+        };
+        assert_eq!(
+            rewrite_thinlto_scope_args(&ws_lib, &fl_cfg, Some(&ws_manifest), &env),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(&third_party_lib, &fl_cfg, Some(&reg_manifest), &env),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(&bin_linker_plugin, &fl_cfg, Some(&ws_manifest), &env),
+            Some(vec_args(&[
+                "--crate-name",
+                "my_app",
+                "--crate-type",
+                "bin",
+                "-C",
+                "embed-bitcode=no",
+                "--",
+                "src/main.rs",
+            ]))
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(&bin_plain_lto, &fl_cfg, Some(&ws_manifest), &env),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_scope_args(
+                &allowlisted_bin_linker_plugin,
+                &fl_cfg,
+                Some(&ws_manifest),
+                &env
+            ),
+            Some(vec_args(&[
+                "--crate-name",
+                "arrow_arith",
+                "--crate-type",
+                "bin",
+                "src/main.rs",
+                "-C",
+                "embed-bitcode=no",
+            ]))
+        );
+        for kept_fl in [
+            vec_args(&[
+                "--crate-name",
+                "build_script_build",
+                "--crate-type",
+                "bin",
+                "-C",
+                "linker-plugin-lto",
+                "build.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "my_app",
+                "--crate-type",
+                "bin",
+                "--test",
+                "-C",
+                "linker-plugin-lto",
+                "tests/it.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "pm",
+                "--crate-type",
+                "proc-macro",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "cdy",
+                "--crate-type",
+                "cdylib",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "combo_bin",
+                "--crate-type",
+                "bin,rlib",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "my_app",
+                "--crate-type",
+                "bin",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "linker-plugin-lto=off",
+                "src/main.rs",
+            ]),
+        ] {
+            assert_eq!(
+                rewrite_thinlto_scope_args(&kept_fl, &fl_cfg, Some(&ws_manifest), &env),
+                None,
+                "expected FullLibs to keep {kept_fl:?}"
+            );
+        }
+
         // --- ThinLtoScope::WorkspaceLibs ---
         let wsl_cfg = ClientConfig {
             thinlto_scope: ThinLtoScope::WorkspaceLibs,
@@ -22751,7 +22881,7 @@ exit 0
         );
 
         let cfg = ClientConfig {
-            thinlto_codegen_units: Some(64),
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(64),
             ..ClientConfig::default()
         };
 
@@ -22891,7 +23021,7 @@ exit 0
 
         let wsl_cfg = ClientConfig {
             thinlto_scope: ThinLtoScope::WorkspaceLibs,
-            thinlto_codegen_units: Some(64),
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(64),
             ..ClientConfig::default()
         };
         let third_party_rlib = vec_args(&[
@@ -23076,6 +23206,129 @@ exit 0
 
         assert_eq!(
             rewrite_thinlto_codegen_units_args(&args_16, &cfg, None),
+            None
+        );
+    }
+
+    #[test]
+    fn rewrite_thinlto_codegen_units_auto_and_off() {
+        let ws_manifest = PathBuf::from("/workspace/crates/my_crate");
+        let auto_cfg = ClientConfig::default();
+        assert_eq!(auto_cfg.thinlto_codegen_units, ThinLtoCodegenUnits::Auto);
+
+        let args_cgu_1 = vec_args(&[
+            "--crate-name",
+            "databend_common_functions",
+            "--crate-type",
+            "lib",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "codegen-units=1",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(&args_cgu_1, &auto_cfg, Some(&ws_manifest)),
+            Some(vec_args(&[
+                "--crate-name",
+                "databend_common_functions",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=3",
+                "src/lib.rs",
+                "-C",
+                "codegen-units=16",
+            ]))
+        );
+
+        let args_cgu_4 = vec_args(&[
+            "--crate-name",
+            "my_rlib",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "lto=thin",
+            "-C",
+            "codegen-units=4",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(&args_cgu_4, &auto_cfg, Some(&ws_manifest)),
+            Some(vec_args(&[
+                "--crate-name",
+                "my_rlib",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "lto=thin",
+                "src/lib.rs",
+                "-C",
+                "codegen-units=16",
+            ]))
+        );
+
+        for unchanged in [
+            vec_args(&[
+                "--crate-name",
+                "my_rlib",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "lto=thin",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "my_rlib",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "opt-level=3",
+                "-C",
+                "codegen-units=16",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "my_rlib",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "opt-level=3",
+                "-C",
+                "codegen-units=32",
+                "src/lib.rs",
+            ]),
+        ] {
+            assert_eq!(
+                rewrite_thinlto_codegen_units_args(&unchanged, &auto_cfg, Some(&ws_manifest)),
+                None,
+                "expected Auto to return None for {unchanged:?}"
+            );
+        }
+
+        let off_cfg = ClientConfig {
+            thinlto_codegen_units: ThinLtoCodegenUnits::Off,
+            ..ClientConfig::default()
+        };
+        for args in [&args_cgu_1, &args_cgu_4] {
+            assert_eq!(
+                rewrite_thinlto_codegen_units_args(args, &off_cfg, Some(&ws_manifest)),
+                None
+            );
+        }
+        let args_absent = vec_args(&[
+            "--crate-name",
+            "my_rlib",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "lto=thin",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(&args_absent, &off_cfg, Some(&ws_manifest)),
             None
         );
     }

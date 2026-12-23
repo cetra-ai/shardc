@@ -14,7 +14,7 @@ use crate::client::daemon::DaemonClient;
 use crate::client::hydrate::{
     HYDRATION_RUN_ID_ENV, format_cargo_hydration_summary_line, load_hydration_why_report,
 };
-use crate::config::{ClientConfig, Config, SplitDebuginfoMode, ThinLtoScope};
+use crate::config::{ClientConfig, Config, SplitDebuginfoMode, ThinLtoCodegenUnits, ThinLtoScope};
 use crate::proto::ClusterStatus;
 
 const CLUSTER_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -1027,7 +1027,10 @@ pub(crate) async fn resolve_cargo_metadata_target_dir(
 
 fn is_managed_target_subdir(name: &str) -> bool {
     let name = name.strip_suffix("-nosd").unwrap_or(name);
-    matches!(name, "shardc" | "shardc-ws" | "shardc-wsl" | "shardc-al")
+    matches!(
+        name,
+        "shardc" | "shardc-full" | "shardc-ws" | "shardc-wsl" | "shardc-al"
+    ) || name.starts_with("shardc-full-")
         || name.starts_with("shardc-ws-")
         || name.starts_with("shardc-wsl-")
         || name.starts_with("shardc-al-")
@@ -1074,20 +1077,25 @@ pub async fn resolve_cargo_thin_target_dir(
 }
 
 /// Returns the managed default target subdirectory name for `client`:
-/// - `ThinLtoScope::Full` -> `"shardc"`
+/// - `ThinLtoScope::FullLibs` -> `"shardc"`
+/// - `ThinLtoScope::Full` -> `"shardc-full"`
 /// - `ThinLtoScope::Workspace` -> `"shardc-ws"` (or `"shardc-ws-<8hex>"` with allowlist)
 /// - `ThinLtoScope::WorkspaceLibs` -> `"shardc-wsl"` (or `"shardc-wsl-<8hex>"` with allowlist)
 /// - `ThinLtoScope::Allowlist` -> `"shardc-al"` (or `"shardc-al-<8hex>"` with allowlist)
-/// Appends `"-cgu<N>"` when `client.thinlto_codegen_units` is `Some(N)`, and appends `"-nosd"`
-/// on Linux when `client.split_debuginfo == SplitDebuginfoMode::Off`.
+/// Appends `"-cguoff"` when `client.thinlto_codegen_units` is `Off`, `"-cgu<N>"` when
+/// `Fixed(N)`, and appends `"-nosd"` on Linux when `client.split_debuginfo == SplitDebuginfoMode::Off`.
 pub(crate) fn thinlto_scope_target_subdir(client: &ClientConfig) -> String {
     let fp = client.thinlto_scope_fingerprint();
-    let scope_fp = client
-        .thinlto_codegen_units
-        .and_then(|cgu| fp.strip_suffix(&format!(":cgu{cgu}")))
-        .unwrap_or(fp.as_str());
+    let scope_fp = match client.thinlto_codegen_units {
+        ThinLtoCodegenUnits::Auto => fp.as_str(),
+        ThinLtoCodegenUnits::Off => fp.strip_suffix(":cgu-off").unwrap_or(fp.as_str()),
+        ThinLtoCodegenUnits::Fixed(cgu) => fp
+            .strip_suffix(&format!(":cgu{cgu}"))
+            .unwrap_or(fp.as_str()),
+    };
     let base = match client.thinlto_scope {
-        ThinLtoScope::Full => "shardc".to_string(),
+        ThinLtoScope::FullLibs => "shardc".to_string(),
+        ThinLtoScope::Full => "shardc-full".to_string(),
         ThinLtoScope::Workspace => {
             if let Some(hex) = scope_fp.strip_prefix("workspace:") {
                 format!("shardc-ws-{hex}")
@@ -1111,8 +1119,9 @@ pub(crate) fn thinlto_scope_target_subdir(client: &ClientConfig) -> String {
         }
     };
     let with_cgu = match client.thinlto_codegen_units {
-        Some(cgu) => format!("{base}-cgu{cgu}"),
-        None => base,
+        ThinLtoCodegenUnits::Auto => base,
+        ThinLtoCodegenUnits::Off => format!("{base}-cguoff"),
+        ThinLtoCodegenUnits::Fixed(cgu) => format!("{base}-cgu{cgu}"),
     };
     if cfg!(target_os = "linux") && client.split_debuginfo == SplitDebuginfoMode::Off {
         format!("{with_cgu}-nosd")
@@ -2124,14 +2133,10 @@ pub async fn run_cargo(
     cmd.env("SHARDC_THINLTO_SCOPE", config.client.thinlto_scope.as_str());
     cmd.env("SHARDC_THINLTO_LEADER", config.client.thinlto_leader.as_str());
     cmd.env("SHARDC_THINLTO_CRATES", config.client.thinlto_crates.join(","));
-    match config.client.thinlto_codegen_units {
-        Some(cgu) => {
-            cmd.env("SHARDC_THINLTO_CODEGEN_UNITS", cgu.to_string());
-        }
-        None => {
-            cmd.env("SHARDC_THINLTO_CODEGEN_UNITS", "off");
-        }
-    }
+    cmd.env(
+        "SHARDC_THINLTO_CODEGEN_UNITS",
+        config.client.thinlto_codegen_units.to_env_string(),
+    );
     cmd.env("SHARDC_SPLIT_DEBUGINFO", config.client.split_debuginfo.as_str());
 
     let mut effective_target_dir: Option<PathBuf> = None;
@@ -5193,6 +5198,9 @@ mod tests {
         let mut cfg = ClientConfig::default();
         assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc");
 
+        cfg.thinlto_scope = ThinLtoScope::Full;
+        assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc-full");
+
         cfg.thinlto_scope = ThinLtoScope::Workspace;
         assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc-ws");
 
@@ -5233,6 +5241,7 @@ mod tests {
 
         let managed = [
             "shardc",
+            "shardc-full",
             "shardc-ws",
             "shardc-ws-deadbeef",
             "shardc-wsl",
@@ -5255,8 +5264,43 @@ mod tests {
 
     #[test]
     fn thinlto_codegen_units_target_subdir_and_managed_detection() {
+        let default_cfg = ClientConfig::default();
+        assert_eq!(thinlto_scope_target_subdir(&default_cfg), "shardc");
+        assert!(is_managed_target_subdir("shardc"));
+
+        let off_cfg = ClientConfig {
+            thinlto_codegen_units: ThinLtoCodegenUnits::Off,
+            ..ClientConfig::default()
+        };
+        assert_eq!(thinlto_scope_target_subdir(&off_cfg), "shardc-cguoff");
+        assert!(is_managed_target_subdir("shardc-cguoff"));
+
+        let cgu32_cfg = ClientConfig {
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(32),
+            ..ClientConfig::default()
+        };
+        assert_eq!(thinlto_scope_target_subdir(&cgu32_cfg), "shardc-cgu32");
+        assert!(is_managed_target_subdir("shardc-cgu32"));
+
+        let full_off_nosd = ClientConfig {
+            thinlto_scope: ThinLtoScope::Full,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Off,
+            split_debuginfo: SplitDebuginfoMode::Off,
+            ..ClientConfig::default()
+        };
+        let expected_full_off_nosd = if cfg!(target_os = "linux") {
+            "shardc-full-cguoff-nosd"
+        } else {
+            "shardc-full-cguoff"
+        };
+        assert_eq!(
+            thinlto_scope_target_subdir(&full_off_nosd),
+            expected_full_off_nosd
+        );
+        assert!(is_managed_target_subdir("shardc-full-cguoff-nosd"));
+
         let mut cfg = ClientConfig {
-            thinlto_codegen_units: Some(64),
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(64),
             ..ClientConfig::default()
         };
         assert_eq!(thinlto_scope_target_subdir(&cfg), "shardc-cgu64");

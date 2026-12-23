@@ -737,7 +737,7 @@ fn run() -> anyhow::Result<i32> {
                 config.client.thinlto_crates = crates;
             }
             if let Some(cgu) = cli.thinlto_codegen_units {
-                config.client.thinlto_codegen_units = Some(cgu);
+                config.client.thinlto_codegen_units = cgu;
             }
             if let Some(mode) = cli.split_debuginfo {
                 config.client.split_debuginfo = mode;

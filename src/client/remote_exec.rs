@@ -2468,7 +2468,8 @@ pub(crate) async fn try_remote_execute(
 
     if is_remote_link {
         let requires_bundled_rust_lld =
-            crate::action_key::args_have_linker_plugin_lto(&req.normalized_args);
+            crate::action_key::args_have_linker_plugin_lto(&req.normalized_args)
+                || manifest_env_ctx.stripped_linker_plugin_lto;
         base_data = if should_prepare_base_sysroot(
             is_proc_macro_crate,
             &req.target_triple,
@@ -2622,7 +2623,8 @@ pub(crate) async fn try_remote_execute(
                 manifest_env_ctx.stripped_linker_plugin_lto,
                 matches!(
                     config.client.thinlto_scope,
-                    crate::config::ThinLtoScope::WorkspaceLibs
+                    crate::config::ThinLtoScope::FullLibs
+                        | crate::config::ThinLtoScope::WorkspaceLibs
                         | crate::config::ThinLtoScope::Allowlist
                 ),
                 selected_mode,

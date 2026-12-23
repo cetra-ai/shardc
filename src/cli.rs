@@ -72,7 +72,7 @@ pub struct Cli {
     pub thin_target: bool,
     #[arg(long, global = false, conflicts_with = "thin_target")]
     pub no_thin_target: bool,
-    /// Control which crates emit ThinLTO bitcode (`full` = all crates, `workspace` = workspace + allowlisted crates only, `workspace-libs` = workspace libraries + allowlisted crates only, `allowlist` = allowlisted crates only).
+    /// Control which crates emit ThinLTO bitcode (`full-libs` = all libs keep ThinLTO bitcode while `bin` crates with `-C linker-plugin-lto` compile native `.o` and link via DTLTO [default], `full` = all crates including `bin` CGUs, `workspace` = workspace + allowlisted crates only, `workspace-libs` = workspace libraries + allowlisted crates only, `allowlist` = allowlisted crates only).
     #[arg(long, value_enum, global = false)]
     pub thinlto_scope: Option<crate::config::ThinLtoScope>,
     /// Control where the ThinLTO DTLTO leader runs (`remote` = remote worker, `local` = local Linux workstation, `auto` = local when eligible).
@@ -81,9 +81,9 @@ pub struct Cli {
     /// Additional crate name to keep ThinLTO enabled on when `--thinlto-scope` is `workspace`, `workspace-libs`, or `allowlist` (repeatable or comma-separated).
     #[arg(long = "thinlto-crate", global = false)]
     pub thinlto_crates: Vec<String>,
-    /// Override `-C codegen-units=N` on ThinLTO-enabled `lib`/`rlib` crates (2..=256) to break up giant bitcode CGUs without changing third-party crates excluded by `--thinlto-scope`.
-    #[arg(long, global = false, value_parser = clap::value_parser!(u32).range(2..=256))]
-    pub thinlto_codegen_units: Option<u32>,
+    /// Override `-C codegen-units=N` on ThinLTO-enabled `lib`/`rlib` crates (`auto` = lift explicit `<16` to `16` [default], `off`/`0`/`none` = disable, `2..=256` = force floor `N` even when absent).
+    #[arg(long, global = false, value_name = "N|auto|off")]
+    pub thinlto_codegen_units: Option<crate::config::ThinLtoCodegenUnits>,
     /// Control transparent Linux `-C split-debuginfo=unpacked` activation on debuginfo builds (`auto` = enabled unless `--thinlto-leader local|auto` link, `unpacked` = force, `off` = disable).
     #[arg(long, value_enum, global = false)]
     pub split_debuginfo: Option<crate::config::SplitDebuginfoMode>,
@@ -3693,6 +3693,9 @@ mod tests {
         }
 
         for (flag, expected_scope) in [
+            ("full-libs", crate::config::ThinLtoScope::FullLibs),
+            ("full_libs", crate::config::ThinLtoScope::FullLibs),
+            ("full", crate::config::ThinLtoScope::Full),
             ("workspace-libs", crate::config::ThinLtoScope::WorkspaceLibs),
             ("workspace_libs", crate::config::ThinLtoScope::WorkspaceLibs),
             ("allowlist", crate::config::ThinLtoScope::Allowlist),
@@ -3758,32 +3761,40 @@ mod tests {
 
     #[test]
     fn cli_parses_thinlto_codegen_units_and_rejects_out_of_range() {
-        let inv = parse_invocation(
-            &args(&[
-                "shardc",
-                "--thinlto-codegen-units",
-                "64",
-                "cargo",
-                "build",
-                "--release",
-            ]),
-            false,
-        )
-        .unwrap();
-        match inv {
-            Invocation::Command(cli) => {
-                assert_eq!(cli.thinlto_codegen_units, Some(64));
-                match cli.command {
-                    Command::Cargo { args } => {
-                        assert_eq!(args, vec!["build", "--release"]);
+        for (raw, expected) in [
+            ("auto", crate::config::ThinLtoCodegenUnits::Auto),
+            ("off", crate::config::ThinLtoCodegenUnits::Off),
+            ("none", crate::config::ThinLtoCodegenUnits::Off),
+            ("0", crate::config::ThinLtoCodegenUnits::Off),
+            ("64", crate::config::ThinLtoCodegenUnits::Fixed(64)),
+        ] {
+            let inv = parse_invocation(
+                &args(&[
+                    "shardc",
+                    "--thinlto-codegen-units",
+                    raw,
+                    "cargo",
+                    "build",
+                    "--release",
+                ]),
+                false,
+            )
+            .unwrap();
+            match inv {
+                Invocation::Command(cli) => {
+                    assert_eq!(cli.thinlto_codegen_units, Some(expected));
+                    match cli.command {
+                        Command::Cargo { args } => {
+                            assert_eq!(args, vec!["build", "--release"]);
+                        }
+                        other => panic!("expected Command::Cargo, got {other:?}"),
                     }
-                    other => panic!("expected Command::Cargo, got {other:?}"),
                 }
+                other => panic!("expected Invocation::Command, got {other:?}"),
             }
-            other => panic!("expected Invocation::Command, got {other:?}"),
         }
 
-        for bad in ["0", "1", "257"] {
+        for bad in ["1", "257", "bogus"] {
             assert!(
                 parse_invocation(
                     &args(&[
