@@ -21,6 +21,7 @@ const CLUSTER_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
 const CARGO_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
 const PREFLIGHT_STUB_SWEEP_TIMEOUT: Duration = Duration::from_secs(5);
 const BUILD_MISSING_STUBS_QUERY_TIMEOUT: Duration = Duration::from_millis(200);
+const FINISH_BUILD_RPC_TIMEOUT: Duration = Duration::from_secs(20);
 pub const CARGO_SHIM_ACTIVE_ENV: &str = "SHARDC_CARGO_SHIM_ACTIVE";
 pub(crate) const CLIENT_DESIRED_NOFILE_LIMIT: u64 = 65_536;
 pub(crate) const DISABLE_STUB_SWEEP_ENV: &str = "SHARDC_DISABLE_STUB_SWEEP";
@@ -2729,7 +2730,7 @@ pub async fn run_cargo(
                 .unwrap_or(u64::MAX)
                 .max(1);
             let _ = tokio::time::timeout(
-                Duration::from_millis(2500),
+                FINISH_BUILD_RPC_TIMEOUT,
                 dc.finish_build(build_id, exit_code, wall_ms),
             )
             .await;
@@ -2781,7 +2782,7 @@ pub async fn run_cargo(
             .unwrap_or(u64::MAX)
             .max(1);
         dtlto_summary = tokio::time::timeout(
-            Duration::from_millis(2500),
+            FINISH_BUILD_RPC_TIMEOUT,
             dc.finish_build(build_id, exit_code, wall_ms),
         )
         .await
