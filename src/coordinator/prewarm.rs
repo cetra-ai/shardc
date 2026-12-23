@@ -392,7 +392,7 @@ pub fn extract_prewarm_spec_from_request(
         i += 1;
     }
 
-    if crate_name_arg == Some("build_script_build") {
+    if crate_name_arg.is_some_and(|n| n.starts_with("build_script_")) {
         return None;
     }
     if crate_types.is_empty()
@@ -995,7 +995,7 @@ mod tests {
         test_req.normalized_args.push("--test".to_string());
         assert!(extract_prewarm_spec_from_request(&test_req, Some(&vis)).is_none());
 
-        // Rejects build_script_build and build.rs outside src/.
+        // Rejects build_script_*, and build.rs outside src/.
         let mut build_rs_req = ok_req.clone();
         build_rs_req.normalized_args = vec![
             "--crate-name".to_string(),
@@ -1005,6 +1005,16 @@ mod tests {
             "lib".to_string(),
         ];
         assert!(extract_prewarm_spec_from_request(&build_rs_req, Some(&vis)).is_none());
+
+        let mut custom_build_rs_req = ok_req.clone();
+        custom_build_rs_req.normalized_args = vec![
+            "--crate-name".to_string(),
+            "build_script_custom".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
+            "--crate-type".to_string(),
+            "lib".to_string(),
+        ];
+        assert!(extract_prewarm_spec_from_request(&custom_build_rs_req, Some(&vis)).is_none());
 
         let mut non_src_rs = ok_req.clone();
         non_src_rs.normalized_args[4] = "/__shardc__/build.rs".to_string();

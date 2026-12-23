@@ -1710,6 +1710,32 @@ async fn resolve_rustc_sysroot_from_probed_or_local(
     Some(PathBuf::from(trimmed))
 }
 
+#[cfg(any(
+    test,
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+fn is_build_script_crate_name_in_args(args: &[String]) -> bool {
+    let mut last_crate_name: Option<&str> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--crate-name" {
+            if let Some(val) = args.get(i + 1) {
+                last_crate_name = Some(val.as_str());
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--crate-name=") {
+            last_crate_name = Some(val);
+        }
+        i += 1;
+    }
+    last_crate_name.is_some_and(|n| n.starts_with("build_script_"))
+}
+
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[allow(clippy::too_many_arguments)]
 async fn maybe_install_build_script_trampoline(
@@ -1965,6 +1991,7 @@ pub fn derive_primary_binary_delta_candidate(
 ) -> Option<BinaryDeltaCandidate> {
     if omit_output_blobs
         || crate_name.is_empty()
+        || crate_name.starts_with("build_script_")
         || matches!(
             remote_link_kind,
             RemoteLinkKind::None | RemoteLinkKind::ProcMacro
@@ -2595,6 +2622,40 @@ async fn run_wrap_inner(
     .await;
     match res {
         Ok(out) => {
+            let fast_probe = is_fast_probe_with_env(args, cwd, client_env);
+            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                let is_clippy =
+                    crate::toolchain::driver_basename_matches(rustc_path, "clippy-driver");
+                let manifest_dir = client_env
+                    .get("CARGO_MANIFEST_DIR")
+                    .filter(|s| !s.is_empty())
+                    .map(|p| lexical_normalize(&cwd.join(p)));
+                if !is_clippy
+                    && !fast_probe
+                    && out.exit_code == 0
+                    && config.client.cache_build_scripts
+                    && !config.client.no_cache
+                    && !config.client.disable
+                    && is_build_script_crate_name_in_args(args)
+                    && let Some(ref manifest_dir) = manifest_dir
+                {
+                    let dag_store = crate::client::dag::DagStore::new(config.client_dag_dir());
+                    maybe_install_build_script_trampoline(
+                        daemon,
+                        config,
+                        rustc_path,
+                        args,
+                        cwd,
+                        client_env,
+                        inherit_os_env,
+                        &dag_store,
+                        manifest_dir,
+                        None,
+                    )
+                    .await;
+                }
+            }
             finish_trace_and_upload_span(
                 trace.take(),
                 &out,
@@ -2602,7 +2663,7 @@ async fn run_wrap_inner(
                 cwd,
                 client_env,
                 daemon,
-                is_fast_probe_with_env(args, cwd, client_env),
+                fast_probe,
             )
             .await;
             Ok(out)
@@ -2672,6 +2733,24 @@ fn compute_remote_link_routing(
         allow_remote_link_fallback,
         effective_leader_mode,
         early_fallback_reason,
+    }
+}
+
+fn want_remote_link_for_classified(
+    remote: &ClassifiedRemote,
+    thin_target_enabled: bool,
+) -> bool {
+    match remote.remote_link_kind {
+        RemoteLinkKind::ProcMacro => true,
+        RemoteLinkKind::Bin => {
+            thin_target_enabled
+                || remote
+                    .crate_name
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("build_script_"))
+        }
+        RemoteLinkKind::Test | RemoteLinkKind::Cdylib => thin_target_enabled,
+        RemoteLinkKind::None => false,
     }
 }
 
@@ -2951,13 +3030,7 @@ async fn run_wrap_traced(
             shardable_fallback,
             dag_ctx,
         } => {
-            let want_remote_link = match remote.remote_link_kind {
-                RemoteLinkKind::ProcMacro => true,
-                RemoteLinkKind::Bin | RemoteLinkKind::Test | RemoteLinkKind::Cdylib => {
-                    thin_target_enabled
-                }
-                RemoteLinkKind::None => false,
-            };
+            let want_remote_link = want_remote_link_for_classified(&remote, thin_target_enabled);
             let routing = compute_remote_link_routing(
                 cfg!(target_os = "linux"),
                 config.client.thinlto_leader,
@@ -3183,30 +3256,6 @@ async fn run_wrap_traced(
                 trace.as_mut(),
             )
             .await?;
-
-            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-            if !is_clippy
-                && reason == "build script"
-                && out.exit_code == 0
-                && config.client.cache_build_scripts
-                && !config.client.no_cache
-                && !config.client.disable
-                && let Some(manifest_dir) = manifest_dir
-            {
-                maybe_install_build_script_trampoline(
-                    daemon,
-                    config,
-                    rustc_path,
-                    args,
-                    cwd,
-                    client_env,
-                    inherit_os_env,
-                    &dag_store,
-                    manifest_dir,
-                    pre_probed_driver.take(),
-                )
-                .await;
-            }
 
             return Ok(out);
         }
@@ -25650,5 +25699,750 @@ exit 0
             None,
             "expected Auto + --crate-type lib -C prefer-dynamic -C prefer-dynamic=no without embed-bitcode=no to return None"
         );
+    }
+
+    #[test]
+    fn build_script_want_remote_link_enabled_and_excluded_from_binary_delta() {
+        let tmp = TempDir::new().unwrap();
+        let cwd = tmp.path();
+        let profile_root = lexical_normalize(&cwd.join("target").join("release"));
+        let out_dir = profile_root.join("build").join("foo-0123456789abcdef");
+        let deps_dir = profile_root.join("deps");
+        let cc_rlib = deps_dir.join("libcc.rlib");
+
+        // 1. derive_primary_binary_delta_candidate excludes build_script_* across variants.
+        assert!(
+            derive_primary_binary_delta_candidate(
+                &out_dir,
+                "build_script_build",
+                RemoteLinkKind::Bin,
+                "x86_64-unknown-linux-gnu",
+                &[],
+                false,
+            )
+            .is_none()
+        );
+        assert!(
+            derive_primary_binary_delta_candidate(
+                &out_dir,
+                "build_script_custom",
+                RemoteLinkKind::Bin,
+                "x86_64-unknown-linux-gnu",
+                &vec_args(&["-C", "extra-filename=-0123456789abcdef"]),
+                false,
+            )
+            .is_none()
+        );
+
+        // 2. is_build_script_crate_name_in_args handles space-separated, `=`, last-wins, `--`,
+        //    and non-build-script crates.
+        assert!(is_build_script_crate_name_in_args(&vec_args(&[
+            "--crate-name",
+            "build_script_build",
+            "build.rs",
+        ])));
+        assert!(is_build_script_crate_name_in_args(&vec_args(&[
+            "--crate-name=build_script_foo",
+            "build.rs",
+        ])));
+        assert!(is_build_script_crate_name_in_args(&vec_args(&[
+            "--crate-name",
+            "my_bin",
+            "--crate-name=build_script_override",
+            "build.rs",
+        ])));
+        assert!(!is_build_script_crate_name_in_args(&vec_args(&[
+            "--crate-name",
+            "build_script_build",
+            "--crate-name",
+            "my_bin",
+            "src/main.rs",
+        ])));
+        assert!(!is_build_script_crate_name_in_args(&vec_args(&[
+            "--crate-name",
+            "my_bin",
+            "--",
+            "--crate-name",
+            "build_script_build",
+        ])));
+        assert!(!is_build_script_crate_name_in_args(&vec_args(&[
+            "--crate-name",
+            "my_bin",
+            "src/main.rs",
+        ])));
+
+        // 3. want_remote_link_for_classified enables remote linking for extern build_script_*
+        //    even when thin_target_enabled == false, while regular Bin stays gated on thin_target.
+        let build_script_args = vec_args(&[
+            "--crate-name",
+            "build_script_build",
+            "--crate-type",
+            "bin",
+            "--emit=dep-info,link",
+            "--out-dir",
+            &out_dir.to_string_lossy(),
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "--extern",
+            &format!("cc={}", cc_rlib.display()),
+            "build.rs",
+        ]);
+        let Classification::RemoteLinkable {
+            remote: bs_remote, ..
+        } = classify_rustc_args(&build_script_args, cwd, Some(cwd), None, None, &[])
+        else {
+            panic!("expected RemoteLinkable for extern build_script_build");
+        };
+        assert_eq!(bs_remote.remote_link_kind, RemoteLinkKind::Bin);
+        assert!(want_remote_link_for_classified(&bs_remote, false));
+        assert!(want_remote_link_for_classified(&bs_remote, true));
+
+        let regular_bin_args = vec_args(&[
+            "--crate-name",
+            "my_bin",
+            "--crate-type",
+            "bin",
+            "--emit=dep-info,link",
+            "--out-dir",
+            &deps_dir.to_string_lossy(),
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "src/main.rs",
+        ]);
+        let Classification::RemoteLinkable {
+            remote: bin_remote, ..
+        } = classify_rustc_args(&regular_bin_args, cwd, Some(cwd), None, None, &[])
+        else {
+            panic!("expected RemoteLinkable for regular bin");
+        };
+        assert_eq!(bin_remote.remote_link_kind, RemoteLinkKind::Bin);
+        assert!(!want_remote_link_for_classified(&bin_remote, false));
+        assert!(want_remote_link_for_classified(&bin_remote, true));
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn build_script_remote_compiled_installs_trampoline_and_runs_cleanly() {
+        use crate::client::daemon::run_daemon_with_shutdown;
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            BlobChunk, FindMissingBlobsResponse, GetActionResultResponse, InlineBlob,
+            UploadBlobResponse, WorkerSummary,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct RemoteBuildScriptMockExec {
+            recorded_executes: Arc<std::sync::Mutex<Vec<ExecuteRequest>>>,
+            result: ActionResult,
+            inline_blobs: Vec<InlineBlob>,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for RemoteBuildScriptMockExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus {
+                    workers: vec![WorkerSummary {
+                        worker_id: "w-bs-link".to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        active_jobs: 0,
+                        toolchains: Vec::new(),
+                        glibc_version: Some(GlibcVersion {
+                            major: 2,
+                            minor: 17,
+                        }),
+                        speed_score: 1.0,
+                        auto_install_toolchains: false,
+                        last_heartbeat_ms_ago: 0,
+                        rtt_ms: 0.0,
+                        supports_tree_bundles: false,
+                        supports_native_linking: true,
+                        supports_manifest_dir_mount: false,
+                        supports_out_dir_mount: false,
+                        supports_workspace_layout: false,
+                        supports_ws_manifest: false,
+                        supports_real_ws_manifest: false,
+                        supports_self_contained_linking: false,
+                        supports_ws_extra_files: false,
+                        clang: None,
+                        supports_darwin_dsymutil: false,
+                        supports_darwin_llvm_ar: false,
+                        sandbox_mode: String::new(),
+                        dtlto_clang_backends: Vec::new(),
+                        supports_binary_delta: false,
+                    }],
+                    cluster_cores: 4,
+                    total_active_jobs: 0,
+                    cas_blob_count: 0,
+                    cas_total_bytes: 0,
+                    action_cache_entries: 0,
+                    action_cache_hits: 0,
+                    action_cache_misses: 0,
+                    supports_crates_io_fetch: false,
+                    advertised_burst_cores: 0,
+                    supports_auto_install: false,
+                    isolation_mode: String::new(),
+                    cas_max_bytes: None,
+                    latest_client_version: None,
+                    max_inline_input_file_bytes: 0,
+                    max_inline_input_total_bytes: 0,
+                    cas_eviction_seq: 0,
+                    cas_epoch: String::new(),
+                    supports_client_dtlto: false,
+                }))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Ok(tonic::Response::new(GetActionResultResponse {
+                    hit: false,
+                    result: None,
+                    inline_blobs: Vec::new(),
+                    matched_action_key: None,
+                }))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn verify_and_pin_outputs(
+                &self,
+                _request: tonic::Request<crate::proto::VerifyAndPinOutputsRequest>,
+            ) -> Result<tonic::Response<crate::proto::VerifyAndPinOutputsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::ExecuteEvent, tonic::Status>,
+            >;
+
+            async fn execute(
+                &self,
+                request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                self.recorded_executes
+                    .lock()
+                    .unwrap()
+                    .push(request.into_inner());
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                let result = self.result.clone();
+                let inline_blobs = self.inline_blobs.clone();
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(crate::proto::ExecuteEvent {
+                            event: Some(execute_event::Event::Completed(result)),
+                            inline_blobs,
+                            slow_spillover: false,
+                            remote_duration_ms: 5,
+                            is_sharded: false,
+                            was_sharded: false,
+                            executed_speed_score: 0.0,
+                            direct_blob_hints: Vec::new(),
+                            matched_action_key: None,
+                            dtlto_telemetry: None,
+                            binary_delta: None,
+                        }))
+                        .await;
+                });
+                Ok(tonic::Response::new(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+            }
+
+            type ExecuteShardsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::ExecuteShardsEvent, tonic::Status>,
+            >;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+        }
+
+        #[derive(Clone)]
+        struct RemoteBuildScriptMockCas {
+            blobs: Arc<HashMap<String, Vec<u8>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for RemoteBuildScriptMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                let digest = request.into_inner().digest;
+                let Some(bytes) = self.blobs.get(&digest).cloned() else {
+                    return Err(tonic::Status::not_found(format!("missing {digest}")));
+                };
+                let (tx, rx) = tokio::sync::mpsc::channel(8);
+                tokio::spawn(async move {
+                    let total_size = bytes.len() as u64;
+                    let mut offset = 0usize;
+                    while offset < bytes.len() {
+                        let end = (offset + crate::proto::CHUNK_SIZE_BYTES).min(bytes.len());
+                        let slice = &bytes[offset..end];
+                        let zstd_data = crate::cas::compress_chunk(slice).unwrap();
+                        let _ = tx
+                            .send(Ok(BlobChunk {
+                                digest: digest.clone(),
+                                offset: offset as u64,
+                                total_size,
+                                zstd_data,
+                                raw_len: slice.len() as u32,
+                                session_id: String::new(),
+                            }))
+                            .await;
+                        offset = end;
+                    }
+                });
+                Ok(tonic::Response::new(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let reg_name = "index.crates.io-0123456789abcdef";
+        let pkg_name = "remote-bs-pkg";
+        let pkg_dir_name = format!("{pkg_name}-1.0.0");
+        let manifest_dir = tmp
+            .path()
+            .join("registry")
+            .join("src")
+            .join(reg_name)
+            .join(&pkg_dir_name);
+        let cache_dir = tmp.path().join("registry").join("cache").join(reg_name);
+        fs::create_dir_all(&manifest_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(manifest_dir.join(".cargo-ok"), b"{}").unwrap();
+        fs::write(
+            manifest_dir.join("Cargo.toml"),
+            format!("[package]\nname = \"{pkg_name}\"\nversion = \"1.0.0\"\n"),
+        )
+        .unwrap();
+        fs::write(
+            manifest_dir.join("build.rs"),
+            "fn main() { println!(\"cargo:rustc-cfg=from_remote={}\", dep_lib::answer()); }\n",
+        )
+        .unwrap();
+        fs::write(
+            cache_dir.join(format!("{pkg_dir_name}.crate")),
+            b"dummy-crate-archive",
+        )
+        .unwrap();
+
+        let deps_dir = tmp.path().join("target/debug/deps");
+        let compile_out_dir = tmp
+            .path()
+            .join("target/debug/build")
+            .join(format!("{pkg_name}-0123456789abcdef"));
+        let prebuilt_dir = tmp.path().join("prebuilt");
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(&compile_out_dir).unwrap();
+        fs::create_dir_all(&prebuilt_dir).unwrap();
+
+        let dep_rs = tmp.path().join("dep_lib.rs");
+        fs::write(&dep_rs, "pub fn answer() -> i32 { 42 }\n").unwrap();
+        let dep_status = std::process::Command::new("rustc")
+            .args([
+                "--crate-name",
+                "dep_lib",
+                "--crate-type",
+                "rlib",
+                "--edition=2021",
+                "-C",
+                "extra-filename=-1111222233334444",
+                "--out-dir",
+            ])
+            .arg(&deps_dir)
+            .arg(&dep_rs)
+            .status()
+            .unwrap();
+        assert!(dep_status.success());
+        let dep_rlib = deps_dir.join("libdep_lib-1111222233334444.rlib");
+        let dep_digest = DagStore::hash_file(&dep_rlib).unwrap();
+
+        // Build a real ELF binary for the mock coordinator to return as the remote artifact.
+        let bs_status = std::process::Command::new("rustc")
+            .args([
+                "--crate-name",
+                "build_script_build",
+                "--crate-type",
+                "bin",
+                "--edition=2021",
+                "-C",
+                "extra-filename=-0123456789abcdef",
+                "--out-dir",
+            ])
+            .arg(&prebuilt_dir)
+            .arg("-L")
+            .arg(format!("dependency={}", deps_dir.display()))
+            .arg("--extern")
+            .arg(format!("dep_lib={}", dep_rlib.display()))
+            .arg(manifest_dir.join("build.rs"))
+            .status()
+            .unwrap();
+        assert!(bs_status.success());
+        let real_bin_bytes =
+            fs::read(prebuilt_dir.join("build_script_build-0123456789abcdef")).unwrap();
+        let bin_digest = blake3::hash(&real_bin_bytes).to_hex().to_string();
+
+        let dep_info_bytes = format!(
+            "{CANONICAL_PREFIX}/emit/build_script_build-0123456789abcdef: {CANONICAL_PREFIX}/src/build.rs\n"
+        )
+        .into_bytes();
+        let dep_info_digest = blake3::hash(&dep_info_bytes).to_hex().to_string();
+
+        let real_rustc = String::from_utf8(
+            std::process::Command::new("sh")
+                .args(["-c", "command -v rustc"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        assert!(!real_rustc.is_empty());
+
+        let wrapper_bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&wrapper_bin_dir).unwrap();
+        let local_log = tmp.path().join("local_rustc.log");
+        let fake_rustc = wrapper_bin_dir.join("rustc");
+        let wrapper_script = format!(
+            r#"#!/bin/sh
+case "$*" in
+  "-V"|"-vV"|"--print "*)
+    exec "{real_rustc}" "$@"
+    ;;
+esac
+if [ -n "${{FAKE_RUSTC_LOG:-}}" ]; then
+  printf '%s\n' "$@" > "$FAKE_RUSTC_LOG"
+fi
+exec "{real_rustc}" "$@"
+"#
+        );
+        fs::write(&fake_rustc, wrapper_script).unwrap();
+        fs::set_permissions(&fake_rustc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "build_script_build-0123456789abcdef".to_string(),
+                    digest: bin_digest.clone(),
+                    size_bytes: real_bin_bytes.len() as u64,
+                    is_executable: true,
+                },
+                OutputFile {
+                    rel_path: "build_script_build-0123456789abcdef.d".to_string(),
+                    digest: dep_info_digest.clone(),
+                    size_bytes: dep_info_bytes.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            linked_glibc: detect_glibc_version(),
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let inline_blobs = vec![crate::cas::encode_inline_blob(
+            dep_info_digest.clone(),
+            dep_info_bytes.clone(),
+        )];
+        let mut cas_blobs = HashMap::new();
+        cas_blobs.insert(bin_digest.clone(), real_bin_bytes.clone());
+        cas_blobs.insert(dep_info_digest, dep_info_bytes);
+
+        let recorded_executes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock_exec = RemoteBuildScriptMockExec {
+            recorded_executes: Arc::clone(&recorded_executes),
+            result,
+            inline_blobs,
+        };
+        let mock_cas = RemoteBuildScriptMockCas {
+            blobs: Arc::new(cas_blobs),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ExecutionServiceServer::new(mock_exec))
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let sock_path = tmp.path().join("daemon.sock");
+        let mut cfg = Config {
+            data_dir: Some(tmp.path().join("data")),
+            ..Config::default()
+        };
+        cfg.client.coordinator_url = coord_url;
+        cfg.client.speculative_hedge_delay_ms = 0;
+        cfg.client.cache_build_scripts = true;
+        cfg.client.thin_target = Some(false);
+
+        DagStore::new(cfg.client_dag_dir())
+            .record(&dep_digest, &[])
+            .unwrap();
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let daemon_cfg = cfg.clone();
+        let daemon_sock = sock_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&daemon_cfg, daemon_sock, Duration::from_secs(30), shutdown_rx)
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while tokio::net::UnixStream::connect(&sock_path).await.is_err() {
+            assert!(Instant::now() < deadline, "daemon socket never became ready");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let daemon_client = DaemonClient::for_socket(&sock_path);
+
+        let mut env = base_test_env();
+        let orig_path = env.get("PATH").cloned().unwrap_or_default();
+        env.insert(
+            "PATH".to_string(),
+            format!("{}:{orig_path}", wrapper_bin_dir.display()),
+        );
+        env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            manifest_dir.to_string_lossy().into_owned(),
+        );
+        env.insert("CARGO_PKG_NAME".to_string(), pkg_name.to_string());
+        env.insert("CARGO_PKG_VERSION".to_string(), "1.0.0".to_string());
+        env.insert(
+            "FAKE_RUSTC_LOG".to_string(),
+            local_log.to_string_lossy().into_owned(),
+        );
+
+        let args = vec_args(&[
+            "--crate-name",
+            "build_script_build",
+            "--crate-type",
+            "bin",
+            "--edition=2021",
+            "--emit=dep-info,link",
+            "-C",
+            "extra-filename=-0123456789abcdef",
+            "--out-dir",
+            &compile_out_dir.to_string_lossy(),
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "--extern",
+            &format!("dep_lib={}", dep_rlib.display()),
+            "build.rs",
+        ]);
+
+        // 1. Remote miss -> Execute materializes real ELF and hoisted hook installs trampoline.
+        let out_miss = run_wrap_with_daemon(
+            &cfg,
+            Path::new("rustc"),
+            &args,
+            &manifest_dir,
+            &env,
+            Some(&daemon_client),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_miss.exit_code, 0);
+        assert_eq!(recorded_executes.lock().unwrap().len(), 1);
+        assert!(
+            !local_log.exists(),
+            "extern build_script_build should compile remotely, not locally: {}",
+            fs::read_to_string(&local_log).unwrap_or_default()
+        );
+
+        let stub_path = compile_out_dir.join("build_script_build-0123456789abcdef");
+        let real_path = compile_out_dir.join("build_script_build-0123456789abcdef.shardc-real");
+        assert!(real_path.is_file(), "expected .shardc-real after remote execute");
+        let meta1 = crate::stub::read_build_script_stub_file(&stub_path)
+            .unwrap()
+            .expect("expected SHARDC_BUILD_SCRIPT_STUB_V1 after remote execute");
+        assert_eq!(meta1.real_binary_digest, bin_digest);
+        let run1 = std::process::Command::new(&real_path).output().unwrap();
+        assert!(run1.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&run1.stdout),
+            "cargo:rustc-cfg=from_remote=42\n"
+        );
+
+        // 2. Remote execution with relative CARGO_MANIFEST_DIR="." also installs trampoline cleanly.
+        fs::remove_file(&stub_path).unwrap();
+        fs::remove_file(&real_path).unwrap();
+        fs::remove_file(compile_out_dir.join("build_script_build-0123456789abcdef.d")).unwrap();
+        let mut rel_env = env.clone();
+        rel_env.insert("CARGO_MANIFEST_DIR".to_string(), ".".to_string());
+
+        let out_rel = run_wrap_with_daemon(
+            &cfg,
+            Path::new("rustc"),
+            &args,
+            &manifest_dir,
+            &rel_env,
+            Some(&daemon_client),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_rel.exit_code, 0);
+        assert_eq!(
+            recorded_executes.lock().unwrap().len(),
+            2,
+            "second WorkerNativeLibc run executes remotely (no_cache=true)"
+        );
+        assert!(!local_log.exists());
+        assert!(real_path.is_file(), "expected .shardc-real after AC hit");
+        let meta2 = crate::stub::read_build_script_stub_file(&stub_path)
+            .unwrap()
+            .expect("expected SHARDC_BUILD_SCRIPT_STUB_V1 after AC hit");
+        assert_eq!(meta2.real_binary_digest, bin_digest);
+        let run2 = std::process::Command::new(&real_path).output().unwrap();
+        assert!(run2.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&run2.stdout),
+            "cargo:rustc-cfg=from_remote=42\n"
+        );
+
+        let _ = shutdown_tx.send(());
+        let _ = daemon_task.await;
+        server_task.abort();
     }
 }
