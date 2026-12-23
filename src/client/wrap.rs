@@ -612,7 +612,11 @@ pub(crate) fn rewrite_thinlto_scope_args(
     if config.thinlto_scope == ThinLtoScope::Full || manifest_dir.is_none() {
         return None;
     }
-    let is_workspace = detect_is_workspace_crate(manifest_dir, client_env);
+    if config.thinlto_scope == ThinLtoScope::FullLibs
+        && !crate::action_key::args_have_linker_plugin_lto(args)
+    {
+        return None;
+    }
 
     let mut double_dash_idx: Option<usize> = None;
     let mut crate_name: Option<&str> = None;
@@ -715,9 +719,13 @@ pub(crate) fn rewrite_thinlto_scope_args(
         ThinLtoScope::FullLibs => {
             is_bin_only && crate::action_key::args_have_linker_plugin_lto(args)
         }
-        ThinLtoScope::Workspace => !is_workspace && is_rlib_only && !is_allowlisted,
+        ThinLtoScope::Workspace => {
+            is_rlib_only && !is_allowlisted && !detect_is_workspace_crate(manifest_dir, client_env)
+        }
         ThinLtoScope::WorkspaceLibs => {
-            (!is_workspace && is_rlib_only && !is_allowlisted)
+            (is_rlib_only
+                && !is_allowlisted
+                && !detect_is_workspace_crate(manifest_dir, client_env))
                 || (is_bin_only && crate::action_key::args_have_linker_plugin_lto(args))
         }
         ThinLtoScope::Allowlist => {
@@ -4412,6 +4420,33 @@ async fn run_wrap_traced(
         &toolchain.llvm_version,
         daemon_caps.as_ref(),
     );
+    if stripped_linker_plugin_lto && thinlto_mode == crate::proto::ThinLtoMode::Default as i32 {
+        if let Some(t) = trace.as_mut() {
+            t.set_fallback("stripped_linker_plugin_lto_requires_dtlto_leader");
+        }
+        return run_shardable_or_local_fallback(
+            shardable_fallback,
+            fallback_dag_ctx,
+            daemon,
+            config,
+            rustc_path,
+            args,
+            cwd,
+            client_env,
+            inherit_os_env,
+            stream_stdio,
+            &dag_store,
+            manifest_dir,
+            out_dir_env,
+            None,
+            false,
+            None,
+            Some("stripped_linker_plugin_lto_requires_dtlto_leader"),
+            host_build_recipe.as_ref(),
+            trace.as_mut(),
+        )
+        .await;
+    }
     let candidate_emit_remap = compute_linux_unpacked_emit_remap(
         classified.is_metadata_only,
         &target_triple,
@@ -6005,6 +6040,7 @@ async fn run_wrap_traced(
                             x if x == crate::proto::ThinLtoMode::TransparentDtlto as i32
                                 || x == crate::proto::ThinLtoMode::ScopedRlibDtlto as i32
                         ) && !transparent_dtlto_retry_done
+                            && !stripped_linker_plugin_lto
                             && pipelined_emitted.is_none()
                             && reason
                                 .as_deref()

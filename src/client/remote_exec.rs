@@ -2632,6 +2632,15 @@ pub(crate) async fn try_remote_execute(
                 &req.llvm_version,
                 Some(&caps),
             );
+            if manifest_env_ctx.stripped_linker_plugin_lto
+                && req.thinlto_mode == crate::proto::ThinLtoMode::Default as i32
+            {
+                return Ok(RemoteExecuteOutcome::Fallback {
+                    disable_shardable_fallback: preserve_manifest_env_paths
+                        || preserve_out_dir_env_path,
+                    reason: Some("stripped_linker_plugin_lto_requires_dtlto_leader".to_string()),
+                });
+            }
         }
     }
 
@@ -3151,6 +3160,7 @@ pub(crate) async fn try_remote_execute(
                             x if x == crate::proto::ThinLtoMode::TransparentDtlto as i32
                                 || x == crate::proto::ThinLtoMode::ScopedRlibDtlto as i32
                         ) && !transparent_dtlto_retry_done
+                            && !manifest_env_ctx.stripped_linker_plugin_lto
                             && reason.to_ascii_lowercase().contains("no eligible")
                         {
                             tracing::debug!(

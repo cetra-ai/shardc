@@ -627,6 +627,21 @@ impl MultiTenantTestCoordinator {
         }
     }
 
+    async fn wait_for_worker_deregistered(&self, worker_id: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let st = self.state.list_workers_admin();
+            if !st.workers.iter().any(|w| w.worker_id == worker_id) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for worker {worker_id} deregistration; last admin list: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
     async fn wait_for_dtlto_transient_empty(&self) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while self.state.dtlto_transient.live_bytes() != 0 {
@@ -1986,6 +2001,7 @@ async fn m2_s3_dtlto_packs_transient_inputs_bypasses_coordinator_disk_and_cleans
     // Restart w-leader with a fresh data_dir/prelink cache so Batch 2 exercises Coordinator + S3
     // Cloud ThinLTO Object Cache rather than hitting w-leader's local thinlto_prelink_v6 cache.
     w_leader.shutdown().await;
+    coord.wait_for_worker_deregistered("w-leader").await;
     let w_leader = RealWorkerHandle::spawn(&worker_proxy.proxy_url, "w-leader", leader_secret, 1);
     coord.wait_for_worker_registered("w-leader").await;
     clean_app_bin_target(&ws.path().join("target"));

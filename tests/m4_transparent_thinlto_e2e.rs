@@ -2292,6 +2292,12 @@ async fn m4_default_full_libs_and_auto_cgu_uses_scoped_rlib_dtlto_and_prelink_hi
         "Test 4 cold default FullLibs + Auto CGU release build",
     );
 
+    let cold_recs = parse_trace_jsonl(&cold_trace_path);
+    let lib_rec = find_crate_trace(&cold_recs, "lib_dep");
+    assert_eq!(lib_rec.outcome, "remote_miss", "lib_dep trace: {lib_rec:?}");
+    let bin_rec = find_crate_trace(&cold_recs, "bin_app");
+    assert_eq!(bin_rec.outcome, "remote_miss", "bin_app trace: {bin_rec:?}");
+
     let app_bin = ws.path().join("target/shardc/release/bin_app");
     assert_is_elf64_executable_0755(&app_bin);
     assert_eq!(run_binary_stdout(&app_bin).await, "m4-default-cold:40");
@@ -2392,6 +2398,10 @@ async fn m4_default_full_libs_and_auto_cgu_uses_scoped_rlib_dtlto_and_prelink_hi
         &pr_out,
         "Test 4 warm 1-line PR edit default FullLibs build",
     );
+
+    let pr_recs = parse_trace_jsonl(&pr_trace_path);
+    let pr_bin_rec = find_crate_trace(&pr_recs, "bin_app");
+    assert_eq!(pr_bin_rec.outcome, "remote_miss", "{pr_bin_rec:?}");
 
     let rlib_mtime_after = fs::read_dir(&deps_dir)
         .unwrap()
