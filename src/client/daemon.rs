@@ -111,6 +111,9 @@ const MAX_CLIENT_C_OBJECT_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CONCURRENT_BG_C_PUTS: usize = 2;
 const MAX_QUEUED_BG_C_PUTS: usize = 128;
 const BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_BG_BS_PUT_CONCURRENCY: usize = 4;
+const BG_BS_PUT_FINISH_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+const BG_BS_PUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const BUILD_TELEMETRY_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const BUILD_TELEMETRY_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const IMPLICIT_BUILD_IDLE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -353,6 +356,27 @@ impl Drop for BgCPutInFlightGuard {
         let prev = self.state.bg_c_puts_in_flight.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
             self.state.bg_c_puts_notify.notify_waiters();
+        }
+    }
+}
+
+struct BgBsPutInFlightGuard {
+    state: Arc<DaemonState>,
+    _queue_permit: OwnedSemaphorePermit,
+}
+
+impl Drop for BgBsPutInFlightGuard {
+    fn drop(&mut self) {
+        // Update `last_activity` BEFORE decrementing `bg_bs_puts_in_flight` so `idle_tick`
+        // never observes `bg_bs_puts_in_flight == 0` with a stale `last_activity`.
+        *self
+            .state
+            .last_activity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Instant::now();
+        let prev = self.state.bg_bs_puts_in_flight.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.state.bg_bs_puts_notify.notify_waiters();
         }
     }
 }
@@ -954,6 +978,8 @@ pub enum DaemonRequest {
         out_dir_tree_digest: String,
         out_dir_tree_size_bytes: u64,
         source_path: PathBuf,
+        #[serde(default)]
+        async_mode: bool,
     },
     RecordBuildScriptEvent {
         #[serde(default)]
@@ -4278,6 +4304,9 @@ struct DaemonState {
     bg_c_put_queue_sem: Arc<Semaphore>,
     bg_c_puts_in_flight: AtomicUsize,
     bg_c_puts_notify: Notify,
+    bg_bs_put_queue_sem: Arc<Semaphore>,
+    bg_bs_puts_in_flight: AtomicUsize,
+    bg_bs_puts_notify: Notify,
     tree_cache: Arc<TreeBundleCache>,
     batch_cas_unsupported: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     session_leases: Arc<Mutex<HashMap<String, CoordinatorSessionLease>>>,
@@ -4360,6 +4389,21 @@ impl DaemonState {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 if self.bg_c_puts_in_flight.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+
+    async fn drain_bg_bs_puts(&self, timeout: Duration) {
+        let _ = tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.bg_bs_puts_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.bg_bs_puts_in_flight.load(Ordering::Acquire) == 0 {
                     return;
                 }
                 notified.await;
@@ -6895,6 +6939,9 @@ pub async fn run_daemon_with_shutdown(
         bg_c_put_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_BG_C_PUTS)),
         bg_c_puts_in_flight: AtomicUsize::new(0),
         bg_c_puts_notify: Notify::new(),
+        bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
+        bg_bs_puts_in_flight: AtomicUsize::new(0),
+        bg_bs_puts_notify: Notify::new(),
         tree_cache: Arc::new(TreeBundleCache::new(
             TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
             TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -7009,6 +7056,7 @@ pub async fn run_daemon_with_shutdown(
                         });
                     }
                     if state.bg_c_puts_in_flight.load(Ordering::Acquire) == 0
+                        && state.bg_bs_puts_in_flight.load(Ordering::Acquire) == 0
                         && state.bg_telemetry_in_flight.load(Ordering::Acquire) == 0
                     {
                         let elapsed = state
@@ -7044,6 +7092,7 @@ pub async fn run_daemon_with_shutdown(
                     .elapsed();
                 if (state.active_conns.load(Ordering::SeqCst) > 0
                     || state.bg_c_puts_in_flight.load(Ordering::Acquire) > 0
+                    || state.bg_bs_puts_in_flight.load(Ordering::Acquire) > 0
                     || state.has_active_registered_builds()
                     || last_elapsed < Duration::from_secs(60))
                     && lease_renew_in_flight
@@ -7067,9 +7116,10 @@ pub async fn run_daemon_with_shutdown(
         }
     }
 
-    state
-        .drain_background_c_puts(BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT)
-        .await;
+    tokio::join!(
+        state.drain_background_c_puts(BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT),
+        state.drain_bg_bs_puts(BG_BS_PUT_SHUTDOWN_DRAIN_TIMEOUT),
+    );
 
     flush_all_pending_telemetry_and_drain(&state, BUILD_TELEMETRY_SHUTDOWN_DRAIN_TIMEOUT).await;
 
@@ -8776,6 +8826,9 @@ async fn handle_connection_with_guard(
                 });
                 upload_build_report(&state, &coordinator_url, req).await;
             }
+            state
+                .drain_bg_bs_puts(BG_BS_PUT_FINISH_DRAIN_TIMEOUT)
+                .await;
             let resp = match dtlto_summary {
                 Some(s) => DaemonResponse::BuildFinished {
                     dtlto_summary: Some(s),
@@ -9197,6 +9250,7 @@ async fn handle_connection_with_guard(
             out_dir_tree_digest,
             out_dir_tree_size_bytes,
             source_path,
+            async_mode,
         } => {
             let resp = handle_publish_build_script(
                 &state,
@@ -9210,6 +9264,7 @@ async fn handle_connection_with_guard(
                 out_dir_tree_digest,
                 out_dir_tree_size_bytes,
                 source_path,
+                async_mode,
             )
             .await;
             write_json_frame(&mut write_half, &resp).await?;
@@ -9516,9 +9571,10 @@ async fn handle_connection_with_guard(
         }
 
         DaemonRequest::Shutdown => {
-            state
-                .drain_background_c_puts(BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT)
-                .await;
+            tokio::join!(
+                state.drain_background_c_puts(BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT),
+                state.drain_bg_bs_puts(BG_BS_PUT_SHUTDOWN_DRAIN_TIMEOUT),
+            );
             flush_all_pending_telemetry_and_drain(
                 &state,
                 BUILD_TELEMETRY_SHUTDOWN_DRAIN_TIMEOUT,
@@ -11386,8 +11442,52 @@ async fn publish_build_script_remote(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_publish_build_script(
+async fn write_connected_build_script_local_ac(
     state: &DaemonState,
+    local_ac: Arc<LocalActionCache>,
+    coordinator_url: String,
+    cache_epoch: String,
+    concrete_key: String,
+    result_proto: Vec<u8>,
+    manifest_key: String,
+    variant_zstd: Vec<u8>,
+) -> bool {
+    let tenant_scope = state.transport.tenant_scope();
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        if !local_ac.put_build_script_result_if_epoch_matches(
+            &coordinator_url,
+            &tenant_scope,
+            &cache_epoch,
+            &concrete_key,
+            &result_proto,
+        )? {
+            return Ok(false);
+        }
+        local_ac.merge_build_script_manifest_variant_if_epoch_matches(
+            &coordinator_url,
+            &tenant_scope,
+            &cache_epoch,
+            &manifest_key,
+            variant_zstd,
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(stored)) => stored,
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "connected local build script write-through failed");
+            false
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "connected local build script write-through task failed");
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_publish_build_script(
+    state: &Arc<DaemonState>,
     coordinator_url: String,
     local_ac_enabled: bool,
     cache_epoch: String,
@@ -11398,6 +11498,7 @@ async fn handle_publish_build_script(
     out_dir_tree_digest: String,
     out_dir_tree_size_bytes: u64,
     source_path: PathBuf,
+    async_mode: bool,
 ) -> DaemonResponse {
     if let Err(err) = CasStore::validate_digest(&manifest_key) {
         return DaemonResponse::Error {
@@ -11566,6 +11667,72 @@ async fn handle_publish_build_script(
     };
 
     // Step 2: remote publish (strict order: UploadBlob/inline -> PutBuildScriptResult -> PutBuildScriptManifest).
+    if async_mode && !coordinator_url.is_empty() && pin_guard.is_some() {
+        let key = state.channel_cache_key(&coordinator_url);
+        let bs_cache_unsupported = {
+            let channels = state.channels.lock().await;
+            channels.get(&key).is_some_and(|(channel_gen, _)| {
+                state.is_build_script_cache_unsupported(&coordinator_url, *channel_gen)
+            })
+        };
+        if bs_cache_unsupported {
+            drop(pin_guard);
+            return DaemonResponse::BuildScriptPublished {
+                local_stored: false,
+                remote_stored: false,
+            };
+        }
+        if let Ok(queue_permit) = state.bg_bs_put_queue_sem.clone().try_acquire_owned() {
+            let will_write_local =
+                state.local_ac.is_some() && local_ac_enabled && !cache_epoch.is_empty();
+            state.bg_bs_puts_in_flight.fetch_add(1, Ordering::AcqRel);
+            let bg_guard = BgBsPutInFlightGuard {
+                state: Arc::clone(state),
+                _queue_permit: queue_permit,
+            };
+            let state_bg = Arc::clone(state);
+            tokio::spawn(async move {
+                // Bind `_bg_guard` before `pin_guard` so `pin_guard` drops first even on panic.
+                let _bg_guard = bg_guard;
+                let pin_guard = pin_guard;
+                let remote_stored = publish_build_script_remote(
+                    &state_bg,
+                    &coordinator_url,
+                    &manifest_key,
+                    &variant_zstd,
+                    &concrete_key,
+                    decoded_result,
+                    &out_dir_tree_digest,
+                    out_dir_tree_size_bytes,
+                    &upload_path,
+                )
+                .await;
+                if remote_stored
+                    && local_ac_enabled
+                    && !cache_epoch.is_empty()
+                    && let Some(local_ac) = state_bg.local_ac.clone()
+                {
+                    let _ = write_connected_build_script_local_ac(
+                        &state_bg,
+                        local_ac,
+                        coordinator_url,
+                        cache_epoch,
+                        concrete_key,
+                        result_proto,
+                        manifest_key,
+                        variant_zstd,
+                    )
+                    .await;
+                }
+                drop(pin_guard);
+            });
+            return DaemonResponse::BuildScriptPublished {
+                local_stored: will_write_local,
+                remote_stored: true,
+            };
+        }
+    }
+
     let remote_stored = if coordinator_url.is_empty() {
         false
     } else {
@@ -11615,35 +11782,17 @@ async fn handle_publish_build_script(
                 }
             }
         } else if local_ac_enabled && !cache_epoch.is_empty() && remote_stored {
-            let tenant_scope = state.transport.tenant_scope();
-            let res = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-                if !local_ac.put_build_script_result_if_epoch_matches(
-                    &coordinator_url,
-                    &tenant_scope,
-                    &cache_epoch,
-                    &concrete_key,
-                    &result_proto,
-                )? {
-                    return Ok(false);
-                }
-                local_ac.merge_build_script_manifest_variant_if_epoch_matches(
-                    &coordinator_url,
-                    &tenant_scope,
-                    &cache_epoch,
-                    &manifest_key,
-                    variant_zstd,
-                )
-            })
+            local_stored = write_connected_build_script_local_ac(
+                state,
+                local_ac,
+                coordinator_url,
+                cache_epoch,
+                concrete_key,
+                result_proto,
+                manifest_key,
+                variant_zstd,
+            )
             .await;
-            match res {
-                Ok(Ok(stored)) => local_stored = stored,
-                Ok(Err(err)) => {
-                    tracing::debug!(error = %err, "connected local build script write-through failed");
-                }
-                Err(err) => {
-                    tracing::debug!(error = %err, "connected local build script write-through task failed");
-                }
-            }
         }
     }
 
@@ -19874,6 +20023,35 @@ impl DaemonClient {
         out_dir_tree_size_bytes: u64,
         source_path: &Path,
     ) -> anyhow::Result<(bool, bool)> {
+        self.publish_build_script_with_mode(
+            coordinator_url,
+            cache_epoch,
+            manifest_key,
+            variant_zstd,
+            concrete_key,
+            result_proto,
+            out_dir_tree_digest,
+            out_dir_tree_size_bytes,
+            source_path,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_build_script_with_mode(
+        &self,
+        coordinator_url: &str,
+        cache_epoch: &str,
+        manifest_key: &str,
+        variant_zstd: Vec<u8>,
+        concrete_key: &str,
+        result_proto: Vec<u8>,
+        out_dir_tree_digest: &str,
+        out_dir_tree_size_bytes: u64,
+        source_path: &Path,
+        async_mode: bool,
+    ) -> anyhow::Result<(bool, bool)> {
         match self
             .send_local_bs_request(&DaemonRequest::PublishBuildScript {
                 coordinator_url: coordinator_url.to_string(),
@@ -19886,6 +20064,7 @@ impl DaemonClient {
                 out_dir_tree_digest: out_dir_tree_digest.to_string(),
                 out_dir_tree_size_bytes,
                 source_path: source_path.to_path_buf(),
+                async_mode,
             })
             .await?
         {
@@ -21992,6 +22171,9 @@ esac
             bg_c_put_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_BG_C_PUTS)),
             bg_c_puts_in_flight: AtomicUsize::new(0),
             bg_c_puts_notify: Notify::new(),
+            bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
+            bg_bs_puts_in_flight: AtomicUsize::new(0),
+            bg_bs_puts_notify: Notify::new(),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -22136,6 +22318,9 @@ esac
             bg_c_put_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_BG_C_PUTS)),
             bg_c_puts_in_flight: AtomicUsize::new(0),
             bg_c_puts_notify: Notify::new(),
+            bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
+            bg_bs_puts_in_flight: AtomicUsize::new(0),
+            bg_bs_puts_notify: Notify::new(),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -22354,6 +22539,9 @@ esac
             bg_c_put_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_BG_C_PUTS)),
             bg_c_puts_in_flight: AtomicUsize::new(0),
             bg_c_puts_notify: Notify::new(),
+            bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
+            bg_bs_puts_in_flight: AtomicUsize::new(0),
+            bg_bs_puts_notify: Notify::new(),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -23527,6 +23715,9 @@ esac
             bg_c_put_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_BG_C_PUTS)),
             bg_c_puts_in_flight: AtomicUsize::new(0),
             bg_c_puts_notify: Notify::new(),
+            bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
+            bg_bs_puts_in_flight: AtomicUsize::new(0),
+            bg_bs_puts_notify: Notify::new(),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -47841,6 +48032,9 @@ esac
             bg_c_put_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_BG_C_PUTS)),
             bg_c_puts_in_flight: AtomicUsize::new(0),
             bg_c_puts_notify: Notify::new(),
+            bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
+            bg_bs_puts_in_flight: AtomicUsize::new(0),
+            bg_bs_puts_notify: Notify::new(),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -48154,6 +48348,9 @@ esac
                 bg_c_put_queue_sem: Arc::new(Semaphore::new(4)),
                 bg_c_puts_in_flight: AtomicUsize::new(0),
                 bg_c_puts_notify: Notify::new(),
+                bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
+                bg_bs_puts_in_flight: AtomicUsize::new(0),
+                bg_bs_puts_notify: Notify::new(),
                 tree_cache: Arc::clone(&base_state.tree_cache),
                 batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 session_leases: Arc::new(Mutex::new(HashMap::new())),
@@ -48569,6 +48766,9 @@ esac
                 bg_c_put_queue_sem: Arc::new(Semaphore::new(4)),
                 bg_c_puts_in_flight: AtomicUsize::new(0),
                 bg_c_puts_notify: Notify::new(),
+                bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
+                bg_bs_puts_in_flight: AtomicUsize::new(0),
+                bg_bs_puts_notify: Notify::new(),
                 tree_cache: Arc::clone(&base_state.tree_cache),
                 batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 session_leases: Arc::new(Mutex::new(HashMap::new())),
@@ -49191,6 +49391,9 @@ esac
                 bg_c_put_queue_sem: Arc::new(Semaphore::new(4)),
                 bg_c_puts_in_flight: AtomicUsize::new(0),
                 bg_c_puts_notify: Notify::new(),
+                bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
+                bg_bs_puts_in_flight: AtomicUsize::new(0),
+                bg_bs_puts_notify: Notify::new(),
                 tree_cache: Arc::clone(&base_state.tree_cache),
                 batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 session_leases: Arc::new(Mutex::new(HashMap::new())),
@@ -49480,6 +49683,617 @@ esac
 
         task_a.abort();
         task_b.abort();
+        coord_task.abort();
+    }
+
+    #[derive(Clone)]
+    struct GatedMockBuildScriptCoord {
+        gate_rx: watch::Receiver<bool>,
+        put_result_started: Arc<Notify>,
+        put_result_calls: Arc<AtomicUsize>,
+        put_manifest_calls: Arc<AtomicUsize>,
+    }
+
+    impl GatedMockBuildScriptCoord {
+        fn new() -> (Self, watch::Sender<bool>) {
+            let (gate_tx, gate_rx) = watch::channel(false);
+            (
+                Self {
+                    gate_rx,
+                    put_result_started: Arc::new(Notify::new()),
+                    put_result_calls: Arc::new(AtomicUsize::new(0)),
+                    put_manifest_calls: Arc::new(AtomicUsize::new(0)),
+                },
+                gate_tx,
+            )
+        }
+    }
+
+    #[tonic::async_trait]
+    impl crate::proto::build_script_cache_service_server::BuildScriptCacheService
+        for GatedMockBuildScriptCoord
+    {
+        async fn get_build_script_manifest(
+            &self,
+            _request: tonic::Request<GetBuildScriptManifestRequest>,
+        ) -> Result<tonic::Response<crate::proto::GetBuildScriptManifestResponse>, tonic::Status>
+        {
+            Ok(tonic::Response::new(
+                crate::proto::GetBuildScriptManifestResponse {
+                    cache_epoch: "ep-1".to_string(),
+                    tier1_variants_zstd: Vec::new(),
+                    tier2_variants_zstd: Vec::new(),
+                    inline_fast_path_concrete_key: None,
+                    inline_fast_path_result: None,
+                    inline_tree_blob: None,
+                },
+            ))
+        }
+
+        async fn put_build_script_manifest(
+            &self,
+            _request: tonic::Request<PutBuildScriptManifestRequest>,
+        ) -> Result<tonic::Response<crate::proto::PutBuildScriptManifestResponse>, tonic::Status>
+        {
+            self.put_manifest_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(tonic::Response::new(
+                crate::proto::PutBuildScriptManifestResponse { stored: true },
+            ))
+        }
+
+        async fn get_build_script_result(
+            &self,
+            _request: tonic::Request<GetBuildScriptResultRequest>,
+        ) -> Result<tonic::Response<crate::proto::GetBuildScriptResultResponse>, tonic::Status>
+        {
+            Ok(tonic::Response::new(
+                crate::proto::GetBuildScriptResultResponse {
+                    hit: false,
+                    result: None,
+                    inline_tree_blob: None,
+                },
+            ))
+        }
+
+        async fn put_build_script_result(
+            &self,
+            _request: tonic::Request<PutBuildScriptResultRequest>,
+        ) -> Result<tonic::Response<crate::proto::PutBuildScriptResultResponse>, tonic::Status>
+        {
+            self.put_result_calls.fetch_add(1, Ordering::AcqRel);
+            self.put_result_started.notify_waiters();
+            let mut rx = self.gate_rx.clone();
+            let _ = rx.wait_for(|open| *open).await;
+            Ok(tonic::Response::new(
+                crate::proto::PutBuildScriptResultResponse { stored: true },
+            ))
+        }
+    }
+
+    async fn spawn_gated_bs_test_env(
+        dir: &Path,
+    ) -> (
+        String,
+        GatedMockBuildScriptCoord,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+        Arc<DaemonState>,
+        Arc<CasStore>,
+        Arc<LocalActionCache>,
+        DaemonClient,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use crate::proto::build_script_cache_service_server::BuildScriptCacheServiceServer;
+        use crate::proto::cas_service_server::CasServiceServer;
+        use tokio::net::{TcpListener, UnixListener};
+        use tonic::transport::server::TcpIncoming;
+
+        let (coord, gate_tx) = GatedMockBuildScriptCoord::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let coord_svc = coord.clone();
+        let coord_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(BuildScriptCacheServiceServer::new(coord_svc))
+                .add_service(CasServiceServer::new(MockCoordCas))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let cas_dir = dir.join("cas");
+        let cas =
+            CasStore::open(cas_dir.clone(), CasKeyMode::DigestAndExec, 64 * 1024 * 1024).unwrap();
+        let local_ac =
+            Arc::new(LocalActionCache::open(&dir.join("local_ac.db"), 128, 16 * 1024 * 1024).unwrap());
+        let base_state = make_daemon_state_for_test(dir);
+        let sock_path = dir.join("daemon.sock");
+        let state = Arc::new(DaemonState {
+            jobserver: LocalSlotBroker::new(dir.join("js"), 2).unwrap(),
+            hash_cache: Arc::clone(&base_state.hash_cache),
+            probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
+            transport: CoordinatorClientTransport::default(),
+            channels: Mutex::new(HashMap::new()),
+            cas_channels: Mutex::new(HashMap::new()),
+            cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
+            direct_cas_pool: DirectCasPool::disabled(),
+            control_channels: Mutex::new(HashMap::new()),
+            next_channel_gen: AtomicU64::new(1),
+            active_conns: AtomicUsize::new(0),
+            last_activity: std::sync::Mutex::new(Instant::now()),
+            rpc_shutdown_tx: watch::channel(false).0,
+            local_speed_score: 4.0,
+            pending_local_claims: Arc::new(AtomicUsize::new(0)),
+            handoff_claims: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
+            speculative_notify: Arc::new(Notify::new()),
+            known_remote_digests: std::sync::Mutex::new(HashMap::new()),
+            cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
+            cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
+            crate_times: CrateTimeStore::open(dir.join("crate_times.json")),
+            binary_base_cache: BinaryBaseStatCache::open(dir.join("binary_base_stat_v1.json")),
+            output_stat_cache: OutputStatCache::open(dir.join(OUTPUT_STAT_CACHE_FILE_NAME)),
+            learned_env: LearnedEnvStore::open(dir.join("learned_env.json")),
+            in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            upload_scheduler: UploadScheduler::new(4, 4, 2),
+            bg_c_put_queue_sem: Arc::new(Semaphore::new(4)),
+            bg_c_puts_in_flight: AtomicUsize::new(0),
+            bg_c_puts_notify: Notify::new(),
+            bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
+            bg_bs_puts_in_flight: AtomicUsize::new(0),
+            bg_bs_puts_notify: Notify::new(),
+            tree_cache: Arc::clone(&base_state.tree_cache),
+            batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_leases: Arc::new(Mutex::new(HashMap::new())),
+            session_lease_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_lease_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_session_seq: AtomicU64::new(1),
+            base_sysroots: Mutex::new(HashMap::new()),
+            base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
+            elf_stub_cache: Arc::clone(&base_state.elf_stub_cache),
+            augmented_sysroot_cache: Arc::clone(&base_state.augmented_sysroot_cache),
+            in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
+            staging_dir: dir.join("staging"),
+            swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
+            prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
+            c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+            execute_c_unsupported: std::sync::Mutex::new(HashMap::new()),
+            build_script_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+            build_script_stats: std::sync::Mutex::new(BuildScriptCacheStats::default()),
+            build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
+            build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
+            bg_telemetry_in_flight: AtomicUsize::new(0),
+            bg_telemetry_notify: Notify::new(),
+            coordinator_rtt_ms: std::sync::Mutex::new(HashMap::new()),
+            sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
+            wan_rtt_threshold_ms: 10,
+            wan_zstd_level: 5,
+            shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
+            last_trial_notice_at: std::sync::Mutex::new(None),
+            runtime_meta: DaemonRuntimeMeta::for_test(),
+            local_ac: Some(Arc::clone(&local_ac)),
+            registered_builds: std::sync::Mutex::new(HashMap::new()),
+            local_ac_verify: std::sync::Mutex::new(HashMap::new()),
+            local_ac_verify_notify: std::sync::Mutex::new(HashMap::new()),
+            verify_and_pin_unsupported: std::sync::Mutex::new(HashMap::new()),
+            local_cas: Some(Arc::clone(&cas)),
+            client_cas_key: "test-gated-bs".to_string(),
+            client_cas_dir: Some(cas_dir),
+            overlays_dir: dir.join("overlays"),
+            in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+        });
+
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let srv = Arc::clone(&state);
+        let daemon_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = uds_listener.accept().await else {
+                    break;
+                };
+                let s = Arc::clone(&srv);
+                tokio::spawn(async move {
+                    let _ = handle_connection_with_guard(s, stream, None).await;
+                });
+            }
+        });
+        let client = DaemonClient::for_socket(&sock_path);
+        (
+            coord_url,
+            coord,
+            gate_tx,
+            coord_task,
+            state,
+            cas,
+            local_ac,
+            client,
+            daemon_task,
+        )
+    }
+
+    fn make_synthetic_bs_publish_payload(
+        dir: &Path,
+        label: &str,
+    ) -> (String, String, Vec<u8>, Vec<u8>, String, u64, PathBuf) {
+        use crate::client::build_script_cache::encode_manifest_variant_zstd;
+        use crate::proto::{BuildScriptManifestVariant, BuildScriptTier};
+
+        let mk = blake3::hash(format!("{label}-mk").as_bytes())
+            .to_hex()
+            .to_string();
+        let ck = blake3::hash(format!("{label}-ck").as_bytes())
+            .to_hex()
+            .to_string();
+        let mut raw = b"MRTB0001\x00\x00\x00\x00".to_vec();
+        raw.extend_from_slice(label.as_bytes());
+        let zstd_bytes = zstd::encode_all(raw.as_slice(), 1).unwrap();
+        let digest = blake3::hash(&zstd_bytes).to_hex().to_string();
+        let size = zstd_bytes.len() as u64;
+        let file_path = dir.join(format!("{label}.zst"));
+        std::fs::write(&file_path, &zstd_bytes).unwrap();
+        let proto_bytes = BuildScriptResult {
+            exit_code: 0,
+            canonical_stdout: format!("cargo::rustc-cfg={label}\n").into_bytes(),
+            canonical_stderr: Vec::new(),
+            out_dir_tree_digest: digest.clone(),
+            out_dir_tree_size_bytes: size,
+            out_dir_uncompressed_bytes: raw.len() as u64,
+            empty_dirs: Vec::new(),
+            rewrite_rel_paths: Vec::new(),
+            tier: BuildScriptTier::Tier1Portable as i32,
+        }
+        .encode_to_vec();
+        let variant_zstd = encode_manifest_variant_zstd(&BuildScriptManifestVariant {
+            tier: BuildScriptTier::Tier1Portable as i32,
+            watched_env_vars: Vec::new(),
+            observed_external_deps: Vec::new(),
+            concrete_key: ck.clone(),
+        })
+        .unwrap();
+        (mk, ck, variant_zstd, proto_bytes, digest, size, file_path)
+    }
+
+    #[tokio::test]
+    async fn publish_build_script_async_returns_immediately_and_drains_on_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let (coord_url, coord, gate_tx, coord_task, state, cas, local_ac, client, daemon_task) =
+            spawn_gated_bs_test_env(dir.path()).await;
+        let tenant_scope = state.transport.tenant_scope();
+
+        // 1. Empty cache_epoch -> local_stored == false, remote_stored == true immediately.
+        let (mk1, ck1, var1, proto1, d1, s1, p1) =
+            make_synthetic_bs_publish_payload(dir.path(), "async-empty-epoch");
+        let started_wait = coord.put_result_started.notified();
+        let (local_stored_1, remote_stored_1) = client
+            .publish_build_script_with_mode(&coord_url, "", &mk1, var1, &ck1, proto1, &d1, s1, &p1, true)
+            .await
+            .unwrap();
+        assert!(!local_stored_1);
+        assert!(remote_stored_1);
+        assert_eq!(state.bg_bs_puts_in_flight.load(Ordering::Acquire), 1);
+
+        tokio::time::timeout(Duration::from_secs(2), started_wait)
+            .await
+            .expect("background upload should reach coordinator put_build_script_result");
+        // Local CAS pin must remain held while upload is in flight.
+        assert_eq!(cas.evict_to_bytes(0), 0);
+
+        // FinishBuild must block on drain_bg_bs_puts until the gated upload completes.
+        let mut finish_fut =
+            Box::pin(client.finish_build("bld-async-1".to_string(), 0, 10));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut finish_fut)
+                .await
+                .is_err(),
+            "FinishBuild should wait for in-flight background build-script publish"
+        );
+        assert_eq!(state.bg_bs_puts_in_flight.load(Ordering::Acquire), 1);
+
+        gate_tx.send(true).unwrap();
+        finish_fut.await.unwrap();
+        assert_eq!(state.bg_bs_puts_in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(coord.put_manifest_calls.load(Ordering::Acquire), 1);
+        assert!(
+            local_ac
+                .get_build_script_result(&coord_url, &tenant_scope, &ck1)
+                .unwrap()
+                .is_none()
+        );
+        // Pin is released once the background publish finishes.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if cas.evict_to_bytes(0) == 1 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 2. Non-empty cache_epoch -> local_stored == true immediately; SQLite write-through
+        // completes after remote upload finishes and is visible after drain_bg_bs_puts.
+        local_ac
+            .set_scope_meta(&coord_url, &tenant_scope, "ep-1", 1024 * 1024)
+            .unwrap();
+        gate_tx.send(false).unwrap();
+        let (mk2, ck2, var2, proto2, d2, s2, p2) =
+            make_synthetic_bs_publish_payload(dir.path(), "async-with-epoch");
+        let started_wait2 = coord.put_result_started.notified();
+        let (local_stored_2, remote_stored_2) = client
+            .publish_build_script_with_mode(
+                &coord_url,
+                "ep-1",
+                &mk2,
+                var2.clone(),
+                &ck2,
+                proto2,
+                &d2,
+                s2,
+                &p2,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(local_stored_2);
+        assert!(remote_stored_2);
+        assert_eq!(state.bg_bs_puts_in_flight.load(Ordering::Acquire), 1);
+        tokio::time::timeout(Duration::from_secs(2), started_wait2)
+            .await
+            .unwrap();
+        assert!(
+            local_ac
+                .get_build_script_result(&coord_url, &tenant_scope, &ck2)
+                .unwrap()
+                .is_none(),
+            "connected local_ac write-through must wait until remote publish succeeds"
+        );
+
+        gate_tx.send(true).unwrap();
+        state.drain_bg_bs_puts(Duration::from_secs(5)).await;
+        assert_eq!(state.bg_bs_puts_in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(coord.put_manifest_calls.load(Ordering::Acquire), 2);
+        assert!(
+            local_ac
+                .get_build_script_result(&coord_url, &tenant_scope, &ck2)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            local_ac
+                .get_build_script_manifest(&coord_url, &tenant_scope, &mk2)
+                .unwrap(),
+            vec![var2]
+        );
+
+        daemon_task.abort();
+        coord_task.abort();
+    }
+
+    #[tokio::test]
+    async fn publish_build_script_async_respects_unsupported_and_backpressure_fallback() {
+        // (a) When is_build_script_cache_unsupported is cached, async_mode = true returns (false, false)
+        // immediately without spawning.
+        let dir = tempfile::tempdir().unwrap();
+        let (coord_url, coord, gate_tx, coord_task, state, _cas, local_ac, client, daemon_task) =
+            spawn_gated_bs_test_env(dir.path()).await;
+        let tenant_scope = state.transport.tenant_scope();
+        local_ac
+            .set_scope_meta(&coord_url, &tenant_scope, "ep-1", 1024 * 1024)
+            .unwrap();
+
+        let (channel_gen, _) = state.get_or_connect_channel(&coord_url).await.unwrap();
+        state.mark_build_script_cache_unsupported(&coord_url, channel_gen);
+
+        let (mk_u, ck_u, var_u, proto_u, d_u, s_u, p_u) =
+            make_synthetic_bs_publish_payload(dir.path(), "unsupported");
+        let (u_local, u_remote) = client
+            .publish_build_script_with_mode(
+                &coord_url,
+                "ep-1",
+                &mk_u,
+                var_u,
+                &ck_u,
+                proto_u,
+                &d_u,
+                s_u,
+                &p_u,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(!u_local);
+        assert!(!u_remote);
+        assert_eq!(state.bg_bs_puts_in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(coord.put_result_calls.load(Ordering::Acquire), 0);
+
+        daemon_task.abort();
+        coord_task.abort();
+
+        // (b) When all MAX_BG_BS_PUT_CONCURRENCY permits are saturated, the 5th async_mode = true call
+        // falls back cleanly to synchronous upload.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (
+            coord_url2,
+            coord2,
+            gate_tx2,
+            coord_task2,
+            state2,
+            _cas2,
+            local_ac2,
+            client2,
+            daemon_task2,
+        ) = spawn_gated_bs_test_env(dir2.path()).await;
+        let tenant_scope2 = state2.transport.tenant_scope();
+        local_ac2
+            .set_scope_meta(&coord_url2, &tenant_scope2, "ep-1", 1024 * 1024)
+            .unwrap();
+
+        for i in 0..MAX_BG_BS_PUT_CONCURRENCY {
+            let (mk, ck, var, proto, d, s, p) =
+                make_synthetic_bs_publish_payload(dir2.path(), &format!("sat-{i}"));
+            let (loc, rem) = client2
+                .publish_build_script_with_mode(
+                    &coord_url2,
+                    "ep-1",
+                    &mk,
+                    var,
+                    &ck,
+                    proto,
+                    &d,
+                    s,
+                    &p,
+                    true,
+                )
+                .await
+                .unwrap();
+            assert!(loc && rem);
+        }
+        assert_eq!(
+            state2.bg_bs_puts_in_flight.load(Ordering::Acquire),
+            MAX_BG_BS_PUT_CONCURRENCY
+        );
+        assert_eq!(state2.bg_bs_put_queue_sem.available_permits(), 0);
+
+        // 5th call must fall back to synchronous upload and block until the gate opens.
+        let (mk5, ck5, var5, proto5, d5, s5, p5) =
+            make_synthetic_bs_publish_payload(dir2.path(), "sat-5th-sync");
+        let mut fifth_fut = Box::pin(client2.publish_build_script_with_mode(
+            &coord_url2,
+            "ep-1",
+            &mk5,
+            var5,
+            &ck5,
+            proto5,
+            &d5,
+            s5,
+            &p5,
+            true,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut fifth_fut)
+                .await
+                .is_err(),
+            "5th call should fall back to synchronous upload while permits are saturated"
+        );
+        assert_eq!(
+            state2.bg_bs_puts_in_flight.load(Ordering::Acquire),
+            MAX_BG_BS_PUT_CONCURRENCY
+        );
+
+        gate_tx2.send(true).unwrap();
+        let (loc5, rem5) = fifth_fut.await.unwrap();
+        assert!(loc5 && rem5);
+
+        state2.drain_bg_bs_puts(Duration::from_secs(5)).await;
+        assert_eq!(state2.bg_bs_puts_in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(
+            coord2.put_result_calls.load(Ordering::Acquire),
+            MAX_BG_BS_PUT_CONCURRENCY + 1
+        );
+        assert_eq!(
+            coord2.put_manifest_calls.load(Ordering::Acquire),
+            MAX_BG_BS_PUT_CONCURRENCY + 1
+        );
+
+        drop(gate_tx);
+        daemon_task2.abort();
+        coord_task2.abort();
+    }
+
+    #[tokio::test]
+    async fn publish_build_script_sync_default_preserves_existing_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let (coord_url, coord, gate_tx, coord_task, state, _cas, local_ac, client, daemon_task) =
+            spawn_gated_bs_test_env(dir.path()).await;
+        let tenant_scope = state.transport.tenant_scope();
+        local_ac
+            .set_scope_meta(&coord_url, &tenant_scope, "ep-1", 1024 * 1024)
+            .unwrap();
+
+        // (a) Default publish_build_script(...) (async_mode = false) blocks on the gated coordinator.
+        let (mk, ck, var, proto, d, s, p) =
+            make_synthetic_bs_publish_payload(dir.path(), "sync-default");
+        let mut sync_fut = Box::pin(client.publish_build_script(
+            &coord_url,
+            "ep-1",
+            &mk,
+            var.clone(),
+            &ck,
+            proto,
+            &d,
+            s,
+            &p,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut sync_fut)
+                .await
+                .is_err(),
+            "publish_build_script (async_mode = false) must remain synchronous"
+        );
+        assert_eq!(state.bg_bs_puts_in_flight.load(Ordering::Acquire), 0);
+
+        gate_tx.send(true).unwrap();
+        let (loc, rem) = sync_fut.await.unwrap();
+        assert!(loc && rem);
+        assert_eq!(coord.put_result_calls.load(Ordering::Acquire), 1);
+        assert_eq!(coord.put_manifest_calls.load(Ordering::Acquire), 1);
+        assert!(
+            local_ac
+                .get_build_script_result(&coord_url, &tenant_scope, &ck)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            local_ac
+                .get_build_script_manifest(&coord_url, &tenant_scope, &mk)
+                .unwrap(),
+            vec![var]
+        );
+
+        // (b) Offline (coordinator_url == "") remains synchronous even if async_mode = true.
+        let (mk_off, ck_off, var_off, proto_off, d_off, s_off, p_off) =
+            make_synthetic_bs_publish_payload(dir.path(), "offline");
+        let (off_loc, off_rem) = client
+            .publish_build_script_with_mode(
+                "",
+                "",
+                &mk_off,
+                var_off.clone(),
+                &ck_off,
+                proto_off,
+                &d_off,
+                s_off,
+                &p_off,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(off_loc);
+        assert!(!off_rem);
+        assert_eq!(state.bg_bs_puts_in_flight.load(Ordering::Acquire), 0);
+        assert!(
+            local_ac
+                .get_build_script_result(
+                    LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                    LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                    &ck_off,
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            local_ac
+                .get_build_script_manifest(
+                    LOCAL_ONLY_BUILD_SCRIPT_COORDINATOR,
+                    LOCAL_ONLY_BUILD_SCRIPT_TENANT,
+                    &mk_off,
+                )
+                .unwrap(),
+            vec![var_off]
+        );
+
+        daemon_task.abort();
         coord_task.abort();
     }
 

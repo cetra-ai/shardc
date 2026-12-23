@@ -38,6 +38,7 @@ pub const MAX_BUILD_SCRIPT_RESULT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_BUILD_SCRIPT_VARIANT_COMPRESSED_BYTES: usize = 512 * 1024;
 pub const MAX_BUILD_SCRIPT_VARIANT_UNCOMPRESSED_BYTES: usize = 2 * 1024 * 1024;
 pub const MIN_MRTB0001_BYTES: u64 = 12;
+const BUILD_SCRIPT_TREE_ZSTD_LEVEL: i32 = 1;
 
 const BUILD_SCRIPT_COMPILE_DIGEST_DOMAIN: &str = "shardc-build-script-compile-v1";
 const TIER1_MANIFEST_KEY_DOMAIN: &str = "shardc-build-script-t1-manifest-v1";
@@ -3651,7 +3652,7 @@ pub fn capture_build_script_result(
         return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_too_large"));
     }
 
-    let zstd_bytes = zstd::encode_all(&uncompressed[..], crate::cas::ZSTD_LEVEL_DEFAULT)?;
+    let zstd_bytes = zstd::encode_all(&uncompressed[..], BUILD_SCRIPT_TREE_ZSTD_LEVEL)?;
     let zstd_len = zstd_bytes.len() as u64;
     if zstd_len == 0 || zstd_len > MAX_BUILD_SCRIPT_OUT_DIR_BYTES {
         return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_too_large"));
@@ -4999,6 +5000,7 @@ pub struct DaemonBuildScriptBackend<'a> {
     dc: &'a crate::client::daemon::DaemonClient,
     coordinator_url: String,
     staging_dir: PathBuf,
+    async_publish: bool,
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -5012,7 +5014,13 @@ impl<'a> DaemonBuildScriptBackend<'a> {
             dc,
             coordinator_url,
             staging_dir,
+            async_publish: false,
         }
+    }
+
+    pub fn with_async_publish(mut self, enabled: bool) -> Self {
+        self.async_publish = enabled;
+        self
     }
 }
 
@@ -5132,7 +5140,7 @@ impl BuildScriptCacheBackend for DaemonBuildScriptBackend<'_> {
         .context("build-script publish staging task panicked")??;
 
         self.dc
-            .publish_build_script(
+            .publish_build_script_with_mode(
                 &self.coordinator_url,
                 cache_epoch,
                 manifest_key,
@@ -5142,6 +5150,7 @@ impl BuildScriptCacheBackend for DaemonBuildScriptBackend<'_> {
                 &out_dir_tree_digest,
                 out_dir_tree_size_bytes,
                 tmp.path(),
+                self.async_publish,
             )
             .await
     }
@@ -5518,6 +5527,10 @@ where
             &dc,
             config.client.coordinator_url.clone(),
             config.client_staging_dir(),
+        )
+        .with_async_publish(
+            config.client.async_c_cache_puts
+                && env.get("SHARDC_BUILD_ID").is_some_and(|v| !v.is_empty()),
         );
 
         rt.block_on(async {
