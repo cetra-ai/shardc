@@ -1471,6 +1471,44 @@ async fn try_lookup_c_object_in(
     Ok(Some((result, inline_object)))
 }
 
+async fn try_lookup_remote_c_ac_or_no_worker(
+    state: &CoordinatorState,
+    ns: &str,
+    access: &DispatchAccess,
+    req: &ExecuteCRequest,
+    max_pin_bytes: Option<u64>,
+) -> Result<Option<ExecuteCResponse>, Status> {
+    let distinct_clangs =
+        state.distinct_online_clang_infos(access, &req.target_triple, &req.language);
+    if distinct_clangs.is_empty() {
+        return Ok(Some(ExecuteCResponse {
+            fallback_reason: "no_matching_clang_worker".to_string(),
+            ..Default::default()
+        }));
+    }
+
+    if !req.no_cache && state.config.max_cached_c_object_bytes > 0 {
+        for clang_info in &distinct_clangs {
+            let key = compute_remote_c_action_key(req, clang_info);
+            if let Some((result, inline_object)) =
+                try_lookup_c_object_in(state, ns, ns, &req.session_id, max_pin_bytes, &key).await?
+            {
+                state.usage.record_c_ac_hit(ns);
+                return Ok(Some(ExecuteCResponse {
+                    cache_hit: true,
+                    result: Some(result),
+                    inline_object,
+                    fallback_reason: String::new(),
+                    worker_clang_version: clang_info.clang_version.clone(),
+                    duration_ms: 0,
+                }));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn lookup_action_cache_entry_inner(
     state: &CoordinatorState,
@@ -4618,6 +4656,15 @@ impl ExecutionService for ExecutionServiceImpl {
         let max_pin_bytes = principal_max_pin_bytes(&principal);
         let access = self.state.dispatch_access_for_principal(&principal);
 
+        let checked_ac_before_cas = req.inline_preprocessed.is_none();
+        if checked_ac_before_cas
+            && let Some(resp) =
+                try_lookup_remote_c_ac_or_no_worker(&self.state, ns, &access, &req, max_pin_bytes)
+                    .await?
+        {
+            return Ok(Response::new(resp));
+        }
+
         let _input_pin = if let Some(ref inline_ref) = req.inline_preprocessed {
             if inline_ref.digest != req.preprocessed_digest {
                 return Err(Status::invalid_argument(
@@ -4735,40 +4782,12 @@ impl ExecutionService for ExecutionServiceImpl {
             );
         }
 
-        let distinct_clangs =
-            self.state
-                .distinct_online_clang_infos(&access, &req.target_triple, &req.language);
-        if distinct_clangs.is_empty() {
-            return Ok(Response::new(ExecuteCResponse {
-                fallback_reason: "no_matching_clang_worker".to_string(),
-                ..Default::default()
-            }));
-        }
-
-        if !req.no_cache && self.state.config.max_cached_c_object_bytes > 0 {
-            for clang_info in &distinct_clangs {
-                let key = compute_remote_c_action_key(&req, clang_info);
-                if let Some((result, inline_object)) = try_lookup_c_object_in(
-                    &self.state,
-                    ns,
-                    ns,
-                    &req.session_id,
-                    max_pin_bytes,
-                    &key,
-                )
-                .await?
-                {
-                    self.state.usage.record_c_ac_hit(ns);
-                    return Ok(Response::new(ExecuteCResponse {
-                        cache_hit: true,
-                        result: Some(result),
-                        inline_object,
-                        fallback_reason: String::new(),
-                        worker_clang_version: clang_info.clang_version.clone(),
-                        duration_ms: 0,
-                    }));
-                }
-            }
+        if !checked_ac_before_cas
+            && let Some(resp) =
+                try_lookup_remote_c_ac_or_no_worker(&self.state, ns, &access, &req, max_pin_bytes)
+                    .await?
+        {
+            return Ok(Response::new(resp));
         }
 
         let mut pending_c_ac_miss = !req.no_cache && self.state.config.max_cached_c_object_bytes > 0;
@@ -27632,6 +27651,254 @@ mod tests {
         assert!(!globex_with_inline.cache_hit);
         assert_eq!(globex_with_inline.fallback_reason, "");
         assert_eq!(jobs_executed.load(Ordering::Relaxed), 2);
+
+        drop(w_tx);
+        let _ = worker_loop.await;
+    }
+
+    #[tokio::test]
+    async fn execute_c_non_inline_hits_ac_without_preprocessed_blob_in_cas_and_preserves_tenant_isolation()
+     {
+        use crate::proto::ClangToolchainInfo;
+        use crate::proto::execution_service_client::ExecutionServiceClient;
+        use crate::proto::worker_service_client::WorkerServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(true);
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let worker_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "w".to_string(),
+            })
+            .unwrap();
+        let acme_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "acme".to_string(),
+            })
+            .unwrap();
+        let globex_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("globex".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "globex".to_string(),
+            })
+            .unwrap();
+
+        let mk_exec = |tok: &crate::transport::AuthTokenSecret| {
+            ExecutionServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                BearerAuthInterceptor::from_optional_token(Some(tok)).unwrap(),
+            ))
+        };
+        let mut acme_exec = mk_exec(&acme_tok.plaintext_token);
+        let mut globex_exec = mk_exec(&globex_tok.plaintext_token);
+
+        let worker_clang = ClangToolchainInfo {
+            clang_version: "19.1.7".to_string(),
+            version_banner: "Ubuntu clang version 19.1.7".to_string(),
+            supported_targets: vec!["aarch64-apple-darwin".to_string()],
+            supported_languages: vec!["c".to_string()],
+            target_capabilities: Vec::new(),
+        };
+
+        let mut worker_client = WorkerServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            BearerAuthInterceptor::from_optional_token(Some(&worker_tok.plaintext_token)).unwrap(),
+        ));
+        let (w_tx, w_rx) = mpsc::channel(16);
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(
+                crate::proto::WorkerRegister {
+                    worker_id: "w-clang-pre-cas".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: Vec::new(),
+                    glibc_version: None,
+                    auto_install_toolchains: false,
+                    speed_score: 5.0,
+                    rtt_ms: 1.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: false,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                    supports_manifest_dir_mount: false,
+                    supports_out_dir_mount: false,
+                    supports_ws_manifest: false,
+                    supports_real_ws_manifest: false,
+                    supports_self_contained_linking: false,
+                    supports_ws_extra_files: false,
+                    supports_workspace_layout: false,
+                    clang: Some(worker_clang),
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
+                    max_job_memory_bytes: 0,
+                    dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
+                    supports_dtlto_split_debuginfo: false,
+                },
+            )),
+        })
+        .await
+        .unwrap();
+        let mut w_stream = worker_client
+            .worker_session(ReceiverStream::new(w_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            w_stream.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+
+        let valid_obj_bytes = b"\xcf\xfa\xed\xfe-cached-obj-bytes".to_vec();
+        let valid_obj_digest = blake3::hash(&valid_obj_bytes).to_hex().to_string();
+        let valid_obj_len = valid_obj_bytes.len() as u64;
+        let w_tx_valid = w_tx.clone();
+        let valid_digest_c = valid_obj_digest.clone();
+        let valid_bytes_c = valid_obj_bytes.clone();
+        let jobs_executed = Arc::new(AtomicU64::new(0));
+        let jobs_executed_w = Arc::clone(&jobs_executed);
+        let worker_loop = tokio::spawn(async move {
+            while let Ok(Some(msg)) = w_stream.message().await {
+                if let Some(coordinator_to_worker::Msg::AssignCJob(a)) = msg.msg {
+                    jobs_executed_w.fetch_add(1, Ordering::Relaxed);
+                    w_tx_valid
+                        .send(WorkerToCoordinator {
+                            msg: Some(worker_to_coordinator::Msg::CJobCompleted(
+                                crate::proto::CJobCompleted {
+                                    job_id: a.job_id,
+                                    result: Some(CObjectResult {
+                                        exit_code: 0,
+                                        stdout: Vec::new(),
+                                        stderr: Vec::new(),
+                                        object_file: Some(OutputFile {
+                                            rel_path: "foo.o".to_string(),
+                                            digest: valid_digest_c.clone(),
+                                            size_bytes: valid_obj_len,
+                                            is_executable: false,
+                                        }),
+                                    }),
+                                    duration_ms: 9,
+                                    inline_object: Some(InlineBlob {
+                                        digest: valid_digest_c.clone(),
+                                        data: valid_bytes_c.clone(),
+                                        is_zstd: false,
+                                        raw_len: valid_obj_len,
+                                    }),
+                                    embeds_canonical_path: false,
+                                },
+                            )),
+                        })
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let pp_bytes = b"# 1 \"foo.c\"\nint foo(void) { return 7; }\n".to_vec();
+        let pp_digest = blake3::hash(&pp_bytes).to_hex().to_string();
+        let base_req = ExecuteCRequest {
+            protocol_version: PROTOCOL_VERSION,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            deployment_target: "14.0".to_string(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: pp_digest.clone(),
+            preprocessed_size_bytes: pp_bytes.len() as u64,
+            inline_preprocessed: Some(InlineBlob {
+                digest: pp_digest.clone(),
+                data: pp_bytes.clone(),
+                is_zstd: false,
+                raw_len: pp_bytes.len() as u64,
+            }),
+            output_rel_path: "foo.o".to_string(),
+            no_cache: false,
+            session_id: "sess-1".to_string(),
+            local_idle_slots: 0,
+            prefer_remote_queue: true,
+            msvc_compat_version: String::new(),
+        };
+
+        // Populate acme's c_action_cache via inline_preprocessed.
+        let acme_seed = acme_exec
+            .execute_c(base_req.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!acme_seed.cache_hit);
+        assert_eq!(acme_seed.fallback_reason, "");
+        assert_eq!(jobs_executed.load(Ordering::Relaxed), 1);
+
+        // Physically unlink the preprocessed blob from CAS so non-inline calls can only
+        // succeed if AC is checked before CAS.
+        assert!(coord.state.cas.delete_if_unpinned_if(&pp_digest, || true));
+        assert!(
+            !coord
+                .state
+                .cas
+                .touch_if_present(&CasBlobKey::new(&pp_digest, false))
+        );
+
+        let non_inline_req = ExecuteCRequest {
+            inline_preprocessed: None,
+            ..base_req.clone()
+        };
+
+        // acme hits AC without the preprocessed blob in CAS.
+        let acme_hit = acme_exec
+            .execute_c(non_inline_req.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(acme_hit.cache_hit);
+        assert_eq!(acme_hit.fallback_reason, "");
+        assert_eq!(acme_hit.inline_object.unwrap().data, valid_obj_bytes);
+        assert_eq!(jobs_executed.load(Ordering::Relaxed), 1);
+
+        // globex cannot hit acme's AC and falls through to missing_preprocessed_blob.
+        let globex_miss = globex_exec
+            .execute_c(non_inline_req.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!globex_miss.cache_hit);
+        assert_eq!(globex_miss.fallback_reason, "missing_preprocessed_blob");
+
+        // acme with no_cache: true skips pre-CAS AC lookup and sees missing_preprocessed_blob.
+        let acme_no_cache = acme_exec
+            .execute_c(ExecuteCRequest {
+                no_cache: true,
+                ..non_inline_req
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!acme_no_cache.cache_hit);
+        assert_eq!(acme_no_cache.fallback_reason, "missing_preprocessed_blob");
+        assert_eq!(jobs_executed.load(Ordering::Relaxed), 1);
 
         drop(w_tx);
         let _ = worker_loop.await;

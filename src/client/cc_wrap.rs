@@ -1865,6 +1865,293 @@ async fn maybe_record_c_telemetry_span(
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn try_local_c_object_cache_hit(
+    config: &Config,
+    dc: &DaemonClient,
+    local_cache_key: &str,
+    staging_dir: &Path,
+    abs_obj_path: &Path,
+    cwd: &Path,
+    env: &HashMap<String, String>,
+    input_path: &Path,
+    target_for_span: &str,
+    start_unix_ms: u64,
+    start_instant: std::time::Instant,
+) -> Option<i32> {
+    match dc
+        .get_c_object_outcome(&config.client.coordinator_url, local_cache_key, staging_dir)
+        .await
+    {
+        Ok(CObjectGetOutcome::Hit(hit)) => {
+            let move_res = move_staged_object_to_dest(&hit.staged_path, abs_obj_path);
+            drop(hit.uds_claim_guard);
+            match move_res {
+                Ok(()) => {
+                    maybe_record_c_telemetry_span(
+                        config,
+                        dc,
+                        cwd,
+                        env,
+                        input_path,
+                        target_for_span,
+                        start_unix_ms,
+                        start_instant,
+                        CrateOutcomeProto::CrateOutcomeRemoteHit,
+                        "remote_c_obj",
+                        None,
+                        hit.exit_code,
+                        &hit.stderr,
+                    )
+                    .await;
+                    let _ = write_stdio(&hit.stdout, &hit.stderr);
+                    Some(hit.exit_code)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        dest = %abs_obj_path.display(),
+                        "failed to move staged C object into place; compiling locally"
+                    );
+                    None
+                }
+            }
+        }
+        Ok(CObjectGetOutcome::Miss { user_notice }) => {
+            if let Some(notice) = user_notice {
+                eprintln!("shardc: {notice}");
+            }
+            None
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "get_c_object failed open; compiling locally");
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_cc_with_daemon_client(
+    config: &Config,
+    dc: &DaemonClient,
+    real_compiler: &Path,
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<String, String>,
+    inv: &CcInvocation,
+    identity: &CompilerIdentity,
+    roots: &[(String, Cow<'static, str>)],
+    normalized_pp: &[u8],
+    cache_key: Option<&str>,
+    allow_remote_c: bool,
+    abs_obj_path: &Path,
+    staging_dir: &Path,
+    rel_path: &str,
+    start_unix_ms: u64,
+    start_instant: std::time::Instant,
+) -> anyhow::Result<i32> {
+    let mut remote_target: Option<String> = None;
+    let c_fallback_reason: Option<String> = if !allow_remote_c {
+        Some("remote_c_disabled".to_string())
+    } else if let Some(remote_req) = build_remote_c_request(
+        args,
+        inv,
+        identity,
+        roots,
+        env,
+        normalized_pp,
+        rel_path,
+        config.client.no_cache,
+    ) {
+        remote_target = Some(remote_req.target_triple.clone());
+        if dc
+            .has_clang_worker(
+                &config.client.coordinator_url,
+                &remote_req.target_triple,
+                &remote_req.language,
+            )
+            .await
+            .unwrap_or(false)
+        {
+            match dc
+                .execute_c_remote(
+                    &config.client.coordinator_url,
+                    &remote_req,
+                    normalized_pp,
+                    staging_dir,
+                )
+                .await
+            {
+                Ok(ExecuteCRemoteOutcome::Completed { hit, cache_hit }) => {
+                    let move_res = move_staged_object_to_dest(&hit.staged_path, abs_obj_path);
+                    drop(hit.uds_claim_guard);
+                    match move_res {
+                        Ok(()) => {
+                            let outcome = if cache_hit {
+                                CrateOutcomeProto::CrateOutcomeRemoteHit
+                            } else {
+                                CrateOutcomeProto::CrateOutcomeRemoteMiss
+                            };
+                            maybe_record_c_telemetry_span(
+                                config,
+                                dc,
+                                cwd,
+                                env,
+                                &inv.input_path,
+                                &remote_req.target_triple,
+                                start_unix_ms,
+                                start_instant,
+                                outcome,
+                                "remote_c_obj",
+                                None,
+                                hit.exit_code,
+                                &hit.stderr,
+                            )
+                            .await;
+                            let _ = write_stdio(&hit.stdout, &hit.stderr);
+                            return Ok(hit.exit_code);
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                error = %err,
+                                dest = %abs_obj_path.display(),
+                                "failed to move remote clang object into place; falling back locally"
+                            );
+                            Some("remote_c_stage_error".to_string())
+                        }
+                    }
+                }
+                Ok(ExecuteCRemoteOutcome::Fallback(reason)) => {
+                    tracing::debug!(reason, "remote clang compile fell back to local compiler");
+                    Some(format!("remote_c_fallback:{reason}"))
+                }
+                Ok(ExecuteCRemoteOutcome::FallbackWithNotice {
+                    reason,
+                    user_notice,
+                }) => {
+                    eprintln!("shardc: {user_notice}");
+                    tracing::debug!(reason, "remote clang compile fell back to local compiler");
+                    Some(format!("remote_c_fallback:{reason}"))
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "remote clang compile failed; falling back to local compiler");
+                    Some("remote_c_rpc_error".to_string())
+                }
+            }
+        } else {
+            Some("no_clang_worker".to_string())
+        }
+    } else {
+        Some("remote_c_ineligible".to_string())
+    };
+
+    if let Some(local_cache_key) = cache_key {
+        let local_target_for_span = inv
+            .explicit_target
+            .as_deref()
+            .unwrap_or(&identity.target_triple);
+        if let Some(code) = try_local_c_object_cache_hit(
+            config,
+            dc,
+            local_cache_key,
+            staging_dir,
+            abs_obj_path,
+            cwd,
+            env,
+            &inv.input_path,
+            local_target_for_span,
+            start_unix_ms,
+            start_instant,
+        )
+        .await
+        {
+            return Ok(code);
+        }
+    }
+
+    let local_args = build_local_compile_args(
+        args,
+        inv.debuginfo_enabled,
+        identity.supports_macro_prefix_map,
+        roots,
+    );
+    let out = run_local_compile_captured(real_compiler, &local_args, cwd).await?;
+    let _ = write_stdio(&out.stdout, &out.stderr);
+    let code = exit_code_from_status(out.status);
+
+    let target_for_span = remote_target
+        .as_deref()
+        .or(inv.explicit_target.as_deref())
+        .unwrap_or(&identity.target_triple);
+    if code == 0 {
+        maybe_record_c_telemetry_span(
+            config,
+            dc,
+            cwd,
+            env,
+            &inv.input_path,
+            target_for_span,
+            start_unix_ms,
+            start_instant,
+            CrateOutcomeProto::CrateOutcomeLocalFallback,
+            "local_fallback",
+            c_fallback_reason.as_deref(),
+            code,
+            &out.stderr,
+        )
+        .await;
+    } else {
+        maybe_record_c_telemetry_span(
+            config,
+            dc,
+            cwd,
+            env,
+            &inv.input_path,
+            target_for_span,
+            start_unix_ms,
+            start_instant,
+            CrateOutcomeProto::CrateOutcomeCompileError,
+            "",
+            None,
+            code,
+            &out.stderr,
+        )
+        .await;
+    }
+
+    if code == 0
+        && let Some(local_cache_key) = cache_key
+        && std::fs::symlink_metadata(abs_obj_path).is_ok_and(|m| m.is_file())
+        && out.stdout.len() <= MAX_C_OBJECT_STDIO_BYTES
+        && out.stderr.len() <= MAX_C_OBJECT_STDIO_BYTES
+    {
+        match dc
+            .put_c_object_with_mode_outcome(
+                &config.client.coordinator_url,
+                local_cache_key,
+                0,
+                out.stdout,
+                out.stderr,
+                abs_obj_path,
+                rel_path,
+                config.client.async_c_cache_puts,
+            )
+            .await
+        {
+            Ok(put_out) => {
+                if let Some(notice) = put_out.user_notice {
+                    eprintln!("shardc: {notice}");
+                }
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "put_c_object failed open");
+            }
+        }
+    }
+
+    Ok(code)
+}
+
 /// Entry point for `shardc-cc` and `shardc-cxx` compiler wrapper shims.
 pub async fn run_cc_wrapper(
     config: &Config,
@@ -2080,235 +2367,26 @@ pub async fn run_cc_wrapper_with_mode(
         }
     };
 
-    if let Some(ref local_cache_key) = cache_key {
-        match dc
-            .get_c_object_outcome(&config.client.coordinator_url, local_cache_key, staging_dir)
-            .await
-        {
-            Ok(CObjectGetOutcome::Hit(hit)) => {
-                let move_res = move_staged_object_to_dest(&hit.staged_path, &abs_obj_path);
-                drop(hit.uds_claim_guard);
-                match move_res {
-                    Ok(()) => {
-                        let target_for_span = inv
-                            .explicit_target
-                            .as_deref()
-                            .unwrap_or(&identity.target_triple);
-                        maybe_record_c_telemetry_span(
-                            config,
-                            &dc,
-                            cwd,
-                            &env,
-                            &inv.input_path,
-                            target_for_span,
-                            start_unix_ms,
-                            start_instant,
-                            CrateOutcomeProto::CrateOutcomeRemoteHit,
-                            "remote_c_obj",
-                            None,
-                            hit.exit_code,
-                            &hit.stderr,
-                        )
-                        .await;
-                        let _ = write_stdio(&hit.stdout, &hit.stderr);
-                        return Ok(hit.exit_code);
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            dest = %abs_obj_path.display(),
-                            "failed to move staged C object into place; compiling locally"
-                        );
-                    }
-                }
-            }
-            Ok(CObjectGetOutcome::Miss { user_notice }) => {
-                if let Some(notice) = user_notice {
-                    eprintln!("shardc: {notice}");
-                }
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "get_c_object failed open; compiling locally");
-            }
-        }
-    }
-
-    let mut remote_target: Option<String> = None;
-    let c_fallback_reason: Option<String> = if !allow_remote_c {
-        Some("remote_c_disabled".to_string())
-    } else if let Some(remote_req) = build_remote_c_request(
+    execute_cc_with_daemon_client(
+        config,
+        &dc,
+        &real_compiler,
         args,
+        cwd,
+        &env,
         &inv,
         &identity,
         &roots,
-        &env,
         &normalized_pp,
+        cache_key.as_deref(),
+        allow_remote_c,
+        &abs_obj_path,
+        staging_dir,
         rel_path,
-        config.client.no_cache,
-    ) {
-        remote_target = Some(remote_req.target_triple.clone());
-        if dc
-            .has_clang_worker(
-                &config.client.coordinator_url,
-                &remote_req.target_triple,
-                &remote_req.language,
-            )
-            .await
-            .unwrap_or(false)
-        {
-            match dc
-                .execute_c_remote(
-                    &config.client.coordinator_url,
-                    &remote_req,
-                    &normalized_pp,
-                    staging_dir,
-                )
-                .await
-            {
-                Ok(ExecuteCRemoteOutcome::Completed { hit, cache_hit }) => {
-                    let move_res = move_staged_object_to_dest(&hit.staged_path, &abs_obj_path);
-                    drop(hit.uds_claim_guard);
-                    match move_res {
-                        Ok(()) => {
-                            let outcome = if cache_hit {
-                                CrateOutcomeProto::CrateOutcomeRemoteHit
-                            } else {
-                                CrateOutcomeProto::CrateOutcomeRemoteMiss
-                            };
-                            maybe_record_c_telemetry_span(
-                                config,
-                                &dc,
-                                cwd,
-                                &env,
-                                &inv.input_path,
-                                &remote_req.target_triple,
-                                start_unix_ms,
-                                start_instant,
-                                outcome,
-                                "remote_c_obj",
-                                None,
-                                hit.exit_code,
-                                &hit.stderr,
-                            )
-                            .await;
-                            let _ = write_stdio(&hit.stdout, &hit.stderr);
-                            return Ok(hit.exit_code);
-                        }
-                        Err(err) => {
-                            tracing::debug!(
-                                error = %err,
-                                dest = %abs_obj_path.display(),
-                                "failed to move remote clang object into place; falling back locally"
-                            );
-                            Some("remote_c_stage_error".to_string())
-                        }
-                    }
-                }
-                Ok(ExecuteCRemoteOutcome::Fallback(reason)) => {
-                    tracing::debug!(reason, "remote clang compile fell back to local compiler");
-                    Some(format!("remote_c_fallback:{reason}"))
-                }
-                Ok(ExecuteCRemoteOutcome::FallbackWithNotice {
-                    reason,
-                    user_notice,
-                }) => {
-                    eprintln!("shardc: {user_notice}");
-                    tracing::debug!(reason, "remote clang compile fell back to local compiler");
-                    Some(format!("remote_c_fallback:{reason}"))
-                }
-                Err(err) => {
-                    tracing::debug!(error = %err, "remote clang compile failed; falling back to local compiler");
-                    Some("remote_c_rpc_error".to_string())
-                }
-            }
-        } else {
-            Some("no_clang_worker".to_string())
-        }
-    } else {
-        Some("remote_c_ineligible".to_string())
-    };
-
-    let local_args = build_local_compile_args(
-        args,
-        inv.debuginfo_enabled,
-        identity.supports_macro_prefix_map,
-        &roots,
-    );
-    let out = run_local_compile_captured(&real_compiler, &local_args, cwd).await?;
-    let _ = write_stdio(&out.stdout, &out.stderr);
-    let code = exit_code_from_status(out.status);
-
-    let target_for_span = remote_target
-        .as_deref()
-        .or(inv.explicit_target.as_deref())
-        .unwrap_or(&identity.target_triple);
-    if code == 0 {
-        maybe_record_c_telemetry_span(
-            config,
-            &dc,
-            cwd,
-            &env,
-            &inv.input_path,
-            target_for_span,
-            start_unix_ms,
-            start_instant,
-            CrateOutcomeProto::CrateOutcomeLocalFallback,
-            "local_fallback",
-            c_fallback_reason.as_deref(),
-            code,
-            &out.stderr,
-        )
-        .await;
-    } else {
-        maybe_record_c_telemetry_span(
-            config,
-            &dc,
-            cwd,
-            &env,
-            &inv.input_path,
-            target_for_span,
-            start_unix_ms,
-            start_instant,
-            CrateOutcomeProto::CrateOutcomeCompileError,
-            "",
-            None,
-            code,
-            &out.stderr,
-        )
-        .await;
-    }
-
-    if code == 0
-        && let Some(ref local_cache_key) = cache_key
-        && std::fs::symlink_metadata(&abs_obj_path).is_ok_and(|m| m.is_file())
-        && out.stdout.len() <= MAX_C_OBJECT_STDIO_BYTES
-        && out.stderr.len() <= MAX_C_OBJECT_STDIO_BYTES
-    {
-        match dc
-            .put_c_object_with_mode_outcome(
-                &config.client.coordinator_url,
-                local_cache_key,
-                0,
-                out.stdout,
-                out.stderr,
-                &abs_obj_path,
-                rel_path,
-                config.client.async_c_cache_puts,
-            )
-            .await
-        {
-            Ok(put_out) => {
-                if let Some(notice) = put_out.user_notice {
-                    eprintln!("shardc: {notice}");
-                }
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "put_c_object failed open");
-            }
-        }
-    }
-
-    Ok(code)
+        start_unix_ms,
+        start_instant,
+    )
+    .await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3170,55 +3248,6 @@ async fn run_msvc_cc_wrapper(
         }
     };
 
-    if let Some(ref local_cache_key) = cache_key {
-        match dc
-            .get_c_object_outcome(&config.client.coordinator_url, local_cache_key, staging_dir)
-            .await
-        {
-            Ok(CObjectGetOutcome::Hit(hit)) => {
-                let move_res = move_staged_object_to_dest(&hit.staged_path, &abs_obj_path);
-                drop(hit.uds_claim_guard);
-                match move_res {
-                    Ok(()) => {
-                        maybe_record_c_telemetry_span(
-                            config,
-                            &dc,
-                            cwd,
-                            &env,
-                            &inv.source_path,
-                            &identity.target_triple,
-                            start_unix_ms,
-                            start_instant,
-                            CrateOutcomeProto::CrateOutcomeRemoteHit,
-                            "remote_c_obj",
-                            None,
-                            hit.exit_code,
-                            &hit.stderr,
-                        )
-                        .await;
-                        let _ = write_stdio(&hit.stdout, &hit.stderr);
-                        return Ok(hit.exit_code);
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            dest = %abs_obj_path.display(),
-                            "failed to move staged MSVC C object into place; compiling locally"
-                        );
-                    }
-                }
-            }
-            Ok(CObjectGetOutcome::Miss { user_notice }) => {
-                if let Some(notice) = user_notice {
-                    eprintln!("shardc: {notice}");
-                }
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "get_c_object failed open; compiling locally");
-            }
-        }
-    }
-
     let c_fallback_reason: Option<String> = if !allow_remote_c {
         Some("remote_c_disabled".to_string())
     } else {
@@ -3332,6 +3361,25 @@ async fn run_msvc_cc_wrapper(
             Some("no_clang_worker".to_string())
         }
     };
+
+    if let Some(ref local_cache_key) = cache_key
+        && let Some(code) = try_local_c_object_cache_hit(
+            config,
+            &dc,
+            local_cache_key,
+            staging_dir,
+            &abs_obj_path,
+            cwd,
+            &env,
+            &inv.source_path,
+            &identity.target_triple,
+            start_unix_ms,
+            start_instant,
+        )
+        .await
+    {
+        return Ok(code);
+    }
 
     let out = run_local_compile_captured_with_overlay(
         &real_compiler,
@@ -5165,5 +5213,213 @@ mod tests {
             &sargs(&["-E", "foo.c"]),
             &empty_env
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cc_wrap_prefers_remote_clang_before_local_c_object_cache_and_falls_back_to_local_cache()
+     {
+        use crate::client::daemon::{DaemonRequest, DaemonResponse};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let staging_dir = dir.path().join("staging");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+
+        let remote_obj_bytes = b"remote-clang-elf-object".to_vec();
+        let remote_staged = staging_dir.join("remote_staged.o");
+        std::fs::write(&remote_staged, &remote_obj_bytes).unwrap();
+        let remote_digest = blake3::hash(&remote_obj_bytes).to_hex().to_string();
+
+        let local_obj_bytes = b"local-gcc-cached-object".to_vec();
+        let local_staged = staging_dir.join("local_staged.o");
+        std::fs::write(&local_staged, &local_obj_bytes).unwrap();
+        let local_digest = blake3::hash(&local_obj_bytes).to_hex().to_string();
+
+        let sock_path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let remote_should_fallback =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let recorded_srv = std::sync::Arc::clone(&recorded);
+        let fallback_srv = std::sync::Arc::clone(&remote_should_fallback);
+        let remote_staged_srv = remote_staged.clone();
+        let remote_digest_srv = remote_digest.clone();
+        let local_staged_srv = local_staged.clone();
+        let local_digest_srv = local_digest.clone();
+
+        let remote_size_srv = remote_obj_bytes.len() as u64;
+        let local_size_srv = local_obj_bytes.len() as u64;
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded_conn = std::sync::Arc::clone(&recorded_srv);
+                let fallback_conn = std::sync::Arc::clone(&fallback_srv);
+                let remote_staged_conn = remote_staged_srv.clone();
+                let remote_digest_conn = remote_digest_srv.clone();
+                let local_staged_conn = local_staged_srv.clone();
+                let local_digest_conn = local_digest_srv.clone();
+                let remote_size = remote_size_srv;
+                let local_size = local_size_srv;
+                tokio::spawn(async move {
+                    let mut len_buf = [0u8; 4];
+                    if stream.read_exact(&mut len_buf).await.is_err() {
+                        return;
+                    }
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    let mut payload = vec![0u8; len];
+                    if stream.read_exact(&mut payload).await.is_err() {
+                        return;
+                    }
+                    let req: DaemonRequest = serde_json::from_slice(&payload).unwrap();
+                    let resp = match req {
+                        DaemonRequest::HasClangWorker { .. } => {
+                            recorded_conn.lock().unwrap().push("HasClangWorker");
+                            DaemonResponse::ClangWorkerAvailable { available: true }
+                        }
+                        DaemonRequest::ExecuteCRemote { .. } => {
+                            recorded_conn.lock().unwrap().push("ExecuteCRemote");
+                            if fallback_conn.load(std::sync::atomic::Ordering::SeqCst) {
+                                DaemonResponse::ExecuteCRemoteResult {
+                                    cache_hit: false,
+                                    exit_code: 0,
+                                    stdout: Vec::new(),
+                                    stderr: Vec::new(),
+                                    staged_path: None,
+                                    digest: None,
+                                    size_bytes: 0,
+                                    fallback_reason: Some("busy".to_string()),
+                                    user_notice: None,
+                                }
+                            } else {
+                                DaemonResponse::ExecuteCRemoteResult {
+                                    cache_hit: true,
+                                    exit_code: 0,
+                                    stdout: Vec::new(),
+                                    stderr: Vec::new(),
+                                    staged_path: Some(remote_staged_conn),
+                                    digest: Some(remote_digest_conn),
+                                    size_bytes: remote_size,
+                                    fallback_reason: None,
+                                    user_notice: None,
+                                }
+                            }
+                        }
+                        DaemonRequest::GetCObject { .. } => {
+                            recorded_conn.lock().unwrap().push("GetCObject");
+                            DaemonResponse::CObjectHit {
+                                exit_code: 0,
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                staged_path: local_staged_conn,
+                                digest: local_digest_conn,
+                                size_bytes: local_size,
+                            }
+                        }
+                        other => panic!("unexpected DaemonRequest: {other:?}"),
+                    };
+                    let encoded = serde_json::to_vec(&resp).unwrap();
+                    let _ = stream
+                        .write_all(&(encoded.len() as u32).to_be_bytes())
+                        .await;
+                    let _ = stream.write_all(&encoded).await;
+                });
+            }
+        });
+
+        let dc = DaemonClient::for_socket(&sock_path);
+        let mut cfg = Config::default();
+        cfg.client.coordinator_url = "https://coord.example:9876".to_string();
+        cfg.client.upload_build_telemetry = false;
+        cfg.client.disable = false;
+
+        let args = sargs(&["-O2", "-c", "foo.c", "-o", "foo.o"]);
+        let env = HashMap::new();
+        let inv = match classify_cc_args(&args, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        let identity = CompilerIdentity {
+            version_banner: "gcc (Ubuntu 13.2.0) 13.2.0".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            default_defines_digest: "0".repeat(64),
+            supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
+        };
+        let roots = vec![(
+            dir.path().to_string_lossy().to_string(),
+            Cow::Borrowed("/__mr_cwd__"),
+        )];
+        let normalized_pp = b"# 1 \"/__mr_cwd__/foo.c\"\nint foo(void) { return 1; }\n";
+        let non_existent_compiler = dir.path().join("nonexistent-gcc");
+
+        // Case 1: remote clang succeeds -> zero GetCObject requests.
+        let abs_obj_1 = dir.path().join("out1/foo.o");
+        let code1 = execute_cc_with_daemon_client(
+            &cfg,
+            &dc,
+            &non_existent_compiler,
+            &args,
+            dir.path(),
+            &env,
+            &inv,
+            &identity,
+            &roots,
+            normalized_pp,
+            Some("local-c-cache-key"),
+            true,
+            &abs_obj_1,
+            &staging_dir,
+            "foo.o",
+            1_700_000_000_000,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code1, 0);
+        assert_eq!(std::fs::read(&abs_obj_1).unwrap(), remote_obj_bytes);
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec!["HasClangWorker", "ExecuteCRemote"]
+        );
+
+        // Case 2: remote clang falls back -> local C cache hits without running local compiler.
+        recorded.lock().unwrap().clear();
+        remote_should_fallback.store(true, std::sync::atomic::Ordering::SeqCst);
+        let abs_obj_2 = dir.path().join("out2/foo.o");
+        let code2 = execute_cc_with_daemon_client(
+            &cfg,
+            &dc,
+            &non_existent_compiler,
+            &args,
+            dir.path(),
+            &env,
+            &inv,
+            &identity,
+            &roots,
+            normalized_pp,
+            Some("local-c-cache-key"),
+            true,
+            &abs_obj_2,
+            &staging_dir,
+            "foo.o",
+            1_700_000_000_000,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code2, 0);
+        assert_eq!(std::fs::read(&abs_obj_2).unwrap(), local_obj_bytes);
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec!["HasClangWorker", "ExecuteCRemote", "GetCObject"]
+        );
+
+        srv.abort();
     }
 }
