@@ -969,7 +969,7 @@ pub(crate) fn bc_bytes_have_thinlto_summary(raw: &[u8]) -> bool {
     bc_reader_has_thinlto_summary(std::io::Cursor::new(raw), len)
 }
 
-fn bc_file_has_thinlto_summary(path: &Path) -> bool {
+pub(crate) fn bc_file_has_thinlto_summary(path: &Path) -> bool {
     let Ok(file) = File::open(path) else {
         return false;
     };
