@@ -310,6 +310,32 @@ pub struct StoredDtltoTelemetry {
     pub local_fallback_jobs: u64,
     #[serde(default)]
     pub fallback_reason: String,
+    #[serde(default)]
+    pub stage_ms: u64,
+    #[serde(default)]
+    pub thin_link_ms: u64,
+    #[serde(default)]
+    pub parse_dist_ms: u64,
+    #[serde(default)]
+    pub s3_upload_ms: u64,
+    #[serde(default)]
+    pub materialize_ms: u64,
+    #[serde(default)]
+    pub final_link_ms: u64,
+    #[serde(default)]
+    pub prelink_hit: bool,
+    #[serde(default)]
+    pub prelink_miss_reason: String,
+    #[serde(default)]
+    pub used_mold: bool,
+    #[serde(default)]
+    pub coord_head_ms: u64,
+    #[serde(default)]
+    pub fleet_compute_ms: u64,
+    #[serde(default)]
+    pub slowest_task_ms: u64,
+    #[serde(default)]
+    pub slowest_bc_name: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -708,19 +734,55 @@ fn stored_summary_to_proto(s: StoredBuildScriptSummary) -> BuildScriptSummaryPro
     }
 }
 
+fn scrub_dtlto_ascii_128(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let scrubbed = scrub_secrets_and_paths(raw, &[], MAX_REASON_STR_BYTES);
+    scrubbed
+        .chars()
+        .filter(|&c| c.is_ascii_graphic() || c == ' ')
+        .take(128)
+        .collect()
+}
+
 fn sanitize_dtlto_telemetry(raw: &DtltoJobTelemetry) -> Option<StoredDtltoTelemetry> {
     let wall_ms = raw.wall_ms.min(MAX_BUILD_WALL_MS);
+    let stage_ms = raw.stage_ms.min(MAX_BUILD_WALL_MS);
+    let thin_link_ms = raw.thin_link_ms.min(MAX_BUILD_WALL_MS);
+    let parse_dist_ms = raw.parse_dist_ms.min(MAX_BUILD_WALL_MS);
+    let s3_upload_ms = raw.s3_upload_ms.min(MAX_BUILD_WALL_MS);
+    let materialize_ms = raw.materialize_ms.min(MAX_BUILD_WALL_MS);
+    let final_link_ms = raw.final_link_ms.min(MAX_BUILD_WALL_MS);
+    let coord_head_ms = raw.coord_head_ms.min(MAX_BUILD_WALL_MS);
+    let fleet_compute_ms = raw.fleet_compute_ms.min(MAX_BUILD_WALL_MS);
+    let slowest_task_ms = raw.slowest_task_ms.min(MAX_BUILD_WALL_MS);
     let fallback_reason = if raw.fallback_reason.is_empty() {
         String::new()
     } else {
         scrub_secrets_and_paths(&raw.fallback_reason, &[], MAX_REASON_STR_BYTES)
     };
+    let prelink_miss_reason = scrub_dtlto_ascii_128(&raw.prelink_miss_reason);
+    let slowest_bc_name = scrub_dtlto_ascii_128(&raw.slowest_bc_name);
     if raw.jobs == 0
         && raw.hits == 0
         && raw.misses == 0
         && wall_ms == 0
         && raw.local_fallback_jobs == 0
         && fallback_reason.is_empty()
+        && stage_ms == 0
+        && thin_link_ms == 0
+        && parse_dist_ms == 0
+        && s3_upload_ms == 0
+        && materialize_ms == 0
+        && final_link_ms == 0
+        && !raw.prelink_hit
+        && prelink_miss_reason.is_empty()
+        && !raw.used_mold
+        && coord_head_ms == 0
+        && fleet_compute_ms == 0
+        && slowest_task_ms == 0
+        && slowest_bc_name.is_empty()
     {
         return None;
     }
@@ -731,6 +793,19 @@ fn sanitize_dtlto_telemetry(raw: &DtltoJobTelemetry) -> Option<StoredDtltoTeleme
         wall_ms,
         local_fallback_jobs: raw.local_fallback_jobs,
         fallback_reason,
+        stage_ms,
+        thin_link_ms,
+        parse_dist_ms,
+        s3_upload_ms,
+        materialize_ms,
+        final_link_ms,
+        prelink_hit: raw.prelink_hit,
+        prelink_miss_reason,
+        used_mold: raw.used_mold,
+        coord_head_ms,
+        fleet_compute_ms,
+        slowest_task_ms,
+        slowest_bc_name,
     })
 }
 
@@ -741,6 +816,19 @@ fn synthesize_dtlto_summary(spans: &[CrateSpanProto]) -> Option<StoredDtltoTelem
     let mut wall_ms = 0u64;
     let mut local_fallback_jobs = 0u64;
     let mut fallback_reason = String::new();
+    let mut stage_ms = 0u64;
+    let mut thin_link_ms = 0u64;
+    let mut parse_dist_ms = 0u64;
+    let mut s3_upload_ms = 0u64;
+    let mut materialize_ms = 0u64;
+    let mut final_link_ms = 0u64;
+    let mut prelink_hit = false;
+    let mut prelink_miss_reason = String::new();
+    let mut used_mold = false;
+    let mut coord_head_ms = 0u64;
+    let mut fleet_compute_ms = 0u64;
+    let mut slowest_task_ms = 0u64;
+    let mut slowest_bc_name = String::new();
 
     for span in spans {
         let Some(ref raw) = span.dtlto_telemetry else {
@@ -757,6 +845,39 @@ fn synthesize_dtlto_summary(spans: &[CrateSpanProto]) -> Option<StoredDtltoTelem
         if fallback_reason.is_empty() && !sanitized.fallback_reason.is_empty() {
             fallback_reason = sanitized.fallback_reason;
         }
+        stage_ms = stage_ms.saturating_add(sanitized.stage_ms).min(MAX_BUILD_WALL_MS);
+        thin_link_ms = thin_link_ms
+            .saturating_add(sanitized.thin_link_ms)
+            .min(MAX_BUILD_WALL_MS);
+        parse_dist_ms = parse_dist_ms
+            .saturating_add(sanitized.parse_dist_ms)
+            .min(MAX_BUILD_WALL_MS);
+        s3_upload_ms = s3_upload_ms
+            .saturating_add(sanitized.s3_upload_ms)
+            .min(MAX_BUILD_WALL_MS);
+        materialize_ms = materialize_ms
+            .saturating_add(sanitized.materialize_ms)
+            .min(MAX_BUILD_WALL_MS);
+        final_link_ms = final_link_ms
+            .saturating_add(sanitized.final_link_ms)
+            .min(MAX_BUILD_WALL_MS);
+        prelink_hit |= sanitized.prelink_hit;
+        if !sanitized.prelink_miss_reason.is_empty() {
+            prelink_miss_reason = sanitized.prelink_miss_reason;
+        }
+        used_mold |= sanitized.used_mold;
+        coord_head_ms = coord_head_ms
+            .saturating_add(sanitized.coord_head_ms)
+            .min(MAX_BUILD_WALL_MS);
+        fleet_compute_ms = fleet_compute_ms
+            .saturating_add(sanitized.fleet_compute_ms)
+            .min(MAX_BUILD_WALL_MS);
+        if sanitized.slowest_task_ms > slowest_task_ms
+            || (slowest_bc_name.is_empty() && !sanitized.slowest_bc_name.is_empty())
+        {
+            slowest_task_ms = sanitized.slowest_task_ms;
+            slowest_bc_name = sanitized.slowest_bc_name;
+        }
     }
 
     if jobs == 0
@@ -765,6 +886,19 @@ fn synthesize_dtlto_summary(spans: &[CrateSpanProto]) -> Option<StoredDtltoTelem
         && wall_ms == 0
         && local_fallback_jobs == 0
         && fallback_reason.is_empty()
+        && stage_ms == 0
+        && thin_link_ms == 0
+        && parse_dist_ms == 0
+        && s3_upload_ms == 0
+        && materialize_ms == 0
+        && final_link_ms == 0
+        && !prelink_hit
+        && prelink_miss_reason.is_empty()
+        && !used_mold
+        && coord_head_ms == 0
+        && fleet_compute_ms == 0
+        && slowest_task_ms == 0
+        && slowest_bc_name.is_empty()
     {
         return None;
     }
@@ -776,6 +910,19 @@ fn synthesize_dtlto_summary(spans: &[CrateSpanProto]) -> Option<StoredDtltoTelem
         wall_ms,
         local_fallback_jobs,
         fallback_reason,
+        stage_ms,
+        thin_link_ms,
+        parse_dist_ms,
+        s3_upload_ms,
+        materialize_ms,
+        final_link_ms,
+        prelink_hit,
+        prelink_miss_reason,
+        used_mold,
+        coord_head_ms,
+        fleet_compute_ms,
+        slowest_task_ms,
+        slowest_bc_name,
     })
 }
 
@@ -787,6 +934,19 @@ fn stored_dtlto_to_proto(d: StoredDtltoTelemetry) -> DtltoJobTelemetry {
         wall_ms: d.wall_ms,
         local_fallback_jobs: d.local_fallback_jobs,
         fallback_reason: d.fallback_reason,
+        stage_ms: d.stage_ms,
+        thin_link_ms: d.thin_link_ms,
+        parse_dist_ms: d.parse_dist_ms,
+        s3_upload_ms: d.s3_upload_ms,
+        materialize_ms: d.materialize_ms,
+        final_link_ms: d.final_link_ms,
+        prelink_hit: d.prelink_hit,
+        prelink_miss_reason: d.prelink_miss_reason,
+        used_mold: d.used_mold,
+        coord_head_ms: d.coord_head_ms,
+        fleet_compute_ms: d.fleet_compute_ms,
+        slowest_task_ms: d.slowest_task_ms,
+        slowest_bc_name: d.slowest_bc_name,
     }
 }
 
@@ -3702,6 +3862,7 @@ mod tests {
             wall_ms: MAX_BUILD_WALL_MS + 999,
             local_fallback_jobs: 1,
             fallback_reason: "Bearer ghp_secret123 https://alice:s3cr3t@coord.example/x".to_string(),
+            ..Default::default()
         });
         req_explicit.dtlto_summary = Some(DtltoJobTelemetry {
             jobs: 10,
@@ -3710,6 +3871,7 @@ mod tests {
             wall_ms: MAX_BUILD_WALL_MS + 500,
             local_fallback_jobs: 1,
             fallback_reason: "Bearer tok_xyz999 failed".to_string(),
+            ..Default::default()
         });
         let explicit_id = store.record_build("acme", req_explicit).unwrap();
 
@@ -3774,6 +3936,19 @@ mod tests {
             wall_ms: 150,
             local_fallback_jobs: 0,
             fallback_reason: String::new(),
+            stage_ms: 10,
+            thin_link_ms: 20,
+            parse_dist_ms: 3,
+            s3_upload_ms: 4,
+            materialize_ms: 5,
+            final_link_ms: 6,
+            prelink_hit: false,
+            prelink_miss_reason: "miss".to_string(),
+            used_mold: false,
+            coord_head_ms: 7,
+            fleet_compute_ms: 80,
+            slowest_task_ms: 45,
+            slowest_bc_name: "alpha.rcgu.o".to_string(),
         });
         span2.dtlto_telemetry = Some(DtltoJobTelemetry {
             jobs: 6,
@@ -3782,6 +3957,19 @@ mod tests {
             wall_ms: 250,
             local_fallback_jobs: 2,
             fallback_reason: "peer timeout ghp_abc987".to_string(),
+            stage_ms: 12,
+            thin_link_ms: 15,
+            parse_dist_ms: 2,
+            s3_upload_ms: 6,
+            materialize_ms: 8,
+            final_link_ms: 9,
+            prelink_hit: true,
+            prelink_miss_reason: "hit".to_string(),
+            used_mold: true,
+            coord_head_ms: 3,
+            fleet_compute_ms: 120,
+            slowest_task_ms: 90,
+            slowest_bc_name: "beta\x1b[31m.rcgu.o".to_string(),
         });
         req_synth.spans.push(span2);
         let synth_id = store.record_build("acme", req_synth).unwrap();
@@ -3794,6 +3982,31 @@ mod tests {
         assert_eq!(synth_summary.local_fallback_jobs, 2);
         assert!(!synth_summary.fallback_reason.contains("ghp_abc987"));
         assert!(synth_summary.fallback_reason.contains("[REDACTED]"));
+        assert_eq!(synth_summary.stage_ms, 22);
+        assert_eq!(synth_summary.thin_link_ms, 35);
+        assert_eq!(synth_summary.parse_dist_ms, 5);
+        assert_eq!(synth_summary.s3_upload_ms, 10);
+        assert_eq!(synth_summary.materialize_ms, 13);
+        assert_eq!(synth_summary.final_link_ms, 15);
+        assert!(synth_summary.prelink_hit);
+        assert_eq!(synth_summary.prelink_miss_reason, "hit");
+        assert!(synth_summary.used_mold);
+        assert_eq!(synth_summary.coord_head_ms, 10);
+        assert_eq!(synth_summary.fleet_compute_ms, 200);
+        assert_eq!(synth_summary.slowest_task_ms, 90);
+        assert_eq!(synth_summary.slowest_bc_name, "beta.rcgu.o");
+
+        // Legacy StoredDtltoTelemetry JSON without fields 7..=19 deserializes cleanly.
+        let legacy_json = r#"{"jobs":3,"hits":2,"misses":1,"wall_ms":42,"local_fallback_jobs":0,"fallback_reason":""}"#;
+        let parsed_legacy: StoredDtltoTelemetry = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed_legacy.jobs, 3);
+        assert_eq!(parsed_legacy.hits, 2);
+        assert_eq!(parsed_legacy.misses, 1);
+        assert_eq!(parsed_legacy.wall_ms, 42);
+        assert!(!parsed_legacy.prelink_hit);
+        assert!(!parsed_legacy.used_mold);
+        assert!(parsed_legacy.prelink_miss_reason.is_empty());
+        assert!(parsed_legacy.slowest_bc_name.is_empty());
 
         // 4. All-zero + empty telemetry drops to None.
         let mut req_zero = sample_req("org/dtlto-zero", 1_700_000_030_000);

@@ -26382,6 +26382,8 @@ exit 0
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });

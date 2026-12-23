@@ -567,6 +567,7 @@ pub fn run_local_dtlto_ld_from_env(args: &[String]) -> i32 {
         lld_args: expanded_args,
         cwd: cwd.to_string_lossy().into_owned(),
         extract_embedded_llvmbc: false,
+        mold_handoff_capable: false,
     };
     let stage_resp = match send_ipc_request_sync(&ipc_sock, &stage_req) {
         Ok(resp) if resp.ok => resp,
@@ -1218,6 +1219,7 @@ async fn handle_bridge_ipc_connection(
             lld_args,
             cwd,
             extract_embedded_llvmbc: _,
+            mold_handoff_capable: _,
         } => {
             if let Err(msg) = try_claim_stage_inputs(&shared) {
                 record_fallback_reason(&shared, &msg);
@@ -1282,6 +1284,8 @@ async fn handle_bridge_ipc_connection(
                             staged_native_count: outcome.staged_native_count,
                             staged_total_bytes: outcome.staged_total_bytes,
                             prelink_cache_hit: false,
+                            handoff_to_mold: false,
+                            resumed_threads: 0,
                         },
                         staged_bc_digests,
                     ))
@@ -3222,6 +3226,7 @@ async fn run_local_dtlto_distribute_inner_with_cache_max_bytes(
             wall_ms,
             local_fallback_jobs: 0,
             fallback_reason: String::new(),
+            ..Default::default()
         });
         return Ok(());
     }
@@ -3759,6 +3764,7 @@ async fn run_local_dtlto_distribute_inner_with_cache_max_bytes(
         wall_ms,
         local_fallback_jobs: local_jobs.len() as u64,
         fallback_reason: String::new(),
+        ..Default::default()
     });
     Ok(())
 }

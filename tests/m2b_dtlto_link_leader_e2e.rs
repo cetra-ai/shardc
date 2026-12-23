@@ -2638,6 +2638,7 @@ fn main() {
                     rlib_split_publisher: None,
                 }),
                 real_ws_manifest_root: None,
+                post_link_bg_tx: None,
             },
             cancel_rx,
             uploader.clone(),

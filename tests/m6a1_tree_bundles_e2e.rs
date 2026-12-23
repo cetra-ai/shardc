@@ -614,6 +614,7 @@ impl LegacyWorkerHandle {
                                                     dtlto_config: None,
                                                     min_memory_bytes: 0,
                                                     real_ws_manifest_root: None,
+                                                    post_link_bg_tx: None,
                                                 },
                                                 cancel_rx,
                                                 uploader,

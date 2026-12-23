@@ -1543,6 +1543,10 @@ pub(crate) struct BcSummaryAndSymbols {
     pub sym_hashes: Option<Vec<[u8; 16]>>,
 }
 
+pub(crate) fn bc_file_has_thinlto_summary(path: &Path) -> bool {
+    scan_bc_file_summary_and_irsymtab(path).has_thinlto_summary
+}
+
 pub(crate) fn scan_bc_file_summary_and_irsymtab(path: &Path) -> BcSummaryAndSymbols {
     let Ok(file) = File::open(path) else {
         return BcSummaryAndSymbols {

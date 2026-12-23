@@ -842,24 +842,38 @@ pub(crate) fn build_crate_span_wire(
                 crate::telemetry::MAX_REASON_STR_BYTES,
             )
         };
-        if t.jobs == 0
-            && t.hits == 0
-            && t.misses == 0
-            && t.wall_ms == 0
-            && t.local_fallback_jobs == 0
-            && fallback_reason.is_empty()
-        {
-            None
+        let prelink_miss_reason = if t.prelink_miss_reason.is_empty() {
+            String::new()
         } else {
-            Some(crate::client::trace::DtltoTelemetry {
-                jobs: t.jobs,
-                hits: t.hits,
-                misses: t.misses,
-                wall_ms: t.wall_ms,
-                local_fallback_jobs: t.local_fallback_jobs,
-                fallback_reason,
-            })
-        }
+            crate::telemetry::scrub_secrets_and_paths(&t.prelink_miss_reason, &prefixes, 128)
+        };
+        let slowest_bc_name = if t.slowest_bc_name.is_empty() {
+            String::new()
+        } else {
+            crate::telemetry::scrub_secrets_and_paths(&t.slowest_bc_name, &prefixes, 128)
+        };
+        let out = crate::client::trace::DtltoTelemetry {
+            jobs: t.jobs,
+            hits: t.hits,
+            misses: t.misses,
+            wall_ms: t.wall_ms,
+            local_fallback_jobs: t.local_fallback_jobs,
+            fallback_reason,
+            stage_ms: t.stage_ms,
+            thin_link_ms: t.thin_link_ms,
+            parse_dist_ms: t.parse_dist_ms,
+            s3_upload_ms: t.s3_upload_ms,
+            materialize_ms: t.materialize_ms,
+            final_link_ms: t.final_link_ms,
+            prelink_hit: t.prelink_hit,
+            prelink_miss_reason,
+            used_mold: t.used_mold,
+            coord_head_ms: t.coord_head_ms,
+            fleet_compute_ms: t.fleet_compute_ms,
+            slowest_task_ms: t.slowest_task_ms,
+            slowest_bc_name,
+        };
+        if out.is_empty() { None } else { Some(out) }
     });
 
     CrateSpanWire {

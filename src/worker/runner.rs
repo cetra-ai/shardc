@@ -218,6 +218,7 @@ const MAX_WORKER_CONCURRENT_CAS_DOWNLOADS: usize = 32;
 const BATCH_DOWNLOAD_MAX_DIGESTS: usize = 64;
 const MAX_CONCURRENT_BG_UPLOADS: usize = 4;
 const MAX_BG_UPLOAD_STAGED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_CONCURRENT_POST_LINK_BG_TASKS: usize = 4;
 const DEFERRED_BG_UPLOAD_MAX_PAUSE: Duration = Duration::from_secs(60);
 const DELTA_DEFER_FULL_UPLOAD_MIN_BYTES: u64 = 64 * 1024 * 1024;
 const UPLOAD_STAGING_DIR_NAME: &str = ".upload-staging";
@@ -5783,6 +5784,164 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
         .map_err(|e| format!("{e:#}"))
     }
 
+    async fn materialize_output_object_to_cas(
+        &self,
+        digest: &str,
+        expected_size: u64,
+        target_triple: &str,
+        cancel: crate::worker::executor::DtltoCancelToken,
+    ) -> Result<PinGuard, String> {
+        if cancel.is_cancelled() {
+            return Err("DTLTO materialization cancelled".to_string());
+        }
+        if !crate::dtlto_validate::is_valid_blake3_hex(digest) {
+            return Err(format!("invalid DTLTO output digest {digest:?}"));
+        }
+        if expected_size == 0
+            || expected_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+        {
+            return Err(format!(
+                "invalid DTLTO output expected_raw_size {expected_size}"
+            ));
+        }
+        if !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&target_triple) {
+            return Err(format!(
+                "unsupported DTLTO target triple for CAS materialization: {target_triple:?}"
+            ));
+        }
+        let pins = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err("DTLTO materialization cancelled".to_string());
+            }
+            res = pull_digests_into_cas_singleflight(
+                &self.cas_pool,
+                &self.sandbox_mgr,
+                [digest.to_string()],
+            ) => {
+                res.map_err(|e| format!("failed downloading DTLTO output {digest}: {e:#}"))?
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err("DTLTO materialization cancelled".to_string());
+        }
+        let sandbox_mgr_c = Arc::clone(&self.sandbox_mgr);
+        let digest_owned = digest.to_string();
+        let target_c = target_triple.to_string();
+        tokio::task::spawn_blocking(move || -> Result<PinGuard, String> {
+            let pin = pins.into_iter().next().ok_or_else(|| {
+                format!("missing PinGuard after CAS pull for DTLTO output {digest_owned}")
+            })?;
+            if cancel.is_cancelled() {
+                return Err("DTLTO materialization cancelled".to_string());
+            }
+            crate::worker::executor::verify_cas_object_size_and_target(
+                &sandbox_mgr_c.cas,
+                &digest_owned,
+                expected_size,
+                &target_c,
+            )?;
+            let long_pin = sandbox_mgr_c
+                .cas
+                .pin(
+                    &CasBlobKey::new(&digest_owned, false),
+                    Duration::from_secs(3600),
+                )
+                .unwrap_or(pin);
+            Ok(long_pin)
+        })
+        .await
+        .map_err(|e| format!("DTLTO CAS materialize task panicked: {e}"))?
+    }
+
+    async fn materialize_transient_s3_object_to_cas(
+        &self,
+        presigned_get_url: &str,
+        expected_digest: &str,
+        expected_size: u64,
+        target_triple: &str,
+        cancel: crate::worker::executor::DtltoCancelToken,
+    ) -> Result<PinGuard, String> {
+        if cancel.is_cancelled() {
+            return Err("DTLTO materialization cancelled".to_string());
+        }
+        validate_presigned_url(presigned_get_url)
+            .map_err(|e| format!("invalid DTLTO transient output URL: {e}"))?;
+        if !crate::dtlto_validate::is_valid_blake3_hex(expected_digest) {
+            return Err(format!("invalid DTLTO output digest {expected_digest:?}"));
+        }
+        if expected_size == 0
+            || expected_size > crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+        {
+            return Err(format!(
+                "invalid DTLTO output expected_raw_size {expected_size}"
+            ));
+        }
+        if !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&target_triple) {
+            return Err(format!(
+                "unsupported DTLTO target triple for CAS materialization: {target_triple:?}"
+            ));
+        }
+
+        if let Ok(existing_pin) = self
+            .sandbox_mgr
+            .cas
+            .pin(
+                &CasBlobKey::new(expected_digest, false),
+                Duration::from_secs(3600),
+            )
+        {
+            let sandbox_mgr_c = Arc::clone(&self.sandbox_mgr);
+            let digest_c = expected_digest.to_string();
+            let target_c = target_triple.to_string();
+            let verify_res = tokio::task::spawn_blocking(move || {
+                crate::worker::executor::verify_cas_object_size_and_target(
+                    &sandbox_mgr_c.cas,
+                    &digest_c,
+                    expected_size,
+                    &target_c,
+                )
+                .map(|()| existing_pin)
+            })
+            .await
+            .map_err(|e| format!("DTLTO CAS verify task panicked: {e}"))?;
+            if let Ok(pin) = verify_res {
+                return Ok(pin);
+            }
+        }
+
+        let shutdown_rx = self.cas_pool.subscribe_shutdown();
+        let sandbox_mgr_c = Arc::clone(&self.sandbox_mgr);
+        let digest_owned = expected_digest.to_string();
+        let target_c = target_triple.to_string();
+        let cancel_c = cancel.clone();
+
+        stream_presigned_get_to_blocking(
+            &self.cas_pool.http_client,
+            presigned_get_url,
+            shutdown_rx,
+            Some(&cancel),
+            move |channel_reader| {
+                let decoder = new_dtlto_zstd_decoder(channel_reader)?;
+                let mut reader = CancellableReader {
+                    inner: decoder,
+                    cancel: cancel_c,
+                };
+                crate::worker::executor::verify_and_put_dtlto_object_reader_to_cas(
+                    &sandbox_mgr_c.cas,
+                    &mut reader,
+                    expected_size,
+                    &digest_owned,
+                    &target_c,
+                    &format!("DTLTO transient S3 {digest_owned}"),
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))
+            },
+        )
+        .await
+        .map_err(|e| format!("{e:#}"))
+    }
+
     async fn cancel_batch(&self, batch_id: &str, parent_job_id: &str, reason: &str) {
         self.cancel_batch_inner(batch_id, parent_job_id, reason).await;
     }
@@ -7751,6 +7910,7 @@ async fn run_worker_inner(
         let bg_uploads = Arc::new(BackgroundUploadSupervisor::new(
             sandbox_mgr.work_dir.join(UPLOAD_STAGING_DIR_NAME),
         ));
+        let post_link_bg_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS));
         let mut job_tasks: JoinSet<()> = JoinSet::new();
         let mut should_shutdown = false;
         let mut drain_deadline: Option<tokio::time::Instant> = None;
@@ -8004,6 +8164,7 @@ async fn run_worker_inner(
                                 let delta_worker_client_c = delta_worker_client.clone();
                                 let sandbox_mode_c = resolved_sandbox_mode.clone();
                                 let kvm_ctx_c = kvm_ctx.clone();
+                                let post_link_bg_sem_c = Arc::clone(&post_link_bg_sem);
 
                                 job_tasks.spawn(async move {
                                     run_assigned_job(
@@ -8053,6 +8214,7 @@ async fn run_worker_inner(
                                         dtlto_park_mailboxes_c,
                                         dtlto_resume_mailboxes_c,
                                         Some(delta_worker_client_c),
+                                        post_link_bg_sem_c,
                                     )
                                     .await;
                                 });
@@ -11354,6 +11516,7 @@ async fn run_assigned_job(
     dtlto_park_mailboxes: DtltoParkMailboxMap,
     dtlto_resume_mailboxes: DtltoResumeMailboxMap,
     delta_worker_client: Option<WorkerServiceClient<CoordinatorChannel>>,
+    post_link_bg_sem: Arc<Semaphore>,
 ) {
     if let Err(reason) = crate::coordinator::validate::validate_execute_request_args_and_env(&req) {
         remove_cancel(&active_cancels, &job_id);
@@ -12339,6 +12502,12 @@ async fn run_assigned_job(
 
     let normalized_args =
         ensure_worker_target_arg(req.normalized_args, &tc_host_triple, &req.target_triple);
+    let (post_link_bg_tx, post_link_bg_rx) = if shard_role_index.is_none() {
+        let (tx, rx) = oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let start = Instant::now();
     let outcome = if let Some(ref kvm) = kvm_ctx {
         let (bitcode_emit_tx, bitcode_result_rx) = match bitcode_shard {
@@ -12425,6 +12594,7 @@ async fn run_assigned_job(
                     dtlto_config,
                     real_ws_manifest_root: (!req.real_ws_manifest_root.is_empty())
                         .then_some(req.real_ws_manifest_root),
+                    post_link_bg_tx,
                 },
                 exec_cancel_rx,
                 uploader,
@@ -12645,6 +12815,24 @@ async fn run_assigned_job(
             }
         }
     }
+    spawn_post_link_bg_work(&post_link_bg_sem, post_link_bg_rx);
+}
+
+fn spawn_post_link_bg_work(
+    sem: &Arc<Semaphore>,
+    bg_rx: Option<oneshot::Receiver<Box<dyn FnOnce() + Send>>>,
+) {
+    let Some(mut rx) = bg_rx else {
+        return;
+    };
+    let Ok(work) = rx.try_recv() else {
+        return;
+    };
+    let sem = Arc::clone(sem);
+    tokio::spawn(async move {
+        let _permit = sem.acquire_owned().await.ok();
+        let _ = tokio::task::spawn_blocking(work).await;
+    });
 }
 
 fn remove_cancel(
@@ -17484,6 +17672,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(HashMap::new())),
             None,
+            Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
         )
         .await;
 
@@ -17690,6 +17879,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(HashMap::new())),
             None,
+            Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
         )
         .await;
 
@@ -17779,6 +17969,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(HashMap::new())),
             None,
+            Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
         )
         .await;
         let msg = out_rx.recv().await.expect("expected JobCompleted");
@@ -23980,6 +24171,7 @@ mod tests {
                     Arc::new(Mutex::new(HashMap::new())),
                     Arc::new(Mutex::new(HashMap::new())),
                     None,
+                    Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
                 )
                 .await;
             });
@@ -24750,6 +24942,79 @@ mod tests {
         assert!(mid_err.contains("cancelled"), "unexpected: {mid_err}");
         assert!(!emit_dir.join("mid_cancel.native.o").exists());
         assert_no_tmp_files();
+
+        // 5b. Direct-to-CAS materialization (transient S3 + CAS-backed) verifies & pins into CAS.
+        let s3_cas_dir = tempfile::tempdir().unwrap();
+        let s3_sandbox = Arc::new(
+            SandboxManager::new(
+                s3_cas_dir.path().join("cas"),
+                s3_cas_dir.path().join("work"),
+                16 * 1024 * 1024,
+                true,
+            )
+            .unwrap(),
+        );
+        let lazy_ch2 = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let cas_pool2 = Arc::new(WorkerCasPool::from_single(CasServiceClient::new(
+            crate::transport::wrap_unauthenticated_channel(lazy_ch2.clone()),
+        )));
+        let dtlto_client2 =
+            DtltoServiceClient::new(crate::transport::wrap_unauthenticated_channel(lazy_ch2));
+        let (out_tx2, _out_rx2) = mpsc::channel::<WorkerToCoordinator>(4);
+        let cas_bridge = GrpcDtltoHostBridge {
+            out_tx: out_tx2,
+            dtlto_client: dtlto_client2,
+            cas_pool: cas_pool2,
+            sandbox_mgr: Arc::clone(&s3_sandbox),
+            batch_mailboxes: Arc::new(Mutex::new(HashMap::new())),
+            active_rxs: Mutex::new(HashMap::new()),
+            pending_s3_upload_plans: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let pin_s3 = cas_bridge
+            .materialize_transient_s3_object_to_cas(
+                &format!("http://{addr}/valid"),
+                &valid_digest,
+                valid_obj.len() as u64,
+                "x86_64-unknown-linux-gnu",
+                DtltoCancelToken::new(),
+            )
+            .await
+            .expect("transient S3 direct-to-CAS must succeed");
+        assert!(s3_sandbox.cas.is_pinned(&valid_digest));
+        let pin_cas = cas_bridge
+            .materialize_output_object_to_cas(
+                &valid_digest,
+                valid_obj.len() as u64,
+                "x86_64-unknown-linux-gnu",
+                DtltoCancelToken::new(),
+            )
+            .await
+            .expect("CAS-backed direct-to-CAS must succeed");
+        assert_eq!(pin_cas.key().digest, valid_digest);
+        drop(pin_s3);
+        assert!(s3_sandbox.cas.is_pinned(&valid_digest));
+        drop(pin_cas);
+        assert!(!s3_sandbox.cas.is_pinned(&valid_digest));
+        assert!(
+            cas_bridge
+                .materialize_transient_s3_object_to_cas(
+                    &format!("http://{addr}/non_elf"),
+                    &non_elf_digest,
+                    non_elf_obj.len() as u64,
+                    "x86_64-unknown-linux-gnu",
+                    DtltoCancelToken::new(),
+                )
+                .await
+                .unwrap_err()
+                .contains("not a valid object")
+        );
+        assert!(
+            std::fs::read_dir(s3_sandbox.cas.temp_dir())
+                .unwrap()
+                .next()
+                .is_none(),
+            "CAS temp dir must be empty after direct-to-CAS operations"
+        );
 
         // 6. KVM resolve_dtlto_job_result fetches transient_obj_presigned_get_url.
         let resolved = resolve_dtlto_job_result(

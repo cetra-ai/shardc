@@ -3351,6 +3351,19 @@ struct BuildReportHeader {
     local_cores: u32,
 }
 
+fn scrub_dtlto_ascii_128(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let scrubbed =
+        crate::telemetry::scrub_secrets_and_paths(raw, &[], crate::telemetry::MAX_REASON_STR_BYTES);
+    scrubbed
+        .chars()
+        .filter(|&c| c.is_ascii_graphic() || c == ' ')
+        .take(128)
+        .collect()
+}
+
 fn build_report_request_from_spans(
     header: BuildReportHeader,
     spans: Vec<CrateSpanWire>,
@@ -3371,6 +3384,19 @@ fn build_report_request_from_spans(
     let mut dtlto_wall_ms = 0u64;
     let mut dtlto_local_fallback_jobs = 0u64;
     let mut dtlto_fallback_reason: Option<String> = None;
+    let mut dtlto_stage_ms = 0u64;
+    let mut dtlto_thin_link_ms = 0u64;
+    let mut dtlto_parse_dist_ms = 0u64;
+    let mut dtlto_s3_upload_ms = 0u64;
+    let mut dtlto_materialize_ms = 0u64;
+    let mut dtlto_final_link_ms = 0u64;
+    let mut dtlto_prelink_hit = false;
+    let mut dtlto_prelink_miss_reason = String::new();
+    let mut dtlto_used_mold = false;
+    let mut dtlto_coord_head_ms = 0u64;
+    let mut dtlto_fleet_compute_ms = 0u64;
+    let mut dtlto_slowest_task_ms = 0u64;
+    let mut dtlto_slowest_bc_name = String::new();
 
     for span in &spans {
         if span.outcome == CrateOutcomeProto::CrateOutcomeRemoteHit as i32 {
@@ -3424,6 +3450,29 @@ fn build_report_request_from_spans(
                 if !scrubbed.is_empty() {
                     dtlto_fallback_reason = Some(scrubbed);
                 }
+            }
+            dtlto_stage_ms = dtlto_stage_ms.saturating_add(dtlto.stage_ms);
+            dtlto_thin_link_ms = dtlto_thin_link_ms.saturating_add(dtlto.thin_link_ms);
+            dtlto_parse_dist_ms = dtlto_parse_dist_ms.saturating_add(dtlto.parse_dist_ms);
+            dtlto_s3_upload_ms = dtlto_s3_upload_ms.saturating_add(dtlto.s3_upload_ms);
+            dtlto_materialize_ms = dtlto_materialize_ms.saturating_add(dtlto.materialize_ms);
+            dtlto_final_link_ms = dtlto_final_link_ms.saturating_add(dtlto.final_link_ms);
+            dtlto_prelink_hit |= dtlto.prelink_hit;
+            if !dtlto.prelink_miss_reason.is_empty() {
+                let scrubbed = scrub_dtlto_ascii_128(&dtlto.prelink_miss_reason);
+                if !scrubbed.is_empty() {
+                    dtlto_prelink_miss_reason = scrubbed;
+                }
+            }
+            dtlto_used_mold |= dtlto.used_mold;
+            dtlto_coord_head_ms = dtlto_coord_head_ms.saturating_add(dtlto.coord_head_ms);
+            dtlto_fleet_compute_ms = dtlto_fleet_compute_ms.saturating_add(dtlto.fleet_compute_ms);
+            let scrubbed_bc = scrub_dtlto_ascii_128(&dtlto.slowest_bc_name);
+            if dtlto.slowest_task_ms > dtlto_slowest_task_ms
+                || (dtlto_slowest_bc_name.is_empty() && !scrubbed_bc.is_empty())
+            {
+                dtlto_slowest_task_ms = dtlto.slowest_task_ms;
+                dtlto_slowest_bc_name = scrubbed_bc;
             }
         }
     }
@@ -3539,12 +3588,27 @@ fn build_report_request_from_spans(
                         crate::telemetry::MAX_REASON_STR_BYTES,
                     )
                 };
+                let prelink_miss_reason = scrub_dtlto_ascii_128(&t.prelink_miss_reason);
+                let slowest_bc_name = scrub_dtlto_ascii_128(&t.slowest_bc_name);
                 if t.jobs == 0
                     && t.hits == 0
                     && t.misses == 0
                     && t.wall_ms == 0
                     && t.local_fallback_jobs == 0
                     && fallback_reason.is_empty()
+                    && t.stage_ms == 0
+                    && t.thin_link_ms == 0
+                    && t.parse_dist_ms == 0
+                    && t.s3_upload_ms == 0
+                    && t.materialize_ms == 0
+                    && t.final_link_ms == 0
+                    && !t.prelink_hit
+                    && prelink_miss_reason.is_empty()
+                    && !t.used_mold
+                    && t.coord_head_ms == 0
+                    && t.fleet_compute_ms == 0
+                    && t.slowest_task_ms == 0
+                    && slowest_bc_name.is_empty()
                 {
                     None
                 } else {
@@ -3555,6 +3619,19 @@ fn build_report_request_from_spans(
                         wall_ms: t.wall_ms,
                         local_fallback_jobs: t.local_fallback_jobs,
                         fallback_reason,
+                        stage_ms: t.stage_ms,
+                        thin_link_ms: t.thin_link_ms,
+                        parse_dist_ms: t.parse_dist_ms,
+                        s3_upload_ms: t.s3_upload_ms,
+                        materialize_ms: t.materialize_ms,
+                        final_link_ms: t.final_link_ms,
+                        prelink_hit: t.prelink_hit,
+                        prelink_miss_reason,
+                        used_mold: t.used_mold,
+                        coord_head_ms: t.coord_head_ms,
+                        fleet_compute_ms: t.fleet_compute_ms,
+                        slowest_task_ms: t.slowest_task_ms,
+                        slowest_bc_name,
                     })
                 }
             }),
@@ -3628,6 +3705,19 @@ fn build_report_request_from_spans(
         && dtlto_wall_ms == 0
         && dtlto_local_fallback_jobs == 0
         && dtlto_reason.is_empty()
+        && dtlto_stage_ms == 0
+        && dtlto_thin_link_ms == 0
+        && dtlto_parse_dist_ms == 0
+        && dtlto_s3_upload_ms == 0
+        && dtlto_materialize_ms == 0
+        && dtlto_final_link_ms == 0
+        && !dtlto_prelink_hit
+        && dtlto_prelink_miss_reason.is_empty()
+        && !dtlto_used_mold
+        && dtlto_coord_head_ms == 0
+        && dtlto_fleet_compute_ms == 0
+        && dtlto_slowest_task_ms == 0
+        && dtlto_slowest_bc_name.is_empty()
     {
         None
     } else {
@@ -3638,6 +3728,19 @@ fn build_report_request_from_spans(
             wall_ms: dtlto_wall_ms,
             local_fallback_jobs: dtlto_local_fallback_jobs,
             fallback_reason: dtlto_reason,
+            stage_ms: dtlto_stage_ms,
+            thin_link_ms: dtlto_thin_link_ms,
+            parse_dist_ms: dtlto_parse_dist_ms,
+            s3_upload_ms: dtlto_s3_upload_ms,
+            materialize_ms: dtlto_materialize_ms,
+            final_link_ms: dtlto_final_link_ms,
+            prelink_hit: dtlto_prelink_hit,
+            prelink_miss_reason: dtlto_prelink_miss_reason,
+            used_mold: dtlto_used_mold,
+            coord_head_ms: dtlto_coord_head_ms,
+            fleet_compute_ms: dtlto_fleet_compute_ms,
+            slowest_task_ms: dtlto_slowest_task_ms,
+            slowest_bc_name: dtlto_slowest_bc_name,
         })
     };
 
@@ -8653,6 +8756,19 @@ async fn handle_connection_with_guard(
                     wall_ms: s.wall_ms,
                     local_fallback_jobs: s.local_fallback_jobs,
                     fallback_reason: s.fallback_reason.clone(),
+                    stage_ms: s.stage_ms,
+                    thin_link_ms: s.thin_link_ms,
+                    parse_dist_ms: s.parse_dist_ms,
+                    s3_upload_ms: s.s3_upload_ms,
+                    materialize_ms: s.materialize_ms,
+                    final_link_ms: s.final_link_ms,
+                    prelink_hit: s.prelink_hit,
+                    prelink_miss_reason: s.prelink_miss_reason.clone(),
+                    used_mold: s.used_mold,
+                    coord_head_ms: s.coord_head_ms,
+                    fleet_compute_ms: s.fleet_compute_ms,
+                    slowest_task_ms: s.slowest_task_ms,
+                    slowest_bc_name: s.slowest_bc_name.clone(),
                 });
                 upload_build_report(&state, &coordinator_url, req).await;
             }
@@ -14345,21 +14461,29 @@ async fn execute_remote_pipeline_with_delta(
                                 crate::telemetry::MAX_REASON_STR_BYTES,
                             )
                         };
-                        if t.jobs > 0
-                            || t.hits > 0
-                            || t.misses > 0
-                            || t.wall_ms > 0
-                            || t.local_fallback_jobs > 0
-                            || !fallback_reason.is_empty()
-                        {
-                            stats.dtlto_telemetry = Some(DtltoTelemetry {
-                                jobs: t.jobs,
-                                hits: t.hits,
-                                misses: t.misses,
-                                wall_ms: t.wall_ms,
-                                local_fallback_jobs: t.local_fallback_jobs,
-                                fallback_reason,
-                            });
+                        let tel = DtltoTelemetry {
+                            jobs: t.jobs,
+                            hits: t.hits,
+                            misses: t.misses,
+                            wall_ms: t.wall_ms,
+                            local_fallback_jobs: t.local_fallback_jobs,
+                            fallback_reason,
+                            stage_ms: t.stage_ms,
+                            thin_link_ms: t.thin_link_ms,
+                            parse_dist_ms: t.parse_dist_ms,
+                            s3_upload_ms: t.s3_upload_ms,
+                            materialize_ms: t.materialize_ms,
+                            final_link_ms: t.final_link_ms,
+                            prelink_hit: t.prelink_hit,
+                            prelink_miss_reason: scrub_dtlto_ascii_128(&t.prelink_miss_reason),
+                            used_mold: t.used_mold,
+                            coord_head_ms: t.coord_head_ms,
+                            fleet_compute_ms: t.fleet_compute_ms,
+                            slowest_task_ms: t.slowest_task_ms,
+                            slowest_bc_name: scrub_dtlto_ascii_128(&t.slowest_bc_name),
+                        };
+                        if !tel.is_empty() {
+                            stats.dtlto_telemetry = Some(tel);
                         }
                     }
                     stats.remote_exec_ms = if ev.remote_duration_ms > 0 {
@@ -50090,6 +50214,7 @@ esac
                         wall_ms: 100,
                         local_fallback_jobs: 0,
                         fallback_reason: String::new(),
+                        ..Default::default()
                     }),
                 ),
             )
@@ -50129,6 +50254,7 @@ esac
                             wall_ms: 250,
                             local_fallback_jobs: 1,
                             fallback_reason: "Bearer ghp_secret_tok /home/u/ws".to_string(),
+                            ..Default::default()
                         }),
                     )
                 },

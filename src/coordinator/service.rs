@@ -10332,6 +10332,7 @@ impl WorkerService for WorkerServiceImpl {
                                         continue;
                                     };
                                     tokio::spawn(async move {
+                                        let head_started = std::time::Instant::now();
                                         let sem = Arc::new(tokio::sync::Semaphore::new(32));
                                         let mut join_set = JoinSet::new();
                                         let mut head_err: Option<String> = None;
@@ -10401,6 +10402,10 @@ impl WorkerService for WorkerServiceImpl {
                                         if head_err.is_some() {
                                             join_set.abort_all();
                                         }
+                                        let coord_head_ms = u64::try_from(
+                                            head_started.elapsed().as_millis(),
+                                        )
+                                        .unwrap_or(u64::MAX);
                                         let verify_res = match head_err {
                                             Some(err) => Err(err),
                                             None => {
@@ -10436,6 +10441,7 @@ impl WorkerService for WorkerServiceImpl {
                                                             &b_fin,
                                                             &p_fin,
                                                             presigned_gets,
+                                                            coord_head_ms,
                                                         )
                                                     })
                                                     .await
