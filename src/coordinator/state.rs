@@ -70,6 +70,11 @@ const MAX_DEFERRED_BINARY_DELTA_DELETES: usize = 4_096;
 const HEAVY_WORKSPACE_PF_MIN_SOURCE_BYTES: u64 = 256 * 1024;
 const HEAVY_WORKSPACE_PF_MIN_DURATION_MS: u64 = 10_000;
 const BUSY_NON_HEAVY_MAX_CODEGEN_SLOTS: u32 = 4;
+const COLD_MULTICORE_MIN_WORKSPACE_SOURCE_BYTES: u64 = 4 * 1024; // 4 KiB
+const COLD_MULTICORE_MIN_REGISTRY_SOURCE_BYTES: u64 = 64 * 1024; // 64 KiB
+const MEASURED_MULTICORE_MIN_DURATION_MS: u64 = 1_000;
+const HEAVY_REGISTRY_MIN_SOURCE_BYTES: u64 = 1024 * 1024; // 1 MiB
+const HEAVY_REGISTRY_MIN_DURATION_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlannedRlibSplitDisposition {
@@ -1318,6 +1323,26 @@ pub(crate) fn should_try_bitcode_sharding(
     ws_hit || reg_hit
 }
 
+pub(crate) fn should_allocate_multicore_slots(
+    config: &CoordinatorConfig,
+    req: &ExecuteRequest,
+) -> bool {
+    if req.driver_kind != crate::proto::DriverKind::Rustc as i32 {
+        return false;
+    }
+    if should_try_bitcode_sharding(config, req) {
+        return true;
+    }
+    if req.estimated_duration_ms > 0 {
+        return req.estimated_duration_ms >= MEASURED_MULTICORE_MIN_DURATION_MS;
+    }
+    if req.is_workspace_crate {
+        req.source_bytes >= COLD_MULTICORE_MIN_WORKSPACE_SOURCE_BYTES
+    } else {
+        req.source_bytes >= COLD_MULTICORE_MIN_REGISTRY_SOURCE_BYTES
+    }
+}
+
 pub(crate) fn effective_requested_parallel_frontend_threads(
     config: &CoordinatorConfig,
     req: &ExecuteRequest,
@@ -1348,11 +1373,16 @@ pub(crate) fn effective_requested_parallel_frontend_threads(
     }
 }
 
-fn is_heavy_workspace_crate(req: &ExecuteRequest) -> bool {
-    req.is_workspace_crate
+fn is_heavy_compile_crate(req: &ExecuteRequest) -> bool {
+    let heavy_ws = req.is_workspace_crate
         && (req.estimated_duration_ms >= HEAVY_WORKSPACE_PF_MIN_DURATION_MS
             || (req.estimated_duration_ms == 0
-                && req.source_bytes >= HEAVY_WORKSPACE_PF_MIN_SOURCE_BYTES))
+                && req.source_bytes >= HEAVY_WORKSPACE_PF_MIN_SOURCE_BYTES));
+    let heavy_reg = !req.is_workspace_crate
+        && (req.estimated_duration_ms >= HEAVY_REGISTRY_MIN_DURATION_MS
+            || (req.estimated_duration_ms == 0
+                && req.source_bytes >= HEAVY_REGISTRY_MIN_SOURCE_BYTES));
+    heavy_ws || heavy_reg
 }
 
 pub(crate) fn effective_codegen_slot_cap(args: &[String]) -> u32 {
@@ -1438,7 +1468,7 @@ fn allocate_job_cpu_slots(
     let parallel_frontend_threads = if allow_parallel_frontend
         && desired >= 2
         && available_free_for_pf >= 2
-        && should_try_bitcode_sharding(config, req)
+        && should_allocate_multicore_slots(config, req)
         && worker_supports_parallel_frontend(worker, req, bitcode_arch_opt)
     {
         let k = desired
@@ -1451,9 +1481,10 @@ fn allocate_job_cpu_slots(
         0
     };
 
-    let codegen_slots = if bitcode_arch_opt.is_some() || !should_try_bitcode_sharding(config, req) {
-        1
-    } else {
+    let codegen_slots =
+        if bitcode_arch_opt.is_some() || !should_allocate_multicore_slots(config, req) {
+            1
+        } else {
         let cgu_cap = effective_codegen_slot_cap(&req.normalized_args);
         let raw = max_per_job
             .min(cgu_cap)
@@ -4518,7 +4549,7 @@ impl CoordinatorState {
             &inner.prewarmed_rlibs,
             &free_candidates,
         );
-        let heavy_ws = is_heavy_workspace_crate(req);
+        let heavy_ws = is_heavy_compile_crate(req);
         let desired_pf = effective_requested_parallel_frontend_threads(&self.config, req);
         let chosen_id = free_candidates
             .iter()
@@ -16961,6 +16992,63 @@ mod tests {
         req.source_bytes = 0;
         req.is_workspace_crate = false;
         assert!(should_try_bitcode_sharding(&cfg, &req));
+    }
+
+    #[test]
+    fn should_allocate_multicore_slots_unlocks_medium_macro_crates_while_keeping_tiny_at_one() {
+        let mut cfg = CoordinatorConfig::default();
+        let mut req = sharding_request();
+
+        // Non-rustc drivers (e.g. Clippy) never get multi-core slots.
+        req.driver_kind = crate::proto::DriverKind::Clippy as i32;
+        req.estimated_duration_ms = 0;
+        req.is_workspace_crate = true;
+        req.source_bytes = 128 * 1024;
+        assert!(!should_allocate_multicore_slots(&cfg, &req));
+        req.driver_kind = crate::proto::DriverKind::Rustc as i32;
+
+        // Cold workspace 21 KiB (e.g. databend_common_meta_store) unlocks multi-core slots
+        // without triggering cross-worker bitcode sharding.
+        req.estimated_duration_ms = 0;
+        req.is_workspace_crate = true;
+        req.source_bytes = 21 * 1024;
+        assert!(should_allocate_multicore_slots(&cfg, &req));
+        assert!(!should_try_bitcode_sharding(&cfg, &req));
+
+        // Cold registry 128 KiB (e.g. bitpacking/arrow_ord) unlocks multi-core slots
+        // without triggering cross-worker bitcode sharding.
+        req.is_workspace_crate = false;
+        req.source_bytes = 128 * 1024;
+        assert!(should_allocate_multicore_slots(&cfg, &req));
+        assert!(!should_try_bitcode_sharding(&cfg, &req));
+
+        // Tiny cold workspace (< 4 KiB) and tiny cold registry (< 64 KiB) stay at 1 slot.
+        req.is_workspace_crate = true;
+        req.source_bytes = 4 * 1024 - 1;
+        assert!(!should_allocate_multicore_slots(&cfg, &req));
+        req.source_bytes = 4 * 1024;
+        assert!(should_allocate_multicore_slots(&cfg, &req));
+
+        req.is_workspace_crate = false;
+        req.source_bytes = 64 * 1024 - 1;
+        assert!(!should_allocate_multicore_slots(&cfg, &req));
+        req.source_bytes = 64 * 1024;
+        assert!(should_allocate_multicore_slots(&cfg, &req));
+
+        // Measured 500 ms stays at 1 slot even with large source_bytes; >= 1_000 ms unlocks slots.
+        req.is_workspace_crate = true;
+        req.source_bytes = 1024 * 1024;
+        req.estimated_duration_ms = 500;
+        assert!(!should_allocate_multicore_slots(&cfg, &req));
+        req.estimated_duration_ms = 1_000;
+        assert!(should_allocate_multicore_slots(&cfg, &req));
+
+        // cgu_shard_min_duration_ms == 0 always enables multi-core slots via bitcode sharding gate.
+        cfg.cgu_shard_min_duration_ms = 0;
+        req.estimated_duration_ms = 0;
+        req.is_workspace_crate = false;
+        req.source_bytes = 0;
+        assert!(should_allocate_multicore_slots(&cfg, &req));
     }
 
     #[tokio::test]
@@ -37681,7 +37769,7 @@ mod tests {
             "linker-plugin-lto".to_string(),
             "/__shardc__/src/lib.rs".to_string(),
         ];
-        assert!(is_heavy_workspace_crate(&heavy_req));
+        assert!(is_heavy_compile_crate(&heavy_req));
 
         let heavy_warm = match state.try_assign_job(&heavy_req, None) {
             AssignDecision::Assigned(j) => j,
@@ -37702,7 +37790,7 @@ mod tests {
         cold_heavy_req.estimated_duration_ms = 0;
         let mut cold_light_req = light_req.clone();
         cold_light_req.estimated_duration_ms = 0;
-        assert!(is_heavy_workspace_crate(&cold_heavy_req));
+        assert!(is_heavy_compile_crate(&cold_heavy_req));
 
         let heavy_waiter = state.register_queue_waiter(&cold_heavy_req, None);
         let mut cold_small_waiters = Vec::new();
@@ -37873,7 +37961,7 @@ mod tests {
         medium_ws_req.estimated_duration_ms = 5_000;
         medium_ws_req.parallel_frontend_threads =
             crate::config::DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS;
-        assert!(!is_heavy_workspace_crate(&medium_ws_req));
+        assert!(!is_heavy_compile_crate(&medium_ws_req));
 
         let assigned_ws = match state.try_assign_job(&medium_ws_req, None) {
             AssignDecision::Assigned(j) => j,
@@ -37886,14 +37974,14 @@ mod tests {
             4
         );
 
-        // Non-workspace crate (even with large duration/source_bytes) also caps at 4 under queue pressure.
+        // Non-workspace crate below giant registry floors (512 KiB < 1 MiB, 20_000 ms < 30_000 ms) also caps at 4 under queue pressure.
         let mut registry_req = sharding_request();
         registry_req.is_workspace_crate = false;
         registry_req.source_bytes = 512 * 1024;
         registry_req.estimated_duration_ms = 20_000;
         registry_req.parallel_frontend_threads =
             crate::config::DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS;
-        assert!(!is_heavy_workspace_crate(&registry_req));
+        assert!(!is_heavy_compile_crate(&registry_req));
 
         let assigned_reg = match state.try_assign_job(&registry_req, None) {
             AssignDecision::Assigned(j) => j,
@@ -37944,5 +38032,36 @@ mod tests {
         cfg.parallel_frontend_threads = 0;
         req.parallel_frontend_threads = 1;
         assert_eq!(effective_requested_parallel_frontend_threads(&cfg, &req), 0);
+    }
+
+    #[test]
+    fn is_heavy_compile_crate_includes_giant_registry_crates() {
+        // Cold 1 MiB registry crate (e.g. aws_sdk_glue) is heavy.
+        let mut cold_giant_reg = sharding_request();
+        cold_giant_reg.is_workspace_crate = false;
+        cold_giant_reg.estimated_duration_ms = 0;
+        cold_giant_reg.source_bytes = 1024 * 1024;
+        assert!(is_heavy_compile_crate(&cold_giant_reg));
+
+        // Measured 30_000 ms registry crate is heavy even with smaller source_bytes.
+        let mut measured_giant_reg = sharding_request();
+        measured_giant_reg.is_workspace_crate = false;
+        measured_giant_reg.source_bytes = 128 * 1024;
+        measured_giant_reg.estimated_duration_ms = 30_000;
+        assert!(is_heavy_compile_crate(&measured_giant_reg));
+
+        // Cold 512 KiB registry crate stays non-heavy so medium crates remain capped under queue pressure.
+        let mut medium_cold_reg = sharding_request();
+        medium_cold_reg.is_workspace_crate = false;
+        medium_cold_reg.estimated_duration_ms = 0;
+        medium_cold_reg.source_bytes = 512 * 1024;
+        assert!(!is_heavy_compile_crate(&medium_cold_reg));
+
+        // Measured 20_000 ms registry crate stays non-heavy even with 1 MiB source_bytes.
+        let mut medium_measured_reg = sharding_request();
+        medium_measured_reg.is_workspace_crate = false;
+        medium_measured_reg.source_bytes = 1024 * 1024;
+        medium_measured_reg.estimated_duration_ms = 20_000;
+        assert!(!is_heavy_compile_crate(&medium_measured_reg));
     }
 }
