@@ -21,6 +21,7 @@ pub const ENV_LLD_DTLTO_DIR: &str = "SHARDC_LLD_DTLTO_DIR";
 pub const ENV_LLD_DTLTO_HELPER: &str = "SHARDC_LLD_DTLTO_HELPER";
 pub const ENV_LLD_DTLTO_FALLBACK_SENTINEL: &str = "SHARDC_LLD_DTLTO_FALLBACK_SENTINEL";
 pub const ENV_LLD_DTLTO_TRANSPARENT: &str = "SHARDC_LLD_DTLTO_TRANSPARENT";
+pub const ENV_LLD_DTLTO_EXTRACT_EMBEDDED: &str = "SHARDC_LLD_DTLTO_EXTRACT_EMBEDDED";
 pub const ENV_LLD_DTLTO_HOST_STAGE: &str = "SHARDC_LLD_DTLTO_HOST_STAGE";
 pub const ENV_LLD_MOLD_BIN: &str = "SHARDC_LLD_MOLD_BIN";
 pub const DTLTO_REMOTE_COMPILER_MARKER: &str = "/__shardc__/dtlto-clang";
@@ -100,6 +101,7 @@ struct DtltoDriverConfig<'a> {
     helper: &'a Path,
     fallback_sentinel: Option<&'a Path>,
     transparent_dtlto: bool,
+    extract_embedded_llvmbc: bool,
     host_stage: bool,
     mold_bin: Option<&'a Path>,
 }
@@ -2920,7 +2922,7 @@ fn run_lld_driver_inner(
                 dtlto_cfg.ipc_sock,
                 &original_lld_args,
                 &orig_cwd,
-                dtlto_cfg.transparent_dtlto,
+                dtlto_cfg.extract_embedded_llvmbc,
             )
         } else {
             crate::worker::rlib_unpack::unpack_rlibs_for_dtlto(
@@ -2929,7 +2931,7 @@ fn run_lld_driver_inner(
                 crate::dtlto_validate::DTLTO_CANONICAL_DIR,
                 crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
                 &orig_cwd,
-                dtlto_cfg.transparent_dtlto,
+                dtlto_cfg.extract_embedded_llvmbc,
             )
             .map(|o| (o, false))
         };
@@ -3227,6 +3229,8 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let dtlto_transparent = std::env::var_os(ENV_LLD_DTLTO_TRANSPARENT).is_some_and(|v| v == "1");
+    let dtlto_extract_embedded = dtlto_transparent
+        || std::env::var_os(ENV_LLD_DTLTO_EXTRACT_EMBEDDED).is_some_and(|v| v == "1");
     let dtlto_host_stage = std::env::var_os(ENV_LLD_DTLTO_HOST_STAGE).is_some_and(|v| v == "1");
     let dtlto_mold_bin = std::env::var_os(ENV_LLD_MOLD_BIN)
         .filter(|v| !v.is_empty())
@@ -3239,6 +3243,7 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
             helper,
             fallback_sentinel: dtlto_fallback_sentinel.as_deref(),
             transparent_dtlto: dtlto_transparent,
+            extract_embedded_llvmbc: dtlto_extract_embedded,
             host_stage: dtlto_host_stage,
             mold_bin: dtlto_mold_bin.as_deref(),
         }),
@@ -5596,6 +5601,7 @@ exit 0
                 helper: &fake_helper,
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: false,
+                extract_embedded_llvmbc: false,
                 host_stage: false,
                 mold_bin: None,
             }),
@@ -5658,6 +5664,7 @@ exit 0
                 helper: &fake_helper,
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: false,
+                extract_embedded_llvmbc: false,
                 host_stage: false,
                 mold_bin: None,
             }),
@@ -5783,6 +5790,7 @@ exit 1
                 helper: &fake_helper,
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: true,
+                extract_embedded_llvmbc: true,
                 host_stage: false,
                 mold_bin: None,
             }),
@@ -5818,6 +5826,7 @@ exit 1
                 helper: &fake_helper,
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: true,
+                extract_embedded_llvmbc: true,
                 host_stage: false,
                 mold_bin: None,
             }),
@@ -5850,6 +5859,7 @@ exit 1
                 helper: &fake_helper,
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: true,
+                extract_embedded_llvmbc: true,
                 host_stage: false,
                 mold_bin: None,
             }),
@@ -6019,6 +6029,7 @@ exit 0
                 helper: &fake_helper,
                 fallback_sentinel: Some(&sentinel),
                 transparent_dtlto: true,
+                extract_embedded_llvmbc: true,
                 host_stage: true,
                 mold_bin: None,
             }),
@@ -6130,5 +6141,190 @@ exit 0
             lld_args.contains(&"-plugin-opt=O2".to_string()),
             "expected unrelated -plugin-opt=O2 preserved: {lld_args:?}"
         );
+    }
+
+    fn make_elf64_le_with_llvmbc(llvmbc_payload: &[u8]) -> Vec<u8> {
+        let shstrtab: &[u8] = b"\0.shstrtab\0.llvmbc\0";
+        let sec_off = 64usize;
+        let shstrtab_off = sec_off + llvmbc_payload.len();
+        let shdr_off = (shstrtab_off + shstrtab.len() + 7) & !7;
+        let shnum = 3usize;
+        let mut buf = vec![0u8; shdr_off + shnum * 64];
+
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[40..48].copy_from_slice(&(shdr_off as u64).to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&(shnum as u16).to_le_bytes());
+        buf[62..64].copy_from_slice(&2u16.to_le_bytes());
+
+        buf[sec_off..sec_off + llvmbc_payload.len()].copy_from_slice(llvmbc_payload);
+        buf[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(shstrtab);
+
+        let s1 = shdr_off + 64;
+        buf[s1..s1 + 4].copy_from_slice(&11u32.to_le_bytes()); // ".llvmbc"
+        buf[s1 + 4..s1 + 8].copy_from_slice(&1u32.to_le_bytes()); // SHT_PROGBITS
+        buf[s1 + 8..s1 + 16].copy_from_slice(&0x8000_0000u64.to_le_bytes()); // SHF_EXCLUDE
+        buf[s1 + 24..s1 + 32].copy_from_slice(&(sec_off as u64).to_le_bytes());
+        buf[s1 + 32..s1 + 40].copy_from_slice(&(llvmbc_payload.len() as u64).to_le_bytes());
+
+        let s2 = shdr_off + 128;
+        buf[s2..s2 + 4].copy_from_slice(&1u32.to_le_bytes()); // ".shstrtab"
+        buf[s2 + 4..s2 + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        buf[s2 + 24..s2 + 32].copy_from_slice(&(shstrtab_off as u64).to_le_bytes());
+        buf[s2 + 32..s2 + 40].copy_from_slice(&(shstrtab.len() as u64).to_le_bytes());
+
+        buf
+    }
+
+    #[test]
+    fn scoped_rlib_extract_embedded_llvmbc_unpacks_and_allows_local_fallback() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let dir = TempDir::new().unwrap();
+        let sysroot_dir = dir.path().join("sysroot");
+        let rustc_sysroot = dir.path().join("rustc_sysroot");
+        let dtlto_dir = dir.path().join("dtlto");
+        std::fs::create_dir_all(sysroot_dir.join("crt")).unwrap();
+        for crt in ["Scrt1.o", "crti.o", "crtbeginS.o", "crtendS.o", "crtn.o"] {
+            std::fs::write(sysroot_dir.join("crt").join(crt), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        }
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+        let meta = sample_meta(true);
+        std::fs::write(
+            sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let mut bc_payload = crate::worker::bitcode::LLVM_BITCODE_MAGIC.to_vec();
+        bc_payload.extend_from_slice(b"embedded-bitcode-body");
+        let elf_bytes = make_elf64_le_with_llvmbc(&bc_payload);
+        let rlib_bytes = build_test_ar(&[("dep.rcgu.o/", &elf_bytes)]);
+        let rlib_path = dir.path().join("libdep.rlib");
+        std::fs::write(&rlib_path, &rlib_bytes).unwrap();
+        let main_o = dir.path().join("main.o");
+        std::fs::write(&main_o, b"\x7fELF\x02\x01\x01\x00").unwrap();
+
+        let fake_rust_lld = dir.path().join("rust-lld");
+        let inv1_args_file = dir.path().join("inv1_args.txt");
+        let inv2_args_file = dir.path().join("inv2_args.txt");
+        let driver_sentinel = dir.path().join("dtlto_fallback");
+        let fallback_file = dir.path().join("lld_fallback.txt");
+        let fake_helper = dir.path().join("shardc-helper");
+        std::fs::write(&fake_helper, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        std::fs::write(
+            &fake_rust_lld,
+            format!(
+                r#"#!/bin/sh
+set -eu
+is_dtlto=0
+for a in "$@"; do
+  case "$a" in
+    --thinlto-distributor=*) is_dtlto=1 ;;
+  esac
+done
+if [ "$is_dtlto" = "1" ]; then
+  printf '%s\n' "$@" > '{inv1}'
+  printf 'scoped rlib DTLTO fallback' > '{sentinel}'
+  exit 1
+fi
+printf '%s\n' "$@" > '{inv2}'
+exit 0
+"#,
+                inv1 = inv1_args_file.display(),
+                inv2 = inv2_args_file.display(),
+                sentinel = driver_sentinel.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rust_lld, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ipc_sock = std::env::temp_dir().join(format!(
+            "mr-test-scoped-emb-ipc-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let _ = std::fs::remove_file(&ipc_sock);
+        let ipc_listener = UnixListener::bind(&ipc_sock).unwrap();
+        let ipc_server = std::thread::spawn(move || {
+            let (mut stream, _) = ipc_listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: LldDtltoIpcRequest = serde_json::from_str(line.trim()).unwrap();
+            assert!(
+                matches!(req, LldDtltoIpcRequest::CleanupForFallback { .. }),
+                "expected CleanupForFallback, got {req:?}"
+            );
+            let mut resp = serde_json::to_string(&LldDtltoIpcResponse::ok_empty()).unwrap();
+            resp.push('\n');
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let code = run_lld_driver_inner(
+            &[
+                "-pie".to_string(),
+                main_o.to_string_lossy().into_owned(),
+                rlib_path.to_string_lossy().into_owned(),
+            ],
+            &fake_rust_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            None,
+            None,
+            None,
+            None,
+            Some(DtltoDriverConfig {
+                ipc_sock: &ipc_sock,
+                dtlto_dir: &dtlto_dir,
+                helper: &fake_helper,
+                fallback_sentinel: Some(&driver_sentinel),
+                transparent_dtlto: false,
+                extract_embedded_llvmbc: true,
+                host_stage: false,
+                mold_bin: None,
+            }),
+        );
+        ipc_server.join().unwrap();
+        let _ = std::fs::remove_file(&ipc_sock);
+
+        assert_eq!(code, 0);
+        assert!(!fallback_file.exists());
+        assert!(
+            !driver_sentinel.exists(),
+            "sentinel must be removed after non-transparent fallback"
+        );
+
+        let inv1: Vec<String> = std::fs::read_to_string(&inv1_args_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(
+            inv1.iter()
+                .any(|a| a.starts_with("/__shardc__/dtlto/") && a.ends_with(".bc")),
+            "expected extracted .llvmbc staged under /__shardc__/dtlto/: {inv1:?}"
+        );
+        assert!(!inv1.contains(&rlib_path.to_string_lossy().into_owned()));
+
+        let inv2: Vec<String> = std::fs::read_to_string(&inv2_args_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(!inv2.iter().any(|a| a.starts_with("--thinlto-distributor")));
+        assert!(inv2.contains(&rlib_path.to_string_lossy().into_owned()));
     }
 }

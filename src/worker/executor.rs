@@ -5231,6 +5231,7 @@ fn should_strip_dtlto_env_key(key: &str) -> bool {
         || key == crate::worker::lld_driver::ENV_LLD_DTLTO_HELPER
         || key == crate::worker::lld_driver::ENV_LLD_DTLTO_FALLBACK_SENTINEL
         || key == crate::worker::lld_driver::ENV_LLD_DTLTO_TRANSPARENT
+        || key == crate::worker::lld_driver::ENV_LLD_DTLTO_EXTRACT_EMBEDDED
         || key == crate::worker::lld_driver::ENV_LLD_DTLTO_HOST_STAGE
         || key == crate::worker::lld_driver::ENV_LLD_MOLD_BIN
 }
@@ -6220,9 +6221,20 @@ impl Executor for LocalProcessExecutor {
                         crate::worker::lld_driver::ENV_LLD_DTLTO_FALLBACK_SENTINEL.to_string(),
                         format!("{CANONICAL_PREFIX}/ctl/dtlto_fallback"),
                     ));
+                    let extract_embedded_llvmbc = dtlto_cfg.transparent_dtlto
+                        || (dtlto_cfg.scoped_rlib_dtlto
+                            && crate::action_key::args_have_effective_thin_lto_only(
+                                &expanded_args,
+                            ));
                     if dtlto_cfg.transparent_dtlto {
                         env_vars.push((
                             crate::worker::lld_driver::ENV_LLD_DTLTO_TRANSPARENT.to_string(),
+                            "1".to_string(),
+                        ));
+                    }
+                    if extract_embedded_llvmbc && !dtlto_cfg.transparent_dtlto {
+                        env_vars.push((
+                            crate::worker::lld_driver::ENV_LLD_DTLTO_EXTRACT_EMBEDDED.to_string(),
                             "1".to_string(),
                         ));
                     }
@@ -6261,11 +6273,7 @@ impl Executor for LocalProcessExecutor {
                             cas: dtlto_cfg.cas.clone(),
                             rlib_split_fetcher: dtlto_cfg.rlib_split_fetcher.clone(),
                             rlib_split_publisher: dtlto_cfg.rlib_split_publisher.clone(),
-                            force_extract_embedded_llvmbc: dtlto_cfg.transparent_dtlto
-                                || (dtlto_cfg.scoped_rlib_dtlto
-                                    && crate::action_key::args_have_effective_thin_lto_only(
-                                        &expanded_args,
-                                    )),
+                            force_extract_embedded_llvmbc: extract_embedded_llvmbc,
                         });
                     }
                 }
@@ -6391,6 +6399,7 @@ impl Executor for LocalProcessExecutor {
                     .env_remove(crate::worker::lld_driver::ENV_LLD_DTLTO_HELPER)
                     .env_remove(crate::worker::lld_driver::ENV_LLD_DTLTO_FALLBACK_SENTINEL)
                     .env_remove(crate::worker::lld_driver::ENV_LLD_DTLTO_TRANSPARENT)
+                    .env_remove(crate::worker::lld_driver::ENV_LLD_DTLTO_EXTRACT_EMBEDDED)
                     .env_remove(crate::worker::lld_driver::ENV_LLD_DTLTO_HOST_STAGE)
                     .env_remove(crate::worker::lld_driver::ENV_LLD_MOLD_BIN);
                 if non_ns_ws_manifest_staged
@@ -19837,5 +19846,19 @@ with open(out_dir + "/output.dwo", "wb") as f:
         assert!(abort3.remote_dwo_outputs.lock().unwrap().is_empty());
         assert!(abort3.prelink_cas_pins.lock().unwrap().is_empty());
         assert!(abort3.pending_prelink.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn should_strip_dtlto_env_key_includes_extract_embedded() {
+        assert!(should_strip_dtlto_env_key(
+            crate::worker::lld_driver::ENV_LLD_DTLTO_EXTRACT_EMBEDDED
+        ));
+        assert!(should_strip_dtlto_env_key(
+            crate::worker::lld_driver::ENV_LLD_DTLTO_TRANSPARENT
+        ));
+        assert!(should_strip_dtlto_env_key(
+            crate::worker::lld_driver::ENV_LLD_DTLTO_HOST_STAGE
+        ));
+        assert!(!should_strip_dtlto_env_key("CARGO_PKG_NAME"));
     }
 }
