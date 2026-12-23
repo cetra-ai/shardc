@@ -154,6 +154,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
     "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
     "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_THINLTO_SCOPE",
+    "SHARDC_THINLTO_CODEGEN_UNITS",
     "SHARDC_DIRECT_FETCH",
     "SHARDC_BUILD_ID",
     "SHARDC_AUTH_TOKEN",
@@ -1983,7 +1985,7 @@ fn write_client_config(dir: &Path, coord_url: &str, tenant_secret: &AuthTokenSec
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{coord_url}\"\nauth_token_file = \"{}\"\nallow_insecure_http_token = true\nthin_target = true\nthin_binaries = \"off\"\nlocal_ac_enabled = false\n",
+            "[client]\ncoordinator_url = \"{coord_url}\"\nauth_token_file = \"{}\"\nallow_insecure_http_token = true\nthin_target = true\nthin_binaries = \"off\"\nthinlto_scope = \"full\"\nlocal_ac_enabled = false\n",
             token_path.display()
         ),
     );
@@ -3011,7 +3013,7 @@ async fn m5_kvm_link_leader_vsock_bridge_enforces_trust_boundary_parks_zero_slot
             .unwrap();
         assert_output_ok(&cold_out, "KVM cold transparent -C lto=thin build");
 
-        let app_bin = ws.path().join("target/shardc/release/bin_app");
+        let app_bin = ws.path().join("target/shardc-full/release/bin_app");
         assert_is_elf64_executable_0755(&app_bin);
         assert_eq!(run_binary_stdout(&app_bin).await, "m5-cold:40");
 
@@ -3276,7 +3278,7 @@ async fn m5_kvm_link_leader_vsock_bridge_enforces_trust_boundary_parks_zero_slot
             .unwrap();
         assert_output_ok(&fb_out, "KVM whole-link fallback build");
 
-        let app_bin = ws.path().join("target/shardc/release/bin_app");
+        let app_bin = ws.path().join("target/shardc-full/release/bin_app");
         assert_is_elf64_executable_0755(&app_bin);
         assert_eq!(run_binary_stdout(&app_bin).await, "m5-fb:40");
 

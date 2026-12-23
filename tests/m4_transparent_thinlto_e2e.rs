@@ -115,6 +115,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
     "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
     "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_THINLTO_SCOPE",
+    "SHARDC_THINLTO_CODEGEN_UNITS",
     "SHARDC_DIRECT_FETCH",
     "SHARDC_BUILD_ID",
     "SHARDC_AUTH_TOKEN",
@@ -1477,6 +1479,27 @@ fn write_client_config(dir: &Path, coord_url: &str, tenant_secret: &AuthTokenSec
     write_file(
         &cfg_path,
         &format!(
+            "[client]\ncoordinator_url = \"{coord_url}\"\nauth_token_file = \"{}\"\nallow_insecure_http_token = true\nthin_target = true\nthin_binaries = \"off\"\nthinlto_scope = \"full\"\nlocal_ac_enabled = false\n",
+            token_path.display()
+        ),
+    );
+    cfg_path
+}
+
+fn write_default_client_config(
+    dir: &Path,
+    coord_url: &str,
+    tenant_secret: &AuthTokenSecret,
+) -> PathBuf {
+    let token_path = dir.join("tenant.token");
+    write_file(&token_path, tenant_secret.as_str());
+    #[cfg(unix)]
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let cfg_path = dir.join("shardc.toml");
+    write_file(
+        &cfg_path,
+        &format!(
             "[client]\ncoordinator_url = \"{coord_url}\"\nauth_token_file = \"{}\"\nallow_insecure_http_token = true\nthin_target = true\nthin_binaries = \"off\"\nlocal_ac_enabled = false\n",
             token_path.display()
         ),
@@ -1601,7 +1624,7 @@ async fn m4_transparent_lto_thin_distributes_unmodified_rlibs_and_hits_cloud_cac
         "bin_app link_mode: {bin_rec:?}"
     );
 
-    let app_bin = ws.path().join("target/shardc/release/bin_app");
+    let app_bin = ws.path().join("target/shardc-full/release/bin_app");
     assert_is_elf64_executable_0755(&app_bin);
     assert_eq!(run_binary_stdout(&app_bin).await, "m4-cold:40");
 
@@ -1694,7 +1717,7 @@ async fn m4_transparent_lto_thin_distributes_unmodified_rlibs_and_hits_cloud_cac
     coord.wait_for_dtlto_transient_empty().await;
 
     // Locate `lib_dep`'s `.rlib` on disk to verify it remains untouched across the PR edit.
-    let deps_dir = ws.path().join("target/shardc/release/deps");
+    let deps_dir = ws.path().join("target/shardc-full/release/deps");
     let rlib_mtime_before = fs::read_dir(&deps_dir)
         .unwrap()
         .filter_map(Result::ok)
@@ -1703,7 +1726,7 @@ async fn m4_transparent_lto_thin_distributes_unmodified_rlibs_and_hits_cloud_cac
             let s = name.to_string_lossy();
             s.starts_with("liblib_dep-") && s.ends_with(".rlib")
         })
-        .expect("expected liblib_dep-*.rlib in target/shardc/release/deps")
+        .expect("expected liblib_dep-*.rlib in target/shardc-full/release/deps")
         .metadata()
         .unwrap()
         .modified()
@@ -1898,7 +1921,7 @@ async fn m4_transparent_lto_thin_whole_link_fallback_retries_original_thin_lto_a
         "bin_app link_mode: {bin_rec:?}"
     );
 
-    let app_bin = ws.path().join("target/shardc/release/bin_app");
+    let app_bin = ws.path().join("target/shardc-full/release/bin_app");
     assert_is_elf64_executable_0755(&app_bin);
     assert_eq!(run_binary_stdout(&app_bin).await, "m4-fallback:40");
 
@@ -2059,7 +2082,7 @@ async fn m4_transparent_thinlto_kill_switch_and_disqualifiers_bypass_dtlto() {
         bin_rec1.dtlto_telemetry.is_none(),
         "kill-switch build must emit no dtlto_telemetry: {bin_rec1:?}"
     );
-    let bin1 = ws1.path().join("target/shardc/release/bin_app");
+    let bin1 = ws1.path().join("target/shardc-full/release/bin_app");
     assert_is_elf64_executable_0755(&bin1);
     assert_eq!(run_binary_stdout(&bin1).await, "m4-kill-switch:40");
 
@@ -2097,7 +2120,7 @@ async fn m4_transparent_thinlto_kill_switch_and_disqualifiers_bypass_dtlto() {
         .unwrap();
     assert_output_ok(&out2, "Test 3b -C instrument-coverage build");
 
-    let bin2 = ws2.path().join("target/shardc/release/bin_app");
+    let bin2 = ws2.path().join("target/shardc-full/release/bin_app");
     assert_is_elf64_executable_0755(&bin2);
     let profraw_pattern = scratch.path().join("m4_cov_%p.profraw");
     let bin2_out = Command::new(&bin2)
@@ -2152,7 +2175,7 @@ async fn m4_transparent_thinlto_kill_switch_and_disqualifiers_bypass_dtlto() {
         .unwrap();
     assert_output_ok(&out3, "Test 3c cdylib -C lto=thin build");
 
-    let cdylib_so = ws3.path().join("target/shardc/release/libcdylib_app.so");
+    let cdylib_so = ws3.path().join("target/shardc-full/release/libcdylib_app.so");
     assert!(
         cdylib_so.is_file(),
         "expected compiled cdylib at {}",
@@ -2186,6 +2209,247 @@ async fn m4_transparent_thinlto_kill_switch_and_disqualifiers_bypass_dtlto() {
         wire.backend_tasks
     );
     eprintln!("m4 Test 3 verified: kill-switch, -C instrument-coverage, and cdylib all bypassed DTLTO cleanly");
+
+    coord.wait_for_dtlto_transient_empty().await;
+    env.shutdown_daemon().await;
+    w_leader.shutdown().await;
+    w_peer.shutdown().await;
+    coord.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m4_default_full_libs_and_auto_cgu_uses_scoped_rlib_dtlto_and_prelink_hit() {
+    let pair = discover_dtlto_host_pair();
+
+    let coord = MultiTenantTestCoordinator::start_with_config(|_| {}).await;
+    let tenant_secret = coord.create_token(
+        AuthRole::Tenant,
+        Some("acme"),
+        None,
+        Some(TenantQuotas::pro()),
+        "m4-t4-tenant",
+    );
+    let leader_secret = coord.create_token(
+        AuthRole::Worker,
+        None,
+        Some("w-leader"),
+        None,
+        "m4-t4-leader",
+    );
+    let peer_secret = coord.create_token(
+        AuthRole::Worker,
+        None,
+        Some("w-peer"),
+        None,
+        "m4-t4-peer",
+    );
+
+    let worker_proxy = WorkerDtltoProxy::start(
+        coord.channel.clone(),
+        HashSet::from(["w-leader".to_string()]),
+        HashSet::from(["w-peer".to_string()]),
+    )
+    .await;
+    let client_proxy = ClientProxy::start(coord.channel.clone()).await;
+
+    let w_leader = RealWorkerHandle::spawn(&worker_proxy.proxy_url, "w-leader", leader_secret, 1);
+    let w_peer = RealWorkerHandle::spawn(&worker_proxy.proxy_url, "w-peer", peer_secret, 2);
+    coord.wait_for_worker_registered("w-leader").await;
+    coord.wait_for_worker_registered("w-peer").await;
+
+    let env = ClientTestEnv::new(pair.rustup_name.clone());
+    let ws = TempDir::new().unwrap();
+    write_unmodified_rlib_workspace(ws.path(), "m4-default-cold");
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"lib_dep\", \"bin_app\"]\n\n[profile.release]\nlto = \"thin\"\ncodegen-units = 1\n",
+    );
+    env.generate_lockfile(ws.path()).await;
+
+    let scratch = TempDir::new().unwrap();
+    let cfg_path =
+        write_default_client_config(scratch.path(), &client_proxy.proxy_url, &tenant_secret);
+    let cold_trace_path = scratch.path().join("trace_cold.jsonl");
+
+    // 1. Cold build with zero thinlto_scope / thinlto_codegen_units overrides.
+    let cold_out = env
+        .shardc_command(
+            ws.path(),
+            &[
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "cargo",
+                "build",
+                "--release",
+            ],
+        )
+        .env("SHARDC_TRACE_FILE", &cold_trace_path)
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(
+        &cold_out,
+        "Test 4 cold default FullLibs + Auto CGU release build",
+    );
+
+    let app_bin = ws.path().join("target/shardc/release/bin_app");
+    assert_is_elf64_executable_0755(&app_bin);
+    assert_eq!(run_binary_stdout(&app_bin).await, "m4-default-cold:40");
+
+    let cold_execs = client_proxy.executions().await;
+    let lib_exec = cold_execs
+        .iter()
+        .find(|e| e.crate_name.as_deref() == Some("lib_dep"))
+        .expect("expected ExecuteRequest for lib_dep");
+    assert!(
+        lib_exec
+            .request
+            .normalized_args
+            .iter()
+            .any(|a| a.contains("codegen-units=16")),
+        "expected Auto CGU to lift lib_dep codegen-units=1 -> 16: {:?}",
+        lib_exec.request.normalized_args
+    );
+    assert!(
+        lib_exec
+            .request
+            .normalized_args
+            .iter()
+            .any(|a| a.contains("linker-plugin-lto")),
+        "FullLibs must preserve Cargo's linker-plugin-lto on lib_dep .rlib: {:?}",
+        lib_exec.request.normalized_args
+    );
+    assert!(
+        !lib_exec
+            .request
+            .normalized_args
+            .iter()
+            .any(|a| a.contains("embed-bitcode=no")),
+        "lib_dep .rlib must retain bitcode (no embed-bitcode=no): {:?}",
+        lib_exec.request.normalized_args
+    );
+
+    let bin_cold_exec = cold_execs
+        .iter()
+        .find(|e| e.crate_name.as_deref() == Some("bin_app"))
+        .expect("expected ExecuteRequest for cold bin_app");
+    assert_eq!(
+        bin_cold_exec.request.thinlto_mode,
+        ThinLtoMode::ScopedRlibDtlto as i32,
+        "default FullLibs must select ThinLtoMode::ScopedRlibDtlto for bin_app"
+    );
+    let bin_cold_ev = bin_cold_exec
+        .completed_event()
+        .expect("expected ExecuteEvent::Completed for cold bin_app");
+    let cold_tel = bin_cold_ev
+        .dtlto_telemetry
+        .as_ref()
+        .expect("expected ExecuteEvent.dtlto_telemetry on cold ScopedRlibDtlto bin_app");
+    assert!(
+        cold_tel.jobs >= 1 && cold_tel.misses >= 1,
+        "expected jobs >= 1 and misses >= 1 on cold ScopedRlibDtlto build, got {cold_tel:?}"
+    );
+
+    let cold_wire = worker_proxy.snapshot().await;
+    coord.wait_for_dtlto_transient_empty().await;
+
+    let deps_dir = ws.path().join("target/shardc/release/deps");
+    let rlib_mtime_before = fs::read_dir(&deps_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            s.starts_with("liblib_dep-") && s.ends_with(".rlib")
+        })
+        .expect("expected liblib_dep-*.rlib in target/shardc/release/deps")
+        .metadata()
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    // 2. Warm 1-line main.rs edit (same symbol set): must hit thinlto_prelink_v6 and bypass DTLTO.
+    fs::remove_file(&app_bin).unwrap();
+    write_bin_app_main(ws.path(), "m4-default-pr");
+
+    let pr_trace_path = scratch.path().join("trace_pr.jsonl");
+    let pr_out = env
+        .shardc_command(
+            ws.path(),
+            &[
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "cargo",
+                "build",
+                "--release",
+            ],
+        )
+        .env("SHARDC_TRACE_FILE", &pr_trace_path)
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(
+        &pr_out,
+        "Test 4 warm 1-line PR edit default FullLibs build",
+    );
+
+    let rlib_mtime_after = fs::read_dir(&deps_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            s.starts_with("liblib_dep-") && s.ends_with(".rlib")
+        })
+        .expect("expected liblib_dep-*.rlib after warm PR edit")
+        .metadata()
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(
+        rlib_mtime_before, rlib_mtime_after,
+        "lib_dep .rlib must remain unmodified on 1-line bin_app edit"
+    );
+
+    let all_execs = client_proxy.executions().await;
+    let bin_pr_exec = all_execs
+        .iter()
+        .skip(cold_execs.len())
+        .find(|e| e.crate_name.as_deref() == Some("bin_app"))
+        .expect("expected ExecuteRequest for warm PR-edited bin_app");
+    assert_eq!(
+        bin_pr_exec.request.thinlto_mode,
+        ThinLtoMode::ScopedRlibDtlto as i32
+    );
+    let bin_pr_ev = bin_pr_exec
+        .completed_event()
+        .expect("expected ExecuteEvent::Completed for warm PR-edited bin_app");
+    assert!(
+        bin_pr_ev.dtlto_telemetry.as_ref().is_none_or(|t| {
+            t.jobs == 0
+                && t.hits == 0
+                && t.misses == 0
+                && t.local_fallback_jobs == 0
+                && t.fallback_reason.is_empty()
+        }),
+        "expected thinlto_prelink_v6 hit to bypass DTLTO on warm 1-line edit, got {:?}",
+        bin_pr_ev.dtlto_telemetry
+    );
+
+    let pr_wire = worker_proxy.snapshot().await;
+    assert_eq!(
+        pr_wire.batch_submits.len(),
+        cold_wire.batch_submits.len(),
+        "expected 0 new DTLTO batch_submits on thinlto_prelink_v6 hit"
+    );
+    assert_eq!(
+        pr_wire.backend_tasks.len(),
+        cold_wire.backend_tasks.len(),
+        "expected 0 new DTLTO backend_tasks on thinlto_prelink_v6 hit"
+    );
+
+    assert_is_elf64_executable_0755(&app_bin);
+    assert_eq!(run_binary_stdout(&app_bin).await, "m4-default-pr:40");
 
     coord.wait_for_dtlto_transient_empty().await;
     env.shutdown_daemon().await;

@@ -115,6 +115,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_TRACE_FILE",
     "SHARDC_THINLTO_LEADER",
     "SHARDC_THINLTO_SCOPE",
+    "SHARDC_THINLTO_CODEGEN_UNITS",
     "SHARDC_WORKER_MAX_JOBS",
     "SHARDC_WORKER_JOB_TIMEOUT_SECS",
     "SHARDC_WORKER_AUTO_INSTALL",
@@ -1502,7 +1503,7 @@ fn write_client_config(
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{coord_url}\"\nauth_token_file = \"{}\"\nallow_insecure_http_token = true\nthin_target = true\nthin_binaries = \"off\"\nlocal_ac_enabled = false\ncache_linked_binaries = false\n",
+            "[client]\ncoordinator_url = \"{coord_url}\"\nauth_token_file = \"{}\"\nallow_insecure_http_token = true\nthin_target = true\nthin_binaries = \"off\"\nthinlto_scope = \"full\"\nlocal_ac_enabled = false\ncache_linked_binaries = false\n",
             token_path.display()
         ),
     );

@@ -127,6 +127,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
     "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
     "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_THINLTO_SCOPE",
+    "SHARDC_THINLTO_CODEGEN_UNITS",
     "SHARDC_DIRECT_FETCH",
     "SHARDC_BUILD_ID",
     "SHARDC_AUTH_TOKEN",
@@ -1481,7 +1483,7 @@ fn write_client_config(
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{coord_url}\"\nauth_token_file = \"{}\"\nallow_insecure_http_token = true\nthin_target = true\nthin_binaries = \"off\"\nlocal_ac_enabled = false\n",
+            "[client]\ncoordinator_url = \"{coord_url}\"\nauth_token_file = \"{}\"\nallow_insecure_http_token = true\nthin_target = true\nthin_binaries = \"off\"\nthinlto_scope = \"full\"\nlocal_ac_enabled = false\n",
             token_path.display()
         ),
     );
@@ -1600,7 +1602,7 @@ async fn m2b_real_rust_linker_plugin_lto_binary_distributes_thinlto_across_peer_
         "app_bin link_mode: {bin_rec:?}"
     );
 
-    let app_bin = ws.path().join("target/shardc/debug/app_bin");
+    let app_bin = ws.path().join("target/shardc-full/debug/app_bin");
     assert_is_elf64_executable_0755(&app_bin);
     assert_eq!(run_binary_stdout(&app_bin).await, "m2b-t1-ok:40");
 
@@ -1795,7 +1797,7 @@ async fn m2b_tier1_per_module_local_fallback_and_tier2_whole_link_fallback_produ
             "app_bin link_mode: {bin_rec:?}"
         );
 
-        let app_bin = ws.path().join("target/shardc/debug/app_bin");
+        let app_bin = ws.path().join("target/shardc-full/debug/app_bin");
         assert_is_elf64_executable_0755(&app_bin);
         assert_eq!(run_binary_stdout(&app_bin).await, "m2b-tier1-ok:40");
 
@@ -1912,7 +1914,7 @@ async fn m2b_tier1_per_module_local_fallback_and_tier2_whole_link_fallback_produ
             "app_bin link_mode: {bin_rec:?}"
         );
 
-        let app_bin = ws.path().join("target/shardc/debug/app_bin");
+        let app_bin = ws.path().join("target/shardc-full/debug/app_bin");
         assert_is_elf64_executable_0755(&app_bin);
         assert_eq!(run_binary_stdout(&app_bin).await, "m2b-tier2-ok:40");
 

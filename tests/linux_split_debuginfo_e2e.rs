@@ -112,6 +112,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
     "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES",
     "SHARDC_THINLTO_LEADER",
+    "SHARDC_THINLTO_SCOPE",
+    "SHARDC_THINLTO_CODEGEN_UNITS",
     "SHARDC_DIRECT_FETCH",
     "SHARDC_BUILD_ID",
     "SHARDC_AUTH_TOKEN",
@@ -2169,7 +2171,7 @@ async fn linux_split_debuginfo_dtlto_zero_touch_leader_and_backtrace_e2e() {
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\nthin_target = true\n",
+            "[client]\ncoordinator_url = \"{}\"\nthin_target = true\nthinlto_scope = \"full\"\n",
             client_proxy.proxy_url
         ),
     );
@@ -2199,7 +2201,7 @@ async fn linux_split_debuginfo_dtlto_zero_touch_leader_and_backtrace_e2e() {
         .unwrap();
     assert_output_ok(&out1, "DTLTO split-debuginfo=unpacked build 1 (cold)");
 
-    let bin_path = ws.path().join("target/shardc/debug/app_bin");
+    let bin_path = ws.path().join("target/shardc-full/debug/app_bin");
     assert_is_elf64_executable_0755(&bin_path);
 
     let recs1 = parse_trace_jsonl(&trace1);
@@ -2209,7 +2211,7 @@ async fn linux_split_debuginfo_dtlto_zero_touch_leader_and_backtrace_e2e() {
     assert_eq!(bin_rec1.outcome, "remote_miss", "app_bin trace: {bin_rec1:?}");
 
     // 1. Verify submitted dwo_file_name paths are under client's absolute deps/dwo/app_bin*/*.dwo.
-    let expected_deps_dir = ws.path().join("target/shardc/debug/deps");
+    let expected_deps_dir = ws.path().join("target/shardc-full/debug/deps");
     let expected_deps_prefix = format!("{}/dwo/app_bin", expected_deps_dir.display());
     let submitted_dwo_names = worker_proxy
         .submitted_dwo_file_names
