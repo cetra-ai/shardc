@@ -442,7 +442,7 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn is_skipped_rlib_member(name: &str) -> bool {
+pub(crate) fn is_skipped_rlib_member(name: &str) -> bool {
     name == "lib.rmeta"
         || name == "lib.rmeta-link"
         || name.ends_with(".rmeta")
