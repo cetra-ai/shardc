@@ -3222,6 +3222,7 @@ async fn run_local_dtlto_distribute_inner_with_cache_max_bytes(
             wall_ms,
             local_fallback_jobs: 0,
             fallback_reason: String::new(),
+            ..Default::default()
         });
         return Ok(());
     }
@@ -3759,6 +3760,7 @@ async fn run_local_dtlto_distribute_inner_with_cache_max_bytes(
         wall_ms,
         local_fallback_jobs: local_jobs.len() as u64,
         fallback_reason: String::new(),
+        ..Default::default()
     });
     Ok(())
 }

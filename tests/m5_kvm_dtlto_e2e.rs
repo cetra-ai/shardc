@@ -2789,6 +2789,7 @@ async fn m5_kvm_link_leader_vsock_bridge_enforces_trust_boundary_parks_zero_slot
                             fallback_reason:
                                 "Bearer supersecrettoken12345 \x1b[31merr\x1b[0m https://alice:s3cret@example.com/p"
                                     .to_string(),
+                            ..Default::default()
                         }),
                     })),
                 },

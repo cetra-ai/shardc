@@ -27,6 +27,57 @@ pub struct DtltoTelemetry {
     pub local_fallback_jobs: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fallback_reason: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub stage_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub thin_link_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub parse_dist_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub s3_upload_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub materialize_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub final_link_ms: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub prelink_hit: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prelink_miss_reason: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub used_mold: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub coord_head_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub fleet_compute_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub slowest_task_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub slowest_bc_name: String,
+}
+
+impl DtltoTelemetry {
+    /// Returns `true` when all counters, phase timings, flags, and strings are empty/zero.
+    pub fn is_empty(&self) -> bool {
+        self.jobs == 0
+            && self.hits == 0
+            && self.misses == 0
+            && self.wall_ms == 0
+            && self.local_fallback_jobs == 0
+            && self.fallback_reason.is_empty()
+            && self.stage_ms == 0
+            && self.thin_link_ms == 0
+            && self.parse_dist_ms == 0
+            && self.s3_upload_ms == 0
+            && self.materialize_ms == 0
+            && self.final_link_ms == 0
+            && !self.prelink_hit
+            && self.prelink_miss_reason.is_empty()
+            && !self.used_mold
+            && self.coord_head_ms == 0
+            && self.fleet_compute_ms == 0
+            && self.slowest_task_ms == 0
+            && self.slowest_bc_name.is_empty()
+    }
 }
 
 /// Per-invocation remote pipeline timings and byte counters returned by the client daemon.
@@ -1182,6 +1233,7 @@ mod tests {
                 wall_ms: 200,
                 local_fallback_jobs: 1,
                 fallback_reason: "first attempt".to_string(),
+                ..Default::default()
             }),
             ..Default::default()
         });
@@ -1194,6 +1246,7 @@ mod tests {
                 wall_ms: 450,
                 local_fallback_jobs: 0,
                 fallback_reason: String::new(),
+                ..Default::default()
             }),
             ..Default::default()
         });
@@ -1219,6 +1272,7 @@ mod tests {
             wall_ms: 85,
             local_fallback_jobs: 0,
             fallback_reason: String::new(),
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(
@@ -1233,6 +1287,7 @@ mod tests {
             wall_ms: 320,
             local_fallback_jobs: 0,
             fallback_reason: String::new(),
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(
@@ -1248,6 +1303,7 @@ mod tests {
             wall_ms: 500,
             local_fallback_jobs: 2,
             fallback_reason: "peer timeout".to_string(),
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(
@@ -1263,6 +1319,7 @@ mod tests {
             wall_ms: 0,
             local_fallback_jobs: 0,
             fallback_reason: String::new(),
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(
@@ -1278,6 +1335,7 @@ mod tests {
             wall_ms: 0,
             local_fallback_jobs: 0,
             fallback_reason: "no clang backend".to_string(),
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(zero_job_fb, "shardc: ThinLTO fallback (no clang backend)");

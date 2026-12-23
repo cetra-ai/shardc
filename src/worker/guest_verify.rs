@@ -965,9 +965,14 @@ impl HostOutputBlobReceiver {
                             &[],
                             crate::telemetry::MAX_REASON_STR_BYTES,
                         );
+                        t.prelink_miss_reason = scrub_dtlto_ascii_128(&t.prelink_miss_reason);
                         t.jobs = 0;
                         t.hits = 0;
                         t.misses = 0;
+                        t.coord_head_ms = 0;
+                        t.fleet_compute_ms = 0;
+                        t.slowest_task_ms = 0;
+                        t.slowest_bc_name.clear();
                         t
                     })
                 } else {
@@ -1821,6 +1826,19 @@ pub fn verify_guest_dtlto_backend_outcome(
         dwo_bytes: None,
         duration_ms: done.duration_ms,
     }))
+}
+
+fn scrub_dtlto_ascii_128(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let scrubbed =
+        crate::telemetry::scrub_secrets_and_paths(raw, &[], crate::telemetry::MAX_REASON_STR_BYTES);
+    scrubbed
+        .chars()
+        .filter(|&c| c.is_ascii_graphic() || c == ' ')
+        .take(128)
+        .collect()
 }
 
 #[cfg(test)]
@@ -3418,6 +3436,19 @@ mod tests {
                         wall_ms: 50,
                         local_fallback_jobs: 2,
                         fallback_reason: "Bearer secret_token_123 failed".to_string(),
+                        stage_ms: 12,
+                        thin_link_ms: 7,
+                        parse_dist_ms: 2,
+                        s3_upload_ms: 3,
+                        materialize_ms: 9,
+                        final_link_ms: 15,
+                        prelink_hit: false,
+                        prelink_miss_reason: "miss \x1b[31m\n\t\u{2603} Bearer secret_token_123 ".repeat(8),
+                        used_mold: true,
+                        coord_head_ms: 777,
+                        fleet_compute_ms: 888,
+                        slowest_task_ms: 999,
+                        slowest_bc_name: "spoofed.bc".to_string(),
                     }),
                 },
                 &default_rustc_spec(),
@@ -3437,6 +3468,24 @@ mod tests {
                 assert_eq!(telem.wall_ms, 50);
                 assert_eq!(telem.local_fallback_jobs, 2);
                 assert!(!telem.fallback_reason.contains("secret_token_123"));
+                assert_eq!(telem.stage_ms, 12);
+                assert_eq!(telem.thin_link_ms, 7);
+                assert_eq!(telem.parse_dist_ms, 2);
+                assert_eq!(telem.s3_upload_ms, 3);
+                assert_eq!(telem.materialize_ms, 9);
+                assert_eq!(telem.final_link_ms, 15);
+                assert!(!telem.prelink_hit);
+                assert!(telem.used_mold);
+                assert!(telem.prelink_miss_reason.len() <= 128);
+                assert!(telem
+                    .prelink_miss_reason
+                    .chars()
+                    .all(|c| c.is_ascii_graphic() || c == ' '));
+                assert!(!telem.prelink_miss_reason.contains("secret_token_123"));
+                assert_eq!(telem.coord_head_ms, 0);
+                assert_eq!(telem.fleet_compute_ms, 0);
+                assert_eq!(telem.slowest_task_ms, 0);
+                assert!(telem.slowest_bc_name.is_empty());
             }
             other => panic!("expected Completed, got {other:?}"),
         }
@@ -3487,6 +3536,7 @@ mod tests {
                         wall_ms: 10,
                         local_fallback_jobs: 1,
                         fallback_reason: "smuggled telemetry".to_string(),
+                        ..Default::default()
                     }),
                 },
                 &default_rustc_spec(),

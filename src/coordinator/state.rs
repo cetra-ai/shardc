@@ -1028,6 +1028,17 @@ impl Drop for JobDwoOutputLease {
 }
 
 #[derive(Debug, Default)]
+struct DtltoCoordTelemetry {
+    jobs: u64,
+    hits: u64,
+    misses: u64,
+    coord_head_ms: u64,
+    fleet_compute_ms: u64,
+    slowest_task_ms: u64,
+    slowest_bc_name: String,
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct DtltoLeaderOutputLease {
     pub(crate) output_pins: Vec<PinGuard>,
     pub(crate) s3_pinned_digests: Vec<String>,
@@ -1036,6 +1047,10 @@ pub(crate) struct DtltoLeaderOutputLease {
     pub(crate) dtlto_jobs: u64,
     pub(crate) dtlto_hits: u64,
     pub(crate) dtlto_misses: u64,
+    pub(crate) coord_head_ms: u64,
+    pub(crate) fleet_compute_ms: u64,
+    pub(crate) slowest_task_ms: u64,
+    pub(crate) slowest_bc_name: String,
 }
 
 impl DtltoLeaderOutputLease {
@@ -1191,6 +1206,7 @@ struct DtltoBatchState {
     remaining_missing_digests: HashSet<String>,
     authorized_peer_tokens: HashSet<String>,
     remaining_jobs: usize,
+    running_started_at: Option<Instant>,
     leader_supports_s3_dtlto: bool,
     s3_transient_mode: bool,
     s3_transient_items: HashMap<String, BatchS3TransientItem>,
@@ -6080,7 +6096,7 @@ impl CoordinatorState {
             meta,
             mut cleanup,
             should_pump_dtlto,
-            dtlto_counts,
+            dtlto_coord,
             delta_base_digest,
             mut pending_grant,
             dwo_output_lease,
@@ -6092,11 +6108,15 @@ impl CoordinatorState {
             }
             let mut job = inner.in_flight_jobs.remove(job_id).expect("checked above");
             let dwo_output_lease = std::mem::take(&mut job.dwo_output_lease);
-            let dtlto_counts = (
-                job.dtlto_lease.dtlto_jobs,
-                job.dtlto_lease.dtlto_hits,
-                job.dtlto_lease.dtlto_misses,
-            );
+            let dtlto_coord = DtltoCoordTelemetry {
+                jobs: job.dtlto_lease.dtlto_jobs,
+                hits: job.dtlto_lease.dtlto_hits,
+                misses: job.dtlto_lease.dtlto_misses,
+                coord_head_ms: job.dtlto_lease.coord_head_ms,
+                fleet_compute_ms: job.dtlto_lease.fleet_compute_ms,
+                slowest_task_ms: job.dtlto_lease.slowest_task_ms,
+                slowest_bc_name: std::mem::take(&mut job.dtlto_lease.slowest_bc_name),
+            };
             let mut credits = Vec::new();
             if let Some(credit) = dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots) {
                 credits.push(credit);
@@ -6145,7 +6165,7 @@ impl CoordinatorState {
                 meta,
                 cleanup,
                 should_pump_dtlto,
-                dtlto_counts,
+                dtlto_coord,
                 delta_base_digest,
                 pending_grant,
                 dwo_output_lease,
@@ -6285,17 +6305,39 @@ impl CoordinatorState {
                     }
                     JobDwoOutputLease::default()
                 };
+                let merged_dtlto_telemetry =
+                    merge_dtlto_job_telemetry(dtlto_coord, dtlto_telemetry);
+                if let Some(ref t) = merged_dtlto_telemetry {
+                    tracing::info!(
+                        %job_id,
+                        worker_id = %meta.worker_id,
+                        jobs = t.jobs,
+                        hits = t.hits,
+                        misses = t.misses,
+                        wall_ms = t.wall_ms,
+                        stage_ms = t.stage_ms,
+                        thin_link_ms = t.thin_link_ms,
+                        parse_dist_ms = t.parse_dist_ms,
+                        s3_upload_ms = t.s3_upload_ms,
+                        coord_head_ms = t.coord_head_ms,
+                        fleet_compute_ms = t.fleet_compute_ms,
+                        slowest_task_ms = t.slowest_task_ms,
+                        slowest_bc_name = %t.slowest_bc_name,
+                        materialize_ms = t.materialize_ms,
+                        final_link_ms = t.final_link_ms,
+                        prelink_hit = t.prelink_hit,
+                        prelink_miss_reason = %t.prelink_miss_reason,
+                        used_mold = t.used_mold,
+                        local_fallback_jobs = t.local_fallback_jobs,
+                        "dtlto coordinator job telemetry"
+                    );
+                }
                 JobEvent::Completed {
                     result,
                     inline_outputs,
                     duration_ms,
                     dtlto_fallback,
-                    dtlto_telemetry: merge_dtlto_job_telemetry(
-                        dtlto_counts.0,
-                        dtlto_counts.1,
-                        dtlto_counts.2,
-                        dtlto_telemetry,
-                    ),
+                    dtlto_telemetry: merged_dtlto_telemetry,
                     binary_delta: validated_binary_delta,
                     dwo_output_lease: handed_off_dwo_lease,
                 }
@@ -6953,6 +6995,7 @@ impl CoordinatorState {
                         remaining_missing_digests,
                         authorized_peer_tokens: HashSet::new(),
                         remaining_jobs,
+                        running_started_at: None,
                         leader_supports_s3_dtlto,
                         s3_transient_mode,
                         s3_transient_items,
@@ -7115,6 +7158,7 @@ impl CoordinatorState {
         batch_id: &str,
         parent_job_id: &str,
         presigned_gets: Vec<(String, String, u64)>,
+        coord_head_ms: u64,
     ) -> Result<(), String> {
         {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
@@ -7140,7 +7184,12 @@ impl CoordinatorState {
             if !leader_is_active_locked(&inner, &batch.leader) {
                 return Err("DTLTO parent job is no longer active".to_string());
             }
-            if batch.remaining_jobs == 0 {
+            let batch_leader = batch.leader.clone();
+            let batch_remaining_jobs = batch.remaining_jobs;
+            if let Some(lease) = leader_lease_mut_locked(&mut inner, &batch_leader) {
+                lease.coord_head_ms = lease.coord_head_ms.saturating_add(coord_head_ms);
+            }
+            if batch_remaining_jobs == 0 {
                 let mut cleanup = DtltoCleanupWork::default();
                 if let Some(batch) = inner.dtlto_batches.remove(batch_id) {
                     cleanup.s3_delete_keys.extend(batch.s3_input_cleanup_keys);
@@ -7160,6 +7209,7 @@ impl CoordinatorState {
                     }
                 }
                 batch.phase = DtltoBatchPhase::Running;
+                batch.running_started_at = Some(Instant::now());
                 std::mem::take(&mut batch.jobs)
             };
             jobs.sort_by_key(|(spec, _)| (std::cmp::Reverse(spec.primary_bc_raw_size), spec.job_index));
@@ -7779,6 +7829,7 @@ impl CoordinatorState {
                     .get_mut(batch_id)
                     .expect("checked above");
                 batch.phase = DtltoBatchPhase::Running;
+                batch.running_started_at = Some(Instant::now());
                 std::mem::take(&mut batch.jobs)
             };
             jobs.sort_by_key(|(spec, _)| (std::cmp::Reverse(spec.primary_bc_raw_size), spec.job_index));
@@ -8414,6 +8465,7 @@ impl CoordinatorState {
                             remaining_missing_digests: HashSet::new(),
                             authorized_peer_tokens: HashSet::new(),
                             remaining_jobs,
+                            running_started_at: None,
                             leader_supports_s3_dtlto: true,
                             s3_transient_mode: true,
                             s3_transient_items,
@@ -8676,6 +8728,7 @@ impl CoordinatorState {
                     }
                 }
                 batch_mut.phase = DtltoBatchPhase::Running;
+                batch_mut.running_started_at = Some(Instant::now());
                 std::mem::take(&mut batch_mut.jobs)
             };
             jobs.sort_by_key(|(spec, _)| {
@@ -9259,6 +9312,10 @@ impl CoordinatorState {
                     authed_leader_cas_digest,
                     transient_s3_key,
                 );
+                if done.duration_ms > lease.slowest_task_ms {
+                    lease.slowest_task_ms = done.duration_ms;
+                    lease.slowest_bc_name = scrub_dtlto_ascii_128(&task.job_spec.primary_bc_name);
+                }
                 let (dwo_digest, dwo_raw_size) = if let Some((dwo_d, dwo_sz)) = verified_dwo {
                     match &leader {
                         DtltoLeaderKind::Worker { parent_job_id, .. } => {
@@ -14148,6 +14205,12 @@ fn mark_dtlto_job_finished_locked(
         false
     };
     if finished && let Some(batch) = inner.dtlto_batches.remove(batch_id) {
+        if let Some(started) = batch.running_started_at {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if let Some(lease) = leader_lease_mut_locked(inner, &batch.leader) {
+                lease.fleet_compute_ms = lease.fleet_compute_ms.saturating_add(elapsed_ms);
+            }
+        }
         clear_client_session_active_batch_locked(inner, &batch.leader, batch_id);
         for peer_token_id in batch.authorized_peer_tokens {
             cleanup
@@ -14913,13 +14976,37 @@ fn inc_tenant_active(inner: &mut RegistryInner, ns: &str, delta: usize) {
     }
 }
 
+fn scrub_dtlto_ascii_128(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let scrubbed =
+        crate::telemetry::scrub_secrets_and_paths(raw, &[], crate::telemetry::MAX_REASON_STR_BYTES);
+    scrubbed
+        .chars()
+        .filter(|&c| c.is_ascii_graphic() || c == ' ')
+        .take(128)
+        .collect()
+}
+
 fn merge_dtlto_job_telemetry(
-    jobs: u64,
-    hits: u64,
-    misses: u64,
+    coord: DtltoCoordTelemetry,
     worker_telemetry: Option<DtltoJobTelemetry>,
 ) -> Option<DtltoJobTelemetry> {
-    let (wall_ms, local_fallback_jobs, fallback_reason) = match worker_telemetry {
+    let (
+        wall_ms,
+        local_fallback_jobs,
+        fallback_reason,
+        stage_ms,
+        thin_link_ms,
+        parse_dist_ms,
+        s3_upload_ms,
+        materialize_ms,
+        final_link_ms,
+        prelink_hit,
+        prelink_miss_reason,
+        used_mold,
+    ) = match worker_telemetry {
         Some(t) => (
             t.wall_ms,
             t.local_fallback_jobs,
@@ -14932,25 +15019,74 @@ fn merge_dtlto_job_telemetry(
                     crate::telemetry::MAX_REASON_STR_BYTES,
                 )
             },
+            t.stage_ms,
+            t.thin_link_ms,
+            t.parse_dist_ms,
+            t.s3_upload_ms,
+            t.materialize_ms,
+            t.final_link_ms,
+            t.prelink_hit,
+            scrub_dtlto_ascii_128(&t.prelink_miss_reason),
+            t.used_mold,
         ),
-        None => (0, 0, String::new()),
+        None => (
+            0,
+            0,
+            String::new(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            false,
+            String::new(),
+            false,
+        ),
     };
-    if jobs == 0
-        && hits == 0
-        && misses == 0
+    let slowest_bc_name = scrub_dtlto_ascii_128(&coord.slowest_bc_name);
+    if coord.jobs == 0
+        && coord.hits == 0
+        && coord.misses == 0
         && wall_ms == 0
         && local_fallback_jobs == 0
         && fallback_reason.is_empty()
+        && stage_ms == 0
+        && thin_link_ms == 0
+        && parse_dist_ms == 0
+        && s3_upload_ms == 0
+        && materialize_ms == 0
+        && final_link_ms == 0
+        && !prelink_hit
+        && prelink_miss_reason.is_empty()
+        && !used_mold
+        && coord.coord_head_ms == 0
+        && coord.fleet_compute_ms == 0
+        && coord.slowest_task_ms == 0
+        && slowest_bc_name.is_empty()
     {
         None
     } else {
         Some(DtltoJobTelemetry {
-            jobs,
-            hits,
-            misses,
+            jobs: coord.jobs,
+            hits: coord.hits,
+            misses: coord.misses,
             wall_ms,
             local_fallback_jobs,
             fallback_reason,
+            stage_ms,
+            thin_link_ms,
+            parse_dist_ms,
+            s3_upload_ms,
+            materialize_ms,
+            final_link_ms,
+            prelink_hit,
+            prelink_miss_reason,
+            used_mold,
+            coord_head_ms: coord.coord_head_ms,
+            fleet_compute_ms: coord.fleet_compute_ms,
+            slowest_task_ms: coord.slowest_task_ms,
+            slowest_bc_name,
         })
     }
 }
@@ -30588,6 +30724,7 @@ mod tests {
                 "batch-s3-1",
                 &leader_job.job_id,
                 presigned_gets,
+                7,
             )
             .unwrap();
 
@@ -31040,6 +31177,7 @@ mod tests {
                 "batch-tkt-1",
                 &leader_job.job_id,
                 presigned_gets,
+                5,
             )
             .unwrap();
 
@@ -31660,6 +31798,80 @@ mod tests {
             vec!["cas/acme/batch/out/1.zst".to_string()]
         );
         assert!(cleanup_none.remove_worker_auths.is_empty());
+    }
+
+    #[test]
+    fn dtlto_merge_job_telemetry_preserves_worker_and_stamps_coord() {
+        let worker_tel = DtltoJobTelemetry {
+            jobs: 0,
+            hits: 0,
+            misses: 0,
+            wall_ms: 120,
+            local_fallback_jobs: 1,
+            fallback_reason: "Bearer ghp_secret_tok".to_string(),
+            stage_ms: 11,
+            thin_link_ms: 22,
+            parse_dist_ms: 3,
+            s3_upload_ms: 14,
+            materialize_ms: 19,
+            final_link_ms: 31,
+            prelink_hit: false,
+            prelink_miss_reason: "miss\x1b[31m\n\t\u{2603} ".repeat(12),
+            used_mold: true,
+            coord_head_ms: 999,
+            fleet_compute_ms: 888,
+            slowest_task_ms: 777,
+            slowest_bc_name: "spoofed.bc".to_string(),
+        };
+        let coord = DtltoCoordTelemetry {
+            jobs: 16,
+            hits: 10,
+            misses: 6,
+            coord_head_ms: 8,
+            fleet_compute_ms: 95,
+            slowest_task_ms: 64,
+            slowest_bc_name: "slow_cgu\x1b[31m.rcgu.bc".to_string(),
+        };
+        let merged = merge_dtlto_job_telemetry(coord, Some(worker_tel)).unwrap();
+        assert_eq!(merged.jobs, 16);
+        assert_eq!(merged.hits, 10);
+        assert_eq!(merged.misses, 6);
+        assert_eq!(merged.wall_ms, 120);
+        assert_eq!(merged.local_fallback_jobs, 1);
+        assert!(!merged.fallback_reason.contains("ghp_secret_tok"));
+        assert_eq!(merged.stage_ms, 11);
+        assert_eq!(merged.thin_link_ms, 22);
+        assert_eq!(merged.parse_dist_ms, 3);
+        assert_eq!(merged.s3_upload_ms, 14);
+        assert_eq!(merged.materialize_ms, 19);
+        assert_eq!(merged.final_link_ms, 31);
+        assert!(!merged.prelink_hit);
+        assert!(merged.prelink_miss_reason.len() <= 128);
+        assert!(merged
+            .prelink_miss_reason
+            .chars()
+            .all(|c| c.is_ascii_graphic() || c == ' '));
+        assert!(merged.used_mold);
+        assert_eq!(merged.coord_head_ms, 8);
+        assert_eq!(merged.fleet_compute_ms, 95);
+        assert_eq!(merged.slowest_task_ms, 64);
+        assert_eq!(merged.slowest_bc_name, "slow_cgu.rcgu.bc");
+
+        // A 0-ms prelink hit (jobs == 0 && wall_ms == 0) must NOT be dropped.
+        let zero_ms_hit = DtltoJobTelemetry {
+            prelink_hit: true,
+            prelink_miss_reason: "hit".to_string(),
+            used_mold: true,
+            ..Default::default()
+        };
+        let kept = merge_dtlto_job_telemetry(DtltoCoordTelemetry::default(), Some(zero_ms_hit))
+            .expect("0-ms prelink hit must not be dropped");
+        assert!(kept.prelink_hit);
+        assert_eq!(kept.prelink_miss_reason, "hit");
+        assert!(kept.used_mold);
+
+        // Completely empty coordinator + None worker drops to None.
+        assert!(merge_dtlto_job_telemetry(DtltoCoordTelemetry::default(), None).is_none());
     }
 
     #[tokio::test]

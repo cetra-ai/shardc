@@ -498,6 +498,7 @@ async fn finish_parent_job(
                     wall_ms,
                     local_fallback_jobs: 0,
                     fallback_reason: String::new(),
+                    ..Default::default()
                 }),
                 dtlto_fallback: false,
                 binary_delta: None,

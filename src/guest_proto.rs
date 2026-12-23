@@ -2135,6 +2135,7 @@ mod tests {
             wall_ms: 40,
             local_fallback_jobs: 1,
             fallback_reason: String::new(),
+            ..Default::default()
         };
 
         let requests = vec![

@@ -1848,6 +1848,17 @@ struct DtltoHostStageContext {
     force_extract_embedded_llvmbc: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+struct DtltoPhaseTelemetry {
+    stage_ms: u64,
+    parse_dist_ms: u64,
+    s3_upload_ms: u64,
+    materialize_ms: u64,
+    prelink_hit: bool,
+    prelink_miss_reason: String,
+    used_mold: bool,
+}
+
 #[derive(Default)]
 struct DtltoAbortState {
     active_batch_id: std::sync::Mutex<Option<String>>,
@@ -1875,6 +1886,7 @@ struct DtltoAbortState {
     /// `CleanupForFallback`, `Distribute` error, or transparent DTLTO retry.
     tier1_dwo_rels: std::sync::Mutex<Vec<PathBuf>>,
     staged_bc_digests: std::sync::Mutex<HashMap<String, (String, u64)>>,
+    telemetry: std::sync::Mutex<DtltoPhaseTelemetry>,
 }
 
 enum DtltoConnOutcome {
@@ -2892,6 +2904,7 @@ async fn handle_dtlto_ipc_connection(
                 )?;
                 let mut cand_opt = None;
                 let mut hit_opt = None;
+                let prelink_enabled = ctx.prelink_cache.is_some() && ctx.cas.is_some();
                 if staged.outcome.staged_bitcode_count > 0
                     && let (Some(prelink_cache), Some(cas)) =
                         (ctx.prelink_cache.as_ref(), ctx.cas.as_ref())
@@ -2915,7 +2928,12 @@ async fn handle_dtlto_ipc_connection(
                         hit_opt = prelink_cache.lookup_and_pin(cand, cas);
                     }
                 }
-                Ok::<_, crate::worker::rlib_unpack::UnpackRlibsError>((staged, cand_opt, hit_opt))
+                Ok::<_, crate::worker::rlib_unpack::UnpackRlibsError>((
+                    staged,
+                    cand_opt,
+                    hit_opt,
+                    prelink_enabled,
+                ))
             });
 
             let stage_res: Result<(String, Vec<crate::worker::rlib_unpack::RlibUnpackPinGuard>), String> =
@@ -2945,8 +2963,10 @@ async fn handle_dtlto_ipc_connection(
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) = None;
                         match join_res {
-                            Ok(Ok((mut staged, cand_opt, hit_opt))) => {
+                            Ok(Ok((mut staged, cand_opt, hit_opt, prelink_enabled))) => {
                                 async {
+                                    let had_bitcode = staged.outcome.staged_bitcode_count > 0;
+                                    let had_cand = cand_opt.is_some();
                                     let mut prelink_cache_hit = false;
                                     let mut pending_cas_pins = Vec::new();
                                     let mut pending_remote_dwos = Vec::new();
@@ -3160,6 +3180,26 @@ async fn handle_dtlto_ipc_connection(
                                                     .unwrap_or_else(|e| e.into_inner()) =
                                                     staged.staged_bc_digests;
                                             }
+                                            let miss_reason = if prelink_cache_hit {
+                                                "hit"
+                                            } else if !prelink_enabled {
+                                                "disabled"
+                                            } else if !had_bitcode || !had_cand {
+                                                "ineligible"
+                                            } else {
+                                                "miss"
+                                            };
+                                            let used_mold =
+                                                prelink_cache_hit && dtlto_cfg.mold_bin.is_some();
+                                            {
+                                                let mut tel = abort_state
+                                                    .telemetry
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                tel.prelink_hit = prelink_cache_hit;
+                                                tel.prelink_miss_reason = miss_reason.to_string();
+                                                tel.used_mold = used_mold;
+                                            }
                                             serialized.push('\n');
                                             Ok((serialized, staged.pins))
                                         }
@@ -3192,6 +3232,13 @@ async fn handle_dtlto_ipc_connection(
                 };
 
             let wall_ms = u64::try_from(stage_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            {
+                let mut tel = abort_state
+                    .telemetry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                tel.stage_ms = tel.stage_ms.saturating_add(wall_ms);
+            }
             tracing::debug!(
                 job_id = %job_id,
                 stage_wall_ms = wall_ms,
@@ -3271,6 +3318,7 @@ async fn handle_dtlto_ipc_connection(
             .lock()
             .unwrap_or_else(|e| e.into_inner()),
     );
+    let parse_start = std::time::Instant::now();
     let parse_res = {
         let emit_dir_c = emit_dir.clone();
         let dtlto_dir_c = dtlto_dir.clone();
@@ -3294,6 +3342,14 @@ async fn handle_dtlto_ipc_connection(
         })
         .await
     };
+    let parse_dist_ms = u64::try_from(parse_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    {
+        let mut tel = abort_state
+            .telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tel.parse_dist_ms = tel.parse_dist_ms.saturating_add(parse_dist_ms);
+    }
 
     let parsed = match parse_res {
         Ok(Ok(p)) => p,
@@ -3352,11 +3408,20 @@ async fn handle_dtlto_ipc_connection(
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(batch_id.clone());
 
-    if let Err(err) = dtlto_cfg
+    let s3_upload_start = std::time::Instant::now();
+    let submit_res = dtlto_cfg
         .bridge
         .submit_and_upload_missing(parsed.submit.clone(), parsed.digest_to_host_file.clone())
-        .await
+        .await;
+    let s3_upload_ms = u64::try_from(s3_upload_start.elapsed().as_millis()).unwrap_or(u64::MAX);
     {
+        let mut tel = abort_state
+            .telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tel.s3_upload_ms = tel.s3_upload_ms.saturating_add(s3_upload_ms);
+    }
+    if let Err(err) = submit_res {
         *abort_state
             .active_batch_id
             .lock()
@@ -3437,6 +3502,7 @@ async fn handle_dtlto_ipc_connection(
     let mat_cancel = DtltoCancelToken::new();
     let mut rx_closed = false;
     let mut first_err: Option<String> = None;
+    let mut last_result_at: Option<std::time::Instant> = None;
 
     {
         let mut producer_fut = Box::pin(dtlto_cfg.bridge.run_batch_and_stream_job_results(
@@ -3497,6 +3563,7 @@ async fn handle_dtlto_ipc_connection(
                             }
                             seen[idx] = true;
                             received_count += 1;
+                            last_result_at = Some(std::time::Instant::now());
 
                             if res.compile_locally {
                                 local_jobs.push(idx);
@@ -4198,6 +4265,16 @@ async fn handle_dtlto_ipc_connection(
                         }
                     }
                 }
+            }
+            let materialize_ms = last_result_at
+                .map(|t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            {
+                let mut tel = abort_state
+                    .telemetry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                tel.materialize_ms = tel.materialize_ms.saturating_add(materialize_ms);
             }
             *abort_state
                 .remote_dwo_outputs
@@ -5623,8 +5700,28 @@ fn build_dtlto_job_telemetry(
     wall_ms: u64,
     local_fallback_jobs: u64,
     fallback_reason: Option<&str>,
+    thin_link_ms: u64,
+    final_link_ms: u64,
+    abort_state: &DtltoAbortState,
 ) -> Option<crate::proto::DtltoJobTelemetry> {
-    if wall_ms == 0 && local_fallback_jobs == 0 && fallback_reason.is_none() {
+    let phase = abort_state
+        .telemetry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if wall_ms == 0
+        && local_fallback_jobs == 0
+        && fallback_reason.is_none()
+        && phase.stage_ms == 0
+        && thin_link_ms == 0
+        && phase.parse_dist_ms == 0
+        && phase.s3_upload_ms == 0
+        && phase.materialize_ms == 0
+        && final_link_ms == 0
+        && !phase.prelink_hit
+        && phase.prelink_miss_reason.is_empty()
+        && !phase.used_mold
+    {
         None
     } else {
         Some(crate::proto::DtltoJobTelemetry {
@@ -5634,7 +5731,45 @@ fn build_dtlto_job_telemetry(
             wall_ms,
             local_fallback_jobs,
             fallback_reason: fallback_reason.unwrap_or_default().to_string(),
+            stage_ms: phase.stage_ms,
+            thin_link_ms,
+            parse_dist_ms: phase.parse_dist_ms,
+            s3_upload_ms: phase.s3_upload_ms,
+            materialize_ms: phase.materialize_ms,
+            final_link_ms,
+            prelink_hit: phase.prelink_hit,
+            prelink_miss_reason: phase.prelink_miss_reason,
+            used_mold: phase.used_mold,
+            coord_head_ms: 0,
+            fleet_compute_ms: 0,
+            slowest_task_ms: 0,
+            slowest_bc_name: String::new(),
         })
+    }
+}
+
+fn log_dtlto_worker_telemetry(
+    job_id: &str,
+    exit_code: i32,
+    telemetry: Option<&crate::proto::DtltoJobTelemetry>,
+) {
+    if let Some(t) = telemetry {
+        tracing::info!(
+            %job_id,
+            exit_code,
+            wall_ms = t.wall_ms,
+            stage_ms = t.stage_ms,
+            thin_link_ms = t.thin_link_ms,
+            parse_dist_ms = t.parse_dist_ms,
+            s3_upload_ms = t.s3_upload_ms,
+            materialize_ms = t.materialize_ms,
+            final_link_ms = t.final_link_ms,
+            prelink_hit = t.prelink_hit,
+            prelink_miss_reason = %t.prelink_miss_reason,
+            used_mold = t.used_mold,
+            local_fallback_jobs = t.local_fallback_jobs,
+            "dtlto worker link telemetry"
+        );
     }
 }
 
@@ -6154,6 +6289,8 @@ impl Executor for LocalProcessExecutor {
         let mut dtlto_wall_ms: u64 = 0;
         let mut dtlto_local_fallback_jobs: u64 = 0;
         let mut dtlto_fallback_reason: Option<String> = None;
+        let mut dtlto_thin_link_ms: u64 = 0;
+        let mut dtlto_final_link_ms: u64 = 0;
         let mut attempt = 0u8;
 
         let (stdout, stderr, mut bc_driver, pipelined_uploaded_digests) = 'attempt_loop: loop {
@@ -7495,6 +7632,8 @@ impl Executor for LocalProcessExecutor {
                                         let thin_link_ms = stage_done_at
                                             .map(|sd| st.saturating_duration_since(sd).as_millis() as u64)
                                             .unwrap_or(0);
+                                        dtlto_thin_link_ms =
+                                            dtlto_thin_link_ms.saturating_add(thin_link_ms);
                                         tracing::debug!(
                                             job_id = %ctx.job_id,
                                             thin_link_ms,
@@ -7547,8 +7686,14 @@ impl Executor for LocalProcessExecutor {
                             Ok(status) => {
                                 if dtlto_cfg_armed.is_some() {
                                     let final_link_ms = dist_done_at
-                                        .map(|dd| dd.elapsed().as_millis() as u64)
+                                        .or(stage_done_at)
+                                        .map(|t| {
+                                            u64::try_from(t.elapsed().as_millis())
+                                                .unwrap_or(u64::MAX)
+                                        })
                                         .unwrap_or(0);
+                                    dtlto_final_link_ms =
+                                        dtlto_final_link_ms.saturating_add(final_link_ms);
                                     tracing::debug!(
                                         job_id = %ctx.job_id,
                                         total_rustc_wall_ms = child_spawned_at.elapsed().as_millis() as u64,
@@ -7770,6 +7915,15 @@ impl Executor for LocalProcessExecutor {
                 stderr.push(b'\n');
             }
             stderr.extend_from_slice(format_oom_diagnostic_line(limit_bytes).as_bytes());
+            let dtlto_telemetry = build_dtlto_job_telemetry(
+                dtlto_wall_ms,
+                dtlto_local_fallback_jobs,
+                dtlto_fallback_reason.as_deref(),
+                dtlto_thin_link_ms,
+                dtlto_final_link_ms,
+                &dtlto_abort_state,
+            );
+            log_dtlto_worker_telemetry(&ctx.job_id, 137, dtlto_telemetry.as_ref());
             return ExecutionOutcome::Completed {
                 result: ActionResult {
                     exit_code: 137,
@@ -7784,11 +7938,7 @@ impl Executor for LocalProcessExecutor {
                 },
                 inline_outputs: Vec::new(),
                 dtlto_fallback,
-                dtlto_telemetry: build_dtlto_job_telemetry(
-                    dtlto_wall_ms,
-                    dtlto_local_fallback_jobs,
-                    dtlto_fallback_reason.as_deref(),
-                ),
+                dtlto_telemetry,
             };
         }
 
@@ -8103,6 +8253,15 @@ impl Executor for LocalProcessExecutor {
                     ));
                 }
             }
+            let dtlto_telemetry = build_dtlto_job_telemetry(
+                dtlto_wall_ms,
+                dtlto_local_fallback_jobs,
+                dtlto_fallback_reason.as_deref(),
+                dtlto_thin_link_ms,
+                dtlto_final_link_ms,
+                &dtlto_abort_state,
+            );
+            log_dtlto_worker_telemetry(&ctx.job_id, exit_code, dtlto_telemetry.as_ref());
             return ExecutionOutcome::Completed {
                 result: ActionResult {
                     exit_code,
@@ -8117,11 +8276,7 @@ impl Executor for LocalProcessExecutor {
                 },
                 inline_outputs: Vec::new(),
                 dtlto_fallback,
-                dtlto_telemetry: build_dtlto_job_telemetry(
-                    dtlto_wall_ms,
-                    dtlto_local_fallback_jobs,
-                    dtlto_fallback_reason.as_deref(),
-                ),
+                dtlto_telemetry,
             };
         }
 
@@ -9151,6 +9306,15 @@ impl Executor for LocalProcessExecutor {
             }
         }
 
+        let dtlto_telemetry = build_dtlto_job_telemetry(
+            dtlto_wall_ms,
+            dtlto_local_fallback_jobs,
+            dtlto_fallback_reason.as_deref(),
+            dtlto_thin_link_ms,
+            dtlto_final_link_ms,
+            &dtlto_abort_state,
+        );
+        log_dtlto_worker_telemetry(&ctx.job_id, 0, dtlto_telemetry.as_ref());
         ExecutionOutcome::Completed {
             result: ActionResult {
                 exit_code: 0,
@@ -9171,11 +9335,7 @@ impl Executor for LocalProcessExecutor {
             },
             inline_outputs,
             dtlto_fallback,
-            dtlto_telemetry: build_dtlto_job_telemetry(
-                dtlto_wall_ms,
-                dtlto_local_fallback_jobs,
-                dtlto_fallback_reason.as_deref(),
-            ),
+            dtlto_telemetry,
         }
     }
 }
