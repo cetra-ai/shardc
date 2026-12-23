@@ -2216,7 +2216,12 @@ pub fn try_sync_cc_passthrough_fast_path(
     if !should_sync_cc_passthrough(is_cxx, is_msvc, args, &minimal_env) {
         return None;
     }
-    let self_exe = std::env::current_exe().unwrap_or_default();
+    let Ok(self_exe) = std::env::current_exe() else {
+        return None;
+    };
+    if self_exe.as_os_str().is_empty() {
+        return None;
+    }
     let path_env = std::env::var_os("PATH");
     let Ok(real_compiler) = resolve_real_compiler_no_config(
         is_cxx,
@@ -5215,7 +5220,6 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn cc_wrap_prefers_remote_clang_before_local_c_object_cache_and_falls_back_to_local_cache()
      {
