@@ -122,6 +122,7 @@ const TRIAL_NOTICE_COOLDOWN: Duration = Duration::from_secs(30);
 const SESSION_LEASE_LIVENESS_SAFETY_MARGIN: Duration = Duration::from_secs(5);
 const VERIFY_AND_PIN_AWAIT_TIMEOUT: Duration = Duration::from_secs(3);
 const VERIFY_AND_PIN_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_VERIFY_CHUNKS: usize = 4;
 const CLIENT_CAS_PIN_GRACE: Duration = Duration::ZERO;
 const MAX_LOCAL_CAS_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 const FIND_MISSING_BLOBS_CHUNK_SIZE: usize = 4_096;
@@ -5892,6 +5893,205 @@ async fn run_fifo_verify_runner(state: Arc<DaemonState>, coordinator_url: String
     }
 }
 
+async fn execute_verify_and_pin_chunk(
+    channel: CoordinatorChannel,
+    session_id: String,
+    known_cache_epoch: String,
+    digests: Vec<String>,
+) -> (
+    Instant,
+    Result<
+        Result<tonic::Response<crate::proto::VerifyAndPinOutputsResponse>, tonic::Status>,
+        tokio::time::error::Elapsed,
+    >,
+) {
+    let mut exec_client = ExecutionServiceClient::new(channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    let rpc_started = Instant::now();
+    let rpc_res = tokio::time::timeout(
+        VERIFY_AND_PIN_RPC_TIMEOUT,
+        exec_client.verify_and_pin_outputs(crate::proto::VerifyAndPinOutputsRequest {
+            session_id,
+            known_cache_epoch,
+            digests,
+        }),
+    )
+    .await;
+    (rpc_started, rpc_res)
+}
+
+async fn invalidate_verify_and_matching_lease(
+    state: &DaemonState,
+    coordinator_url: &str,
+    channel_gen: u64,
+) {
+    let mut leases = state.session_leases.lock().await;
+    if leases
+        .get(coordinator_url)
+        .is_some_and(|entry| entry.channel_gen == channel_gen)
+    {
+        leases.remove(coordinator_url);
+    }
+    state.invalidate_local_ac_verify(coordinator_url);
+}
+
+async fn purge_scope_on_epoch_mismatch(
+    state: &DaemonState,
+    local_ac: &Arc<crate::client::local_ac::LocalActionCache>,
+    coordinator_url: &str,
+    tenant_scope: &str,
+    resp: &crate::proto::VerifyAndPinOutputsResponse,
+) {
+    let local_ac_purge = Arc::clone(local_ac);
+    let coord_purge = coordinator_url.to_string();
+    let scope_purge = tenant_scope.to_string();
+    let epoch_purge = resp.cache_epoch.clone();
+    let max_bin_purge = resp.max_cached_binary_bytes;
+    match tokio::task::spawn_blocking(move || {
+        local_ac_purge.purge_scope_and_set_meta(
+            &coord_purge,
+            &scope_purge,
+            &epoch_purge,
+            max_bin_purge,
+        )
+    })
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(
+                coordinator_url = %coordinator_url,
+                tenant_scope = %tenant_scope,
+                cache_epoch = %resp.cache_epoch,
+                error = %err,
+                "failed to purge local action cache after epoch mismatch"
+            );
+        }
+        Err(join_err) => {
+            tracing::warn!(
+                coordinator_url = %coordinator_url,
+                tenant_scope = %tenant_scope,
+                cache_epoch = %resp.cache_epoch,
+                error = %join_err,
+                "purge_scope_and_set_meta task failed after epoch mismatch"
+            );
+        }
+    }
+    state.clear_remote_digests(coordinator_url);
+    state.invalidate_local_ac_verify(coordinator_url);
+}
+
+fn record_verified_chunk_digests(
+    chunk: &[String],
+    resp: crate::proto::VerifyAndPinOutputsResponse,
+    all_missing: &mut Vec<String>,
+    all_unpinned: &mut Vec<String>,
+    all_newly_pinned: &mut HashSet<String>,
+) {
+    let missing_set: HashSet<&str> = resp.missing_digests.iter().map(String::as_str).collect();
+    let unpinned_set: HashSet<&str> = resp.unpinned_digests.iter().map(String::as_str).collect();
+    for d in chunk {
+        if !missing_set.contains(d.as_str()) && !unpinned_set.contains(d.as_str()) {
+            all_newly_pinned.insert(d.clone());
+        }
+    }
+    all_missing.extend(resp.missing_digests);
+    all_unpinned.extend(resp.unpinned_digests);
+}
+
+enum ChunkVerifyStep {
+    Ok(crate::proto::VerifyAndPinOutputsResponse),
+    RetryAttempt,
+    Aborted,
+}
+
+async fn validate_verify_chunk_outcome(
+    state: &DaemonState,
+    local_ac: &Arc<crate::client::local_ac::LocalActionCache>,
+    coordinator_url: &str,
+    tenant_scope: &str,
+    channel_gen: u64,
+    session_id: &str,
+    chunk_idx: usize,
+    attempt: usize,
+    rpc_started: Instant,
+    rpc_res: Result<
+        Result<tonic::Response<crate::proto::VerifyAndPinOutputsResponse>, tonic::Status>,
+        tokio::time::error::Elapsed,
+    >,
+) -> ChunkVerifyStep {
+    let resp = match rpc_res {
+        Ok(Ok(r)) => r.into_inner(),
+        Ok(Err(status)) if status.code() == Code::Unimplemented => {
+            state.mark_verify_and_pin_unsupported(coordinator_url, channel_gen);
+            state.invalidate_local_ac_verify(coordinator_url);
+            return ChunkVerifyStep::Aborted;
+        }
+        Ok(Err(status)) if is_transport_status(&status) && chunk_idx == 0 && attempt == 0 => {
+            state.evict_channel(coordinator_url, channel_gen).await;
+            return ChunkVerifyStep::RetryAttempt;
+        }
+        Ok(Err(status)) => {
+            tracing::debug!(
+                %coordinator_url,
+                %status,
+                chunk_idx,
+                "VerifyAndPinOutputs failed; disabling local AC for current build"
+            );
+            invalidate_verify_and_matching_lease(state, coordinator_url, channel_gen).await;
+            return ChunkVerifyStep::Aborted;
+        }
+        Err(_) => {
+            tracing::debug!(
+                %coordinator_url,
+                chunk_idx,
+                "VerifyAndPinOutputs timed out; disabling local AC for current build"
+            );
+            invalidate_verify_and_matching_lease(state, coordinator_url, channel_gen).await;
+            return ChunkVerifyStep::Aborted;
+        }
+    };
+
+    if !state.is_channel_current(coordinator_url, channel_gen).await {
+        if chunk_idx == 0 && attempt == 0 {
+            return ChunkVerifyStep::RetryAttempt;
+        }
+        invalidate_verify_and_matching_lease(state, coordinator_url, channel_gen).await;
+        return ChunkVerifyStep::Aborted;
+    }
+
+    state.record_coordinator_rtt(
+        coordinator_url,
+        rpc_started.elapsed().as_secs_f64() * 1000.0,
+    );
+
+    if resp.cache_epoch.is_empty() {
+        invalidate_verify_and_matching_lease(state, coordinator_url, channel_gen).await;
+        return ChunkVerifyStep::Aborted;
+    }
+
+    {
+        let mut leases = state.session_leases.lock().await;
+        leases.insert(
+            coordinator_url.to_string(),
+            CoordinatorSessionLease {
+                session_id: session_id.to_string(),
+                channel_gen,
+                ttl_secs: resp.ttl_secs.max(1),
+                last_renewed: rpc_started,
+            },
+        );
+    }
+
+    if resp.epoch_mismatch {
+        purge_scope_on_epoch_mismatch(state, local_ac, coordinator_url, tenant_scope, &resp).await;
+        return ChunkVerifyStep::Aborted;
+    }
+
+    ChunkVerifyStep::Ok(resp)
+}
+
 async fn run_single_verify_pass(
     state: &DaemonState,
     coordinator_url: &str,
@@ -5930,77 +6130,95 @@ async fn run_single_verify_pass(
             break;
         }
 
-        if let Err(err) = local_ac.purge_unepoched_entries(coordinator_url, &tenant_scope) {
-            tracing::debug!(
-                %coordinator_url,
-                error = %err,
-                "local_ac purge_unepoched_entries failed"
-            );
-            state.invalidate_local_ac_verify(coordinator_url);
-            break;
-        }
+        let local_ac_read = Arc::clone(local_ac);
+        let coord_read = coordinator_url.to_string();
+        let scope_read = tenant_scope.clone();
+        let ws_read = workspace_key.to_string();
+        let read_res = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, Vec<String>)> {
+            local_ac_read.purge_unepoched_entries(&coord_read, &scope_read)?;
+            let known_cache_epoch = match local_ac_read.get_scope_meta(&coord_read, &scope_read)? {
+                Some(meta) => meta.cache_epoch,
+                None => String::new(),
+            };
+            let digests = if known_cache_epoch.is_empty() {
+                Vec::new()
+            } else {
+                local_ac_read.recent_remote_digests_for_workspace(
+                    &coord_read,
+                    &scope_read,
+                    &ws_read,
+                    crate::proto::MAX_VERIFY_AND_PIN_DIGESTS * 8,
+                )?
+            };
+            Ok((known_cache_epoch, digests))
+        })
+        .await;
 
-        let known_cache_epoch = match local_ac.get_scope_meta(coordinator_url, &tenant_scope) {
-            Ok(Some(meta)) => meta.cache_epoch,
-            Ok(None) => String::new(),
-            Err(err) => {
+        let (known_cache_epoch, digests) = match read_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(err)) => {
                 tracing::debug!(
                     %coordinator_url,
                     error = %err,
-                    "local_ac get_scope_meta failed"
+                    "local_ac verify read batch failed"
+                );
+                state.invalidate_local_ac_verify(coordinator_url);
+                break;
+            }
+            Err(join_err) => {
+                tracing::debug!(
+                    %coordinator_url,
+                    error = %join_err,
+                    "local_ac verify read batch task failed"
                 );
                 state.invalidate_local_ac_verify(coordinator_url);
                 break;
             }
         };
 
-        let digests = if known_cache_epoch.is_empty() {
-            Vec::new()
-        } else {
-            match local_ac.recent_remote_digests_for_workspace(
-                coordinator_url,
-                &tenant_scope,
-                workspace_key,
-                crate::proto::MAX_VERIFY_AND_PIN_DIGESTS * 8,
-            ) {
-                Ok(d) => d,
-                Err(err) => {
-                    tracing::debug!(
-                        %coordinator_url,
-                        error = %err,
-                        "local_ac recent_remote_digests_for_workspace failed"
-                    );
-                    state.invalidate_local_ac_verify(coordinator_url);
-                    break;
-                }
-            }
-        };
-
-        let session_id = {
+        let (is_live_session, session_id) = {
             let mut leases = state.session_leases.lock().await;
             if let Some(entry) = leases.get(coordinator_url)
                 && entry.channel_gen == channel_gen
             {
                 if lease_is_live(entry) {
-                    entry.session_id.clone()
+                    (true, entry.session_id.clone())
                 } else {
                     leases.remove(coordinator_url);
                     state.invalidate_local_ac_verify(coordinator_url);
-                    state.mint_session_id()
+                    (false, state.mint_session_id())
                 }
             } else {
-                state.mint_session_id()
+                (false, state.mint_session_id())
             }
         };
 
-        let chunks: Vec<&[String]> = if digests.is_empty() {
-            vec![&[]]
+        let (delta_digests, mut is_delta_pass) = if is_live_session && !known_cache_epoch.is_empty()
+        {
+            let guard = state
+                .local_ac_verify
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(st) = guard.get(coordinator_url)
+                && st.verified_channel_gen == channel_gen
+                && st.verified_session_id == session_id
+                && st.verified_cache_epoch == known_cache_epoch
+            {
+                let delta: Vec<String> = digests
+                    .iter()
+                    .filter(|d| !st.session_pinned_digests.contains(*d))
+                    .cloned()
+                    .collect();
+                let is_delta = delta.len() < digests.len();
+                (delta, is_delta)
+            } else {
+                (Vec::new(), false)
+            }
         } else {
-            digests
-                .chunks(crate::proto::MAX_VERIFY_AND_PIN_DIGESTS)
-                .collect()
+            (Vec::new(), false)
         };
 
+        let mut full_fallback_done = false;
         let mut all_missing: Vec<String> = Vec::new();
         let mut all_unpinned: Vec<String> = Vec::new();
         let mut all_newly_pinned: HashSet<String> = HashSet::new();
@@ -6010,166 +6228,211 @@ async fn run_single_verify_pass(
         let mut retry_attempt = false;
         let mut aborted = false;
 
-        for (chunk_idx, chunk) in chunks.iter().enumerate() {
-            let mut exec_client = ExecutionServiceClient::new(channel.clone())
-                .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-                .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
-            let rpc_started = Instant::now();
-            let rpc_res = tokio::time::timeout(
-                VERIFY_AND_PIN_RPC_TIMEOUT,
-                exec_client.verify_and_pin_outputs(crate::proto::VerifyAndPinOutputsRequest {
-                    session_id: session_id.clone(),
-                    known_cache_epoch: known_cache_epoch.clone(),
-                    digests: chunk.to_vec(),
-                }),
+        loop {
+            all_missing.clear();
+            all_unpinned.clear();
+            all_newly_pinned.clear();
+
+            let active_digests = if is_delta_pass {
+                &delta_digests
+            } else {
+                &digests
+            };
+            let chunks: Vec<&[String]> = if active_digests.is_empty() {
+                vec![&[]]
+            } else {
+                active_digests
+                    .chunks(crate::proto::MAX_VERIFY_AND_PIN_DIGESTS)
+                    .collect()
+            };
+
+            let (rpc_started0, rpc_res0) = execute_verify_and_pin_chunk(
+                channel.clone(),
+                session_id.clone(),
+                known_cache_epoch.clone(),
+                chunks[0].to_vec(),
             )
             .await;
 
-            let resp = match rpc_res {
-                Ok(Ok(r)) => r.into_inner(),
-                Ok(Err(status)) if status.code() == Code::Unimplemented => {
-                    state.mark_verify_and_pin_unsupported(coordinator_url, channel_gen);
-                    state.invalidate_local_ac_verify(coordinator_url);
-                    aborted = true;
-                    break;
-                }
-                Ok(Err(status))
-                    if is_transport_status(&status) && chunk_idx == 0 && attempt == 0 =>
-                {
-                    state.evict_channel(coordinator_url, channel_gen).await;
+            let resp0 = match validate_verify_chunk_outcome(
+                state,
+                local_ac,
+                coordinator_url,
+                &tenant_scope,
+                channel_gen,
+                &session_id,
+                0,
+                attempt,
+                rpc_started0,
+                rpc_res0,
+            )
+            .await
+            {
+                ChunkVerifyStep::Ok(r) => r,
+                ChunkVerifyStep::RetryAttempt => {
                     retry_attempt = true;
                     break;
                 }
-                Ok(Err(status)) => {
-                    tracing::debug!(
-                        %coordinator_url,
-                        %status,
-                        chunk_idx,
-                        "VerifyAndPinOutputs failed; disabling local AC for current build"
-                    );
-                    {
-                        let mut leases = state.session_leases.lock().await;
-                        if leases
-                            .get(coordinator_url)
-                            .is_some_and(|entry| entry.channel_gen == channel_gen)
-                        {
-                            leases.remove(coordinator_url);
-                        }
-                        state.invalidate_local_ac_verify(coordinator_url);
-                    }
-                    aborted = true;
-                    break;
-                }
-                Err(_) => {
-                    tracing::debug!(
-                        %coordinator_url,
-                        chunk_idx,
-                        "VerifyAndPinOutputs timed out; disabling local AC for current build"
-                    );
-                    {
-                        let mut leases = state.session_leases.lock().await;
-                        if leases
-                            .get(coordinator_url)
-                            .is_some_and(|entry| entry.channel_gen == channel_gen)
-                        {
-                            leases.remove(coordinator_url);
-                        }
-                        state.invalidate_local_ac_verify(coordinator_url);
-                    }
+                ChunkVerifyStep::Aborted => {
                     aborted = true;
                     break;
                 }
             };
 
-            if !state.is_channel_current(coordinator_url, channel_gen).await {
-                if chunk_idx == 0 && attempt == 0 {
-                    retry_attempt = true;
-                    break;
-                }
-                {
-                    let mut leases = state.session_leases.lock().await;
-                    if leases
-                        .get(coordinator_url)
-                        .is_some_and(|entry| entry.channel_gen == channel_gen)
-                    {
-                        leases.remove(coordinator_url);
-                    }
-                    state.invalidate_local_ac_verify(coordinator_url);
-                }
-                aborted = true;
-                break;
-            }
-
-            state.record_coordinator_rtt(
-                coordinator_url,
-                rpc_started.elapsed().as_secs_f64() * 1000.0,
-            );
-
-            if resp.cache_epoch.is_empty() {
-                let mut leases = state.session_leases.lock().await;
-                if leases
-                    .get(coordinator_url)
-                    .is_some_and(|entry| entry.channel_gen == channel_gen)
-                {
-                    leases.remove(coordinator_url);
-                }
-                state.invalidate_local_ac_verify(coordinator_url);
-                aborted = true;
-                break;
-            }
-
-            {
-                let mut leases = state.session_leases.lock().await;
-                leases.insert(
-                    coordinator_url.to_string(),
-                    CoordinatorSessionLease {
-                        session_id: session_id.clone(),
-                        channel_gen,
-                        ttl_secs: resp.ttl_secs.max(1),
-                        last_renewed: rpc_started,
-                    },
-                );
-            }
-
-            if resp.epoch_mismatch {
-                if let Err(err) = local_ac.purge_scope_and_set_meta(
-                    coordinator_url,
-                    &tenant_scope,
-                    &resp.cache_epoch,
-                    resp.max_cached_binary_bytes,
-                ) {
-                    tracing::warn!(
-                        coordinator_url = %coordinator_url,
-                        tenant_scope = %tenant_scope,
-                        cache_epoch = %resp.cache_epoch,
-                        error = %err,
-                        "failed to purge local action cache after epoch mismatch"
-                    );
-                }
-                state.clear_remote_digests(coordinator_url);
-                state.invalidate_local_ac_verify(coordinator_url);
-                aborted = true;
-                break;
-            }
-
-            latest_cache_epoch = resp.cache_epoch;
-            latest_max_cached_binary_bytes = resp.max_cached_binary_bytes;
-
-            let missing_set: HashSet<&str> =
-                resp.missing_digests.iter().map(String::as_str).collect();
-            let unpinned_set: HashSet<&str> =
-                resp.unpinned_digests.iter().map(String::as_str).collect();
-            if resp.lease_created {
+            latest_cache_epoch = resp0.cache_epoch.clone();
+            latest_max_cached_binary_bytes = resp0.max_cached_binary_bytes;
+            if resp0.lease_created {
                 any_lease_created = true;
                 all_newly_pinned.clear();
             }
-            for d in *chunk {
-                if !missing_set.contains(d.as_str()) && !unpinned_set.contains(d.as_str()) {
-                    all_newly_pinned.insert(d.clone());
+            if is_delta_pass && resp0.lease_created && !full_fallback_done {
+                is_delta_pass = false;
+                full_fallback_done = true;
+                continue;
+            }
+            record_verified_chunk_digests(
+                chunks[0],
+                resp0,
+                &mut all_missing,
+                &mut all_unpinned,
+                &mut all_newly_pinned,
+            );
+
+            if chunks.len() > 1 {
+                let mut join_set = JoinSet::new();
+                let mut next_chunk_idx = 1usize;
+                while next_chunk_idx < chunks.len()
+                    && join_set.len() < MAX_CONCURRENT_VERIFY_CHUNKS
+                {
+                    let chunk_idx = next_chunk_idx;
+                    next_chunk_idx += 1;
+                    let ch = channel.clone();
+                    let sid = session_id.clone();
+                    let epoch = known_cache_epoch.clone();
+                    let chunk_vec = chunks[chunk_idx].to_vec();
+                    join_set.spawn(async move {
+                        let (rpc_started, rpc_res) =
+                            execute_verify_and_pin_chunk(ch, sid, epoch, chunk_vec).await;
+                        (chunk_idx, rpc_started, rpc_res)
+                    });
+                }
+
+                let mut concurrent_lease_created = false;
+                let mut restart_full_pass = false;
+
+                while let Some(joined) = join_set.join_next().await {
+                    let (chunk_idx, rpc_started, rpc_res) = match joined {
+                        Ok(v) => v,
+                        Err(join_err) => {
+                            join_set.abort_all();
+                            tracing::debug!(
+                                %coordinator_url,
+                                error = %join_err,
+                                "VerifyAndPinOutputs chunk task failed; disabling local AC for current build"
+                            );
+                            invalidate_verify_and_matching_lease(
+                                state,
+                                coordinator_url,
+                                channel_gen,
+                            )
+                            .await;
+                            aborted = true;
+                            break;
+                        }
+                    };
+
+                    let resp = match validate_verify_chunk_outcome(
+                        state,
+                        local_ac,
+                        coordinator_url,
+                        &tenant_scope,
+                        channel_gen,
+                        &session_id,
+                        chunk_idx,
+                        attempt,
+                        rpc_started,
+                        rpc_res,
+                    )
+                    .await
+                    {
+                        ChunkVerifyStep::Ok(r) => r,
+                        ChunkVerifyStep::RetryAttempt => {
+                            join_set.abort_all();
+                            retry_attempt = true;
+                            break;
+                        }
+                        ChunkVerifyStep::Aborted => {
+                            join_set.abort_all();
+                            aborted = true;
+                            break;
+                        }
+                    };
+
+                    latest_cache_epoch = resp.cache_epoch.clone();
+                    latest_max_cached_binary_bytes = resp.max_cached_binary_bytes;
+
+                    if resp.lease_created {
+                        any_lease_created = true;
+                        concurrent_lease_created = true;
+                    }
+
+                    if is_delta_pass && any_lease_created && !full_fallback_done {
+                        join_set.abort_all();
+                        is_delta_pass = false;
+                        full_fallback_done = true;
+                        restart_full_pass = true;
+                        break;
+                    }
+
+                    if !is_delta_pass && chunks.len() > 2 && concurrent_lease_created {
+                        if !full_fallback_done {
+                            join_set.abort_all();
+                            full_fallback_done = true;
+                            restart_full_pass = true;
+                            break;
+                        } else {
+                            join_set.abort_all();
+                            all_newly_pinned.clear();
+                            break;
+                        }
+                    }
+
+                    if resp.lease_created {
+                        all_newly_pinned.clear();
+                    }
+
+                    record_verified_chunk_digests(
+                        chunks[chunk_idx],
+                        resp,
+                        &mut all_missing,
+                        &mut all_unpinned,
+                        &mut all_newly_pinned,
+                    );
+
+                    if next_chunk_idx < chunks.len() {
+                        let next_idx = next_chunk_idx;
+                        next_chunk_idx += 1;
+                        let ch = channel.clone();
+                        let sid = session_id.clone();
+                        let epoch = known_cache_epoch.clone();
+                        let chunk_vec = chunks[next_idx].to_vec();
+                        join_set.spawn(async move {
+                            let (rpc_started, rpc_res) =
+                                execute_verify_and_pin_chunk(ch, sid, epoch, chunk_vec).await;
+                            (next_idx, rpc_started, rpc_res)
+                        });
+                    }
+                }
+
+                if retry_attempt || aborted {
+                    break;
+                }
+                if restart_full_pass {
+                    continue;
                 }
             }
-            all_missing.extend(resp.missing_digests);
-            all_unpinned.extend(resp.unpinned_digests);
+
+            break;
         }
 
         if retry_attempt {
@@ -6179,15 +6442,20 @@ async fn run_single_verify_pass(
             break;
         }
 
-        if local_ac
-            .set_scope_meta(
-                coordinator_url,
-                &tenant_scope,
-                &latest_cache_epoch,
+        let local_ac_meta = Arc::clone(local_ac);
+        let coord_meta = coordinator_url.to_string();
+        let scope_meta = tenant_scope.clone();
+        let epoch_meta = latest_cache_epoch.clone();
+        let set_meta_res = tokio::task::spawn_blocking(move || {
+            local_ac_meta.set_scope_meta(
+                &coord_meta,
+                &scope_meta,
+                &epoch_meta,
                 latest_max_cached_binary_bytes,
             )
-            .is_err()
-        {
+        })
+        .await;
+        if !matches!(set_meta_res, Ok(Ok(()))) {
             state.invalidate_local_ac_verify(coordinator_url);
             break;
         }
@@ -45039,6 +45307,7 @@ esac
         let d_b = make_digest("rlib-b");
         let d_c = make_digest("rlib-c");
         let d_d = make_digest("rlib-d");
+        let d_e = make_digest("rlib-e");
 
         let make_res = |digests: &[&str]| ActionResult {
             exit_code: 0,
@@ -45092,7 +45361,7 @@ esac
                 "ws-2",
                 "ep-1",
                 "key-c",
-                &make_res(&[&d_c, &d_d]),
+                &make_res(&[&d_c, &d_d, &d_e]),
                 &empty,
             )
             .unwrap()
@@ -45115,7 +45384,7 @@ esac
                 unpinned_digests: Vec::new(),
                 pinned_count: 2,
             }));
-            // Pass 2 (ws-2): warm session, d_c unpinned, d_d pinned.
+            // Pass 2 (ws-2): warm session, d_c skipped by delta mode, d_e unpinned, d_d pinned.
             resps.push_back(Ok(crate::proto::VerifyAndPinOutputsResponse {
                 cache_epoch: "ep-1".to_string(),
                 epoch_mismatch: false,
@@ -45123,7 +45392,7 @@ esac
                 lease_created: false,
                 max_cached_binary_bytes: 64 * 1024 * 1024,
                 missing_digests: Vec::new(),
-                unpinned_digests: vec![d_c.clone()],
+                unpinned_digests: vec![d_e.clone()],
                 pinned_count: 1,
             }));
         }
@@ -45142,7 +45411,7 @@ esac
             let s0: HashSet<&str> = reqs[0].digests.iter().map(String::as_str).collect();
             let s1: HashSet<&str> = reqs[1].digests.iter().map(String::as_str).collect();
             assert!(s0.contains(d_a.as_str()) && s0.contains(d_b.as_str()) && s0.contains(d_c.as_str()));
-            assert!(s1.contains(d_c.as_str()) && s1.contains(d_d.as_str()));
+            assert!(!s1.contains(d_c.as_str()) && s1.contains(d_d.as_str()) && s1.contains(d_e.as_str()));
         }
         // d_b deleted from local_ac.db.
         assert!(lac.get(&harness.coord_url, &scope, "key-b", None, None).unwrap().is_none());
@@ -45155,8 +45424,9 @@ esac
             assert!(st.verified);
             assert!(st.session_pinned_digests.contains(&d_a));
             assert!(!st.session_pinned_digests.contains(&d_b));
-            assert!(!st.session_pinned_digests.contains(&d_c));
+            assert!(st.session_pinned_digests.contains(&d_c));
             assert!(st.session_pinned_digests.contains(&d_d));
+            assert!(!st.session_pinned_digests.contains(&d_e));
         }
 
         // Gen 3: epoch_mismatch -> advances gen, purges entries, verified = false.
@@ -45408,6 +45678,12 @@ esac
                 pinned_count: 4,
             }));
         }
+        {
+            let mut guard = state.local_ac_verify.lock().unwrap();
+            if let Some(st) = guard.get_mut(&harness.coord_url) {
+                st.session_pinned_digests.clear();
+            }
+        }
         state.enqueue_verify_and_pin("b2".to_string(), harness.coord_url.clone(), "ws-1".to_string());
         state.await_verify_generation(&harness.coord_url, 2).await;
         {
@@ -45439,6 +45715,332 @@ esac
         state.enqueue_verify_and_pin("b3".to_string(), harness.coord_url.clone(), "ws-1".to_string());
         state.await_verify_generation(&harness.coord_url, 3).await;
         assert_eq!(harness.verify_requests.lock().unwrap().len(), reqs_before + 1);
+        {
+            let guard = state.local_ac_verify.lock().unwrap();
+            let st = guard.get(&harness.coord_url).unwrap();
+            assert!(!st.verified);
+            assert!(st.session_pinned_digests.is_empty());
+        }
+
+        harness.server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn verify_and_pin_delta_pass_sends_zero_digests_on_live_session_and_falls_back_on_lease_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = spawn_local_ac_mock_harness().await;
+        let state = make_daemon_state_for_test(dir.path());
+        let lac = state.local_ac.as_ref().unwrap();
+        let scope = state.transport.tenant_scope();
+        lac.set_scope_meta(&harness.coord_url, &scope, "ep-1", 64 * 1024 * 1024)
+            .unwrap();
+
+        let make_digest = |s: &str| blake3::hash(s.as_bytes()).to_hex().to_string();
+        let d1 = make_digest("delta-1");
+        let d2 = make_digest("delta-2");
+        let d3 = make_digest("delta-3");
+        let d_other = make_digest("delta-other-ws");
+
+        let make_res = |digests: &[&str]| ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: digests
+                .iter()
+                .enumerate()
+                .map(|(i, d)| OutputFile {
+                    rel_path: format!("deps/lib{i}.rlib"),
+                    digest: (*d).to_string(),
+                    size_bytes: 64,
+                    is_executable: false,
+                })
+                .collect(),
+            linked_glibc: None,
+            orig_compile_ms: 5,
+            orig_worker_speed_score: 1.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let empty = HashMap::new();
+        assert!(
+            lac.put_if_epoch_matches(
+                &harness.coord_url,
+                &scope,
+                "ws-1",
+                "ep-1",
+                "key-ws1-1",
+                &make_res(&[&d1, &d2]),
+                &empty,
+            )
+            .unwrap()
+        );
+        assert!(
+            lac.put_if_epoch_matches(
+                &harness.coord_url,
+                &scope,
+                "ws-2",
+                "ep-1",
+                "key-ws2-1",
+                &make_res(&[&d_other]),
+                &empty,
+            )
+            .unwrap()
+        );
+
+        let ok_resp = |lease_created: bool, pinned_count: u32| {
+            Ok(crate::proto::VerifyAndPinOutputsResponse {
+                cache_epoch: "ep-1".to_string(),
+                epoch_mismatch: false,
+                ttl_secs: 300,
+                lease_created,
+                max_cached_binary_bytes: 64 * 1024 * 1024,
+                missing_digests: Vec::new(),
+                unpinned_digests: Vec::new(),
+                pinned_count,
+            })
+        };
+
+        {
+            let mut resps = harness.verify_responses.lock().unwrap();
+            // Gen 1 (ws-1): initial full pass pins d1, d2.
+            resps.push_back(ok_resp(true, 2));
+            // Gen 2 (ws-2): pins d_other on the same session.
+            resps.push_back(ok_resp(false, 1));
+            // Gen 3 (ws-1): unchanged warm build -> 0-digest delta pass.
+            resps.push_back(ok_resp(false, 0));
+        }
+
+        state.enqueue_verify_and_pin("b1".to_string(), harness.coord_url.clone(), "ws-1".to_string());
+        state.await_verify_generation(&harness.coord_url, 1).await;
+        state.enqueue_verify_and_pin("b2".to_string(), harness.coord_url.clone(), "ws-2".to_string());
+        state.await_verify_generation(&harness.coord_url, 2).await;
+        state.enqueue_verify_and_pin("b3".to_string(), harness.coord_url.clone(), "ws-1".to_string());
+        state.await_verify_generation(&harness.coord_url, 3).await;
+
+        {
+            let reqs = harness.verify_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 3);
+            assert!(
+                reqs[2].digests.is_empty(),
+                "expected 0-digest delta pass on unchanged live session, got {:?}",
+                reqs[2].digests
+            );
+        }
+
+        // (b) Add 1 new digest d3 to ws-1 -> delta pass sends ONLY [d3].
+        assert!(
+            lac.put_if_epoch_matches(
+                &harness.coord_url,
+                &scope,
+                "ws-1",
+                "ep-1",
+                "key-ws1-2",
+                &make_res(&[&d3]),
+                &empty,
+            )
+            .unwrap()
+        );
+        harness
+            .verify_responses
+            .lock()
+            .unwrap()
+            .push_back(ok_resp(false, 1));
+        state.enqueue_verify_and_pin("b4".to_string(), harness.coord_url.clone(), "ws-1".to_string());
+        state.await_verify_generation(&harness.coord_url, 4).await;
+
+        {
+            let reqs = harness.verify_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 4);
+            assert_eq!(reqs[3].digests, vec![d3.clone()]);
+        }
+        {
+            let guard = state.local_ac_verify.lock().unwrap();
+            let st = guard.get(&harness.coord_url).unwrap();
+            assert!(st.session_pinned_digests.contains(&d1));
+            assert!(st.session_pinned_digests.contains(&d2));
+            assert!(st.session_pinned_digests.contains(&d3));
+            assert!(st.session_pinned_digests.contains(&d_other));
+        }
+
+        // (c) Coordinator returns lease_created = true on delta pass -> full fallback
+        // AND monotonic any_lease_created = true purges stale cross-workspace d_other.
+        {
+            let mut resps = harness.verify_responses.lock().unwrap();
+            // Delta pass gets lease_created = true (triggers full fallback).
+            resps.push_back(ok_resp(true, 0));
+            // Full fallback gets lease_created = false (any_lease_created must remain true!).
+            resps.push_back(ok_resp(false, 3));
+        }
+        state.enqueue_verify_and_pin("b5".to_string(), harness.coord_url.clone(), "ws-1".to_string());
+        state.await_verify_generation(&harness.coord_url, 5).await;
+
+        {
+            let reqs = harness.verify_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 6);
+            assert!(reqs[4].digests.is_empty());
+            let full_set: HashSet<&str> = reqs[5].digests.iter().map(String::as_str).collect();
+            assert_eq!(full_set.len(), 3);
+            assert!(full_set.contains(d1.as_str()));
+            assert!(full_set.contains(d2.as_str()));
+            assert!(full_set.contains(d3.as_str()));
+        }
+        {
+            let guard = state.local_ac_verify.lock().unwrap();
+            let st = guard.get(&harness.coord_url).unwrap();
+            assert!(st.verified);
+            assert_eq!(st.session_pinned_digests.len(), 3);
+            assert!(st.session_pinned_digests.contains(&d1));
+            assert!(st.session_pinned_digests.contains(&d2));
+            assert!(st.session_pinned_digests.contains(&d3));
+            assert!(!st.session_pinned_digests.contains(&d_other));
+        }
+
+        harness.server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn verify_and_pin_parallelizes_remaining_chunks_and_handles_epoch_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = spawn_local_ac_mock_harness().await;
+        let state = make_daemon_state_for_test(dir.path());
+        let lac = state.local_ac.as_ref().unwrap();
+        let scope = state.transport.tenant_scope();
+        lac.set_scope_meta(&harness.coord_url, &scope, "ep-1", 64 * 1024 * 1024)
+            .unwrap();
+
+        let total = crate::proto::MAX_VERIFY_AND_PIN_DIGESTS * 2 + 7;
+        let mut outputs: Vec<OutputFile> = Vec::with_capacity(total);
+        for i in 0..total {
+            let d = blake3::hash(format!("par-chunk-{i}").as_bytes())
+                .to_hex()
+                .to_string();
+            outputs.push(OutputFile {
+                rel_path: format!("deps/par_{i}.dwo"),
+                digest: d,
+                size_bytes: 32,
+                is_executable: false,
+            });
+        }
+        let big_res = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs,
+            linked_glibc: None,
+            orig_compile_ms: 5,
+            orig_worker_speed_score: 1.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        assert!(
+            lac.put_if_epoch_matches(
+                &harness.coord_url,
+                &scope,
+                "ws-1",
+                "ep-1",
+                "big-par-key",
+                &big_res,
+                &HashMap::new(),
+            )
+            .unwrap()
+        );
+
+        let make_resp = |epoch: &str, mismatch: bool, lease_created: bool| {
+            Ok(crate::proto::VerifyAndPinOutputsResponse {
+                cache_epoch: epoch.to_string(),
+                epoch_mismatch: mismatch,
+                ttl_secs: 300,
+                lease_created,
+                max_cached_binary_bytes: 64 * 1024 * 1024,
+                missing_digests: Vec::new(),
+                unpinned_digests: Vec::new(),
+                pinned_count: 0,
+            })
+        };
+
+        // 1. 3 chunks (4096 + 4096 + 7) complete cleanly across JoinSet-concurrent chunks 1..N.
+        {
+            let mut resps = harness.verify_responses.lock().unwrap();
+            resps.push_back(make_resp("ep-1", false, true));
+            resps.push_back(make_resp("ep-1", false, false));
+            resps.push_back(make_resp("ep-1", false, false));
+        }
+        state.enqueue_verify_and_pin("b1".to_string(), harness.coord_url.clone(), "ws-1".to_string());
+        state.await_verify_generation(&harness.coord_url, 1).await;
+        {
+            let reqs = harness.verify_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 3);
+            assert_eq!(reqs[0].digests.len(), crate::proto::MAX_VERIFY_AND_PIN_DIGESTS);
+            let mut tail_lens = vec![reqs[1].digests.len(), reqs[2].digests.len()];
+            tail_lens.sort_unstable();
+            assert_eq!(tail_lens, vec![7, crate::proto::MAX_VERIFY_AND_PIN_DIGESTS]);
+        }
+        {
+            let guard = state.local_ac_verify.lock().unwrap();
+            let st = guard.get(&harness.coord_url).unwrap();
+            assert!(st.verified);
+            assert_eq!(st.session_pinned_digests.len(), total);
+        }
+
+        // 2. lease_created = true on chunk >= 1 with chunks.len() > 2 triggers clean full re-run.
+        {
+            let mut guard = state.local_ac_verify.lock().unwrap();
+            if let Some(st) = guard.get_mut(&harness.coord_url) {
+                st.session_pinned_digests.clear();
+            }
+        }
+        let reqs_before_b2 = harness.verify_requests.lock().unwrap().len();
+        {
+            let mut resps = harness.verify_responses.lock().unwrap();
+            // Chunk 0 -> lease_created = false.
+            resps.push_back(make_resp("ep-1", false, false));
+            // First concurrent chunk >= 1 -> lease_created = true!
+            resps.push_back(make_resp("ep-1", false, true));
+            // Sibling concurrent chunk (if dispatched before abort_all) + 3 clean re-run chunks.
+            for _ in 0..4 {
+                resps.push_back(make_resp("ep-1", false, false));
+            }
+        }
+        state.enqueue_verify_and_pin("b2".to_string(), harness.coord_url.clone(), "ws-1".to_string());
+        state.await_verify_generation(&harness.coord_url, 2).await;
+        let reqs_after_b2 = harness.verify_requests.lock().unwrap().len();
+        assert!(
+            reqs_after_b2 - reqs_before_b2 >= 5,
+            "expected full re-run after concurrent lease_created, got {} RPCs",
+            reqs_after_b2 - reqs_before_b2
+        );
+        {
+            let guard = state.local_ac_verify.lock().unwrap();
+            let st = guard.get(&harness.coord_url).unwrap();
+            assert!(st.verified);
+            assert_eq!(st.session_pinned_digests.len(), total);
+        }
+
+        // 3. epoch_mismatch on chunk >= 1 purges local_ac and invalidates verify state.
+        {
+            let mut guard = state.local_ac_verify.lock().unwrap();
+            if let Some(st) = guard.get_mut(&harness.coord_url) {
+                st.session_pinned_digests.clear();
+            }
+        }
+        {
+            let mut resps = harness.verify_responses.lock().unwrap();
+            resps.clear();
+            resps.push_back(make_resp("ep-1", false, false));
+            resps.push_back(make_resp("ep-2", true, false));
+            resps.push_back(make_resp("ep-2", true, false));
+        }
+        state.enqueue_verify_and_pin("b3".to_string(), harness.coord_url.clone(), "ws-1".to_string());
+        state.await_verify_generation(&harness.coord_url, 3).await;
+        assert_eq!(
+            lac.get_scope_meta(&harness.coord_url, &scope).unwrap().unwrap().cache_epoch,
+            "ep-2"
+        );
+        assert!(
+            lac.get(&harness.coord_url, &scope, "big-par-key", None, None)
+                .unwrap()
+                .is_none()
+        );
         {
             let guard = state.local_ac_verify.lock().unwrap();
             let st = guard.get(&harness.coord_url).unwrap();
@@ -45774,6 +46376,12 @@ esac
                 unpinned_digests: Vec::new(),
                 pinned_count: 0,
             }));
+        {
+            let mut guard = state.local_ac_verify.lock().unwrap();
+            if let Some(st) = guard.get_mut(&harness.coord_url) {
+                st.session_pinned_digests.clear();
+            }
+        }
         state.enqueue_verify_and_pin("b2".to_string(), harness.coord_url.clone(), "ws-1".to_string());
         state.await_verify_generation(&harness.coord_url, 2).await;
 
@@ -45895,6 +46503,12 @@ esac
                 unpinned_digests: Vec::new(),
                 pinned_count: 1,
             }));
+        {
+            let mut guard = state.local_ac_verify.lock().unwrap();
+            if let Some(st) = guard.get_mut(&harness.coord_url) {
+                st.session_pinned_digests.clear();
+            }
+        }
         state.enqueue_verify_and_pin("b2".to_string(), harness.coord_url.clone(), "ws-1".to_string());
         state.await_verify_generation(&harness.coord_url, 2).await;
 
