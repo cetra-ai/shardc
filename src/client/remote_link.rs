@@ -719,10 +719,12 @@ pub(crate) async fn build_augmented_sysroot_direct(
     Ok(res)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn select_request_thinlto_mode(
     transparent_thinlto_enabled: bool,
     transparent_thinlto_eligible_args: bool,
     stripped_linker_plugin_lto: bool,
+    scoped_bin_native: bool,
     selected_link_mode: Option<LinkMode>,
     target_triple: &str,
     llvm_version: &str,
@@ -749,7 +751,11 @@ pub(crate) fn select_request_thinlto_mode(
     if llvm_major >= 22
         && caps.is_some_and(|c| c.supports_transparent_dtlto_for(llvm_major, target_triple))
     {
-        crate::proto::ThinLtoMode::TransparentDtlto as i32
+        if scoped_bin_native {
+            crate::proto::ThinLtoMode::ScopedRlibDtlto as i32
+        } else {
+            crate::proto::ThinLtoMode::TransparentDtlto as i32
+        }
     } else {
         crate::proto::ThinLtoMode::Default as i32
     }

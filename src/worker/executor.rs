@@ -1845,6 +1845,7 @@ struct DtltoHostStageContext {
     cas: Option<Arc<crate::cas::CasStore>>,
     rlib_split_fetcher: Option<Arc<dyn crate::worker::rlib_unpack::RlibSplitRemoteFetcher>>,
     rlib_split_publisher: Option<Arc<dyn crate::worker::rlib_unpack::RlibSplitPublisher>>,
+    force_extract_embedded_llvmbc: bool,
 }
 
 #[derive(Default)]
@@ -2679,7 +2680,7 @@ async fn handle_dtlto_ipc_connection(
                     &dtlto_dir_c,
                     crate::dtlto_validate::DTLTO_CANONICAL_DIR,
                     crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
-                    extract_embedded_llvmbc,
+                    extract_embedded_llvmbc || ctx.force_extract_embedded_llvmbc,
                     &ctx.roots,
                     &ctx.input_rlib_digests,
                     &ctx.cache,
@@ -5234,6 +5235,80 @@ fn should_strip_dtlto_env_key(key: &str) -> bool {
         || key == crate::worker::lld_driver::ENV_LLD_MOLD_BIN
 }
 
+fn rewrite_args_for_scoped_rlib_dtlto(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len() + 4);
+    let mut i = 0usize;
+    let mut saw_dashdash = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            out.push("-C".to_string());
+            out.push("lto=off".to_string());
+            out.push("-C".to_string());
+            out.push("embed-bitcode=no".to_string());
+            out.extend(args[i..].iter().cloned());
+            saw_dashdash = true;
+            break;
+        }
+        if arg == "-C" || arg == "--codegen" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                let raw_key = val.split_once('=').map_or(val.as_str(), |(k, _)| k);
+                let norm_key = raw_key.replace('_', "-");
+                if !matches!(norm_key.as_str(), "lto" | "linker-plugin-lto" | "embed-bitcode") {
+                    out.push(arg.clone());
+                    out.push(val.clone());
+                }
+                i += 2;
+                continue;
+            }
+            out.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--codegen=") {
+            let raw_key = val.split_once('=').map_or(val, |(k, _)| k);
+            let norm_key = raw_key.replace('_', "-");
+            if !matches!(norm_key.as_str(), "lto" | "linker-plugin-lto" | "embed-bitcode") {
+                out.push(arg.clone());
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-C")
+            && !val.is_empty()
+        {
+            let raw_key = val.split_once('=').map_or(val, |(k, _)| k);
+            let norm_key = raw_key.replace('_', "-");
+            if !matches!(norm_key.as_str(), "lto" | "linker-plugin-lto" | "embed-bitcode") {
+                out.push(arg.clone());
+            }
+            i += 1;
+            continue;
+        }
+        if crate::action_key::is_non_codegen_two_arg_flag(arg) {
+            out.push(arg.clone());
+            if let Some(next) = args.get(i + 1) {
+                out.push(next.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(arg.clone());
+        i += 1;
+    }
+    if !saw_dashdash {
+        out.push("-C".to_string());
+        out.push("lto=off".to_string());
+        out.push("-C".to_string());
+        out.push("embed-bitcode=no".to_string());
+    }
+    out
+}
+
 fn rewrite_args_for_transparent_dtlto(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len() + 2);
     let mut i = 0usize;
@@ -5941,6 +6016,11 @@ impl Executor for LocalProcessExecutor {
                 .is_some_and(|c| c.transparent_dtlto)
             {
                 final_args.extend(rewrite_args_for_transparent_dtlto(&expanded_args));
+            } else if dtlto_cfg_armed.as_ref().is_some_and(|c| {
+                c.scoped_rlib_dtlto
+                    && crate::action_key::args_have_effective_thin_lto_only(&expanded_args)
+            }) {
+                final_args.extend(rewrite_args_for_scoped_rlib_dtlto(&expanded_args));
             } else {
                 final_args.extend(expanded_args.iter().cloned());
             }
@@ -6181,6 +6261,11 @@ impl Executor for LocalProcessExecutor {
                             cas: dtlto_cfg.cas.clone(),
                             rlib_split_fetcher: dtlto_cfg.rlib_split_fetcher.clone(),
                             rlib_split_publisher: dtlto_cfg.rlib_split_publisher.clone(),
+                            force_extract_embedded_llvmbc: dtlto_cfg.transparent_dtlto
+                                || (dtlto_cfg.scoped_rlib_dtlto
+                                    && crate::action_key::args_have_effective_thin_lto_only(
+                                        &expanded_args,
+                                    )),
                         });
                     }
                 }
@@ -16750,6 +16835,41 @@ with open(out_dir + "/output.o", "wb") as f:
             rewrite_args_for_transparent_dtlto(&without_dashdash),
             vec!["--crate-type", "bin", "-C", "linker-plugin-lto"]
         );
+
+        let scoped_rewritten = rewrite_args_for_scoped_rlib_dtlto(&args);
+        assert_eq!(
+            scoped_rewritten,
+            vec![
+                "--crate-name",
+                "demo",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "lto_foo=1",
+                "--cfg",
+                "-Clto=thin",
+                "-Z",
+                "threads=4",
+                "-C",
+                "lto=off",
+                "-C",
+                "embed-bitcode=no",
+                "--",
+                "-C",
+                "lto=thin",
+            ]
+        );
+        assert_eq!(
+            rewrite_args_for_scoped_rlib_dtlto(&without_dashdash),
+            vec![
+                "--crate-type",
+                "bin",
+                "-C",
+                "lto=off",
+                "-C",
+                "embed-bitcode=no",
+            ]
+        );
     }
 
     #[test]
@@ -18084,6 +18204,7 @@ with open(out_dir + "/output.o", "wb") as f:
                     cas: None,
                     rlib_split_fetcher: None,
                     rlib_split_publisher: None,
+                    force_extract_embedded_llvmbc: false,
                 });
                 let srv_fut = handle_dtlto_ipc_connection(
                     server_stream,
@@ -18337,6 +18458,7 @@ with open(out_dir + "/output.o", "wb") as f:
             cas: None,
             rlib_split_fetcher: None,
             rlib_split_publisher: None,
+            force_extract_embedded_llvmbc: false,
         });
         let srv_fut = handle_dtlto_ipc_connection(
             server_stream,
@@ -18729,6 +18851,7 @@ with open(out_dir + "/output.o", "wb") as f:
             cas: Some(Arc::clone(&cas)),
             rlib_split_fetcher: None,
             rlib_split_publisher: None,
+            force_extract_embedded_llvmbc: false,
         });
 
         let (cli_stage, srv_stage) = tokio::net::UnixStream::pair().unwrap();
@@ -19480,6 +19603,7 @@ with open(out_dir + "/output.dwo", "wb") as f:
                 cas: Some(Arc::clone(&cas)),
                 rlib_split_fetcher: None,
                 rlib_split_publisher: None,
+                force_extract_embedded_llvmbc: false,
             })
         };
 

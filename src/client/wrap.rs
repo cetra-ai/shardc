@@ -4390,6 +4390,10 @@ async fn run_wrap_traced(
         config.client.transparent_thinlto,
         classified.transparent_thinlto_eligible_args,
         stripped_linker_plugin_lto,
+        matches!(
+            config.client.thinlto_scope,
+            ThinLtoScope::WorkspaceLibs | ThinLtoScope::Allowlist
+        ),
         selected_link_mode,
         &target_triple,
         &toolchain.llvm_version,

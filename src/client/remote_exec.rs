@@ -2620,6 +2620,11 @@ pub(crate) async fn try_remote_execute(
                 config.client.transparent_thinlto,
                 manifest_env_ctx.transparent_thinlto_eligible_args,
                 manifest_env_ctx.stripped_linker_plugin_lto,
+                matches!(
+                    config.client.thinlto_scope,
+                    crate::config::ThinLtoScope::WorkspaceLibs
+                        | crate::config::ThinLtoScope::Allowlist
+                ),
                 selected_mode,
                 &req.target_triple,
                 &req.llvm_version,
