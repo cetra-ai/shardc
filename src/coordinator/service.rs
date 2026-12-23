@@ -38235,7 +38235,7 @@ mod tests {
                 extract_embedded_llvmbc: true,
                 split_llvm_major: 22,
                 split_uniquified: true,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
                 manifest: Some(manifest.clone()),
             })
             .await
@@ -38313,7 +38313,7 @@ mod tests {
                 extract_embedded_llvmbc: true,
                 split_llvm_major: 22,
                 split_uniquified: true,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
             })
             .await
             .unwrap()
@@ -38396,7 +38396,7 @@ mod tests {
                 extract_embedded_llvmbc: false,
                 split_llvm_major: 22,
                 split_uniquified: false,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
                 manifest: Some(leg_manifest.clone()),
             })
             .await
@@ -38443,7 +38443,7 @@ mod tests {
                 extract_embedded_llvmbc: false,
                 split_llvm_major: 0,
                 split_uniquified: false,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
             })
             .await
             .unwrap()
@@ -38457,7 +38457,7 @@ mod tests {
                 extract_embedded_llvmbc: false,
                 split_llvm_major: 22,
                 split_uniquified: false,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
             })
             .await
             .unwrap()
@@ -38558,7 +38558,7 @@ mod tests {
                 extract_embedded_llvmbc: true,
                 split_llvm_major: 22,
                 split_uniquified: true,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
             })
             .await
             .unwrap()
@@ -38592,7 +38592,7 @@ mod tests {
                 extract_embedded_llvmbc: true,
                 split_llvm_major: 22,
                 split_uniquified: true,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
                 manifest: Some(manifest.clone()),
             })
             .await
@@ -38624,7 +38624,7 @@ mod tests {
             true,
             22,
             true,
-            1,
+            crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
         )
         .unwrap();
         assert_eq!(
@@ -38700,7 +38700,7 @@ mod tests {
                 extract_embedded_llvmbc: true,
                 split_llvm_major: 22,
                 split_uniquified: true,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
                 manifest: Some(manifest.clone()),
             })
             .await
@@ -38775,7 +38775,7 @@ mod tests {
                 extract_embedded_llvmbc: true,
                 split_llvm_major: 22,
                 split_uniquified: true,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
             })
             .await
             .unwrap()
@@ -38794,7 +38794,7 @@ mod tests {
                 extract_embedded_llvmbc: true,
                 split_llvm_major: 22,
                 split_uniquified: true,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
             })
             .await
             .unwrap_err();
@@ -38807,7 +38807,7 @@ mod tests {
                 extract_embedded_llvmbc: true,
                 split_llvm_major: 22,
                 split_uniquified: true,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
             })
             .await
             .unwrap_err();
@@ -38822,7 +38822,7 @@ mod tests {
                 extract_embedded_llvmbc: true,
                 split_llvm_major: 22,
                 split_uniquified: true,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
                 manifest: Some(manifest.clone()),
             })
             .await
@@ -38863,7 +38863,7 @@ mod tests {
                 extract_embedded_llvmbc: true,
                 split_llvm_major: 22,
                 split_uniquified: true,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
                 manifest: Some(manifest),
             })
             .await
@@ -39073,7 +39073,7 @@ mod tests {
                 extract_embedded_llvmbc: true,
                 split_llvm_major: 22,
                 split_uniquified: true,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
                 manifest: Some(manifest.clone()),
             })
             .await
@@ -39162,7 +39162,7 @@ mod tests {
                 extract_embedded_llvmbc: true,
                 split_llvm_major: 22,
                 split_uniquified: true,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
             })
             .await
             .unwrap()
@@ -39192,7 +39192,7 @@ mod tests {
                 extract_embedded_llvmbc: true,
                 split_llvm_major: 22,
                 split_uniquified: true,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
                 manifest: Some(manifest),
             })
             .await
@@ -39268,7 +39268,7 @@ mod tests {
                 extract_embedded_llvmbc: true,
                 split_llvm_major: 22,
                 split_uniquified: true,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
                 manifest: Some(manifest),
             })
             .await
@@ -39344,7 +39344,7 @@ mod tests {
                 extract_embedded_llvmbc: true,
                 split_llvm_major: 22,
                 split_uniquified: true,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
             })
             .await
             .unwrap()
@@ -39357,7 +39357,7 @@ mod tests {
             true,
             22,
             true,
-            1,
+            crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
         )
         .unwrap();
         assert!(
@@ -39428,7 +39428,7 @@ mod tests {
                 extract_embedded_llvmbc: true,
                 split_llvm_major: 22,
                 split_uniquified: true,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
                 manifest: Some(manifest.clone()),
             })
             .await
@@ -39462,7 +39462,7 @@ mod tests {
             true,
             22,
             true,
-            1,
+            crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
         )
         .unwrap();
         assert!(
@@ -39483,7 +39483,7 @@ mod tests {
                 extract_embedded_llvmbc: true,
                 split_llvm_major: 22,
                 split_uniquified: true,
-                split_manifest_version: 1,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
                 manifest: Some(manifest),
             })
             .await
