@@ -1075,10 +1075,10 @@ pub(crate) fn rewrite_thinlto_codegen_units_args(
 /// - `--out-dir` is empty or resolved `--out-dir` (or `cwd`) fails `validated_linux_split_dwarf_emit_remap_target`;
 /// - `client.split_debuginfo == SplitDebuginfoMode::Auto`,
 ///   `client.thinlto_leader != ThinLtoLeaderMode::Remote`, the crate is linkable
-///   (`bin`/`cdylib`/`dylib`/`proc-macro` or `--test` or no `--crate-type`), and
+///   (`bin`/`cdylib`/`dylib`/`proc-macro`, `lib` with `-C prefer-dynamic`, `--test`, or no `--crate-type`), and
 ///   `original_had_linker_plugin_lto` is true (deferring so explicit `--thinlto-leader local|auto`
 ///   users stay on local leader);
-/// - `is_rlib_only` (`!has_test_flag && !crate_types.is_empty()` with all crate types in `{"lib", "rlib"}`)
+/// - `is_rlib_only` (`!has_test_flag && !lib_is_dylib && !crate_types.is_empty()` with all crate types in `{"lib", "rlib"}`)
 ///   and `-C linker-plugin-lto` is active (rustc emits raw LLVM IR bitcode with zero `.dwo`s, so
 ///   `-C split-debuginfo=unpacked` is a no-op that only breaks CGU sharding and AC key portability);
 /// - `client.split_debuginfo == SplitDebuginfoMode::Auto`, `is_rlib_only`, and `embed_bitcode` is true
@@ -1113,6 +1113,7 @@ fn rewrite_split_debuginfo_args(
     let mut emit_kinds: Vec<&str> = Vec::new();
     let mut has_test_flag = false;
     let mut crate_types: Vec<&str> = Vec::new();
+    let mut prefer_dynamic = false;
     let mut embed_bitcode = true;
     let mut has_linker_plugin_lto = false;
 
@@ -1120,6 +1121,7 @@ fn rewrite_split_debuginfo_args(
         opt: &str,
         has_explicit_split_debuginfo: &mut bool,
         debuginfo_enabled: &mut bool,
+        prefer_dynamic: &mut bool,
         embed_bitcode: &mut bool,
         has_linker_plugin_lto: &mut bool,
     ) {
@@ -1130,6 +1132,9 @@ fn rewrite_split_debuginfo_args(
         match raw_key.replace('_', "-").as_str() {
             "split-debuginfo" => {
                 *has_explicit_split_debuginfo = true;
+            }
+            "prefer-dynamic" => {
+                *prefer_dynamic = rhs.is_none_or(|v| !is_codegen_off_value(v));
             }
             "embed-bitcode" => {
                 *embed_bitcode = rhs.is_none_or(|v| !is_codegen_off_value(v));
@@ -1172,6 +1177,7 @@ fn rewrite_split_debuginfo_args(
                     opt,
                     &mut has_explicit_split_debuginfo,
                     &mut debuginfo_enabled,
+                    &mut prefer_dynamic,
                     &mut embed_bitcode,
                     &mut has_linker_plugin_lto,
                 );
@@ -1188,6 +1194,7 @@ fn rewrite_split_debuginfo_args(
                 opt,
                 &mut has_explicit_split_debuginfo,
                 &mut debuginfo_enabled,
+                &mut prefer_dynamic,
                 &mut embed_bitcode,
                 &mut has_linker_plugin_lto,
             );
@@ -1348,8 +1355,10 @@ fn rewrite_split_debuginfo_args(
     if validated_linux_split_dwarf_emit_remap_target(&resolved_out_dir, cwd).is_none() {
         return None;
     }
+    let lib_is_dylib = prefer_dynamic && crate_types.contains(&"lib");
     let is_linkable = has_test_flag
         || crate_types.is_empty()
+        || lib_is_dylib
         || crate_types
             .iter()
             .any(|ct| matches!(*ct, "bin" | "cdylib" | "dylib" | "proc-macro"));
@@ -1361,6 +1370,7 @@ fn rewrite_split_debuginfo_args(
         return None;
     }
     let is_rlib_only = !has_test_flag
+        && !lib_is_dylib
         && !crate_types.is_empty()
         && crate_types.iter().all(|ct| matches!(*ct, "lib" | "rlib"));
     if (is_rlib_only && has_linker_plugin_lto)
@@ -24620,6 +24630,8 @@ exit 0
             "x86_64-unknown-linux-gnu",
             "-C",
             "debuginfo=2",
+            "-C",
+            "embed-bitcode=no",
             "src/lib.rs",
         ]);
         assert_eq!(
@@ -24671,6 +24683,8 @@ exit 0
                 non_link_emit,
                 "-C",
                 "debuginfo=2",
+                "-C",
+                "embed-bitcode=no",
                 "src/lib.rs",
             ]);
             assert_eq!(
@@ -24713,6 +24727,8 @@ exit 0
                 "rlib",
                 "-C",
                 "debuginfo=2",
+                "-C",
+                "embed-bitcode=no",
             ]);
             args.extend(explicit_flags.iter().map(|s| s.to_string()));
             args.push("src/lib.rs".to_string());
@@ -24730,7 +24746,14 @@ exit 0
             vec!["-C", "debuginfo=none"],
             vec!["-g", "-C", "debuginfo=0"],
         ] {
-            let mut args = vec_args(&["--crate-name", "my_lib", "--crate-type", "rlib"]);
+            let mut args = vec_args(&[
+                "--crate-name",
+                "my_lib",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "embed-bitcode=no",
+            ]);
             args.extend(no_dbg.iter().map(|s| s.to_string()));
             args.push("src/lib.rs".to_string());
             assert_eq!(
@@ -24748,6 +24771,8 @@ exit 0
             "rlib",
             "-C",
             "debuginfo=2",
+            "-C",
+            "embed-bitcode=no",
             "-Z",
             "codegen-backend=cranelift",
             "src/lib.rs",
@@ -24772,6 +24797,8 @@ exit 0
                 non_linux,
                 "-C",
                 "debuginfo=2",
+                "-C",
+                "embed-bitcode=no",
                 "src/lib.rs",
             ]);
             assert_eq!(
@@ -24816,6 +24843,8 @@ exit 0
                 "rlib",
                 "-C",
                 "debuginfo=2",
+                "-C",
+                "embed-bitcode=no",
             ]);
             args.extend(dash_o.iter().map(|s| s.to_string()));
             args.push("src/lib.rs".to_string());
@@ -24833,6 +24862,8 @@ exit 0
                 "rlib",
                 "-C",
                 "debuginfo=2",
+                "-C",
+                "embed-bitcode=no",
             ]);
             args.extend(empty_out_dir.iter().map(|s| s.to_string()));
             args.push("src/lib.rs".to_string());
@@ -24849,6 +24880,8 @@ exit 0
             "rlib",
             "-C",
             "debuginfo=2",
+            "-C",
+            "embed-bitcode=no",
             "--out-dir",
             "/tmp/bad=dir",
             "src/lib.rs",
@@ -25058,6 +25091,171 @@ exit 0
             )
             .is_some(),
             "expected Auto + bin without -C embed-bitcode=no to still inject"
+        );
+
+        // 12. Edge cases: last-flag-wins embed-bitcode / linker-plugin-lto, lib,rlib vs --test,
+        //     and --crate-type lib -C prefer-dynamic.
+        //     a) embed-bitcode toggling & spelling variants
+        for (flags, expect_some, label) in [
+            (vec!["-C", "embed-bitcode=no", "-C", "embed-bitcode=yes"], false, "no -> yes"),
+            (vec!["-C", "embed-bitcode=yes", "-C", "embed-bitcode=no"], true, "yes -> no"),
+            (vec!["-C", "embed-bitcode=no", "-C", "embed-bitcode"], false, "no -> bare"),
+            (vec!["-C", "embed_bitcode=no"], true, "underscore embed_bitcode=no"),
+            (vec!["--codegen=embed-bitcode=no"], true, "--codegen=embed-bitcode=no"),
+        ] {
+            let mut args = vec_args(&[
+                "--crate-name",
+                "my_dep",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "debuginfo=2",
+            ]);
+            args.extend(flags.iter().map(|s| s.to_string()));
+            args.push("src/lib.rs".to_string());
+            let res = rewrite_split_debuginfo_args(&args, &auto_cfg, cwd, true, None, true, false);
+            assert_eq!(res.is_some(), expect_some, "embed-bitcode case {label}");
+        }
+
+        //     b) linker-plugin-lto=no (standalone and overriding earlier linker-plugin-lto)
+        for (flags, cfg, label) in [
+            (
+                vec!["-C", "embed-bitcode=no", "-C", "linker-plugin-lto=no"],
+                &auto_cfg,
+                "Auto + standalone lplto=no",
+            ),
+            (
+                vec![
+                    "-C",
+                    "embed-bitcode=no",
+                    "-C",
+                    "linker-plugin-lto",
+                    "-C",
+                    "linker-plugin-lto=no",
+                ],
+                &auto_cfg,
+                "Auto + lplto -> lplto=no",
+            ),
+            (
+                vec!["-C", "linker-plugin-lto=no"],
+                &unpacked_cfg,
+                "Unpacked + standalone lplto=no",
+            ),
+            (
+                vec!["-C", "linker-plugin-lto", "-C", "linker-plugin-lto=no"],
+                &unpacked_cfg,
+                "Unpacked + lplto -> lplto=no",
+            ),
+        ] {
+            let mut args = vec_args(&[
+                "--crate-name",
+                "my_dep",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "debuginfo=2",
+            ]);
+            args.extend(flags.iter().map(|s| s.to_string()));
+            args.push("src/lib.rs".to_string());
+            assert!(
+                rewrite_split_debuginfo_args(&args, cfg, cwd, true, None, true, false).is_some(),
+                "expected Some for {label}"
+            );
+        }
+
+        //     c) --crate-type lib,rlib vs --crate-type rlib --test
+        let lib_rlib_args = vec_args(&[
+            "--crate-name",
+            "my_dep",
+            "--crate-type",
+            "lib,rlib",
+            "-C",
+            "debuginfo=2",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_split_debuginfo_args(&lib_rlib_args, &auto_cfg, cwd, true, None, true, false),
+            None,
+            "expected Auto + --crate-type lib,rlib without embed-bitcode=no to return None"
+        );
+        let mut lib_rlib_no_bc = lib_rlib_args.clone();
+        lib_rlib_no_bc.splice(6..6, ["-C".to_string(), "embed-bitcode=no".to_string()]);
+        assert!(
+            rewrite_split_debuginfo_args(&lib_rlib_no_bc, &auto_cfg, cwd, true, None, true, false)
+                .is_some(),
+            "expected Auto + --crate-type lib,rlib + embed-bitcode=no to inject"
+        );
+
+        let rlib_test_args = vec_args(&[
+            "--crate-name",
+            "my_dep",
+            "--crate-type",
+            "rlib",
+            "--test",
+            "-C",
+            "debuginfo=2",
+            "src/lib.rs",
+        ]);
+        assert!(
+            rewrite_split_debuginfo_args(&rlib_test_args, &auto_cfg, cwd, true, None, true, false)
+                .is_some(),
+            "expected Auto + --crate-type rlib --test without embed-bitcode=no to inject"
+        );
+        let mut rlib_test_lplto = rlib_test_args;
+        rlib_test_lplto.splice(7..7, ["-C".to_string(), "linker-plugin-lto".to_string()]);
+        assert!(
+            rewrite_split_debuginfo_args(
+                &rlib_test_lplto,
+                &unpacked_cfg,
+                cwd,
+                true,
+                None,
+                true,
+                true,
+            )
+            .is_some(),
+            "expected Unpacked + --crate-type rlib --test + lplto to inject"
+        );
+
+        //     d) --crate-type lib -C prefer-dynamic (treated as dylib, linkable)
+        let lib_prefer_dynamic_args = vec_args(&[
+            "--crate-name",
+            "my_dylib",
+            "--crate-type",
+            "lib",
+            "-C",
+            "prefer-dynamic",
+            "-C",
+            "debuginfo=2",
+            "src/lib.rs",
+        ]);
+        assert!(
+            rewrite_split_debuginfo_args(
+                &lib_prefer_dynamic_args,
+                &auto_cfg,
+                cwd,
+                true,
+                None,
+                true,
+                false,
+            )
+            .is_some(),
+            "expected Auto + --crate-type lib -C prefer-dynamic without embed-bitcode=no to inject"
+        );
+        let mut lib_prefer_dynamic_lplto = lib_prefer_dynamic_args;
+        lib_prefer_dynamic_lplto.splice(8..8, ["-C".to_string(), "linker-plugin-lto".to_string()]);
+        assert!(
+            rewrite_split_debuginfo_args(
+                &lib_prefer_dynamic_lplto,
+                &unpacked_cfg,
+                cwd,
+                true,
+                None,
+                true,
+                true,
+            )
+            .is_some(),
+            "expected Unpacked + --crate-type lib -C prefer-dynamic + lplto to inject"
         );
     }
 }

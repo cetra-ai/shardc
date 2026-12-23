@@ -1161,8 +1161,8 @@ pub enum CachedRlibMember {
     },
 }
 
-pub const CACHED_RLIB_MANIFEST_VERSION_UNSPLIT: u32 = 1;
-pub const CACHED_RLIB_MANIFEST_VERSION_SPLIT: u32 = 2;
+pub const CACHED_RLIB_MANIFEST_VERSION_UNSPLIT: u32 = 3;
+pub const CACHED_RLIB_MANIFEST_VERSION_SPLIT: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CachedRlibSplitSlice {
@@ -1180,8 +1180,9 @@ pub struct CachedRlibSplitMember {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CachedRlibManifest {
-    /// `1` for unsplit entries (`split_llvm_major == 0`), `2` for split entries
-    /// (uniquified + adaptive 8/16-way split schema, invalidating legacy v1 split entries).
+    /// `3` for unsplit entries (`split_llvm_major == 0`), `4` for split entries
+    /// (uniquified + adaptive 8/16-way split schema with `.dwo` members skipped,
+    /// invalidating pre-existing v1/v2 manifests that may have cached `.dwo`s as `Native`).
     pub version: u32,
     pub pure_native: bool,
     #[serde(default)]
@@ -8479,6 +8480,18 @@ cat "$in" > "$out"
         unsplit_with_split.version = CACHED_RLIB_MANIFEST_VERSION_UNSPLIT;
         let dir_unsplit = copy_entry("tamper_unsplit", &unsplit_with_split);
         assert!(RlibUnpackCache::load_and_validate_manifest(&dir_unsplit, false).is_none());
+
+        // Legacy v1 unsplit and v2 split manifest versions must be invalidated.
+        let mut stale_v1_unsplit = manifest.clone();
+        stale_v1_unsplit.version = 1;
+        stale_v1_unsplit.split_members.clear();
+        let dir_v1 = copy_entry("stale_v1", &stale_v1_unsplit);
+        assert!(RlibUnpackCache::load_and_validate_manifest(&dir_v1, false).is_none());
+
+        let mut stale_v2_split = manifest.clone();
+        stale_v2_split.version = 2;
+        let dir_v2 = copy_entry("stale_v2", &stale_v2_split);
+        assert!(RlibUnpackCache::load_and_validate_manifest(&dir_v2, true).is_none());
     }
 
     #[test]
@@ -9166,5 +9179,39 @@ cat "$in" > "$out"
         assert_eq!(members.len(), 2);
         assert!(matches!(members[0].0, RlibMemberKind::RawBitcode));
         assert!(matches!(members[1].0, RlibMemberKind::NativeElf));
+
+        // Also verify extract_embedded_llvmbc = true + GNU `//` long-name `*.rcgu.dwo` member.
+        let rlib_long_path = tmp.path().join("libwith_long_dwo-5678.rlib");
+        let embedded_bc = make_bitcode(b"embedded-cgu0-bitcode");
+        let elf_with_llvmbc = make_elf64_le_with_llvmbc(Some(&embedded_bc));
+        let elf_native_c = make_elf64_le_with_llvmbc(None);
+        let long_o_name = "very_long_crate_name_for_split_dwarf_test.cgu0.rcgu.o/\n";
+        let long_dwo_name = "very_long_crate_name_for_split_dwarf_test.cgu0.rcgu.dwo/\n";
+        let mut long_table = Vec::new();
+        long_table.extend_from_slice(long_o_name.as_bytes());
+        let dwo_name_off = long_table.len();
+        long_table.extend_from_slice(long_dwo_name.as_bytes());
+
+        let mut gnu_ar = b"!<arch>\n".to_vec();
+        push_ar_member(&mut gnu_ar, "/", b"\0\0\0\0");
+        push_ar_member(&mut gnu_ar, "//", &long_table);
+        push_ar_member(&mut gnu_ar, "lib.rmeta/", b"rmeta");
+        push_ar_member(&mut gnu_ar, "/0", &elf_with_llvmbc);
+        push_ar_member(&mut gnu_ar, &format!("/{dwo_name_off}"), &elf_dwo);
+        push_ar_member(&mut gnu_ar, "c_helper.o/", &elf_native_c);
+        fs::write(&rlib_long_path, &gnu_ar).unwrap();
+
+        let long_total_len = fs::metadata(&rlib_long_path).unwrap().len();
+        let mut long_file = File::open(&rlib_long_path).unwrap();
+        let (long_bitcode_count, long_members) =
+            scan_rlib_members_for_unpack(&mut long_file, long_total_len, true, None).unwrap();
+
+        assert_eq!(long_bitcode_count, 1);
+        assert_eq!(long_members.len(), 2);
+        assert!(matches!(
+            long_members[0].0,
+            RlibMemberKind::EmbeddedLlvmbc { .. }
+        ));
+        assert!(matches!(long_members[1].0, RlibMemberKind::NativeElf));
     }
 }
