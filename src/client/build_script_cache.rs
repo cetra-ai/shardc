@@ -45,6 +45,19 @@ pub const TIER2_MANIFEST_KEY_DOMAIN: &str = "shardc-build-script-t2-manifest-v1"
 const TIER1_CONCRETE_KEY_DOMAIN: &str = "shardc-build-script-result-v1";
 pub const DIR_LISTING_DIGEST_DOMAIN: &str = "shardc-build-script-dir-listing-v1";
 const DEP_PLACEHOLDER_PREFIX: &[u8] = b"/__shardc__/dep/";
+const TMP_PLACEHOLDER: &str = "/__shardc__/tmp";
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn private_build_script_jobserver_tokens(remote_c_compiles: bool) -> usize {
+    let local_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if remote_c_compiles {
+        local_cores.clamp(32, 64)
+    } else {
+        local_cores.clamp(1, 64)
+    }
+}
 
 /// Encodes `variant` as prost bytes and zstd-compresses at level 3 (matching
 /// `cas::ZSTD_LEVEL_DEFAULT` / `window_log_max(22)`), enforcing
@@ -3424,6 +3437,28 @@ pub fn capture_build_script_result(
         .map(|(f, t)| (f.as_slice(), t.as_slice()))
         .collect();
 
+    let mut out_dir_rules = rules.clone();
+    let mut seen_out_dir_rules = seen_rules.clone();
+    push_replacement_rule(
+        &mut out_dir_rules,
+        &mut seen_out_dir_rules,
+        private_tmp_dir,
+        TMP_PLACEHOLDER,
+    );
+    if let Some(canon_priv) = private_tmp_dir_canonical {
+        push_replacement_rule(
+            &mut out_dir_rules,
+            &mut seen_out_dir_rules,
+            canon_priv,
+            TMP_PLACEHOLDER,
+        );
+    }
+    out_dir_rules.sort_by(|a, b| (Reverse(a.0.len()), &a.1).cmp(&(Reverse(b.0.len()), &b.1)));
+    let out_dir_rule_refs: Vec<(&[u8], &[u8])> = out_dir_rules
+        .iter()
+        .map(|(f, t)| (f.as_slice(), t.as_slice()))
+        .collect();
+
     let canonical_stdout = rewrite_prefixes_with_attached_flags(stdout, &rule_refs);
     let canonical_stderr = rewrite_prefixes_with_attached_flags(stderr, &rule_refs);
     if canonical_stdout.len() > MAX_BUILD_SCRIPT_STDOUT_BYTES
@@ -3569,7 +3604,7 @@ pub fn capture_build_script_result(
             }
 
             if std::str::from_utf8(&raw_bytes).is_ok() {
-                let rewritten = rewrite_prefixes_with_attached_flags(&raw_bytes, &rule_refs);
+                let rewritten = rewrite_prefixes_with_attached_flags(&raw_bytes, &out_dir_rule_refs);
                 if contains_any_needle(&rewritten, &needles) {
                     return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_path_leak"));
                 }
@@ -3935,6 +3970,18 @@ pub fn replay_build_script_result_atomic(
         .map(|(f, t)| (f.as_slice(), t.as_slice()))
         .collect();
 
+    let mut rev_out_dir_rules = rev_rules.clone();
+    let tmp_norm = lexical_normalize(&std::env::temp_dir());
+    rev_out_dir_rules.push((
+        TMP_PLACEHOLDER.as_bytes().to_vec(),
+        tmp_norm.as_os_str().as_encoded_bytes().to_vec(),
+    ));
+    rev_out_dir_rules.sort_by(|a, b| (Reverse(a.0.len()), &a.1).cmp(&(Reverse(b.0.len()), &b.1)));
+    let rev_out_dir_refs: Vec<(&[u8], &[u8])> = rev_out_dir_rules
+        .iter()
+        .map(|(f, t)| (f.as_slice(), t.as_slice()))
+        .collect();
+
     for rel_path in &result.rewrite_rel_paths {
         let file_path = out_dir.join(rel_path);
         let mut opts = fs::OpenOptions::new();
@@ -3951,7 +3998,7 @@ pub fn replay_build_script_result_atomic(
         );
         let mut orig = Vec::new();
         file.read_to_end(&mut orig)?;
-        let rewritten = rewrite_prefixes_with_attached_flags(&orig, &rev_refs);
+        let rewritten = rewrite_prefixes_with_attached_flags(&orig, &rev_out_dir_refs);
         file.seek(SeekFrom::Start(0))?;
         file.set_len(0)?;
         file.write_all(&rewritten)?;
@@ -5462,6 +5509,9 @@ where
             daemon_socket_parent_dir,
             outer_path_entries,
             allow_tier2: false,
+            private_jobserver_tokens: Some(private_build_script_jobserver_tokens(
+                config.client.remote_c_compiles,
+            )),
         };
 
         let backend = DaemonBuildScriptBackend::new(
@@ -6692,6 +6742,7 @@ mod tests {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            private_jobserver_tokens: None,
         };
 
         let client_bin_dir = tmp.path().join("bin");
@@ -6929,6 +6980,7 @@ mod tests {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            private_jobserver_tokens: None,
         };
 
         let mut results = HashMap::new();
@@ -7840,6 +7892,7 @@ fn main() {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            private_jobserver_tokens: None,
         };
 
         let client_bin_dir = tmp.path().join("bin");
@@ -7901,6 +7954,7 @@ fn main() {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            private_jobserver_tokens: None,
         };
 
         let code_bad = run_build_script_trampoline_with_backend(
@@ -9402,6 +9456,7 @@ fn main() {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            private_jobserver_tokens: None,
         };
 
         // 1. Tier 1 hits before Tier 2 is even checked (zero hash_files calls).
@@ -9635,6 +9690,7 @@ fn main() {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            private_jobserver_tokens: None,
         };
 
         let code1 = run_build_script_trampoline_with_backend(
@@ -9703,6 +9759,7 @@ fn main() {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            private_jobserver_tokens: None,
         };
         let code2 = run_build_script_trampoline_with_backend(
             &backend,
@@ -10219,6 +10276,7 @@ fn main() {
                 daemon_socket_parent_dir: None,
                 outer_path_entries: Vec::new(),
                 allow_tier2: false,
+                private_jobserver_tokens: None,
             }
         };
 
@@ -10569,6 +10627,7 @@ fn main() {
                 daemon_socket_parent_dir: None,
                 outer_path_entries: Vec::new(),
                 allow_tier2: false,
+                private_jobserver_tokens: None,
             }
         };
 
@@ -11069,6 +11128,7 @@ fn main() {
                 daemon_socket_parent_dir: None,
                 outer_path_entries: Vec::new(),
                 allow_tier2: false,
+                private_jobserver_tokens: None,
             }
         };
 
@@ -11257,5 +11317,170 @@ fn main() {
                 reason: "native_artifact_path_leak".to_string(),
             }]
         );
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn private_build_script_jobserver_tokens_scales_with_remote_c_compiles() {
+        let remote_tokens = private_build_script_jobserver_tokens(true);
+        assert!(
+            (32..=64).contains(&remote_tokens),
+            "expected remote_c_compiles=true tokens in 32..=64, got {remote_tokens}"
+        );
+        let local_tokens = private_build_script_jobserver_tokens(false);
+        assert!(
+            (1..=64).contains(&local_tokens),
+            "expected remote_c_compiles=false tokens in 1..=64, got {local_tokens}"
+        );
+    }
+
+    #[test]
+    fn capture_and_replay_rewrites_private_tmp_dir_in_out_dir_text_files_while_rejecting_stdio_and_binary_leaks() {
+        let tmp = TempDir::new().unwrap();
+        let src_manifest = tmp.path().join("src/crate");
+        let src_out = tmp.path().join("src/out");
+        let dst_manifest = tmp.path().join("dst/crate");
+        let dst_out = tmp.path().join("dst/out");
+        let priv_dir = tmp.path().join("priv_tmp/run-1");
+        for d in [&src_manifest, &src_out, &dst_manifest, &dst_out, &priv_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let priv_canon = canonicalize_clean(&priv_dir).ok();
+        let meta = sample_stub_meta("demo_tmp_rewrite", &"44".repeat(32));
+        let env = HashMap::new();
+
+        fs::create_dir_all(src_out.join("build")).unwrap();
+        fs::write(
+            src_out.join("build/config.log"),
+            format!(
+                "TMPDIR='{}'\nCARGO_MAKEFLAGS='-j --jobserver-auth=fifo:{}/.shardc-jobserver-fifo'\n",
+                priv_dir.display(),
+                priv_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let literal_stdout = format!("cargo::rustc-env=LITERAL={TMP_PLACEHOLDER}\n");
+        let CaptureBuildScriptOutcome::Captured {
+            result,
+            zstd_tree_bytes: zstd_blob,
+            ..
+        } = capture_tier1_build_script_result(
+            &src_out,
+            &src_manifest,
+            &priv_dir,
+            priv_canon.as_deref(),
+            literal_stdout.as_bytes(),
+            b"",
+            &env,
+            &meta,
+        )
+        .unwrap()
+        else {
+            panic!("capture with private_tmp_dir in OUT_DIR UTF-8 text should succeed");
+        };
+
+        assert!(
+            result.rewrite_rel_paths.contains(&"build/config.log".to_string()),
+            "expected build/config.log in rewrite_rel_paths, got {:?}",
+            result.rewrite_rel_paths
+        );
+
+        let uncompressed = zstd::decode_all(zstd_blob.as_slice()).unwrap();
+        let entries = decode_tree_bundle(&uncompressed, MAX_BUILD_SCRIPT_OUT_DIR_BYTES).unwrap();
+        let config_log_data = entries
+            .iter()
+            .find_map(|e| match (&e.rel_path, &e.kind) {
+                (p, TreeEntryKind::Regular { data, .. }) if p == "build/config.log" => Some(data),
+                _ => None,
+            })
+            .expect("build/config.log must exist in canonical tree bundle");
+        let config_log_str = std::str::from_utf8(config_log_data).unwrap();
+        assert!(
+            config_log_str.contains(TMP_PLACEHOLDER),
+            "canonical config.log must contain {TMP_PLACEHOLDER}: {config_log_str}"
+        );
+        assert!(
+            !config_log_str.contains(priv_dir.to_string_lossy().as_ref()),
+            "canonical config.log must not contain raw priv_dir: {config_log_str}"
+        );
+
+        let (replayed_stdout, _replayed_stderr) =
+            replay_build_script_result_atomic(&result, &zstd_blob, &dst_out, &dst_manifest, &env)
+                .unwrap();
+        assert_eq!(
+            replayed_stdout,
+            literal_stdout.as_bytes(),
+            "literal {TMP_PLACEHOLDER} in canonical_stdout must NOT be rewritten on replay"
+        );
+        let replayed_log = fs::read_to_string(dst_out.join("build/config.log")).unwrap();
+        let expected_tmp = lexical_normalize(&std::env::temp_dir());
+        assert_eq!(
+            replayed_log,
+            format!(
+                "TMPDIR='{}'\nCARGO_MAKEFLAGS='-j --jobserver-auth=fifo:{}/.shardc-jobserver-fifo'\n",
+                expected_tmp.display(),
+                expected_tmp.display()
+            )
+        );
+        assert!(!replayed_log.contains(TMP_PLACEHOLDER));
+
+        // 1. priv_dir leak in stderr still disqualifies with stdio_path_leak.
+        assert!(matches!(
+            capture_tier1_build_script_result(
+                &src_out,
+                &src_manifest,
+                &priv_dir,
+                priv_canon.as_deref(),
+                b"",
+                format!("tmp={}\n", priv_dir.display()).as_bytes(),
+                &env,
+                &meta,
+            )
+            .unwrap(),
+            CaptureBuildScriptOutcome::Disqualified("stdio_path_leak")
+        ));
+
+        // 2. Unbounded prefix<priv_dir> in UTF-8 file still disqualifies with out_dir_path_leak.
+        fs::write(
+            src_out.join("leak.txt"),
+            format!("prefix{}\n", priv_dir.display()),
+        )
+        .unwrap();
+        assert!(matches!(
+            capture_tier1_build_script_result(
+                &src_out,
+                &src_manifest,
+                &priv_dir,
+                priv_canon.as_deref(),
+                b"",
+                b"",
+                &env,
+                &meta,
+            )
+            .unwrap(),
+            CaptureBuildScriptOutcome::Disqualified("out_dir_path_leak")
+        ));
+        fs::remove_file(src_out.join("leak.txt")).unwrap();
+
+        // 3. priv_dir in non-UTF-8 .bin still disqualifies with out_dir_path_leak.
+        let mut non_utf8 = vec![0xffu8; 64];
+        non_utf8.extend_from_slice(priv_dir.as_os_str().as_encoded_bytes());
+        non_utf8.push(0xfe);
+        fs::write(src_out.join("data.bin"), &non_utf8).unwrap();
+        assert!(matches!(
+            capture_tier1_build_script_result(
+                &src_out,
+                &src_manifest,
+                &priv_dir,
+                priv_canon.as_deref(),
+                b"",
+                b"",
+                &env,
+                &meta,
+            )
+            .unwrap(),
+            CaptureBuildScriptOutcome::Disqualified("out_dir_path_leak")
+        ));
     }
 }

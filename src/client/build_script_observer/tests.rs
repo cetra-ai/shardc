@@ -32,6 +32,7 @@ const O_RDWR: i32 = {o_rdwr};
 const O_APPEND: i32 = {o_append};
 const O_DIRECTORY: i32 = {o_directory};
 const O_TMPFILE: i32 = {o_tmpfile};
+const O_NONBLOCK: i32 = {o_nonblock};
 const ENXIO: i32 = {enxio};
 const AT_FDCWD: i32 = {at_fdcwd};
 const AT_SYMLINK_NOFOLLOW: i32 = {at_symlink_nofollow};
@@ -60,6 +61,7 @@ const SIGCHLD: usize = {sigchld};
         o_append = libc::O_APPEND,
         o_directory = libc::O_DIRECTORY,
         o_tmpfile = libc::O_TMPFILE,
+        o_nonblock = libc::O_NONBLOCK,
         enxio = libc::ENXIO,
         at_fdcwd = libc::AT_FDCWD,
         at_symlink_nofollow = libc::AT_SYMLINK_NOFOLLOW,
@@ -484,6 +486,104 @@ fn main() {
                 assert!(count > 0, "expected non-empty {p}");
             }
         }
+        "jobserver_fifo" => {
+            let expected: usize = args[2].parse().expect("expected token count");
+            let makeflags = env::var("CARGO_MAKEFLAGS").expect("CARGO_MAKEFLAGS");
+            let tmpdir = env::var("TMPDIR").expect("TMPDIR");
+            let fifo_path = makeflags
+                .split_ascii_whitespace()
+                .find_map(|tok| tok.strip_prefix("--jobserver-auth=fifo:"))
+                .expect("expected --jobserver-auth=fifo: in CARGO_MAKEFLAGS");
+            assert!(
+                fifo_path.starts_with(&format!("{tmpdir}/")),
+                "expected fifo_path {fifo_path} under TMPDIR {tmpdir}"
+            );
+            let c_fifo = cstr(fifo_path);
+            let fd = unsafe { open(c_fifo.as_ptr(), O_RDWR | O_NONBLOCK | O_CLOEXEC) };
+            assert!(fd >= 0, "open jobserver fifo failed");
+            let mut count = 0usize;
+            let mut byte = [0u8; 1];
+            loop {
+                let n = unsafe { read(fd, byte.as_mut_ptr(), 1) };
+                if n == 1 {
+                    assert_eq!(byte[0], b'+', "unexpected jobserver token byte");
+                    count += 1;
+                } else if n == 0 {
+                    break;
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == std::io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    panic!("read jobserver fifo failed: {err}");
+                }
+            }
+            assert_eq!(count, expected, "unexpected fifo token count");
+            let tokens = vec![b'+'; count];
+            let mut written = 0usize;
+            while written < tokens.len() {
+                let n = unsafe { write(fd, tokens[written..].as_ptr(), tokens.len() - written) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    panic!("write back jobserver fifo tokens failed: {err}");
+                }
+                written += n as usize;
+            }
+            unsafe { close(fd); }
+        }
+        "jobserver_pipe" => {
+            let expected: usize = args[2].parse().expect("expected token count");
+            let makeflags = env::var("CARGO_MAKEFLAGS").expect("CARGO_MAKEFLAGS");
+            let auth_pair = makeflags
+                .split_ascii_whitespace()
+                .find_map(|tok| tok.strip_prefix("--jobserver-auth="))
+                .expect("expected --jobserver-auth= in CARGO_MAKEFLAGS");
+            let (r_str, w_str) = auth_pair.split_once(',').expect("expected <r>,<w>");
+            let rfd: i32 = r_str.parse().expect("parse rfd");
+            let wfd: i32 = w_str.parse().expect("parse wfd");
+            let fds_pair = makeflags
+                .split_ascii_whitespace()
+                .find_map(|tok| tok.strip_prefix("--jobserver-fds="))
+                .expect("expected --jobserver-fds= in CARGO_MAKEFLAGS");
+            assert_eq!(fds_pair, auth_pair, "--jobserver-fds and --jobserver-auth must match");
+
+            let mut read_buf = vec![0u8; expected];
+            let mut got = 0usize;
+            while got < expected {
+                let n = unsafe { read(rfd, read_buf[got..].as_mut_ptr(), expected - got) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    panic!("read jobserver pipe failed: {err}");
+                }
+                assert!(n > 0, "unexpected EOF on jobserver pipe after {got} bytes");
+                got += n as usize;
+            }
+            assert!(
+                read_buf.iter().all(|&b| b == b'+'),
+                "unexpected pipe token bytes: {read_buf:?}"
+            );
+            let mut written = 0usize;
+            while written < expected {
+                let n = unsafe { write(wfd, read_buf[written..].as_ptr(), expected - written) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    panic!("write back jobserver pipe tokens failed: {err}");
+                }
+                written += n as usize;
+            }
+        }
         other => panic!("unknown probe mode: {other}"),
     }
 }
@@ -570,6 +670,7 @@ fn base_config(base: &Path, probe_bin: &Path) -> ObserverConfig {
         daemon_socket_parent_dir: None,
         outer_path_entries: Vec::new(),
         allow_tier2: true,
+        private_jobserver_tokens: None,
     }
 }
 
@@ -1424,5 +1525,75 @@ fn observer_exempts_proc_self_fd_dir_listing_without_recording_pid() {
             );
         }
         other => panic!("expected Tier1Portable for proc_fd_dir_listing, got {other:?}"),
+    }
+}
+
+#[test]
+fn observer_private_jobserver_fifo_avoids_disqualification_and_provides_tokens() {
+    assert_supported();
+    let tc = toolchain();
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let ext_dir = tmp.path().join("ext_jobserver");
+    fs::create_dir_all(&ext_dir).expect("create ext_jobserver");
+    let ext_fifo = ext_dir.join("ext.fifo");
+    let c_ext_fifo =
+        std::ffi::CString::new(ext_fifo.as_os_str().as_encoded_bytes()).expect("cstr ext_fifo");
+    let mk_rc = unsafe { libc::mkfifo(c_ext_fifo.as_ptr(), 0o600) };
+    assert_eq!(mk_rc, 0, "mkfifo ext_fifo failed");
+
+    let mut cfg = base_config(tmp.path(), &tc.probe_bin);
+    cfg.allow_tier2 = false;
+    cfg.private_jobserver_tokens = Some(8);
+
+    let makeflags = format!("-j --jobserver-auth=fifo:{}", ext_fifo.display());
+    let run = run_probe(
+        &cfg,
+        "jobserver_fifo",
+        &[OsStr::new("7")],
+        vec![(OsString::from("CARGO_MAKEFLAGS"), OsString::from(makeflags))],
+    );
+    assert_eq!(run.exit_code, 0);
+    match run.outcome {
+        ObservedOutcome::Qualified { tier, external_deps } => {
+            assert_eq!(tier, ObservedTier::Tier1Portable);
+            assert!(
+                external_deps.is_empty(),
+                "expected empty external_deps for private FIFO jobserver, got {external_deps:?}"
+            );
+        }
+        other => panic!("expected Tier1Portable for private FIFO jobserver, got {other:?}"),
+    }
+}
+
+#[test]
+fn observer_private_jobserver_pipe_provides_tokens_to_child() {
+    assert_supported();
+    let tc = toolchain();
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let mut cfg = base_config(tmp.path(), &tc.probe_bin);
+    cfg.allow_tier2 = false;
+    cfg.private_jobserver_tokens = Some(6);
+
+    let run = run_probe(
+        &cfg,
+        "jobserver_pipe",
+        &[OsStr::new("5")],
+        vec![(
+            OsString::from("CARGO_MAKEFLAGS"),
+            OsString::from("-j --jobserver-fds=99,100 --jobserver-auth=99,100"),
+        )],
+    );
+    assert_eq!(run.exit_code, 0);
+    match run.outcome {
+        ObservedOutcome::Qualified { tier, external_deps } => {
+            assert_eq!(tier, ObservedTier::Tier1Portable);
+            assert!(
+                external_deps.is_empty(),
+                "expected empty external_deps for private pipe jobserver, got {external_deps:?}"
+            );
+        }
+        other => panic!("expected Tier1Portable for private pipe jobserver, got {other:?}"),
     }
 }
