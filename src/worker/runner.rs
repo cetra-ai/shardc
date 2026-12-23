@@ -26509,7 +26509,7 @@ mod tests {
                 };
 
                 let giant_len =
-                    crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_THRESHOLD_BYTES;
+                    crate::worker::rlib_unpack::LARGE_BITCODE_SPLIT_THRESHOLD_BYTES;
                 write_ar_hdr(&mut f, "giant.rcgu.o/", giant_len);
                 let giant_start = f.stream_position().unwrap();
                 f.write_all(&crate::worker::bitcode::LLVM_BITCODE_MAGIC)

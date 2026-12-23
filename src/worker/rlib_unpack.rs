@@ -27,7 +27,9 @@ pub const MAX_RLIB_AR_MEMBERS: usize = 65_536;
 pub const MAX_GNU_LONG_NAMES_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_BSD_LONG_NAME_BYTES: usize = 4_096;
 pub const DEFAULT_MAX_DTLTO_STAGED_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
-pub const GIANT_BITCODE_SPLIT_THRESHOLD_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
+pub const GIANT_BITCODE_SPLIT_THRESHOLD_BYTES: u64 = 48 * 1024 * 1024; // 48 MiB
+pub const LARGE_BITCODE_SPLIT_THRESHOLD_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
+pub const MEDIUM_BITCODE_SPLIT_WAYS: usize = 4;
 pub const GIANT_BITCODE_SPLIT_WAYS: usize = 8;
 pub const MEGA_BITCODE_SPLIT_THRESHOLD_BYTES: u64 = 384 * 1024 * 1024; // 384 MiB
 pub const MEGA_BITCODE_SPLIT_WAYS: usize = 16;
@@ -35,22 +37,24 @@ pub const MEGA_BITCODE_SPLIT_WAYS: usize = 16;
 /// A 1.5 GiB `codegen-units=1` member (e.g. `libdatabend_common_functions`) takes ~183s idle
 /// and ~260–350s under concurrent build contention, so 600s avoids spurious unsplit fallback.
 const GIANT_BITCODE_SPLIT_TIMEOUT_SECS: u64 = 600;
-const MAX_CONCURRENT_GIANT_SPLITS: usize = 4;
+const MAX_CONCURRENT_GIANT_SPLITS: usize = 8;
 const MAX_PARALLEL_STAGE_RLIB_WORKERS: usize = 8;
 const SINGLEFLIGHT_WAIT_POLL_MS: u64 = 50;
-pub const PROACTIVE_RLIB_PREWARM_MIN_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
-const PROACTIVE_PREWARM_MAX_WORKERS: usize = 2;
+pub const PROACTIVE_RLIB_PREWARM_MIN_BYTES: u64 = 48 * 1024 * 1024; // 48 MiB
+const PROACTIVE_PREWARM_MAX_WORKERS: usize = 4;
 const PROACTIVE_PREWARM_MAX_QUEUE: usize = 32;
 pub const INTERNAL_UNIQUIFY_BC_SUBCOMMAND: &str = "__internal-uniquify-bc";
 
 /// Selects the `llvm-split` partition count for an eligible giant bitcode member:
 /// `16` slices for monoliths `>= 384 MiB` (e.g. `databend_common_functions` 587 MiB cgu.00),
-/// `8` slices for `128..384 MiB`.
+/// `8` slices for `128..384 MiB`, and `4` slices for `48..128 MiB`.
 pub(crate) fn giant_bitcode_split_ways(member_bytes: u64) -> usize {
     if member_bytes >= MEGA_BITCODE_SPLIT_THRESHOLD_BYTES {
         MEGA_BITCODE_SPLIT_WAYS
-    } else {
+    } else if member_bytes >= LARGE_BITCODE_SPLIT_THRESHOLD_BYTES {
         GIANT_BITCODE_SPLIT_WAYS
+    } else {
+        MEDIUM_BITCODE_SPLIT_WAYS
     }
 }
 
@@ -1162,7 +1166,7 @@ pub enum CachedRlibMember {
 }
 
 pub const CACHED_RLIB_MANIFEST_VERSION_UNSPLIT: u32 = 3;
-pub const CACHED_RLIB_MANIFEST_VERSION_SPLIT: u32 = 4;
+pub const CACHED_RLIB_MANIFEST_VERSION_SPLIT: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CachedRlibSplitSlice {
@@ -1180,9 +1184,9 @@ pub struct CachedRlibSplitMember {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CachedRlibManifest {
-    /// `3` for unsplit entries (`split_llvm_major == 0`), `4` for split entries
-    /// (uniquified + adaptive 8/16-way split schema with `.dwo` members skipped,
-    /// invalidating pre-existing v1/v2 manifests that may have cached `.dwo`s as `Native`).
+    /// `3` for unsplit entries (`split_llvm_major == 0`), `5` for split entries
+    /// (uniquified + adaptive 4/8/16-way split schema with `.dwo` members skipped,
+    /// invalidating pre-existing v1–v4 manifests).
     pub version: u32,
     pub pure_native: bool,
     #[serde(default)]
@@ -3193,7 +3197,7 @@ impl RlibUnpackCache {
     }
 
     /// Internal seam allowing unit tests to exercise splitting with a small threshold (e.g. 16 bytes)
-    /// without allocating a 128 MiB `.rlib` fixture.
+    /// without allocating a 48 MiB `.rlib` fixture.
     #[allow(clippy::too_many_arguments)]
     fn get_or_unpack_and_pin_inner(
         self: &Arc<Self>,
@@ -6892,7 +6896,7 @@ cat "$in" > "$out"
             fused_split_bin: None,
         };
 
-        // (a) Successful 8-way split removes unsplit m0.bc and split_raw_*, persists manifest.json.
+        // (a) Successful 4-way split removes unsplit m0.bc and split_raw_*, persists manifest.json.
         let (entry_dir, manifest, pin, hit) = cache_ok
             .get_or_unpack_and_pin_inner(
                 &rlib_path,
@@ -6906,9 +6910,9 @@ cat "$in" > "$out"
             )
             .expect("split unpack should succeed");
         assert!(!hit);
-        assert_eq!(manifest.members.len(), GIANT_BITCODE_SPLIT_WAYS);
+        assert_eq!(manifest.members.len(), MEDIUM_BITCODE_SPLIT_WAYS);
         assert!(!entry_dir.join("m0.bc").exists());
-        for p in 0..GIANT_BITCODE_SPLIT_WAYS {
+        for p in 0..MEDIUM_BITCODE_SPLIT_WAYS {
             assert!(!entry_dir.join(format!("split_raw_0_{p}")).exists());
             let mut expected_bytes = b"BC\xc0\xde".to_vec();
             expected_bytes.extend_from_slice(format!("raw-part-{p}-thinlto").as_bytes());
@@ -6933,6 +6937,14 @@ cat "$in" > "$out"
         // Reopen validates persisted split manifest cleanly.
         assert_eq!(
             giant_bitcode_split_ways(GIANT_BITCODE_SPLIT_THRESHOLD_BYTES),
+            MEDIUM_BITCODE_SPLIT_WAYS
+        );
+        assert_eq!(
+            giant_bitcode_split_ways(LARGE_BITCODE_SPLIT_THRESHOLD_BYTES - 1),
+            MEDIUM_BITCODE_SPLIT_WAYS
+        );
+        assert_eq!(
+            giant_bitcode_split_ways(LARGE_BITCODE_SPLIT_THRESHOLD_BYTES),
             GIANT_BITCODE_SPLIT_WAYS
         );
         assert_eq!(
@@ -6954,7 +6966,7 @@ cat "$in" > "$out"
             .unwrap()
             .expect("split cache entry must survive reopen");
         assert_eq!(reopened_dir, entry_dir);
-        assert_eq!(reopened_manifest.members.len(), GIANT_BITCODE_SPLIT_WAYS);
+        assert_eq!(reopened_manifest.members.len(), MEDIUM_BITCODE_SPLIT_WAYS);
         drop(reopened_pin);
 
         // (b) Failing `opt` script fails open cleanly: leaves m0.bc intact & cleans partial split files.
@@ -6994,7 +7006,7 @@ cat "$in" > "$out"
             other => panic!("expected unsplit bitcode member, got {other:?}"),
         }
         assert_eq!(fs::read(fail_dir.join("m0.bc")).unwrap(), bc);
-        for p in 0..GIANT_BITCODE_SPLIT_WAYS {
+        for p in 0..MEDIUM_BITCODE_SPLIT_WAYS {
             assert!(!fail_dir.join(format!("split_raw_0_{p}")).exists());
             assert!(!fail_dir.join(format!("m0_p{p}.bc")).exists());
         }
@@ -7141,7 +7153,7 @@ cat "$in" > "$out"
                         &c,
                     )
                     .expect("singleflight concurrent call must succeed");
-                assert_eq!(manifest.members.len(), GIANT_BITCODE_SPLIT_WAYS);
+                assert_eq!(manifest.members.len(), MEDIUM_BITCODE_SPLIT_WAYS);
                 let ino = fs::metadata(dir.join("m0_p0.bc")).unwrap().ino();
                 drop(pin);
                 (ino, hit)
@@ -8253,7 +8265,7 @@ exec sleep 30
             file.write_all(&hdr).unwrap();
         };
 
-        // Member 0: 128 MiB sparse raw bitcode (even length, no ar padding needed).
+        // Member 0: 48 MiB sparse raw bitcode (even length, no ar padding needed).
         let giant_len = GIANT_BITCODE_SPLIT_THRESHOLD_BYTES;
         write_ar_header(&mut f, "giant.rcgu.o/", giant_len);
         let giant_start = f.stream_position().unwrap();
@@ -8429,7 +8441,7 @@ cat "$in" > "$out"
         assert_eq!(manifest.split_members.len(), 1);
         assert_eq!(manifest.split_members[0].member_idx, 0);
         assert_eq!(manifest.split_members[0].orig_bitcode_size, bc.len() as u64);
-        assert_eq!(manifest.split_members[0].slices.len(), GIANT_BITCODE_SPLIT_WAYS);
+        assert_eq!(manifest.split_members[0].slices.len(), MEDIUM_BITCODE_SPLIT_WAYS);
         for (p, slice) in manifest.split_members[0].slices.iter().enumerate() {
             assert_eq!(slice.file_name, format!("m0_p{p}.bc"));
             let data = fs::read(entry_dir.join(&slice.file_name)).unwrap();
@@ -8492,6 +8504,11 @@ cat "$in" > "$out"
         stale_v2_split.version = 2;
         let dir_v2 = copy_entry("stale_v2", &stale_v2_split);
         assert!(RlibUnpackCache::load_and_validate_manifest(&dir_v2, true).is_none());
+
+        let mut stale_v4_split = manifest.clone();
+        stale_v4_split.version = 4;
+        let dir_v4 = copy_entry("stale_v4", &stale_v4_split);
+        assert!(RlibUnpackCache::load_and_validate_manifest(&dir_v4, true).is_none());
     }
 
     #[test]
@@ -8520,11 +8537,11 @@ cat "$in" > "$out"
             fused_split_bin: None,
         };
 
-        // 8 slices where p=0 and p=1 share identical content/digest to test hardlink placement.
+        // 4 slices where p=0 and p=1 share identical content/digest to test hardlink placement.
         let mut slice_bytes_by_digest: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut slice_specs = Vec::with_capacity(GIANT_BITCODE_SPLIT_WAYS);
+        let mut slice_specs = Vec::with_capacity(MEDIUM_BITCODE_SPLIT_WAYS);
         let mut downloads = Vec::new();
-        for p in 0..GIANT_BITCODE_SPLIT_WAYS {
+        for p in 0..MEDIUM_BITCODE_SPLIT_WAYS {
             let payload = if p <= 1 {
                 make_bitcode(b"shared-slice-0-and-1")
             } else {
@@ -8617,7 +8634,7 @@ cat "$in" > "$out"
             manifest.split_members[0].orig_bitcode_size,
             GIANT_BITCODE_SPLIT_THRESHOLD_BYTES
         );
-        assert_eq!(manifest.split_members[0].slices.len(), GIANT_BITCODE_SPLIT_WAYS);
+        assert_eq!(manifest.split_members[0].slices.len(), MEDIUM_BITCODE_SPLIT_WAYS);
         drop(pin);
         drop(cache);
 
@@ -8678,9 +8695,9 @@ cat "$in" > "$out"
         };
 
         let make_valid_hit = |member_idx: u32, orig_size: u64, slice_size: u64| {
-            let mut slices = Vec::with_capacity(GIANT_BITCODE_SPLIT_WAYS);
-            let mut downloads = Vec::with_capacity(GIANT_BITCODE_SPLIT_WAYS);
-            for p in 0..GIANT_BITCODE_SPLIT_WAYS {
+            let mut slices = Vec::with_capacity(MEDIUM_BITCODE_SPLIT_WAYS);
+            let mut downloads = Vec::with_capacity(MEDIUM_BITCODE_SPLIT_WAYS);
+            for p in 0..MEDIUM_BITCODE_SPLIT_WAYS {
                 let d = format!("{:064x}", p + 1);
                 slices.push(crate::proto::RlibSplitSliceSpec {
                     file_name: format!("m{member_idx}_p{p}.bc"),
@@ -8740,7 +8757,7 @@ cat "$in" > "$out"
                 make_valid_hit(
                     0,
                     GIANT_BITCODE_SPLIT_THRESHOLD_BYTES,
-                    (GIANT_BITCODE_SPLIT_THRESHOLD_BYTES / 8) + 16,
+                    (GIANT_BITCODE_SPLIT_THRESHOLD_BYTES / (MEDIUM_BITCODE_SPLIT_WAYS as u64)) + 16,
                 ),
                 false,
             ),
@@ -8909,9 +8926,9 @@ cat "$in" > "$out"
         // 2. Cancelled during download_split_slices (Err(true)).
         let cas2 = tmp.path().join("cas2");
         let cache2 = RlibUnpackCache::open(&cas2, 64 * 1024 * 1024).unwrap();
-        let mut slices = Vec::with_capacity(GIANT_BITCODE_SPLIT_WAYS);
-        let mut downloads = Vec::with_capacity(GIANT_BITCODE_SPLIT_WAYS);
-        for p in 0..GIANT_BITCODE_SPLIT_WAYS {
+        let mut slices = Vec::with_capacity(MEDIUM_BITCODE_SPLIT_WAYS);
+        let mut downloads = Vec::with_capacity(MEDIUM_BITCODE_SPLIT_WAYS);
+        for p in 0..MEDIUM_BITCODE_SPLIT_WAYS {
             let d = format!("{:064x}", p + 10);
             slices.push(crate::proto::RlibSplitSliceSpec {
                 file_name: format!("m0_p{p}.bc"),
