@@ -1858,12 +1858,15 @@ pub fn build_remote_c_request<'a>(
             remote_compile_flags.push("-Werror=implicit-function-declaration".to_string());
         }
         // Suppress benign GCC-vs-Clang cross-compiler warning noise (unknown GCC -Wno-*
-        // flags, gnu_printf format attribute, macro-expanded parenthesized equality) so
-        // build scripts stay clean and under build-script stderr cache caps.
+        // flags, gnu_printf format attribute, macro-expanded parenthesized equality, and
+        // `-g3` builtin macro redefinitions in preprocessed `.i`) so build scripts stay
+        // clean and under build-script stderr cache caps.
         for warn_flag in [
             "-Wno-unknown-warning-option",
             "-Wno-ignored-attributes",
             "-Wno-parentheses-equality",
+            "-Wno-macro-redefined",
+            "-Wno-builtin-macro-redefined",
         ] {
             if !remote_compile_flags.iter().any(|f| f == warn_flag) {
                 remote_compile_flags.push(warn_flag.to_string());
