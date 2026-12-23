@@ -28,6 +28,7 @@ pub mod proto;
 pub mod s3_cas;
 pub mod stub;
 pub mod telemetry;
+pub mod thinlto_index_hash;
 pub mod toolchain;
 pub mod transport;
 pub mod tree_bundle;
