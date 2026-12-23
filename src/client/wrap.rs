@@ -25242,7 +25242,7 @@ exit 0
             .is_some(),
             "expected Auto + --crate-type lib -C prefer-dynamic without embed-bitcode=no to inject"
         );
-        let mut lib_prefer_dynamic_lplto = lib_prefer_dynamic_args;
+        let mut lib_prefer_dynamic_lplto = lib_prefer_dynamic_args.clone();
         lib_prefer_dynamic_lplto.splice(8..8, ["-C".to_string(), "linker-plugin-lto".to_string()]);
         assert!(
             rewrite_split_debuginfo_args(
@@ -25256,6 +25256,71 @@ exit 0
             )
             .is_some(),
             "expected Unpacked + --crate-type lib -C prefer-dynamic + lplto to inject"
+        );
+        assert_eq!(
+            rewrite_split_debuginfo_args(
+                &lib_prefer_dynamic_args,
+                &local_leader_cfg,
+                cwd,
+                true,
+                None,
+                true,
+                true,
+            ),
+            None,
+            "expected Auto + Local leader + --crate-type lib -C prefer-dynamic + original lplto to defer"
+        );
+
+        let rlib_prefer_dynamic_args = vec_args(&[
+            "--crate-name",
+            "my_rlib",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "prefer-dynamic",
+            "-C",
+            "debuginfo=2",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_split_debuginfo_args(
+                &rlib_prefer_dynamic_args,
+                &auto_cfg,
+                cwd,
+                true,
+                None,
+                true,
+                false,
+            ),
+            None,
+            "expected Auto + --crate-type rlib -C prefer-dynamic without embed-bitcode=no to return None"
+        );
+
+        let lib_prefer_dynamic_off_args = vec_args(&[
+            "--crate-name",
+            "my_rlib",
+            "--crate-type",
+            "lib",
+            "-C",
+            "prefer-dynamic",
+            "-C",
+            "prefer-dynamic=no",
+            "-C",
+            "debuginfo=2",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_split_debuginfo_args(
+                &lib_prefer_dynamic_off_args,
+                &auto_cfg,
+                cwd,
+                true,
+                None,
+                true,
+                false,
+            ),
+            None,
+            "expected Auto + --crate-type lib -C prefer-dynamic -C prefer-dynamic=no without embed-bitcode=no to return None"
         );
     }
 }

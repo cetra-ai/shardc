@@ -35670,12 +35670,24 @@ mod tests {
                 }],
             }],
         };
-        let key_acme =
-            crate::dtlto_validate::compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 1)
-                .unwrap();
-        let key_globex =
-            crate::dtlto_validate::compute_rlib_split_cache_key("globex", &rlib_d, true, 22, true, 1)
-                .unwrap();
+        let key_acme = crate::dtlto_validate::compute_rlib_split_cache_key(
+            "acme",
+            &rlib_d,
+            true,
+            22,
+            true,
+            crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+        )
+        .unwrap();
+        let key_globex = crate::dtlto_validate::compute_rlib_split_cache_key(
+            "globex",
+            &rlib_d,
+            true,
+            22,
+            true,
+            crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+        )
+        .unwrap();
         state
             .action_cache
             .put_rlib_split_manifest(

@@ -18,7 +18,7 @@ pub const DTLTO_OBJECT_CACHE_KEY_DOMAIN: &[u8] = b"shardc-dtlto-obj-v1\0";
 pub const MAX_DTLTO_DWO_FILE_NAME_BYTES: usize = 4_096;
 pub const DTLTO_DWO_CACHE_KEY_TAG: &[u8] = b"dwo-file-name-v1\0";
 pub const RLIB_SPLIT_CACHE_KEY_DOMAIN: &[u8] = b"shardc-rlib-split-v1\0";
-pub const RLIB_SPLIT_MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub const RLIB_SPLIT_MANIFEST_SCHEMA_VERSION: u32 = 2;
 pub const RLIB_SPLIT_MIN_MEMBER_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
 pub const RLIB_SPLIT_MEGA_MEMBER_BYTES: u64 = 384 * 1024 * 1024; // 384 MiB
 pub const RLIB_SPLIT_WAYS_DEFAULT: usize = 8;
@@ -1572,32 +1572,133 @@ mod tests {
         // Sensitive to every key parameter.
         assert_ne!(
             k_base,
-            compute_rlib_split_cache_key("globex", &rlib_d, true, 22, true, 1).unwrap()
+            compute_rlib_split_cache_key(
+                "globex",
+                &rlib_d,
+                true,
+                22,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .unwrap()
         );
         assert_ne!(
             k_base,
-            compute_rlib_split_cache_key("acme", &digest('b'), true, 22, true, 1).unwrap()
+            compute_rlib_split_cache_key(
+                "acme",
+                &digest('b'),
+                true,
+                22,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .unwrap()
         );
         assert_ne!(
             k_base,
-            compute_rlib_split_cache_key("acme", &rlib_d, false, 22, true, 1).unwrap()
+            compute_rlib_split_cache_key(
+                "acme",
+                &rlib_d,
+                false,
+                22,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .unwrap()
         );
         assert_ne!(
             k_base,
-            compute_rlib_split_cache_key("acme", &rlib_d, true, 23, true, 1).unwrap()
+            compute_rlib_split_cache_key(
+                "acme",
+                &rlib_d,
+                true,
+                23,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .unwrap()
         );
         assert_ne!(
             k_base,
-            compute_rlib_split_cache_key("acme", &rlib_d, true, 22, false, 1).unwrap()
+            compute_rlib_split_cache_key(
+                "acme",
+                &rlib_d,
+                true,
+                22,
+                false,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .unwrap()
         );
 
         // Rejects invalid namespace, digest, llvm_major, schema version.
-        assert!(compute_rlib_split_cache_key("", &rlib_d, true, 22, true, 1).is_err());
-        assert!(compute_rlib_split_cache_key("public", &rlib_d, true, 22, true, 1).is_err());
-        assert!(compute_rlib_split_cache_key("acme", "bad-digest", true, 22, true, 1).is_err());
-        assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 21, true, 1).is_err());
-        assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 1001, true, 1).is_err());
-        assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 2).is_err());
+        assert!(
+            compute_rlib_split_cache_key(
+                "",
+                &rlib_d,
+                true,
+                22,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .is_err()
+        );
+        assert!(
+            compute_rlib_split_cache_key(
+                "public",
+                &rlib_d,
+                true,
+                22,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .is_err()
+        );
+        assert!(
+            compute_rlib_split_cache_key(
+                "acme",
+                "bad-digest",
+                true,
+                22,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .is_err()
+        );
+        assert!(
+            compute_rlib_split_cache_key(
+                "acme",
+                &rlib_d,
+                true,
+                21,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .is_err()
+        );
+        assert!(
+            compute_rlib_split_cache_key(
+                "acme",
+                &rlib_d,
+                true,
+                1001,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .is_err()
+        );
+        assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 1).is_err());
+        assert!(
+            compute_rlib_split_cache_key(
+                "acme",
+                &rlib_d,
+                true,
+                22,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION + 1
+            )
+            .is_err()
+        );
 
         let slice_digest = |member_idx: u32, p: usize| -> String {
             blake3::hash(format!("slice-{member_idx}-{p}").as_bytes())
