@@ -29,7 +29,8 @@ const RSP_ARG_THRESHOLD_BYTES: usize = 128 * 1024;
 pub(crate) const MAX_MISSING_NATIVE_LIBS: usize = 64;
 pub(crate) const MAX_MISSING_NATIVE_LIB_NAME_BYTES: usize = 128;
 const MAX_DEPFILE_BYTES: usize = 16 * 1024 * 1024;
-pub(crate) const MAX_PIPELINED_RMETA_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_PIPELINED_RMETA_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_GUEST_PIPELINED_RMETA_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_PIPELINED_METADATA_EVENTS: usize = 32;
 const MAX_SENTINEL_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_RUSTC_STDIO_BYTES: usize = 16 * 1024 * 1024; // 16 MiB per stream
@@ -115,6 +116,22 @@ pub trait OutputUploader: Send + Sync {
             is_linked_binary: false,
             rel_path: String::new(),
             payload: OutputUploadPayload::Bytes(data),
+        }])
+        .await
+    }
+
+    async fn upload_pipelined_file(
+        &self,
+        digest: &str,
+        path: PathBuf,
+        size_bytes: u64,
+    ) -> anyhow::Result<()> {
+        self.upload_blob_entries(vec![OutputUploadEntry {
+            digest: digest.to_string(),
+            is_executable: false,
+            is_linked_binary: false,
+            rel_path: String::new(),
+            payload: OutputUploadPayload::File { path, size_bytes },
         }])
         .await
     }
@@ -6835,10 +6852,23 @@ impl Executor for LocalProcessExecutor {
             Arc::new(std::sync::Mutex::new(HashSet::new()));
         let stderr_task = if let Some(pipelined_tx) = pipelined_tx {
             let emit_dir = ctx.sandbox.emit_dir.clone();
+            let job_dir = ctx.sandbox.job_dir.clone();
             let sandbox_root = sandbox_root_str.to_string();
             let uploader_c = Arc::clone(&cas_uploader);
             let uploaded_digests_c = Arc::clone(&pipelined_uploaded_digests);
             tokio::spawn(async move {
+                enum PipelinedReadResult {
+                    Inline {
+                        digest: String,
+                        data: Vec<u8>,
+                    },
+                    File {
+                        digest: String,
+                        size_bytes: u64,
+                        temp_path: tempfile::TempPath,
+                    },
+                }
+
                 let mut reader = BoundedStderrLineReader::new(
                     stderr_pipe,
                     MAX_RUSTC_STDIO_BYTES,
@@ -6884,14 +6914,79 @@ impl Executor for LocalProcessExecutor {
                     pipelined_events += 1;
                     let emit_dir_c = emit_dir.clone();
                     let rel_buf_c = rel_buf.clone();
-                    let read_res = tokio::task::spawn_blocking(move || {
-                        let mut file =
-                            safe_fs::open_confined_regular_file(&emit_dir_c, &rel_buf_c)?;
-                        safe_fs::read_opened_file_bounded(&mut file, MAX_PIPELINED_RMETA_BYTES)
-                    })
+                    let job_dir_c = job_dir.clone();
+                    let read_res = tokio::task::spawn_blocking(
+                        move || -> anyhow::Result<PipelinedReadResult> {
+                            use std::io::Read as _;
+                            let mut file =
+                                safe_fs::open_confined_regular_file(&emit_dir_c, &rel_buf_c)?;
+                            let size_bytes = file.metadata()?.len();
+                            if size_bytes > MAX_PIPELINED_RMETA_BYTES as u64 {
+                                anyhow::bail!(
+                                    "pipelined .rmeta {} size {} exceeds max {} bytes",
+                                    rel_buf_c.display(),
+                                    size_bytes,
+                                    MAX_PIPELINED_RMETA_BYTES
+                                );
+                            }
+                            if size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
+                                let data = safe_fs::read_opened_file_bounded(
+                                    &mut file,
+                                    MAX_INLINE_OUTPUT_FILE_BYTES,
+                                )?;
+                                if data.len() as u64 != size_bytes {
+                                    anyhow::bail!(
+                                        "pipelined .rmeta {} changed size while reading (metadata {}, read {})",
+                                        rel_buf_c.display(),
+                                        size_bytes,
+                                        data.len()
+                                    );
+                                }
+                                let digest = blake3::hash(&data).to_hex().to_string();
+                                Ok(PipelinedReadResult::Inline { digest, data })
+                            } else {
+                                let mut tmp = tempfile::NamedTempFile::new_in(&job_dir_c)?;
+                                let mut hasher = blake3::Hasher::new();
+                                let mut total_read: u64 = 0;
+                                let mut buf = vec![0u8; 64 * 1024];
+                                loop {
+                                    let n = match file.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => n,
+                                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                            continue;
+                                        }
+                                        Err(e) => return Err(e.into()),
+                                    };
+                                    total_read = total_read
+                                        .checked_add(n as u64)
+                                        .ok_or_else(|| {
+                                            anyhow::anyhow!("pipelined .rmeta size overflow")
+                                        })?;
+                                    if total_read > MAX_PIPELINED_RMETA_BYTES as u64 {
+                                        anyhow::bail!(
+                                            "pipelined .rmeta {} exceeded max {} bytes while streaming",
+                                            rel_buf_c.display(),
+                                            MAX_PIPELINED_RMETA_BYTES
+                                        );
+                                    }
+                                    hasher.update(&buf[..n]);
+                                    tmp.write_all(&buf[..n])?;
+                                }
+                                tmp.flush()?;
+                                let digest = hasher.finalize().to_hex().to_string();
+                                let temp_path = tmp.into_temp_path();
+                                Ok(PipelinedReadResult::File {
+                                    digest,
+                                    size_bytes: total_read,
+                                    temp_path,
+                                })
+                            }
+                        },
+                    )
                     .await;
-                    let data = match read_res {
-                        Ok(Ok(d)) => d,
+                    let read_item = match read_res {
+                        Ok(Ok(item)) => item,
                         Ok(Err(e)) => {
                             tracing::warn!(
                                 rel_path = %rel_path,
@@ -6910,25 +7005,35 @@ impl Executor for LocalProcessExecutor {
                             continue;
                         }
                     };
-                    let digest = blake3::hash(&data).to_hex().to_string();
-                    let size_bytes = data.len() as u64;
-                    let inline_blob = if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES {
-                        Some(encode_inline_blob(digest.clone(), data))
-                    } else {
-                        if let Err(e) = uploader_c.upload_pipelined_blob(&digest, data).await {
-                            tracing::warn!(
-                                %digest,
-                                max_bytes = MAX_PIPELINED_RMETA_BYTES,
-                                error = %e,
-                                "failed uploading pipelined .rmeta artifact"
-                            );
-                            continue;
+                    let (digest, size_bytes, inline_blob) = match read_item {
+                        PipelinedReadResult::Inline { digest, data } => {
+                            let size_bytes = data.len() as u64;
+                            (digest.clone(), size_bytes, Some(encode_inline_blob(digest, data)))
                         }
-                        uploaded_digests_c
-                            .lock()
-                            .expect("pipelined_uploaded_digests mutex poisoned")
-                            .insert(digest.clone());
-                        None
+                        PipelinedReadResult::File {
+                            digest,
+                            size_bytes,
+                            temp_path,
+                        } => {
+                            let upload_res = uploader_c
+                                .upload_pipelined_file(&digest, temp_path.to_path_buf(), size_bytes)
+                                .await;
+                            drop(temp_path);
+                            if let Err(e) = upload_res {
+                                tracing::warn!(
+                                    %digest,
+                                    max_bytes = MAX_PIPELINED_RMETA_BYTES,
+                                    error = %e,
+                                    "failed uploading pipelined .rmeta artifact"
+                                );
+                                continue;
+                            }
+                            uploaded_digests_c
+                                .lock()
+                                .expect("pipelined_uploaded_digests mutex poisoned")
+                                .insert(digest.clone());
+                            (digest, size_bytes, None)
+                        }
                     };
                     let json_artifact_line = normalize_worker_stderr(&line_buf, &sandbox_root);
                     if let Err(e) = pipelined_tx
@@ -10188,6 +10293,159 @@ mod tests {
         assert_eq!(batches[0][0].0, rmeta_digest);
         assert_eq!(batches[1].len(), 1);
         assert_eq!(batches[1][0].0, rlib_digest);
+    }
+
+    #[tokio::test]
+    async fn pipelined_rmeta_above_inline_cap_streams_via_upload_pipelined_file() {
+        struct PipelinedFileTrackingUploader {
+            job_dir: PathBuf,
+            emit_dir: PathBuf,
+            pipelined_files: Mutex<Vec<(String, PathBuf, u64, Vec<u8>)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl OutputUploader for PipelinedFileTrackingUploader {
+            async fn upload_blob(&self, _digest: &str, _data: Vec<u8>) -> anyhow::Result<()> {
+                panic!("unexpected upload_blob");
+            }
+
+            async fn upload_blob_entries(
+                &self,
+                _entries: Vec<OutputUploadEntry>,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            async fn upload_pipelined_file(
+                &self,
+                digest: &str,
+                path: PathBuf,
+                size_bytes: u64,
+            ) -> anyhow::Result<()> {
+                assert!(
+                    path.starts_with(&self.job_dir),
+                    "temp pipelined file {} must live in worker-private job_dir {}",
+                    path.display(),
+                    self.job_dir.display()
+                );
+                assert!(
+                    !path.starts_with(&self.emit_dir),
+                    "temp pipelined file {} must not live in bwrap-mounted emit_dir {}",
+                    path.display(),
+                    self.emit_dir.display()
+                );
+                let bytes = tokio::fs::read(&path).await?;
+                assert_eq!(bytes.len() as u64, size_bytes);
+                let actual_digest = blake3::hash(&bytes).to_hex().to_string();
+                assert_eq!(actual_digest, digest);
+                self.pipelined_files.lock().unwrap().push((
+                    digest.to_string(),
+                    path,
+                    size_bytes,
+                    bytes,
+                ));
+                Ok(())
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let expected_copy_path = dir.path().join("expected-stream.rmeta");
+        let script_path = dir.path().join("fake-rustc-stream-rmeta.sh");
+        std::fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nset -e\nfor a in \"$@\"; do out_dir=\"$a\"; done\ndd if=/dev/urandom bs=1024 count=320 of=\"$out_dir/libstream.rmeta\" 2>/dev/null\ncp \"$out_dir/libstream.rmeta\" \"{}\"\ntruncate -s $((256 * 1024 * 1024 + 1)) \"$out_dir/liboversize.rmeta\"\nprintf '{{\"$message_type\":\"artifact\",\"artifact\":\"%s/libstream.rmeta\",\"emit\":\"metadata\"}}\\n' \"$out_dir\" >&2\nprintf '{{\"$message_type\":\"artifact\",\"artifact\":\"%s/liboversize.rmeta\",\"emit\":\"metadata\"}}\\n' \"$out_dir\" >&2\n",
+                expected_copy_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sb = mgr.materialize("job_pipe_stream", &[]).unwrap();
+        let job_dir = sb.job_dir.clone();
+        let emit_dir = sb.emit_dir.clone();
+        let emit_arg = emit_dir.to_string_lossy().into_owned();
+        let expected_rmeta_size = 320 * 1024u64;
+
+        let uploader = Arc::new(PipelinedFileTrackingUploader {
+            job_dir: job_dir.clone(),
+            emit_dir: emit_dir.clone(),
+            pipelined_files: Mutex::new(Vec::new()),
+        });
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let (pm_tx, mut pm_rx) = tokio::sync::mpsc::channel(4);
+
+        let outcome = LocalProcessExecutor::new()
+            .execute(
+                ExecutionContext {
+                    job_id: "job_pipe_stream".to_string(),
+                    rustc_bin: script_path,
+                    sandbox: sb,
+                    normalized_args: vec![
+                        "--emit=metadata,link".to_string(),
+                        "--json=artifacts".to_string(),
+                        emit_arg,
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(10),
+                    jobserver_fifo: None,
+                    pipelined_tx: Some(pm_tx),
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    min_memory_bytes: 0,
+                    dtlto_config: None,
+                    real_ws_manifest_root: None,
+                    slot_control_tx: None,
+                    rustdoc_test: None,
+                },
+                cancel_rx,
+                uploader.clone(),
+            )
+            .await;
+
+        let res = match outcome {
+            ExecutionOutcome::Completed { result, .. } => result,
+            other => panic!("expected Completed, got {other:?}"),
+        };
+        assert_eq!(res.exit_code, 0);
+
+        let pm = pm_rx
+            .recv()
+            .await
+            .expect("expected pipelined event for >256 KiB .rmeta");
+        assert!(pm.inline_blob.is_none());
+        assert_eq!(pm.metadata.rel_path, "libstream.rmeta");
+        assert_eq!(pm.metadata.size_bytes, expected_rmeta_size);
+        let expected_bytes = std::fs::read(&expected_copy_path).unwrap();
+        let expected_digest = blake3::hash(&expected_bytes).to_hex().to_string();
+        assert_eq!(pm.metadata.digest, expected_digest);
+
+        // Oversized (> 256 MiB) .rmeta must be rejected, so no second pipelined event arrives.
+        assert!(pm_rx.recv().await.is_none());
+
+        let recorded = uploader.pipelined_files.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, expected_digest);
+        assert_eq!(recorded[0].2, expected_rmeta_size);
+        assert_eq!(recorded[0].3, expected_bytes);
+        assert!(
+            !recorded[0].1.exists(),
+            "private temp file {} must be cleaned up immediately after upload",
+            recorded[0].1.display()
+        );
     }
 
     #[test]

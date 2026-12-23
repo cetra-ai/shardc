@@ -26,7 +26,7 @@ use crate::client::classify::{
     RemoteLinkKind, args_contain_link_arg_b, args_contain_target_cpu_native,
     classify_driver_args_for_host, classify_driver_args_for_host_with_sysroot, crate_time_key,
     derive_target_root_from_out_dir, expand_response_files, lexical_normalize,
-    rewrite_target_cpu_native_args, strip_incremental_codegen_args,
+    rewrite_target_cpu_native_args, strip_incremental_codegen_args, take_eq_or_next,
 };
 use crate::client::collect::{
     ClippyConfigSource, CollectOptions, WorkspaceExtraFile, WorkspaceRootManifest,
@@ -102,9 +102,10 @@ pub(crate) use crate::client::wrap_common::resolve_local_program;
 use crate::client::remote_exec::{
     DirectManifestEnvCtx, EmittedPipelinedMetadata, FinalizeRemoteOutcome, MaterializedOutputInfo,
     PipelinedLearnedHints, RemoteExecuteOutcome, append_emit_dir_remap_arg,
-    canonical_manifest_dir_for_ws_rel, connect_coordinator_channel, finalize_remote_normalized_args,
-    handle_pipelined_metadata, host_equivalent_remap_args, portable_canonical_remap_args,
-    record_emitted_rmeta_pairs, try_finalize_remote, try_remote_execute, workspace_relative_subdir,
+    canonical_manifest_dir_for_ws_rel, connect_coordinator_channel, ensure_split_debuginfo_mode,
+    finalize_remote_normalized_args, handle_pipelined_metadata, host_equivalent_remap_args,
+    portable_canonical_remap_args, record_emitted_rmeta_pairs, try_finalize_remote,
+    try_remote_execute, workspace_relative_subdir,
 };
 use crate::client::remote_link::{
     DaemonSysrootRequest, LocalDtltoDecision, SysrootManifestDigests, build_extra_dep_args,
@@ -5031,26 +5032,18 @@ async fn run_wrap_traced(
                 let src_root_is_strict_ancestor_of_cwd = ws_rel.is_none()
                     && cwd_norm != mapping.src_root
                     && cwd_norm.starts_with(&mapping.src_root);
-                let defer_pipelined_metadata_reason: Option<&'static str> =
-                    if has_blocked_unforwardable_env {
-                        Some("blocked_unforwardable_env")
-                    } else if preserve_manifest_env_paths {
-                        Some("preserve_manifest_env_paths")
-                    } else if preserve_out_dir_env_path {
-                        Some("preserve_out_dir_env_path")
-                    } else if uses_canonical_path_env_macro {
-                        Some("uses_canonical_path_env_macro")
-                    } else if env_scan_truncated {
-                        Some("env_scan_truncated")
-                    } else if forced_split_debuginfo.is_some() {
-                        Some("forced_split_debuginfo")
-                    } else if classified.has_any_user_remap_prefix {
-                        Some("has_any_user_remap_prefix")
-                    } else if src_root_is_strict_ancestor_of_cwd {
-                        Some("src_root_is_strict_ancestor_of_cwd")
-                    } else {
-                        None
-                    };
+                let defer_pipelined_metadata_reason = compute_defer_pipelined_metadata_reason(
+                    has_blocked_unforwardable_env,
+                    preserve_manifest_env_paths,
+                    preserve_out_dir_env_path,
+                    uses_canonical_path_env_macro,
+                    env_scan_truncated,
+                    classified.has_user_src_remap,
+                    args,
+                    cwd,
+                    out_dir_env,
+                    src_root_is_strict_ancestor_of_cwd,
+                );
                 if let Some(t) = trace.as_mut() {
                     t.set_pipelined_metadata_deferred_reason(defer_pipelined_metadata_reason);
                 }
@@ -5129,7 +5122,7 @@ async fn run_wrap_traced(
                                     Some(ExecuteRemoteStreamEvent::PipelinedMetadata(delivery)) => {
                                         if pipelined_emitted.is_none()
                                             && defer_pipelined_metadata_reason.is_none()
-                                            && let Some(emitted) = handle_pipelined_metadata(
+                                            && let Some(mut emitted) = handle_pipelined_metadata(
                                                 delivery,
                                                 &mapping,
                                                 &dag_store,
@@ -5145,6 +5138,14 @@ async fn run_wrap_traced(
                                                 ),
                                             )
                                         {
+                                            emitted.forced_split_debuginfo = forced_split_debuginfo;
+                                            emitted.stripped_user_remap_prefixes =
+                                                compute_non_matching_user_remap_prefixes(
+                                                    args,
+                                                    cwd,
+                                                    manifest_dir,
+                                                    out_dir_env,
+                                                );
                                             if let Some(t) = trace.as_mut() {
                                                 t.record_pipelined_metadata_emitted();
                                             }
@@ -5542,7 +5543,7 @@ async fn run_wrap_traced(
                                     Some(ExecuteRemoteStreamEvent::PipelinedMetadata(delivery)) => {
                                         if pipelined_emitted.is_none()
                                             && defer_pipelined_metadata_reason.is_none()
-                                            && let Some(emitted) = handle_pipelined_metadata(
+                                            && let Some(mut emitted) = handle_pipelined_metadata(
                                                 delivery,
                                                 &mapping,
                                                 &dag_store,
@@ -5558,6 +5559,14 @@ async fn run_wrap_traced(
                                                 ),
                                             )
                                         {
+                                            emitted.forced_split_debuginfo = forced_split_debuginfo;
+                                            emitted.stripped_user_remap_prefixes =
+                                                compute_non_matching_user_remap_prefixes(
+                                                    args,
+                                                    cwd,
+                                                    manifest_dir,
+                                                    out_dir_env,
+                                                );
                                             if let Some(t) = trace.as_mut() {
                                                 t.record_pipelined_metadata_emitted();
                                             }
@@ -8002,6 +8011,204 @@ pub(crate) fn rewrite_args_for_staging_out_dir(
     Some(rewritten_args)
 }
 
+fn compute_non_matching_user_remap_prefixes(
+    args: &[String],
+    cwd: &Path,
+    manifest_dir: Option<&Path>,
+    out_dir_env: Option<&Path>,
+) -> Vec<String> {
+    let Ok(expanded) = expand_response_files(args, cwd) else {
+        return Vec::new();
+    };
+    let manifest_dir_norm = manifest_dir.map(|p| lexical_normalize(&cwd.join(p)));
+    let out_dir_env_norm = out_dir_env.map(|p| lexical_normalize(&cwd.join(p)));
+    let mut non_matching = Vec::new();
+    let mut i = 0;
+    while i < expanded.len() {
+        let arg = &expanded[i];
+        if arg == "--" {
+            break;
+        }
+        if let Some(res) = take_eq_or_next(&expanded, i, "--remap-path-prefix") {
+            match res {
+                Ok((val, two)) => {
+                    if let Some((from_raw, _to_raw)) = val.rsplit_once('=')
+                        && !from_raw.is_empty()
+                    {
+                        let from_abs = lexical_normalize(&cwd.join(from_raw));
+                        let matches_manifest = manifest_dir_norm.as_deref().is_some_and(|mdir| {
+                            mdir.starts_with(&from_abs) || from_abs.starts_with(mdir)
+                        });
+                        let matches_out_dir = out_dir_env_norm.as_deref().is_some_and(|odir| {
+                            odir.starts_with(&from_abs) || from_abs.starts_with(odir)
+                        });
+                        if !matches_manifest && !matches_out_dir {
+                            non_matching.push(val.to_string());
+                        }
+                    }
+                    i += if two { 2 } else { 1 };
+                }
+                Err(_) => break,
+            }
+            continue;
+        }
+        if is_known_two_arg_flag(arg) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    non_matching
+}
+
+fn has_out_dir_remap_prefixing_cwd(
+    args: &[String],
+    cwd: &Path,
+    out_dir_env: Option<&Path>,
+) -> bool {
+    let Ok(expanded) = expand_response_files(args, cwd) else {
+        return true;
+    };
+    let Some(out_dir_env_norm) = out_dir_env.map(|p| lexical_normalize(&cwd.join(p))) else {
+        return false;
+    };
+    let cwd_norm = lexical_normalize(cwd);
+    let mut i = 0;
+    while i < expanded.len() {
+        let arg = &expanded[i];
+        if arg == "--" {
+            break;
+        }
+        if let Some(res) = take_eq_or_next(&expanded, i, "--remap-path-prefix") {
+            match res {
+                Ok((val, two)) => {
+                    if let Some((from_raw, _to_raw)) = val.rsplit_once('=')
+                        && !from_raw.is_empty()
+                    {
+                        let from_abs = lexical_normalize(&cwd.join(from_raw));
+                        let matches_out_dir = out_dir_env_norm.starts_with(&from_abs)
+                            || from_abs.starts_with(&out_dir_env_norm);
+                        if matches_out_dir && cwd_norm.starts_with(&from_abs) {
+                            return true;
+                        }
+                    }
+                    i += if two { 2 } else { 1 };
+                }
+                Err(_) => return true,
+            }
+            continue;
+        }
+        if is_known_two_arg_flag(arg) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn strip_matching_user_remap_prefixes(args: &mut Vec<String>, prefixes_to_strip: &[String]) {
+    if prefixes_to_strip.is_empty() {
+        return;
+    }
+    let strip_set: HashSet<&str> = prefixes_to_strip.iter().map(String::as_str).collect();
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            out.extend(args[i..].iter().cloned());
+            break;
+        }
+        if arg == "--remap-path-prefix" {
+            if let Some(val) = args.get(i + 1) {
+                if strip_set.contains(val.as_str()) {
+                    i += 2;
+                    continue;
+                }
+                out.push(arg.clone());
+                out.push(val.clone());
+                i += 2;
+                continue;
+            }
+            out.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--remap-path-prefix=")
+            && strip_set.contains(val)
+        {
+            i += 1;
+            continue;
+        }
+        out.push(arg.clone());
+        if is_known_two_arg_flag(arg)
+            && let Some(next_val) = args.get(i + 1)
+        {
+            out.push(next_val.clone());
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    *args = out;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_defer_pipelined_metadata_reason(
+    has_blocked_unforwardable_env: bool,
+    preserve_manifest_env_paths: bool,
+    preserve_out_dir_env_path: bool,
+    uses_canonical_path_env_macro: bool,
+    env_scan_truncated: bool,
+    has_user_src_remap: bool,
+    args: &[String],
+    cwd: &Path,
+    out_dir_env: Option<&Path>,
+    src_root_is_strict_ancestor_of_cwd: bool,
+) -> Option<&'static str> {
+    if has_blocked_unforwardable_env {
+        Some("blocked_unforwardable_env")
+    } else if preserve_manifest_env_paths {
+        Some("preserve_manifest_env_paths")
+    } else if preserve_out_dir_env_path {
+        Some("preserve_out_dir_env_path")
+    } else if uses_canonical_path_env_macro {
+        Some("uses_canonical_path_env_macro")
+    } else if env_scan_truncated {
+        Some("env_scan_truncated")
+    } else if has_user_src_remap || has_out_dir_remap_prefixing_cwd(args, cwd, out_dir_env) {
+        Some("has_user_src_remap")
+    } else if src_root_is_strict_ancestor_of_cwd {
+        Some("src_root_is_strict_ancestor_of_cwd")
+    } else {
+        None
+    }
+}
+
+fn prepare_staged_fallback_args(
+    base_args: &[String],
+    cwd: &Path,
+    staging_out_dir: &Path,
+    emitted_pm: &EmittedPipelinedMetadata,
+) -> Option<Vec<String>> {
+    let mut staged_args = rewrite_args_for_staging_out_dir(base_args, cwd, staging_out_dir)?;
+    if let Some(mode) = emitted_pm.forced_split_debuginfo {
+        ensure_split_debuginfo_mode(&mut staged_args, mode);
+    }
+    if !emitted_pm.stripped_user_remap_prefixes.is_empty() {
+        strip_matching_user_remap_prefixes(&mut staged_args, &emitted_pm.stripped_user_remap_prefixes);
+    }
+    if !emitted_pm.local_fallback_remap_args.is_empty() {
+        absolutize_positional_input_rs_in_args(&mut staged_args, cwd);
+        staged_args.splice(
+            0..0,
+            emitted_pm.local_fallback_remap_args.iter().cloned(),
+        );
+    }
+    Some(staged_args)
+}
+
 /// Absolutizes relative positional `.rs` input arguments against `cwd` so that
 /// `<cwd>=<to>` followed by `<src_root>=<to>` maps the crate root via `<src_root>=<to>`
 /// instead of joining `<to>` with `<to>/...`.
@@ -8956,15 +9163,8 @@ async fn run_local_with_dag(
                     .prefix(".shardc-pipelined-fallback-")
                     .tempdir_in(&emit_root)?;
                 if let Some(mut staged_args) =
-                    rewrite_args_for_staging_out_dir(base_args, cwd, staging_dir.path())
+                    prepare_staged_fallback_args(base_args, cwd, staging_dir.path(), emitted_pm)
                 {
-                    if !emitted_pm.local_fallback_remap_args.is_empty() {
-                        absolutize_positional_input_rs_in_args(&mut staged_args, cwd);
-                        staged_args.splice(
-                            0..0,
-                            emitted_pm.local_fallback_remap_args.iter().cloned(),
-                        );
-                    }
                     if let Some(ref ov) = overlay_guard {
                         staged_args = ov.compact_args_for_overlay(
                             kind,
@@ -19647,6 +19847,8 @@ mod tests {
             digest: rmeta_digest.clone(),
             rewritten_artifact_path: rmeta_emit_path.display().to_string(),
             local_fallback_remap_args: Vec::new(),
+            forced_split_debuginfo: None,
+            stripped_user_remap_prefixes: Vec::new(),
         };
 
         // Put .rlib in output_blobs and .d in staged_output_files (and also verify output_blobs .d).
@@ -19886,6 +20088,8 @@ mod tests {
             digest: rmeta_digest.clone(),
             rewritten_artifact_path: rmeta_emit_path.display().to_string(),
             local_fallback_remap_args: Vec::new(),
+            forced_split_debuginfo: None,
+            stripped_user_remap_prefixes: Vec::new(),
         };
 
         let mut output_blobs = HashMap::new();
@@ -20218,6 +20422,8 @@ mod tests {
             digest: stale_rmeta_digest.clone(),
             rewritten_artifact_path: emit_root.join("liba.rmeta").display().to_string(),
             local_fallback_remap_args: Vec::new(),
+            forced_split_debuginfo: None,
+            stripped_user_remap_prefixes: Vec::new(),
         };
         let taint = ShadowTaintRecord {
             version: SHADOW_TAINT_RECORD_VERSION,
@@ -20434,6 +20640,8 @@ mod tests {
             digest: blake3::hash(sentinel).to_hex().to_string(),
             rewritten_artifact_path: published_rmeta.to_string_lossy().into_owned(),
             local_fallback_remap_args: Vec::new(),
+            forced_split_debuginfo: None,
+            stripped_user_remap_prefixes: Vec::new(),
         };
 
         let mut cfg = Config {
@@ -20685,6 +20893,8 @@ mod tests {
             digest: blake3::hash(sentinel).to_hex().to_string(),
             rewritten_artifact_path: published_rmeta.to_string_lossy().into_owned(),
             local_fallback_remap_args: Vec::new(),
+            forced_split_debuginfo: None,
+            stripped_user_remap_prefixes: Vec::new(),
         };
 
         let mut cfg = Config {
@@ -24089,6 +24299,8 @@ exit 0
             digest: rmeta_digest.clone(),
             rewritten_artifact_path: published_rmeta.to_string_lossy().into_owned(),
             local_fallback_remap_args,
+            forced_split_debuginfo: None,
+            stripped_user_remap_prefixes: Vec::new(),
         };
 
         // 3. Run `staged_fallback` local compilation in `host_ws` with `-Z embed-metadata=no`.
@@ -24287,6 +24499,8 @@ exit 0
             digest: rmeta_digest,
             rewritten_artifact_path: published_rmeta.to_string_lossy().into_owned(),
             local_fallback_remap_args,
+            forced_split_debuginfo: None,
+            stripped_user_remap_prefixes: Vec::new(),
         };
 
         // 3. Run `staged_fallback` local compilation in `host_ws` with relative `crates/sub/src/lib.rs`.
@@ -24470,6 +24684,8 @@ exit 0
             digest: rmeta_digest,
             rewritten_artifact_path: published_rmeta.to_string_lossy().into_owned(),
             local_fallback_remap_args,
+            forced_split_debuginfo: None,
+            stripped_user_remap_prefixes: Vec::new(),
         };
 
         let mut cfg = Config {
@@ -24567,6 +24783,167 @@ exit 0
             down_out.status.success(),
             "downstream link against registry .rmeta + .rlib failed: {}",
             String::from_utf8_lossy(&down_out.stderr)
+        );
+    }
+
+    #[test]
+    fn staged_fallback_applies_forced_split_debuginfo_and_strips_non_matching_user_remaps() {
+        let tmp = TempDir::new().unwrap();
+        let cwd = tmp.path().join("ws");
+        let manifest_dir = cwd.join("pkg");
+        let out_dir_env = tmp.path().join("build_out");
+        let emit_root = tmp.path().join("emit");
+        let staging_dir = tmp.path().join("staging");
+        let unrelated_dir = tmp.path().join("unrelated");
+        fs::create_dir_all(&manifest_dir).unwrap();
+        fs::create_dir_all(&out_dir_env).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+        fs::create_dir_all(&staging_dir).unwrap();
+        fs::create_dir_all(&unrelated_dir).unwrap();
+
+        let args = vec![
+            "--crate-name".to_string(),
+            "demo".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "-C".to_string(),
+            "split-debuginfo=unpacked".to_string(),
+            "--remap-path-prefix".to_string(),
+            format!("{}=/remapped_unrelated_two", unrelated_dir.display()),
+            format!("--remap-path-prefix={}=/remapped_unrelated_eq", unrelated_dir.display()),
+            format!("--remap-path-prefix={}=/remapped_out", out_dir_env.display()),
+            "--out-dir".to_string(),
+            emit_root.to_string_lossy().into_owned(),
+            "pkg/src/lib.rs".to_string(),
+            "--".to_string(),
+            "--remap-path-prefix=/post_double_dash=keep".to_string(),
+        ];
+
+        // 1. Non-matching user remaps are collected, out_dir remap (not prefixing cwd) is preserved,
+        //    and forced_split_debuginfo does NOT defer pipelining.
+        let stripped = compute_non_matching_user_remap_prefixes(
+            &args,
+            &cwd,
+            Some(&manifest_dir),
+            Some(&out_dir_env),
+        );
+        assert_eq!(
+            stripped,
+            vec![
+                format!("{}=/remapped_unrelated_two", unrelated_dir.display()),
+                format!("{}=/remapped_unrelated_eq", unrelated_dir.display()),
+            ]
+        );
+        assert!(!has_out_dir_remap_prefixing_cwd(&args, &cwd, Some(&out_dir_env)));
+        assert_eq!(
+            compute_defer_pipelined_metadata_reason(
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                &args,
+                &cwd,
+                Some(&out_dir_env),
+                false,
+            ),
+            None
+        );
+
+        // 2. `has_user_src_remap == true` STILL defers pipelining.
+        assert_eq!(
+            compute_defer_pipelined_metadata_reason(
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                &args,
+                &cwd,
+                Some(&out_dir_env),
+                false,
+            ),
+            Some("has_user_src_remap")
+        );
+
+        // 3. An out_dir-matching remap whose `from` prefixes `cwd` ALSO defers pipelining.
+        let cwd_prefix_args = vec![format!("--remap-path-prefix={}=/ws", tmp.path().display())];
+        let nested_out_dir = cwd.join("target/out");
+        assert!(has_out_dir_remap_prefixing_cwd(
+            &cwd_prefix_args,
+            &cwd,
+            Some(&nested_out_dir)
+        ));
+        assert_eq!(
+            compute_defer_pipelined_metadata_reason(
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                &cwd_prefix_args,
+                &cwd,
+                Some(&nested_out_dir),
+                false,
+            ),
+            Some("has_user_src_remap")
+        );
+        // Unreadable @rsp fails closed.
+        assert!(has_out_dir_remap_prefixing_cwd(
+            &["@/nonexistent/response.rsp".to_string()],
+            &cwd,
+            None,
+        ));
+
+        // 4. `prepare_staged_fallback_args` applies `forced_split_debuginfo`, strips only the
+        //    non-matching user remaps (stopping at `--`), and prepends `local_fallback_remap_args`.
+        let emitted_pm = EmittedPipelinedMetadata {
+            rel_path: PathBuf::from("libdemo.rmeta"),
+            digest: "0".repeat(64),
+            rewritten_artifact_path: emit_root.join("libdemo.rmeta").to_string_lossy().into_owned(),
+            local_fallback_remap_args: vec![
+                "--remap-path-prefix".to_string(),
+                format!("{}=/__shardc__/ws", cwd.display()),
+            ],
+            forced_split_debuginfo: Some("packed"),
+            stripped_user_remap_prefixes: stripped,
+        };
+        let staged_args =
+            prepare_staged_fallback_args(&args, &cwd, &staging_dir, &emitted_pm).unwrap();
+
+        assert!(
+            staged_args
+                .windows(2)
+                .any(|w| w[0] == "-C" && w[1] == "split-debuginfo=packed"),
+            "expected forced -C split-debuginfo=packed in {staged_args:?}"
+        );
+        assert!(
+            !staged_args.iter().any(|a| a.contains("split-debuginfo=unpacked")),
+            "old split-debuginfo=unpacked should be stripped from {staged_args:?}"
+        );
+        assert!(
+            !staged_args.iter().any(|a| a.contains("remapped_unrelated")),
+            "non-matching user remaps should be stripped from {staged_args:?}"
+        );
+        assert!(
+            staged_args
+                .iter()
+                .any(|a| a == &format!("--remap-path-prefix={}=/remapped_out", out_dir_env.display())),
+            "out_dir remap should be kept in {staged_args:?}"
+        );
+        assert!(
+            staged_args.contains(&"--remap-path-prefix=/post_double_dash=keep".to_string()),
+            "args after `--` must stay untouched in {staged_args:?}"
+        );
+        assert_eq!(
+            &staged_args[..2],
+            &[
+                "--remap-path-prefix".to_string(),
+                format!("{}=/__shardc__/ws", cwd.display()),
+            ]
         );
     }
 

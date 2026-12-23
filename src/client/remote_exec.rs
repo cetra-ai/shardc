@@ -348,6 +348,8 @@ pub(crate) struct EmittedPipelinedMetadata {
     pub(crate) digest: String,
     pub(crate) rewritten_artifact_path: String,
     pub(crate) local_fallback_remap_args: Vec<String>,
+    pub(crate) forced_split_debuginfo: Option<&'static str>,
+    pub(crate) stripped_user_remap_prefixes: Vec<String>,
 }
 
 /// Translates canonical remote `--remap-path-prefix` flags (`/__shardc__/ws=...`,
@@ -532,6 +534,8 @@ pub(crate) fn handle_pipelined_metadata(
         digest: delivery.digest,
         rewritten_artifact_path,
         local_fallback_remap_args,
+        forced_split_debuginfo: None,
+        stripped_user_remap_prefixes: Vec::new(),
     })
 }
 
