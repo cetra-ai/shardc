@@ -2257,6 +2257,7 @@ async fn execute_rustc_job(
         dtlto_config,
         real_ws_manifest_root: (!req.real_ws_manifest_root.is_empty())
             .then_some(req.real_ws_manifest_root),
+        post_link_bg_tx: None,
     };
 
     let uploader: Arc<dyn OutputUploader> = Arc::new(VsockOutputUploader {

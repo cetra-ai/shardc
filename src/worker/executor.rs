@@ -772,6 +772,7 @@ pub struct ExecutionContext {
     pub rustdoc_test: Option<RustdocTestExecConfig>,
     pub dtlto_config: Option<DtltoLinkLeaderConfig>,
     pub real_ws_manifest_root: Option<String>,
+    pub post_link_bg_tx: Option<tokio::sync::oneshot::Sender<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Debug)]
@@ -2829,13 +2830,10 @@ fn wipe_confined_dir_children(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn cleanup_dtlto_intermediates(
-    dtlto_dir: &Path,
+fn cleanup_dtlto_emit_intermediates(
     emit_dir: &Path,
     tracked_emit_intermediates: &std::sync::Mutex<HashSet<PathBuf>>,
 ) -> Result<(), String> {
-    wipe_confined_dir_children(dtlto_dir)?;
-
     let tracked: Vec<PathBuf> = {
         let mut guard = tracked_emit_intermediates
             .lock()
@@ -2877,6 +2875,26 @@ fn cleanup_dtlto_intermediates(
     }
 
     Ok(())
+}
+
+fn cleanup_dtlto_intermediates(
+    dtlto_dir: &Path,
+    emit_dir: &Path,
+    tracked_emit_intermediates: &std::sync::Mutex<HashSet<PathBuf>>,
+) -> Result<(), String> {
+    wipe_confined_dir_children(dtlto_dir)?;
+    cleanup_dtlto_emit_intermediates(emit_dir, tracked_emit_intermediates)
+}
+
+async fn cleanup_dtlto_emit_intermediates_async(
+    emit_dir: &Path,
+    tracked_emit_intermediates: &Arc<std::sync::Mutex<HashSet<PathBuf>>>,
+) -> Result<(), String> {
+    let emit_dir_c = emit_dir.to_path_buf();
+    let tracked_c = Arc::clone(tracked_emit_intermediates);
+    tokio::task::spawn_blocking(move || cleanup_dtlto_emit_intermediates(&emit_dir_c, &tracked_c))
+        .await
+        .map_err(|e| format!("DTLTO emit cleanup task failed: {e}"))?
 }
 
 async fn cleanup_dtlto_intermediates_async(
@@ -9367,72 +9385,15 @@ impl Executor for LocalProcessExecutor {
             }
         }
 
-        let completed_prelink = dtlto_abort_state
-            .completed_prelink
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some((cand, bc_name_to_obj)) = completed_prelink
-            && let Some(dtlto_cfg) = dtlto_cfg_armed
-            && let (Some(prelink_cache), Some(cas)) =
-                (dtlto_cfg.prelink_cache.clone(), dtlto_cfg.cas.clone())
-        {
-            let job_id_c = ctx.job_id.clone();
-            let obj_count = bc_name_to_obj.len();
-            let dtlto_host_dir = ctx.sandbox.job_dir.join("dtlto");
-            let insert_started = std::time::Instant::now();
-            match tokio::task::spawn_blocking(move || {
-                prelink_cache.insert_from_completed_in_cas(
-                    &cand,
-                    bc_name_to_obj,
-                    &dtlto_host_dir,
-                    &cas,
-                )
-            })
-            .await
-            {
-                Ok(Ok(true)) => {
-                    tracing::debug!(
-                        job_id = %job_id_c,
-                        obj_count,
-                        prelink_insert_ms = insert_started.elapsed().as_millis() as u64,
-                        "dtlto thinlto prelink cache populated"
-                    );
-                }
-                Ok(Ok(false)) => {
-                    tracing::debug!(
-                        job_id = %job_id_c,
-                        obj_count,
-                        "dtlto thinlto prelink cache insert skipped (ineligible bitcode)"
-                    );
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!(
-                        job_id = %job_id_c,
-                        error = %err,
-                        "failed populating dtlto thinlto prelink cache (non-fatal)"
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        job_id = %job_id_c,
-                        error = %err,
-                        "dtlto thinlto prelink cache populate task panicked (non-fatal)"
-                    );
-                }
-            }
-        }
-
-        if let Some(ref dtlto_dir) = dtlto_dir_opt
-            && let Err(msg) = cleanup_dtlto_intermediates_async(
-                dtlto_dir,
+        if dtlto_dir_opt.is_some()
+            && let Err(msg) = cleanup_dtlto_emit_intermediates_async(
                 &ctx.sandbox.emit_dir,
                 &tracked_emit_intermediates,
             )
             .await
         {
             return ExecutionOutcome::ExecutionError(format!(
-                "failed cleaning DTLTO intermediates: {msg}"
+                "failed cleaning DTLTO emit intermediates: {msg}"
             ));
         }
 
@@ -10047,19 +10008,91 @@ impl Executor for LocalProcessExecutor {
             &dtlto_abort_state,
         );
         log_dtlto_worker_telemetry(&ctx.job_id, 0, dtlto_telemetry.as_ref());
+        let linked_glibc = match ctx.link_mode {
+            LinkMode::WorkerNativeLibc => elf_glibc_tracker.resolve(ctx.worker_glibc),
+            LinkMode::ClientVirtualSysroot => elf_glibc_tracker.resolve(sysroot_client_glibc),
+            LinkMode::None | LinkMode::SelfContained => None,
+        };
+        let prelink_cas_pins: Vec<crate::cas::PinGuard> = std::mem::take(
+            &mut *dtlto_abort_state
+                .prelink_cas_pins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let completed_prelink_work = if let Some(dtlto_cfg) = dtlto_cfg_armed
+            && let (Some(prelink_cache), Some(cas)) =
+                (dtlto_cfg.prelink_cache.clone(), dtlto_cfg.cas.clone())
+        {
+            dtlto_abort_state
+                .completed_prelink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .map(|(cand, bc_name_to_obj)| (prelink_cache, cas, cand, bc_name_to_obj))
+        } else {
+            None
+        };
+        let job_id_c = ctx.job_id.clone();
+        let post_link_bg_tx = ctx.post_link_bg_tx.take();
+        let sandbox = ctx.sandbox;
+        let post_link_work: Box<dyn FnOnce() + Send> = Box::new(move || {
+            if let Some((prelink_cache, cas, cand, bc_name_to_obj)) = completed_prelink_work {
+                let obj_count = bc_name_to_obj.len();
+                let dtlto_host_dir = sandbox.job_dir.join("dtlto");
+                let insert_started = std::time::Instant::now();
+                match prelink_cache.insert_from_completed_in_cas(
+                    &cand,
+                    bc_name_to_obj,
+                    &dtlto_host_dir,
+                    &cas,
+                ) {
+                    Ok(true) => {
+                        tracing::debug!(
+                            job_id = %job_id_c,
+                            obj_count,
+                            prelink_insert_ms = insert_started.elapsed().as_millis() as u64,
+                            "dtlto thinlto prelink cache populated"
+                        );
+                    }
+                    Ok(false) => {
+                        tracing::debug!(
+                            job_id = %job_id_c,
+                            obj_count,
+                            "dtlto thinlto prelink cache insert skipped (ineligible bitcode)"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            job_id = %job_id_c,
+                            error = %err,
+                            "failed populating dtlto thinlto prelink cache (non-fatal)"
+                        );
+                    }
+                }
+            }
+            // Drop sandbox BEFORE pins so all `dtlto/` hardlinks are unlinked while
+            // the underlying CAS / unpacked-rlib blobs remain pinned.
+            drop(sandbox);
+            drop(prelink_cas_pins);
+            drop(dtlto_rlib_pins);
+        });
+        match post_link_bg_tx {
+            Some(tx) => {
+                if let Err(work) = tx.send(post_link_work) {
+                    let _ = tokio::task::spawn_blocking(work).await;
+                }
+            }
+            None => {
+                let _ = tokio::task::spawn_blocking(post_link_work).await;
+            }
+        }
         ExecutionOutcome::Completed {
             result: ActionResult {
                 exit_code: 0,
                 stdout,
                 stderr,
                 outputs,
-                linked_glibc: match ctx.link_mode {
-                    LinkMode::WorkerNativeLibc => elf_glibc_tracker.resolve(ctx.worker_glibc),
-                    LinkMode::ClientVirtualSysroot => {
-                        elf_glibc_tracker.resolve(sysroot_client_glibc)
-                    }
-                    LinkMode::None | LinkMode::SelfContained => None,
-                },
+                linked_glibc,
                 orig_compile_ms: 0,
                 orig_worker_speed_score: 0.0,
                 embeds_canonical_src_path: path_leaks.embeds_src,
@@ -10170,6 +10203,7 @@ mod tests {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -10275,6 +10309,7 @@ mod tests {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -10352,6 +10387,7 @@ mod tests {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -10429,6 +10465,7 @@ mod tests {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -10584,6 +10621,7 @@ mod tests {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -10671,6 +10709,7 @@ mod tests {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -10737,6 +10776,7 @@ mod tests {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -10887,6 +10927,7 @@ mod tests {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -11002,6 +11043,7 @@ mod tests {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -11129,6 +11171,7 @@ mod tests {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -11185,6 +11228,7 @@ mod tests {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -11242,6 +11286,7 @@ mod tests {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -11309,6 +11354,7 @@ mod tests {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -11475,6 +11521,7 @@ mod tests {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -11570,6 +11617,7 @@ mod tests {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -11731,6 +11779,7 @@ mod tests {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -11827,6 +11876,7 @@ mod tests {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -11879,6 +11929,7 @@ mod tests {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -12069,6 +12120,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -12199,6 +12251,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -12284,6 +12337,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -12325,6 +12379,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -12522,6 +12577,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -12592,6 +12648,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -12713,6 +12770,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                             min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                             slot_control_tx: None,
                             rustdoc_test: None,
                         },
@@ -12880,6 +12938,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -13003,6 +13062,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -13073,6 +13133,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -13192,6 +13253,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -13249,6 +13311,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -13497,6 +13560,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -13689,6 +13753,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -13755,6 +13820,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -13798,6 +13864,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -13854,6 +13921,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -14088,6 +14156,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -14142,6 +14211,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -14347,6 +14417,7 @@ sleep 1.5
                         min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                         slot_control_tx: Some(slot_tx),
                         rustdoc_test: None,
                     },
@@ -14721,6 +14792,7 @@ fn main() {
                         min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                         slot_control_tx: Some(slot_tx),
                         rustdoc_test: None,
                     },
@@ -14865,6 +14937,7 @@ fn main() {
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -15001,6 +15074,7 @@ print("FORK_CONTAINED")
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -15258,6 +15332,7 @@ print("FORK_CONTAINED")
                         min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                         slot_control_tx: None,
                         rustdoc_test: None,
                     },
@@ -15891,6 +15966,7 @@ lld-link: error: could not open '.lib': No such file or directory\n\
                             min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                             slot_control_tx: None,
                             rustdoc_test: None,
                         },
@@ -16354,6 +16430,7 @@ lld-link: error: could not open '.lib': No such file or directory\n\
                             min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                             slot_control_tx: None,
                             rustdoc_test: None,
                         },
@@ -16440,6 +16517,7 @@ lld-link: error: could not open '.lib': No such file or directory\n\
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -16616,6 +16694,7 @@ echo "running 1 test from $PWD/lib.rs"
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: Some(RustdocTestExecConfig {
                         merge_mode: RustdocMergeMode::RustdocMergeDefault,
@@ -16715,6 +16794,7 @@ echo "running 1 test from $PWD/lib.rs"
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -16811,6 +16891,7 @@ done
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: Some(RustdocTestExecConfig {
                         merge_mode: RustdocMergeMode::RustdocMergeForceMerged,
@@ -16884,6 +16965,7 @@ done
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: Some(RustdocTestExecConfig {
                         merge_mode: RustdocMergeMode::RustdocMergeForceMerged,
@@ -16939,6 +17021,7 @@ done
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: Some(RustdocTestExecConfig {
                         merge_mode: RustdocMergeMode::RustdocMergeDefault,
@@ -16999,6 +17082,7 @@ done
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: Some(RustdocTestExecConfig {
                         merge_mode: RustdocMergeMode::RustdocMergeDefault,
@@ -17147,6 +17231,7 @@ done
                             min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                             slot_control_tx: None,
                             rustdoc_test: Some(RustdocTestExecConfig {
                                 merge_mode: RustdocMergeMode::RustdocMergeDefault,
@@ -17379,6 +17464,7 @@ done
                     min_memory_bytes: 0,
                     dtlto_config: None,
                     real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -22262,5 +22348,541 @@ with open(out_dir + "/output.o", "wb") as f:
             "late local fallback must copy CAS blob to emit_dir, NEVER hardlink"
         );
         assert!(emit_dir2.join("m1.native.o").is_file());
+    }
+
+    #[tokio::test]
+    async fn post_link_bg_tx_defers_prelink_insert_and_sandbox_drop_until_invoked() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as TokioBufReader};
+
+        fn make_valid_thinlto_bc(seed: u64) -> Vec<u8> {
+            struct BitWriter {
+                bytes: Vec<u8>,
+                cur: u8,
+                bit_pos: u32,
+                bit_len: usize,
+            }
+            impl BitWriter {
+                fn new() -> Self {
+                    Self {
+                        bytes: Vec::new(),
+                        cur: 0,
+                        bit_pos: 0,
+                        bit_len: 0,
+                    }
+                }
+                fn push_bits(&mut self, val: u64, width: u32) {
+                    for i in 0..width {
+                        let bit = ((val >> i) & 1) as u8;
+                        self.cur |= bit << self.bit_pos;
+                        self.bit_pos += 1;
+                        self.bit_len += 1;
+                        if self.bit_pos == 8 {
+                            self.bytes.push(self.cur);
+                            self.cur = 0;
+                            self.bit_pos = 0;
+                        }
+                    }
+                }
+                fn push_vbr(&mut self, mut val: u64, width: u32) {
+                    let data_bits = width - 1;
+                    let mask = (1u64 << data_bits) - 1;
+                    let cont = 1u64 << data_bits;
+                    loop {
+                        let chunk = val & mask;
+                        val >>= data_bits;
+                        if val == 0 {
+                            self.push_bits(chunk, width);
+                            break;
+                        } else {
+                            self.push_bits(chunk | cont, width);
+                        }
+                    }
+                }
+                fn align32(&mut self) {
+                    while !self.bit_len.is_multiple_of(32) {
+                        self.push_bits(0, 1);
+                    }
+                }
+            }
+            let mut inner = BitWriter::new();
+            for &cid in &[21u64, 20u64] {
+                inner.push_bits(1, 3);
+                inner.push_vbr(cid, 8);
+                inner.push_vbr(3, 4);
+                inner.align32();
+                inner.push_bits(1, 32);
+                inner.push_bits(seed, 32);
+            }
+            inner.push_bits(0, 3);
+            inner.align32();
+            let inner_words = (inner.bytes.len() / 4) as u64;
+
+            let mut outer = BitWriter::new();
+            outer.push_bits(1, 2);
+            outer.push_vbr(8, 8);
+            outer.push_vbr(3, 4);
+            outer.align32();
+            outer.push_bits(inner_words, 32);
+            let mut out = b"BC\xc0\xde".to_vec();
+            out.extend_from_slice(&outer.bytes);
+            out.extend_from_slice(&inner.bytes);
+            out
+        }
+
+        fn build_ar(members: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut out = b"!<arch>\n".to_vec();
+            for (name, data) in members {
+                let hdr = format!(
+                    "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                    name,
+                    0,
+                    0,
+                    0,
+                    "100644",
+                    data.len()
+                );
+                assert_eq!(hdr.len(), 60);
+                out.extend_from_slice(hdr.as_bytes());
+                out.extend_from_slice(data);
+                if data.len() % 2 == 1 {
+                    out.push(b'\n');
+                }
+            }
+            out
+        }
+
+        struct InlineOnlyMockBridge {
+            inline_obj: Vec<u8>,
+        }
+
+        #[async_trait::async_trait]
+        impl DtltoHostBridge for InlineOnlyMockBridge {
+            async fn submit_and_upload_missing(
+                &self,
+                _submit: crate::proto::ThinLtoBatchSubmit,
+                _digest_to_host_file: HashMap<String, ConfinedHostFile>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+
+            async fn run_batch_and_collect_results(
+                &self,
+                batch_id: &str,
+                parent_job_id: &str,
+                job_count: usize,
+            ) -> Result<DtltoBatchExecutionOutcome, String> {
+                assert_eq!(job_count, 1);
+                let digest = blake3::hash(&self.inline_obj).to_hex().to_string();
+                let inline_zstd = zstd::bulk::compress(
+                    &self.inline_obj,
+                    crate::worker::bitcode::BITCODE_ZSTD_LEVEL,
+                )
+                .unwrap();
+                Ok(DtltoBatchExecutionOutcome {
+                    results: vec![crate::proto::ThinLtoJobResult {
+                        batch_id: batch_id.to_string(),
+                        parent_job_id: parent_job_id.to_string(),
+                        job_index: 0,
+                        compile_locally: false,
+                        obj_digest: digest,
+                        obj_raw_size: self.inline_obj.len() as u64,
+                        obj_zstd_inline: inline_zstd,
+                        error: String::new(),
+                        from_cache: false,
+                        transient_obj_presigned_get_url: String::new(),
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
+                    }],
+                })
+            }
+
+            async fn download_output_object(
+                &self,
+                _digest: &str,
+                _expected_raw_size: u64,
+            ) -> Result<Vec<u8>, String> {
+                Err("unexpected download_output_object".to_string())
+            }
+
+            async fn cancel_batch(&self, _batch_id: &str, _parent_job_id: &str, _reason: &str) {}
+        }
+
+        let dir = TempDir::new().unwrap();
+        let cas_dir = dir.path().join("cas");
+        let work_dir = dir.path().join("work");
+        let mgr = SandboxManager::new(cas_dir.clone(), work_dir.clone(), 64 * 1024 * 1024, true)
+            .unwrap();
+        let prelink_cache =
+            crate::worker::thinlto_prelink_cache::ThinLtoPrelinkCache::open(&cas_dir).unwrap();
+        let rlib_cache =
+            crate::worker::rlib_unpack::RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
+
+        let tc_root = dir.path().join("toolchain");
+        let fake_rustc = tc_root.join("bin").join("rustc");
+        let fake_lld = tc_root
+            .join("lib/rustlib/x86_64-unknown-linux-gnu/bin")
+            .join("rust-lld");
+        let fake_driver = dir.path().join("shardc-lld-driver");
+        let fake_mold = dir.path().join("mold");
+        std::fs::create_dir_all(fake_rustc.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(fake_lld.parent().unwrap()).unwrap();
+        std::fs::write(&fake_rustc, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&fake_lld, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&fake_driver, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&fake_mold, b"#!/bin/sh\nexit 0\n").unwrap();
+        for p in [&fake_rustc, &fake_lld, &fake_driver, &fake_mold] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let bc0 = make_valid_thinlto_bc(7);
+        let bc0_digest = blake3::hash(&bc0).to_hex().to_string();
+        let bc0_name = format!("{bc0_digest}.bc");
+        let rlib1 = build_ar(&[("c0.rcgu.o/", &bc0)]);
+        let rlib1_digest = mgr
+            .cas
+            .put_bytes(None, false, &rlib1, Duration::from_secs(30))
+            .unwrap();
+        let obj0 = make_valid_elf64_x86_64_obj_for_test(0x44, 256);
+
+        let sb = mgr
+            .materialize(
+                "job_post_link_bg",
+                &[InputFile {
+                    canonical_path: "deps/libdep1.rlib".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: rlib1_digest.clone(),
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap();
+        let job_dir = sb.job_dir.clone();
+        let emit_dir = sb.emit_dir.clone();
+        let sysroot_dir = job_dir.join("sysroot");
+        std::fs::create_dir_all(&sysroot_dir).unwrap();
+        let sysroot_meta = crate::client::sysroot::SysrootMetadata {
+            version: crate::client::sysroot::SYSROOT_METADATA_VERSION,
+            flavor: crate::client::sysroot::SysrootFlavor::Linux,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            client_glibc: Some((2, 31)),
+            pt_interp: Some("/lib64/ld-linux-x86-64.so.2".to_string()),
+            has_pie_crt: true,
+            has_non_pie_crt: true,
+            sdk_version: None,
+            min_macos_version: None,
+            arch: None,
+            ext_dirs: Vec::new(),
+            framework_dirs: Vec::new(),
+            msvc_version: None,
+            sdk_lib_dirs: Vec::new(),
+        };
+        std::fs::write(
+            sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
+            serde_json::to_vec(&sysroot_meta).unwrap(),
+        )
+        .unwrap();
+        let fake_lld_for_hit = fake_lld.clone();
+
+        let fake_bwrap = dir.path().join("fake_bwrap_bg.py");
+        let bwrap_script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, socket, sys
+
+args = sys.argv[1:]
+emit_dir = None
+sock_path = None
+i = 0
+while i + 2 < len(args):
+    if args[i] == "--bind" and args[i + 2] == "/__shardc__/emit":
+        emit_dir = args[i + 1]
+    elif args[i] == "--bind" and args[i + 2] == "/__shardc__/dtlto.sock":
+        sock_path = args[i + 1]
+    i += 1
+assert emit_dir and sock_path
+
+def ipc(req):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(sock_path)
+        s.sendall((json.dumps(req) + "\n").encode())
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            assert chunk
+            buf += chunk
+        return json.loads(buf.split(b"\n", 1)[0].decode())
+
+stage_resp = ipc({{
+    "kind": "stage_inputs",
+    "lld_args": ["--sysroot=/__shardc__/sysroot", "-pie", "/__shardc__/deps/libdep1.rlib"],
+    "cwd": "/__shardc__/src",
+    "extract_embedded_llvmbc": False,
+    "mold_handoff_capable": True,
+}})
+assert stage_resp["ok"] and not stage_resp["prelink_cache_hit"], stage_resp
+
+with open(os.path.join(emit_dir, "m0.thinlto.bc"), "wb") as f:
+    f.write(b"thinlto-index")
+with open(os.path.join(emit_dir, "m0.thinlto.bc.imports"), "wb") as f:
+    f.write(b"")
+dist = {{
+    "common": {{
+        "args": [{marker:?}, "-c", "--target=x86_64-unknown-linux-gnu", "-O2"],
+        "inputs": [],
+    }},
+    "jobs": [{{
+        "args": ["/__shardc__/dtlto/{bc0_name}", "-fthinlto-index=/__shardc__/emit/m0.thinlto.bc", "-o", "/__shardc__/emit/m0.native.o"],
+        "inputs": ["/__shardc__/dtlto/{bc0_name}", "/__shardc__/emit/m0.thinlto.bc"],
+        "outputs": ["/__shardc__/emit/m0.native.o"],
+    }}],
+}}
+with open(os.path.join(emit_dir, "out.dist-file.json"), "w") as f:
+    json.dump(dist, f)
+
+dist_resp = ipc({{
+    "kind": "distribute",
+    "dist_file_path": "/__shardc__/emit/out.dist-file.json",
+}})
+assert dist_resp["ok"] and dist_resp["handoff_to_mold"], dist_resp
+
+with open(os.path.join(emit_dir, "app"), "wb") as f:
+    f.write(b"linked-app")
+"#,
+            marker = crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER,
+        );
+        std::fs::write(&fake_bwrap, bwrap_script).unwrap();
+        std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut input_rlib_digests = HashMap::new();
+        input_rlib_digests.insert(format!("{CANONICAL_PREFIX}/deps/libdep1.rlib"), rlib1_digest);
+        let input_rlib_digests = Arc::new(input_rlib_digests);
+
+        let dtlto_cfg = DtltoLinkLeaderConfig {
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            tenant_id: String::new(),
+            bridge: Arc::new(InlineOnlyMockBridge { inline_obj: obj0 }),
+            local_clang_bin: None,
+            work_dir,
+            transparent_dtlto: false,
+            scoped_rlib_dtlto: false,
+            prelink_cache: Some(Arc::clone(&prelink_cache)),
+            cas: Some(Arc::clone(&mgr.cas)),
+            mold_bin: Some(fake_mold),
+            rlib_unpack_cache: Some(Arc::clone(&rlib_cache)),
+            input_rlib_digests: Arc::clone(&input_rlib_digests),
+            split_dwarf: None,
+            rlib_split_fetcher: None,
+            rlib_split_publisher: None,
+        };
+
+        let executor = LocalProcessExecutor::with_sandbox_mode(WorkerSandboxMode::LinuxNs {
+            bwrap_bin: fake_bwrap,
+            max_job_fsize_bytes: 16 * 1024 * 1024,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        });
+        let (slot_tx, mut slot_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(msg) = slot_rx.recv().await {
+                match msg {
+                    SlotControlMsg::ParkDtlto { reply_tx } => {
+                        let _ = reply_tx.send(true);
+                    }
+                    SlotControlMsg::ResumeDtlto { reply_tx, .. } => {
+                        let _ = reply_tx.send(4);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let (bg_tx, mut bg_rx) = tokio::sync::oneshot::channel();
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let uploader = Arc::new(MockUploader::default());
+        let outcome = executor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_post_link_bg".to_string(),
+                    rustc_bin: fake_rustc,
+                    sandbox: sb,
+                    normalized_args: vec![
+                        "--crate-type".to_string(),
+                        "bin".to_string(),
+                        "-C".to_string(),
+                        "linker-plugin-lto".to_string(),
+                        "src/main.rs".to_string(),
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(10),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::ClientVirtualSysroot,
+                    worker_glibc: None,
+                    sysroot_lld: Some(SysrootLldConfig {
+                        lld_bin: fake_lld,
+                        driver_bin: fake_driver,
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        dsymutil_bin: None,
+                    }),
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    min_memory_bytes: 0,
+                    slot_control_tx: Some(slot_tx),
+                    rustdoc_test: None,
+                    dtlto_config: Some(dtlto_cfg.clone()),
+                    real_ws_manifest_root: None,
+                    post_link_bg_tx: Some(bg_tx),
+                },
+                cancel_rx,
+                uploader,
+            )
+            .await;
+
+        let result = match outcome {
+            ExecutionOutcome::Completed { result, .. } => result,
+            other => panic!("expected Completed, got {other:?}"),
+        };
+        assert_eq!(
+            result.exit_code,
+            0,
+            "fake_bwrap failed: stderr={}, stdout={}",
+            String::from_utf8_lossy(&result.stderr),
+            String::from_utf8_lossy(&result.stdout),
+        );
+        assert!(
+            result.outputs.iter().any(|o| o.rel_path == "app"),
+            "expected app output, got {:?}",
+            result.outputs
+        );
+        assert!(
+            !result
+                .outputs
+                .iter()
+                .any(|o| o.rel_path.ends_with(".imports")),
+            "emit_dir .imports files must be cleaned before output collection: {:?}",
+            result.outputs
+        );
+        assert!(
+            !emit_dir.join("m0.thinlto.bc.imports").exists(),
+            "m0.thinlto.bc.imports must be deleted synchronously before collect_emit_dir_entries"
+        );
+        assert!(
+            job_dir.exists(),
+            "job_dir must still exist until post_link_work closure runs"
+        );
+
+        let prelink_cache_dir = cas_dir.join("thinlto_prelink");
+        let count_prelink_entries = || {
+            std::fs::read_dir(&prelink_cache_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".json.zst"))
+                .count()
+        };
+        assert_eq!(
+            count_prelink_entries(),
+            0,
+            "prelink_cache must NOT be populated until post_link_work runs"
+        );
+
+        let post_link_work = bg_rx
+            .try_recv()
+            .expect("execute must send post_link_work over post_link_bg_tx");
+        tokio::task::spawn_blocking(post_link_work).await.unwrap();
+
+        assert_eq!(
+            count_prelink_entries(),
+            1,
+            "invoking post_link_work must populate prelink_cache"
+        );
+        assert!(
+            !job_dir.exists(),
+            "invoking post_link_work must drop MaterializedSandbox and remove job_dir"
+        );
+
+        // Also confirm a subsequent StageInputs hits the newly populated prelink_cache.
+        let job2_dir = dir.path().join("job2");
+        for sub in ["src", "deps", "emit", "tmp", "dtlto", "sysroot"] {
+            std::fs::create_dir_all(job2_dir.join(sub)).unwrap();
+        }
+        std::fs::write(job2_dir.join("deps/libdep1.rlib"), &rlib1).unwrap();
+        std::fs::write(
+            job2_dir
+                .join("sysroot")
+                .join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
+            serde_json::to_vec(&sysroot_meta).unwrap(),
+        )
+        .unwrap();
+        let host_ctx2 = Some(DtltoHostStageContext {
+            roots: crate::worker::rlib_unpack::HostStagePathRoots {
+                job_dir: job2_dir.clone(),
+                rustc_sysroot: tc_root,
+                canonical_ws_rel_dir: None,
+                real_manifest_dir_mount: None,
+                real_out_dir_mount: None,
+            },
+            tenant_id: String::new(),
+            input_rlib_digests,
+            cache: rlib_cache,
+            split_tools: None,
+            lld_bin: fake_lld_for_hit,
+            prelink_cache: Some(prelink_cache),
+            cas: Some(mgr.cas),
+            rlib_split_fetcher: None,
+            rlib_split_publisher: None,
+            force_extract_embedded_llvmbc: false,
+        });
+        let (cli2, srv2) = tokio::net::UnixStream::pair().unwrap();
+        let send_stage2 = async {
+            let mut client_stream = cli2;
+            let json = serde_json::to_string(&crate::worker::lld_driver::LldDtltoIpcRequest::StageInputs {
+                lld_args: vec![
+                    format!("--sysroot={CANONICAL_PREFIX}/sysroot"),
+                    "-pie".to_string(),
+                    format!("{CANONICAL_PREFIX}/deps/libdep1.rlib"),
+                ],
+                cwd: format!("{CANONICAL_PREFIX}/src"),
+                extract_embedded_llvmbc: false,
+                mold_handoff_capable: true,
+            })
+            .unwrap();
+            client_stream
+                .write_all(format!("{json}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut reader = TokioBufReader::new(client_stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            serde_json::from_str::<crate::worker::lld_driver::LldDtltoIpcResponse>(line.trim())
+                .unwrap()
+        };
+        let (_, resp2) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv2,
+                "job_post_link_bg_hit".to_string(),
+                job2_dir.join("emit"),
+                job2_dir.join("dtlto"),
+                dtlto_cfg,
+                WorkerSandboxMode::None,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::new(std::sync::Mutex::new(HashSet::new())),
+                Arc::new(DtltoAbortState::default()),
+                host_ctx2,
+                false,
+                false,
+            ),
+            send_stage2,
+        );
+        assert!(resp2.ok, "follow-up StageInputs failed: {}", resp2.error);
+        assert!(
+            resp2.prelink_cache_hit,
+            "follow-up StageInputs must hit prelink_cache after post_link_work runs"
+        );
     }
 }

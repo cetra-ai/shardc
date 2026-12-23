@@ -218,6 +218,7 @@ const MAX_WORKER_CONCURRENT_CAS_DOWNLOADS: usize = 32;
 const BATCH_DOWNLOAD_MAX_DIGESTS: usize = 64;
 const MAX_CONCURRENT_BG_UPLOADS: usize = 4;
 const MAX_BG_UPLOAD_STAGED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_CONCURRENT_POST_LINK_BG_TASKS: usize = 4;
 const DEFERRED_BG_UPLOAD_MAX_PAUSE: Duration = Duration::from_secs(60);
 const DELTA_DEFER_FULL_UPLOAD_MIN_BYTES: u64 = 64 * 1024 * 1024;
 const UPLOAD_STAGING_DIR_NAME: &str = ".upload-staging";
@@ -7909,6 +7910,7 @@ async fn run_worker_inner(
         let bg_uploads = Arc::new(BackgroundUploadSupervisor::new(
             sandbox_mgr.work_dir.join(UPLOAD_STAGING_DIR_NAME),
         ));
+        let post_link_bg_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS));
         let mut job_tasks: JoinSet<()> = JoinSet::new();
         let mut should_shutdown = false;
         let mut drain_deadline: Option<tokio::time::Instant> = None;
@@ -8162,6 +8164,7 @@ async fn run_worker_inner(
                                 let delta_worker_client_c = delta_worker_client.clone();
                                 let sandbox_mode_c = resolved_sandbox_mode.clone();
                                 let kvm_ctx_c = kvm_ctx.clone();
+                                let post_link_bg_sem_c = Arc::clone(&post_link_bg_sem);
 
                                 job_tasks.spawn(async move {
                                     run_assigned_job(
@@ -8211,6 +8214,7 @@ async fn run_worker_inner(
                                         dtlto_park_mailboxes_c,
                                         dtlto_resume_mailboxes_c,
                                         Some(delta_worker_client_c),
+                                        post_link_bg_sem_c,
                                     )
                                     .await;
                                 });
@@ -11512,6 +11516,7 @@ async fn run_assigned_job(
     dtlto_park_mailboxes: DtltoParkMailboxMap,
     dtlto_resume_mailboxes: DtltoResumeMailboxMap,
     delta_worker_client: Option<WorkerServiceClient<CoordinatorChannel>>,
+    post_link_bg_sem: Arc<Semaphore>,
 ) {
     if let Err(reason) = crate::coordinator::validate::validate_execute_request_args_and_env(&req) {
         remove_cancel(&active_cancels, &job_id);
@@ -12497,6 +12502,12 @@ async fn run_assigned_job(
 
     let normalized_args =
         ensure_worker_target_arg(req.normalized_args, &tc_host_triple, &req.target_triple);
+    let (post_link_bg_tx, post_link_bg_rx) = if shard_role_index.is_none() {
+        let (tx, rx) = oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let start = Instant::now();
     let outcome = if let Some(ref kvm) = kvm_ctx {
         let (bitcode_emit_tx, bitcode_result_rx) = match bitcode_shard {
@@ -12583,6 +12594,7 @@ async fn run_assigned_job(
                     dtlto_config,
                     real_ws_manifest_root: (!req.real_ws_manifest_root.is_empty())
                         .then_some(req.real_ws_manifest_root),
+                    post_link_bg_tx,
                 },
                 exec_cancel_rx,
                 uploader,
@@ -12803,6 +12815,24 @@ async fn run_assigned_job(
             }
         }
     }
+    spawn_post_link_bg_work(&post_link_bg_sem, post_link_bg_rx);
+}
+
+fn spawn_post_link_bg_work(
+    sem: &Arc<Semaphore>,
+    bg_rx: Option<oneshot::Receiver<Box<dyn FnOnce() + Send>>>,
+) {
+    let Some(mut rx) = bg_rx else {
+        return;
+    };
+    let Ok(work) = rx.try_recv() else {
+        return;
+    };
+    let sem = Arc::clone(sem);
+    tokio::spawn(async move {
+        let _permit = sem.acquire_owned().await.ok();
+        let _ = tokio::task::spawn_blocking(work).await;
+    });
 }
 
 fn remove_cancel(
@@ -17642,6 +17672,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(HashMap::new())),
             None,
+            Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
         )
         .await;
 
@@ -17848,6 +17879,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(HashMap::new())),
             None,
+            Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
         )
         .await;
 
@@ -17937,6 +17969,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(HashMap::new())),
             None,
+            Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
         )
         .await;
         let msg = out_rx.recv().await.expect("expected JobCompleted");
@@ -24138,6 +24171,7 @@ mod tests {
                     Arc::new(Mutex::new(HashMap::new())),
                     Arc::new(Mutex::new(HashMap::new())),
                     None,
+                    Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
                 )
                 .await;
             });
