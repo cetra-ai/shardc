@@ -93,7 +93,8 @@ use crate::proto::{
     ListTokensResponse, ListWorkersRequest, ListWorkersResponse, LookupRlibSplitCacheRequest,
     LookupRlibSplitCacheResponse,
     MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES, MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
+    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_C_PREPROCESSED_RAW_BYTES,
+    MAX_INLINE_C_PREPROCESSED_WIRE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
     MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES,
     MAX_INLINE_OUTPUT_TOTAL_BYTES, MAX_VERIFY_AND_PIN_DIGESTS, MissingBlobsEvent, OutputFile,
     PROTOCOL_VERSION, PipelinedMetadataEvent, PoolQueueDepth,
@@ -4671,15 +4672,15 @@ impl ExecutionService for ExecutionServiceImpl {
                     "inline_preprocessed digest does not match preprocessed_digest",
                 ));
             }
-            if req.preprocessed_size_bytes > MAX_INLINE_INPUT_FILE_BYTES as u64 {
+            if req.preprocessed_size_bytes > MAX_INLINE_C_PREPROCESSED_RAW_BYTES as u64 {
                 return Err(Status::invalid_argument(format!(
-                    "inline_preprocessed size {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({MAX_INLINE_INPUT_FILE_BYTES})",
+                    "inline_preprocessed size {} exceeds MAX_INLINE_C_PREPROCESSED_RAW_BYTES ({MAX_INLINE_C_PREPROCESSED_RAW_BYTES})",
                     req.preprocessed_size_bytes
                 )));
             }
-            if inline_ref.data.len() > MAX_INLINE_INPUT_FILE_BYTES {
+            if inline_ref.data.len() > MAX_INLINE_C_PREPROCESSED_WIRE_BYTES {
                 return Err(Status::invalid_argument(format!(
-                    "inline_preprocessed wire size {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({MAX_INLINE_INPUT_FILE_BYTES})",
+                    "inline_preprocessed wire size {} exceeds MAX_INLINE_C_PREPROCESSED_WIRE_BYTES ({MAX_INLINE_C_PREPROCESSED_WIRE_BYTES})",
                     inline_ref.data.len()
                 )));
             }
@@ -4702,7 +4703,7 @@ impl ExecutionService for ExecutionServiceImpl {
             let expected_size = req.preprocessed_size_bytes;
             let pin = tokio::task::spawn_blocking(move || -> Result<PinGuard, Status> {
                 let (digest, bytes) =
-                    decode_inline_blob(inline, MAX_INLINE_INPUT_FILE_BYTES)
+                    decode_inline_blob(inline, MAX_INLINE_C_PREPROCESSED_RAW_BYTES)
                         .map_err(cas_err_to_status)?;
                 if digest != expected_digest {
                     return Err(Status::invalid_argument(
@@ -28894,7 +28895,7 @@ mod tests {
             output_rel_path: "foo.o".to_string(),
             inline_preprocessed: Some(InlineBlob {
                 digest: c_small_digest,
-                data: vec![0u8; MAX_INLINE_INPUT_FILE_BYTES + 1],
+                data: vec![0u8; MAX_INLINE_C_PREPROCESSED_WIRE_BYTES + 1],
                 is_zstd: true,
                 raw_len: 10,
             }),

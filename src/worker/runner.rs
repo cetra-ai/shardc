@@ -42,6 +42,7 @@ use crate::proto::{
     HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError,
     JobLinkFallback, JobPipelinedMetadata, JobSlotsReleased, JobSlotsRequest, LinkMode,
     LookupRlibSplitCacheRequest, MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES,
+    MAX_INLINE_C_PREPROCESSED_RAW_BYTES, MAX_INLINE_C_PREPROCESSED_WIRE_BYTES,
     MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES,
     MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
     OutputFile, PresignedUploadItem, RequestDtltoOutputUploadUrlRequest,
@@ -10984,12 +10985,25 @@ async fn run_assigned_c_job(
         produced_rlibs_for_prewarm: std::sync::Mutex::new(Vec::new()),
     };
 
-    let preprocessed_bytes = if let Some(inline) = req.inline_preprocessed.clone() {
+    let preprocessed_bytes = if let Some(ref inline_ref) = req.inline_preprocessed {
+        if inline_ref.data.len() > MAX_INLINE_C_PREPROCESSED_WIRE_BYTES {
+            send_job_error(
+                &out_tx,
+                job_id,
+                format!(
+                    "inline_preprocessed wire size {} exceeds MAX_INLINE_C_PREPROCESSED_WIRE_BYTES ({MAX_INLINE_C_PREPROCESSED_WIRE_BYTES})",
+                    inline_ref.data.len()
+                ),
+            )
+            .await;
+            return;
+        }
+        let inline = inline_ref.clone();
         let decode_res = tokio::select! {
             biased;
             _ = recv_cancel(&mut cancel_rx) => return,
             res = tokio::task::spawn_blocking(move || {
-                decode_inline_blob(inline, MAX_INLINE_INPUT_FILE_BYTES)
+                decode_inline_blob(inline, MAX_INLINE_C_PREPROCESSED_RAW_BYTES)
             }) => res,
         };
         let (decoded_digest, bytes) = match decode_res {
@@ -19122,6 +19136,164 @@ mod tests {
         .await;
         assert!(active_cancels.lock().unwrap().is_empty());
         assert!(out_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn run_assigned_c_job_accepts_large_compressible_inline_and_rejects_oversized_wire() {
+        let clang = match discover_clang(None) {
+            Some(c) => c,
+            None if !cfg!(target_os = "linux") => {
+                eprintln!(
+                    "skipping run_assigned_c_job_accepts_large_compressible_inline_and_rejects_oversized_wire: no LLVM 19+ clang on non-Linux host"
+                );
+                return;
+            }
+            None => panic!("host must have LLVM 19+ clang installed for worker::runner C tests"),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(
+            dir.path().join("cas"),
+            crate::cas::CasKeyMode::DigestAndExec,
+            1024 * 1024,
+        )
+        .unwrap();
+        let lazy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let cas_pool = Arc::new(WorkerCasPool::from_single(CasServiceClient::new(
+            crate::transport::wrap_unauthenticated_channel(lazy_ch),
+        )));
+        let semaphore = Arc::new(Semaphore::new(2));
+        let active_jobs = Arc::new(AtomicU32::new(0));
+        let active_cancels = Arc::new(Mutex::new(HashMap::new()));
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let discovered = Arc::new(Some(clang));
+
+        // (a) > 64 KiB (128 KiB) compressible inline C input decodes and compiles cleanly.
+        let mut large_src = b"/* ".to_vec();
+        large_src.extend(std::iter::repeat_n(b'A', 128 * 1024));
+        large_src.extend_from_slice(b" */\nint c_big_add(int a, int b) { return a + b; }\n");
+        assert!(large_src.len() > MAX_INLINE_INPUT_FILE_BYTES);
+        assert!(large_src.len() <= MAX_INLINE_C_PREPROCESSED_RAW_BYTES);
+        let large_digest = blake3::hash(&large_src).to_hex().to_string();
+        let large_blob = encode_inline_blob(large_digest.clone(), large_src.clone());
+        assert!(large_blob.data.len() <= MAX_INLINE_C_PREPROCESSED_WIRE_BYTES);
+
+        let large_req = ExecuteCRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            deployment_target: "14.0".to_string(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: large_digest.clone(),
+            preprocessed_size_bytes: large_src.len() as u64,
+            inline_preprocessed: Some(large_blob),
+            output_rel_path: "large.o".to_string(),
+            no_cache: false,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
+        };
+        let (c_tx1, c_rx1) = oneshot::channel();
+        active_cancels
+            .lock()
+            .unwrap()
+            .insert("c-job-large".to_string(), c_tx1);
+        let guard1 = CancelKeyGuard {
+            active_cancels: Arc::clone(&active_cancels),
+            key: "c-job-large".to_string(),
+        };
+        run_assigned_c_job(
+            "c-job-large".to_string(),
+            large_req,
+            Arc::clone(&discovered),
+            Arc::clone(&cas_pool),
+            Arc::clone(&cas),
+            Arc::clone(&semaphore),
+            Arc::clone(&active_jobs),
+            out_tx.clone(),
+            WorkerSandboxMode::None,
+            Duration::from_secs(30),
+            c_rx1,
+            guard1,
+            String::new(),
+            None,
+        )
+        .await;
+        match out_rx.recv().await.and_then(|m| m.msg) {
+            Some(worker_to_coordinator::Msg::CJobCompleted(done)) => {
+                assert_eq!(done.job_id, "c-job-large");
+                let res = done.result.expect("result");
+                assert_eq!(res.exit_code, 0);
+                let obj_file = res.object_file.expect("object_file");
+                assert_eq!(obj_file.rel_path, "large.o");
+                let inline = done.inline_object.expect("inline_object");
+                let (dec_digest, dec_bytes) =
+                    decode_inline_blob(inline, MAX_INLINE_OUTPUT_FILE_BYTES).unwrap();
+                assert_eq!(dec_digest, obj_file.digest);
+                assert!(crate::worker::clang::is_valid_object_for_target(
+                    &dec_bytes,
+                    "aarch64-apple-darwin"
+                ));
+            }
+            other => panic!("expected CJobCompleted, got {other:?}"),
+        }
+
+        // (b) Oversized wire blob (> MAX_INLINE_C_PREPROCESSED_WIRE_BYTES) fails cleanly with JobError.
+        let small_digest = blake3::hash(b"int x = 1;").to_hex().to_string();
+        let bad_wire_req = ExecuteCRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            deployment_target: "14.0".to_string(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: small_digest.clone(),
+            preprocessed_size_bytes: 10,
+            inline_preprocessed: Some(InlineBlob {
+                digest: small_digest,
+                data: vec![0u8; MAX_INLINE_C_PREPROCESSED_WIRE_BYTES + 1],
+                is_zstd: true,
+                raw_len: 10,
+            }),
+            output_rel_path: "bad_wire.o".to_string(),
+            no_cache: false,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
+        };
+        let (c_tx2, c_rx2) = oneshot::channel();
+        active_cancels
+            .lock()
+            .unwrap()
+            .insert("c-job-bad-wire".to_string(), c_tx2);
+        let guard2 = CancelKeyGuard {
+            active_cancels: Arc::clone(&active_cancels),
+            key: "c-job-bad-wire".to_string(),
+        };
+        run_assigned_c_job(
+            "c-job-bad-wire".to_string(),
+            bad_wire_req,
+            discovered,
+            cas_pool,
+            cas,
+            semaphore,
+            active_jobs,
+            out_tx,
+            WorkerSandboxMode::None,
+            Duration::from_secs(30),
+            c_rx2,
+            guard2,
+            String::new(),
+            None,
+        )
+        .await;
+        match out_rx.recv().await.and_then(|m| m.msg) {
+            Some(worker_to_coordinator::Msg::JobError(err)) => {
+                assert_eq!(err.job_id, "c-job-bad-wire");
+                assert!(err.reason.contains("wire size"), "{}", err.reason);
+            }
+            other => panic!("expected JobError, got {other:?}"),
+        }
     }
 
     #[tokio::test]
