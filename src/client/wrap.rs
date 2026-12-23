@@ -813,7 +813,7 @@ fn is_codegen_units_opt(opt: &str) -> bool {
 /// Rewrites `-C codegen-units=<N>` on Cargo-invoked optimized `lib`/`rlib` crates that still
 /// emit ThinLTO bitcode:
 /// - `ThinLtoCodegenUnits::Auto`: rewrites only when an explicit `-C codegen-units=<C>` with
-///   `C < 16` is present.
+///   `C < 32` is present.
 /// - `ThinLtoCodegenUnits::Off`: never rewrites.
 /// - `ThinLtoCodegenUnits::Fixed(N)`: rewrites when the existing CGU count is absent or `< N`.
 pub(crate) fn rewrite_thinlto_codegen_units_args(
@@ -23341,7 +23341,7 @@ exit 0
                 "opt-level=3",
                 "src/lib.rs",
                 "-C",
-                "codegen-units=16",
+                "codegen-units=32",
             ]))
         );
 
@@ -23367,7 +23367,33 @@ exit 0
                 "lto=thin",
                 "src/lib.rs",
                 "-C",
-                "codegen-units=16",
+                "codegen-units=32",
+            ]))
+        );
+
+        let args_cgu_16 = vec_args(&[
+            "--crate-name",
+            "my_rlib",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "codegen-units=16",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(&args_cgu_16, &auto_cfg, Some(&ws_manifest)),
+            Some(vec_args(&[
+                "--crate-name",
+                "my_rlib",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "opt-level=3",
+                "src/lib.rs",
+                "-C",
+                "codegen-units=32",
             ]))
         );
 
@@ -23389,7 +23415,7 @@ exit 0
                 "-C",
                 "opt-level=3",
                 "-C",
-                "codegen-units=16",
+                "codegen-units=32",
                 "src/lib.rs",
             ]),
             vec_args(&[
@@ -23400,7 +23426,7 @@ exit 0
                 "-C",
                 "opt-level=3",
                 "-C",
-                "codegen-units=32",
+                "codegen-units=64",
                 "src/lib.rs",
             ]),
         ] {

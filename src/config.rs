@@ -70,7 +70,7 @@ pub const DEFAULT_JOB_PIDS_PER_SLOT: u32 = 16;
 pub const DEFAULT_MAX_JOB_PIDS: u32 = 512;
 pub const DEFAULT_BITCODE_JOB_PIDS: u32 = 64;
 pub const MIN_JOB_PIDS: u32 = 8;
-pub const DEFAULT_MAX_CPU_SLOTS_PER_JOB: u32 = 16;
+pub const DEFAULT_MAX_CPU_SLOTS_PER_JOB: u32 = 32;
 pub const MAX_ALLOWED_CPU_SLOTS_PER_JOB: u32 = 64;
 pub const CGROUP_CPU_MODE_AUTO: &str = "auto";
 pub const CGROUP_CPU_MODE_REQUIRED: &str = "required";
@@ -226,7 +226,7 @@ impl std::str::FromStr for ThinLtoLeaderMode {
     }
 }
 
-pub const DEFAULT_AUTO_THINLTO_CODEGEN_UNITS: u32 = 16;
+pub const DEFAULT_AUTO_THINLTO_CODEGEN_UNITS: u32 = 32;
 pub const MIN_THINLTO_CODEGEN_UNITS: u32 = 2;
 pub const MAX_THINLTO_CODEGEN_UNITS: u32 = 256;
 
@@ -240,7 +240,7 @@ pub enum ThinLtoCodegenUnits {
 }
 
 impl ThinLtoCodegenUnits {
-    /// Target CGU floor (`Some(16)` for `Auto`, `None` for `Off`, `Some(n)` for `Fixed(n)`).
+    /// Target CGU floor (`Some(32)` for `Auto`, `None` for `Off`, `Some(n)` for `Fixed(n)`).
     pub const fn target_cgu(self) -> Option<u32> {
         match self {
             Self::Auto => Some(DEFAULT_AUTO_THINLTO_CODEGEN_UNITS),
@@ -5191,6 +5191,7 @@ async_c_cache_puts = false
 
     #[test]
     fn cpu_slots_and_cgroup_config_defaults_env_and_validation() {
+        assert_eq!(DEFAULT_MAX_CPU_SLOTS_PER_JOB, 32);
         let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
         assert_eq!(
             default_cfg.coordinator.max_cpu_slots_per_job,
@@ -7292,6 +7293,7 @@ thinlto_crates = ["arrow-arith", "databend_common", "arrow_arith", " "]
 
     #[test]
     fn thinlto_codegen_units_defaults_toml_env_validation_and_fingerprint() {
+        assert_eq!(ThinLtoCodegenUnits::Auto.target_cgu(), Some(32));
         let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
         assert_eq!(
             default_cfg.client.thinlto_codegen_units,
