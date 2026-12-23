@@ -31201,6 +31201,7 @@ mod tests {
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
                             dwo_file_name: String::new(),
+                            canonical_index_digest: String::new(),
                         }],
                         input_sizes: Vec::new(),
                     },
@@ -31435,6 +31436,7 @@ mod tests {
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
                             dwo_file_name: String::new(),
+                            canonical_index_digest: String::new(),
                         }],
                         input_sizes: Vec::new(),
                     },
@@ -31548,6 +31550,7 @@ mod tests {
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
                             dwo_file_name: String::new(),
+                            canonical_index_digest: String::new(),
                         }],
                         input_sizes: Vec::new(),
                     },
@@ -31741,6 +31744,7 @@ mod tests {
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
                             dwo_file_name: String::new(),
+                            canonical_index_digest: String::new(),
                         }],
                         input_sizes: Vec::new(),
                     },
@@ -32122,6 +32126,7 @@ mod tests {
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
                             dwo_file_name: String::new(),
+                            canonical_index_digest: String::new(),
                         }],
                         input_sizes: Vec::new(),
                     },
@@ -32307,6 +32312,7 @@ mod tests {
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
                         dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     }],
                     input_sizes: Vec::new(),
                 },
@@ -32541,6 +32547,7 @@ mod tests {
             primary_bc_raw_size: 0,
             cluster_affinity_digest: String::new(),
             dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         };
 
         // 1. Cold miss round-trip -> inline `.o` ingested into cloud cache.
@@ -33216,6 +33223,7 @@ mod tests {
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
                                 dwo_file_name: String::new(),
+                                canonical_index_digest: String::new(),
                             },
                             ThinLtoJobSpec {
                                 job_index: 1,
@@ -33227,6 +33235,7 @@ mod tests {
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
                                 dwo_file_name: String::new(),
+                                canonical_index_digest: String::new(),
                             },
                         ],
                         input_sizes: vec![
@@ -33516,6 +33525,7 @@ mod tests {
                             primary_bc_raw_size: 512,
                             cluster_affinity_digest: String::new(),
                             dwo_file_name: String::new(),
+                            canonical_index_digest: String::new(),
                         }],
                         input_sizes: vec![
                             DtltoInputSize {
@@ -33817,6 +33827,7 @@ mod tests {
                             primary_bc_raw_size: 512,
                             cluster_affinity_digest: String::new(),
                             dwo_file_name: String::new(),
+                            canonical_index_digest: String::new(),
                         }],
                         input_sizes: vec![
                             DtltoInputSize {
@@ -34125,6 +34136,7 @@ mod tests {
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
                                 dwo_file_name: String::new(),
+                                canonical_index_digest: String::new(),
                             },
                             ThinLtoJobSpec {
                                 job_index: 1,
@@ -34136,6 +34148,7 @@ mod tests {
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
                                 dwo_file_name: String::new(),
+                                canonical_index_digest: String::new(),
                             },
                         ],
                         input_sizes: vec![
@@ -34565,6 +34578,7 @@ mod tests {
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
                                 dwo_file_name: String::new(),
+                                canonical_index_digest: String::new(),
                             },
                             ThinLtoJobSpec {
                                 job_index: 1,
@@ -34576,6 +34590,7 @@ mod tests {
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
                                 dwo_file_name: String::new(),
+                                canonical_index_digest: String::new(),
                             },
                         ],
                         input_sizes: vec![
@@ -36741,6 +36756,7 @@ mod tests {
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
                                 dwo_file_name: "/abs/out/dwo/app/mod0.dwo".to_string(),
+                                canonical_index_digest: String::new(),
                             },
                             ThinLtoJobSpec {
                                 job_index: 1,
@@ -36752,6 +36768,7 @@ mod tests {
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
                                 dwo_file_name: String::new(),
+                                canonical_index_digest: String::new(),
                             },
                         ],
                         input_sizes: vec![
@@ -37435,6 +37452,7 @@ mod tests {
                             primary_bc_raw_size: bc_bytes.len() as u64,
                             cluster_affinity_digest: String::new(),
                             dwo_file_name: "/ws/target/debug/deps/dwo/app_hints/0.dwo".to_string(),
+                            canonical_index_digest: String::new(),
                         }],
                         input_sizes: Vec::new(),
                     },

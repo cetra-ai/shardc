@@ -1993,6 +1993,30 @@ fn hash_confined_dtlto_input_bounded(
     Ok((hasher.finalize().to_hex().to_string(), total_bytes))
 }
 
+/// Computes the canonical semantic BLAKE3 digest for a confined `.thinlto.bc` index file,
+/// failing open to an empty string on any confinement, size-cap, I/O, or bitstream error.
+pub(crate) fn compute_confined_canonical_thinlto_index_digest(
+    root_dir: &Path,
+    rel_path: &Path,
+) -> String {
+    let Ok(mut file) = safe_fs::open_confined_regular_file(root_dir, rel_path) else {
+        return String::new();
+    };
+    let within_cap = file.metadata().ok().is_some_and(|m| {
+        m.len() <= crate::thinlto_index_hash::MAX_CANONICAL_INDEX_BC_BYTES as u64
+    });
+    if !within_cap {
+        return String::new();
+    }
+    let Ok(bytes) = safe_fs::read_opened_file_bounded(
+        &mut file,
+        crate::thinlto_index_hash::MAX_CANONICAL_INDEX_BC_BYTES,
+    ) else {
+        return String::new();
+    };
+    crate::thinlto_index_hash::compute_canonical_thinlto_index_digest(&bytes).unwrap_or_default()
+}
+
 fn parse_and_validate_dist_file(
     dist_file_path: &str,
     emit_dir: &Path,
@@ -2057,6 +2081,7 @@ fn parse_and_validate_dist_file(
     )?;
 
     let mut hashed_cache: HashMap<(PathBuf, PathBuf), (String, u64)> = HashMap::new();
+    let mut canonical_index_cache: HashMap<(PathBuf, PathBuf), String> = HashMap::new();
     let mut digest_to_host_file: HashMap<String, ConfinedHostFile> = HashMap::new();
     let mut job_specs = Vec::with_capacity(dist.jobs.len());
     let mut job_out_rels = Vec::with_capacity(dist.jobs.len());
@@ -2189,6 +2214,10 @@ fn parse_and_validate_dist_file(
         };
         let (index_bc_digest, _index_bc_raw_size) = hash_or_cached(idx_root, &idx_rel)?;
         let index_bc_name = format!("{index_bc_digest}.thinlto.bc");
+        let canonical_index_digest = canonical_index_cache
+            .entry((idx_root.to_path_buf(), idx_rel.clone()))
+            .or_insert_with(|| compute_confined_canonical_thinlto_index_digest(idx_root, &idx_rel))
+            .clone();
 
         let mut imports = Vec::with_capacity(job.inputs.len() - 2);
         let mut heaviest_import: Option<(u64, String)> = None;
@@ -2237,6 +2266,7 @@ fn parse_and_validate_dist_file(
             primary_bc_raw_size,
             cluster_affinity_digest,
             dwo_file_name,
+            canonical_index_digest,
         });
     }
 
@@ -19860,5 +19890,215 @@ with open(out_dir + "/output.dwo", "wb") as f:
             crate::worker::lld_driver::ENV_LLD_DTLTO_HOST_STAGE
         ));
         assert!(!should_strip_dtlto_env_key("CARGO_PKG_NAME"));
+    }
+
+    #[test]
+    fn parse_and_validate_dist_file_populates_canonical_index_digest_and_fails_open() {
+        struct MiniBitWriter {
+            bytes: Vec<u8>,
+            cur_byte: u8,
+            cur_bits: u32,
+        }
+        impl MiniBitWriter {
+            fn new() -> Self {
+                Self {
+                    bytes: b"BC\xc0\xde".to_vec(),
+                    cur_byte: 0,
+                    cur_bits: 0,
+                }
+            }
+            fn write_bits(&mut self, val: u64, n: u32) {
+                for i in 0..n {
+                    let bit = ((val >> i) & 1) as u8;
+                    self.cur_byte |= bit << self.cur_bits;
+                    self.cur_bits += 1;
+                    if self.cur_bits == 8 {
+                        self.bytes.push(self.cur_byte);
+                        self.cur_byte = 0;
+                        self.cur_bits = 0;
+                    }
+                }
+            }
+            fn write_vbr(&mut self, mut val: u64, width: u32) {
+                let cont = 1u64 << (width - 1);
+                let mask = cont - 1;
+                loop {
+                    let chunk = val & mask;
+                    val >>= width - 1;
+                    if val == 0 {
+                        self.write_bits(chunk, width);
+                        break;
+                    }
+                    self.write_bits(chunk | cont, width);
+                }
+            }
+            fn align32(&mut self) {
+                let bit_pos = self.bytes.len() * 8 + self.cur_bits as usize;
+                let rem = bit_pos % 32;
+                if rem != 0 {
+                    self.write_bits(0, (32 - rem) as u32);
+                }
+            }
+            fn enter_subblock(&mut self, cur_w: u32, id: u64, child_w: u32) -> usize {
+                self.write_bits(1, cur_w);
+                self.write_vbr(id, 8);
+                self.write_vbr(u64::from(child_w), 4);
+                self.align32();
+                let pos = self.bytes.len();
+                self.write_bits(0, 32);
+                pos
+            }
+            fn end_block(&mut self, cur_w: u32, word_pos: usize) {
+                self.write_bits(0, cur_w);
+                self.align32();
+                let words = ((self.bytes.len() - (word_pos + 4)) / 4) as u32;
+                self.bytes[word_pos..word_pos + 4].copy_from_slice(&words.to_le_bytes());
+            }
+            fn write_unabbrev(&mut self, cur_w: u32, code: u64, ops: &[u64]) {
+                self.write_bits(3, cur_w);
+                self.write_vbr(code, 6);
+                self.write_vbr(ops.len() as u64, 6);
+                for &op in ops {
+                    self.write_vbr(op, 6);
+                }
+            }
+        }
+        let make_index = |swap_value_ids: bool| -> Vec<u8> {
+            let (vid_a, vid_b) = if swap_value_ids { (2u64, 1u64) } else { (1u64, 2u64) };
+            let guid_a = 0x1111_2222_3333_4444u64;
+            let guid_b = 0xaaaa_bbbb_cccc_ddddu64;
+            let mut w = MiniBitWriter::new();
+            let mb = w.enter_subblock(2, 8, 4);
+            w.write_unabbrev(4, 1, &[2]);
+            let mst = w.enter_subblock(4, 19, 4);
+            w.write_unabbrev(4, 1, &[0, b'a' as u64, b'.' as u64, b'b' as u64, b'c' as u64]);
+            w.write_unabbrev(4, 2, &[1, 2, 3, 4, 5]);
+            w.end_block(4, mst);
+            let gs = w.enter_subblock(4, 20, 5);
+            w.write_unabbrev(5, 10, &[13]);
+            w.write_unabbrev(5, 20, &[0]);
+            w.write_unabbrev(5, 24, &[12]);
+            w.write_unabbrev(5, 16, &[vid_a, guid_a >> 32, guid_a & 0xffff_ffff]);
+            w.write_unabbrev(5, 16, &[vid_b, guid_b >> 32, guid_b & 0xffff_ffff]);
+            w.write_unabbrev(5, 4, &[vid_a, 0, 0x42, 15, 0x10, 0, 1, 0, 0, vid_b, vid_b]);
+            w.end_block(5, gs);
+            w.end_block(4, mb);
+            w.align32();
+            w.bytes
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let emit_dir = dir.path().join("emit");
+        let dtlto_dir = dir.path().join("dtlto");
+        std::fs::create_dir_all(&emit_dir).unwrap();
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+
+        let primary_bytes = b"BC\xc0\xdeprimary";
+        let primary_digest = blake3::hash(primary_bytes).to_hex().to_string();
+        let primary_name = format!("{primary_digest}.bc");
+        std::fs::write(dtlto_dir.join(&primary_name), primary_bytes).unwrap();
+
+        let idx_orig = make_index(false);
+        let idx_perm = make_index(true);
+        let idx_dummy = b"BC\xc0\xdedummy-index";
+        assert_ne!(idx_orig, idx_perm);
+        std::fs::write(emit_dir.join("j0.thinlto.bc"), &idx_orig).unwrap();
+        std::fs::write(emit_dir.join("j1.thinlto.bc"), &idx_perm).unwrap();
+        std::fs::write(emit_dir.join("j2.thinlto.bc"), idx_dummy).unwrap();
+
+        let dist_json = serde_json::json!({
+            "common": {
+                "args": [
+                    crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER,
+                    "-c",
+                    "--target=x86_64-unknown-linux-gnu",
+                    "-O2"
+                ],
+                "inputs": []
+            },
+            "jobs": [
+                {
+                    "args": [format!("/__shardc__/dtlto/{primary_name}"), "-fthinlto-index=/__shardc__/emit/j0.thinlto.bc", "-o", "/__shardc__/emit/j0.o"],
+                    "inputs": [format!("/__shardc__/dtlto/{primary_name}"), "/__shardc__/emit/j0.thinlto.bc"],
+                    "outputs": ["/__shardc__/emit/j0.o"]
+                },
+                {
+                    "args": [format!("/__shardc__/dtlto/{primary_name}"), "-fthinlto-index=/__shardc__/emit/j1.thinlto.bc", "-o", "/__shardc__/emit/j1.o"],
+                    "inputs": [format!("/__shardc__/dtlto/{primary_name}"), "/__shardc__/emit/j1.thinlto.bc"],
+                    "outputs": ["/__shardc__/emit/j1.o"]
+                },
+                {
+                    "args": [format!("/__shardc__/dtlto/{primary_name}"), "-fthinlto-index=/__shardc__/emit/j2.thinlto.bc", "-o", "/__shardc__/emit/j2.o"],
+                    "inputs": [format!("/__shardc__/dtlto/{primary_name}"), "/__shardc__/emit/j2.thinlto.bc"],
+                    "outputs": ["/__shardc__/emit/j2.o"]
+                }
+            ]
+        });
+        std::fs::write(emit_dir.join("bin.dist-file.json"), serde_json::to_vec(&dist_json).unwrap()).unwrap();
+
+        let tracked = std::sync::Mutex::new(HashSet::new());
+        let parsed = parse_and_validate_dist_file(
+            "/__shardc__/emit/bin.dist-file.json",
+            &emit_dir,
+            &dtlto_dir,
+            "x86_64-unknown-linux-gnu",
+            22,
+            "job-canon",
+            &tracked,
+            None,
+        )
+        .expect("dist-file with valid and dummy indexes must parse");
+
+        let j0 = &parsed.submit.jobs[0];
+        let j1 = &parsed.submit.jobs[1];
+        let j2 = &parsed.submit.jobs[2];
+        assert_ne!(j0.index_bc_digest, j1.index_bc_digest);
+        assert!(!j0.canonical_index_digest.is_empty());
+        assert_eq!(j0.canonical_index_digest, j1.canonical_index_digest);
+        assert_eq!(
+            j0.canonical_index_digest,
+            crate::thinlto_index_hash::compute_canonical_thinlto_index_digest(&idx_orig).unwrap()
+        );
+        assert!(j2.canonical_index_digest.is_empty(), "dummy index must fail open to empty");
+
+        let args = vec!["--target=x86_64-unknown-linux-gnu".to_string(), "-O2".to_string()];
+        let k0 = crate::dtlto_validate::compute_dtlto_object_cache_key(
+            "acme", 22, "x86_64-unknown-linux-gnu", &args, j0,
+        )
+        .unwrap();
+        let k1 = crate::dtlto_validate::compute_dtlto_object_cache_key(
+            "acme", 22, "x86_64-unknown-linux-gnu", &args, j1,
+        )
+        .unwrap();
+        assert_eq!(k0, k1, "ValueID-permuted index must yield identical DTLTO cache key");
+
+        let mut j0_raw = j0.clone();
+        j0_raw.canonical_index_digest.clear();
+        let k_raw = crate::dtlto_validate::compute_dtlto_object_cache_key(
+            "acme", 22, "x86_64-unknown-linux-gnu", &args, &j0_raw,
+        )
+        .unwrap();
+        assert_ne!(k0, k_raw, "canonical cache key must be domain-separated from raw key");
+
+        // Helper fail-open checks: missing file, symlink, and oversize file.
+        assert_eq!(
+            compute_confined_canonical_thinlto_index_digest(&emit_dir, Path::new("missing.thinlto.bc")),
+            ""
+        );
+        let outside = dir.path().join("outside.thinlto.bc");
+        std::fs::write(&outside, &idx_orig).unwrap();
+        std::os::unix::fs::symlink(&outside, emit_dir.join("sym.thinlto.bc")).unwrap();
+        assert_eq!(
+            compute_confined_canonical_thinlto_index_digest(&emit_dir, Path::new("sym.thinlto.bc")),
+            ""
+        );
+        let oversize = std::fs::File::create(emit_dir.join("oversize.thinlto.bc")).unwrap();
+        oversize
+            .set_len(crate::thinlto_index_hash::MAX_CANONICAL_INDEX_BC_BYTES as u64 + 1)
+            .unwrap();
+        assert_eq!(
+            compute_confined_canonical_thinlto_index_digest(&emit_dir, Path::new("oversize.thinlto.bc")),
+            ""
+        );
     }
 }
