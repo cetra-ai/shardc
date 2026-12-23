@@ -716,9 +716,7 @@ pub(crate) fn rewrite_thinlto_scope_args(
     let is_allowlisted = crate_matches_hydrate_list(crate_name, &config.thinlto_crates);
     let should_rewrite = match config.thinlto_scope {
         ThinLtoScope::Full => false,
-        ThinLtoScope::FullLibs => {
-            is_bin_only && crate::action_key::args_have_linker_plugin_lto(args)
-        }
+        ThinLtoScope::FullLibs => is_bin_only,
         ThinLtoScope::Workspace => {
             is_rlib_only && !is_allowlisted && !detect_is_workspace_crate(manifest_dir, client_env)
         }
@@ -4420,7 +4418,11 @@ async fn run_wrap_traced(
         &toolchain.llvm_version,
         daemon_caps.as_ref(),
     );
-    if stripped_linker_plugin_lto && thinlto_mode == crate::proto::ThinLtoMode::Default as i32 {
+    if is_remote_link
+        && daemon.is_some()
+        && stripped_linker_plugin_lto
+        && thinlto_mode == crate::proto::ThinLtoMode::Default as i32
+    {
         if let Some(t) = trace.as_mut() {
             t.set_fallback("stripped_linker_plugin_lto_requires_dtlto_leader");
         }
@@ -6164,7 +6166,8 @@ async fn run_wrap_traced(
                     if (preserve_manifest_env_paths
                         || preserve_out_dir_env_path
                         || ws_rel.is_some()
-                        || is_clippy)
+                        || is_clippy
+                        || stripped_linker_plugin_lto)
                         && reason
                             .as_deref()
                             .is_some_and(|r| r.to_ascii_lowercase().contains("no eligible"))
