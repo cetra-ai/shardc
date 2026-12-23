@@ -81,7 +81,7 @@ pub struct Cli {
     /// Additional crate name to keep ThinLTO enabled on when `--thinlto-scope` is `workspace`, `workspace-libs`, or `allowlist` (repeatable or comma-separated).
     #[arg(long = "thinlto-crate", global = false)]
     pub thinlto_crates: Vec<String>,
-    /// Override `-C codegen-units=N` on ThinLTO-enabled `lib`/`rlib` crates (`auto` = lift explicit `<16` to `16` [default], `off`/`0`/`none` = disable, `2..=256` = force floor `N` even when absent).
+    /// Override `-C codegen-units=N` on ThinLTO-enabled `lib`/`rlib` crates (`auto` = lift explicit `<32` to `32` [default], `off`/`0`/`none` = disable, `2..=256` = force floor `N` even when absent).
     #[arg(long, global = false, value_name = "N|auto|off")]
     pub thinlto_codegen_units: Option<crate::config::ThinLtoCodegenUnits>,
     /// Control transparent Linux `-C split-debuginfo=unpacked` activation on debuginfo builds (`auto` = enabled unless `--thinlto-leader local|auto` link, `unpacked` = force, `off` = disable).

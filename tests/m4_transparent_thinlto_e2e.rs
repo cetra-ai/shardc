@@ -2312,8 +2312,8 @@ async fn m4_default_workspace_libs_and_auto_cgu_uses_scoped_rlib_dtlto_and_preli
             .request
             .normalized_args
             .iter()
-            .any(|a| a.contains("codegen-units=16")),
-        "expected Auto CGU to lift lib_dep codegen-units=1 -> 16: {:?}",
+            .any(|a| a.contains("codegen-units=32")),
+        "expected Auto CGU to lift lib_dep codegen-units=1 -> 32: {:?}",
         lib_exec.request.normalized_args
     );
     assert!(
