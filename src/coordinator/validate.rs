@@ -3,7 +3,8 @@ use std::path::Path;
 
 use crate::proto::{
     CANONICAL_PREFIX, DriverKind, EnvVar, ExecuteRequest, ExecuteShardsRequest, InlineBlob,
-    InputFile, InputKind, LinkMode, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
+    InputFile, InputKind, LinkMode, MAX_INLINE_C_PREPROCESSED_RAW_BYTES,
+    MAX_INLINE_C_PREPROCESSED_WIRE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
     MAX_INLINE_INPUT_TOTAL_BYTES, RemapOverride, RustdocMergeMode, ThinLtoMode,
 };
 
@@ -2787,15 +2788,15 @@ pub fn validate_execute_c_request(req: &crate::proto::ExecuteCRequest) -> Result
                 "inline_preprocessed digest does not match preprocessed_digest".to_string(),
             );
         }
-        if req.preprocessed_size_bytes > MAX_INLINE_INPUT_FILE_BYTES as u64 {
+        if req.preprocessed_size_bytes > MAX_INLINE_C_PREPROCESSED_RAW_BYTES as u64 {
             return Err(format!(
-                "inline_preprocessed size {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({MAX_INLINE_INPUT_FILE_BYTES})",
+                "inline_preprocessed size {} exceeds MAX_INLINE_C_PREPROCESSED_RAW_BYTES ({MAX_INLINE_C_PREPROCESSED_RAW_BYTES})",
                 req.preprocessed_size_bytes
             ));
         }
-        if inline.data.len() > MAX_INLINE_INPUT_FILE_BYTES {
+        if inline.data.len() > MAX_INLINE_C_PREPROCESSED_WIRE_BYTES {
             return Err(format!(
-                "inline_preprocessed wire size {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({MAX_INLINE_INPUT_FILE_BYTES})",
+                "inline_preprocessed wire size {} exceeds MAX_INLINE_C_PREPROCESSED_WIRE_BYTES ({MAX_INLINE_C_PREPROCESSED_WIRE_BYTES})",
                 inline.data.len()
             ));
         }
@@ -4526,7 +4527,8 @@ mod tests {
         let err_wire_total = validate_execute_request_args_and_env(&req_wire_total).unwrap_err();
         assert!(err_wire_total.contains("total wire bytes"), "{err_wire_total}");
 
-        // 11. ExecuteCRequest rejects zstd wire bloat on inline_preprocessed before cloning.
+        // 11. ExecuteCRequest rejects zstd wire bloat on inline_preprocessed before cloning,
+        //     accepts 512 KiB compressible zstd (wire <= 256 KiB), and rejects raw > 1 MiB.
         let c_req = crate::proto::ExecuteCRequest {
             protocol_version: crate::proto::PROTOCOL_VERSION,
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -4537,15 +4539,48 @@ mod tests {
             output_rel_path: "foo.o".to_string(),
             deployment_target: String::new(),
             inline_preprocessed: Some(InlineBlob {
-                digest: small_digest,
-                data: vec![0u8; MAX_INLINE_INPUT_FILE_BYTES + 1],
+                digest: small_digest.clone(),
+                data: vec![0u8; MAX_INLINE_C_PREPROCESSED_WIRE_BYTES + 1],
                 is_zstd: true,
                 raw_len: 16,
             }),
             ..Default::default()
         };
         let err_c = validate_execute_c_request(&c_req).unwrap_err();
-        assert!(err_c.contains("wire size"), "{err_c}");
+        assert!(
+            err_c.contains("MAX_INLINE_C_PREPROCESSED_WIRE_BYTES"),
+            "{err_c}"
+        );
+
+        let compressible_512k = vec![b'A'; 512 * 1024];
+        let compressible_512k_digest = blake3::hash(&compressible_512k).to_hex().to_string();
+        let compressible_512k_blob =
+            encode_inline_blob(compressible_512k_digest.clone(), compressible_512k.clone());
+        assert!(compressible_512k_blob.is_zstd);
+        assert!(compressible_512k_blob.data.len() <= MAX_INLINE_C_PREPROCESSED_WIRE_BYTES);
+        let c_req_512k = crate::proto::ExecuteCRequest {
+            preprocessed_digest: compressible_512k_digest,
+            preprocessed_size_bytes: compressible_512k.len() as u64,
+            inline_preprocessed: Some(compressible_512k_blob),
+            ..c_req.clone()
+        };
+        validate_execute_c_request(&c_req_512k).unwrap();
+
+        let over_raw = vec![b'B'; MAX_INLINE_C_PREPROCESSED_RAW_BYTES + 1];
+        let over_raw_digest = blake3::hash(&over_raw).to_hex().to_string();
+        let over_raw_blob = encode_inline_blob(over_raw_digest.clone(), over_raw.clone());
+        assert!(over_raw_blob.data.len() <= MAX_INLINE_C_PREPROCESSED_WIRE_BYTES);
+        let c_req_over_raw = crate::proto::ExecuteCRequest {
+            preprocessed_digest: over_raw_digest,
+            preprocessed_size_bytes: over_raw.len() as u64,
+            inline_preprocessed: Some(over_raw_blob),
+            ..c_req
+        };
+        let err_over_raw_c = validate_execute_c_request(&c_req_over_raw).unwrap_err();
+        assert!(
+            err_over_raw_c.contains("MAX_INLINE_C_PREPROCESSED_RAW_BYTES"),
+            "{err_over_raw_c}"
+        );
     }
 
     #[test]

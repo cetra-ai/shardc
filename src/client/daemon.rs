@@ -58,7 +58,8 @@ use crate::proto::{
     GetCObjectResultRequest, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind, MAX_CONCURRENT_CAS_TRANSFERS,
     MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES, MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
+    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_C_PREPROCESSED_RAW_BYTES,
+    MAX_INLINE_C_PREPROCESSED_WIRE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
     MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES,
     MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PrepareActionRequest, PutBuildScriptManifestRequest,
     PutBuildScriptResultRequest, PutCObjectResultRequest, ReleaseSessionLeaseRequest,
@@ -80,7 +81,7 @@ const PROBE_CACHE_TTL: Duration = Duration::from_secs(3);
 const DAG_PRUNE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 const CHANNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTPS_CHANNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_CONCURRENT_WAN_UPLOADS: usize = 4;
+const MAX_CONCURRENT_WAN_UPLOADS: usize = 16;
 const CAS_TRANSPORT_RETRY_ATTEMPTS: usize = 2; // 1 initial attempt + 1 retry after channel eviction
 const DOWNLOAD_TRANSPORT_RETRY_ATTEMPTS: usize = 3; // 1 initial attempt + 2 retries (worker already compiled!)
 const TRANSPORT_RETRY_BASE_BACKOFF: Duration = Duration::from_millis(250);
@@ -9542,13 +9543,13 @@ async fn handle_execute_c_remote(
         .ensure_session_lease(coordinator_url, channel_gen, &lease_cas_client)
         .await;
 
-    let inline_preprocessed = if request.preprocessed_size_bytes
-        <= MAX_INLINE_INPUT_FILE_BYTES as u64
+    let inline_preprocessed: Option<InlineBlob> = if request.preprocessed_size_bytes
+        <= MAX_INLINE_C_PREPROCESSED_RAW_BYTES as u64
     {
         let pp_path = preprocessed_path.to_path_buf();
         let expected_size = request.preprocessed_size_bytes;
         let expected_digest = request.preprocessed_digest.clone();
-        match tokio::task::spawn_blocking(move || -> anyhow::Result<InlineBlob> {
+        match tokio::task::spawn_blocking(move || -> anyhow::Result<Option<InlineBlob>> {
             let bytes = std::fs::read(&pp_path)?;
             if bytes.len() as u64 != expected_size {
                 anyhow::bail!(
@@ -9562,11 +9563,16 @@ async fn handle_execute_c_remote(
                     "preprocessed digest mismatch: expected {expected_digest}, got {actual_digest}"
                 );
             }
-            Ok(encode_inline_blob(expected_digest, bytes))
+            let blob = encode_inline_blob(expected_digest, bytes);
+            if blob.data.len() <= MAX_INLINE_C_PREPROCESSED_WIRE_BYTES {
+                Ok(Some(blob))
+            } else {
+                Ok(None)
+            }
         })
         .await
         {
-            Ok(Ok(blob)) => Some(blob),
+            Ok(Ok(maybe_blob)) => maybe_blob,
             Ok(Err(err)) => {
                 return execute_c_fallback(format!("inline preprocessed read failed: {err}"));
             }
@@ -9574,7 +9580,11 @@ async fn handle_execute_c_remote(
                 return execute_c_fallback(format!("inline preprocessed task panicked: {err}"));
             }
         }
-    } else if request.no_cache {
+    } else {
+        None
+    };
+
+    if inline_preprocessed.is_none() && request.no_cache {
         let missing = match lease_cas_client
             .find_missing_blobs(FindMissingBlobsRequest {
                 digests: vec![request.preprocessed_digest.clone()],
@@ -9624,13 +9634,11 @@ async fn handle_execute_c_remote(
                 return execute_c_fallback_with_notice(err.reason, user_notice);
             }
         }
-        None
-    } else {
-        // When caching is enabled, skip upfront FindMissingBlobs + upload so warm AC hits
-        // or already-present CAS blobs complete in 1 RTT; cold misses upload on
+    } else if inline_preprocessed.is_none() {
+        // When caching is enabled and not inlined, skip upfront FindMissingBlobs + upload so warm
+        // AC hits or already-present CAS blobs complete in 1 RTT; cold misses upload on
         // `missing_preprocessed_blob` retry below.
-        None
-    };
+    }
 
     let proto_req = ExecuteCRequest {
         protocol_version: request.protocol_version,
@@ -37218,12 +37226,13 @@ esac
                 .is_some()
         );
 
-        // 3. Large preprocessed (> MAX_INLINE_INPUT_FILE_BYTES) with no_cache: false skips
+        // 3. Large preprocessed (> MAX_INLINE_C_PREPROCESSED_RAW_BYTES) with no_cache: false skips
         //    upfront FindMissingBlobs, triggers missing_preprocessed_blob retry + upload,
         //    and downloads large CAS object + cleans up via UdsClaimGuard.
         *coord.mode.lock().unwrap() = "missing_once".to_string();
-        let large_pp: Vec<u8> =
-            (0..(MAX_INLINE_INPUT_FILE_BYTES + 256)).map(|i| b'a' + (i % 26) as u8).collect();
+        let large_pp: Vec<u8> = (0..(MAX_INLINE_C_PREPROCESSED_RAW_BYTES + 256))
+            .map(|i| b'a' + (i % 26) as u8)
+            .collect();
         let large_pp_digest = blake3::hash(&large_pp).to_hex().to_string();
         let large_req = ExecuteCRequest {
             protocol_version: crate::proto::PROTOCOL_VERSION,
@@ -37261,6 +37270,16 @@ esac
         assert_eq!(coord.upload_calls.load(Ordering::SeqCst), 1);
         assert_eq!(coord.download_calls.load(Ordering::SeqCst), 1);
         assert_eq!(coord.execute_c_calls.load(Ordering::SeqCst), 3);
+        assert!(
+            coord
+                .seen_requests
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .inline_preprocessed
+                .is_none()
+        );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while unclaimed_path.exists() {
             assert!(
@@ -37621,8 +37640,8 @@ esac
         let staging_dir = dir.path().join("staging_out");
         std::fs::create_dir_all(&staging_dir).unwrap();
 
-        let large_pp: Vec<u8> = vec![b'x'; 300 * 1024];
-        assert!(large_pp.len() > MAX_INLINE_INPUT_FILE_BYTES);
+        let large_pp: Vec<u8> = vec![b'x'; MAX_INLINE_C_PREPROCESSED_RAW_BYTES + 256];
+        assert!(large_pp.len() > MAX_INLINE_C_PREPROCESSED_RAW_BYTES);
         let large_pp_digest = blake3::hash(&large_pp).to_hex().to_string();
         let base_req = ExecuteCRequest {
             protocol_version: crate::proto::PROTOCOL_VERSION,
@@ -37698,6 +37717,439 @@ esac
         assert_eq!(coord.find_missing_calls.load(Ordering::SeqCst), 1);
         assert_eq!(coord.upload_calls.load(Ordering::SeqCst), 1);
         assert_eq!(coord.execute_c_calls.load(Ordering::SeqCst), 1);
+
+        accept_task.abort();
+        coord_task.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_c_remote_inlines_compressible_and_falls_back_on_incompressible() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            ExecuteCResponse, ExecuteEvent, ExecuteShardsEvent, FindMissingBlobsResponse,
+            GetActionResultResponse, GetCObjectResultResponse, PutCObjectResultResponse,
+            ReleaseSessionLeaseResponse, RenewSessionLeaseResponse, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Default, Clone)]
+        struct MockWireGateCoord {
+            cas_blobs: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+            seen_requests: Arc<std::sync::Mutex<Vec<ExecuteCRequest>>>,
+            find_missing_calls: Arc<AtomicUsize>,
+            upload_calls: Arc<AtomicUsize>,
+            execute_c_calls: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for MockWireGateCoord {
+            async fn find_missing_blobs(
+                &self,
+                request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                self.find_missing_calls.fetch_add(1, Ordering::SeqCst);
+                let blobs = self.cas_blobs.lock().unwrap();
+                let missing_digests = request
+                    .into_inner()
+                    .digests
+                    .into_iter()
+                    .filter(|d| !blobs.contains_key(d))
+                    .collect();
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests,
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                self.upload_calls.fetch_add(1, Ordering::SeqCst);
+                let mut stream = request.into_inner();
+                let mut digest = String::new();
+                let mut expected_total = 0u64;
+                let mut raw = Vec::new();
+                while let Some(chunk) = stream.message().await? {
+                    if digest.is_empty() {
+                        digest = chunk.digest;
+                        expected_total = chunk.total_size;
+                    }
+                    let part = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize)
+                        .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+                    raw.extend_from_slice(&part);
+                }
+                assert_eq!(raw.len() as u64, expected_total);
+                assert_eq!(blake3::hash(&raw).to_hex().to_string(), digest);
+                self.cas_blobs
+                    .lock()
+                    .unwrap()
+                    .insert(digest.clone(), raw);
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest,
+                    committed_bytes: expected_total,
+                }))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Ok(tonic::Response::new(RenewSessionLeaseResponse {
+                    ttl_secs: 60,
+                    lease_created: false,
+                }))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Ok(tonic::Response::new(ReleaseSessionLeaseResponse {}))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                _request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for MockWireGateCoord {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus::default()))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn verify_and_pin_outputs(
+                &self,
+                _request: tonic::Request<crate::proto::VerifyAndPinOutputsRequest>,
+            ) -> Result<tonic::Response<crate::proto::VerifyAndPinOutputsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteShardsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn execute_c(
+                &self,
+                request: tonic::Request<ExecuteCRequest>,
+            ) -> Result<tonic::Response<ExecuteCResponse>, tonic::Status> {
+                self.execute_c_calls.fetch_add(1, Ordering::SeqCst);
+                let req = request.into_inner();
+                self.seen_requests.lock().unwrap().push(req.clone());
+                if req.inline_preprocessed.is_none()
+                    && !self
+                        .cas_blobs
+                        .lock()
+                        .unwrap()
+                        .contains_key(&req.preprocessed_digest)
+                {
+                    return Ok(tonic::Response::new(ExecuteCResponse {
+                        fallback_reason: "missing_preprocessed_blob".to_string(),
+                        ..Default::default()
+                    }));
+                }
+                let obj_bytes = b"compiled-wire-gate-obj".to_vec();
+                let obj_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+                let obj_size = obj_bytes.len() as u64;
+                Ok(tonic::Response::new(ExecuteCResponse {
+                    cache_hit: false,
+                    result: Some(CObjectResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        object_file: Some(OutputFile {
+                            rel_path: req.output_rel_path,
+                            digest: obj_digest.clone(),
+                            size_bytes: obj_size,
+                            is_executable: false,
+                        }),
+                    }),
+                    inline_object: Some(encode_inline_blob(obj_digest, obj_bytes)),
+                    fallback_reason: String::new(),
+                    worker_clang_version: "19.1.7".to_string(),
+                    duration_ms: 4,
+                }))
+            }
+        }
+
+        let coord = MockWireGateCoord::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let coord_task = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(coord.clone()))
+                .add_service(ExecutionServiceServer::new(coord.clone()))
+                .serve_with_incoming(incoming),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let sock_path = dir.path().join("daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = uds_listener.accept().await.unwrap();
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+
+        let client = DaemonClient::for_socket(sock_path);
+        let staging_dir = dir.path().join("staging_out");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+
+        // 1. 400 KiB compressible .i file -> sent inline (Some(blob)) in 1 RTT, 0 CAS ops.
+        let compressible_pp: Vec<u8> = b"int f(int x) { return x + 1; }\n"
+            .iter()
+            .copied()
+            .cycle()
+            .take(400 * 1024)
+            .collect();
+        let compressible_digest = blake3::hash(&compressible_pp).to_hex().to_string();
+        let compressible_req = ExecuteCRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            deployment_target: String::new(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: compressible_digest,
+            preprocessed_size_bytes: compressible_pp.len() as u64,
+            inline_preprocessed: None,
+            output_rel_path: "comp.o".to_string(),
+            no_cache: false,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
+        };
+        match client
+            .execute_c_remote(&coord_url, &compressible_req, &compressible_pp, &staging_dir)
+            .await
+            .unwrap()
+        {
+            ExecuteCRemoteOutcome::Completed { hit, .. } => {
+                drop(hit.uds_claim_guard);
+            }
+            other => panic!("compressible expected Completed, got {other:?}"),
+        }
+        assert_eq!(coord.find_missing_calls.swap(0, Ordering::SeqCst), 0);
+        assert_eq!(coord.upload_calls.swap(0, Ordering::SeqCst), 0);
+        assert_eq!(coord.execute_c_calls.swap(0, Ordering::SeqCst), 1);
+        {
+            let seen = coord.seen_requests.lock().unwrap();
+            let blob = seen
+                .last()
+                .unwrap()
+                .inline_preprocessed
+                .as_ref()
+                .expect("400 KiB compressible .i should be sent inline");
+            assert!(blob.data.len() <= MAX_INLINE_C_PREPROCESSED_WIRE_BYTES);
+            assert!(blob.is_zstd);
+            assert_eq!(blob.raw_len, compressible_pp.len() as u64);
+        }
+
+        // 2. 400 KiB incompressible .i file (wire > 256 KiB) with no_cache: false -> falls back to
+        //    inline_preprocessed: None and uploads via missing_preprocessed_blob retry.
+        let mut incompressible_pp = vec![0u8; 400 * 1024];
+        blake3::Hasher::new()
+            .finalize_xof()
+            .fill(&mut incompressible_pp);
+        let incompressible_digest = blake3::hash(&incompressible_pp).to_hex().to_string();
+        let incomp_req = ExecuteCRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            deployment_target: String::new(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: incompressible_digest,
+            preprocessed_size_bytes: incompressible_pp.len() as u64,
+            inline_preprocessed: None,
+            output_rel_path: "incomp.o".to_string(),
+            no_cache: false,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
+        };
+        coord.seen_requests.lock().unwrap().clear();
+        match client
+            .execute_c_remote(&coord_url, &incomp_req, &incompressible_pp, &staging_dir)
+            .await
+            .unwrap()
+        {
+            ExecuteCRemoteOutcome::Completed { hit, .. } => {
+                drop(hit.uds_claim_guard);
+            }
+            other => panic!("incompressible no_cache=false expected Completed, got {other:?}"),
+        }
+        assert_eq!(coord.find_missing_calls.swap(0, Ordering::SeqCst), 0);
+        assert_eq!(coord.upload_calls.swap(0, Ordering::SeqCst), 1);
+        assert_eq!(coord.execute_c_calls.swap(0, Ordering::SeqCst), 2);
+        assert!(
+            coord
+                .seen_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| r.inline_preprocessed.is_none()),
+            "incompressible .i must fall back to inline_preprocessed: None"
+        );
+
+        // 3. 400 KiB incompressible .i file with no_cache: true -> falls back to
+        //    inline_preprocessed: None AND runs upfront FindMissingBlobs + UploadBlob.
+        coord.cas_blobs.lock().unwrap().clear();
+        coord.seen_requests.lock().unwrap().clear();
+        let incomp_nocache_req = ExecuteCRequest {
+            no_cache: true,
+            ..incomp_req
+        };
+        match client
+            .execute_c_remote(
+                &coord_url,
+                &incomp_nocache_req,
+                &incompressible_pp,
+                &staging_dir,
+            )
+            .await
+            .unwrap()
+        {
+            ExecuteCRemoteOutcome::Completed { hit, .. } => {
+                drop(hit.uds_claim_guard);
+            }
+            other => panic!("incompressible no_cache=true expected Completed, got {other:?}"),
+        }
+        assert_eq!(coord.find_missing_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(coord.upload_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(coord.execute_c_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            coord
+                .seen_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| r.inline_preprocessed.is_none()),
+            "incompressible .i with no_cache=true must fall back to inline_preprocessed: None"
+        );
 
         accept_task.abort();
         coord_task.abort();
@@ -42009,9 +42461,10 @@ esac
     }
 
     #[tokio::test]
-    async fn upload_scheduler_wan_cap_limits_concurrent_uploads_to_four_while_lan_allows_more() {
+    async fn upload_scheduler_wan_cap_limits_concurrent_uploads_while_lan_allows_more() {
+        assert_eq!(MAX_CONCURRENT_WAN_UPLOADS, 16);
         let scheduler = UploadScheduler::new(
-            MAX_CONCURRENT_CAS_TRANSFERS,
+            MAX_CONCURRENT_WAN_UPLOADS + 4,
             MAX_CONCURRENT_WAN_UPLOADS,
             MAX_CONCURRENT_BG_C_PUTS,
         );
@@ -42029,18 +42482,18 @@ esac
             );
         }
 
-        let s_wan5 = Arc::clone(&scheduler);
-        let mut wan5_task = tokio::spawn(async move {
-            s_wan5
+        let s_wan17 = Arc::clone(&scheduler);
+        let mut wan17_task = tokio::spawn(async move {
+            s_wan17
                 .acquire_with_wan(UploadPriority::Foreground, true)
                 .await
                 .unwrap()
         });
         assert!(
-            tokio::time::timeout(Duration::from_millis(40), &mut wan5_task)
+            tokio::time::timeout(Duration::from_millis(40), &mut wan17_task)
                 .await
                 .is_err(),
-            "5th concurrent WAN upload must wait on MAX_CONCURRENT_WAN_UPLOADS = 4"
+            "17th concurrent WAN upload must wait on MAX_CONCURRENT_WAN_UPLOADS = 16"
         );
 
         // LAN uploads can still proceed concurrently beyond the WAN cap.
@@ -42058,11 +42511,11 @@ esac
         }
 
         drop(wan_permits.pop());
-        let wan5 = tokio::time::timeout(Duration::from_millis(500), wan5_task)
+        let wan17 = tokio::time::timeout(Duration::from_millis(500), wan17_task)
             .await
-            .expect("5th WAN upload must proceed once a WAN slot frees")
+            .expect("17th WAN upload must proceed once a WAN slot frees")
             .unwrap();
-        drop(wan5);
+        drop(wan17);
         drop(lan_permits);
         drop(wan_permits);
     }
