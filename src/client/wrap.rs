@@ -4982,14 +4982,29 @@ async fn run_wrap_traced(
                 let src_root_is_strict_ancestor_of_cwd = ws_rel.is_none()
                     && cwd_norm != mapping.src_root
                     && cwd_norm.starts_with(&mapping.src_root);
-                let defer_pipelined_metadata = has_blocked_unforwardable_env
-                    || preserve_manifest_env_paths
-                    || preserve_out_dir_env_path
-                    || uses_canonical_path_env_macro
-                    || env_scan_truncated
-                    || forced_split_debuginfo.is_some()
-                    || classified.has_any_user_remap_prefix
-                    || src_root_is_strict_ancestor_of_cwd;
+                let defer_pipelined_metadata_reason: Option<&'static str> =
+                    if has_blocked_unforwardable_env {
+                        Some("blocked_unforwardable_env")
+                    } else if preserve_manifest_env_paths {
+                        Some("preserve_manifest_env_paths")
+                    } else if preserve_out_dir_env_path {
+                        Some("preserve_out_dir_env_path")
+                    } else if uses_canonical_path_env_macro {
+                        Some("uses_canonical_path_env_macro")
+                    } else if env_scan_truncated {
+                        Some("env_scan_truncated")
+                    } else if forced_split_debuginfo.is_some() {
+                        Some("forced_split_debuginfo")
+                    } else if classified.has_any_user_remap_prefix {
+                        Some("has_any_user_remap_prefix")
+                    } else if src_root_is_strict_ancestor_of_cwd {
+                        Some("src_root_is_strict_ancestor_of_cwd")
+                    } else {
+                        None
+                    };
+                if let Some(t) = trace.as_mut() {
+                    t.set_pipelined_metadata_deferred_reason(defer_pipelined_metadata_reason);
+                }
                 let (stream_tx, mut stream_rx) =
                     tokio::sync::mpsc::channel::<ExecuteRemoteStreamEvent>(8);
                 let mut stream_closed = false;
@@ -5064,7 +5079,7 @@ async fn run_wrap_traced(
                                     }
                                     Some(ExecuteRemoteStreamEvent::PipelinedMetadata(delivery)) => {
                                         if pipelined_emitted.is_none()
-                                            && !defer_pipelined_metadata
+                                            && defer_pipelined_metadata_reason.is_none()
                                             && let Some(emitted) = handle_pipelined_metadata(
                                                 delivery,
                                                 &mapping,
@@ -5081,6 +5096,9 @@ async fn run_wrap_traced(
                                                 ),
                                             )
                                         {
+                                            if let Some(t) = trace.as_mut() {
+                                                t.record_pipelined_metadata_emitted();
+                                            }
                                             pipelined_emitted = Some(emitted);
                                             if let Some(tx) = hedge_cancel_tx.take() {
                                                 let _ = tx.send(());
@@ -5474,7 +5492,7 @@ async fn run_wrap_traced(
                                     Some(ExecuteRemoteStreamEvent::SlowSpillover) => {}
                                     Some(ExecuteRemoteStreamEvent::PipelinedMetadata(delivery)) => {
                                         if pipelined_emitted.is_none()
-                                            && !defer_pipelined_metadata
+                                            && defer_pipelined_metadata_reason.is_none()
                                             && let Some(emitted) = handle_pipelined_metadata(
                                                 delivery,
                                                 &mapping,
@@ -5491,6 +5509,9 @@ async fn run_wrap_traced(
                                                 ),
                                             )
                                         {
+                                            if let Some(t) = trace.as_mut() {
+                                                t.record_pipelined_metadata_emitted();
+                                            }
                                             pipelined_emitted = Some(emitted);
                                         }
                                     }
@@ -13733,6 +13754,8 @@ mod tests {
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });
@@ -21293,6 +21316,8 @@ mod tests {
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });
@@ -21841,6 +21866,8 @@ exit 0
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });

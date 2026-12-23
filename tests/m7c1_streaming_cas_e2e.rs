@@ -1214,6 +1214,8 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
                         matched_action_key: None,
                         dtlto_telemetry: None,
                         binary_delta: None,
+                        assigned_parallel_frontend_threads: 0,
+                        assigned_cpu_slots: 0,
                     }))
                     .await;
             });

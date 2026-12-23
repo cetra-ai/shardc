@@ -14064,6 +14064,9 @@ async fn execute_remote_pipeline_with_delta(
                         }
                     }
                     stats.was_sharded = ev.was_sharded;
+                    stats.assigned_parallel_frontend_threads =
+                        ev.assigned_parallel_frontend_threads;
+                    stats.assigned_cpu_slots = ev.assigned_cpu_slots;
                     if let Some(t) = ev.dtlto_telemetry {
                         let fallback_reason = if t.fallback_reason.is_empty() {
                             String::new()
@@ -22902,6 +22905,8 @@ esac
                         matched_action_key: None,
                         dtlto_telemetry: None,
                         binary_delta: None,
+                        assigned_parallel_frontend_threads: 0,
+                        assigned_cpu_slots: 0,
                     }))
                     .await;
                 if let Some(gate) = complete_gate
@@ -22932,6 +22937,8 @@ esac
                         matched_action_key: None,
                         dtlto_telemetry: None,
                         binary_delta: None,
+                        assigned_parallel_frontend_threads: 0,
+                        assigned_cpu_slots: 0,
                     }))
                     .await;
             });
@@ -25044,6 +25051,8 @@ esac
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });
@@ -25653,6 +25662,8 @@ esac
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });
@@ -26090,6 +26101,8 @@ esac
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                     let _ = tx
@@ -26118,6 +26131,8 @@ esac
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });
@@ -27052,6 +27067,8 @@ esac
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });
@@ -27479,6 +27496,8 @@ esac
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });
@@ -27732,6 +27751,8 @@ esac
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });
@@ -28052,6 +28073,8 @@ esac
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });
@@ -31095,6 +31118,8 @@ esac
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });
@@ -32712,6 +32737,8 @@ esac
                                     matched_action_key: None,
                                     dtlto_telemetry: None,
                                     binary_delta: None,
+                                    assigned_parallel_frontend_threads: 0,
+                                    assigned_cpu_slots: 0,
                                 }))
                                 .await;
                             let _ = tx
@@ -32727,6 +32754,8 @@ esac
                                     matched_action_key: None,
                                     dtlto_telemetry: None,
                                     binary_delta: None,
+                                    assigned_parallel_frontend_threads: 0,
+                                    assigned_cpu_slots: 0,
                                 }))
                                 .await;
                         }
@@ -32744,6 +32773,8 @@ esac
                                     matched_action_key: None,
                                     dtlto_telemetry: None,
                                     binary_delta: None,
+                                    assigned_parallel_frontend_threads: 0,
+                                    assigned_cpu_slots: 0,
                                 }))
                                 .await;
                         }
@@ -33960,6 +33991,8 @@ esac
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });
@@ -34756,6 +34789,8 @@ esac
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                     let _ = tx
@@ -34771,6 +34806,8 @@ esac
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });
@@ -35254,6 +35291,8 @@ esac
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });
@@ -35792,6 +35831,8 @@ esac
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                     let _ = tx
@@ -35807,6 +35848,8 @@ esac
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });
@@ -43291,6 +43334,8 @@ esac
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });
@@ -43870,6 +43915,8 @@ esac
                                     matched_action_key: None,
                                     dtlto_telemetry: None,
                                     binary_delta: None,
+                                    assigned_parallel_frontend_threads: 0,
+                                    assigned_cpu_slots: 0,
                                 }))
                                 .await;
                         }
@@ -43889,6 +43936,8 @@ esac
                                     matched_action_key: None,
                                     dtlto_telemetry: None,
                                     binary_delta: None,
+                                    assigned_parallel_frontend_threads: 0,
+                                    assigned_cpu_slots: 0,
                                 }))
                                 .await;
                             let _ = tx
@@ -43904,6 +43953,8 @@ esac
                                     matched_action_key: None,
                                     dtlto_telemetry: None,
                                     binary_delta: None,
+                                    assigned_parallel_frontend_threads: 0,
+                                    assigned_cpu_slots: 0,
                                 }))
                                 .await;
                         }
@@ -43923,6 +43974,8 @@ esac
                                     matched_action_key: None,
                                     dtlto_telemetry: None,
                                     binary_delta: None,
+                                    assigned_parallel_frontend_threads: 0,
+                                    assigned_cpu_slots: 0,
                                 }))
                                 .await;
                         }
@@ -44547,6 +44600,8 @@ esac
                             matched_action_key: None,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                     if let Some((entered, release)) = step.gate {
@@ -44566,6 +44621,8 @@ esac
                             matched_action_key: step.matched_action_key,
                             dtlto_telemetry: None,
                             binary_delta: None,
+                            assigned_parallel_frontend_threads: 0,
+                            assigned_cpu_slots: 0,
                         }))
                         .await;
                 });
@@ -49606,6 +49663,8 @@ esac
                         matched_action_key: None,
                         dtlto_telemetry: None,
                         binary_delta: None,
+                        assigned_parallel_frontend_threads: 0,
+                        assigned_cpu_slots: 0,
                     }))
                     .await;
                 let _ = tx
@@ -49621,6 +49680,8 @@ esac
                         matched_action_key: None,
                         dtlto_telemetry: None,
                         binary_delta,
+                        assigned_parallel_frontend_threads: 0,
+                        assigned_cpu_slots: 0,
                     }))
                     .await;
             });
