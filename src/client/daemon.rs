@@ -3469,7 +3469,9 @@ fn build_report_request_from_spans(
             dtlto_fleet_compute_ms = dtlto_fleet_compute_ms.saturating_add(dtlto.fleet_compute_ms);
             let scrubbed_bc = scrub_dtlto_ascii_128(&dtlto.slowest_bc_name);
             if dtlto.slowest_task_ms > dtlto_slowest_task_ms
-                || (dtlto_slowest_bc_name.is_empty() && !scrubbed_bc.is_empty())
+                || (dtlto.slowest_task_ms == dtlto_slowest_task_ms
+                    && dtlto_slowest_bc_name.is_empty()
+                    && !scrubbed_bc.is_empty())
             {
                 dtlto_slowest_task_ms = dtlto.slowest_task_ms;
                 dtlto_slowest_bc_name = scrubbed_bc;
@@ -6496,6 +6498,8 @@ async fn run_single_verify_pass(
                         } else {
                             join_set.abort_all();
                             all_newly_pinned.clear();
+                            aborted = true;
+                            state.invalidate_local_ac_verify(coordinator_url);
                             break;
                         }
                     }

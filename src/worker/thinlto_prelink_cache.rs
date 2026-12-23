@@ -97,6 +97,8 @@ pub struct ElfRelSymbols {
     pub defined_syms: Vec<(String, u8, u8, bool)>,
     /// 128-bit BLAKE3 hashes of all non-empty symbol names in `.symtab` (including `STB_LOCAL`).
     pub all_sym_hashes: Vec<[u8; 16]>,
+    /// Sorted, deduplicated `SHT_GROUP` COMDAT signature names.
+    pub comdat_groups: Vec<String>,
 }
 
 pub fn sym_name_hash128(name: &str) -> [u8; 16] {
@@ -457,10 +459,11 @@ fn extract_elf64_rel_symbols_from_file(
             let st_other = sym_data.sym_buf[base + 5];
             let st_shndx = read_u16_le(&sym_data.sym_buf, base + 6);
             let binding = st_info >> 4;
-            if binding == STB_LOCAL
-                || !matches!(binding, STB_GLOBAL | STB_WEAK | STB_GNU_UNIQUE)
-            {
+            if binding == STB_LOCAL {
                 continue;
+            }
+            if !matches!(binding, STB_GLOBAL | STB_WEAK | STB_GNU_UNIQUE) {
+                return Ok(None);
             }
             let visibility = st_other & 0x3;
             if st_shndx == SHN_UNDEF {
@@ -473,6 +476,7 @@ fn extract_elf64_rel_symbols_from_file(
         symtabs.insert(idx as u32, sym_data);
     }
 
+    let mut comdat_groups: Vec<String> = Vec::new();
     for idx in 0..elf.e_shnum {
         let Some(hdr) = elf.sh_entry(idx) else {
             return Ok(None);
@@ -485,8 +489,11 @@ fn extract_elf64_rel_symbols_from_file(
         else {
             return Ok(None);
         };
-        if binding == STB_LOCAL && !sig_name.is_empty() {
-            defined_syms.push((sig_name.to_string(), STB_LOCAL, visibility, false));
+        if !sig_name.is_empty() {
+            comdat_groups.push(sig_name.to_string());
+            if binding == STB_LOCAL {
+                defined_syms.push((sig_name.to_string(), STB_LOCAL, visibility, false));
+            }
             if collect_all_hashes {
                 all_sym_hashes.push(sym_name_hash128(sig_name));
             }
@@ -497,6 +504,8 @@ fn extract_elf64_rel_symbols_from_file(
     undef_syms.dedup();
     defined_syms.sort_unstable();
     defined_syms.dedup();
+    comdat_groups.sort_unstable();
+    comdat_groups.dedup();
     if collect_all_hashes {
         all_sym_hashes.sort_unstable();
         all_sym_hashes.dedup();
@@ -506,6 +515,7 @@ fn extract_elf64_rel_symbols_from_file(
         undef_syms,
         defined_syms,
         all_sym_hashes,
+        comdat_groups,
     }))
 }
 
@@ -761,6 +771,8 @@ pub struct PrelinkCandidate {
     /// Sorted, deduplicated `(name, binding, visibility, is_common)` for writable local `.o`
     /// defined symbols (including `SHT_GROUP` signature symbols).
     pub local_defined_syms: Vec<(String, u8, u8, bool)>,
+    /// Sorted, deduplicated `SHT_GROUP` COMDAT signature names across writable local `.o`s.
+    pub local_comdat_groups: Vec<String>,
     /// Deduplicated `(canon_path, content_digest)` of all upstream non-`.bc` files (`dtlto/native/*.o`,
     /// positional RO files, `-l` libraries, GNU ld script targets).
     pub upstream_files: Vec<(PathBuf, String)>,
@@ -933,6 +945,7 @@ fn sym_in_universe(name: &str, universe: &[[u8; 16]]) -> bool {
 fn compute_interface_digest(
     undef_syms: &[(String, u8, u8)],
     def_syms: &[(String, u8, u8, bool)],
+    comdat_groups: &[String],
     universe: &[[u8; 16]],
 ) -> String {
     let mut h = blake3::Hasher::new();
@@ -950,6 +963,11 @@ fn compute_interface_digest(
         if sym_in_universe(name, universe) {
             feed_str(&mut h, "iface_def", name);
             h.update(&[*binding, *vis, u8::from(*is_common)]);
+        }
+    }
+    for name in comdat_groups {
+        if sym_in_universe(name, universe) {
+            feed_str(&mut h, "iface_comdat", name);
         }
     }
     feed_str(&mut h, "iface_end", "1");
@@ -1256,6 +1274,7 @@ impl ThinLtoPrelinkCache {
         let interface_digest = compute_interface_digest(
             &candidate.local_undef_syms,
             &candidate.local_defined_syms,
+            &candidate.local_comdat_groups,
             &universe,
         );
         let entry = self.load_entry(&candidate.upstream_key, &interface_digest)?;
@@ -1466,6 +1485,7 @@ impl ThinLtoPrelinkCache {
         let interface_digest = compute_interface_digest(
             &candidate.local_undef_syms,
             &candidate.local_defined_syms,
+            &candidate.local_comdat_groups,
             &universe_hashes,
         );
 
@@ -1534,7 +1554,8 @@ impl ThinLtoPrelinkCache {
 
 #[cfg(test)]
 pub(crate) fn bc_bytes_have_thinlto_summary(raw: &[u8]) -> bool {
-    scan_bc_summary_and_irsymtab(std::io::Cursor::new(raw), 0, raw.len() as u64).has_thinlto_summary
+    scan_bc_summary_and_irsymtab_opts(std::io::Cursor::new(raw), 0, raw.len() as u64, false)
+        .has_thinlto_summary
 }
 
 pub(crate) struct BcSummaryAndSymbols {
@@ -1544,7 +1565,16 @@ pub(crate) struct BcSummaryAndSymbols {
 }
 
 pub(crate) fn bc_file_has_thinlto_summary(path: &Path) -> bool {
-    scan_bc_file_summary_and_irsymtab(path).has_thinlto_summary
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    scan_bc_summary_and_irsymtab_opts(file, 0, meta.len(), false).has_thinlto_summary
 }
 
 pub(crate) fn scan_bc_file_summary_and_irsymtab(path: &Path) -> BcSummaryAndSymbols {
@@ -1570,9 +1600,18 @@ pub(crate) fn scan_bc_file_summary_and_irsymtab(path: &Path) -> BcSummaryAndSymb
 }
 
 pub(crate) fn scan_bc_summary_and_irsymtab<R: Read + Seek>(
+    src: R,
+    base_off: u64,
+    total_len: u64,
+) -> BcSummaryAndSymbols {
+    scan_bc_summary_and_irsymtab_opts(src, base_off, total_len, true)
+}
+
+fn scan_bc_summary_and_irsymtab_opts<R: Read + Seek>(
     mut src: R,
     base_off: u64,
     total_len: u64,
+    parse_irsymtab: bool,
 ) -> BcSummaryAndSymbols {
     const BITCODE_WRAPPER_MAGIC: [u8; 4] = [0xde, 0xc0, 0x17, 0x0b];
     const LLVM_BC_MAGIC: [u8; 4] = *b"BC\xc0\xde";
@@ -1771,7 +1810,7 @@ pub(crate) fn scan_bc_summary_and_irsymtab<R: Read + Seek>(
     }
 
     fn parse_bc_abbrev<S: Read + Seek>(r: &mut BcBitReader<S>) -> Option<Vec<BcAbbrevOp>> {
-        let num_ops = r.read_vbr(5)? as usize;
+        let num_ops = usize::try_from(r.read_vbr(5)?).ok()?;
         if num_ops > 1024 {
             return None;
         }
@@ -2323,9 +2362,12 @@ pub(crate) fn scan_bc_summary_and_irsymtab<R: Read + Seek>(
             };
             if !is_thin {
                 all_modules_thin = false;
+                if !parse_irsymtab {
+                    return fail();
+                }
             }
             reader.bit_pos = end_bit;
-        } else if block_id == LLVM_BITCODE_SYMTAB_BLOCK_ID {
+        } else if parse_irsymtab && block_id == LLVM_BITCODE_SYMTAB_BLOCK_ID {
             if symtab_blob.is_some() {
                 return fail();
             }
@@ -2345,7 +2387,7 @@ pub(crate) fn scan_bc_summary_and_irsymtab<R: Read + Seek>(
             };
             symtab_blob = Some(blob);
             reader.bit_pos = end_bit;
-        } else if block_id == LLVM_BITCODE_STRTAB_BLOCK_ID {
+        } else if parse_irsymtab && block_id == LLVM_BITCODE_STRTAB_BLOCK_ID {
             if strtab_blob.is_some() {
                 return fail();
             }
@@ -2371,9 +2413,13 @@ pub(crate) fn scan_bc_summary_and_irsymtab<R: Read + Seek>(
     }
 
     let has_thinlto_summary = saw_module && all_modules_thin;
-    let sym_hashes = match (symtab_blob.as_deref(), strtab_blob.as_deref()) {
-        (Some(symtab), Some(strtab)) => parse_irsymtab_and_strtab(symtab, strtab),
-        _ => None,
+    let sym_hashes = if parse_irsymtab {
+        match (symtab_blob.as_deref(), strtab_blob.as_deref()) {
+            (Some(symtab), Some(strtab)) => parse_irsymtab_and_strtab(symtab, strtab),
+            _ => None,
+        }
+    } else {
+        None
     };
     BcSummaryAndSymbols {
         has_thinlto_summary,
@@ -3645,6 +3691,7 @@ pub fn analyze_prelink_candidate(
     let mut flag_sym_hashes: Vec<[u8; 16]> = Vec::new();
     let mut local_undef_syms: Vec<(String, u8, u8)> = Vec::new();
     let mut local_defined_syms: Vec<(String, u8, u8, bool)> = Vec::new();
+    let mut local_comdat_groups: Vec<String> = Vec::new();
     let mut local_obj_digests: Vec<(PathBuf, PathBuf, String)> = Vec::new();
     let flush_local_run = |hasher: &mut blake3::Hasher,
                            in_run: &mut bool,
@@ -3992,6 +4039,7 @@ pub fn analyze_prelink_candidate(
                 local_obj_digests.push((root_dir, rel_path, obj_digest));
                 local_undef_syms.extend(syms.undef_syms);
                 local_defined_syms.extend(syms.defined_syms);
+                local_comdat_groups.extend(syms.comdat_groups);
                 in_local_run = true;
             }
         }
@@ -4008,6 +4056,8 @@ pub fn analyze_prelink_candidate(
     local_undef_syms.dedup();
     local_defined_syms.sort_unstable();
     local_defined_syms.dedup();
+    local_comdat_groups.sort_unstable();
+    local_comdat_groups.dedup();
     flag_sym_hashes.sort_unstable();
     flag_sym_hashes.dedup();
 
@@ -4015,6 +4065,7 @@ pub fn analyze_prelink_candidate(
         upstream_key: hasher.finalize().to_hex().to_string(),
         local_undef_syms,
         local_defined_syms,
+        local_comdat_groups,
         upstream_files: upstream_files.files,
         flag_sym_hashes,
         unconditional_bc_names,
@@ -4608,6 +4659,7 @@ mod tests {
             upstream_key: "b".repeat(64),
             local_undef_syms: Vec::new(),
             local_defined_syms: Vec::new(),
+            local_comdat_groups: Vec::new(),
             upstream_files: Vec::new(),
             flag_sym_hashes: Vec::new(),
             unconditional_bc_names: vec!["aaa.bc".to_string(), "regular_lto.bc".to_string()],
@@ -4662,6 +4714,7 @@ mod tests {
             upstream_key: "a".repeat(64),
             local_undef_syms: Vec::new(),
             local_defined_syms: Vec::new(),
+            local_comdat_groups: Vec::new(),
             upstream_files: Vec::new(),
             flag_sym_hashes: Vec::new(),
             unconditional_bc_names: vec!["aaa.bc".to_string()],
@@ -4720,6 +4773,7 @@ mod tests {
             upstream_key: "c".repeat(64),
             local_undef_syms: Vec::new(),
             local_defined_syms: Vec::new(),
+            local_comdat_groups: Vec::new(),
             upstream_files: Vec::new(),
             flag_sym_hashes: Vec::new(),
             unconditional_bc_names: vec!["aaa.bc".to_string()],
@@ -5635,6 +5689,7 @@ mod tests {
             let iface_digest = compute_interface_digest(
                 &cand.local_undef_syms,
                 &cand.local_defined_syms,
+                &cand.local_comdat_groups,
                 &universe,
             );
             let persisted = Arc::new(PersistedPrelinkEntry {
@@ -5682,6 +5737,7 @@ mod tests {
         let iface_sd3 = compute_interface_digest(
             &cand_sd3.local_undef_syms,
             &cand_sd3.local_defined_syms,
+            &cand_sd3.local_comdat_groups,
             &[],
         );
         let v4_path = cache.entry_disk_path(&cand_sd3.upstream_key, &iface_sd3);
@@ -6250,6 +6306,7 @@ mod tests {
             upstream_key: "e".repeat(64),
             local_undef_syms: Vec::new(),
             local_defined_syms: Vec::new(),
+            local_comdat_groups: Vec::new(),
             upstream_files: Vec::new(),
             flag_sym_hashes: Vec::new(),
             unconditional_bc_names: vec!["aaa.bc".to_string()],
@@ -6864,5 +6921,201 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
         let comp_o = tmp.path().join("compressed_bc.o");
         fs::write(&comp_o, &comp_elf).unwrap();
         assert!(extract_upstream_file_sym_hashes(&comp_o).unwrap().is_none());
+    }
+
+    #[test]
+    fn prelink_v7_misses_when_local_obj_adds_global_or_weak_sht_group_comdat_in_universe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_rel_with_opt_group = |sig_binding: u8, with_group: bool| -> Vec<u8> {
+            let mut shstrtab = vec![0u8];
+            let mut strtab = vec![0u8];
+            let mut symtab = vec![0u8; 24]; // STN_UNDEF
+            let name_off = strtab.len() as u32;
+            strtab.extend_from_slice(b"comdat_sym\0");
+            let mut ent = [0u8; 24];
+            ent[0..4].copy_from_slice(&name_off.to_le_bytes());
+            ent[4] = (sig_binding << 4) | 2; // STT_FUNC
+            ent[6..8].copy_from_slice(&1u16.to_le_bytes());
+            symtab.extend_from_slice(&ent);
+            let sig_sym_idx = 1u32;
+
+            let mut body = vec![0u8; 64];
+            let mut shdrs = vec![[0u8; 64]];
+            let mut push_sec =
+                |name: &str, stype: u32, data: &[u8], link: u32, info: u32, entsz: u64| -> u32 {
+                    let idx = shdrs.len() as u32;
+                    let off_name = shstrtab.len() as u32;
+                    shstrtab.extend_from_slice(name.as_bytes());
+                    shstrtab.push(0);
+                    let off = body.len() as u64;
+                    body.extend_from_slice(data);
+                    let mut h = [0u8; 64];
+                    h[0..4].copy_from_slice(&off_name.to_le_bytes());
+                    h[4..8].copy_from_slice(&stype.to_le_bytes());
+                    h[24..32].copy_from_slice(&off.to_le_bytes());
+                    h[32..40].copy_from_slice(&(data.len() as u64).to_le_bytes());
+                    h[40..44].copy_from_slice(&link.to_le_bytes());
+                    h[44..48].copy_from_slice(&info.to_le_bytes());
+                    h[56..64].copy_from_slice(&entsz.to_le_bytes());
+                    shdrs.push(h);
+                    idx
+                };
+            push_sec(".text.comdat_sym", 1, &[0xc3], 0, 0, 0);
+            let strtab_idx = push_sec(".strtab", 3, &strtab, 0, 0, 0);
+            let symtab_idx = push_sec(".symtab", SHT_SYMTAB, &symtab, strtab_idx, 0, 24);
+            if with_group {
+                let grp_payload = [1u32, 1u32]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect::<Vec<u8>>();
+                push_sec(".group", SHT_GROUP, &grp_payload, symtab_idx, sig_sym_idx, 4);
+            }
+            drop(push_sec);
+
+            let shstrtab_idx = shdrs.len() as u16;
+            let shstr_name_off = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(b".shstrtab\0");
+            let shstr_off = body.len() as u64;
+            body.extend_from_slice(&shstrtab);
+            let mut shstr_h = [0u8; 64];
+            shstr_h[0..4].copy_from_slice(&shstr_name_off.to_le_bytes());
+            shstr_h[4..8].copy_from_slice(&3u32.to_le_bytes());
+            shstr_h[24..32].copy_from_slice(&shstr_off.to_le_bytes());
+            shstr_h[32..40].copy_from_slice(&(shstrtab.len() as u64).to_le_bytes());
+            shdrs.push(shstr_h);
+
+            let shoff = body.len() as u64;
+            for h in &shdrs {
+                body.extend_from_slice(h);
+            }
+            body[0..4].copy_from_slice(&ELF_MAGIC);
+            body[4] = ELFCLASS64;
+            body[5] = ELFDATA2LSB;
+            body[6] = 1;
+            body[16..18].copy_from_slice(&ET_REL.to_le_bytes());
+            body[40..48].copy_from_slice(&shoff.to_le_bytes());
+            body[58..60].copy_from_slice(&64u16.to_le_bytes());
+            body[60..62].copy_from_slice(&(shdrs.len() as u16).to_le_bytes());
+            body[62..64].copy_from_slice(&shstrtab_idx.to_le_bytes());
+            body
+        };
+
+        let non_comdat_weak_p = tmp.path().join("non_comdat_weak.o");
+        let comdat_weak_p = tmp.path().join("comdat_weak.o");
+        let comdat_global_p = tmp.path().join("comdat_global.o");
+        fs::write(&non_comdat_weak_p, make_rel_with_opt_group(STB_WEAK, false)).unwrap();
+        fs::write(&comdat_weak_p, make_rel_with_opt_group(STB_WEAK, true)).unwrap();
+        fs::write(&comdat_global_p, make_rel_with_opt_group(STB_GLOBAL, true)).unwrap();
+
+        let syms_non_comdat = extract_elf64_rel_symbols(&non_comdat_weak_p, true)
+            .unwrap()
+            .expect("non-COMDAT STB_WEAK");
+        let syms_comdat_weak = extract_elf64_rel_symbols(&comdat_weak_p, true)
+            .unwrap()
+            .expect("COMDAT STB_WEAK");
+        let syms_comdat_global = extract_elf64_rel_symbols(&comdat_global_p, true)
+            .unwrap()
+            .expect("COMDAT STB_GLOBAL");
+
+        assert_eq!(syms_non_comdat.defined_syms, syms_comdat_weak.defined_syms);
+        assert!(syms_non_comdat.comdat_groups.is_empty());
+        assert_eq!(syms_comdat_weak.comdat_groups, vec!["comdat_sym".to_string()]);
+        assert_eq!(syms_comdat_global.comdat_groups, vec!["comdat_sym".to_string()]);
+        assert!(
+            syms_comdat_weak
+                .all_sym_hashes
+                .binary_search(&sym_name_hash128("comdat_sym"))
+                .is_ok()
+        );
+
+        let universe = vec![sym_name_hash128("comdat_sym")];
+        let digest_non_comdat = compute_interface_digest(
+            &syms_non_comdat.undef_syms,
+            &syms_non_comdat.defined_syms,
+            &syms_non_comdat.comdat_groups,
+            &universe,
+        );
+        let digest_comdat_weak = compute_interface_digest(
+            &syms_comdat_weak.undef_syms,
+            &syms_comdat_weak.defined_syms,
+            &syms_comdat_weak.comdat_groups,
+            &universe,
+        );
+        let digest_comdat_global = compute_interface_digest(
+            &syms_comdat_global.undef_syms,
+            &syms_comdat_global.defined_syms,
+            &syms_comdat_global.comdat_groups,
+            &universe,
+        );
+        assert_ne!(
+            digest_non_comdat, digest_comdat_weak,
+            "local .o with STB_WEAK SHT_GROUP COMDAT must not collide with non-COMDAT STB_WEAK"
+        );
+        assert_ne!(digest_non_comdat, digest_comdat_global);
+
+        // End-to-end cache check: inserting non-COMDAT STB_WEAK must MISS when queried with COMDAT STB_WEAK.
+        let cas = CasStore::open(tmp.path().join("cas"), CasKeyMode::DigestAndExec, 64 * 1024 * 1024)
+            .unwrap();
+        let cache = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
+        let dtlto_dir = tmp.path().join("dtlto");
+        fs::create_dir_all(&dtlto_dir).unwrap();
+        fs::write(
+            dtlto_dir.join("aaa.bc"),
+            make_synthetic_bc_with_irsymtab(true, &["comdat_sym"], &[]),
+        )
+        .unwrap();
+        let obj_bytes = make_elf64_rel(&[(".text", 1, &[0xc3], 0, 0)], &[]);
+        let obj_path = tmp.path().join("thin_out.o");
+        fs::write(&obj_path, &obj_bytes).unwrap();
+        let obj_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+        cas.put_verified_file(&obj_digest, false, &obj_path, Duration::from_secs(3600))
+            .unwrap();
+
+        let cand_non_comdat = PrelinkCandidate {
+            upstream_key: "f".repeat(64),
+            local_undef_syms: syms_non_comdat.undef_syms,
+            local_defined_syms: syms_non_comdat.defined_syms,
+            local_comdat_groups: syms_non_comdat.comdat_groups,
+            upstream_files: Vec::new(),
+            flag_sym_hashes: Vec::new(),
+            unconditional_bc_names: vec!["aaa.bc".to_string()],
+            all_bc_names: vec!["aaa.bc".to_string()],
+            local_obj_digests: Vec::new(),
+            ephemeral_empty_dirs: Vec::new(),
+            split_dwarf_scope_dir: None,
+        };
+        let cand_comdat_weak = PrelinkCandidate {
+            upstream_key: "f".repeat(64),
+            local_undef_syms: syms_comdat_weak.undef_syms,
+            local_defined_syms: syms_comdat_weak.defined_syms,
+            local_comdat_groups: syms_comdat_weak.comdat_groups,
+            upstream_files: Vec::new(),
+            flag_sym_hashes: Vec::new(),
+            unconditional_bc_names: vec!["aaa.bc".to_string()],
+            all_bc_names: vec!["aaa.bc".to_string()],
+            local_obj_digests: Vec::new(),
+            ephemeral_empty_dirs: Vec::new(),
+            split_dwarf_scope_dir: None,
+        };
+        assert!(
+            cache
+                .insert_from_completed_in_cas(
+                    &cand_non_comdat,
+                    vec![PrelinkCachedObject {
+                        bc_name: "aaa.bc".to_string(),
+                        obj_digest,
+                        obj_raw_size: obj_bytes.len() as u64,
+                        dwo: None,
+                    }],
+                    &dtlto_dir,
+                    &cas,
+                )
+                .unwrap()
+        );
+        assert!(cache.lookup_and_pin(&cand_non_comdat, &cas).is_ok());
+        assert_eq!(
+            cache.lookup_and_pin(&cand_comdat_weak, &cas).err(),
+            Some(PrelinkLookupMissReason::InterfaceChanged)
+        );
     }
 }

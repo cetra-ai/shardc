@@ -3412,7 +3412,7 @@ async fn handle_dtlto_ipc_connection(
                                                     tracing::info!(
                                                         job_id = %job_id,
                                                         dwo_count = dwo_specs.len(),
-                                                        "dtlto prelink v5 hit rejected: cached .dwo missing/evicted on coordinator; falling back to DTLTO"
+                                                        "dtlto prelink v7 hit rejected: cached .dwo missing/evicted on coordinator; falling back to DTLTO"
                                                     );
                                                     dwo_verified = false;
                                                 }
@@ -3420,14 +3420,14 @@ async fn handle_dtlto_ipc_connection(
                                                     tracing::warn!(
                                                         job_id = %job_id,
                                                         error = %err,
-                                                        "dtlto prelink v5 .dwo verification failed (non-fatal fail-open); falling back to DTLTO"
+                                                        "dtlto prelink v7 .dwo verification failed (non-fatal fail-open); falling back to DTLTO"
                                                     );
                                                     dwo_verified = false;
                                                 }
                                                 Err(_elapsed) => {
                                                     tracing::warn!(
                                                         job_id = %job_id,
-                                                        "dtlto prelink v5 .dwo verification timed out (non-fatal fail-open); falling back to DTLTO"
+                                                        "dtlto prelink v7 .dwo verification timed out (non-fatal fail-open); falling back to DTLTO"
                                                     );
                                                     dwo_verified = false;
                                                 }
@@ -8505,11 +8505,11 @@ impl Executor for LocalProcessExecutor {
                                 if let Some(reason) = fallback_reason {
                                     record_dtlto_fallback_reason(&mut dtlto_fallback_reason, &reason);
                                 }
-                                if stage_handled {
+                                if stage_handled && !dtlto_stage_handled {
                                     dtlto_stage_handled = true;
                                     stage_done_at = Some(std::time::Instant::now());
                                 }
-                                if distribute_handled {
+                                if distribute_handled && !dtlto_distribute_handled {
                                     dtlto_distribute_handled = true;
                                     dist_done_at = Some(std::time::Instant::now());
                                     if let Some(st) = dist_start_at {
@@ -22585,81 +22585,6 @@ with open(out_dir + "/output.o", "wb") as f:
         use std::os::unix::fs::PermissionsExt as _;
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as TokioBufReader};
 
-        fn make_valid_thinlto_bc(seed: u64) -> Vec<u8> {
-            struct BitWriter {
-                bytes: Vec<u8>,
-                cur: u8,
-                bit_pos: u32,
-                bit_len: usize,
-            }
-            impl BitWriter {
-                fn new() -> Self {
-                    Self {
-                        bytes: Vec::new(),
-                        cur: 0,
-                        bit_pos: 0,
-                        bit_len: 0,
-                    }
-                }
-                fn push_bits(&mut self, val: u64, width: u32) {
-                    for i in 0..width {
-                        let bit = ((val >> i) & 1) as u8;
-                        self.cur |= bit << self.bit_pos;
-                        self.bit_pos += 1;
-                        self.bit_len += 1;
-                        if self.bit_pos == 8 {
-                            self.bytes.push(self.cur);
-                            self.cur = 0;
-                            self.bit_pos = 0;
-                        }
-                    }
-                }
-                fn push_vbr(&mut self, mut val: u64, width: u32) {
-                    let data_bits = width - 1;
-                    let mask = (1u64 << data_bits) - 1;
-                    let cont = 1u64 << data_bits;
-                    loop {
-                        let chunk = val & mask;
-                        val >>= data_bits;
-                        if val == 0 {
-                            self.push_bits(chunk, width);
-                            break;
-                        } else {
-                            self.push_bits(chunk | cont, width);
-                        }
-                    }
-                }
-                fn align32(&mut self) {
-                    while !self.bit_len.is_multiple_of(32) {
-                        self.push_bits(0, 1);
-                    }
-                }
-            }
-            let mut inner = BitWriter::new();
-            for &cid in &[21u64, 20u64] {
-                inner.push_bits(1, 3);
-                inner.push_vbr(cid, 8);
-                inner.push_vbr(3, 4);
-                inner.align32();
-                inner.push_bits(1, 32);
-                inner.push_bits(seed, 32);
-            }
-            inner.push_bits(0, 3);
-            inner.align32();
-            let inner_words = (inner.bytes.len() / 4) as u64;
-
-            let mut outer = BitWriter::new();
-            outer.push_bits(1, 2);
-            outer.push_vbr(8, 8);
-            outer.push_vbr(3, 4);
-            outer.align32();
-            outer.push_bits(inner_words, 32);
-            let mut out = b"BC\xc0\xde".to_vec();
-            out.extend_from_slice(&outer.bytes);
-            out.extend_from_slice(&inner.bytes);
-            out
-        }
-
         fn build_ar(members: &[(&str, &[u8])]) -> Vec<u8> {
             let mut out = b"!<arch>\n".to_vec();
             for (name, data) in members {
@@ -22765,7 +22690,11 @@ with open(out_dir + "/output.o", "wb") as f:
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        let bc0 = make_valid_thinlto_bc(7);
+        let bc0 = crate::worker::thinlto_prelink_cache::make_synthetic_bc_with_irsymtab(
+            true,
+            &["dep_sym"],
+            &[],
+        );
         let bc0_digest = blake3::hash(&bc0).to_hex().to_string();
         let bc0_name = format!("{bc0_digest}.bc");
         let rlib1 = build_ar(&[("c0.rcgu.o/", &bc0)]);

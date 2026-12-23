@@ -873,7 +873,9 @@ fn synthesize_dtlto_summary(spans: &[CrateSpanProto]) -> Option<StoredDtltoTelem
             .saturating_add(sanitized.fleet_compute_ms)
             .min(MAX_BUILD_WALL_MS);
         if sanitized.slowest_task_ms > slowest_task_ms
-            || (slowest_bc_name.is_empty() && !sanitized.slowest_bc_name.is_empty())
+            || (sanitized.slowest_task_ms == slowest_task_ms
+                && slowest_bc_name.is_empty()
+                && !sanitized.slowest_bc_name.is_empty())
         {
             slowest_task_ms = sanitized.slowest_task_ms;
             slowest_bc_name = sanitized.slowest_bc_name;
