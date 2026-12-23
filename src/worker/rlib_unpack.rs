@@ -443,6 +443,7 @@ fn is_skipped_rlib_member(name: &str) -> bool {
         || name == "lib.rmeta-link"
         || name.ends_with(".rmeta")
         || name.ends_with(".rmeta-link")
+        || name.ends_with(".dwo")
         || name == "rust.metadata.bin"
         || name.starts_with("__.SYMDEF")
 }
@@ -9136,5 +9137,34 @@ cat "$in" > "$out"
         );
         link_publisher.published.lock().unwrap().clear();
         assert_eq!(cache2.inner.lock().unwrap().entries[&key_link].pin_count, 0);
+    }
+
+    #[test]
+    fn skipped_rlib_member_skips_dwo_in_scan_rlib_members_for_unpack() {
+        assert!(is_skipped_rlib_member("foo.rcgu.dwo"));
+        assert!(!is_skipped_rlib_member("foo.rcgu.o"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rlib_path = tmp.path().join("libwith_dwo-1234.rlib");
+        let bc = make_bitcode(b"cgu0-bitcode");
+        let elf_obj = make_minimal_elf64_le_rel(b"native-obj");
+        let elf_dwo = make_minimal_elf64_le_rel(b"split-dwarf-dwo");
+
+        let mut ar = b"!<arch>\n".to_vec();
+        push_ar_member(&mut ar, "lib.rmeta/", b"rmeta");
+        push_ar_member(&mut ar, "cgu0.rcgu.o/", &bc);
+        push_ar_member(&mut ar, "cgu0.rcgu.dwo/", &elf_dwo);
+        push_ar_member(&mut ar, "native.o/", &elf_obj);
+        fs::write(&rlib_path, &ar).unwrap();
+
+        let total_len = fs::metadata(&rlib_path).unwrap().len();
+        let mut file = File::open(&rlib_path).unwrap();
+        let (bitcode_count, members) =
+            scan_rlib_members_for_unpack(&mut file, total_len, false, None).unwrap();
+
+        assert_eq!(bitcode_count, 1);
+        assert_eq!(members.len(), 2);
+        assert!(matches!(members[0].0, RlibMemberKind::RawBitcode));
+        assert!(matches!(members[1].0, RlibMemberKind::NativeElf));
     }
 }
