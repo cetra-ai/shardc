@@ -12,9 +12,12 @@ use crate::worker::rlib_unpack::{
 };
 use crate::worker::safe_fs;
 
-const PRELINK_CACHE_SCHEMA_VERSION: &str = "thinlto_prelink_v6";
+pub const PRELINK_CACHE_SCHEMA_VERSION: &str = "thinlto_prelink_v7";
 const PRELINK_CACHE_DIR_NAME: &str = "thinlto_prelink";
+const PRELINK_UNIVERSE_MAGIC: &[u8; 20] = b"SHARDC_PRELINK_U_V1\0";
 const MAX_PRELINK_CACHE_ENTRIES: usize = 32;
+const MAX_CACHED_UPSTREAM_UNIVERSES: usize = 64;
+const MAX_CACHED_DIGEST_SYM_HASHES: usize = 4_096;
 const MAX_ELF_SECTION_TABLE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ELF_SYMTAB_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_LINKER_SCRIPT_BYTES: u64 = 64 * 1024;
@@ -38,102 +41,39 @@ const STB_LOCAL: u8 = 0;
 const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
 const STB_GNU_UNIQUE: u8 = 10;
-const STV_DEFAULT: u8 = 0;
-const STV_HIDDEN: u8 = 2;
 
-#[cfg_attr(not(test), allow(dead_code))]
 const LLVM_BITCODE_STRTAB_BLOCK_ID: u64 = 23;
-#[cfg_attr(not(test), allow(dead_code))]
 const LLVM_BITCODE_SYMTAB_BLOCK_ID: u64 = 25;
-#[cfg_attr(not(test), allow(dead_code))]
 const LLVM_SYMTAB_BLOB_CODE: u64 = 1;
-#[cfg_attr(not(test), allow(dead_code))]
 const LLVM_STRTAB_BLOB_CODE: u64 = 1;
-#[cfg_attr(not(test), allow(dead_code))]
 const LLVM_IRSYMTAB_HEADER_BYTES: usize = 76;
-#[cfg_attr(not(test), allow(dead_code))]
 const LLVM_IRSYMTAB_COMDAT_ENTRY_BYTES: usize = 12; // Name(u32, u32), SelectionKind(u32)
-#[cfg_attr(not(test), allow(dead_code))]
 const LLVM_IRSYMTAB_SYMBOL_ENTRY_BYTES: usize = 24; // Name(u32, u32), IRName(u32, u32), ComdatIdx(u32), Flags(u32)
-#[cfg_attr(not(test), allow(dead_code))]
 const MAX_BC_STRTAB_BYTES: usize = 256 * 1024 * 1024;
-#[cfg_attr(not(test), allow(dead_code))]
 const MAX_BC_SYMTAB_BYTES: usize = 128 * 1024 * 1024;
-#[cfg_attr(not(test), allow(dead_code))]
 const SHT_DYNSYM: u32 = 11;
 const SHT_GROUP: u32 = 17;
-#[cfg_attr(not(test), allow(dead_code))]
 const ET_DYN: u16 = 3;
-#[cfg_attr(not(test), allow(dead_code))]
 const SHF_COMPRESSED: u64 = 0x800;
 const STT_SECTION: u8 = 3;
 
-/// Returns `true` for LLVM crate-local ThinLTO promoted internal symbols
-/// (`<name>.llvm.<canonical-u64-module-hash>`, `STB_GLOBAL`, `STV_HIDDEN`).
-/// Upstream pre-ThinLTO `.rlib` bitcode modules never reference a downstream binary crate's
-/// crate-local ThinLTO module hash (and `insert_from_completed_in_cas` verifies no staged `.bc`
-/// contains `.llvm.<digit>`), so ignoring these private intra-crate definitions (and dropping
-/// intra-run `UND` references satisfied by them) prevents spurious `static_key` misses on
-/// 1-line edits to multi-CGU `lto=thin` binaries.
-fn parse_llvm_thinlto_promoted_local_hash(name: &str) -> Option<u64> {
-    let (prefix, hash_str) = name.rsplit_once(".llvm.")?;
-    if prefix.is_empty()
-        || hash_str.is_empty()
-        || (hash_str != "0" && hash_str.starts_with('0'))
-        || !hash_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    hash_str.parse::<u64>().ok()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrelinkLookupMissReason {
+    NoUpstreamEntry,
+    UniverseCorruptOrMissing,
+    InterfaceChanged,
+    CasObjectEvicted,
+    ValidationFailed,
 }
 
-fn is_llvm_thinlto_promoted_local_def(name: &str, binding: u8, visibility: u8) -> bool {
-    binding == STB_GLOBAL
-        && visibility == STV_HIDDEN
-        && parse_llvm_thinlto_promoted_local_hash(name).is_some()
-}
-
-fn bytes_contain_llvm_promoted_suffix(bytes: &[u8]) -> bool {
-    const NEEDLE: &[u8] = b".llvm.";
-    bytes.len() >= NEEDLE.len() + 1
-        && bytes
-            .windows(NEEDLE.len() + 1)
-            .any(|w| &w[..NEEDLE.len()] == NEEDLE && w[NEEDLE.len()].is_ascii_digit())
-}
-
-struct PromotedSuffixScanner {
-    tail: [u8; 6],
-    len: usize,
-    matched: bool,
-}
-
-impl PromotedSuffixScanner {
-    fn new() -> Self {
-        Self {
-            tail: [0u8; 6],
-            len: 0,
-            matched: false,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.len = 0;
-    }
-
-    fn push_byte(&mut self, b: u8) {
-        if self.matched {
-            return;
-        }
-        if self.len == 6 && self.tail == *b".llvm." && b.is_ascii_digit() {
-            self.matched = true;
-            return;
-        }
-        if self.len < 6 {
-            self.tail[self.len] = b;
-            self.len += 1;
-        } else {
-            self.tail.copy_within(1..6, 0);
-            self.tail[5] = b;
+impl PrelinkLookupMissReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoUpstreamEntry => "miss_no_upstream_entry",
+            Self::UniverseCorruptOrMissing => "miss_universe_corrupt",
+            Self::InterfaceChanged => "miss_interface_changed",
+            Self::CasObjectEvicted => "miss_cas_evicted",
+            Self::ValidationFailed => "miss_validation_failed",
         }
     }
 }
@@ -147,84 +87,6 @@ fn decode_bitcode_char6(v: u64) -> Option<u8> {
         63 => Some(b'_'),
         _ => None,
     }
-}
-
-fn collect_llvm_promoted_hashes_from_slice(
-    window: &[u8],
-    is_eof: bool,
-    out: &mut HashSet<u64>,
-) {
-    const NEEDLE: &[u8] = b".llvm.";
-    let mut pos = 0usize;
-    while pos + NEEDLE.len() < window.len() {
-        let Some(rel) = window[pos..]
-            .windows(NEEDLE.len())
-            .position(|w| w == NEEDLE)
-        else {
-            break;
-        };
-        let match_start = pos + rel;
-        let digits_start = match_start + NEEDLE.len();
-        let mut digits_end = digits_start;
-        while digits_end < window.len() && window[digits_end].is_ascii_digit() {
-            digits_end += 1;
-        }
-        // If digits run right up to the end of a non-EOF chunk and fit within the 32-byte overlap
-        // window, defer to the next chunk so we never parse a truncated prefix of a longer number.
-        if digits_end == window.len() && !is_eof && (digits_end - digits_start) <= 20 {
-            break;
-        }
-        let digits = &window[digits_start..digits_end];
-        if !digits.is_empty()
-            && digits.len() <= 20
-            && (digits == b"0" || digits[0] != b'0')
-            && let Ok(s) = std::str::from_utf8(digits)
-            && let Ok(val) = s.parse::<u64>()
-        {
-            out.insert(val);
-        }
-        pos = match_start + 1;
-    }
-}
-
-fn scan_opened_file_llvm_promoted_hashes(file: &mut File) -> Option<Vec<u64>> {
-    const BUF_SIZE: usize = 64 * 1024;
-    const OVERLAP: usize = 32;
-    file.seek(SeekFrom::Start(0)).ok()?;
-    let mut hashes: HashSet<u64> = HashSet::new();
-    let mut scratch = vec![0u8; OVERLAP + BUF_SIZE];
-    let mut prev_tail = [0u8; OVERLAP];
-    let mut prev_len = 0usize;
-    loop {
-        scratch[..prev_len].copy_from_slice(&prev_tail[..prev_len]);
-        let mut filled = 0usize;
-        let mut hit_eof = false;
-        while filled < BUF_SIZE {
-            match file.read(&mut scratch[prev_len + filled..prev_len + BUF_SIZE]) {
-                Ok(0) => {
-                    hit_eof = true;
-                    break;
-                }
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return None,
-            }
-        }
-        let window_len = prev_len + filled;
-        if window_len > 0 {
-            let window = &scratch[..window_len];
-            collect_llvm_promoted_hashes_from_slice(window, hit_eof, &mut hashes);
-            let keep = window_len.min(OVERLAP);
-            prev_tail[..keep].copy_from_slice(&window[window_len - keep..]);
-            prev_len = keep;
-        }
-        if hit_eof {
-            break;
-        }
-    }
-    let mut out: Vec<u64> = hashes.into_iter().collect();
-    out.sort_unstable();
-    Some(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,7 +110,6 @@ fn sym_bytes_hash128(bytes: &[u8]) -> [u8; 16] {
     out
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn push_sym_bytes_and_base_hash(out: &mut Vec<[u8; 16]>, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
@@ -261,7 +122,6 @@ fn push_sym_bytes_and_base_hash(out: &mut Vec<[u8; 16]>, bytes: &[u8]) {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn push_sym_and_base_hash(out: &mut Vec<[u8; 16]>, name: &str) {
     push_sym_bytes_and_base_hash(out, name.as_bytes());
 }
@@ -649,7 +509,6 @@ fn extract_elf64_rel_symbols_from_file(
     }))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn extract_upstream_elf_sym_hashes(
     file: &mut File,
     base_off: u64,
@@ -787,7 +646,6 @@ fn extract_upstream_elf_sym_hashes(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn extract_upstream_file_sym_hashes(
     path: &Path,
 ) -> anyhow::Result<Option<Vec<[u8; 16]>>> {
@@ -894,16 +752,26 @@ pub(crate) fn extract_upstream_file_sym_hashes(
 
 #[derive(Debug, Clone)]
 pub struct PrelinkCandidate {
-    /// Sound key hashing toolchain, tenant_id, linker flags, all upstream `.bc`/`.rlib`/`.a`/`.so`/
-    /// resolved `-l` digests, AND both `local_undef_syms` and `local_defined_syms` of every
-    /// writable local `.o` (excluding single-run crate-local ThinLTO `.llvm.<u64>` hidden
-    /// globals not referenced by linker flags or upstream `.bc` modules).
-    pub static_key: String,
+    /// Sound upstream key hashing schema v7, tenant_id, llvm_major, target, lld_id, split_dwarf,
+    /// linker flags, all upstream `.bc`/`.rlib`/`.a`/`.so`/resolved `-l` digests, and the
+    /// `"local_run_slot"` positional marker (without raw `local_undef`/`local_def` symbols).
+    pub upstream_key: String,
+    /// Sorted, deduplicated `(name, binding, visibility)` for writable local `.o` undefined symbols.
+    pub local_undef_syms: Vec<(String, u8, u8)>,
+    /// Sorted, deduplicated `(name, binding, visibility, is_common)` for writable local `.o`
+    /// defined symbols (including `SHT_GROUP` signature symbols).
+    pub local_defined_syms: Vec<(String, u8, u8, bool)>,
+    /// Deduplicated `(canon_path, content_digest)` of all upstream non-`.bc` files (`dtlto/native/*.o`,
+    /// positional RO files, `-l` libraries, GNU ld script targets).
+    pub upstream_files: Vec<(PathBuf, String)>,
+    /// Sorted, deduplicated 128-bit symbol hashes named by linker flags (`-u`, `-e`, `--init`,
+    /// `--fini`, `--defsym`, `--wrap`, `--export-dynamic-symbol`, `--require-defined`).
+    pub flag_sym_hashes: Vec<[u8; 16]>,
     /// Staged `.bc` basenames appearing outside `--start-lib ... --end-lib` (must all be compiled
     /// via DTLTO `Distribute` for the link to be eligible for prelink caching).
     pub unconditional_bc_names: Vec<String>,
     /// All staged `.bc` basenames referenced by the link (used to verify ThinLTO summary presence
-    /// on populate so RegularLTO `.bc` modules compiled in-process by `rust-lld` are never dropped).
+    /// and extract upstream symbol universe `U` on populate).
     pub all_bc_names: Vec<String>,
     /// `(root_dir, rel_path, blake3_digest)` snapshots of every writable local `.o` read during
     /// `analyze_prelink_candidate`; re-verified at `Distribute` completion (before replying to
@@ -974,7 +842,8 @@ pub struct PrelinkCachedObject {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct PersistedPrelinkEntry {
     schema: String,
-    static_key: String,
+    upstream_key: String,
+    interface_digest: String,
     /// Compiled ThinLTO backend object entries (with optional paired `.dwo` metadata).
     entries: Vec<PrelinkCachedObject>,
 }
@@ -1053,16 +922,52 @@ fn validate_prelink_entries(
     true
 }
 
+fn sym_in_universe(name: &str, universe: &[[u8; 16]]) -> bool {
+    universe.binary_search(&sym_name_hash128(name)).is_ok()
+        || name
+            .split_once('@')
+            .filter(|(b, _)| !b.is_empty())
+            .is_some_and(|(b, _)| universe.binary_search(&sym_name_hash128(b)).is_ok())
+}
+
+fn compute_interface_digest(
+    undef_syms: &[(String, u8, u8)],
+    def_syms: &[(String, u8, u8, bool)],
+    universe: &[[u8; 16]],
+) -> String {
+    let mut h = blake3::Hasher::new();
+    feed_str(&mut h, "iface_schema", PRELINK_CACHE_SCHEMA_VERSION);
+    for (name, binding, vis) in undef_syms {
+        if sym_in_universe(name, universe)
+            || name.starts_with("__start_")
+            || name.starts_with("__stop_")
+        {
+            feed_str(&mut h, "iface_undef", name);
+            h.update(&[*binding, *vis]);
+        }
+    }
+    for (name, binding, vis, is_common) in def_syms {
+        if sym_in_universe(name, universe) {
+            feed_str(&mut h, "iface_def", name);
+            h.update(&[*binding, *vis, u8::from(*is_common)]);
+        }
+    }
+    feed_str(&mut h, "iface_end", "1");
+    h.finalize().to_hex().to_string()
+}
+
 #[derive(Debug, Default)]
 struct PrelinkCacheInner {
-    entries: HashMap<String, Arc<PersistedPrelinkEntry>>,
-    lru: VecDeque<String>,
+    entries: HashMap<(String, String), Arc<PersistedPrelinkEntry>>,
+    lru: VecDeque<(String, String)>,
+    universes: HashMap<String, Arc<Vec<[u8; 16]>>>,
+    universe_lru: VecDeque<String>,
     /// Stat-keyed digest cache for persistent immutable read-only files not in `input_rlib_digests`
     /// (e.g., rustc sysroot `.rlib`s, host system libs). Keyed by `(path, dev, ino, ctime, ctime_nsec, mtime, mtime_nsec, len)`.
     immutable_file_digests: HashMap<(PathBuf, u64, u64, i64, i64, i64, i64, u64), String>,
-    /// Content-digest-keyed cache of all canonical `<u64>` hashes appearing after `.llvm.` in
-    /// immutable read-only native inputs (`.o`, `.a`, `.rlib`, `.so`, `staged_native/*.o`).
-    digest_llvm_hashes: HashMap<String, Arc<Vec<u64>>>,
+    /// Content-digest-keyed cache of extracted upstream symbol hashes for immutable non-`.bc`
+    /// inputs (`.o`, `.a`, `.rlib`, `.so`, `dtlto/native/*.o`).
+    digest_sym_hashes: HashMap<String, Arc<Vec<[u8; 16]>>>,
 }
 
 #[derive(Debug)]
@@ -1076,34 +981,78 @@ impl ThinLtoPrelinkCache {
         let dir = cas_dir.join(PRELINK_CACHE_DIR_NAME);
         fs::create_dir_all(&dir)?;
 
-        // Seed LRU from existing `.json.zst` files sorted oldest -> newest and prune excess/stale
-        // files across worker restarts.
-        let mut disk_entries: Vec<((i64, i64), String, PathBuf)> = Vec::new();
+        // Seed entry & universe LRUs from existing v7 files sorted oldest -> newest, delete
+        // legacy single-key v4/v5/v6 `*.json.zst` files, and prune orphan/excess files.
+        let mut disk_entries: Vec<((i64, i64), (String, String), PathBuf)> = Vec::new();
+        let mut disk_universes: Vec<((i64, i64), String, PathBuf)> = Vec::new();
         if let Ok(rd) = fs::read_dir(&dir) {
             for ent in rd.flatten() {
                 let path = ent.path();
                 let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                let Some(stem) = fname.strip_suffix(".json.zst") else {
+                let Ok(meta) = fs::symlink_metadata(&path) else {
                     continue;
                 };
-                if let Ok(meta) = fs::symlink_metadata(&path)
-                    && meta.file_type().is_file()
-                {
-                    disk_entries.push(((meta.mtime(), meta.mtime_nsec()), stem.to_string(), path));
+                if !meta.file_type().is_file() {
+                    continue;
+                }
+                if let Some(stem) = fname.strip_suffix(".json.zst") {
+                    if let Some((up_key, iface_digest)) = stem.split_once('.')
+                        && crate::dtlto_validate::is_valid_blake3_hex(up_key)
+                        && crate::dtlto_validate::is_valid_blake3_hex(iface_digest)
+                    {
+                        disk_entries.push((
+                            (meta.mtime(), meta.mtime_nsec()),
+                            (up_key.to_string(), iface_digest.to_string()),
+                            path,
+                        ));
+                    } else {
+                        let _ = fs::remove_file(&path);
+                    }
+                } else if let Some(up_key) = fname.strip_suffix(".universe.zst") {
+                    if crate::dtlto_validate::is_valid_blake3_hex(up_key) {
+                        disk_universes.push((
+                            (meta.mtime(), meta.mtime_nsec()),
+                            up_key.to_string(),
+                            path,
+                        ));
+                    } else {
+                        let _ = fs::remove_file(&path);
+                    }
                 }
             }
         }
         disk_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        disk_universes.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut inner = PrelinkCacheInner::default();
-        let excess = disk_entries.len().saturating_sub(MAX_PRELINK_CACHE_ENTRIES);
-        for (_, _, stale_path) in disk_entries.iter().take(excess) {
+        let excess_entries = disk_entries.len().saturating_sub(MAX_PRELINK_CACHE_ENTRIES);
+        for (_, _, stale_path) in disk_entries.iter().take(excess_entries) {
             let _ = fs::remove_file(stale_path);
         }
-        for (_, stem, _) in disk_entries.into_iter().skip(excess) {
-            inner.lru.push_back(stem);
+        let mut live_upstream_keys: HashSet<String> = HashSet::new();
+        for (_, key, _) in disk_entries.into_iter().skip(excess_entries) {
+            live_upstream_keys.insert(key.0.clone());
+            inner.lru.push_back(key);
+        }
+
+        let mut kept_universes: Vec<((i64, i64), String, PathBuf)> = Vec::new();
+        for item in disk_universes {
+            if live_upstream_keys.contains(&item.1) {
+                kept_universes.push(item);
+            } else {
+                let _ = fs::remove_file(&item.2);
+            }
+        }
+        let excess_universes = kept_universes
+            .len()
+            .saturating_sub(MAX_CACHED_UPSTREAM_UNIVERSES);
+        for (_, _, stale_path) in kept_universes.iter().take(excess_universes) {
+            let _ = fs::remove_file(stale_path);
+        }
+        for (_, up_key, _) in kept_universes.into_iter().skip(excess_universes) {
+            inner.universe_lru.push_back(up_key);
         }
 
         Ok(Arc::new(Self {
@@ -1158,98 +1107,171 @@ impl ThinLtoPrelinkCache {
         Some(digest)
     }
 
-    fn collect_llvm_hashes_for_opened_file(
-        &self,
-        digest: &str,
-        file: &mut File,
-        ro_hashes: &mut HashSet<u64>,
-    ) -> Option<()> {
-        if let Some(cached) = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .digest_llvm_hashes
-            .get(digest)
-            .cloned()
-        {
-            ro_hashes.extend(cached.iter().copied());
-            return Some(());
-        }
-        let scanned = scan_opened_file_llvm_promoted_hashes(file)?;
-        ro_hashes.extend(scanned.iter().copied());
-        let arc = Arc::new(scanned);
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.digest_llvm_hashes.len() >= 8192 {
-            guard.digest_llvm_hashes.clear();
-        }
-        guard.digest_llvm_hashes.insert(digest.to_string(), arc);
-        Some(())
+    fn universe_disk_path(&self, upstream_key: &str) -> PathBuf {
+        self.dir.join(format!("{upstream_key}.universe.zst"))
     }
 
-    fn entry_disk_path(&self, static_key: &str) -> PathBuf {
-        self.dir.join(format!("{static_key}.json.zst"))
+    fn entry_disk_path(&self, upstream_key: &str, interface_digest: &str) -> PathBuf {
+        self.dir
+            .join(format!("{upstream_key}.{interface_digest}.json.zst"))
     }
 
-    fn load_entry(&self, static_key: &str) -> Option<Arc<PersistedPrelinkEntry>> {
+    fn load_universe(&self, upstream_key: &str) -> Result<Arc<Vec<[u8; 16]>>, PrelinkLookupMissReason> {
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.entries.get(static_key).cloned() {
-                if let Some(pos) = guard.lru.iter().position(|k| k == static_key) {
-                    guard.lru.remove(pos);
+            if let Some(u) = guard.universes.get(upstream_key).cloned() {
+                if let Some(pos) = guard.universe_lru.iter().position(|k| k == upstream_key) {
+                    guard.universe_lru.remove(pos);
                 }
-                guard.lru.push_back(static_key.to_string());
-                return Some(entry);
+                guard.universe_lru.push_back(upstream_key.to_string());
+                return Ok(u);
             }
         }
 
-        let path = self.entry_disk_path(static_key);
-        let compressed = fs::read(&path).ok()?;
-        let raw = zstd::stream::decode_all(compressed.as_slice()).ok()?;
+        let path = self.universe_disk_path(upstream_key);
+        let compressed = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(PrelinkLookupMissReason::NoUpstreamEntry);
+            }
+            Err(_) => {
+                return Err(PrelinkLookupMissReason::UniverseCorruptOrMissing);
+            }
+        };
+        let Ok(raw) = zstd::stream::decode_all(compressed.as_slice()) else {
+            let _ = fs::remove_file(&path);
+            return Err(PrelinkLookupMissReason::UniverseCorruptOrMissing);
+        };
+        if raw.len() < PRELINK_UNIVERSE_MAGIC.len()
+            || &raw[..PRELINK_UNIVERSE_MAGIC.len()] != PRELINK_UNIVERSE_MAGIC
+        {
+            let _ = fs::remove_file(&path);
+            return Err(PrelinkLookupMissReason::UniverseCorruptOrMissing);
+        }
+        let payload = &raw[PRELINK_UNIVERSE_MAGIC.len()..];
+        if !payload.len().is_multiple_of(16) {
+            let _ = fs::remove_file(&path);
+            return Err(PrelinkLookupMissReason::UniverseCorruptOrMissing);
+        }
+        let mut hashes = Vec::with_capacity(payload.len() / 16);
+        for chunk in payload.chunks_exact(16) {
+            let arr: [u8; 16] = chunk.try_into().expect("16-byte chunk");
+            if let Some(prev) = hashes.last()
+                && *prev >= arr
+            {
+                let _ = fs::remove_file(&path);
+                return Err(PrelinkLookupMissReason::UniverseCorruptOrMissing);
+            }
+            hashes.push(arr);
+        }
+
+        let arc = Arc::new(hashes);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .universes
+            .insert(upstream_key.to_string(), Arc::clone(&arc));
+        if let Some(pos) = guard.universe_lru.iter().position(|k| k == upstream_key) {
+            guard.universe_lru.remove(pos);
+        }
+        guard.universe_lru.push_back(upstream_key.to_string());
+        while guard.universe_lru.len() > MAX_CACHED_UPSTREAM_UNIVERSES {
+            if let Some(evicted) = guard.universe_lru.pop_front() {
+                guard.universes.remove(&evicted);
+                let _ = fs::remove_file(self.universe_disk_path(&evicted));
+            }
+        }
+        Ok(arc)
+    }
+
+    fn load_entry(
+        &self,
+        upstream_key: &str,
+        interface_digest: &str,
+    ) -> Result<Arc<PersistedPrelinkEntry>, PrelinkLookupMissReason> {
+        let cache_key = (upstream_key.to_string(), interface_digest.to_string());
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.entries.get(&cache_key).cloned() {
+                if let Some(pos) = guard.lru.iter().position(|k| k == &cache_key) {
+                    guard.lru.remove(pos);
+                }
+                guard.lru.push_back(cache_key);
+                return Ok(entry);
+            }
+        }
+
+        let path = self.entry_disk_path(upstream_key, interface_digest);
+        let compressed = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(PrelinkLookupMissReason::InterfaceChanged);
+            }
+            Err(_) => {
+                return Err(PrelinkLookupMissReason::ValidationFailed);
+            }
+        };
+        let Ok(raw) = zstd::stream::decode_all(compressed.as_slice()) else {
+            let _ = fs::remove_file(&path);
+            return Err(PrelinkLookupMissReason::ValidationFailed);
+        };
         let parsed: PersistedPrelinkEntry = match serde_json::from_slice(&raw) {
             Ok(p) => p,
             Err(_) => {
                 let _ = fs::remove_file(&path);
-                return None;
+                return Err(PrelinkLookupMissReason::ValidationFailed);
             }
         };
-        if parsed.schema != PRELINK_CACHE_SCHEMA_VERSION || parsed.static_key != static_key {
+        if parsed.schema != PRELINK_CACHE_SCHEMA_VERSION
+            || parsed.upstream_key != upstream_key
+            || parsed.interface_digest != interface_digest
+        {
             let _ = fs::remove_file(&path);
-            return None;
+            return Err(PrelinkLookupMissReason::ValidationFailed);
         }
         let arc = Arc::new(parsed);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.entries.insert(static_key.to_string(), Arc::clone(&arc));
-        if let Some(pos) = guard.lru.iter().position(|k| k == static_key) {
+        guard.entries.insert(cache_key.clone(), Arc::clone(&arc));
+        if let Some(pos) = guard.lru.iter().position(|k| k == &cache_key) {
             guard.lru.remove(pos);
         }
-        guard.lru.push_back(static_key.to_string());
+        guard.lru.push_back(cache_key);
         while guard.lru.len() > MAX_PRELINK_CACHE_ENTRIES {
             if let Some(evicted) = guard.lru.pop_front() {
                 guard.entries.remove(&evicted);
-                let _ = fs::remove_file(self.entry_disk_path(&evicted));
+                let _ = fs::remove_file(self.entry_disk_path(&evicted.0, &evicted.1));
             }
         }
-        Some(arc)
+        Ok(arc)
     }
 
-    /// Checks whether `candidate` soundly hits the pre-link cache (exact `static_key` match,
-    /// including exact `O_local` defined + undefined symbol sets) and pins every cached ThinLTO
-    /// native `.o` in `cas`. Returns `None` on miss or if any `.o` has been evicted from `cas`.
-    /// Never probes local worker `cas` for `.dwo` blobs.
+    /// Checks whether `candidate` soundly hits the two-level pre-link cache (`upstream_key`
+    /// universe + exact `(local_undef ∩ U, local_def ∩ U)` interface match) and pins every cached
+    /// ThinLTO native `.o` in `cas`. Never probes local worker `cas` for `.dwo` blobs.
     pub fn lookup_and_pin(
         &self,
         candidate: &PrelinkCandidate,
         cas: &Arc<CasStore>,
-    ) -> Option<PrelinkHit> {
-        let entry = self.load_entry(&candidate.static_key)?;
-        if !validate_prelink_entries(&entry.entries, candidate.split_dwarf_scope_dir.as_deref()) {
+    ) -> Result<PrelinkHit, PrelinkLookupMissReason> {
+        let universe = self.load_universe(&candidate.upstream_key)?;
+        let interface_digest = compute_interface_digest(
+            &candidate.local_undef_syms,
+            &candidate.local_defined_syms,
+            &universe,
+        );
+        let entry = self.load_entry(&candidate.upstream_key, &interface_digest)?;
+        if entry.schema != PRELINK_CACHE_SCHEMA_VERSION
+            || entry.upstream_key != candidate.upstream_key
+            || entry.interface_digest != interface_digest
+            || !validate_prelink_entries(&entry.entries, candidate.split_dwarf_scope_dir.as_deref())
+        {
+            let cache_key = (candidate.upstream_key.clone(), interface_digest.clone());
             {
                 let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                guard.entries.remove(&candidate.static_key);
-                guard.lru.retain(|k| k != &candidate.static_key);
+                guard.entries.remove(&cache_key);
+                guard.lru.retain(|k| k != &cache_key);
             }
-            let _ = fs::remove_file(self.entry_disk_path(&candidate.static_key));
-            return None;
+            let _ = fs::remove_file(self.entry_disk_path(&candidate.upstream_key, &interface_digest));
+            return Err(PrelinkLookupMissReason::ValidationFailed);
         }
 
         let mut cas_pins = Vec::with_capacity(entry.entries.len());
@@ -1261,11 +1283,11 @@ impl ThinLtoPrelinkCache {
             let key = CasBlobKey::new(&obj.obj_digest, false);
             match cas.pin(&key, PRELINK_CAS_PIN_GRACE) {
                 Ok(pin) => cas_pins.push(pin),
-                Err(_) => return None,
+                Err(_) => return Err(PrelinkLookupMissReason::CasObjectEvicted),
             }
         }
 
-        Some(PrelinkHit {
+        Ok(PrelinkHit {
             entries: entry.entries.clone(),
             cas_pins,
         })
@@ -1273,8 +1295,8 @@ impl ThinLtoPrelinkCache {
 
     /// Persists a verified DTLTO pre-link result (after `Distribute` + `rust-lld` succeeded).
     /// Fails closed (returns `Ok(false)`) if `entries` fails validation, any unconditional `.bc`
-    /// was absent from `entries`, or if any staged `.bc` lacks a ThinLTO summary block (RegularLTO
-    /// `.bc` compiled in-process by `rust-lld` would otherwise be dropped on a cache hit).
+    /// was absent from `entries`, any staged `.bc` lacks a ThinLTO summary block or valid
+    /// `SYMTAB_BLOCK` (25), or any upstream non-`.bc` input cannot be parsed for `U`.
     pub fn insert_from_completed_in_cas(
         &self,
         candidate: &PrelinkCandidate,
@@ -1313,12 +1335,10 @@ impl ThinLtoPrelinkCache {
             }
         }
 
-        // Verify EVERY staged `.bc` (both compiled via Distribute and skipped lazy members)
-        // contains only ThinLTO summary modules and NO FullLTO/RegularLTO modules. This catches
-        // split-LTO-unit/hybrid `.bc` files that emit both a ThinLTO module (compiled via
-        // Distribute) and a RegularLTO module (compiled in-process by rust-lld).
-        // `bc_file_has_thinlto_summary` seeks over large subblocks with a 64 KiB buffer, so
-        // checking all staged `.bc` files takes ~milliseconds and < 1 MiB RSS.
+        let mut universe_hashes: Vec<[u8; 16]> = Vec::new();
+
+        // Parallel 8-thread pass over staged `.bc` files verifying ThinLTO summary presence
+        // (and NO FullLTO/RegularLTO) while extracting `SYMTAB_BLOCK` (25) symbol hashes.
         let all_bc_paths: Vec<PathBuf> = candidate
             .all_bc_names
             .iter()
@@ -1332,22 +1352,101 @@ impl ThinLtoPrelinkCache {
                 .min(all_bc_paths.len())
                 .max(1);
             let chunk_size = all_bc_paths.len().div_ceil(num_threads);
-            let all_thinlto = std::thread::scope(|scope| {
+            let bc_results: Vec<Option<Vec<[u8; 16]>>> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(num_threads);
                 for chunk in all_bc_paths.chunks(chunk_size) {
-                    handles.push(scope.spawn(move || {
-                        chunk.iter().all(|p| bc_file_has_thinlto_summary(p))
+                    handles.push(scope.spawn(move || -> Option<Vec<[u8; 16]>> {
+                        let mut local_hashes = Vec::new();
+                        for p in chunk {
+                            let res = scan_bc_file_summary_and_irsymtab(p);
+                            if !res.has_thinlto_summary {
+                                return None;
+                            }
+                            let syms = res.sym_hashes?;
+                            local_hashes.extend(syms);
+                        }
+                        Some(local_hashes)
                     }));
                 }
                 handles
                     .into_iter()
-                    .all(|h| h.join().unwrap_or(false))
+                    .map(|h| h.join().ok().flatten())
+                    .collect()
             });
-            if !all_thinlto {
-                tracing::debug!(
-                    "skipping prelink cache insert: staged .bc lacks ThinLTO summary or contains RegularLTO module"
-                );
-                return Ok(false);
+            for part in bc_results {
+                let Some(syms) = part else {
+                    tracing::debug!(
+                        "skipping prelink cache insert: staged .bc lacks ThinLTO summary, contains RegularLTO module, or lacks valid SYMTAB_BLOCK"
+                    );
+                    return Ok(false);
+                };
+                universe_hashes.extend(syms);
+            }
+        }
+
+        // Parallel 8-thread pass over deduplicated `candidate.upstream_files` (hitting
+        // `digest_sym_hashes` RAM cache first, failing closed on any unrecognized/malformed file).
+        if !candidate.upstream_files.is_empty() {
+            let mut misses: Vec<(PathBuf, String)> = Vec::new();
+            {
+                let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                for (path, digest) in &candidate.upstream_files {
+                    if let Some(cached) = guard.digest_sym_hashes.get(digest) {
+                        universe_hashes.extend_from_slice(cached);
+                    } else {
+                        misses.push((path.clone(), digest.clone()));
+                    }
+                }
+            }
+            if !misses.is_empty() {
+                let num_threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(PRELINK_PARALLEL_THREADS)
+                    .min(misses.len())
+                    .max(1);
+                let chunk_size = misses.len().div_ceil(num_threads);
+                let miss_results: Vec<Option<Vec<(String, Vec<[u8; 16]>)>>> =
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(num_threads);
+                        for chunk in misses.chunks(chunk_size) {
+                            handles.push(scope.spawn(
+                                move || -> Option<Vec<(String, Vec<[u8; 16]>)>> {
+                                    let mut out = Vec::with_capacity(chunk.len());
+                                    for (path, digest) in chunk {
+                                        let syms = extract_upstream_file_sym_hashes(path).ok()??;
+                                        out.push((digest.clone(), syms));
+                                    }
+                                    Some(out)
+                                },
+                            ));
+                        }
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().ok().flatten())
+                            .collect()
+                    });
+                let mut newly_extracted: Vec<(String, Arc<Vec<[u8; 16]>>)> =
+                    Vec::with_capacity(misses.len());
+                for part in miss_results {
+                    let Some(items) = part else {
+                        tracing::debug!(
+                            "skipping prelink cache insert: upstream file symbol universe extraction failed closed"
+                        );
+                        return Ok(false);
+                    };
+                    for (digest, syms) in items {
+                        universe_hashes.extend_from_slice(&syms);
+                        newly_extracted.push((digest, Arc::new(syms)));
+                    }
+                }
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                for (digest, arc) in newly_extracted {
+                    if guard.digest_sym_hashes.len() >= MAX_CACHED_DIGEST_SYM_HASHES {
+                        guard.digest_sym_hashes.clear();
+                    }
+                    guard.digest_sym_hashes.insert(digest, arc);
+                }
             }
         }
 
@@ -1360,797 +1459,90 @@ impl ThinLtoPrelinkCache {
             }
         }
 
+        universe_hashes.extend_from_slice(&candidate.flag_sym_hashes);
+        universe_hashes.sort_unstable();
+        universe_hashes.dedup();
+
+        let interface_digest = compute_interface_digest(
+            &candidate.local_undef_syms,
+            &candidate.local_defined_syms,
+            &universe_hashes,
+        );
+
+        let mut universe_raw =
+            Vec::with_capacity(PRELINK_UNIVERSE_MAGIC.len() + universe_hashes.len() * 16);
+        universe_raw.extend_from_slice(PRELINK_UNIVERSE_MAGIC);
+        for h in &universe_hashes {
+            universe_raw.extend_from_slice(h);
+        }
+        let universe_compressed = zstd::bulk::compress(&universe_raw, 1)?;
+        let universe_path = self.universe_disk_path(&candidate.upstream_key);
+        let mut tmp_u = tempfile::NamedTempFile::new_in(&self.dir)?;
+        tmp_u.write_all(&universe_compressed)?;
+        tmp_u.flush()?;
+        tmp_u.persist(&universe_path).map_err(|e| e.error)?;
+
         let entry = Arc::new(PersistedPrelinkEntry {
             schema: PRELINK_CACHE_SCHEMA_VERSION.to_string(),
-            static_key: candidate.static_key.clone(),
+            upstream_key: candidate.upstream_key.clone(),
+            interface_digest: interface_digest.clone(),
             entries,
         });
-
         let json_bytes = serde_json::to_vec(entry.as_ref())?;
         let compressed = zstd::bulk::compress(&json_bytes, 1)?;
-        let final_path = self.entry_disk_path(&candidate.static_key);
+        let final_path = self.entry_disk_path(&candidate.upstream_key, &interface_digest);
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
         tmp.write_all(&compressed)?;
         tmp.flush()?;
         tmp.persist(&final_path).map_err(|e| e.error)?;
 
+        let universe_arc = Arc::new(universe_hashes);
+        let cache_key = (candidate.upstream_key.clone(), interface_digest);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
-            .entries
-            .insert(candidate.static_key.clone(), Arc::clone(&entry));
-        if let Some(pos) = guard.lru.iter().position(|k| k == &candidate.static_key) {
+            .universes
+            .insert(candidate.upstream_key.clone(), universe_arc);
+        if let Some(pos) = guard
+            .universe_lru
+            .iter()
+            .position(|k| k == &candidate.upstream_key)
+        {
+            guard.universe_lru.remove(pos);
+        }
+        guard.universe_lru.push_back(candidate.upstream_key.clone());
+        while guard.universe_lru.len() > MAX_CACHED_UPSTREAM_UNIVERSES {
+            if let Some(evicted) = guard.universe_lru.pop_front() {
+                guard.universes.remove(&evicted);
+                let _ = fs::remove_file(self.universe_disk_path(&evicted));
+            }
+        }
+
+        guard.entries.insert(cache_key.clone(), Arc::clone(&entry));
+        if let Some(pos) = guard.lru.iter().position(|k| k == &cache_key) {
             guard.lru.remove(pos);
         }
-        guard.lru.push_back(candidate.static_key.clone());
+        guard.lru.push_back(cache_key);
         while guard.lru.len() > MAX_PRELINK_CACHE_ENTRIES {
             if let Some(evicted) = guard.lru.pop_front() {
                 guard.entries.remove(&evicted);
-                let _ = fs::remove_file(self.entry_disk_path(&evicted));
+                let _ = fs::remove_file(self.entry_disk_path(&evicted.0, &evicted.1));
             }
         }
         Ok(true)
     }
 }
 
-/// Minimal streaming/seeking LLVM bitstream reader verifying that every `MODULE_BLOCK` (ID 8)
-/// in a `.bc` stream contains a ThinLTO `GLOBALVAL_SUMMARY_BLOCK` (block ID 20) and does NOT
-/// contain a `FULL_LTO_GLOBALVAL_SUMMARY_BLOCK` (block ID 24). Fails closed (`false`) on any
-/// parse error, truncation, or unknown encoding.
 #[cfg(test)]
 pub(crate) fn bc_bytes_have_thinlto_summary(raw: &[u8]) -> bool {
-    let len = raw.len() as u64;
-    bc_reader_has_thinlto_summary(std::io::Cursor::new(raw), len)
+    scan_bc_summary_and_irsymtab(std::io::Cursor::new(raw), 0, raw.len() as u64).has_thinlto_summary
 }
 
-fn bc_file_has_thinlto_summary(path: &Path) -> bool {
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
-    let Ok(meta) = file.metadata() else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    bc_reader_has_thinlto_summary(file, meta.len())
-}
-
-fn bc_reader_has_thinlto_summary<R: Read + Seek>(mut src: R, total_len: u64) -> bool {
-    const BITCODE_WRAPPER_MAGIC: [u8; 4] = [0xde, 0xc0, 0x17, 0x0b];
-    const LLVM_BC_MAGIC: [u8; 4] = *b"BC\xc0\xde";
-    const MODULE_BLOCK_ID: u64 = 8;
-    const VALUE_SYMTAB_BLOCK_ID: u64 = 14;
-    const GLOBALVAL_SUMMARY_BLOCK_ID: u64 = 20;
-    const STRTAB_BLOCK_ID: u64 = 23;
-    const FULLLTO_GLOBALVAL_SUMMARY_BLOCK_ID: u64 = 24;
-    const MODULE_CODE_ASM: u64 = 4;
-    const BUF_SIZE: usize = 64 * 1024;
-
-    if total_len < 4 {
-        return false;
-    }
-    let mut head = [0u8; 20];
-    let head_read = (total_len.min(20)) as usize;
-    if src.read_exact(&mut head[..head_read]).is_err() {
-        return false;
-    }
-
-    let (stream_off, stream_len) =
-        if head_read >= 20 && head[0..4] == BITCODE_WRAPPER_MAGIC {
-            let off = u64::from(read_u32_le(&head, 8));
-            let sz = u64::from(read_u32_le(&head, 12));
-            let Some(end) = off.checked_add(sz) else {
-                return false;
-            };
-            if end > total_len {
-                return false;
-            }
-            (off, sz)
-        } else {
-            (0u64, total_len)
-        };
-
-    if stream_len < 4 {
-        return false;
-    }
-    if src.seek(SeekFrom::Start(stream_off)).is_err() {
-        return false;
-    }
-    let mut magic = [0u8; 4];
-    if src.read_exact(&mut magic).is_err() || magic != LLVM_BC_MAGIC {
-        return false;
-    }
-
-    struct BitReader<S: Read + Seek> {
-        src: S,
-        /// Start byte offset in `src` of the bitstream (right after `BC\xc0\xde`).
-        base_off: u64,
-        /// Total bitstream length in bytes (after `BC\xc0\xde`).
-        stream_len: u64,
-        /// Current bit position relative to `base_off`.
-        bit_pos: u64,
-        /// Cached window `[buf_start .. buf_start + buf_len)` relative to `base_off`.
-        buf: Vec<u8>,
-        buf_start: u64,
-        buf_len: usize,
-    }
-
-    impl<S: Read + Seek> BitReader<S> {
-        fn new(src: S, base_off: u64, stream_len: u64) -> Self {
-            Self {
-                src,
-                base_off,
-                stream_len,
-                bit_pos: 0,
-                buf: vec![0u8; BUF_SIZE],
-                buf_start: 0,
-                buf_len: 0,
-            }
-        }
-        fn total_bits(&self) -> Option<u64> {
-            self.stream_len.checked_mul(8)
-        }
-        fn remaining_bits(&self) -> u64 {
-            self.total_bits().unwrap_or(0).saturating_sub(self.bit_pos)
-        }
-        fn byte_at(&mut self, rel_byte: u64) -> Option<u8> {
-            if rel_byte >= self.stream_len {
-                return None;
-            }
-            if rel_byte >= self.buf_start && rel_byte < self.buf_start + self.buf_len as u64 {
-                return Some(self.buf[(rel_byte - self.buf_start) as usize]);
-            }
-            let abs_off = self.base_off.checked_add(rel_byte)?;
-            self.src.seek(SeekFrom::Start(abs_off)).ok()?;
-            let to_read = ((self.stream_len - rel_byte).min(self.buf.len() as u64)) as usize;
-            let mut filled = 0usize;
-            while filled < to_read {
-                match self.src.read(&mut self.buf[filled..to_read]) {
-                    Ok(0) => break,
-                    Ok(n) => filled += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => return None,
-                }
-            }
-            if filled == 0 {
-                return None;
-            }
-            self.buf_start = rel_byte;
-            self.buf_len = filled;
-            Some(self.buf[0])
-        }
-        fn range_contains_llvm_promoted_suffix(
-            &mut self,
-            start_byte: u64,
-            len: u64,
-            seed_tail: &[u8],
-        ) -> Option<bool> {
-            let end_byte = start_byte.checked_add(len)?;
-            if end_byte > self.stream_len {
-                return None;
-            }
-            let mut prev_tail = [0u8; 6];
-            let mut prev_len = seed_tail.len().min(6);
-            prev_tail[..prev_len].copy_from_slice(&seed_tail[seed_tail.len() - prev_len..]);
-            let mut pos = start_byte;
-            let mut scratch = vec![0u8; BUF_SIZE + 6];
-            while pos < end_byte {
-                let to_read = (end_byte - pos).min(BUF_SIZE as u64) as usize;
-                let abs_off = self.base_off.checked_add(pos)?;
-                self.src.seek(SeekFrom::Start(abs_off)).ok()?;
-                scratch[..prev_len].copy_from_slice(&prev_tail[..prev_len]);
-                self.src
-                    .read_exact(&mut scratch[prev_len..prev_len + to_read])
-                    .ok()?;
-                let window = &scratch[..prev_len + to_read];
-                if bytes_contain_llvm_promoted_suffix(window) {
-                    return Some(true);
-                }
-                let keep = window.len().min(6);
-                prev_tail[..keep].copy_from_slice(&window[window.len() - keep..]);
-                prev_len = keep;
-                pos += to_read as u64;
-            }
-            Some(false)
-        }
-        fn read_bits(&mut self, n: u32) -> Option<u64> {
-            if n == 0 {
-                return Some(0);
-            }
-            if n > 64 || u64::from(n) > self.remaining_bits() {
-                return None;
-            }
-            let mut val = 0u64;
-            let mut shift = 0u32;
-            let mut rem = n;
-            while rem > 0 {
-                let byte_idx = self.bit_pos / 8;
-                let bit_off = (self.bit_pos % 8) as u32;
-                let avail = (8 - bit_off).min(rem);
-                let mask = ((1u16 << avail) - 1) as u8;
-                let b = self.byte_at(byte_idx)?;
-                let bits = ((b >> bit_off) & mask) as u64;
-                val |= bits << shift;
-                self.bit_pos = self.bit_pos.checked_add(u64::from(avail))?;
-                shift += avail;
-                rem -= avail;
-            }
-            Some(val)
-        }
-        fn read_vbr(&mut self, width: u32) -> Option<u64> {
-            if !(2..=32).contains(&width) {
-                return None;
-            }
-            let cont_bit = 1u64 << (width - 1);
-            let data_mask = cont_bit - 1;
-            let mut result = 0u64;
-            let mut shift = 0u32;
-            loop {
-                let piece = self.read_bits(width)?;
-                let payload = piece & data_mask;
-                if shift >= 64 || (shift > 0 && (payload >> (64 - shift)) != 0) {
-                    return None;
-                }
-                result |= payload << shift;
-                if (piece & cont_bit) == 0 {
-                    return Some(result);
-                }
-                shift = shift.checked_add(width - 1)?;
-            }
-        }
-        fn align32(&mut self) -> Option<()> {
-            let rem = self.bit_pos % 32;
-            if rem != 0 {
-                let pad = 32 - rem;
-                if pad > self.remaining_bits() {
-                    return None;
-                }
-                self.bit_pos = self.bit_pos.checked_add(pad)?;
-            }
-            Some(())
-        }
-        fn skip_bytes(&mut self, bytes: u64) -> Option<()> {
-            let bits = bytes.checked_mul(8)?;
-            if bits > self.remaining_bits() {
-                return None;
-            }
-            self.bit_pos = self.bit_pos.checked_add(bits)?;
-            Some(())
-        }
-    }
-
-    const BLOCKINFO_BLOCK_ID: u64 = 0;
-    const BLOCKINFO_CODE_SETBID: u64 = 1;
-
-    #[derive(Clone, Copy)]
-    enum AbbrevOp {
-        Literal(u64),
-        Fixed(u32),
-        Vbr(u32),
-        Array,
-        Char6,
-        Blob,
-    }
-
-    fn parse_abbrev<S: Read + Seek>(r: &mut BitReader<S>) -> Option<Vec<AbbrevOp>> {
-        let num_ops = r.read_vbr(5)? as usize;
-        if num_ops > 1024 {
-            return None;
-        }
-        let mut ops = Vec::with_capacity(num_ops);
-        let mut i = 0;
-        while i < num_ops {
-            let is_lit = r.read_bits(1)?;
-            if is_lit == 1 {
-                let lit = r.read_vbr(8)?;
-                ops.push(AbbrevOp::Literal(lit));
-            } else {
-                let enc = r.read_bits(3)?;
-                match enc {
-                    1 => {
-                        let w = u32::try_from(r.read_vbr(5)?).ok()?;
-                        if w > 64 {
-                            return None;
-                        }
-                        ops.push(AbbrevOp::Fixed(w));
-                    }
-                    2 => {
-                        let w = u32::try_from(r.read_vbr(5)?).ok()?;
-                        if !(2..=32).contains(&w) {
-                            return None;
-                        }
-                        ops.push(AbbrevOp::Vbr(w));
-                    }
-                    3 => ops.push(AbbrevOp::Array),
-                    4 => ops.push(AbbrevOp::Char6),
-                    5 => ops.push(AbbrevOp::Blob),
-                    _ => return None,
-                }
-            }
-            i += 1;
-        }
-        Some(ops)
-    }
-
-    /// Consumes an abbreviated record. Returns `Some(true)` if scanning was active and matched
-    /// `.llvm.<digit>`, `Some(false)` if clean, or `None` on malformed/unsupported encoding.
-    fn consume_abbrev_record<S: Read + Seek>(
-        r: &mut BitReader<S>,
-        ops: &[AbbrevOp],
-        check_module_asm: bool,
-        scan_all_strings: bool,
-    ) -> Option<bool> {
-        let first = *ops.first()?;
-        let code = match first {
-            AbbrevOp::Literal(v) => v,
-            AbbrevOp::Fixed(w) => r.read_bits(w)?,
-            AbbrevOp::Vbr(w) => r.read_vbr(w)?,
-            AbbrevOp::Char6 => r.read_bits(6)?,
-            AbbrevOp::Array | AbbrevOp::Blob => return None,
-        };
-        let scan_this = scan_all_strings || (check_module_asm && code == MODULE_CODE_ASM);
-        let strict_bytes = check_module_asm && code == MODULE_CODE_ASM;
-        let mut scalar_scanner = PromotedSuffixScanner::new();
-        let mut i = 1usize;
-        while i < ops.len() {
-            match ops[i] {
-                AbbrevOp::Literal(v) => {
-                    if scan_this {
-                        match u8::try_from(v) {
-                            Ok(b) => scalar_scanner.push_byte(b),
-                            Err(_) if strict_bytes => return None,
-                            Err(_) => scalar_scanner.reset(),
-                        }
-                    }
-                }
-                AbbrevOp::Fixed(w) => {
-                    let v = r.read_bits(w)?;
-                    if scan_this {
-                        match u8::try_from(v) {
-                            Ok(b) => scalar_scanner.push_byte(b),
-                            Err(_) if strict_bytes => return None,
-                            Err(_) => scalar_scanner.reset(),
-                        }
-                    }
-                }
-                AbbrevOp::Vbr(w) => {
-                    let v = r.read_vbr(w)?;
-                    if scan_this {
-                        match u8::try_from(v) {
-                            Ok(b) => scalar_scanner.push_byte(b),
-                            Err(_) if strict_bytes => return None,
-                            Err(_) => scalar_scanner.reset(),
-                        }
-                    }
-                }
-                AbbrevOp::Char6 => {
-                    let v = r.read_bits(6)?;
-                    if scan_this {
-                        scalar_scanner.push_byte(decode_bitcode_char6(v)?);
-                    }
-                }
-                AbbrevOp::Array => {
-                    let elem = *ops.get(i + 1)?;
-                    // Every array element must consume >= 1 bit to prevent zero-width DoS loops.
-                    let min_elem_bits: u64 = match elem {
-                        AbbrevOp::Fixed(w) if w > 0 => u64::from(w),
-                        AbbrevOp::Vbr(w) if w >= 2 => u64::from(w),
-                        AbbrevOp::Char6 => 6,
-                        _ => return None,
-                    };
-                    let count = r.read_vbr(6)?;
-                    if count
-                        .checked_mul(min_elem_bits)
-                        .is_none_or(|b| b > r.remaining_bits())
-                    {
-                        return None;
-                    }
-                    for _ in 0..count {
-                        match elem {
-                            AbbrevOp::Fixed(w) => {
-                                let v = r.read_bits(w)?;
-                                if scan_this {
-                                    let b = u8::try_from(v).ok()?;
-                                    scalar_scanner.push_byte(b);
-                                }
-                            }
-                            AbbrevOp::Vbr(w) => {
-                                let v = r.read_vbr(w)?;
-                                if scan_this {
-                                    let b = u8::try_from(v).ok()?;
-                                    scalar_scanner.push_byte(b);
-                                }
-                            }
-                            AbbrevOp::Char6 => {
-                                let v = r.read_bits(6)?;
-                                if scan_this {
-                                    scalar_scanner.push_byte(decode_bitcode_char6(v)?);
-                                }
-                            }
-                            _ => return None,
-                        }
-                    }
-                    if scan_this && scalar_scanner.matched {
-                        return Some(true);
-                    }
-                    i += 1;
-                }
-                AbbrevOp::Blob => {
-                    let len = r.read_vbr(6)?;
-                    r.align32()?;
-                    if scan_this {
-                        let start_byte = r.bit_pos / 8;
-                        if r.range_contains_llvm_promoted_suffix(
-                            start_byte,
-                            len,
-                            &scalar_scanner.tail[..scalar_scanner.len],
-                        )? {
-                            return Some(true);
-                        }
-                        scalar_scanner.reset();
-                    }
-                    r.skip_bytes(len)?;
-                    r.align32()?;
-                }
-            }
-            if scan_this && scalar_scanner.matched {
-                return Some(true);
-            }
-            i += 1;
-        }
-        Some(false)
-    }
-
-    fn parse_blockinfo_block<S: Read + Seek>(
-        r: &mut BitReader<S>,
-        abbrev_width: u32,
-        block_end_bit: u64,
-        blockinfo_abbrevs: &mut HashMap<u64, Vec<Vec<AbbrevOp>>>,
-        total_abbrev_ops: &mut usize,
-    ) -> Option<()> {
-        let mut current_bid: Option<u64> = None;
-        while r.bit_pos < block_end_bit {
-            let id = r.read_bits(abbrev_width)?;
-            match id {
-                0 => {
-                    r.align32()?;
-                    return (r.bit_pos <= block_end_bit).then_some(());
-                }
-                2 => {
-                    let bid = current_bid?;
-                    let ops = parse_abbrev(r)?;
-                    *total_abbrev_ops = total_abbrev_ops.checked_add(ops.len())?;
-                    if *total_abbrev_ops > MAX_BITCODE_ABBREV_OPS {
-                        return None;
-                    }
-                    let list = blockinfo_abbrevs.entry(bid).or_default();
-                    if list.len() >= MAX_BITCODE_ABBREVS {
-                        return None;
-                    }
-                    list.push(ops);
-                }
-                3 => {
-                    let code = r.read_vbr(6)?;
-                    let num_ops = r.read_vbr(6)?;
-                    if num_ops.checked_mul(6).is_none_or(|b| b > r.remaining_bits()) {
-                        return None;
-                    }
-                    if code == BLOCKINFO_CODE_SETBID {
-                        if num_ops == 0 {
-                            return None;
-                        }
-                        current_bid = Some(r.read_vbr(6)?);
-                        for _ in 1..num_ops {
-                            r.read_vbr(6)?;
-                        }
-                    } else {
-                        for _ in 0..num_ops {
-                            r.read_vbr(6)?;
-                        }
-                    }
-                }
-                _ => return None,
-            }
-            if r.bit_pos > block_end_bit {
-                return None;
-            }
-        }
-        None
-    }
-
-    /// Parses a `STRTAB_BLOCK` (23) or `VALUE_SYMTAB_BLOCK` (14) and returns `Some(true)` iff
-    /// `.llvm.<digit>` was found in any string/blob/array/record payload, `Some(false)` iff clean,
-    /// or `None` on malformed bitstream.
-    fn scan_symtab_or_strtab_block<S: Read + Seek>(
-        r: &mut BitReader<S>,
-        abbrev_width: u32,
-        block_end_bit: u64,
-        seeded_abbrevs: &[Vec<AbbrevOp>],
-        strict_unabbrev_bytes: bool,
-    ) -> Option<bool> {
-        let mut abbrevs: Vec<Vec<AbbrevOp>> = seeded_abbrevs.to_vec();
-        let mut total_abbrev_ops: usize = abbrevs.iter().map(Vec::len).sum();
-        while r.bit_pos < block_end_bit {
-            let id = r.read_bits(abbrev_width)?;
-            match id {
-                0 => {
-                    r.align32()?;
-                    return (r.bit_pos <= block_end_bit).then_some(false);
-                }
-                1 => {
-                    // STRTAB_BLOCK / VALUE_SYMTAB_BLOCK have no valid subblocks; fail closed.
-                    return None;
-                }
-                2 => {
-                    if abbrevs.len() >= MAX_BITCODE_ABBREVS {
-                        return None;
-                    }
-                    let ops = parse_abbrev(r)?;
-                    total_abbrev_ops = total_abbrev_ops.checked_add(ops.len())?;
-                    if total_abbrev_ops > MAX_BITCODE_ABBREV_OPS {
-                        return None;
-                    }
-                    abbrevs.push(ops);
-                }
-                3 => {
-                    let _code = r.read_vbr(6)?;
-                    let num_ops = r.read_vbr(6)?;
-                    if num_ops.checked_mul(6).is_none_or(|b| b > r.remaining_bits()) {
-                        return None;
-                    }
-                    let mut scanner = PromotedSuffixScanner::new();
-                    for _ in 0..num_ops {
-                        let v = r.read_vbr(6)?;
-                        match u8::try_from(v) {
-                            Ok(b) => scanner.push_byte(b),
-                            Err(_) if strict_unabbrev_bytes => return None,
-                            Err(_) => scanner.reset(),
-                        }
-                    }
-                    if scanner.matched {
-                        return Some(true);
-                    }
-                }
-                other => {
-                    let idx = usize::try_from(other.checked_sub(4)?).ok()?;
-                    let ops = abbrevs.get(idx)?;
-                    if consume_abbrev_record(r, ops, false, true)? {
-                        return Some(true);
-                    }
-                }
-            }
-            if r.bit_pos > block_end_bit {
-                return None;
-            }
-        }
-        None
-    }
-
-    fn scan_module_block<S: Read + Seek>(
-        r: &mut BitReader<S>,
-        abbrev_width: u32,
-        block_end_bit: u64,
-        blockinfo_abbrevs: &HashMap<u64, Vec<Vec<AbbrevOp>>>,
-    ) -> Option<bool> {
-        let mut saw_thin_summary = false;
-        let mut local_blockinfo: HashMap<u64, Vec<Vec<AbbrevOp>>> = blockinfo_abbrevs.clone();
-        let mut abbrevs: Vec<Vec<AbbrevOp>> = local_blockinfo
-            .get(&MODULE_BLOCK_ID)
-            .cloned()
-            .unwrap_or_default();
-        let mut total_abbrev_ops: usize = abbrevs.iter().map(Vec::len).sum::<usize>()
-            + local_blockinfo
-                .values()
-                .flat_map(|v| v.iter())
-                .map(Vec::len)
-                .sum::<usize>();
-        while r.bit_pos < block_end_bit {
-            let id = r.read_bits(abbrev_width)?;
-            match id {
-                0 => {
-                    // END_BLOCK
-                    r.align32()?;
-                    return (r.bit_pos <= block_end_bit).then_some(saw_thin_summary);
-                }
-                1 => {
-                    // ENTER_SUBBLOCK
-                    let child_id = r.read_vbr(8)?;
-                    let child_abbrev = r.read_vbr(4)?;
-                    if !(2..=32).contains(&child_abbrev) {
-                        return None;
-                    }
-                    r.align32()?;
-                    let words = r.read_bits(32)?;
-                    let bytes = words.checked_mul(4)?;
-                    let sub_end = bytes.checked_mul(8).and_then(|b| r.bit_pos.checked_add(b))?;
-                    if sub_end > block_end_bit {
-                        return None;
-                    }
-                    if child_id == FULLLTO_GLOBALVAL_SUMMARY_BLOCK_ID {
-                        return Some(false);
-                    }
-                    if child_id == GLOBALVAL_SUMMARY_BLOCK_ID {
-                        saw_thin_summary = true;
-                    }
-                    if child_id == BLOCKINFO_BLOCK_ID {
-                        parse_blockinfo_block(
-                            r,
-                            child_abbrev as u32,
-                            sub_end,
-                            &mut local_blockinfo,
-                            &mut total_abbrev_ops,
-                        )?;
-                        r.bit_pos = sub_end;
-                    } else if child_id == VALUE_SYMTAB_BLOCK_ID {
-                        let seeded = local_blockinfo
-                            .get(&VALUE_SYMTAB_BLOCK_ID)
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[]);
-                        if scan_symtab_or_strtab_block(
-                            r,
-                            child_abbrev as u32,
-                            sub_end,
-                            seeded,
-                            false,
-                        )? {
-                            return Some(false);
-                        }
-                        r.bit_pos = sub_end;
-                    } else {
-                        r.skip_bytes(bytes)?;
-                    }
-                }
-                2 => {
-                    // DEFINE_ABBREV
-                    if abbrevs.len() >= MAX_BITCODE_ABBREVS {
-                        return None;
-                    }
-                    let ops = parse_abbrev(r)?;
-                    total_abbrev_ops = total_abbrev_ops.checked_add(ops.len())?;
-                    if total_abbrev_ops > MAX_BITCODE_ABBREV_OPS {
-                        return None;
-                    }
-                    abbrevs.push(ops);
-                }
-                3 => {
-                    // UNABBREV_RECORD
-                    let code = r.read_vbr(6)?;
-                    let num_ops = r.read_vbr(6)?;
-                    if num_ops.checked_mul(6).is_none_or(|b| b > r.remaining_bits()) {
-                        return None;
-                    }
-                    if code == MODULE_CODE_ASM {
-                        let mut scanner = PromotedSuffixScanner::new();
-                        for _ in 0..num_ops {
-                            let b = u8::try_from(r.read_vbr(6)?).ok()?;
-                            scanner.push_byte(b);
-                        }
-                        if scanner.matched {
-                            return Some(false);
-                        }
-                    } else {
-                        for _ in 0..num_ops {
-                            r.read_vbr(6)?;
-                        }
-                    }
-                }
-                other => {
-                    let idx = usize::try_from(other.checked_sub(4)?).ok()?;
-                    let ops = abbrevs.get(idx)?;
-                    if consume_abbrev_record(r, ops, true, false)? {
-                        return Some(false);
-                    }
-                }
-            }
-            if r.bit_pos > block_end_bit {
-                return None;
-            }
-        }
-        // Fail closed if MODULE_BLOCK ended without an explicit END_BLOCK record.
-        None
-    }
-
-    let mut reader = BitReader::new(src, stream_off + 4, stream_len - 4);
-    let Some(total_bits) = reader.total_bits() else {
-        return false;
-    };
-    let mut blockinfo_abbrevs: HashMap<u64, Vec<Vec<AbbrevOp>>> = HashMap::new();
-    let mut blockinfo_total_ops: usize = 0;
-    let mut saw_module = false;
-    let mut all_modules_thin = true;
-    while reader.remaining_bits() >= 2 {
-        let Some(id) = reader.read_bits(2) else {
-            break;
-        };
-        if id != 1 {
-            return false;
-        }
-        let Some(block_id) = reader.read_vbr(8) else {
-            return false;
-        };
-        let Some(new_abbrev_width) = reader.read_vbr(4) else {
-            return false;
-        };
-        if !(2..=32).contains(&new_abbrev_width) {
-            return false;
-        }
-        if reader.align32().is_none() {
-            return false;
-        }
-        let Some(words) = reader.read_bits(32) else {
-            return false;
-        };
-        let Some(bytes) = words.checked_mul(4) else {
-            return false;
-        };
-        let Some(end_bit) = bytes.checked_mul(8).and_then(|b| reader.bit_pos.checked_add(b)) else {
-            return false;
-        };
-        if end_bit > total_bits {
-            return false;
-        }
-        if block_id == BLOCKINFO_BLOCK_ID {
-            if parse_blockinfo_block(
-                &mut reader,
-                new_abbrev_width as u32,
-                end_bit,
-                &mut blockinfo_abbrevs,
-                &mut blockinfo_total_ops,
-            )
-            .is_none()
-            {
-                return false;
-            }
-            reader.bit_pos = end_bit;
-        } else if block_id == MODULE_BLOCK_ID {
-            saw_module = true;
-            match scan_module_block(
-                &mut reader,
-                new_abbrev_width as u32,
-                end_bit,
-                &blockinfo_abbrevs,
-            ) {
-                Some(true) => {}
-                _ => {
-                    all_modules_thin = false;
-                    break;
-                }
-            }
-            reader.bit_pos = end_bit;
-        } else if block_id == STRTAB_BLOCK_ID {
-            let seeded = blockinfo_abbrevs
-                .get(&STRTAB_BLOCK_ID)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            match scan_symtab_or_strtab_block(
-                &mut reader,
-                new_abbrev_width as u32,
-                end_bit,
-                seeded,
-                true,
-            ) {
-                Some(false) => {}
-                _ => {
-                    all_modules_thin = false;
-                    break;
-                }
-            }
-            reader.bit_pos = end_bit;
-        } else {
-            reader.bit_pos = end_bit;
-        }
-    }
-    saw_module && all_modules_thin
-}
-
-#[cfg_attr(not(test), allow(dead_code))] // live caller wired in Phase 4B.2
 pub(crate) struct BcSummaryAndSymbols {
     pub has_thinlto_summary: bool,
     /// `None` if `SYMTAB_BLOCK` / `STRTAB_BLOCK` was absent, duplicate, `Version` not in `3 | 4`, or malformed.
     pub sym_hashes: Option<Vec<[u8; 16]>>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // live caller wired in Phase 4B.2
 pub(crate) fn scan_bc_file_summary_and_irsymtab(path: &Path) -> BcSummaryAndSymbols {
     let Ok(file) = File::open(path) else {
         return BcSummaryAndSymbols {
@@ -2173,7 +1565,6 @@ pub(crate) fn scan_bc_file_summary_and_irsymtab(path: &Path) -> BcSummaryAndSymb
     scan_bc_summary_and_irsymtab(file, 0, meta.len())
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // live caller wired in Phase 4B.2
 pub(crate) fn scan_bc_summary_and_irsymtab<R: Read + Seek>(
     mut src: R,
     base_off: u64,
@@ -3188,21 +2579,6 @@ fn arg_takes_next_value(arg: &str) -> bool {
     )
 }
 
-fn flag_disables_promoted_local_elision(flag: &str, value: Option<&str>) -> bool {
-    if bytes_contain_llvm_promoted_suffix(flag.as_bytes())
-        || value.is_some_and(|v| bytes_contain_llvm_promoted_suffix(v.as_bytes()))
-    {
-        return true;
-    }
-    if let Some(bare) = flag.strip_prefix("--").or_else(|| flag.strip_prefix('-')) {
-        let key = bare.split('=').next().unwrap_or(bare);
-        if matches!(key, "undefined-glob" | "export-dynamic-symbol") {
-            return true;
-        }
-    }
-    false
-}
-
 fn is_disqualifying_linker_flag(arg: &str) -> bool {
     let bare = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'));
     if let Some(name) = bare {
@@ -3700,6 +3076,137 @@ fn opened_file_is_elf_or_ar(f: &mut File) -> Option<bool> {
     Some((n >= 4 && magic[..4] == ELF_MAGIC) || (n >= 8 && magic[..8] == AR_MAGIC))
 }
 
+struct UpstreamFileCollector {
+    files: Vec<(PathBuf, String)>,
+    seen_digests: HashSet<String>,
+}
+
+impl UpstreamFileCollector {
+    fn new() -> Self {
+        Self {
+            files: Vec::new(),
+            seen_digests: HashSet::new(),
+        }
+    }
+
+    fn push(&mut self, canon_path: PathBuf, digest: String) {
+        if self.seen_digests.insert(digest.clone()) {
+            self.files.push((canon_path, digest));
+        }
+    }
+}
+
+fn parse_defsym_expr(expr: &str, out: &mut Vec<[u8; 16]>) -> Result<(), &'static str> {
+    fn is_ident_start(b: u8) -> bool {
+        b.is_ascii_alphabetic() || matches!(b, b'_' | b'.' | b'$')
+    }
+    fn is_ident_cont(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$' | b'@')
+    }
+
+    let Some((lhs, rhs)) = expr.split_once('=') else {
+        return Err("ineligible_malformed_defsym");
+    };
+    let lhs = lhs.trim();
+    if lhs.is_empty() || rhs.trim().is_empty() {
+        return Err("ineligible_malformed_defsym");
+    }
+    push_sym_and_base_hash(out, lhs);
+
+    let bytes = rhs.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx].is_ascii_digit() {
+            while idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
+                idx += 1;
+            }
+        } else if is_ident_start(bytes[idx]) {
+            let start = idx;
+            idx += 1;
+            while idx < bytes.len() && is_ident_cont(bytes[idx]) {
+                idx += 1;
+            }
+            push_sym_and_base_hash(out, &rhs[start..idx]);
+        } else {
+            idx += 1;
+        }
+    }
+    Ok(())
+}
+
+fn parse_linker_flag_symbols(
+    flag: &str,
+    val: Option<&str>,
+    out: &mut Vec<[u8; 16]>,
+) -> Result<(), &'static str> {
+    let push_wrap = |sym: &str, out: &mut Vec<[u8; 16]>| {
+        push_sym_and_base_hash(out, sym);
+        if !sym.is_empty() {
+            push_sym_and_base_hash(out, &format!("__wrap_{sym}"));
+            push_sym_and_base_hash(out, &format!("__real_{sym}"));
+        }
+    };
+    let check_export_dyn = |sym: &str, out: &mut Vec<[u8; 16]>| -> Result<(), &'static str> {
+        if sym
+            .chars()
+            .any(|c| matches!(c, '*' | '?' | '[' | ']' | '\\' | '{'))
+        {
+            return Err("ineligible_wildcard_flag");
+        }
+        push_sym_and_base_hash(out, sym);
+        Ok(())
+    };
+
+    if let Some(v) = val {
+        let key = flag
+            .strip_prefix("--")
+            .or_else(|| flag.strip_prefix('-'))
+            .unwrap_or(flag);
+        match key {
+            "undefined-glob" => return Err("ineligible_wildcard_flag"),
+            "export-dynamic-symbol" => return check_export_dyn(v, out),
+            "u" | "undefined" | "require-defined" | "e" | "entry" | "init" | "fini" => {
+                push_sym_and_base_hash(out, v);
+            }
+            "wrap" => push_wrap(v, out),
+            "defsym" => return parse_defsym_expr(v, out),
+            _ => {}
+        }
+        return Ok(());
+    }
+
+    let bare = flag.strip_prefix("--").or_else(|| flag.strip_prefix('-'));
+    if let Some((key, v)) = bare.and_then(|b| b.split_once('=')) {
+        match key {
+            "undefined-glob" => return Err("ineligible_wildcard_flag"),
+            "export-dynamic-symbol" => return check_export_dyn(v, out),
+            "undefined" | "require-defined" | "entry" | "init" | "fini" => {
+                push_sym_and_base_hash(out, v);
+            }
+            "wrap" => push_wrap(v, out),
+            "defsym" => return parse_defsym_expr(v, out),
+            _ => {}
+        }
+        return Ok(());
+    }
+    if bare == Some("undefined-glob") {
+        return Err("ineligible_wildcard_flag");
+    }
+    if let Some(sym) = flag.strip_prefix("-u")
+        && !sym.is_empty()
+        && flag != "-undefined"
+        && !flag.starts_with("-undefined=")
+        && flag != "-undefined-glob"
+        && !flag.starts_with("-undefined-glob=")
+        && flag != "-unresolved-symbols"
+        && !flag.starts_with("-unresolved-symbols=")
+        && flag != "-unique"
+    {
+        push_sym_and_base_hash(out, sym);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn hash_resolved_library_file(
     path: &Path,
@@ -3709,7 +3216,7 @@ fn hash_resolved_library_file(
     allowed_ro_roots: &[PathBuf],
     job_dir: &Path,
     prelink_cache: &ThinLtoPrelinkCache,
-    ro_llvm_hashes: &mut HashSet<u64>,
+    upstream_files: &mut UpstreamFileCollector,
     depth: usize,
     active_stack: &mut HashSet<PathBuf>,
     remaining_visits: &mut usize,
@@ -3728,7 +3235,7 @@ fn hash_resolved_library_file(
             &meta,
             memoize,
         )?;
-        prelink_cache.collect_llvm_hashes_for_opened_file(&digest, &mut f, ro_llvm_hashes)?;
+        upstream_files.push(canon_path, digest.clone());
         return Some(digest);
     }
     // Text file: treat as a GNU ld linker script (e.g. `libc.so`, `libm.so`, `libgcc_s.so`) and
@@ -3744,7 +3251,6 @@ fn hash_resolved_library_file(
     let result = (|| -> Option<String> {
         f.seek(SeekFrom::Start(0)).ok()?;
         let raw = safe_fs::read_opened_file_bounded(&mut f, MAX_LINKER_SCRIPT_BYTES as usize).ok()?;
-        collect_llvm_promoted_hashes_from_slice(&raw, true, ro_llvm_hashes);
         let text = std::str::from_utf8(&raw).ok()?;
         let targets = parse_gnu_ld_lib_script(text)?;
         let script_digest = blake3::hash(&raw).to_hex().to_string();
@@ -3764,7 +3270,7 @@ fn hash_resolved_library_file(
                         allowed_ro_roots,
                         job_dir,
                         prelink_cache,
-                        ro_llvm_hashes,
+                        upstream_files,
                         depth + 1,
                         active_stack,
                         remaining_visits,
@@ -3786,7 +3292,7 @@ fn hash_resolved_library_file(
                         allowed_ro_roots,
                         job_dir,
                         prelink_cache,
-                        ro_llvm_hashes,
+                        upstream_files,
                         depth + 1,
                         active_stack,
                         remaining_visits,
@@ -3815,7 +3321,7 @@ fn hash_resolved_library_file(
                         allowed_ro_roots,
                         job_dir,
                         prelink_cache,
-                        ro_llvm_hashes,
+                        upstream_files,
                         depth + 1,
                         active_stack,
                         remaining_visits,
@@ -3843,7 +3349,7 @@ fn hash_resolved_library_file(
                                 allowed_ro_roots,
                                 job_dir,
                                 prelink_cache,
-                                ro_llvm_hashes,
+                                upstream_files,
                                 depth + 1,
                                 active_stack,
                                 remaining_visits,
@@ -3871,7 +3377,7 @@ fn resolve_dash_l_library_inner(
     allowed_ro_roots: &[PathBuf],
     job_dir: &Path,
     prelink_cache: &ThinLtoPrelinkCache,
-    ro_llvm_hashes: &mut HashSet<u64>,
+    upstream_files: &mut UpstreamFileCollector,
     depth: usize,
     active_stack: &mut HashSet<PathBuf>,
     remaining_visits: &mut usize,
@@ -3908,7 +3414,7 @@ fn resolve_dash_l_library_inner(
                     allowed_ro_roots,
                     job_dir,
                     prelink_cache,
-                    ro_llvm_hashes,
+                    upstream_files,
                     depth,
                     active_stack,
                     remaining_visits,
@@ -3928,7 +3434,7 @@ fn resolve_dash_l_library(
     allowed_ro_roots: &[PathBuf],
     job_dir: &Path,
     prelink_cache: &ThinLtoPrelinkCache,
-    ro_llvm_hashes: &mut HashSet<u64>,
+    upstream_files: &mut UpstreamFileCollector,
 ) -> Option<String> {
     let mut active_stack = HashSet::new();
     let mut remaining_visits = MAX_LINKER_SCRIPT_VISITS;
@@ -3940,7 +3446,7 @@ fn resolve_dash_l_library(
         allowed_ro_roots,
         job_dir,
         prelink_cache,
-        ro_llvm_hashes,
+        upstream_files,
         0,
         &mut active_stack,
         &mut remaining_visits,
@@ -3948,7 +3454,8 @@ fn resolve_dash_l_library(
 }
 
 /// Analyzes `rewritten_args` (produced by `stage_dtlto_inputs_with_cache`) and computes a
-/// mathematically sound `PrelinkCandidate`, or `None` if the link is ineligible for pre-link caching.
+/// `PrelinkCandidate` (two-level `upstream_key` + local interface sets + upstream file paths),
+/// or `Err(reason)` if the link is ineligible for pre-link caching.
 #[allow(clippy::too_many_arguments)]
 pub fn analyze_prelink_candidate(
     rewritten_args: &[String],
@@ -3964,9 +3471,9 @@ pub fn analyze_prelink_candidate(
     staged_bc_digests: &HashMap<String, (String, u64)>,
     prelink_cache: &ThinLtoPrelinkCache,
     split_dwarf: Option<&crate::worker::executor::DtltoSplitDwarfConfig>,
-) -> Option<PrelinkCandidate> {
+) -> Result<PrelinkCandidate, &'static str> {
     if staged_bc_digests.is_empty() {
-        return None;
+        return Err("ineligible_no_staged_bc");
     }
 
     let canonical_base = canonical_dtlto_dir.trim_end_matches('/');
@@ -3978,7 +3485,7 @@ pub fn analyze_prelink_candidate(
     feed_str(&mut hasher, "tenant_id", tenant_id);
     feed_str(&mut hasher, "llvm_major", &llvm_major.to_string());
     feed_str(&mut hasher, "target", target_triple);
-    let lld_meta = fs::metadata(lld_bin).ok()?;
+    let lld_meta = fs::metadata(lld_bin).map_err(|_| "ineligible_lld_stat")?;
     feed_str(
         &mut hasher,
         "lld_id",
@@ -4009,13 +3516,13 @@ pub fn analyze_prelink_candidate(
         while p < rewritten_args.len() {
             let arg = &rewritten_args[p];
             if matches!(arg.as_str(), "--sysroot" | "-sysroot") {
-                let sr_arg = rewritten_args.get(p + 1)?;
-                sysroot_host = Some(resolve_ro_lib_search_dir_to_host(
-                    sr_arg,
-                    sandbox_cwd,
-                    roots,
-                    None,
-                )?);
+                let sr_arg = rewritten_args
+                    .get(p + 1)
+                    .ok_or("ineligible_missing_flag_value")?;
+                sysroot_host = Some(
+                    resolve_ro_lib_search_dir_to_host(sr_arg, sandbox_cwd, roots, None)
+                        .ok_or("ineligible_sysroot")?,
+                );
                 p += 2;
                 continue;
             }
@@ -4023,12 +3530,10 @@ pub fn analyze_prelink_candidate(
                 .strip_prefix("--sysroot=")
                 .or_else(|| arg.strip_prefix("-sysroot="))
             {
-                sysroot_host = Some(resolve_ro_lib_search_dir_to_host(
-                    sr_arg,
-                    sandbox_cwd,
-                    roots,
-                    None,
-                )?);
+                sysroot_host = Some(
+                    resolve_ro_lib_search_dir_to_host(sr_arg, sandbox_cwd, roots, None)
+                        .ok_or("ineligible_sysroot")?,
+                );
                 p += 1;
                 continue;
             }
@@ -4065,20 +3570,24 @@ pub fn analyze_prelink_candidate(
         while p < rewritten_args.len() {
             let arg = &rewritten_args[p];
             if matches!(arg.as_str(), "-L" | "--library-path" | "-library-path") {
-                let dir_arg = rewritten_args.get(p + 1)?;
+                let dir_arg = rewritten_args
+                    .get(p + 1)
+                    .ok_or("ineligible_missing_flag_value")?;
                 if is_ephemeral_temp_lib_dir(dir_arg, sandbox_cwd) {
-                    ephemeral_empty_dirs.push(resolve_empty_ephemeral_dir(
-                        dir_arg,
-                        sandbox_cwd,
-                        roots,
-                    )?);
+                    ephemeral_empty_dirs.push(
+                        resolve_empty_ephemeral_dir(dir_arg, sandbox_cwd, roots)
+                            .ok_or("ineligible_nonempty_ephemeral_dir")?,
+                    );
                 } else {
-                    all_lib_search_dirs.push(resolve_ro_lib_search_dir_to_host(
-                        dir_arg,
-                        sandbox_cwd,
-                        roots,
-                        sysroot_host.as_deref(),
-                    )?);
+                    all_lib_search_dirs.push(
+                        resolve_ro_lib_search_dir_to_host(
+                            dir_arg,
+                            sandbox_cwd,
+                            roots,
+                            sysroot_host.as_deref(),
+                        )
+                        .ok_or("ineligible_lib_search_dir")?,
+                    );
                 }
                 p += 2;
                 continue;
@@ -4089,18 +3598,20 @@ pub fn analyze_prelink_candidate(
                 .or_else(|| arg.strip_prefix("-library-path="))
             {
                 if is_ephemeral_temp_lib_dir(dir_arg, sandbox_cwd) {
-                    ephemeral_empty_dirs.push(resolve_empty_ephemeral_dir(
-                        dir_arg,
-                        sandbox_cwd,
-                        roots,
-                    )?);
+                    ephemeral_empty_dirs.push(
+                        resolve_empty_ephemeral_dir(dir_arg, sandbox_cwd, roots)
+                            .ok_or("ineligible_nonempty_ephemeral_dir")?,
+                    );
                 } else {
-                    all_lib_search_dirs.push(resolve_ro_lib_search_dir_to_host(
-                        dir_arg,
-                        sandbox_cwd,
-                        roots,
-                        sysroot_host.as_deref(),
-                    )?);
+                    all_lib_search_dirs.push(
+                        resolve_ro_lib_search_dir_to_host(
+                            dir_arg,
+                            sandbox_cwd,
+                            roots,
+                            sysroot_host.as_deref(),
+                        )
+                        .ok_or("ineligible_lib_search_dir")?,
+                    );
                 }
                 p += 1;
                 continue;
@@ -4124,32 +3635,27 @@ pub fn analyze_prelink_candidate(
         }
     }
 
-    enum StaticKeyOp {
-        Str(&'static str, String),
-        LocalRun {
-            undefs: Vec<(String, u8, u8)>,
-            defs: Vec<(String, u8, u8, bool)>,
-        },
-    }
-
-    let mut key_ops: Vec<StaticKeyOp> = Vec::with_capacity(rewritten_args.len() + 16);
-    let mut allow_promoted_local_elision = true;
+    let mut in_local_run = false;
     let mut local_run_count: usize = 0;
-    let mut ro_llvm_hashes: HashSet<u64> = HashSet::new();
+    let mut upstream_files = UpstreamFileCollector::new();
+    let mut flag_sym_hashes: Vec<[u8; 16]> = Vec::new();
     let mut local_undef_syms: Vec<(String, u8, u8)> = Vec::new();
     let mut local_defined_syms: Vec<(String, u8, u8, bool)> = Vec::new();
     let mut local_obj_digests: Vec<(PathBuf, PathBuf, String)> = Vec::new();
-    let mut flush_local_run = |ops: &mut Vec<StaticKeyOp>,
-                               undefs: &mut Vec<(String, u8, u8)>,
-                               defs: &mut Vec<(String, u8, u8, bool)>| {
-        if undefs.is_empty() && defs.is_empty() {
-            return;
+    let flush_local_run = |hasher: &mut blake3::Hasher,
+                           in_run: &mut bool,
+                           run_count: &mut usize|
+     -> Result<(), &'static str> {
+        if !*in_run {
+            return Ok(());
         }
-        local_run_count += 1;
-        ops.push(StaticKeyOp::LocalRun {
-            undefs: std::mem::take(undefs),
-            defs: std::mem::take(defs),
-        });
+        *in_run = false;
+        *run_count += 1;
+        if *run_count > 1 {
+            return Err("ineligible_multi_local_run");
+        }
+        feed_str(hasher, "local_run_slot", "1");
+        Ok(())
     };
     let mut unconditional_bc_names: Vec<String> = Vec::new();
     let mut all_bc_names: Vec<String> = Vec::new();
@@ -4162,28 +3668,28 @@ pub fn analyze_prelink_candidate(
     while i < rewritten_args.len() {
         let arg = &rewritten_args[i];
         if is_disqualifying_linker_flag(arg) {
-            return None;
+            return Err("ineligible_disqualifying_flag");
         }
 
         // Track `--start-lib` / `-start-lib` / `--end-lib` / `-end-lib` so we distinguish
         // unconditional vs lazy `.bc` inputs; fail closed on nested/stray/unclosed groups.
         if matches!(arg.as_str(), "--start-lib" | "-start-lib") {
             if in_start_lib {
-                return None;
+                return Err("ineligible_nested_start_lib");
             }
-            flush_local_run(&mut key_ops, &mut local_undef_syms, &mut local_defined_syms);
+            flush_local_run(&mut hasher, &mut in_local_run, &mut local_run_count)?;
             in_start_lib = true;
-            key_ops.push(StaticKeyOp::Str("flag", "--start-lib".to_string()));
+            feed_str(&mut hasher, "flag", "--start-lib");
             i += 1;
             continue;
         }
         if matches!(arg.as_str(), "--end-lib" | "-end-lib") {
             if !in_start_lib {
-                return None;
+                return Err("ineligible_stray_end_lib");
             }
-            flush_local_run(&mut key_ops, &mut local_undef_syms, &mut local_defined_syms);
+            flush_local_run(&mut hasher, &mut in_local_run, &mut local_run_count)?;
             in_start_lib = false;
-            key_ops.push(StaticKeyOp::Str("flag", "--end-lib".to_string()));
+            feed_str(&mut hasher, "flag", "--end-lib");
             i += 1;
             continue;
         }
@@ -4192,13 +3698,13 @@ pub fn analyze_prelink_candidate(
         // double dash spellings) for exact `-l` resolution.
         if matches!(arg.as_str(), "--push-state" | "-push-state") {
             static_mode_stack.push(static_link_mode);
-            key_ops.push(StaticKeyOp::Str("flag", arg.clone()));
+            feed_str(&mut hasher, "flag", arg);
             i += 1;
             continue;
         }
         if matches!(arg.as_str(), "--pop-state" | "-pop-state") {
-            static_link_mode = static_mode_stack.pop()?;
-            key_ops.push(StaticKeyOp::Str("flag", arg.clone()));
+            static_link_mode = static_mode_stack.pop().ok_or("ineligible_unbalanced_pop_state")?;
+            feed_str(&mut hasher, "flag", arg);
             i += 1;
             continue;
         }
@@ -4207,7 +3713,7 @@ pub fn analyze_prelink_candidate(
             "-Bstatic" | "--Bstatic" | "-dn" | "-non_shared" | "-static" | "--static"
         ) {
             static_link_mode = true;
-            key_ops.push(StaticKeyOp::Str("flag", arg.clone()));
+            feed_str(&mut hasher, "flag", arg);
             i += 1;
             continue;
         }
@@ -4216,14 +3722,17 @@ pub fn analyze_prelink_candidate(
             "-Bdynamic" | "--Bdynamic" | "-dy" | "-call_shared"
         ) {
             static_link_mode = false;
-            key_ops.push(StaticKeyOp::Str("flag", arg.clone()));
+            feed_str(&mut hasher, "flag", arg);
             i += 1;
             continue;
         }
 
         // Normalize output-only flags whose paths vary per job without affecting ThinLTO objects.
         if matches!(arg.as_str(), "-o" | "--dependency-file" | "-Map" | "--Map") {
-            key_ops.push(StaticKeyOp::Str("flag_out", arg.clone()));
+            if rewritten_args.get(i + 1).is_none() {
+                return Err("ineligible_missing_flag_value");
+            }
+            feed_str(&mut hasher, "flag_out", arg);
             i += 2;
             continue;
         }
@@ -4236,31 +3745,35 @@ pub fn analyze_prelink_candidate(
             && !arg.starts_with("-optimize-")
             && !arg.starts_with("-output")
         {
-            key_ops.push(StaticKeyOp::Str("flag_out", "-o".to_string()));
+            feed_str(&mut hasher, "flag_out", "-o");
             i += 1;
             continue;
         }
         if arg.starts_with("--dependency-file=") || arg.starts_with("--Map=") {
-            key_ops.push(StaticKeyOp::Str(
+            feed_str(
+                &mut hasher,
                 "flag_out",
-                arg.split('=').next().unwrap_or(arg).to_string(),
-            ));
+                arg.split('=').next().unwrap_or(arg),
+            );
             i += 1;
             continue;
         }
 
         // Normalize `-L <dir>` / `-L<dir>` / `--library-path=<dir>` / `-library-path=<dir>`:
         // search dirs were already collected globally in pre-pass 2; here we record the normalized
-        // flag into `key_ops`.
+        // flag into `hasher`.
         if matches!(arg.as_str(), "-L" | "--library-path" | "-library-path") {
-            let dir_arg = rewritten_args.get(i + 1)?;
+            let dir_arg = rewritten_args
+                .get(i + 1)
+                .ok_or("ineligible_missing_flag_value")?;
             let (tag, val) = normalize_lib_search_dir_entry(
                 dir_arg,
                 sandbox_cwd,
                 roots,
                 sysroot_host.as_deref(),
-            )?;
-            key_ops.push(StaticKeyOp::Str(tag, val));
+            )
+            .ok_or("ineligible_lib_search_dir")?;
+            feed_str(&mut hasher, tag, &val);
             i += 2;
             continue;
         }
@@ -4274,8 +3787,9 @@ pub fn analyze_prelink_candidate(
                 sandbox_cwd,
                 roots,
                 sysroot_host.as_deref(),
-            )?;
-            key_ops.push(StaticKeyOp::Str(tag, val));
+            )
+            .ok_or("ineligible_lib_search_dir")?;
+            feed_str(&mut hasher, tag, &val);
             i += 1;
             continue;
         }
@@ -4283,8 +3797,10 @@ pub fn analyze_prelink_candidate(
         // Resolve `-l <spec>` / `-l<spec>` / `--library <spec>` / `-library <spec>` to its exact
         // file content digest (fail closed if unresolved).
         if matches!(arg.as_str(), "-l" | "--library" | "-library") {
-            flush_local_run(&mut key_ops, &mut local_undef_syms, &mut local_defined_syms);
-            let spec = rewritten_args.get(i + 1)?;
+            flush_local_run(&mut hasher, &mut in_local_run, &mut local_run_count)?;
+            let spec = rewritten_args
+                .get(i + 1)
+                .ok_or("ineligible_missing_flag_value")?;
             let lib_digest = resolve_dash_l_library(
                 spec,
                 static_link_mode,
@@ -4293,10 +3809,11 @@ pub fn analyze_prelink_candidate(
                 &allowed_ro_roots,
                 &job_dir_canon,
                 prelink_cache,
-                &mut ro_llvm_hashes,
-            )?;
-            key_ops.push(StaticKeyOp::Str("dash_l_spec", spec.clone()));
-            key_ops.push(StaticKeyOp::Str("dash_l_digest", lib_digest));
+                &mut upstream_files,
+            )
+            .ok_or("ineligible_unresolved_dash_l")?;
+            feed_str(&mut hasher, "dash_l_spec", spec);
+            feed_str(&mut hasher, "dash_l_digest", &lib_digest);
             i += 2;
             continue;
         }
@@ -4306,7 +3823,7 @@ pub fn analyze_prelink_candidate(
             .or_else(|| arg.strip_prefix("-library=").filter(|s| !s.is_empty()))
             .or_else(|| arg.strip_prefix("-l").filter(|s| !s.is_empty()))
         {
-            flush_local_run(&mut key_ops, &mut local_undef_syms, &mut local_defined_syms);
+            flush_local_run(&mut hasher, &mut in_local_run, &mut local_run_count)?;
             let lib_digest = resolve_dash_l_library(
                 spec,
                 static_link_mode,
@@ -4315,65 +3832,67 @@ pub fn analyze_prelink_candidate(
                 &allowed_ro_roots,
                 &job_dir_canon,
                 prelink_cache,
-                &mut ro_llvm_hashes,
-            )?;
-            key_ops.push(StaticKeyOp::Str("dash_l_spec", spec.to_string()));
-            key_ops.push(StaticKeyOp::Str("dash_l_digest", lib_digest));
+                &mut upstream_files,
+            )
+            .ok_or("ineligible_unresolved_dash_l")?;
+            feed_str(&mut hasher, "dash_l_spec", spec);
+            feed_str(&mut hasher, "dash_l_digest", &lib_digest);
             i += 1;
             continue;
         }
 
-        // Two-argument non-input flags (e.g. `-z relro`, `-m elf_x86_64`).
+        // Two-argument non-input flags (e.g. `-z relro`, `-m elf_x86_64`, `-u sym`).
         if arg_takes_next_value(arg) {
-            let val = rewritten_args.get(i + 1)?;
+            let val = rewritten_args
+                .get(i + 1)
+                .ok_or("ineligible_missing_flag_value")?;
             // Reject file-referencing plugin-opt values (e.g. `-plugin-opt sample-profile=...`).
             if matches!(arg.as_str(), "-plugin-opt" | "--plugin-opt")
                 && (val.starts_with("sample-profile=")
                     || val.starts_with("cs-profile")
                     || val.contains('/'))
             {
-                return None;
+                return Err("ineligible_disqualifying_plugin_opt");
             }
-            if flag_disables_promoted_local_elision(arg, Some(val)) {
-                allow_promoted_local_elision = false;
-            }
-            key_ops.push(StaticKeyOp::Str("flag2", arg.clone()));
-            key_ops.push(StaticKeyOp::Str("val2", val.clone()));
+            parse_linker_flag_symbols(arg, Some(val), &mut flag_sym_hashes)?;
+            feed_str(&mut hasher, "flag2", arg);
+            feed_str(&mut hasher, "val2", val);
             i += 2;
             continue;
         }
 
         // Single-token linker flags.
         if arg.starts_with('-') {
-            if flag_disables_promoted_local_elision(arg, None) {
-                allow_promoted_local_elision = false;
-            }
+            parse_linker_flag_symbols(arg, None, &mut flag_sym_hashes)?;
             // Skip thread count flags so varying thread limits never bust the ThinLTO cache.
             if arg.starts_with("--threads=") || arg.starts_with("-threads=") {
                 i += 1;
                 continue;
             }
-            key_ops.push(StaticKeyOp::Str("flag", arg.clone()));
+            feed_str(&mut hasher, "flag", arg);
             i += 1;
             continue;
         }
 
         // Staged native `.o` extracted from a mixed `.rlib` into `dtlto/native/`.
         if let Some(rel_native) = arg.strip_prefix(&native_prefix) {
-            flush_local_run(&mut key_ops, &mut local_undef_syms, &mut local_defined_syms);
+            flush_local_run(&mut hasher, &mut in_local_run, &mut local_run_count)?;
             if rel_native.is_empty()
                 || rel_native.contains('/')
                 || rel_native == "."
                 || rel_native == ".."
             {
-                return None;
+                return Err("ineligible_bad_native_path");
             }
             let native_dir = dtlto_host_dir.join("native");
             let mut f = safe_fs::open_confined_regular_file(&native_dir, Path::new(rel_native))
-                .ok()?;
-            let (digest, _) = safe_fs::hash_opened_file_streaming(&mut f).ok()?;
-            prelink_cache.collect_llvm_hashes_for_opened_file(&digest, &mut f, &mut ro_llvm_hashes)?;
-            key_ops.push(StaticKeyOp::Str("staged_native", digest));
+                .map_err(|_| "ineligible_native_open")?;
+            let (digest, _) =
+                safe_fs::hash_opened_file_streaming(&mut f).map_err(|_| "ineligible_native_hash")?;
+            let canon_native = fs::canonicalize(native_dir.join(rel_native))
+                .unwrap_or_else(|_| native_dir.join(rel_native));
+            upstream_files.push(canon_native, digest.clone());
+            feed_str(&mut hasher, "staged_native", &digest);
             i += 1;
             continue;
         }
@@ -4383,9 +3902,11 @@ pub fn analyze_prelink_candidate(
             && bc_name.ends_with(".bc")
             && !bc_name.contains('/')
         {
-            flush_local_run(&mut key_ops, &mut local_undef_syms, &mut local_defined_syms);
-            let (bc_digest, _) = staged_bc_digests.get(bc_name)?;
-            key_ops.push(StaticKeyOp::Str("bc", bc_digest.clone()));
+            flush_local_run(&mut hasher, &mut in_local_run, &mut local_run_count)?;
+            let (bc_digest, _) = staged_bc_digests
+                .get(bc_name)
+                .ok_or("ineligible_missing_staged_bc_digest")?;
+            feed_str(&mut hasher, "bc", bc_digest);
             all_bc_names.push(bc_name.to_string());
             if !in_start_lib {
                 unconditional_bc_names.push(bc_name.to_string());
@@ -4396,19 +3917,24 @@ pub fn analyze_prelink_candidate(
         }
 
         // Regular input file argument (`.rlib`, `.a`, `.so`, `.o`, CRT objects).
-        match resolve_sandbox_arg_to_host_file(arg, sandbox_cwd, roots).ok()? {
+        match resolve_sandbox_arg_to_host_file(arg, sandbox_cwd, roots)
+            .map_err(|_| "ineligible_input_resolve")?
+        {
             ResolvedSandboxFile::ReadOnly {
                 host_path,
                 canonical_manifest_key,
             } => {
-                flush_local_run(&mut key_ops, &mut local_undef_syms, &mut local_defined_syms);
+                flush_local_run(&mut hasher, &mut in_local_run, &mut local_run_count)?;
                 // Fast-path ELF / standard archive inputs using `input_rlib_digests`; route any
                 // non-ELF/non-AR positional input (e.g. GNU ld text scripts or thin archives)
                 // through `hash_resolved_library_file` so script targets are recursively hashed
                 // and thin archives fail closed.
                 let (mut f, meta, canon_path) =
-                    open_confined_ro_regular_file(&host_path, &allowed_ro_roots)?;
-                let digest = if opened_file_is_elf_or_ar(&mut f)? {
+                    open_confined_ro_regular_file(&host_path, &allowed_ro_roots)
+                        .ok_or("ineligible_ro_open")?;
+                let digest = if opened_file_is_elf_or_ar(&mut f)
+                    .ok_or("ineligible_ro_magic")?
+                {
                     let digest = canonical_manifest_key
                         .as_deref()
                         .and_then(|k| input_rlib_digests.get(k))
@@ -4421,12 +3947,9 @@ pub fn analyze_prelink_candidate(
                                 &meta,
                                 memoize,
                             )
-                        })?;
-                    prelink_cache.collect_llvm_hashes_for_opened_file(
-                        &digest,
-                        &mut f,
-                        &mut ro_llvm_hashes,
-                    )?;
+                        })
+                        .ok_or("ineligible_ro_digest")?;
+                    upstream_files.push(canon_path, digest.clone());
                     digest
                 } else {
                     drop(f);
@@ -4440,116 +3963,56 @@ pub fn analyze_prelink_candidate(
                         &allowed_ro_roots,
                         &job_dir_canon,
                         prelink_cache,
-                        &mut ro_llvm_hashes,
+                        &mut upstream_files,
                         0,
                         &mut active_stack,
                         &mut remaining_visits,
-                    )?
+                    )
+                    .ok_or("ineligible_ro_script")?
                 };
-                key_ops.push(StaticKeyOp::Str("imm_file", digest));
+                feed_str(&mut hasher, "imm_file", &digest);
             }
             ResolvedSandboxFile::Writable { root_dir, rel_path } => {
                 // Fail closed if a local writable `.o` appears after any `.bc` input or inside
                 // `--start-lib ... --end-lib`.
                 if saw_any_bc || in_start_lib {
-                    return None;
+                    return Err("ineligible_writable_obj_order");
                 }
-                let mut file = safe_fs::open_confined_regular_file(&root_dir, &rel_path).ok()?;
-                let (obj_digest, _) = safe_fs::hash_opened_file_streaming(&mut file).ok()?;
-                let syms = extract_elf64_rel_symbols_from_file(file, false).ok()??;
+                let mut file = safe_fs::open_confined_regular_file(&root_dir, &rel_path)
+                    .map_err(|_| "ineligible_writable_open")?;
+                let (obj_digest, _) = safe_fs::hash_opened_file_streaming(&mut file)
+                    .map_err(|_| "ineligible_writable_hash")?;
+                let syms = extract_elf64_rel_symbols_from_file(file, false)
+                    .map_err(|_| "ineligible_writable_elf")?
+                    .ok_or("ineligible_writable_not_rel")?;
                 local_obj_digests.push((root_dir, rel_path, obj_digest));
                 local_undef_syms.extend(syms.undef_syms);
                 local_defined_syms.extend(syms.defined_syms);
-                key_ops.push(StaticKeyOp::Str("local_obj", "1".to_string()));
+                in_local_run = true;
             }
         }
         i += 1;
     }
 
-    flush_local_run(&mut key_ops, &mut local_undef_syms, &mut local_defined_syms);
+    flush_local_run(&mut hasher, &mut in_local_run, &mut local_run_count)?;
 
     if !saw_any_bc || in_start_lib {
-        return None;
+        return Err("ineligible_missing_bc_or_unclosed_lib");
     }
 
-    let allow_elision = allow_promoted_local_elision && local_run_count <= 1;
-    for op in key_ops {
-        match op {
-            StaticKeyOp::Str(tag, val) => feed_str(&mut hasher, tag, &val),
-            StaticKeyOp::LocalRun {
-                mut undefs,
-                mut defs,
-            } => {
-                undefs.sort_unstable();
-                undefs.dedup();
-                defs.sort_unstable();
-                defs.dedup();
+    local_undef_syms.sort_unstable();
+    local_undef_syms.dedup();
+    local_defined_syms.sort_unstable();
+    local_defined_syms.dedup();
+    flag_sym_hashes.sort_unstable();
+    flag_sym_hashes.dedup();
 
-                let promoted_local_defs: HashSet<String> = if allow_elision {
-                    let mut disqualified: HashSet<&str> = HashSet::new();
-                    for (name, binding, visibility, is_common) in defs.iter() {
-                        let hash = parse_llvm_thinlto_promoted_local_hash(name);
-                        if *is_common
-                            || *binding != STB_GLOBAL
-                            || *visibility != STV_HIDDEN
-                            || hash.is_none_or(|h| ro_llvm_hashes.contains(&h))
-                        {
-                            disqualified.insert(name.as_str());
-                        }
-                    }
-                    for (name, binding, visibility) in undefs.iter() {
-                        if *binding != STB_GLOBAL
-                            || !matches!(*visibility, STV_DEFAULT | STV_HIDDEN)
-                        {
-                            disqualified.insert(name.as_str());
-                        }
-                    }
-                    defs.iter()
-                        .filter(|(name, binding, visibility, is_common)| {
-                            !*is_common
-                                && is_llvm_thinlto_promoted_local_def(name, *binding, *visibility)
-                                && !disqualified.contains(name.as_str())
-                        })
-                        .map(|(name, _, _, _)| name.clone())
-                        .collect()
-                } else {
-                    HashSet::new()
-                };
-
-                let kept_undefs: Vec<(String, u8, u8)> = undefs
-                    .into_iter()
-                    .filter(|(name, binding, visibility)| {
-                        !(*binding == STB_GLOBAL
-                            && matches!(*visibility, STV_DEFAULT | STV_HIDDEN)
-                            && promoted_local_defs.contains(name.as_str()))
-                    })
-                    .collect();
-                let kept_defs: Vec<(String, u8, u8, bool)> = defs
-                    .into_iter()
-                    .filter(|(name, _, _, is_common)| {
-                        !(!*is_common && promoted_local_defs.contains(name.as_str()))
-                    })
-                    .collect();
-
-                if kept_undefs.is_empty() && kept_defs.is_empty() {
-                    continue;
-                }
-                feed_str(&mut hasher, "local_run_begin", "1");
-                for (name, binding, visibility) in kept_undefs {
-                    feed_str(&mut hasher, "local_undef", &name);
-                    hasher.update(&[binding, visibility]);
-                }
-                for (name, binding, visibility, is_common) in kept_defs {
-                    feed_str(&mut hasher, "local_def", &name);
-                    hasher.update(&[binding, visibility, u8::from(is_common)]);
-                }
-                feed_str(&mut hasher, "local_run_end", "1");
-            }
-        }
-    }
-
-    Some(PrelinkCandidate {
-        static_key: hasher.finalize().to_hex().to_string(),
+    Ok(PrelinkCandidate {
+        upstream_key: hasher.finalize().to_hex().to_string(),
+        local_undef_syms,
+        local_defined_syms,
+        upstream_files: upstream_files.files,
+        flag_sym_hashes,
         unconditional_bc_names,
         all_bc_names,
         local_obj_digests,
@@ -5058,7 +4521,7 @@ mod tests {
         )
         .expect("trailing -L + GNU ld libc.so script must resolve cleanly");
 
-        // Mutating the script target `libc.so.6` MUST change `static_key`.
+        // Mutating the script target `libc.so.6` MUST change `upstream_key`.
         let mut fake_elf_v2 = b"\x7fELF".to_vec();
         fake_elf_v2.extend_from_slice(b"v2-libc-payload-changed");
         fs::write(&libc_so_6, &fake_elf_v2).unwrap();
@@ -5078,7 +4541,7 @@ mod tests {
             None,
         )
         .expect("updated libc.so.6 must resolve");
-        assert_ne!(cand1.static_key, cand2.static_key);
+        assert_ne!(cand1.upstream_key, cand2.upstream_key);
 
         // Under `--sysroot`, missing `-lm` must fail closed (never fall back to worker host `/usr/lib`).
         let mut missing_args = args.clone();
@@ -5099,7 +4562,7 @@ mod tests {
                 &cache,
                 None,
             )
-            .is_none()
+            .is_err()
         );
     }
 
@@ -5115,8 +4578,16 @@ mod tests {
         let cache = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
         let dtlto_dir = tmp.path().join("dtlto");
         fs::create_dir_all(&dtlto_dir).unwrap();
-        fs::write(dtlto_dir.join("aaa.bc"), make_synthetic_bc(&[21, 20])).unwrap();
-        fs::write(dtlto_dir.join("regular_lto.bc"), make_synthetic_bc(&[21, 24])).unwrap();
+        fs::write(
+            dtlto_dir.join("aaa.bc"),
+            make_synthetic_bc_with_irsymtab(true, &["upstream_fn"], &[]),
+        )
+        .unwrap();
+        fs::write(
+            dtlto_dir.join("regular_lto.bc"),
+            make_synthetic_bc_with_irsymtab(false, &["reg_fn"], &[]),
+        )
+        .unwrap();
 
         let obj_path = tmp.path().join("thin_out_0.o");
         let obj_bytes = make_elf64_rel(
@@ -5130,7 +4601,11 @@ mod tests {
 
         // Missing unconditional .bc in entries -> fails closed (returns Ok(false)).
         let missing_uncond_cand = PrelinkCandidate {
-            static_key: "b".repeat(64),
+            upstream_key: "b".repeat(64),
+            local_undef_syms: Vec::new(),
+            local_defined_syms: Vec::new(),
+            upstream_files: Vec::new(),
+            flag_sym_hashes: Vec::new(),
             unconditional_bc_names: vec!["aaa.bc".to_string(), "regular_lto.bc".to_string()],
             all_bc_names: vec!["aaa.bc".to_string(), "regular_lto.bc".to_string()],
             local_obj_digests: Vec::new(),
@@ -5153,7 +4628,8 @@ mod tests {
                 .unwrap()
         );
 
-        // Even when compiled via Distribute, a FullLTO `.bc` in `all_bc_names` fails closed.
+        // Even when compiled via Distribute, a RegularLTO `.bc` (with valid irsymtab, no ThinLTO
+        // summary) in `all_bc_names` fails closed.
         assert!(
             !cache
                 .insert_from_completed_in_cas(
@@ -5179,7 +4655,11 @@ mod tests {
         );
 
         let base_cand = PrelinkCandidate {
-            static_key: "a".repeat(64),
+            upstream_key: "a".repeat(64),
+            local_undef_syms: Vec::new(),
+            local_defined_syms: Vec::new(),
+            upstream_files: Vec::new(),
+            flag_sym_hashes: Vec::new(),
             unconditional_bc_names: vec!["aaa.bc".to_string()],
             all_bc_names: vec!["aaa.bc".to_string()],
             local_obj_digests: Vec::new(),
@@ -5229,22 +4709,26 @@ mod tests {
         );
 
         // 1. Exact key match -> HIT.
-        assert!(cache.lookup_and_pin(&base_cand, &cas).is_some());
+        assert!(cache.lookup_and_pin(&base_cand, &cas).is_ok());
 
-        // 2. Different key (e.g., changed local_defined_syms) -> MISS.
+        // 2. Different upstream_key -> MISS.
         let diff_cand = PrelinkCandidate {
-            static_key: "c".repeat(64),
+            upstream_key: "c".repeat(64),
+            local_undef_syms: Vec::new(),
+            local_defined_syms: Vec::new(),
+            upstream_files: Vec::new(),
+            flag_sym_hashes: Vec::new(),
             unconditional_bc_names: vec!["aaa.bc".to_string()],
             all_bc_names: vec!["aaa.bc".to_string()],
             local_obj_digests: Vec::new(),
             ephemeral_empty_dirs: Vec::new(),
             split_dwarf_scope_dir: None,
         };
-        assert!(cache.lookup_and_pin(&diff_cand, &cas).is_none());
+        assert!(cache.lookup_and_pin(&diff_cand, &cas).is_err());
 
         // 3. Disk reload in fresh cache instance -> HIT.
         let cache2 = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
-        assert!(cache2.lookup_and_pin(&base_cand, &cas).is_some());
+        assert!(cache2.lookup_and_pin(&base_cand, &cas).is_ok());
     }
 
     #[test]
@@ -5343,11 +4827,11 @@ mod tests {
                 &cache,
                 None,
             )
-            .is_none()
+            .is_err()
         );
 
         // 2. `--push-state -Bstatic --pop-state` restores dynamic mode for `-lfoo`, so modifying
-        //    `libfoo.so` changes `static_key`.
+        //    `libfoo.so` changes `upstream_key`.
         let push_pop_args = vec![
             "-sysroot=/__shardc__/sysroot".to_string(),
             "/__shardc__/dtlto/aaa.bc".to_string(),
@@ -5374,7 +4858,7 @@ mod tests {
             None,
         )
         .expect("push-state/pop-state with -sysroot= must resolve")
-        .static_key;
+        .upstream_key;
 
         let mut foo_so_v2 = b"\x7fELF".to_vec();
         foo_so_v2.extend_from_slice(b"dynamic-foo-v2-changed");
@@ -5395,7 +4879,7 @@ mod tests {
             None,
         )
         .expect("updated libfoo.so must resolve")
-        .static_key;
+        .upstream_key;
         assert_ne!(k1, k2);
 
         // 3. Positional thin archive fails closed.
@@ -5420,7 +4904,7 @@ mod tests {
                 &cache,
                 None,
             )
-            .is_none()
+            .is_err()
         );
 
         // 4. `.llvm.lto` fat-LTO ELF object rejected.
@@ -5459,7 +4943,7 @@ mod tests {
                 &cache,
                 None,
             )
-            .is_none()
+            .is_err()
         );
         let arb_host_args = vec![
             format!("-L{}", emit_sr.display()),
@@ -5482,7 +4966,7 @@ mod tests {
                 &cache,
                 None,
             )
-            .is_none()
+            .is_err()
         );
 
         // 7. Self-referential / cyclic linker script fails closed immediately (no DoS).
@@ -5510,10 +4994,10 @@ mod tests {
                 &cache,
                 None,
             )
-            .is_none()
+            .is_err()
         );
 
-        // 8. Tenant isolation: distinct tenant_ids produce distinct static_keys.
+        // 8. Tenant isolation: distinct tenant_ids produce distinct upstream_keys.
         let k_a = analyze_prelink_candidate(
             &push_pop_args,
             "/__shardc__/emit",
@@ -5530,7 +5014,7 @@ mod tests {
             None,
         )
         .unwrap()
-        .static_key;
+        .upstream_key;
         let k_b = analyze_prelink_candidate(
             &push_pop_args,
             "/__shardc__/emit",
@@ -5547,7 +5031,7 @@ mod tests {
             None,
         )
         .unwrap()
-        .static_key;
+        .upstream_key;
         assert_ne!(k_a, k_b);
 
         // 9. Unclosed `--start-lib` and absolute `-l:/etc/passwd` fail closed.
@@ -5572,7 +5056,7 @@ mod tests {
                 &cache,
                 None,
             )
-            .is_none()
+            .is_err()
         );
         let abs_colon_args = vec![
             "--sysroot=/__shardc__/sysroot".to_string(),
@@ -5595,7 +5079,7 @@ mod tests {
                 &cache,
                 None,
             )
-            .is_none()
+            .is_err()
         );
     }
 
@@ -5614,9 +5098,21 @@ mod tests {
         let cache = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
         let dtlto_dir = tmp.path().join("dtlto");
         fs::create_dir_all(&dtlto_dir).unwrap();
-        fs::write(dtlto_dir.join("aaa.bc"), make_synthetic_bc(&[21, 20])).unwrap();
-        fs::write(dtlto_dir.join("bbb.bc"), make_synthetic_bc(&[21, 20])).unwrap();
-        fs::write(dtlto_dir.join("ccc.bc"), make_synthetic_bc(&[21, 20])).unwrap();
+        fs::write(
+            dtlto_dir.join("aaa.bc"),
+            make_synthetic_bc_with_irsymtab(true, &["sym_a"], &[]),
+        )
+        .unwrap();
+        fs::write(
+            dtlto_dir.join("bbb.bc"),
+            make_synthetic_bc_with_irsymtab(true, &["sym_b"], &[]),
+        )
+        .unwrap();
+        fs::write(
+            dtlto_dir.join("ccc.bc"),
+            make_synthetic_bc_with_irsymtab(true, &["sym_c"], &[]),
+        )
+        .unwrap();
 
         let lld_bin = tmp.path().join("rust-lld");
         fs::write(&lld_bin, b"lld").unwrap();
@@ -5722,10 +5218,10 @@ mod tests {
             Some("app_bin-1111")
         );
         let keys: HashSet<&str> = [
-            cand_off.static_key.as_str(),
-            cand_sd1.static_key.as_str(),
-            cand_sd2.static_key.as_str(),
-            cand_sd3.static_key.as_str(),
+            cand_off.upstream_key.as_str(),
+            cand_sd1.upstream_key.as_str(),
+            cand_sd2.upstream_key.as_str(),
+            cand_sd3.upstream_key.as_str(),
         ]
         .into_iter()
         .collect();
@@ -6129,24 +5625,35 @@ mod tests {
         ];
 
         for (label, cand, bad_entries) in bad_disk_cases {
+            let universe: Vec<[u8; 16]> = Vec::new();
+            let u_compressed = zstd::bulk::compress(PRELINK_UNIVERSE_MAGIC, 1).unwrap();
+            fs::write(cache.universe_disk_path(&cand.upstream_key), &u_compressed).unwrap();
+            let iface_digest = compute_interface_digest(
+                &cand.local_undef_syms,
+                &cand.local_defined_syms,
+                &universe,
+            );
             let persisted = Arc::new(PersistedPrelinkEntry {
                 schema: PRELINK_CACHE_SCHEMA_VERSION.to_string(),
-                static_key: cand.static_key.clone(),
+                upstream_key: cand.upstream_key.clone(),
+                interface_digest: iface_digest.clone(),
                 entries: bad_entries,
             });
-            let disk_path = cache.entry_disk_path(&cand.static_key);
+            let disk_path = cache.entry_disk_path(&cand.upstream_key, &iface_digest);
             let compressed =
                 zstd::bulk::compress(&serde_json::to_vec(persisted.as_ref()).unwrap(), 1).unwrap();
             fs::write(&disk_path, &compressed).unwrap();
+            let cache_key = (cand.upstream_key.clone(), iface_digest.clone());
             {
                 let mut guard = cache.inner.lock().unwrap();
                 guard
                     .entries
-                    .insert(cand.static_key.clone(), Arc::clone(&persisted));
-                guard.lru.push_back(cand.static_key.clone());
+                    .insert(cache_key.clone(), Arc::clone(&persisted));
+                guard.lru.push_back(cache_key.clone());
             }
-            assert!(
-                cache.lookup_and_pin(cand, &cas).is_none(),
+            assert_eq!(
+                cache.lookup_and_pin(cand, &cas).err(),
+                Some(PrelinkLookupMissReason::ValidationFailed),
                 "case {label} must be rejected by lookup_and_pin"
             );
             assert!(
@@ -6155,102 +5662,100 @@ mod tests {
             );
             let guard = cache.inner.lock().unwrap();
             assert!(
-                !guard.entries.contains_key(&cand.static_key),
+                !guard.entries.contains_key(&cache_key),
                 "case {label} must remove corrupt entry from memory"
             );
             assert!(
-                !guard.lru.iter().any(|k| k == &cand.static_key),
+                !guard.lru.iter().any(|k| k == &cache_key),
                 "case {label} must remove corrupt key from lru"
             );
         }
 
-        // 5. Legacy `thinlto_prelink_v4` file on disk is cleanly rejected and removed without panic.
-        let v4_path = cache.entry_disk_path(&cand_sd3.static_key);
+        // 5. Legacy `thinlto_prelink_v4` file on disk is cleanly rejected and removed without panic,
+        //    and `open()` deletes legacy single-key `*.json.zst` files.
+        let u_compressed = zstd::bulk::compress(PRELINK_UNIVERSE_MAGIC, 1).unwrap();
+        fs::write(cache.universe_disk_path(&cand_sd3.upstream_key), &u_compressed).unwrap();
+        let iface_sd3 = compute_interface_digest(
+            &cand_sd3.local_undef_syms,
+            &cand_sd3.local_defined_syms,
+            &[],
+        );
+        let v4_path = cache.entry_disk_path(&cand_sd3.upstream_key, &iface_sd3);
         let v4_json = serde_json::json!({
             "schema": "thinlto_prelink_v4",
-            "static_key": cand_sd3.static_key,
+            "upstream_key": cand_sd3.upstream_key,
+            "interface_digest": iface_sd3,
             "bc_name_to_obj": [["aaa.bc", obj_a_digest, obj_a.len()]],
         });
         let v4_zst = zstd::bulk::compress(&serde_json::to_vec(&v4_json).unwrap(), 1).unwrap();
         fs::write(&v4_path, &v4_zst).unwrap();
-        assert!(cache.lookup_and_pin(&cand_sd3, &cas).is_none());
+        assert_eq!(
+            cache.lookup_and_pin(&cand_sd3, &cas).err(),
+            Some(PrelinkLookupMissReason::ValidationFailed)
+        );
         assert!(
             !v4_path.exists(),
             "legacy v4 file must be evicted from disk on lookup"
         );
+
+        let legacy_single_key = cache.dir.join(format!("{}.json.zst", "f".repeat(64)));
+        fs::write(&legacy_single_key, &v4_zst).unwrap();
+        let _reopened = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
+        assert!(
+            !legacy_single_key.exists(),
+            "ThinLtoPrelinkCache::open must delete legacy single-key v4/v5/v6 files"
+        );
     }
 
     #[test]
-    fn llvm_thinlto_promoted_local_def_filter_matches_only_hidden_global_numeric_suffix() {
-        const STV_INTERNAL: u8 = 1;
-        const STV_PROTECTED: u8 = 3;
-
-        assert!(is_llvm_thinlto_promoted_local_def(
-            "anon.c30c1b20.0.llvm.4268453708298850515",
-            STB_GLOBAL,
-            STV_HIDDEN
-        ));
-        assert!(is_llvm_thinlto_promoted_local_def(
-            "_RNCINv_4demo.llvm.14552650823944847081",
-            STB_GLOBAL,
-            STV_HIDDEN
-        ));
-        assert!(is_llvm_thinlto_promoted_local_def(
-            "anon.0.llvm.0",
-            STB_GLOBAL,
-            STV_HIDDEN
-        ));
-        for &(name, binding, vis) in &[
-            ("anon.0.llvm.12345", STB_GLOBAL, STV_DEFAULT),
-            ("anon.0.llvm.12345", STB_GLOBAL, STV_INTERNAL),
-            ("anon.0.llvm.12345", STB_GLOBAL, STV_PROTECTED),
-            ("anon.0.llvm.12345", STB_LOCAL, STV_HIDDEN),
-            ("anon.0.llvm.12345", STB_WEAK, STV_HIDDEN),
-            ("anon.0.llvm.12345", STB_GNU_UNIQUE, STV_HIDDEN),
-            ("anon.0.llvm.abc", STB_GLOBAL, STV_HIDDEN),
-            ("anon.0.llvm.", STB_GLOBAL, STV_HIDDEN),
-            (".llvm.12345", STB_GLOBAL, STV_HIDDEN),
-            ("anon.0.llvm.0123", STB_GLOBAL, STV_HIDDEN),
-            ("anon.0.llvm.99999999999999999999", STB_GLOBAL, STV_HIDDEN),
-            ("anon.0.llvm.123456789012345678901", STB_GLOBAL, STV_HIDDEN),
-            ("plain_sym", STB_GLOBAL, STV_HIDDEN),
-        ] {
-            assert!(
-                !is_llvm_thinlto_promoted_local_def(name, binding, vis),
-                "unexpected match for ({name:?}, {binding}, {vis})"
-            );
-        }
-    }
-
-    #[test]
-    fn analyze_prelink_candidate_promoted_local_elision_soundness_and_bc_strtab_guard() {
-        const STV_INTERNAL: u8 = 1;
-        const STV_PROTECTED: u8 = 3;
-
+    fn prelink_v7_hits_when_local_bin_adds_new_private_and_global_functions_outside_universe() {
         let tmp = tempfile::tempdir().unwrap();
         let job_dir = tmp.path().join("job");
         let emit_dir = job_dir.join("emit");
         let deps_dir = job_dir.join("deps");
         let dtlto_dir = job_dir.join("dtlto");
-        let cache_dir = tmp.path().join("cache");
         fs::create_dir_all(&emit_dir).unwrap();
         fs::create_dir_all(&deps_dir).unwrap();
         fs::create_dir_all(&dtlto_dir).unwrap();
 
-        let lld_bin = tmp.path().join("fake-lld");
+        let cas = CasStore::open(
+            tmp.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let cache = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
+        let lld_bin = tmp.path().join("rust-lld");
         fs::write(&lld_bin, b"lld").unwrap();
-        let bc_bytes = b"BC\xc0\xdeplaceholder";
-        fs::write(dtlto_dir.join("aaa.bc"), bc_bytes).unwrap();
-        let bc_digest = blake3::hash(bc_bytes).to_hex().to_string();
-        let mut staged_bc = HashMap::new();
-        staged_bc.insert("aaa.bc".to_string(), (bc_digest, bc_bytes.len() as u64));
 
-        // Read-only separator object for cross-local-run test.
-        let ro_obj = make_elf64_rel(
-            &[(".text", 1, &[0x90], 0, 0)],
-            &[("ro_sep", STB_GLOBAL, STV_DEFAULT, 1)],
+        let bc_bytes = make_synthetic_bc_with_irsymtab(true, &["up_fn", "up_global"], &[]);
+        let bc_digest = blake3::hash(&bc_bytes).to_hex().to_string();
+        fs::write(dtlto_dir.join("up0.bc"), &bc_bytes).unwrap();
+        let mut staged_bc = HashMap::new();
+        staged_bc.insert("up0.bc".to_string(), (bc_digest, bc_bytes.len() as u64));
+
+        // Upstream read-only object defining `ro_up_sym`.
+        let ro_up = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[("ro_up_sym", STB_GLOBAL, 0, 1)],
         );
-        fs::write(deps_dir.join("ro_sep.o"), &ro_obj).unwrap();
+        fs::write(deps_dir.join("ro_up.o"), &ro_up).unwrap();
+
+        // Compiled ThinLTO `.o` stored in CAS.
+        let compiled_o = make_elf64_rel(
+            &[(".text", 1, &[0x90, 0xc3], 0, 0)],
+            &[("up_fn", STB_GLOBAL, 0, 1)],
+        );
+        let compiled_o_path = tmp.path().join("compiled.o");
+        fs::write(&compiled_o_path, &compiled_o).unwrap();
+        let compiled_o_digest = blake3::hash(&compiled_o).to_hex().to_string();
+        cas.put_verified_file(
+            &compiled_o_digest,
+            false,
+            &compiled_o_path,
+            Duration::from_secs(3600),
+        )
+        .unwrap();
 
         let roots = HostStagePathRoots {
             job_dir: job_dir.clone(),
@@ -6259,17 +5764,228 @@ mod tests {
             real_manifest_dir_mount: None,
             real_out_dir_mount: None,
         };
-        let cache = ThinLtoPrelinkCache::open(&cache_dir).unwrap();
 
-        let key_for = |args: &[String]| {
+        // Baseline single CGU calling `up_fn` + `ro_up_sym`.
+        let cgu0_v1 = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[
+                ("main", STB_GLOBAL, 0, 1),
+                ("up_fn", STB_GLOBAL, 0, SHN_UNDEF),
+                ("ro_up_sym", STB_GLOBAL, 0, SHN_UNDEF),
+            ],
+        );
+        fs::write(emit_dir.join("cgu0.rcgu.o"), &cgu0_v1).unwrap();
+
+        let args_v1 = vec![
+            "/__shardc__/emit/cgu0.rcgu.o".to_string(),
+            "/__shardc__/dtlto/up0.bc".to_string(),
+            "/__shardc__/deps/ro_up.o".to_string(),
+        ];
+        let cand_v1 = analyze_prelink_candidate(
+            &args_v1,
+            "/__shardc__/emit",
+            "/__shardc__/dtlto",
+            &dtlto_dir,
+            23,
+            "x86_64-unknown-linux-gnu",
+            "tenant-v7",
+            &lld_bin,
+            &roots,
+            &HashMap::new(),
+            &staged_bc,
+            &cache,
+            None,
+        )
+        .expect("v1 candidate must succeed");
+
+        assert!(
+            cache
+                .insert_from_completed_in_cas(
+                    &cand_v1,
+                    vec![PrelinkCachedObject {
+                        bc_name: "up0.bc".to_string(),
+                        obj_digest: compiled_o_digest,
+                        obj_raw_size: compiled_o.len() as u64,
+                        dwo: None,
+                    }],
+                    &dtlto_dir,
+                    &cas,
+                )
+                .unwrap()
+        );
+
+        // Now simulate editing the local binary crate:
+        // - +8 KiB new global function `new_big_fn` (not in U)
+        // - intra-local promoted call `helper.llvm.99999` (not in U)
+        // - an extra CGU `cgu1.rcgu.o` defining `extra_cgu_fn` (not in U)
+        // - an empty-globals local `.o` `empty.rcgu.o` (only STB_LOCAL)
+        let big_text = vec![0x90u8; 8192];
+        let cgu0_v2 = make_elf64_rel(
+            &[(".text", 1, &big_text, 0, 0)],
+            &[
+                ("main", STB_GLOBAL, 0, 1),
+                ("new_big_fn", STB_GLOBAL, 0, 1),
+                ("helper.llvm.99999", STB_GLOBAL, 2, SHN_UNDEF),
+                ("up_fn", STB_GLOBAL, 0, SHN_UNDEF),
+                ("ro_up_sym", STB_GLOBAL, 0, SHN_UNDEF),
+            ],
+        );
+        let cgu1_v2 = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[
+                ("extra_cgu_fn", STB_GLOBAL, 0, 1),
+                ("helper.llvm.99999", STB_GLOBAL, 2, 1),
+            ],
+        );
+        let empty_v2 = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[("pure_local_sym", STB_LOCAL, 0, 1)],
+        );
+        fs::write(emit_dir.join("cgu0.rcgu.o"), &cgu0_v2).unwrap();
+        fs::write(emit_dir.join("cgu1.rcgu.o"), &cgu1_v2).unwrap();
+        fs::write(emit_dir.join("empty.rcgu.o"), &empty_v2).unwrap();
+
+        let args_v2 = vec![
+            "/__shardc__/emit/cgu0.rcgu.o".to_string(),
+            "/__shardc__/emit/cgu1.rcgu.o".to_string(),
+            "/__shardc__/emit/empty.rcgu.o".to_string(),
+            "/__shardc__/dtlto/up0.bc".to_string(),
+            "/__shardc__/deps/ro_up.o".to_string(),
+        ];
+        let cand_v2 = analyze_prelink_candidate(
+            &args_v2,
+            "/__shardc__/emit",
+            "/__shardc__/dtlto",
+            &dtlto_dir,
+            23,
+            "x86_64-unknown-linux-gnu",
+            "tenant-v7",
+            &lld_bin,
+            &roots,
+            &HashMap::new(),
+            &staged_bc,
+            &cache,
+            None,
+        )
+        .expect("v2 candidate must succeed");
+        assert_eq!(cand_v1.upstream_key, cand_v2.upstream_key);
+        let hit = cache
+            .lookup_and_pin(&cand_v2, &cas)
+            .expect("adding non-universe globals, private calls, and extra CGUs must HIT");
+        assert_eq!(hit.entries.len(), 1);
+
+        // Verify `in_local_run` still emits `local_run_slot` when the single local run has 0
+        // global symbols (`empty.rcgu.o` alone), differing from zero-local-run args.
+        let empty_only_args = vec![
+            "/__shardc__/emit/empty.rcgu.o".to_string(),
+            "/__shardc__/dtlto/up0.bc".to_string(),
+            "/__shardc__/deps/ro_up.o".to_string(),
+        ];
+        let no_local_args = vec![
+            "/__shardc__/dtlto/up0.bc".to_string(),
+            "/__shardc__/deps/ro_up.o".to_string(),
+        ];
+        let cand_empty_local = analyze_prelink_candidate(
+            &empty_only_args,
+            "/__shardc__/emit",
+            "/__shardc__/dtlto",
+            &dtlto_dir,
+            23,
+            "x86_64-unknown-linux-gnu",
+            "tenant-v7",
+            &lld_bin,
+            &roots,
+            &HashMap::new(),
+            &staged_bc,
+            &cache,
+            None,
+        )
+        .unwrap();
+        let cand_no_local = analyze_prelink_candidate(
+            &no_local_args,
+            "/__shardc__/emit",
+            "/__shardc__/dtlto",
+            &dtlto_dir,
+            23,
+            "x86_64-unknown-linux-gnu",
+            "tenant-v7",
+            &lld_bin,
+            &roots,
+            &HashMap::new(),
+            &staged_bc,
+            &cache,
+            None,
+        )
+        .unwrap();
+        assert_ne!(
+            cand_empty_local.upstream_key, cand_no_local.upstream_key,
+            "empty-globals local run must still emit local_run_slot"
+        );
+    }
+
+    #[test]
+    fn prelink_v7_misses_when_local_bin_changes_interface_with_upstream_universe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let job_dir = tmp.path().join("job");
+        let emit_dir = job_dir.join("emit");
+        let dtlto_dir = job_dir.join("dtlto");
+        fs::create_dir_all(&emit_dir).unwrap();
+        fs::create_dir_all(&dtlto_dir).unwrap();
+
+        let cas = CasStore::open(
+            tmp.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let cache = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
+        let lld_bin = tmp.path().join("rust-lld");
+        fs::write(&lld_bin, b"lld").unwrap();
+
+        let bc_bytes = make_synthetic_bc_with_irsymtab(true, &["up_fn", "up_global"], &[]);
+        let bc_digest = blake3::hash(&bc_bytes).to_hex().to_string();
+        fs::write(dtlto_dir.join("up0.bc"), &bc_bytes).unwrap();
+        let mut staged_bc = HashMap::new();
+        staged_bc.insert("up0.bc".to_string(), (bc_digest, bc_bytes.len() as u64));
+
+        let compiled_o = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[("up_fn", STB_GLOBAL, 0, 1)],
+        );
+        let compiled_o_path = tmp.path().join("compiled.o");
+        fs::write(&compiled_o_path, &compiled_o).unwrap();
+        let compiled_o_digest = blake3::hash(&compiled_o).to_hex().to_string();
+        cas.put_verified_file(
+            &compiled_o_digest,
+            false,
+            &compiled_o_path,
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+
+        let roots = HostStagePathRoots {
+            job_dir: job_dir.clone(),
+            rustc_sysroot: tmp.path().join("rustc_sysroot"),
+            canonical_ws_rel_dir: None,
+            real_manifest_dir_mount: None,
+            real_out_dir_mount: None,
+        };
+        let args = vec![
+            "/__shardc__/emit/cgu0.rcgu.o".to_string(),
+            "/__shardc__/dtlto/up0.bc".to_string(),
+        ];
+
+        let analyze_with_syms = |syms: &[(&str, u8, u8, u16)]| {
+            let obj = make_elf64_rel(&[(".text", 1, &[0xc3], 0, 0)], syms);
+            fs::write(emit_dir.join("cgu0.rcgu.o"), obj).unwrap();
             analyze_prelink_candidate(
-                args,
+                &args,
                 "/__shardc__/emit",
                 "/__shardc__/dtlto",
                 &dtlto_dir,
                 23,
                 "x86_64-unknown-linux-gnu",
-                "t1",
+                "tenant-iface",
                 &lld_bin,
                 &roots,
                 &HashMap::new(),
@@ -6277,712 +5993,232 @@ mod tests {
                 &cache,
                 None,
             )
-            .expect("candidate must succeed")
-            .static_key
+            .unwrap()
         };
 
-        let write_obj = |name: &str, syms: &[(&str, u8, u8, u16)]| {
-            let bytes = make_elf64_rel(&[(".text", 1, &[0x90], 0, 0)], syms);
-            fs::write(emit_dir.join(name), bytes).unwrap();
-        };
-
-        let base_args = vec![
-            "/__shardc__/emit/cgu0.o".to_string(),
-            "/__shardc__/emit/cgu1.o".to_string(),
-            "/__shardc__/dtlto/aaa.bc".to_string(),
-        ];
-
-        // 1. Changing `.llvm.<u64>` hidden global def + intra-run UND (STV_HIDDEN or STV_DEFAULT)
-        // produces the exact same static_key.
-        write_obj(
-            "cgu0.o",
-            &[
-                ("main", STB_GLOBAL, STV_DEFAULT, 1),
-                ("anon.0.llvm.11111", STB_GLOBAL, STV_HIDDEN, SHN_UNDEF),
-                ("anon.1.llvm.11111", STB_GLOBAL, STV_DEFAULT, SHN_UNDEF),
-            ],
-        );
-        write_obj(
-            "cgu1.o",
-            &[
-                ("anon.0.llvm.11111", STB_GLOBAL, STV_HIDDEN, 1),
-                ("anon.1.llvm.11111", STB_GLOBAL, STV_HIDDEN, 1),
-                ("helper.llvm.11111", STB_GLOBAL, STV_HIDDEN, 1),
-            ],
-        );
-        let k_hash1 = key_for(&base_args);
-
-        write_obj(
-            "cgu0.o",
-            &[
-                ("main", STB_GLOBAL, STV_DEFAULT, 1),
-                ("anon.0.llvm.22222", STB_GLOBAL, STV_HIDDEN, SHN_UNDEF),
-                ("anon.1.llvm.22222", STB_GLOBAL, STV_DEFAULT, SHN_UNDEF),
-            ],
-        );
-        write_obj(
-            "cgu1.o",
-            &[
-                ("anon.0.llvm.22222", STB_GLOBAL, STV_HIDDEN, 1),
-                ("anon.1.llvm.22222", STB_GLOBAL, STV_HIDDEN, 1),
-                ("helper.llvm.22222", STB_GLOBAL, STV_HIDDEN, 1),
-            ],
-        );
-        let k_hash2 = key_for(&base_args);
-        assert_eq!(k_hash1, k_hash2, "changing crate-local .llvm.<u64> hashes must hit");
-
-        // 1b. Framing symmetry: local run containing only elided promoted symbols matches empty run.
-        write_obj("cgu0.o", &[("only_promoted.llvm.33333", STB_GLOBAL, STV_HIDDEN, 1)]);
-        write_obj("cgu1.o", &[]);
-        let k_only_promoted = key_for(&base_args);
-        write_obj("cgu0.o", &[]);
-        write_obj("cgu1.o", &[]);
-        let k_empty_local = key_for(&base_args);
-        assert_eq!(k_only_promoted, k_empty_local);
-
-        // 2. Unmatched UND foo.llvm.12345 (no promoted def in run) MUST change static_key.
-        write_obj(
-            "cgu0.o",
-            &[
-                ("main", STB_GLOBAL, STV_DEFAULT, 1),
-                ("foo.llvm.12345", STB_GLOBAL, STV_HIDDEN, SHN_UNDEF),
-            ],
-        );
-        write_obj("cgu1.o", &[]);
-        assert_ne!(key_for(&base_args), k_hash1);
-
-        // 3. SHN_COMMON def of foo.llvm.12345 MUST NOT be elided.
-        write_obj(
-            "cgu0.o",
-            &[
-                ("main", STB_GLOBAL, STV_DEFAULT, 1),
-                ("foo.llvm.12345", STB_GLOBAL, STV_HIDDEN, SHN_COMMON),
-            ],
-        );
-        write_obj("cgu1.o", &[]);
-        assert_ne!(key_for(&base_args), k_hash1);
-
-        // 4. Non-elidable UND (STB_WEAK / STV_PROTECTED / STV_INTERNAL) disqualifies promoted DEF.
-        for &(und_binding, und_vis) in &[
-            (STB_WEAK, STV_HIDDEN),
-            (STB_GLOBAL, STV_PROTECTED),
-            (STB_GLOBAL, STV_INTERNAL),
-        ] {
-            write_obj(
-                "cgu0.o",
-                &[
-                    ("main", STB_GLOBAL, STV_DEFAULT, 1),
-                    ("mix.llvm.12345", und_binding, und_vis, SHN_UNDEF),
-                ],
-            );
-            write_obj("cgu1.o", &[("mix.llvm.12345", STB_GLOBAL, STV_HIDDEN, 1)]);
-            let k_with_def = key_for(&base_args);
-
-            write_obj("cgu1.o", &[]);
-            let k_without_def = key_for(&base_args);
-            assert_ne!(
-                k_with_def, k_without_def,
-                "promoted DEF must not be elided when paired with non-elidable UND ({und_binding}, {und_vis})"
-            );
-        }
-
-        // 5. Mixed promoted + non-promoted DEF of the same name disqualifies elision.
-        for &(other_binding, other_vis, other_shndx) in &[
-            (STB_WEAK, STV_DEFAULT, 1),
-            (STB_GLOBAL, STV_DEFAULT, 1),
-            (STB_GLOBAL, STV_PROTECTED, 1),
-            (STB_GLOBAL, STV_HIDDEN, SHN_COMMON),
-        ] {
-            write_obj(
-                "cgu0.o",
-                &[
-                    ("main", STB_GLOBAL, STV_DEFAULT, 1),
-                    ("dup.llvm.12345", other_binding, other_vis, other_shndx),
-                ],
-            );
-            write_obj("cgu1.o", &[("dup.llvm.12345", STB_GLOBAL, STV_HIDDEN, 1)]);
-            let k_with_promoted = key_for(&base_args);
-
-            write_obj("cgu1.o", &[]);
-            let k_without_promoted = key_for(&base_args);
-            assert_ne!(
-                k_with_promoted, k_without_promoted,
-                "mixed promoted + non-promoted DEF ({other_binding}, {other_vis}, {other_shndx}) must not collide"
-            );
-        }
-
-        // 6. Cross-local-run DEF vs UND separated by read-only object MUST NOT collide.
-        let split_run_args = vec![
-            "/__shardc__/emit/cgu0.o".to_string(),
-            "/__shardc__/deps/ro_sep.o".to_string(),
-            "/__shardc__/emit/cgu1.o".to_string(),
-            "/__shardc__/dtlto/aaa.bc".to_string(),
-        ];
-        write_obj("cgu0.o", &[("cross.llvm.12345", STB_GLOBAL, STV_HIDDEN, 1)]);
-        write_obj(
-            "cgu1.o",
-            &[("cross.llvm.12345", STB_GLOBAL, STV_HIDDEN, SHN_UNDEF)],
-        );
-        let k_cross_with_def = key_for(&split_run_args);
-        write_obj("cgu0.o", &[]);
-        let k_cross_without_def = key_for(&split_run_args);
-        assert_ne!(
-            k_cross_with_def, k_cross_without_def,
-            "cross-local-run DEF must not be elided when another local run exists"
-        );
-
-        // 7. Linker flags referencing `.llvm.<digit>` or glob flags disable elision across all
-        // spellings (single/double dash, `=`, 2-arg, attached, `--wrap`, `--require-defined`,
-        // `--init`, `--fini`, `--defsym`, `--undefined-glob`, `--export-dynamic-symbol`).
-        let flag_cases: &[Vec<&str>] = &[
-            vec!["-u", "forced.llvm.12345"],
-            vec!["--undefined=forced.llvm.12345"],
-            vec!["-undefined=forced.llvm.12345"],
-            vec!["-undefined", "forced.llvm.12345"],
-            vec!["-uforced.llvm.12345"],
-            vec!["-e", "forced.llvm.12345"],
-            vec!["-entry", "forced.llvm.12345"],
-            vec!["--wrap=forced.llvm.12345"],
-            vec!["-wrap=forced.llvm.12345"],
-            vec!["-wrap", "forced.llvm.12345"],
-            vec!["--defsym=alias=forced.llvm.12345"],
-            vec!["-defsym=alias=forced.llvm.12345"],
-            vec!["-defsym", "alias=forced.llvm.12345"],
-            vec!["--require-defined=forced.llvm.12345"],
-            vec!["-require-defined", "forced.llvm.12345"],
-            vec!["--init=forced.llvm.12345"],
-            vec!["-init", "forced.llvm.12345"],
-            vec!["--fini=forced.llvm.12345"],
-            vec!["-fini", "forced.llvm.12345"],
-            vec!["--undefined-glob=forced*"],
-            vec!["-undefined-glob", "forced*"],
-            vec!["--export-dynamic-symbol=forced*"],
-            vec!["-export-dynamic-symbol", "forced*"],
-        ];
-        for flag_prefix in flag_cases {
-            let mut args: Vec<String> = flag_prefix.iter().map(|s| s.to_string()).collect();
-            args.push("/__shardc__/emit/cgu0.o".to_string());
-            args.push("/__shardc__/dtlto/aaa.bc".to_string());
-
-            write_obj(
-                "cgu0.o",
-                &[
-                    ("main", STB_GLOBAL, STV_DEFAULT, 1),
-                    ("forced.llvm.12345", STB_GLOBAL, STV_HIDDEN, 1),
-                    ("__wrap_forced.llvm.12345", STB_GLOBAL, STV_HIDDEN, 1),
-                ],
-            );
-            let k_with_def = key_for(&args);
-            write_obj("cgu0.o", &[("main", STB_GLOBAL, STV_DEFAULT, 1)]);
-            let k_without_def = key_for(&args);
-            assert_ne!(
-                k_with_def, k_without_def,
-                "flag {flag_prefix:?} must prevent elision of matching promoted local DEF"
-            );
-        }
-
-        // 7b. `-library-path <dir>` and `-end-lib` must not corrupt local-run boundary tracking.
-        let lib_path_args = vec![
-            "-library-path".to_string(),
-            "/__shardc__/deps".to_string(),
-            "/__shardc__/emit/cgu0.o".to_string(),
-            "-start-lib".to_string(),
-            "/__shardc__/dtlto/aaa.bc".to_string(),
-            "-end-lib".to_string(),
-        ];
-        write_obj(
-            "cgu0.o",
-            &[
-                ("main", STB_GLOBAL, STV_DEFAULT, 1),
-                ("clean.llvm.44444", STB_GLOBAL, STV_HIDDEN, 1),
-            ],
-        );
-        let k_lp1 = key_for(&lib_path_args);
-        write_obj(
-            "cgu0.o",
-            &[
-                ("main", STB_GLOBAL, STV_DEFAULT, 1),
-                ("clean.llvm.55555", STB_GLOBAL, STV_HIDDEN, 1),
-            ],
-        );
-        let k_lp2 = key_for(&lib_path_args);
-        assert_eq!(
-            k_lp1, k_lp2,
-            "-library-path and -start-lib/-end-lib must preserve single-local-run elision"
-        );
-
-        // 8. Read-only native `.o` AFTER local run referencing `foo.llvm.12345` disqualifies
-        // elision of `foo.llvm.12345` (Major 3 counterexample), while unrelated `.llvm.99999`
-        // in read-only inputs (e.g. ThinLTO libstd) still allows elision of `foo.llvm.12345`.
-        let ro_ref_obj = make_elf64_rel(
-            &[(".text", 1, &[0x90], 0, 0)],
-            &[
-                ("ro_user", STB_GLOBAL, STV_DEFAULT, 1),
-                ("foo.llvm.12345", STB_GLOBAL, STV_DEFAULT, SHN_UNDEF),
-            ],
-        );
-        fs::write(deps_dir.join("ro_ref.o"), &ro_ref_obj).unwrap();
-        let ro_after_args = vec![
-            "/__shardc__/emit/cgu0.o".to_string(),
-            "/__shardc__/deps/ro_ref.o".to_string(),
-            "/__shardc__/dtlto/aaa.bc".to_string(),
-        ];
-        write_obj(
-            "cgu0.o",
-            &[
-                ("main", STB_GLOBAL, STV_DEFAULT, 1),
-                ("foo.llvm.12345", STB_GLOBAL, STV_HIDDEN, 1),
-            ],
-        );
-        let k_ro_with = key_for(&ro_after_args);
-        write_obj(
-            "cgu0.o",
-            &[
-                ("main", STB_GLOBAL, STV_DEFAULT, 1),
-                ("foo.llvm.77777", STB_GLOBAL, STV_HIDDEN, 1),
-            ],
-        );
-        let k_ro_changed = key_for(&ro_after_args);
-        assert_ne!(
-            k_ro_with, k_ro_changed,
-            "read-only native input referencing .llvm.12345 must prevent elision"
-        );
-        write_obj(
-            "cgu0.o",
-            &[
-                ("main", STB_GLOBAL, STV_DEFAULT, 1),
-                ("foo.llvm.88888", STB_GLOBAL, STV_HIDDEN, 1),
-            ],
-        );
-        let k_ro_other = key_for(&ro_after_args);
-        assert_eq!(
-            k_ro_changed, k_ro_other,
-            "unrelated .llvm.<u64> hashes not present in read-only inputs must still elide"
-        );
-
-        // 8b. Staged native `.o` under `dtlto/native/` referencing `.llvm.12345` also disqualifies.
-        let staged_native_dir = dtlto_dir.join("native");
-        fs::create_dir_all(&staged_native_dir).unwrap();
-        fs::write(staged_native_dir.join("m0.o"), &ro_ref_obj).unwrap();
-        let staged_native_args = vec![
-            "/__shardc__/emit/cgu0.o".to_string(),
-            "/__shardc__/dtlto/native/m0.o".to_string(),
-            "/__shardc__/dtlto/aaa.bc".to_string(),
-        ];
-        write_obj(
-            "cgu0.o",
-            &[
-                ("main", STB_GLOBAL, STV_DEFAULT, 1),
-                ("foo.llvm.12345", STB_GLOBAL, STV_HIDDEN, 1),
-            ],
-        );
-        let k_sn_with = key_for(&staged_native_args);
-        write_obj("cgu0.o", &[("main", STB_GLOBAL, STV_DEFAULT, 1)]);
-        let k_sn_without = key_for(&staged_native_args);
-        assert_ne!(
-            k_sn_with, k_sn_without,
-            "staged native .o referencing .llvm.12345 must prevent elision"
-        );
-
-        // 9. Schema version bump rejects pre-guard `thinlto_prelink_v5` disk entries.
-        let v5_key = "a".repeat(64);
-        let v5_entry = PersistedPrelinkEntry {
-            schema: "thinlto_prelink_v5".to_string(),
-            static_key: v5_key.clone(),
-            entries: vec![PrelinkCachedObject {
-                bc_name: "aaa.bc".to_string(),
-                obj_digest: "b".repeat(64),
-                obj_raw_size: 16,
-                dwo: None,
-            }],
-        };
-        let v5_json = serde_json::to_vec(&v5_entry).unwrap();
-        let v5_zst = zstd::stream::encode_all(v5_json.as_slice(), 1).unwrap();
-        let v5_path = cache_dir
-            .join(PRELINK_CACHE_DIR_NAME)
-            .join(format!("{v5_key}.json.zst"));
-        fs::write(&v5_path, v5_zst).unwrap();
+        let cand_base = analyze_with_syms(&[
+            ("main", STB_GLOBAL, 0, 1),
+            ("up_fn", STB_GLOBAL, 0, SHN_UNDEF),
+        ]);
         assert!(
-            cache.load_entry(&v5_key).is_none(),
-            "stale thinlto_prelink_v5 disk entry must be rejected and evicted"
+            cache
+                .insert_from_completed_in_cas(
+                    &cand_base,
+                    vec![PrelinkCachedObject {
+                        bc_name: "up0.bc".to_string(),
+                        obj_digest: compiled_o_digest,
+                        obj_raw_size: compiled_o.len() as u64,
+                        dwo: None,
+                    }],
+                    &dtlto_dir,
+                    &cas,
+                )
+                .unwrap()
         );
-        assert!(!v5_path.exists());
+        assert!(cache.lookup_and_pin(&cand_base, &cas).is_ok());
+
+        // 1. Adding a UND symbol that is in U -> InterfaceChanged.
+        let cand_add_und = analyze_with_syms(&[
+            ("main", STB_GLOBAL, 0, 1),
+            ("up_fn", STB_GLOBAL, 0, SHN_UNDEF),
+            ("up_global", STB_GLOBAL, 0, SHN_UNDEF),
+        ]);
+        assert_eq!(
+            cache.lookup_and_pin(&cand_add_und, &cas).err(),
+            Some(PrelinkLookupMissReason::InterfaceChanged)
+        );
+
+        // 2. Removing a UND symbol that is in U -> InterfaceChanged.
+        let cand_rem_und = analyze_with_syms(&[("main", STB_GLOBAL, 0, 1)]);
+        assert_eq!(
+            cache.lookup_and_pin(&cand_rem_und, &cas).err(),
+            Some(PrelinkLookupMissReason::InterfaceChanged)
+        );
+
+        // 3. Overriding a DEF symbol that is in U -> InterfaceChanged.
+        let cand_override_def = analyze_with_syms(&[
+            ("main", STB_GLOBAL, 0, 1),
+            ("up_fn", STB_GLOBAL, 0, SHN_UNDEF),
+            ("up_global", STB_GLOBAL, 0, 1),
+        ]);
+        assert_eq!(
+            cache.lookup_and_pin(&cand_override_def, &cas).err(),
+            Some(PrelinkLookupMissReason::InterfaceChanged)
+        );
+
+        // 4. Adding `__start_my_sec` (or `__stop_my_sec`) to local_undef -> InterfaceChanged.
+        let cand_start_sec = analyze_with_syms(&[
+            ("main", STB_GLOBAL, 0, 1),
+            ("up_fn", STB_GLOBAL, 0, SHN_UNDEF),
+            ("__start_my_sec", STB_GLOBAL, 0, SHN_UNDEF),
+        ]);
+        assert_eq!(
+            cache.lookup_and_pin(&cand_start_sec, &cas).err(),
+            Some(PrelinkLookupMissReason::InterfaceChanged)
+        );
     }
 
     #[test]
-    fn bc_thinlto_summary_bitstream_promoted_suffix_guards_all_encodings() {
-        struct Bw {
-            bytes: Vec<u8>,
-            bit_len: usize,
+    fn prelink_v7_flag_parser_handles_defsym_wrap_attached_u_and_rejects_wildcards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let job_dir = tmp.path().join("job");
+        let emit_dir = job_dir.join("emit");
+        let deps_dir = job_dir.join("deps");
+        let dtlto_dir = job_dir.join("dtlto");
+        fs::create_dir_all(&emit_dir).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(&dtlto_dir).unwrap();
+
+        let cache = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
+        let lld_bin = tmp.path().join("rust-lld");
+        fs::write(&lld_bin, b"lld").unwrap();
+
+        let bc_bytes = make_synthetic_bc_with_irsymtab(true, &["up_fn"], &[]);
+        let bc_digest = blake3::hash(&bc_bytes).to_hex().to_string();
+        fs::write(dtlto_dir.join("up0.bc"), &bc_bytes).unwrap();
+        let mut staged_bc = HashMap::new();
+        staged_bc.insert("up0.bc".to_string(), (bc_digest, bc_bytes.len() as u64));
+
+        let empty_obj = make_elf64_rel(&[(".text", 1, &[0xc3], 0, 0)], &[]);
+        fs::write(emit_dir.join("cgu0.o"), &empty_obj).unwrap();
+        fs::write(emit_dir.join("cgu1.o"), &empty_obj).unwrap();
+        fs::write(deps_dir.join("ro_sep.o"), &empty_obj).unwrap();
+
+        let roots = HostStagePathRoots {
+            job_dir,
+            rustc_sysroot: tmp.path().join("rustc_sysroot"),
+            canonical_ws_rel_dir: None,
+            real_manifest_dir_mount: None,
+            real_out_dir_mount: None,
+        };
+
+        let analyze = |args: &[String]| {
+            analyze_prelink_candidate(
+                args,
+                "/__shardc__/emit",
+                "/__shardc__/dtlto",
+                &dtlto_dir,
+                23,
+                "x86_64-unknown-linux-gnu",
+                "tenant-flags",
+                &lld_bin,
+                &roots,
+                &HashMap::new(),
+                &staged_bc,
+                &cache,
+                None,
+            )
+        };
+
+        let good_args = vec![
+            "--defsym=a=b+4".to_string(),
+            "--defsym".to_string(),
+            "a2=b2+0x10".to_string(),
+            "-defsym=c=d".to_string(),
+            "--wrap=malloc".to_string(),
+            "-wrap".to_string(),
+            "free".to_string(),
+            "-uforced_sym".to_string(),
+            "-u".to_string(),
+            "sep_u".to_string(),
+            "--undefined=und_eq".to_string(),
+            "--require-defined=req_sym".to_string(),
+            "-e".to_string(),
+            "entry_sym".to_string(),
+            "--init=init_sym".to_string(),
+            "--fini=fini_sym".to_string(),
+            "--export-dynamic-symbol=exact_sym".to_string(),
+            // Must NOT be misparsed as attached `-u`!
+            "-undefined".to_string(),
+            "dynamic_lookup".to_string(),
+            "-undefined=error".to_string(),
+            "-unresolved-symbols=ignore-all".to_string(),
+            "-unique".to_string(),
+            "/__shardc__/emit/cgu0.o".to_string(),
+            "/__shardc__/dtlto/up0.bc".to_string(),
+        ];
+        let cand = analyze(&good_args).expect("valid symbol-naming flags must succeed");
+        for expected in [
+            "a",
+            "b",
+            "a2",
+            "b2",
+            "c",
+            "d",
+            "malloc",
+            "__wrap_malloc",
+            "__real_malloc",
+            "free",
+            "__wrap_free",
+            "__real_free",
+            "forced_sym",
+            "sep_u",
+            "und_eq",
+            "req_sym",
+            "entry_sym",
+            "init_sym",
+            "fini_sym",
+            "exact_sym",
+            "dynamic_lookup",
+        ] {
+            assert!(
+                cand.flag_sym_hashes
+                    .binary_search(&sym_name_hash128(expected))
+                    .is_ok(),
+                "missing expected flag symbol hash for {expected}"
+            );
         }
-        impl Bw {
-            fn new() -> Self {
-                Self {
-                    bytes: Vec::new(),
-                    bit_len: 0,
-                }
-            }
-            fn push_bits(&mut self, val: u64, n: u32) {
-                for b in 0..n {
-                    let bit = ((val >> b) & 1) as u8;
-                    let idx = self.bit_len / 8;
-                    let off = self.bit_len % 8;
-                    if idx >= self.bytes.len() {
-                        self.bytes.push(0);
-                    }
-                    self.bytes[idx] |= bit << off;
-                    self.bit_len += 1;
-                }
-            }
-            fn push_vbr(&mut self, mut val: u64, width: u32) {
-                let data_bits = width - 1;
-                let mask = (1u64 << data_bits) - 1;
-                let cont = 1u64 << data_bits;
-                loop {
-                    let chunk = val & mask;
-                    val >>= data_bits;
-                    if val == 0 {
-                        self.push_bits(chunk, width);
-                        break;
-                    } else {
-                        self.push_bits(chunk | cont, width);
-                    }
-                }
-            }
-            fn align32(&mut self) {
-                while !self.bit_len.is_multiple_of(32) {
-                    self.push_bits(0, 1);
-                }
-            }
-            fn push_subblock(&mut self, parent_abw: u32, bid: u64, child_abw: u64, body: &[u8]) {
-                assert!(body.len().is_multiple_of(4));
-                self.push_bits(1, parent_abw); // ENTER_SUBBLOCK
-                self.push_vbr(bid, 8);
-                self.push_vbr(child_abw, 4);
-                self.align32();
-                self.push_bits((body.len() / 4) as u64, 32);
-                for &b in body {
-                    self.push_bits(u64::from(b), 8);
-                }
-            }
-            fn push_end_block(&mut self, abw: u32) {
-                self.push_bits(0, abw);
-                self.align32();
-            }
-            fn finish_aligned(mut self) -> Vec<u8> {
-                self.align32();
-                self.bytes
-            }
+        for bogus in ["x10", "ndefined", "ndefined=error", "nresolved-symbols=ignore-all", "nique"]
+        {
+            assert!(
+                cand.flag_sym_hashes
+                    .binary_search(&sym_name_hash128(bogus))
+                    .is_err(),
+                "unexpected bogus flag symbol hash for {bogus}"
+            );
         }
 
-        let char6_enc = |b: u8| -> u64 {
-            match b {
-                b'a'..=b'z' => u64::from(b - b'a'),
-                b'A'..=b'Z' => u64::from(b - b'A') + 26,
-                b'0'..=b'9' => u64::from(b - b'0') + 52,
-                b'.' => 62,
-                b'_' => 63,
-                _ => panic!("non-char6 byte {b}"),
-            }
-        };
+        // Wildcards and malformed defsym fail closed.
+        for bad_flag in [
+            vec!["--undefined-glob=foo*".to_string()],
+            vec!["-undefined-glob".to_string(), "foo*".to_string()],
+            vec!["--export-dynamic-symbol=foo*".to_string()],
+            vec!["-export-dynamic-symbol".to_string(), "bar?".to_string()],
+            vec!["--export-dynamic-symbol=baz[0]".to_string()],
+        ] {
+            let mut args = bad_flag.clone();
+            args.push("/__shardc__/dtlto/up0.bc".to_string());
+            assert_eq!(
+                analyze(&args).err(),
+                Some("ineligible_wildcard_flag"),
+                "flag {bad_flag:?} must fail with ineligible_wildcard_flag"
+            );
+        }
 
-        // Helper: build a valid STRTAB_BLOCK with [Literal(1), Blob] abbreviation.
-        let build_strtab_blob_block = |payload: &[u8]| -> Vec<u8> {
-            let mut b = Bw::new();
-            // DEFINE_ABBREV (id=2, abw=3): 2 ops: Literal(1), Blob(enc=5).
-            b.push_bits(2, 3);
-            b.push_vbr(2, 5);
-            b.push_bits(1, 1);
-            b.push_vbr(1, 8); // Literal(1)
-            b.push_bits(0, 1);
-            b.push_bits(5, 3); // Blob
-            // Abbrev record id=4: Blob len + align32 + raw bytes + align32.
-            b.push_bits(4, 3);
-            b.push_vbr(payload.len() as u64, 6);
-            b.align32();
-            for &byte in payload {
-                b.push_bits(u64::from(byte), 8);
-            }
-            b.align32();
-            b.push_end_block(3);
-            b.finish_aligned()
-        };
+        for bad_defsym in ["--defsym=no_equals", "--defsym==empty_lhs", "-defsym=lhs="] {
+            let args = vec![bad_defsym.to_string(), "/__shardc__/dtlto/up0.bc".to_string()];
+            assert_eq!(
+                analyze(&args).err(),
+                Some("ineligible_malformed_defsym"),
+                "flag {bad_defsym} must fail with ineligible_malformed_defsym"
+            );
+        }
 
-        // Helper: build a valid STRTAB_BLOCK with unabbreviated VBR(6) bytes.
-        let build_strtab_unabbrev_block = |payload: &[u8]| -> Vec<u8> {
-            let mut b = Bw::new();
-            b.push_bits(3, 3); // UNABBREV_RECORD
-            b.push_vbr(1, 6); // STRTAB_BLOB
-            b.push_vbr(payload.len() as u64, 6);
-            for &byte in payload {
-                b.push_vbr(u64::from(byte), 6);
-            }
-            b.push_end_block(3);
-            b.finish_aligned()
-        };
+        // Multi-local-run fails closed even when both local `.o`s have 0 global symbols!
+        let multi_local_args = vec![
+            "/__shardc__/emit/cgu0.o".to_string(),
+            "/__shardc__/deps/ro_sep.o".to_string(),
+            "/__shardc__/emit/cgu1.o".to_string(),
+            "/__shardc__/dtlto/up0.bc".to_string(),
+        ];
+        assert_eq!(
+            analyze(&multi_local_args).err(),
+            Some("ineligible_multi_local_run")
+        );
+    }
 
-        // Helper: wrap top-level blocks into a bitcode stream.
-        let wrap_top_level = |blocks: &[(u64, u64, Vec<u8>)]| -> Vec<u8> {
-            let mut out = Bw::new();
-            for &b in b"BC\xc0\xde" {
-                out.push_bits(u64::from(b), 8);
-            }
-            for (bid, abw, body) in blocks {
-                out.push_subblock(2, *bid, *abw, body);
-            }
-            out.finish_aligned()
-        };
-
-        // Helper: minimal ThinLTO MODULE_BLOCK body with custom inner records/subblocks.
-        let build_module_body = |extra: &dyn Fn(&mut Bw)| -> Vec<u8> {
-            let mut m = Bw::new();
-            // Empty GLOBALVAL_SUMMARY_BLOCK (20).
-            let mut sum = Bw::new();
-            sum.push_end_block(2);
-            m.push_subblock(3, 20, 2, &sum.finish_aligned());
-            extra(&mut m);
-            m.push_end_block(3);
-            m.finish_aligned()
-        };
-
-        // 1. Valid Blob STRTAB_BLOCK: clean passes, poisoned fails, 64 KiB boundary split fails.
-        let clean_mod = build_module_body(&|_| {});
-        let clean_blob_bc = wrap_top_level(&[
-            (8, 3, clean_mod.clone()),
-            (23, 3, build_strtab_blob_block(b"normal_sym\0llvm.memcpy\0")),
-        ]);
-        assert!(bc_bytes_have_thinlto_summary(&clean_blob_bc));
-
-        let poisoned_blob_bc = wrap_top_level(&[
-            (8, 3, clean_mod.clone()),
-            (23, 3, build_strtab_blob_block(b"normal_sym\0foo.llvm.12345\0")),
-        ]);
-        assert!(!bc_bytes_have_thinlto_summary(&poisoned_blob_bc));
-
-        // Straddle the 64 KiB BUF_SIZE boundary inside STRTAB_BLOCK Blob.
-        let mut boundary_payload = vec![b'a'; 65_536 - 3];
-        boundary_payload.extend_from_slice(b".llvm.7");
-        boundary_payload.extend_from_slice(b"tail\0");
-        let boundary_blob_bc = wrap_top_level(&[
-            (8, 3, clean_mod.clone()),
-            (23, 3, build_strtab_blob_block(&boundary_payload)),
-        ]);
-        assert!(!bc_bytes_have_thinlto_summary(&boundary_blob_bc));
-
-        // 2. Non-Blob unabbreviated STRTAB_BLOCK: clean passes, poisoned fails.
-        let clean_unabbrev_strtab = wrap_top_level(&[
-            (8, 3, clean_mod.clone()),
-            (23, 3, build_strtab_unabbrev_block(b"ok_sym\0")),
-        ]);
-        assert!(bc_bytes_have_thinlto_summary(&clean_unabbrev_strtab));
-        let poisoned_unabbrev_strtab = wrap_top_level(&[
-            (8, 3, clean_mod.clone()),
-            (23, 3, build_strtab_unabbrev_block(b"bar.llvm.9\0")),
-        ]);
-        assert!(!bc_bytes_have_thinlto_summary(&poisoned_unabbrev_strtab));
-
-        // 3. Unabbreviated MODULE_CODE_ASM (code 4) containing `.llvm.<digit>` fails closed,
-        // while MODULE_CODE_TRIPLE (code 2) is NOT treated as MODULE_CODE_ASM.
-        let unabbrev_asm_mod = build_module_body(&|m| {
-            let asm = b".globl x.llvm.42\n";
-            m.push_bits(3, 3); // UNABBREV_RECORD
-            m.push_vbr(4, 6); // MODULE_CODE_ASM = 4
-            m.push_vbr(asm.len() as u64, 6);
-            for &byte in asm {
-                m.push_vbr(u64::from(byte), 6);
-            }
-        });
-        assert!(!bc_bytes_have_thinlto_summary(&wrap_top_level(&[(
-            8,
-            3,
-            unabbrev_asm_mod,
-        )])));
-        let unabbrev_triple_mod = build_module_body(&|m| {
-            let triple = b"x86_64-unknown-linux-gnu.llvm.42";
-            m.push_bits(3, 3); // UNABBREV_RECORD
-            m.push_vbr(2, 6); // MODULE_CODE_TRIPLE = 2 (not ASM)
-            m.push_vbr(triple.len() as u64, 6);
-            for &byte in triple {
-                m.push_vbr(u64::from(byte), 6);
-            }
-        });
-        assert!(bc_bytes_have_thinlto_summary(&wrap_top_level(&[(
-            8,
-            3,
-            unabbrev_triple_mod,
-        )])));
-
-        // 4. Abbreviated MODULE_CODE_ASM ([Literal(4), Array, Fixed(8)], [Literal(4), Blob], and
-        // scalar-to-Array / scalar-to-Blob straddling).
-        let abbrev_asm_arr_mod = build_module_body(&|m| {
-            // DEFINE_ABBREV id=4: Literal(4), Array(3), Fixed(8)
-            m.push_bits(2, 3);
-            m.push_vbr(3, 5);
-            m.push_bits(1, 1);
-            m.push_vbr(4, 8);
-            m.push_bits(0, 1);
-            m.push_bits(3, 3); // Array
-            m.push_bits(0, 1);
-            m.push_bits(1, 3); // Fixed
-            m.push_vbr(8, 5);
-            // Record id=4
-            let asm = b"call foo.llvm.5\n";
-            m.push_bits(4, 3);
-            m.push_vbr(asm.len() as u64, 6);
-            for &byte in asm {
-                m.push_bits(u64::from(byte), 8);
-            }
-        });
-        assert!(!bc_bytes_have_thinlto_summary(&wrap_top_level(&[(
-            8,
-            3,
-            abbrev_asm_arr_mod,
-        )])));
-
-        let abbrev_asm_blob_mod = build_module_body(&|m| {
-            // DEFINE_ABBREV id=4: Literal(4), Blob(5)
-            m.push_bits(2, 3);
-            m.push_vbr(2, 5);
-            m.push_bits(1, 1);
-            m.push_vbr(4, 8);
-            m.push_bits(0, 1);
-            m.push_bits(5, 3); // Blob
-            let asm = b"jmp bar.llvm.0\n";
-            m.push_bits(4, 3);
-            m.push_vbr(asm.len() as u64, 6);
-            m.align32();
-            for &byte in asm {
-                m.push_bits(u64::from(byte), 8);
-            }
-            m.align32();
-        });
-        assert!(!bc_bytes_have_thinlto_summary(&wrap_top_level(&[(
-            8,
-            3,
-            abbrev_asm_blob_mod,
-        )])));
-
-        // Scalar-to-Array and Scalar-to-Blob straddling (`.llvm.` in scalars, digit in Array/Blob).
-        let abbrev_asm_scalar_arr_straddle = build_module_body(&|m| {
-            // DEFINE_ABBREV id=4: Literal(4), Fixed(8), Fixed(8), Fixed(8), Fixed(8), Fixed(8), Fixed(8), Array, Fixed(8)
-            m.push_bits(2, 3);
-            m.push_vbr(9, 5);
-            m.push_bits(1, 1);
-            m.push_vbr(4, 8);
-            for _ in 0..6 {
-                m.push_bits(0, 1);
-                m.push_bits(1, 3);
-                m.push_vbr(8, 5);
-            }
-            m.push_bits(0, 1);
-            m.push_bits(3, 3); // Array
-            m.push_bits(0, 1);
-            m.push_bits(1, 3); // Fixed
-            m.push_vbr(8, 5);
-            m.push_bits(4, 3);
-            for &byte in b".llvm." {
-                m.push_bits(u64::from(byte), 8);
-            }
-            m.push_vbr(2, 6);
-            m.push_bits(u64::from(b'9'), 8);
-            m.push_bits(u64::from(b'\n'), 8);
-        });
-        assert!(!bc_bytes_have_thinlto_summary(&wrap_top_level(&[(
-            8,
-            3,
-            abbrev_asm_scalar_arr_straddle,
-        )])));
-
-        let abbrev_asm_scalar_blob_straddle = build_module_body(&|m| {
-            // DEFINE_ABBREV id=4: Literal(4), 6 x Fixed(8), Blob
-            m.push_bits(2, 3);
-            m.push_vbr(8, 5);
-            m.push_bits(1, 1);
-            m.push_vbr(4, 8);
-            for _ in 0..6 {
-                m.push_bits(0, 1);
-                m.push_bits(1, 3);
-                m.push_vbr(8, 5);
-            }
-            m.push_bits(0, 1);
-            m.push_bits(5, 3); // Blob
-            m.push_bits(4, 3);
-            for &byte in b".llvm." {
-                m.push_bits(u64::from(byte), 8);
-            }
-            m.push_vbr(2, 6);
-            m.align32();
-            m.push_bits(u64::from(b'8'), 8);
-            m.push_bits(u64::from(b'\n'), 8);
-            m.align32();
-        });
-        assert!(!bc_bytes_have_thinlto_summary(&wrap_top_level(&[(
-            8,
-            3,
-            abbrev_asm_scalar_blob_straddle,
-        )])));
-
-        // 5. VALUE_SYMTAB_BLOCK (block 14) with Char6-encoded VST_CODE_ENTRY (both inline and via
-        // BLOCKINFO block 0): clean passes, poisoned fails.
-        let build_vst_char6 = |sym: &[u8], use_blockinfo: bool| -> Vec<u8> {
-            let mut vst = Bw::new();
-            if !use_blockinfo {
-                // DEFINE_ABBREV id=4: Literal(1), VBR(8), Array, Char6
-                vst.push_bits(2, 3);
-                vst.push_vbr(4, 5);
-                vst.push_bits(1, 1);
-                vst.push_vbr(1, 8);
-                vst.push_bits(0, 1);
-                vst.push_bits(2, 3);
-                vst.push_vbr(8, 5);
-                vst.push_bits(0, 1);
-                vst.push_bits(3, 3);
-                vst.push_bits(0, 1);
-                vst.push_bits(4, 3);
-            }
-            vst.push_bits(4, 3);
-            vst.push_vbr(7, 8); // valueid
-            vst.push_vbr(sym.len() as u64, 6);
-            for &b in sym {
-                vst.push_bits(char6_enc(b), 6);
-            }
-            vst.push_end_block(3);
-            let vst_body = vst.finish_aligned();
-
-            let mod_body = build_module_body(&|m| {
-                m.push_subblock(3, 14, 3, &vst_body);
-            });
-            if use_blockinfo {
-                let mut bi = Bw::new();
-                // UNABBREV_RECORD SETBID(1) = [14]
-                bi.push_bits(3, 2);
-                bi.push_vbr(1, 6);
-                bi.push_vbr(1, 6);
-                bi.push_vbr(14, 6);
-                // DEFINE_ABBREV for block 14: Literal(1), VBR(8), Array, Char6
-                bi.push_bits(2, 2);
-                bi.push_vbr(4, 5);
-                bi.push_bits(1, 1);
-                bi.push_vbr(1, 8);
-                bi.push_bits(0, 1);
-                bi.push_bits(2, 3);
-                bi.push_vbr(8, 5);
-                bi.push_bits(0, 1);
-                bi.push_bits(3, 3);
-                bi.push_bits(0, 1);
-                bi.push_bits(4, 3);
-                bi.push_end_block(2);
-                wrap_top_level(&[(0, 2, bi.finish_aligned()), (8, 3, mod_body)])
-            } else {
-                wrap_top_level(&[(8, 3, mod_body)])
-            }
-        };
-        assert!(bc_bytes_have_thinlto_summary(&build_vst_char6(b"safe_fn", false)));
-        assert!(!bc_bytes_have_thinlto_summary(&build_vst_char6(b"foo.llvm.123", false)));
-        assert!(bc_bytes_have_thinlto_summary(&build_vst_char6(b"safe_fn", true)));
-        assert!(!bc_bytes_have_thinlto_summary(&build_vst_char6(b"foo.llvm.123", true)));
-
-        // 6. End-to-end `insert_from_completed_in_cas` rejects a poisoned `.bc` and accepts clean.
+    #[test]
+    fn prelink_v7_corrupt_universe_file_is_deleted_and_returns_universe_corrupt() {
         let tmp = tempfile::tempdir().unwrap();
         let cas = CasStore::open(
             tmp.path().join("cas"),
@@ -6990,184 +6226,80 @@ mod tests {
             64 * 1024 * 1024,
         )
         .unwrap();
-        let cache = ThinLtoPrelinkCache::open(&tmp.path().join("prelink")).unwrap();
+        let cache = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
         let dtlto_dir = tmp.path().join("dtlto");
         fs::create_dir_all(&dtlto_dir).unwrap();
-        let obj_bytes = b"fake-native-obj";
+        fs::write(
+            dtlto_dir.join("aaa.bc"),
+            make_synthetic_bc_with_irsymtab(true, &["up_fn"], &[]),
+        )
+        .unwrap();
+
+        let obj_bytes = make_elf64_rel(&[(".text", 1, &[0xc3], 0, 0)], &[]);
         let obj_path = tmp.path().join("obj.o");
-        fs::write(&obj_path, obj_bytes).unwrap();
-        let obj_digest = blake3::hash(obj_bytes).to_hex().to_string();
+        fs::write(&obj_path, &obj_bytes).unwrap();
+        let obj_digest = blake3::hash(&obj_bytes).to_hex().to_string();
         cas.put_verified_file(&obj_digest, false, &obj_path, Duration::from_secs(3600))
             .unwrap();
-        let entries = vec![PrelinkCachedObject {
-            bc_name: "mod0.bc".to_string(),
-            obj_digest,
-            obj_raw_size: obj_bytes.len() as u64,
-            dwo: None,
-        }];
+
         let cand = PrelinkCandidate {
-            static_key: "c".repeat(64),
-            unconditional_bc_names: vec!["mod0.bc".to_string()],
-            all_bc_names: vec!["mod0.bc".to_string()],
+            upstream_key: "e".repeat(64),
+            local_undef_syms: Vec::new(),
+            local_defined_syms: Vec::new(),
+            upstream_files: Vec::new(),
+            flag_sym_hashes: Vec::new(),
+            unconditional_bc_names: vec!["aaa.bc".to_string()],
+            all_bc_names: vec!["aaa.bc".to_string()],
             local_obj_digests: Vec::new(),
             ephemeral_empty_dirs: Vec::new(),
             split_dwarf_scope_dir: None,
         };
-        fs::write(dtlto_dir.join("mod0.bc"), &poisoned_blob_bc).unwrap();
-        assert!(
-            !cache
-                .insert_from_completed_in_cas(&cand, entries.clone(), &dtlto_dir, &cas)
-                .unwrap(),
-            "insert_from_completed_in_cas must reject poisoned STRTAB_BLOCK .bc"
-        );
-        fs::write(dtlto_dir.join("mod0.bc"), &clean_blob_bc).unwrap();
         assert!(
             cache
-                .insert_from_completed_in_cas(&cand, entries, &dtlto_dir, &cas)
-                .unwrap(),
-            "insert_from_completed_in_cas must accept clean ThinLTO STRTAB_BLOCK .bc"
+                .insert_from_completed_in_cas(
+                    &cand,
+                    vec![PrelinkCachedObject {
+                        bc_name: "aaa.bc".to_string(),
+                        obj_digest,
+                        obj_raw_size: obj_bytes.len() as u64,
+                        dwo: None,
+                    }],
+                    &dtlto_dir,
+                    &cas,
+                )
+                .unwrap()
         );
 
-        // 7. Chunk-boundary tests for `scan_opened_file_llvm_promoted_hashes` across 64 KiB
-        // BUF_SIZE: exact 64 KiB EOF, 20-digit u64::MAX straddling byte 65,536, and 21-digit
-        // overflow straddling byte 65,536.
-        let mut buf_exact_eof = vec![b'x'; 65_536 - 12];
-        buf_exact_eof.extend_from_slice(b"a.llvm.12345");
-        assert_eq!(buf_exact_eof.len(), 65_536);
-        let p_eof = tmp.path().join("exact_64k_eof.bin");
-        fs::write(&p_eof, &buf_exact_eof).unwrap();
-        let mut f_eof = File::open(&p_eof).unwrap();
+        let universe_path = cache.universe_disk_path(&cand.upstream_key);
+        assert!(universe_path.exists());
+
+        // 1. Corrupt zstd payload -> deleted and returns UniverseCorruptOrMissing.
+        fs::write(&universe_path, b"not-valid-zstd-universe").unwrap();
+        let cache_reloaded1 = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
         assert_eq!(
-            scan_opened_file_llvm_promoted_hashes(&mut f_eof).unwrap(),
-            vec![12345]
+            cache_reloaded1.lookup_and_pin(&cand, &cas).err(),
+            Some(PrelinkLookupMissReason::UniverseCorruptOrMissing)
+        );
+        assert!(
+            !universe_path.exists(),
+            "corrupt .universe.zst must be deleted from disk"
         );
 
-        let mut buf_straddle = vec![b'x'; 65_536 - 10];
-        // `.llvm.1844` before 65,536, `6744073709551615\0` after 65,536 -> u64::MAX!
-        buf_straddle.extend_from_slice(b".llvm.18446744073709551615\0");
-        // 21-digit overflow straddling a second 64 KiB boundary -> must NOT be inserted.
-        buf_straddle.resize(131_072 - 12, b'y');
-        buf_straddle.extend_from_slice(b".llvm.123456789012345678901\0");
-        let p_str = tmp.path().join("straddle_64k.bin");
-        fs::write(&p_str, &buf_straddle).unwrap();
-        let mut f_str = File::open(&p_str).unwrap();
+        // 2. Valid zstd + magic, but unsorted [u8; 16] hashes -> deleted and returns UniverseCorruptOrMissing.
+        let mut unsorted_raw = PRELINK_UNIVERSE_MAGIC.to_vec();
+        unsorted_raw.extend_from_slice(&[2u8; 16]);
+        unsorted_raw.extend_from_slice(&[1u8; 16]);
+        let unsorted_zst = zstd::bulk::compress(&unsorted_raw, 1).unwrap();
+        fs::write(&universe_path, &unsorted_zst).unwrap();
+        let cache_reloaded2 = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
         assert_eq!(
-            scan_opened_file_llvm_promoted_hashes(&mut f_str).unwrap(),
-            vec![u64::MAX]
+            cache_reloaded2.lookup_and_pin(&cand, &cas).err(),
+            Some(PrelinkLookupMissReason::UniverseCorruptOrMissing)
         );
-
-        // 8. Real rustc ThinLTO `.bc` verification: clean `global_asm!("nop")` passes, and
-        // `global_asm!` referencing `.llvm.12345` fails closed (even when STRTAB_BLOCK is stripped).
-        if std::process::Command::new("rustc")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
-            let clean_rs = tmp.path().join("clean_asm.rs");
-            let clean_bc = tmp.path().join("clean_asm.bc");
-            fs::write(
-                &clean_rs,
-                "core::arch::global_asm!(\"nop\");\npub fn f(x: u64) -> u64 { x.wrapping_add(1) }\n",
-            )
-            .unwrap();
-            let st_clean = std::process::Command::new("rustc")
-                .args([
-                    "--crate-type=rlib",
-                    "-C",
-                    "lto=thin",
-                    "-C",
-                    "embed-bitcode=yes",
-                    "--emit=llvm-bc",
-                    "-o",
-                ])
-                .arg(&clean_bc)
-                .arg(&clean_rs)
-                .status()
-                .unwrap();
-            assert!(st_clean.success());
-            assert!(
-                bc_file_has_thinlto_summary(&clean_bc),
-                "real rustc ThinLTO .bc with clean global_asm! must pass"
-            );
-
-            let bad_rs = tmp.path().join("bad_asm.rs");
-            let bad_bc = tmp.path().join("bad_asm.bc");
-            fs::write(
-                &bad_rs,
-                "core::arch::global_asm!(\".globl bad_sym.llvm.12345\\nbad_sym.llvm.12345:\\n\");\npub fn g(x: u64) -> u64 { x.wrapping_add(2) }\n",
-            )
-            .unwrap();
-            let st_bad = std::process::Command::new("rustc")
-                .args([
-                    "--crate-type=rlib",
-                    "-C",
-                    "lto=thin",
-                    "-C",
-                    "embed-bitcode=yes",
-                    "--emit=llvm-bc",
-                    "-o",
-                ])
-                .arg(&bad_bc)
-                .arg(&bad_rs)
-                .status()
-                .unwrap();
-            assert!(st_bad.success());
-            assert!(
-                !bc_file_has_thinlto_summary(&bad_bc),
-                "real rustc ThinLTO .bc with .llvm.12345 in global_asm! must fail closed"
-            );
-
-            // Also strip trailing SYMTAB/STRTAB blocks after MODULE_BLOCK so the test directly
-            // exercises MODULE_CODE_ASM (code 4) inside MODULE_BLOCK.
-            let raw_bad = fs::read(&bad_bc).unwrap();
-            assert_eq!(&raw_bad[..4], b"BC\xc0\xde");
-            // Walk top-level blocks and keep only blocks before STRTAB_BLOCK (23).
-            let mut stripped = raw_bad[..4].to_vec();
-            let mut bit_pos: usize = 32;
-            let read_u_bits = |data: &[u8], bp: &mut usize, n: usize| -> Option<u64> {
-                let mut v = 0u64;
-                for b in 0..n {
-                    let byte = *data.get(*bp / 8)?;
-                    v |= u64::from((byte >> (*bp % 8)) & 1) << b;
-                    *bp += 1;
-                }
-                Some(v)
-            };
-            let read_u_vbr = |data: &[u8], bp: &mut usize, w: usize| -> Option<u64> {
-                let cont = 1u64 << (w - 1);
-                let mask = cont - 1;
-                let mut res = 0u64;
-                let mut sh = 0usize;
-                loop {
-                    let p = read_u_bits(data, bp, w)?;
-                    res |= (p & mask) << sh;
-                    if (p & cont) == 0 {
-                        return Some(res);
-                    }
-                    sh += w - 1;
-                }
-            };
-            while bit_pos + 2 <= raw_bad.len() * 8 {
-                let blk_start_byte = bit_pos / 8;
-                let id = read_u_bits(&raw_bad, &mut bit_pos, 2).unwrap();
-                assert_eq!(id, 1);
-                let bid = read_u_vbr(&raw_bad, &mut bit_pos, 8).unwrap();
-                let _abw = read_u_vbr(&raw_bad, &mut bit_pos, 4).unwrap();
-                while !bit_pos.is_multiple_of(32) {
-                    bit_pos += 1;
-                }
-                let words = read_u_bits(&raw_bad, &mut bit_pos, 32).unwrap() as usize;
-                let blk_end_byte = (bit_pos / 8) + words * 4;
-                bit_pos = blk_end_byte * 8;
-                if bid != 23 {
-                    stripped.extend_from_slice(&raw_bad[blk_start_byte..blk_end_byte]);
-                }
-            }
-            assert!(
-                !bc_bytes_have_thinlto_summary(&stripped),
-                "real rustc MODULE_CODE_ASM (code 4) must reject .llvm.12345 even with STRTAB_BLOCK stripped"
-            );
-        }
+        assert!(
+            !universe_path.exists(),
+            "unsorted .universe.zst must be deleted from disk"
+        );
     }
 
     #[test]

@@ -2892,11 +2892,15 @@ async fn handle_dtlto_ipc_connection(
                 )?;
                 let mut cand_opt = None;
                 let mut hit_opt = None;
+                let mut prelink_miss_reason: Option<
+                    crate::worker::thinlto_prelink_cache::PrelinkLookupMissReason,
+                > = None;
+                let mut prelink_ineligible_reason: Option<&'static str> = None;
                 if staged.outcome.staged_bitcode_count > 0
                     && let (Some(prelink_cache), Some(cas)) =
                         (ctx.prelink_cache.as_ref(), ctx.cas.as_ref())
                 {
-                    cand_opt = crate::worker::thinlto_prelink_cache::analyze_prelink_candidate(
+                    match crate::worker::thinlto_prelink_cache::analyze_prelink_candidate(
                         &staged.outcome.rewritten_args,
                         &cwd,
                         crate::dtlto_validate::DTLTO_CANONICAL_DIR,
@@ -2910,12 +2914,26 @@ async fn handle_dtlto_ipc_connection(
                         &staged.staged_bc_digests,
                         prelink_cache,
                         split_dwarf_c.as_ref(),
-                    );
-                    if let Some(ref cand) = cand_opt {
-                        hit_opt = prelink_cache.lookup_and_pin(cand, cas);
+                    ) {
+                        Ok(cand) => {
+                            match prelink_cache.lookup_and_pin(&cand, cas) {
+                                Ok(hit) => hit_opt = Some(hit),
+                                Err(reason) => prelink_miss_reason = Some(reason),
+                            }
+                            cand_opt = Some(cand);
+                        }
+                        Err(reason) => {
+                            prelink_ineligible_reason = Some(reason);
+                        }
                     }
                 }
-                Ok::<_, crate::worker::rlib_unpack::UnpackRlibsError>((staged, cand_opt, hit_opt))
+                Ok::<_, crate::worker::rlib_unpack::UnpackRlibsError>((
+                    staged,
+                    cand_opt,
+                    hit_opt,
+                    prelink_miss_reason,
+                    prelink_ineligible_reason,
+                ))
             });
 
             let stage_res: Result<(String, Vec<crate::worker::rlib_unpack::RlibUnpackPinGuard>), String> =
@@ -2945,7 +2963,13 @@ async fn handle_dtlto_ipc_connection(
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) = None;
                         match join_res {
-                            Ok(Ok((mut staged, cand_opt, hit_opt))) => {
+                            Ok(Ok((
+                                mut staged,
+                                cand_opt,
+                                hit_opt,
+                                prelink_miss_reason,
+                                prelink_ineligible_reason,
+                            ))) => {
                                 async {
                                     let mut prelink_cache_hit = false;
                                     let mut pending_cas_pins = Vec::new();
@@ -3108,13 +3132,24 @@ async fn handle_dtlto_ipc_connection(
                                         if let Some(cand) = cand_opt {
                                             tracing::debug!(
                                                 job_id = %job_id,
-                                                static_key = %cand.static_key,
+                                                upstream_key = %cand.upstream_key,
+                                                miss_reason = prelink_miss_reason
+                                                    .map(|r| r.as_str())
+                                                    .unwrap_or("miss_fallback"),
                                                 "dtlto thinlto prelink cache MISS"
                                             );
                                             *abort_state
                                                 .pending_prelink
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner()) = Some(cand);
+                                        } else if let Some(ineligible_reason) =
+                                            prelink_ineligible_reason
+                                        {
+                                            tracing::debug!(
+                                                job_id = %job_id,
+                                                ineligible_reason,
+                                                "dtlto thinlto prelink cache INELIGIBLE"
+                                            );
                                         }
                                         if staged.outcome.staged_bitcode_count > 0 {
                                             crate::worker::thinlto_prelink_cache::stabilize_link_layout(
@@ -19650,77 +19685,6 @@ with open(out_dir + "/output.dwo", "wb") as f:
             }
         }
 
-        fn make_synthetic_bc(module_child_block_ids: &[u64]) -> Vec<u8> {
-            struct BitWriter {
-                bytes: Vec<u8>,
-                bit_len: usize,
-            }
-            impl BitWriter {
-                fn new() -> Self {
-                    Self {
-                        bytes: Vec::new(),
-                        bit_len: 0,
-                    }
-                }
-                fn push_bits(&mut self, val: u64, n: u32) {
-                    for b in 0..n {
-                        let bit = ((val >> b) & 1) as u8;
-                        let idx = self.bit_len / 8;
-                        let off = self.bit_len % 8;
-                        if idx >= self.bytes.len() {
-                            self.bytes.push(0);
-                        }
-                        self.bytes[idx] |= bit << off;
-                        self.bit_len += 1;
-                    }
-                }
-                fn push_vbr(&mut self, mut val: u64, width: u32) {
-                    let data_bits = width - 1;
-                    let mask = (1u64 << data_bits) - 1;
-                    let cont = 1u64 << data_bits;
-                    loop {
-                        let chunk = val & mask;
-                        val >>= data_bits;
-                        if val == 0 {
-                            self.push_bits(chunk, width);
-                            break;
-                        } else {
-                            self.push_bits(chunk | cont, width);
-                        }
-                    }
-                }
-                fn align32(&mut self) {
-                    while !self.bit_len.is_multiple_of(32) {
-                        self.push_bits(0, 1);
-                    }
-                }
-            }
-
-            let mut inner = BitWriter::new();
-            for &cid in module_child_block_ids {
-                inner.push_bits(1, 3); // ENTER_SUBBLOCK
-                inner.push_vbr(cid, 8);
-                inner.push_vbr(3, 4);
-                inner.align32();
-                inner.push_bits(1, 32);
-                inner.push_bits(0, 32);
-            }
-            inner.push_bits(0, 3); // END_BLOCK
-            inner.align32();
-            let inner_words = (inner.bytes.len() / 4) as u64;
-
-            let mut outer = BitWriter::new();
-            outer.push_bits(1, 2); // ENTER_SUBBLOCK at top-level
-            outer.push_vbr(8, 8); // MODULE_BLOCK_ID = 8
-            outer.push_vbr(3, 4); // abbrev_width = 3
-            outer.align32();
-            outer.push_bits(inner_words, 32);
-            let mut out = b"BC\xc0\xde".to_vec();
-            out.extend_from_slice(&outer.bytes);
-            out.extend_from_slice(&inner.bytes);
-            out
-        }
-
         fn build_ar(members: &[(&str, &[u8])]) -> Vec<u8> {
             let mut out = b"!<arch>\n".to_vec();
             for (name, data) in members {
@@ -19781,7 +19745,11 @@ with open(out_dir + "/output.dwo", "wb") as f:
         let rlib_cache =
             crate::worker::rlib_unpack::RlibUnpackCache::open(&cas_dir, 64 * 1024 * 1024).unwrap();
 
-        let bc0 = make_synthetic_bc(&[21, 20]);
+        let bc0 = crate::worker::thinlto_prelink_cache::make_synthetic_bc_with_irsymtab(
+            true,
+            &["dep_sym"],
+            &[],
+        );
         let bc0_digest = blake3::hash(&bc0).to_hex().to_string();
         let bc0_name = format!("{bc0_digest}.bc");
 
