@@ -1615,6 +1615,112 @@ fn has_explicit_std_flag(flags: &[String]) -> bool {
         .any(|f| f == "-ansi" || f.starts_with("-std=") || f.starts_with("--std="))
 }
 
+/// Strips GCC 11+ glibc `__attr_dealloc` expansions (`__attribute__ ((__malloc__ (dealloc, N)))`)
+/// that Clang <= 19 rejects with `error: '__malloc__' attribute takes no arguments`.
+/// Replaces each matched span in-place with ASCII spaces (preserving `\n` bytes) so all
+/// source line numbers and DWARF debug info remain unchanged. Leaves 0-argument
+/// `__attribute__ ((__malloc__))` intact.
+fn scrub_gcc_dealloc_malloc_attrs<'a>(input: &'a [u8]) -> Cow<'a, [u8]> {
+    const ATTR_KW: &[u8] = b"__attribute__";
+    const MALLOC_KW: &[u8] = b"__malloc__";
+    if input.len() < ATTR_KW.len() + MALLOC_KW.len() + 6 {
+        return Cow::Borrowed(input);
+    }
+
+    let skip_ws = |mut i: usize| -> usize {
+        while i < input.len() && input[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+
+    let mut owned: Option<Vec<u8>> = None;
+    let mut pos = 0;
+    while pos + ATTR_KW.len() <= input.len() {
+        let Some(rel) = input[pos..]
+            .windows(ATTR_KW.len())
+            .position(|w| w == ATTR_KW)
+        else {
+            break;
+        };
+        let start = pos + rel;
+        let after_attr = start + ATTR_KW.len();
+        let left_ok = start == 0 || !is_c_ident_byte(input[start - 1]);
+        let right_ok = after_attr == input.len() || !is_c_ident_byte(input[after_attr]);
+        if !left_ok || !right_ok {
+            pos = start + 1;
+            continue;
+        }
+
+        let mut i = skip_ws(after_attr);
+        if input.get(i) != Some(&b'(') {
+            pos = after_attr;
+            continue;
+        }
+        i = skip_ws(i + 1);
+        if input.get(i) != Some(&b'(') {
+            pos = after_attr;
+            continue;
+        }
+        i = skip_ws(i + 1);
+        if !input[i..].starts_with(MALLOC_KW)
+            || input
+                .get(i + MALLOC_KW.len())
+                .is_some_and(|&b| is_c_ident_byte(b))
+        {
+            pos = after_attr;
+            continue;
+        }
+        i = skip_ws(i + MALLOC_KW.len());
+        // Must have an argument list `(...)`; leave 0-arg `__attribute__((__malloc__))` untouched.
+        if input.get(i) != Some(&b'(') {
+            pos = after_attr;
+            continue;
+        }
+        i += 1;
+        let arg_limit = (i + 128).min(input.len());
+        let mut closed_arg = false;
+        while i < arg_limit {
+            match input[i] {
+                b')' => {
+                    closed_arg = true;
+                    i += 1;
+                    break;
+                }
+                b'(' | b';' | b'{' | b'}' => break,
+                _ => i += 1,
+            }
+        }
+        if !closed_arg {
+            pos = after_attr;
+            continue;
+        }
+        i = skip_ws(i);
+        if input.get(i) != Some(&b')') {
+            pos = after_attr;
+            continue;
+        }
+        i = skip_ws(i + 1);
+        if input.get(i) != Some(&b')') {
+            pos = after_attr;
+            continue;
+        }
+        let end = i + 1;
+        let buf = owned.get_or_insert_with(|| input.to_vec());
+        for b in &mut buf[start..end] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+        pos = end;
+    }
+
+    match owned {
+        Some(v) => Cow::Owned(v),
+        None => Cow::Borrowed(input),
+    }
+}
+
 /// Builds a pre-validated remote `ExecuteCRequest` when the invocation targets an
 /// allowlisted Darwin or Linux target with remote-safe flags, or returns `None`
 /// to stay on the local compiler.
@@ -1717,28 +1823,30 @@ pub fn build_remote_c_request<'a>(
     }
 
     let remote_preprocessed: Cow<'a, [u8]> = if is_gcc_compiler_banner(&identity.version_banner)
-        && inv.language_mode == "c"
+        && matches!(inv.language_mode.as_str(), "c" | "c++")
         && matches!(
             target_triple.as_str(),
             "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
         ) {
-        if !has_explicit_std_flag(&remote_compile_flags)
+        if inv.language_mode == "c"
+            && !has_explicit_std_flag(&remote_compile_flags)
             && (contains_subslice(normalized_preprocessed, b"typeof(nullptr)")
                 || contains_subslice(normalized_preprocessed, b"__typeof__(nullptr)"))
         {
             remote_compile_flags.push("-std=gnu23".to_string());
         }
+        let scrubbed = scrub_gcc_dealloc_malloc_attrs(normalized_preprocessed);
         let preamble = build_gcc_to_clang_compat_preamble(
             &target_triple,
             &inv.language_mode,
-            normalized_preprocessed,
+            scrubbed.as_ref(),
         );
         if preamble.is_empty() {
-            Cow::Borrowed(normalized_preprocessed)
+            scrubbed
         } else {
-            let mut combined = Vec::with_capacity(preamble.len() + normalized_preprocessed.len());
+            let mut combined = Vec::with_capacity(preamble.len() + scrubbed.len());
             combined.extend_from_slice(&preamble);
-            combined.extend_from_slice(normalized_preprocessed);
+            combined.extend_from_slice(scrubbed.as_ref());
             Cow::Owned(combined)
         }
     } else {
@@ -5062,6 +5170,66 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+
+        // 7. GCC glibc 2-arg `__attribute__ ((__malloc__ (dealloc, 1)))` is scrubbed to spaces
+        //    (preserving 0-arg `__attribute__ ((__malloc__))` and exact newline count), while
+        //    Clang pass-through leaves it untouched.
+        let pp_dealloc = b"# 1 \"stdlib.h\"\nextern void *my_alloc(unsigned long)\n  __attribute__ ((__malloc__)) __attribute__ ((__malloc__\n    (__builtin_free, 1)));\n";
+        let scrubbed = scrub_gcc_dealloc_malloc_attrs(pp_dealloc);
+        assert!(matches!(scrubbed, Cow::Owned(_)));
+        let scrubbed_str = std::str::from_utf8(scrubbed.as_ref()).unwrap();
+        assert!(
+            scrubbed_str.contains("__attribute__ ((__malloc__))"),
+            "0-arg __malloc__ must be preserved: {scrubbed_str}"
+        );
+        assert!(
+            !scrubbed_str.contains("__builtin_free"),
+            "2-arg __malloc__ must be scrubbed: {scrubbed_str}"
+        );
+        assert_eq!(
+            pp_dealloc.iter().filter(|&&b| b == b'\n').count(),
+            scrubbed.iter().filter(|&&b| b == b'\n').count(),
+            "line count must be preserved"
+        );
+        assert_eq!(pp_dealloc.len(), scrubbed.len());
+
+        let (req_dealloc, remote_pp_dealloc) = build_remote_c_request(
+            &base_args,
+            &inv,
+            &gcc_x86_identity,
+            &roots,
+            &env,
+            pp_dealloc,
+            "dealloc.o",
+            false,
+        )
+        .expect("GCC dealloc scrub request should succeed");
+        assert!(!contains_subslice(remote_pp_dealloc.as_ref(), b"__builtin_free"));
+        assert_eq!(
+            req_dealloc.preprocessed_digest,
+            blake3::hash(remote_pp_dealloc.as_ref()).to_hex().to_string()
+        );
+        assert_eq!(
+            req_dealloc.preprocessed_size_bytes,
+            remote_pp_dealloc.len() as u64
+        );
+
+        let (_, remote_pp_clang_dealloc) = build_remote_c_request(
+            &base_args,
+            &inv,
+            &clang_identity,
+            &roots,
+            &env,
+            pp_dealloc,
+            "dealloc.o",
+            false,
+        )
+        .expect("Clang dealloc pass-through should succeed");
+        assert!(matches!(remote_pp_clang_dealloc, Cow::Borrowed(_)));
+        assert!(contains_subslice(
+            remote_pp_clang_dealloc.as_ref(),
+            b"__builtin_free"
+        ));
     }
 
     #[tokio::test]
