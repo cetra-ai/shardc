@@ -546,6 +546,7 @@ pub fn discover_dtlto_clang_backends() -> Vec<DiscoveredDtltoClang> {
 }
 
 pub const ENV_SHARDC_BC_SPLIT_BIN: &str = "SHARDC_BC_SPLIT_BIN";
+pub const ENV_SHARDC_THIN_LINK_BIN: &str = "SHARDC_THIN_LINK_BIN";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlvmSplitTools {
@@ -559,6 +560,9 @@ pub struct LlvmSplitTools {
     /// Optional fused C++ `shardc-bc-split-{major}` helper that performs uniquify + split +
     /// dead-metadata pruning + ThinLTO summary emission in a single process.
     pub fused_split_bin: Option<PathBuf>,
+    /// Optional standalone C++ `shardc-thin-link-{major}` helper that performs
+    /// parallel ThinLTO symbol resolution, summary loading, and `.thinlto.bc` emission.
+    pub thin_link_bin: Option<PathBuf>,
 }
 
 impl LlvmSplitTools {
@@ -714,6 +718,7 @@ fn check_split_tools_dir(
             opt_bin: opt_versioned,
             libllvm_path,
             fused_split_bin: None,
+            thin_link_bin: None,
         });
     }
 
@@ -735,6 +740,7 @@ fn check_split_tools_dir(
                 opt_bin: opt_unversioned,
                 libllvm_path,
                 fused_split_bin: None,
+                thin_link_bin: None,
             });
         }
     }
@@ -742,7 +748,8 @@ fn check_split_tools_dir(
     None
 }
 
-fn discover_fused_split_bin(
+fn discover_named_llvm_helper_bin(
+    tool_base: &str,
     llvm_major: u32,
     llvm_split_bin: &Path,
     exe_dir: Option<&Path>,
@@ -768,7 +775,7 @@ fn discover_fused_split_bin(
         return Some(found);
     }
 
-    let versioned_name = format!("shardc-bc-split-{llvm_major}");
+    let versioned_name = format!("{tool_base}-{llvm_major}");
     if let Some(dir) = exe_dir.filter(|p| !p.as_os_str().is_empty())
         && let Some(found) = check_cand(&dir.join(&versioned_name))
     {
@@ -780,7 +787,7 @@ fn discover_fused_split_bin(
             return Some(found);
         }
         if allow_unversioned_in_llvm_dir && dir_has_llvm_major_segment(dir, llvm_major) {
-            return check_cand(&dir.join("shardc-bc-split"));
+            return check_cand(&dir.join(tool_base));
         }
         None
     };
@@ -814,6 +821,44 @@ fn discover_fused_split_bin(
     None
 }
 
+fn discover_fused_split_bin(
+    llvm_major: u32,
+    llvm_split_bin: &Path,
+    exe_dir: Option<&Path>,
+    system_dirs: &[&Path],
+    path_env: Option<&std::ffi::OsStr>,
+    env_override: Option<&Path>,
+) -> Option<PathBuf> {
+    discover_named_llvm_helper_bin(
+        "shardc-bc-split",
+        llvm_major,
+        llvm_split_bin,
+        exe_dir,
+        system_dirs,
+        path_env,
+        env_override,
+    )
+}
+
+fn discover_thin_link_bin(
+    llvm_major: u32,
+    llvm_split_bin: &Path,
+    exe_dir: Option<&Path>,
+    system_dirs: &[&Path],
+    path_env: Option<&std::ffi::OsStr>,
+    env_override: Option<&Path>,
+) -> Option<PathBuf> {
+    discover_named_llvm_helper_bin(
+        "shardc-thin-link",
+        llvm_major,
+        llvm_split_bin,
+        exe_dir,
+        system_dirs,
+        path_env,
+        env_override,
+    )
+}
+
 /// Hermetic discovery helper (tested directly with `system_dirs = &[]` and `path_env = None`
 /// so unit tests never touch host `/usr/bin` or `PATH`).
 /// Returns `None` immediately if `llvm_major < MIN_DTLTO_CLANG_MAJOR`.
@@ -840,9 +885,11 @@ pub(crate) fn discover_llvm_split_tools_in_dirs(
         &[],
         None,
         None,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn discover_llvm_split_tools_in_dirs_with_libs(
     llvm_major: u32,
     clang_bin: Option<&Path>,
@@ -851,6 +898,7 @@ fn discover_llvm_split_tools_in_dirs_with_libs(
     extra_lib_dirs: &[&Path],
     exe_dir: Option<&Path>,
     fused_env_override: Option<&Path>,
+    thin_link_env_override: Option<&Path>,
 ) -> Option<LlvmSplitTools> {
     if llvm_major < MIN_DTLTO_CLANG_MAJOR {
         return None;
@@ -912,6 +960,7 @@ fn discover_llvm_split_tools_in_dirs_with_libs(
                     opt_bin,
                     libllvm_path,
                     fused_split_bin: None,
+                    thin_link_bin: None,
                 });
                 break;
             }
@@ -926,6 +975,14 @@ fn discover_llvm_split_tools_in_dirs_with_libs(
         system_dirs,
         path_env,
         fused_env_override,
+    );
+    tools.thin_link_bin = discover_thin_link_bin(
+        llvm_major,
+        &tools.llvm_split_bin,
+        exe_dir,
+        system_dirs,
+        path_env,
+        thin_link_env_override,
     );
     Some(tools)
 }
@@ -980,6 +1037,9 @@ pub fn discover_llvm_split_tools(
     let fused_env_override = std::env::var_os(ENV_SHARDC_BC_SPLIT_BIN)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+    let thin_link_env_override = std::env::var_os(ENV_SHARDC_THIN_LINK_BIN)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     discover_llvm_split_tools_in_dirs_with_libs(
         llvm_major,
         clang_bin,
@@ -988,6 +1048,7 @@ pub fn discover_llvm_split_tools(
         &extra_lib_dirs,
         exe_dir.as_deref(),
         fused_env_override.as_deref(),
+        thin_link_env_override.as_deref(),
     )
 }
 
@@ -2473,6 +2534,7 @@ exit 0
                 opt_bin: opt_23.clone(),
                 libllvm_path: None,
                 fused_split_bin: None,
+                thin_link_bin: None,
             })
         );
 
@@ -2517,6 +2579,7 @@ exit 0
                 opt_bin: unversioned_dir.join("opt"),
                 libllvm_path: None,
                 fused_split_bin: None,
+                thin_link_bin: None,
             })
         );
 
@@ -2535,6 +2598,7 @@ exit 0
                 opt_bin: llvm23_bin_dir.join("opt"),
                 libllvm_path: None,
                 fused_split_bin: None,
+                thin_link_bin: None,
             })
         );
 
@@ -2549,6 +2613,7 @@ exit 0
                 opt_bin: sys_dir.join("opt-23"),
                 libllvm_path: None,
                 fused_split_bin: None,
+                thin_link_bin: None,
             })
         );
 
@@ -2562,6 +2627,7 @@ exit 0
                 opt_bin: path_dir.join("opt-23"),
                 libllvm_path: None,
                 fused_split_bin: None,
+                thin_link_bin: None,
             })
         );
 
@@ -2664,6 +2730,7 @@ exit 0
             &[],
             None,
             Some(&override_bin),
+            None,
         )
         .expect("should discover with matching override");
         assert_eq!(tools_override.fused_split_bin, Some(override_bin.clone()));
@@ -2681,6 +2748,7 @@ exit 0
             &[],
             None,
             Some(&override_bin),
+            None,
         )
         .expect("should fall through to matching anchor");
         assert_eq!(tools_fallthrough.fused_split_bin, Some(unversioned_fused));
@@ -2694,9 +2762,145 @@ exit 0
             &[],
             None,
             Some(&override_bin),
+            None,
         )
         .expect("should discover base tools even when no fused binary matches");
         assert_eq!(tools_fallthrough_none.fused_split_bin, None);
+    }
+
+    #[cfg(unix)]
+    fn write_test_exec_script(path: &Path, body: &str) {
+        let status = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "cat > \"$1\" && chmod 0755 \"$1\"",
+                "sh",
+                &path.to_string_lossy(),
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write as _;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(body.as_bytes())?;
+                }
+                child.wait()
+            })
+            .expect("write exec script via sh");
+        assert!(status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_thin_link_bin_finds_versioned_sibling_and_verifies_major() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor_dir = dir.path().join("anchor");
+        std::fs::create_dir_all(&anchor_dir).unwrap();
+
+        let clang_anchor = anchor_dir.join("clang-23");
+        write_test_exec_script(&clang_anchor, "#!/bin/sh\nexit 0\n");
+        write_test_exec_script(&anchor_dir.join("llvm-split-23"), "#!/bin/sh\nexit 0\n");
+        write_test_exec_script(&anchor_dir.join("opt-23"), "#!/bin/sh\nexit 0\n");
+
+        let thin_link_anchor = anchor_dir.join("shardc-thin-link-23");
+        write_test_exec_script(
+            &thin_link_anchor,
+            "#!/bin/sh\nprintf 'shardc-thin-link LLVM version 23.1.8\\n'\n",
+        );
+
+        let tools = discover_llvm_split_tools_in_dirs(23, Some(&clang_anchor), &[], None)
+            .expect("should discover tools with thin_link_bin");
+        assert_eq!(tools.thin_link_bin, Some(thin_link_anchor.clone()));
+
+        write_test_exec_script(
+            &thin_link_anchor,
+            "#!/bin/sh\nprintf 'shardc-thin-link LLVM version 22.1.0\\n'\n",
+        );
+        let tools_mismatch =
+            discover_llvm_split_tools_in_dirs(23, Some(&clang_anchor), &[], None)
+                .expect("should still discover base tools when thin_link_bin major mismatches");
+        assert_eq!(tools_mismatch.thin_link_bin, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_thin_link_bin_respects_env_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor_dir = dir.path().join("anchor");
+        let override_dir = dir.path().join("override");
+        std::fs::create_dir_all(&anchor_dir).unwrap();
+        std::fs::create_dir_all(&override_dir).unwrap();
+
+        let clang_anchor = anchor_dir.join("clang-23");
+        write_test_exec_script(&clang_anchor, "#!/bin/sh\nexit 0\n");
+        write_test_exec_script(&anchor_dir.join("llvm-split-23"), "#!/bin/sh\nexit 0\n");
+        write_test_exec_script(&anchor_dir.join("opt-23"), "#!/bin/sh\nexit 0\n");
+
+        let sibling_bin = anchor_dir.join("shardc-thin-link-23");
+        write_test_exec_script(
+            &sibling_bin,
+            "#!/bin/sh\nprintf 'shardc-thin-link LLVM version 23.1.8\\n'\n",
+        );
+
+        let override_bin = override_dir.join("custom-thin-link");
+        write_test_exec_script(
+            &override_bin,
+            "#!/bin/sh\nprintf 'shardc-thin-link LLVM version 23.1.8\\n'\n",
+        );
+
+        let tools_override = discover_llvm_split_tools_in_dirs_with_libs(
+            23,
+            Some(&clang_anchor),
+            &[],
+            None,
+            &[],
+            None,
+            None,
+            Some(&override_bin),
+        )
+        .expect("should discover with matching thin_link env override");
+        assert_eq!(tools_override.thin_link_bin, Some(override_bin.clone()));
+
+        // Mismatched override falls back to sibling shardc-thin-link-23.
+        write_test_exec_script(
+            &override_bin,
+            "#!/bin/sh\nprintf 'shardc-thin-link LLVM version 22.1.0\\n'\n",
+        );
+        let tools_fallback = discover_llvm_split_tools_in_dirs_with_libs(
+            23,
+            Some(&clang_anchor),
+            &[],
+            None,
+            &[],
+            None,
+            None,
+            Some(&override_bin),
+        )
+        .expect("should fall back to sibling when override mismatches");
+        assert_eq!(tools_fallback.thin_link_bin, Some(sibling_bin));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_thin_link_bin_allows_unversioned_inside_llvm_major_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let llvm23_bin = dir.path().join("opt/llvm-23/bin");
+        std::fs::create_dir_all(&llvm23_bin).unwrap();
+
+        let clang_llvm23 = llvm23_bin.join("clang");
+        write_test_exec_script(&clang_llvm23, "#!/bin/sh\nexit 0\n");
+        write_test_exec_script(&llvm23_bin.join("llvm-split"), "#!/bin/sh\nexit 0\n");
+        write_test_exec_script(&llvm23_bin.join("opt"), "#!/bin/sh\nexit 0\n");
+
+        let unversioned_thin_link = llvm23_bin.join("shardc-thin-link");
+        write_test_exec_script(
+            &unversioned_thin_link,
+            "#!/bin/sh\nprintf 'shardc-thin-link LLVM version 23.1.8\\n'\n",
+        );
+
+        let tools = discover_llvm_split_tools_in_dirs(23, Some(&clang_llvm23), &[], None)
+            .expect("should discover unversioned tools in /llvm-23/bin");
+        assert_eq!(tools.thin_link_bin, Some(unversioned_thin_link));
     }
 
     #[test]

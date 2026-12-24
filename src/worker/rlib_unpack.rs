@@ -7280,6 +7280,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt_ok,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         // (a) Successful 2-way split removes unsplit m0.bc and split_raw_*, persists manifest.json.
@@ -7380,6 +7381,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt_fail,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
         let (fail_dir, fail_manifest, fail_pin, fail_hit) = cache_fail
             .get_or_unpack_and_pin_inner(
@@ -7530,6 +7532,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         });
 
         let barrier = Arc::new(Barrier::new(8));
@@ -8428,6 +8431,7 @@ done
             opt_bin: sentinel_opt.clone(),
             libllvm_path: None,
             fused_split_bin: Some(fused_ok.clone()),
+            thin_link_bin: None,
         };
         let cancel = AtomicBool::new(false);
         let members1 = try_split_giant_bitcode_member(
@@ -8477,6 +8481,7 @@ done
             opt_bin: sentinel_opt.clone(),
             libllvm_path: None,
             fused_split_bin: Some(fused_asm),
+            thin_link_bin: None,
         };
         let res2 = try_split_giant_bitcode_member(
             &bc2,
@@ -8520,6 +8525,7 @@ exit 1
             opt_bin: working_opt,
             libllvm_path: None,
             fused_split_bin: Some(fused_err),
+            thin_link_bin: None,
         };
         let members3 = try_split_giant_bitcode_member(
             &bc3,
@@ -8590,6 +8596,7 @@ exec sleep 30
             opt_bin: sentinel_opt,
             libllvm_path: None,
             fused_split_bin: Some(fused_sleep),
+            thin_link_bin: None,
         };
         let cancel5 = Arc::new(AtomicBool::new(false));
         let cancel5_c = Arc::clone(&cancel5);
@@ -8822,6 +8829,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         let cas_dir = tmp.path().join("cas");
@@ -8963,6 +8971,7 @@ cat "$in" > "$out"
             opt_bin: fail_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         // 4 slices where p=0 and p=1 share identical content/digest to test hardlink placement.
@@ -9120,6 +9129,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         let make_valid_hit = |member_idx: u32, orig_size: u64, slice_size: u64| {
@@ -9315,6 +9325,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         let key = RlibUnpackCacheKey {
@@ -9454,6 +9465,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         // 1. ProactiveRlibPrewarmer transfers pin only for split entries.
@@ -9708,6 +9720,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         let bc = make_bitcode(b"pure-bitcode-reuse-e0-payload");
@@ -9832,6 +9845,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         });
 
         let bc = make_bitcode(b"pure-bitcode-coalesce-e1-onto-e0");
@@ -9995,6 +10009,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         let rlib_src = tmp.path().join("libcanon_remote.rlib");
@@ -10188,6 +10203,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         let embedded_bc = make_bitcode(b"embedded-llvmbc-section-over-16-bytes");
@@ -10574,6 +10590,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         let giant_src = tmp.path().join("libgiant_nice.rlib");

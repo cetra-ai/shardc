@@ -27432,6 +27432,7 @@ cat "$in" > "$out"
                     opt_bin: opt_ok_bin,
                     libllvm_path: None,
                     fused_split_bin: None,
+                    thin_link_bin: None,
                 },
                 tools_forbidden: crate::worker::clang::LlvmSplitTools {
                     llvm_major: 22,
@@ -27439,6 +27440,7 @@ cat "$in" > "$out"
                     opt_bin: opt_bad_bin,
                     libllvm_path: None,
                     fused_split_bin: None,
+                    thin_link_bin: None,
                 },
                 split_ok_log,
                 forbidden_marker,
