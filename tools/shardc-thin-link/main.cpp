@@ -32,12 +32,20 @@ struct CliOptions {
   bool dry_run_resolve = false;
   bool stats = false;
   std::string manifest_path;
+  std::string summary_cache_dir;
   unsigned num_threads = default_num_threads();
 };
+
+void strip_trailing_slashes(std::string &dir) {
+  while (dir.size() > 1 && dir.back() == '/') {
+    dir.pop_back();
+  }
+}
 
 void print_usage() {
   llvm::errs()
       << "Usage: shardc-thin-link --manifest <path> [-j <N>] "
+         "[--summary-cache-dir <dir>] "
          "[--dry-run-manifest] [--dry-run-resolve] [--stats]\n"
          "       shardc-thin-link --version\n";
 }
@@ -91,6 +99,29 @@ int parse_args(int argc, char **argv, CliOptions &opts) {
         llvm::errs() << "shardc-thin-link: invalid -j '" << val << "'\n";
         return shardc::kExitError;
       }
+    } else if (arg == "--summary-cache-dir") {
+      if (i + 1 >= argc) {
+        llvm::errs()
+            << "shardc-thin-link: missing value for --summary-cache-dir\n";
+        return shardc::kExitError;
+      }
+      llvm::StringRef val(argv[++i]);
+      if (val.empty()) {
+        llvm::errs()
+            << "shardc-thin-link: --summary-cache-dir must not be empty\n";
+        return shardc::kExitError;
+      }
+      opts.summary_cache_dir = val.str();
+      strip_trailing_slashes(opts.summary_cache_dir);
+    } else if (arg.starts_with("--summary-cache-dir=")) {
+      llvm::StringRef val = arg.drop_front(sizeof("--summary-cache-dir=") - 1);
+      if (val.empty()) {
+        llvm::errs()
+            << "shardc-thin-link: --summary-cache-dir must not be empty\n";
+        return shardc::kExitError;
+      }
+      opts.summary_cache_dir = val.str();
+      strip_trailing_slashes(opts.summary_cache_dir);
     } else if (arg == "--dry-run-manifest") {
       opts.dry_run_manifest = true;
     } else if (arg == "--dry-run-resolve") {
