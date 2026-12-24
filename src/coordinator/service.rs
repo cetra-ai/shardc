@@ -2834,6 +2834,7 @@ impl CasService for CasServiceImpl {
                     (digest, expected_raw_size, head_res)
                 });
             }
+            let mut to_record: Vec<(String, u64, u64)> = Vec::new();
             while let Some(res) = join_set.join_next().await {
                 let (digest, expected_raw_size, head_res) = res.map_err(|e| {
                     Status::internal(format!("ConfirmPresignedUploads HEAD task failed: {e}"))
@@ -2844,25 +2845,7 @@ impl CasService for CasServiceImpl {
                             missing_digests.push(digest);
                             continue;
                         }
-                        s3.record_uploaded(&digest, expected_raw_size, s3_size)
-                            .map_err(|e| {
-                                let msg = format!(
-                                    "failed to record S3 upload metadata for {digest}: {e}"
-                                );
-                                self.state.admin_events.record(
-                                    AdminEventSeverity::Error,
-                                    AdminEventCategory::CasError,
-                                    None,
-                                    None,
-                                    None,
-                                    &msg,
-                                );
-                                Status::internal(msg)
-                            })?;
-                        if let AuthPrincipal::Worker { token_id, .. } = &principal {
-                            self.state.record_worker_uploaded_digest(token_id, &digest);
-                        }
-                        confirmed_digests.push(digest);
+                        to_record.push((digest, expected_raw_size, s3_size));
                     }
                     Ok(_) => {
                         missing_digests.push(digest);
@@ -2885,6 +2868,43 @@ impl CasService for CasServiceImpl {
                         );
                         missing_digests.push(digest);
                     }
+                }
+            }
+            let mut batch_to_record: Vec<(String, u64, u64)> = Vec::with_capacity(to_record.len());
+            for (digest, expected_raw_size, s3_size) in to_record {
+                if self.state.is_s3_spill_in_flight(&digest) {
+                    missing_digests.push(digest);
+                } else {
+                    batch_to_record.push((digest, expected_raw_size, s3_size));
+                }
+            }
+            if !batch_to_record.is_empty() {
+                let s3_c = Arc::clone(s3);
+                let batch = batch_to_record.clone();
+                tokio::task::spawn_blocking(move || s3_c.record_uploaded_batch(&batch))
+                    .await
+                    .map_err(|e| {
+                        Status::internal(format!(
+                            "ConfirmPresignedUploads S3 index task failed: {e}"
+                        ))
+                    })?
+                    .map_err(|e| {
+                        let msg = format!("failed to record S3 upload metadata batch: {e}");
+                        self.state.admin_events.record(
+                            AdminEventSeverity::Error,
+                            AdminEventCategory::CasError,
+                            None,
+                            None,
+                            None,
+                            &msg,
+                        );
+                        Status::internal(msg)
+                    })?;
+                for (digest, _, _) in batch_to_record {
+                    if let AuthPrincipal::Worker { token_id, .. } = &principal {
+                        self.state.record_worker_uploaded_digest(token_id, &digest);
+                    }
+                    confirmed_digests.push(digest);
                 }
             }
         }
@@ -13810,13 +13830,35 @@ where
                             "periodic tenant private CAS soft-LRU sweep evicted blobs"
                         );
                     }
-                    if should_prune_builds
-                        && let Err(err) = maintenance_state.builds.prune_expired(now_unix_secs())
-                    {
-                        tracing::warn!(
-                            error = %err,
-                            "periodic build telemetry retention pruning failed"
-                        );
+                    if should_prune_builds {
+                        if let Err(err) = maintenance_state.builds.prune_expired(now_unix_secs()) {
+                            tracing::warn!(
+                                error = %err,
+                                "periodic build telemetry retention pruning failed"
+                            );
+                        }
+                        if let Err(err) = maintenance_state.action_cache.checkpoint_passive() {
+                            tracing::warn!(
+                                error = %err,
+                                "periodic action cache WAL checkpoint failed"
+                            );
+                        }
+                        if let Some(ref vis) = maintenance_state.cas_visibility
+                            && let Err(err) = vis.checkpoint_passive()
+                        {
+                            tracing::warn!(
+                                error = %err,
+                                "periodic cas visibility WAL checkpoint failed"
+                            );
+                        }
+                        if let Some(ref s3) = maintenance_state.s3_cas
+                            && let Err(err) = s3.checkpoint_passive()
+                        {
+                            tracing::warn!(
+                                error = %err,
+                                "periodic s3_cas WAL checkpoint failed"
+                            );
+                        }
                     }
                 })
                 .await;

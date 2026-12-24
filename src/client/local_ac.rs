@@ -303,7 +303,7 @@ impl LocalActionCache {
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
+             PRAGMA synchronous=OFF;
              PRAGMA busy_timeout=5000;
              PRAGMA foreign_keys=ON;",
         )?;
@@ -2681,5 +2681,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn synchronous_off_enabled_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("local_ac.db");
+        let cache = LocalActionCache::open(&db_path, 100, 10 * 1024 * 1024).unwrap();
+        let inner = cache.inner.lock().unwrap();
+        let sync_mode: i64 = inner
+            .conn
+            .query_row("PRAGMA synchronous;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sync_mode, 0);
     }
 }
