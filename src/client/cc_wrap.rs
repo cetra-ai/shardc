@@ -1615,6 +1615,65 @@ fn has_explicit_std_flag(flags: &[String]) -> bool {
         .any(|f| f == "-ansi" || f.starts_with("-std=") || f.starts_with("--std="))
 }
 
+/// Returns `true` iff `needle` appears in `input` on a non-`#define` line.
+///
+/// Under `-g3` (used by e.g. `tikv-jemalloc-sys`), `gcc -E` dumps every `#define` from
+/// system headers (including `#define __va_arg_pack() __builtin_va_arg_pack ()` from glibc
+/// `<sys/cdefs.h>`) even when `_FORTIFY_SOURCE=0` eliminates every executable call. Because
+/// remote Clang compiles with `-x cpp-output` / `-x c++-cpp-output` and ignores `#define`
+/// directives, scanning `#define` lines causes false-positive local fallbacks.
+fn contains_non_define_subslice(input: &[u8], needle: &[u8]) -> bool {
+    if !contains_subslice(input, needle) {
+        return false;
+    }
+    let mut in_continued_define = false;
+    for raw_line in input.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let ends_with_backslash = line
+            .iter()
+            .rev()
+            .find(|&&b| !matches!(b, b' ' | b'\t' | b'\x0b' | b'\x0c'))
+            == Some(&b'\\');
+        if in_continued_define {
+            in_continued_define = ends_with_backslash;
+            continue;
+        }
+        let trimmed_start = {
+            let mut s = line;
+            while let Some((&first, rest)) = s.split_first() {
+                if matches!(first, b' ' | b'\t' | b'\x0b' | b'\x0c') {
+                    s = rest;
+                } else {
+                    break;
+                }
+            }
+            s
+        };
+        if let Some(after_hash) = trimmed_start.strip_prefix(b"#") {
+            let mut rest = after_hash;
+            while let Some((&first, tail)) = rest.split_first() {
+                if matches!(first, b' ' | b'\t' | b'\x0b' | b'\x0c') {
+                    rest = tail;
+                } else {
+                    break;
+                }
+            }
+            if let Some(after_def) = rest.strip_prefix(b"define")
+                && after_def
+                    .first()
+                    .is_none_or(|&b| matches!(b, b' ' | b'\t' | b'\x0b' | b'\x0c'))
+            {
+                in_continued_define = ends_with_backslash;
+                continue;
+            }
+        }
+        if contains_subslice(line, needle) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` when GCC-preprocessed input references GCC-private header builtins that
 /// remote Clang either rejects (`__builtin_ia32_*`, `__builtin_aarch64_*` from GCC's private
 /// SIMD intrinsic headers, `__builtin_va_arg_pack` from glibc `_FORTIFY_SOURCE` headers) or
@@ -1622,10 +1681,10 @@ fn has_explicit_std_flag(flags: &[String]) -> bool {
 /// GCC 15's `<stdarg.h>`). Bailing out upfront avoids both wasted remote round-trips and
 /// silent miscompilation.
 fn has_gcc_only_remote_clang_incompatible_builtins(input: &[u8]) -> bool {
-    contains_subslice(input, b"__builtin_c23_")
-        || contains_subslice(input, b"__builtin_ia32_")
-        || contains_subslice(input, b"__builtin_aarch64_")
-        || contains_subslice(input, b"__builtin_va_arg_pack")
+    contains_non_define_subslice(input, b"__builtin_c23_")
+        || contains_non_define_subslice(input, b"__builtin_ia32_")
+        || contains_non_define_subslice(input, b"__builtin_aarch64_")
+        || contains_non_define_subslice(input, b"__builtin_va_arg_pack")
 }
 
 fn args_explicitly_configure_fortify_source(args: &[String]) -> bool {
@@ -1809,15 +1868,17 @@ fn gcc_has_fixable_remote_clang_builtins(
     args: &[String],
     normalized_pp: &[u8],
 ) -> (bool, bool) {
-    if contains_subslice(normalized_pp, b"__builtin_c23_")
-        || contains_subslice(normalized_pp, b"__builtin_aarch64_")
+    if contains_non_define_subslice(normalized_pp, b"__builtin_c23_")
+        || contains_non_define_subslice(normalized_pp, b"__builtin_aarch64_")
     {
         return (false, false);
     }
-    let needs_intrin = contains_subslice(normalized_pp, b"__builtin_ia32_");
-    let needs_fortify = contains_subslice(normalized_pp, b"__builtin_va_arg_pack")
-        && !args_explicitly_configure_fortify_source(args);
-    (needs_intrin, needs_fortify)
+    let has_va_arg_pack = contains_non_define_subslice(normalized_pp, b"__builtin_va_arg_pack");
+    if has_va_arg_pack && args_explicitly_configure_fortify_source(args) {
+        return (false, false);
+    }
+    let needs_intrin = contains_non_define_subslice(normalized_pp, b"__builtin_ia32_");
+    (needs_intrin, has_va_arg_pack)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6673,5 +6734,49 @@ mod tests {
                 "/tmp/shim",
             ]
         );
+    }
+
+    #[test]
+    fn gcc_builtin_scan_ignores_g3_define_lines_and_short_circuits_explicit_fortify() {
+        let g3_define_only = b"#define __va_arg_pack() __builtin_va_arg_pack ()\n\
+            #  define __va_arg_pack_len() __builtin_va_arg_pack_len ()\n\
+            int f(void) { return 0; }\n";
+        assert!(!has_gcc_only_remote_clang_incompatible_builtins(
+            g3_define_only
+        ));
+        assert_eq!(
+            gcc_has_fixable_remote_clang_builtins(&[], g3_define_only),
+            (false, false)
+        );
+
+        let multiline_define = b"#define FOO(x) \\\n\
+              __builtin_ia32_foo(x)\n\
+            int f(void) { return 0; }\n";
+        assert!(!has_gcc_only_remote_clang_incompatible_builtins(
+            multiline_define
+        ));
+
+        let define_plus_call = b"#define __va_arg_pack() __builtin_va_arg_pack ()\n\
+            int f(void) { return __printf_chk(1, \"\", __builtin_va_arg_pack()); }\n";
+        assert!(has_gcc_only_remote_clang_incompatible_builtins(
+            define_plus_call
+        ));
+        assert_eq!(
+            gcc_has_fixable_remote_clang_builtins(&[], define_plus_call),
+            (false, true)
+        );
+
+        let explicit_fortify = sargs(&["-D_FORTIFY_SOURCE=2"]);
+        let intrin_plus_va_arg =
+            b"int f(void) { __builtin_ia32_foo(); return __builtin_va_arg_pack(); }\n";
+        assert_eq!(
+            gcc_has_fixable_remote_clang_builtins(&explicit_fortify, intrin_plus_va_arg),
+            (false, false)
+        );
+
+        let not_a_define = b"#define_not_a_directive __builtin_ia32_foo()\n";
+        assert!(has_gcc_only_remote_clang_incompatible_builtins(
+            not_a_define
+        ));
     }
 }
