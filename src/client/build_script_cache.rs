@@ -39,6 +39,37 @@ pub const MAX_BUILD_SCRIPT_VARIANT_COMPRESSED_BYTES: usize = 512 * 1024;
 pub const MAX_BUILD_SCRIPT_VARIANT_UNCOMPRESSED_BYTES: usize = 2 * 1024 * 1024;
 pub const MIN_MRTB0001_BYTES: u64 = 12;
 const BUILD_SCRIPT_TREE_ZSTD_LEVEL: i32 = 1;
+const BUILD_SCRIPT_MT_ZSTD_MIN_BYTES: usize = 1024 * 1024;
+#[cfg(unix)]
+const BUILD_SCRIPT_MT_ZSTD_MAX_THREADS: usize = 8;
+
+fn compress_build_script_tree_zstd(uncompressed: &[u8]) -> std::io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    if uncompressed.len() >= BUILD_SCRIPT_MT_ZSTD_MIN_BYTES {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(BUILD_SCRIPT_MT_ZSTD_MAX_THREADS) as u32;
+        if threads >= 2 {
+            let mut encoder =
+                zstd::stream::write::Encoder::new(Vec::new(), BUILD_SCRIPT_TREE_ZSTD_LEVEL)?;
+            encoder.multithread(threads)?;
+            encoder.write_all(uncompressed)?;
+            return encoder.finish();
+        }
+    }
+    zstd::encode_all(uncompressed, BUILD_SCRIPT_TREE_ZSTD_LEVEL)
+}
+
+fn hash_build_script_tree_blob(zstd_bytes: &[u8]) -> String {
+    if zstd_bytes.len() >= BUILD_SCRIPT_MT_ZSTD_MIN_BYTES {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_rayon(zstd_bytes);
+        hasher.finalize().to_hex().to_string()
+    } else {
+        blake3::hash(zstd_bytes).to_hex().to_string()
+    }
+}
 
 const BUILD_SCRIPT_COMPILE_DIGEST_DOMAIN: &str = "shardc-build-script-compile-v1";
 const TIER1_MANIFEST_KEY_DOMAIN: &str = "shardc-build-script-t1-manifest-v1";
@@ -3645,16 +3676,6 @@ pub fn capture_build_script_result(
             debug_assert!(allow_native);
             #[cfg(unix)]
             {
-                let scan = crate::path_leak::scan_file_for_canonical_path_leaks_with_raw_fallback(
-                    &file,
-                    file_meta.len(),
-                    &binary_needles,
-                );
-                if scan.leaks.any() {
-                    return Ok(CaptureBuildScriptOutcome::Disqualified(
-                        "native_artifact_path_leak",
-                    ));
-                }
                 let mut raw_bytes = Vec::with_capacity((file_meta.len() as usize).min(1024 * 1024));
                 file.take(remaining.saturating_add(1))
                     .read_to_end(&mut raw_bytes)?;
@@ -3664,6 +3685,15 @@ pub fn capture_build_script_result(
                 if raw_bytes.len() as u64 != file_meta.len() {
                     return Ok(CaptureBuildScriptOutcome::Disqualified(
                         "out_dir_toctou_size_mismatch",
+                    ));
+                }
+                let scan = crate::path_leak::scan_bytes_for_canonical_path_leaks_with_raw_fallback(
+                    &raw_bytes,
+                    &binary_needles,
+                );
+                if scan.leaks.any() {
+                    return Ok(CaptureBuildScriptOutcome::Disqualified(
+                        "native_artifact_path_leak",
                     ));
                 }
                 raw_bytes
@@ -3730,12 +3760,12 @@ pub fn capture_build_script_result(
         return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_too_large"));
     }
 
-    let zstd_bytes = zstd::encode_all(&uncompressed[..], BUILD_SCRIPT_TREE_ZSTD_LEVEL)?;
+    let zstd_bytes = compress_build_script_tree_zstd(&uncompressed)?;
     let zstd_len = zstd_bytes.len() as u64;
     if zstd_len == 0 || zstd_len > MAX_BUILD_SCRIPT_OUT_DIR_BYTES {
         return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_too_large"));
     }
-    let out_dir_tree_digest = blake3::hash(&zstd_bytes).to_hex().to_string();
+    let out_dir_tree_digest = hash_build_script_tree_blob(&zstd_bytes);
 
     let result = crate::proto::BuildScriptResult {
         exit_code: 0,
@@ -11634,6 +11664,42 @@ fn main() {
             let rmeta = fs::symlink_metadata(&resolved).unwrap();
             assert!(!rmeta.file_type().is_symlink() && rmeta.is_dir());
             assert_eq!(rmeta.permissions().mode() & 0o777, 0o700);
+        }
+    }
+
+    #[test]
+    fn compress_and_hash_build_script_tree_mt_roundtrip_above_and_below_1mib() {
+        let small = vec![b'a'; 4096];
+
+        let mut large = Vec::with_capacity(1536 * 1024);
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        while large.len() < 1536 * 1024 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            large.extend_from_slice(&x.to_le_bytes());
+        }
+
+        for (idx, (input, expect_mt)) in [(&small, false), (&large, true)].into_iter().enumerate() {
+            let compressed = compress_build_script_tree_zstd(input).unwrap();
+            if expect_mt {
+                assert!(
+                    compressed.len() >= BUILD_SCRIPT_MT_ZSTD_MIN_BYTES,
+                    "expected incompressible 1.5 MiB buffer to produce compressed output >= 1 MiB, got {}",
+                    compressed.len()
+                );
+            }
+            assert_eq!(
+                hash_build_script_tree_blob(&compressed),
+                blake3::hash(&compressed).to_hex().to_string()
+            );
+
+            let mut decoder = zstd::stream::read::Decoder::new(&compressed[..]).unwrap();
+            decoder.window_log_max(22).unwrap();
+            let mut decompressed = Vec::new();
+            decoder.read_to_end(&mut decompressed).unwrap();
+            assert_eq!(decompressed.len(), input.len());
+            assert!(decompressed == *input, "roundtrip mismatch for case {idx}");
         }
     }
 }
