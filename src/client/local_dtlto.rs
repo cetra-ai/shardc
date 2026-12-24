@@ -1325,6 +1325,16 @@ async fn handle_bridge_ipc_connection(
             )
             .await;
         }
+        LldDtltoIpcRequest::ResetForLldDtltoFallback { .. } => {
+            send_async_ipc_response(
+                &mut stream,
+                &LldDtltoIpcResponse::err(
+                    false,
+                    "ResetForLldDtltoFallback is not supported in local DTLTO mode",
+                ),
+            )
+            .await;
+        }
         LldDtltoIpcRequest::Distribute { dist_file_path } => {
             if let Err(msg) = try_claim_distribute(&shared) {
                 record_fallback_reason(&shared, &msg);

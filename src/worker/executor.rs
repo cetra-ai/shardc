@@ -46,7 +46,7 @@ pub(crate) const MAX_EMIT_DIR_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 Gi
 pub(crate) const DTLTO_IPC_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const DTLTO_IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MAX_DTLTO_IPC_REQUEST_BYTES: usize = 8 * 1024 * 1024;
-pub(crate) const MAX_DTLTO_IPC_ACCEPTS_PER_JOB: usize = 6;
+pub(crate) const MAX_DTLTO_IPC_ACCEPTS_PER_JOB: usize = 8;
 pub(crate) const MAX_DIST_FILE_JSON_BYTES: usize = 64 * 1024 * 1024;
 const DTLTO_MATERIALIZE_CONCURRENCY: usize = 32;
 const DTLTO_RESULT_CHANNEL_CAP: usize = 64;
@@ -2176,6 +2176,7 @@ struct DtltoAbortState {
     /// `CleanupForFallback`, `Distribute` error, or transparent DTLTO retry.
     tier1_dwo_rels: std::sync::Mutex<Vec<PathBuf>>,
     staged_bc_digests: std::sync::Mutex<HashMap<String, (String, u64)>>,
+    thin_link_fallback_used: std::sync::atomic::AtomicBool,
     telemetry: std::sync::Mutex<DtltoPhaseTelemetry>,
 }
 
@@ -3213,6 +3214,113 @@ async fn handle_dtlto_ipc_connection(
                 acquired_rlib_pins: Vec::new(),
             };
         }
+        crate::worker::lld_driver::LldDtltoIpcRequest::ResetForLldDtltoFallback { reason } => {
+            let is_shardc_thin_link = {
+                let tel = abort_state
+                    .telemetry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                tel.thin_link_backend == "shardc-thin-link"
+            };
+            if !distribute_already_handled
+                || !is_shardc_thin_link
+                || abort_state
+                    .thin_link_fallback_used
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                let err = "ResetForLldDtltoFallback requires prior shardc-thin-link Distribute (at most once)".to_string();
+                send_dtlto_ipc_response(
+                    &mut stream,
+                    &crate::worker::lld_driver::LldDtltoIpcResponse::err(false, err),
+                )
+                .await;
+                return DtltoConnOutcome::Done {
+                    resumed_slots: None,
+                    stage_handled: stage_already_handled,
+                    distribute_handled: distribute_already_handled,
+                    wall_ms: 0,
+                    local_fallback_jobs: 0,
+                    fallback_reason: None,
+                    acquired_rlib_pins: Vec::new(),
+                };
+            }
+            let trimmed = reason.trim();
+            tracing::warn!(
+                job_id = %job_id,
+                reason = %trimmed,
+                "dtlto ResetForLldDtltoFallback: resetting for rust-lld DTLTO"
+            );
+            {
+                let mut tel = abort_state
+                    .telemetry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let short: String = trimmed.chars().take(120).collect();
+                tel.thin_link_backend = format!("tl_err:{short}");
+                tel.used_mold = false;
+            }
+            *abort_state
+                .completed_prelink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            abort_state
+                .prelink_cas_pins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+
+            let emit_res =
+                cleanup_dtlto_emit_intermediates_async(&emit_dir, &tracked_emit_intermediates)
+                    .await;
+            let dwo_res = cleanup_tier1_dwo_files_async(&emit_dir, &abort_state).await;
+            let dtlto_dir_c = dtlto_dir.clone();
+            let prelink_res: Result<(), String> = tokio::task::spawn_blocking(move || {
+                match safe_fs::remove_dir_all_confined(&dtlto_dir_c, Path::new("prelink")) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(format!("failed removing dtlto prelink dir: {e}")),
+                }
+            })
+            .await
+            .map_err(|e| format!("DTLTO prelink cleanup task failed: {e}"))
+            .and_then(|r| r);
+
+            let cleanup_err = [emit_res, dwo_res, prelink_res]
+                .into_iter()
+                .filter_map(Result::err)
+                .collect::<Vec<_>>()
+                .join("; ");
+            if !cleanup_err.is_empty() {
+                send_dtlto_ipc_response(
+                    &mut stream,
+                    &crate::worker::lld_driver::LldDtltoIpcResponse::err(false, cleanup_err),
+                )
+                .await;
+                return DtltoConnOutcome::Done {
+                    resumed_slots: None,
+                    stage_handled: stage_already_handled,
+                    distribute_handled: distribute_already_handled,
+                    wall_ms: 0,
+                    local_fallback_jobs: 0,
+                    fallback_reason: None,
+                    acquired_rlib_pins: Vec::new(),
+                };
+            }
+            send_dtlto_ipc_response(
+                &mut stream,
+                &crate::worker::lld_driver::LldDtltoIpcResponse::ok_empty(),
+            )
+            .await;
+            return DtltoConnOutcome::Done {
+                resumed_slots: None,
+                stage_handled: stage_already_handled,
+                distribute_handled: false,
+                wall_ms: 0,
+                local_fallback_jobs: 0,
+                fallback_reason: None,
+                acquired_rlib_pins: Vec::new(),
+            };
+        }
         crate::worker::lld_driver::LldDtltoIpcRequest::StageInputs {
             lld_args,
             cwd,
@@ -3764,6 +3872,12 @@ async fn handle_dtlto_ipc_connection(
                 if std::env::var("SHARDC_DISABLE_THIN_LINK").ok().as_deref() == Some("1") {
                     return Err("SHARDC_DISABLE_THIN_LINK=1".to_string());
                 }
+                if abort_state
+                    .thin_link_fallback_used
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return Err("ThinLink disabled after fallback to rust-lld DTLTO".to_string());
+                }
                 if !stage_already_handled || distribute_already_handled {
                     return Err(if !stage_already_handled {
                         "ThinLink requires prior StageInputs".to_string()
@@ -3798,6 +3912,9 @@ async fn handle_dtlto_ipc_connection(
             let (ctx, thin_link_bin, bwrap_bin) = match preflight {
                 Ok(ok) => ok,
                 Err(reason) => {
+                    if !abort_state
+                        .thin_link_fallback_used
+                        .load(std::sync::atomic::Ordering::Acquire)
                     {
                         let mut tel = abort_state
                             .telemetry
@@ -4013,12 +4130,26 @@ async fn handle_dtlto_ipc_connection(
     }
 
     let distribute_start = std::time::Instant::now();
-    let precomputed_bc_digests = std::mem::take(
-        &mut *abort_state
+    let preserve_for_tl_fallback = {
+        let tel = abort_state
+            .telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tel.thin_link_backend == "shardc-thin-link"
+    } && !abort_state
+        .thin_link_fallback_used
+        .load(std::sync::atomic::Ordering::Acquire);
+    let precomputed_bc_digests = {
+        let mut guard = abort_state
             .staged_bc_digests
             .lock()
-            .unwrap_or_else(|e| e.into_inner()),
-    );
+            .unwrap_or_else(|e| e.into_inner());
+        if preserve_for_tl_fallback {
+            guard.clone()
+        } else {
+            std::mem::take(&mut *guard)
+        }
+    };
     let parse_start = std::time::Instant::now();
     let parse_res = {
         let emit_dir_c = emit_dir.clone();
@@ -4193,11 +4324,17 @@ async fn handle_dtlto_ipc_connection(
         };
     }
 
-    let mold_handoff_state = abort_state
-        .mold_handoff
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
+    let mold_handoff_state = {
+        let mut guard = abort_state
+            .mold_handoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if preserve_for_tl_fallback {
+            guard.clone()
+        } else {
+            guard.take()
+        }
+    };
     let all_thinlto_only = if let Some(ref mh) = mold_handoff_state
         && mh.capable
         && !mh.all_bc_names.is_empty()
@@ -8798,6 +8935,11 @@ impl Executor for LocalProcessExecutor {
                                             "dtlto Distribute completed timing"
                                         );
                                     }
+                                } else if dtlto_distribute_handled && !distribute_handled {
+                                    dtlto_distribute_handled = false;
+                                    dist_done_at = None;
+                                    stage_done_at = Some(std::time::Instant::now());
+                                    dtlto_thin_link_ms = 0;
                                 }
                                 if !acquired_rlib_pins.is_empty() {
                                     dtlto_rlib_pins.extend(acquired_rlib_pins);
@@ -9266,6 +9408,9 @@ impl Executor for LocalProcessExecutor {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clear();
+                        dtlto_abort_state
+                            .thin_link_fallback_used
+                            .store(false, std::sync::atomic::Ordering::Release);
                         dtlto_rlib_pins.clear();
                         dtlto_cfg_armed = None;
                         dtlto_dir_opt = None;
@@ -23933,5 +24078,253 @@ exit 0
         assert!(resp_b.ok, "ThinLink failed: {}", resp_b.error);
         assert!(!stale_tmp.exists(), "stale tmp should be pruned post-run");
         assert!(fresh_tmp.is_file(), "fresh tmp should be preserved");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn reset_for_lld_dtlto_fallback_allows_single_retry_and_rejects_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("case_reset");
+        let (cfg, host_ctx) = make_thin_link_test_contexts(&root, None);
+        let job_dir = root.join("job");
+        let emit_dir = job_dir.join("emit");
+        let dtlto_dir = job_dir.join("dtlto");
+        let sandbox_mode = WorkerSandboxMode::LinuxNs {
+            bwrap_bin: dir.path().join("bwrap"),
+            max_job_fsize_bytes: 0,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        };
+        let tracked = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let abort_state = Arc::new(DtltoAbortState::default());
+
+        // Populate dtlto/*.bc, dtlto/prelink/*, emit/tl/*, emit/dwo/*, staged_bc_digests,
+        // completed_prelink, used_mold.
+        let bc_file = dtlto_dir.join("deadbeef.bc");
+        std::fs::write(&bc_file, b"BC\xc0\xde").unwrap();
+        let prelink_dir = dtlto_dir.join("prelink");
+        std::fs::create_dir_all(&prelink_dir).unwrap();
+        std::fs::write(prelink_dir.join("00000_obj.o"), b"obj").unwrap();
+        let tl_dir = emit_dir.join("tl");
+        std::fs::create_dir_all(&tl_dir).unwrap();
+        std::fs::write(tl_dir.join("dist-file.json"), b"{}").unwrap();
+        let dwo_rel = PathBuf::from("dwo/app-1/0.dwo");
+        let dwo_abs = emit_dir.join(&dwo_rel);
+        std::fs::create_dir_all(dwo_abs.parent().unwrap()).unwrap();
+        std::fs::write(&dwo_abs, b"dwo").unwrap();
+        abort_state.tier1_dwo_rels.lock().unwrap().push(dwo_rel);
+        abort_state
+            .staged_bc_digests
+            .lock()
+            .unwrap()
+            .insert("deadbeef.bc".to_string(), ("e".repeat(64), 4));
+        *abort_state.completed_prelink.lock().unwrap() = Some((
+            crate::worker::thinlto_prelink_cache::PrelinkCandidate {
+                upstream_key: "a".repeat(64),
+                local_undef_syms: Vec::new(),
+                local_defined_syms: Vec::new(),
+                local_comdat_groups: Vec::new(),
+                upstream_files: Vec::new(),
+                flag_sym_hashes: Vec::new(),
+                unconditional_bc_names: vec!["deadbeef.bc".to_string()],
+                all_bc_names: vec!["deadbeef.bc".to_string()],
+                local_obj_digests: Vec::new(),
+                ephemeral_empty_dirs: Vec::new(),
+                split_dwarf_scope_dir: None,
+            },
+            Vec::new(),
+        ));
+        {
+            let mut tel = abort_state.telemetry.lock().unwrap();
+            tel.thin_link_backend = "shardc-thin-link".to_string();
+            tel.used_mold = true;
+        }
+
+        // 1. Premature ResetForLldDtltoFallback before Distribute is rejected without poisoning
+        //    thin_link_fallback_used.
+        let (cli0, srv0) = tokio::net::UnixStream::pair().unwrap();
+        let (out0, resp0) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv0,
+                "job-reset".to_string(),
+                emit_dir.clone(),
+                dtlto_dir.clone(),
+                cfg.clone(),
+                sandbox_mode.clone(),
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::clone(&tracked),
+                Arc::clone(&abort_state),
+                Some(host_ctx.clone()),
+                true,
+                false,
+            ),
+            send_thin_link_test_ipc(
+                cli0,
+                crate::worker::lld_driver::LldDtltoIpcRequest::ResetForLldDtltoFallback {
+                    reason: "premature".to_string(),
+                },
+            ),
+        );
+        assert!(!resp0.ok);
+        assert!(matches!(
+            out0,
+            DtltoConnOutcome::Done {
+                distribute_handled: false,
+                ..
+            }
+        ));
+        assert!(
+            !abort_state
+                .thin_link_fallback_used
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        assert!(tl_dir.exists());
+        assert!(prelink_dir.exists());
+
+        // 2. First ResetForLldDtltoFallback after shardc-thin-link Distribute succeeds, clears
+        //    emit/tl + dtlto/prelink + Tier-1 .dwo, preserves dtlto/*.bc + staged_bc_digests,
+        //    resets distribute_handled=false, and records tl_err:... in thin_link_backend.
+        let (cli1, srv1) = tokio::net::UnixStream::pair().unwrap();
+        let (out1, resp1) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv1,
+                "job-reset".to_string(),
+                emit_dir.clone(),
+                dtlto_dir.clone(),
+                cfg.clone(),
+                sandbox_mode.clone(),
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::clone(&tracked),
+                Arc::clone(&abort_state),
+                Some(host_ctx.clone()),
+                true,
+                true,
+            ),
+            send_thin_link_test_ipc(
+                cli1,
+                crate::worker::lld_driver::LldDtltoIpcRequest::ResetForLldDtltoFallback {
+                    reason: "undefined hidden symbol: foo_bar_baz".to_string(),
+                },
+            ),
+        );
+        assert!(resp1.ok, "first reset failed: {}", resp1.error);
+        assert!(matches!(
+            out1,
+            DtltoConnOutcome::Done {
+                stage_handled: true,
+                distribute_handled: false,
+                fallback_reason: None,
+                ..
+            }
+        ));
+        assert!(!tl_dir.exists(), "emit/tl must be removed");
+        assert!(!prelink_dir.exists(), "dtlto/prelink must be removed");
+        assert!(!dwo_abs.exists(), "Tier-1 .dwo must be removed");
+        assert!(bc_file.is_file(), "dtlto/*.bc must be preserved");
+        assert!(
+            abort_state
+                .staged_bc_digests
+                .lock()
+                .unwrap()
+                .contains_key("deadbeef.bc"),
+            "staged_bc_digests must be preserved"
+        );
+        assert!(abort_state.completed_prelink.lock().unwrap().is_none());
+        {
+            let tel = abort_state.telemetry.lock().unwrap();
+            assert_eq!(
+                tel.thin_link_backend,
+                "tl_err:undefined hidden symbol: foo_bar_baz"
+            );
+            assert!(!tel.used_mold);
+        }
+
+        // 3. Subsequent ThinLink request after ResetForLldDtltoFallback is rejected and preserves
+        //    thin_link_backend = "tl_err:...".
+        let (cli_tl, srv_tl) = tokio::net::UnixStream::pair().unwrap();
+        let (out_tl, resp_tl) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv_tl,
+                "job-reset".to_string(),
+                emit_dir.clone(),
+                dtlto_dir.clone(),
+                cfg.clone(),
+                sandbox_mode.clone(),
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::clone(&tracked),
+                Arc::clone(&abort_state),
+                Some(host_ctx.clone()),
+                true,
+                false,
+            ),
+            send_thin_link_test_ipc(
+                cli_tl,
+                crate::worker::lld_driver::LldDtltoIpcRequest::ThinLink {
+                    lld_args: vec![format!(
+                        "{}/deadbeef.bc",
+                        crate::dtlto_validate::DTLTO_CANONICAL_DIR
+                    )],
+                    cwd: format!("{CANONICAL_PREFIX}/src"),
+                },
+            ),
+        );
+        assert!(!resp_tl.ok);
+        assert!(matches!(
+            out_tl,
+            DtltoConnOutcome::Done {
+                distribute_handled: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            abort_state.telemetry.lock().unwrap().thin_link_backend,
+            "tl_err:undefined hidden symbol: foo_bar_baz"
+        );
+
+        // 4. Second ResetForLldDtltoFallback is rejected and preserves distribute_handled=true.
+        let (cli2, srv2) = tokio::net::UnixStream::pair().unwrap();
+        let (out2, resp2) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv2,
+                "job-reset".to_string(),
+                emit_dir,
+                dtlto_dir,
+                cfg,
+                sandbox_mode,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                tracked,
+                Arc::clone(&abort_state),
+                Some(host_ctx),
+                true,
+                true,
+            ),
+            send_thin_link_test_ipc(
+                cli2,
+                crate::worker::lld_driver::LldDtltoIpcRequest::ResetForLldDtltoFallback {
+                    reason: "second".to_string(),
+                },
+            ),
+        );
+        assert!(!resp2.ok);
+        assert!(matches!(
+            out2,
+            DtltoConnOutcome::Done {
+                distribute_handled: true,
+                ..
+            }
+        ));
     }
 }
