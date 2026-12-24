@@ -363,6 +363,11 @@ fn handle_plugin_opt(
                 || val.starts_with("jobs=")
                 || val.starts_with("cache-dir=")
                 || val.starts_with("cache-policy=")
+                || val.starts_with("dwo_dir=")
+                || val == "lto-wrapper"
+                || val.ends_with("/lto-wrapper")
+                || val.starts_with("-fresolution=")
+                || val.starts_with("-pass-through=")
             {
                 Ok(())
             } else {
@@ -644,6 +649,26 @@ pub fn build_thin_link_manifest(
             _ => {}
         }
 
+        if let Some(plugin_path) = consume_flag_value(
+            lld_args,
+            &mut idx,
+            arg,
+            &["--plugin=", "-plugin="],
+            &["--plugin", "-plugin"],
+        )? {
+            let file_name = Path::new(plugin_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if file_name == "liblto_plugin.so"
+                || file_name.starts_with("liblto_plugin.so.")
+                || file_name == "LLVMgold.so"
+            {
+                continue;
+            }
+            return Err(format!("unsupported linker plugin {plugin_path:?}"));
+        }
+
         if let Some(plugin_val) = consume_flag_value(
             lld_args,
             &mut idx,
@@ -756,6 +781,8 @@ pub fn build_thin_link_manifest(
                 | "-x"
                 | "-X"
                 | "--no-ld-generated-unwind-info"
+                | "--no-threads"
+                | "-no-threads"
                 | "--relax"
                 | "--no-relax"
                 | "-v"
@@ -770,6 +797,9 @@ pub fn build_thin_link_manifest(
             || arg.starts_with("--pack-dyn-relocs=")
             || arg.starts_with("--icf=")
             || arg.starts_with("--threads=")
+            || arg.starts_with("-threads=")
+            || arg.starts_with("--thread-count=")
+            || arg.starts_with("-thread-count=")
             || arg.starts_with("--dependency-file=")
             || arg.starts_with("--sysroot=")
             || arg.starts_with("--compress-debug-sections=")
@@ -839,7 +869,15 @@ pub fn build_thin_link_manifest(
             &mut idx,
             arg,
             &[],
-            &["--threads", "-threads", "--dependency-file", "-dependency-file", "--sysroot"],
+            &[
+                "--threads",
+                "-threads",
+                "--thread-count",
+                "-thread-count",
+                "--dependency-file",
+                "-dependency-file",
+                "--sysroot",
+            ],
         )?
         .is_some()
         {
@@ -2822,5 +2860,66 @@ mv -f "$tmp_dl" "$dest"
         )
         .expect("cached bootstrap should succeed");
         assert_eq!(cached, bin_path);
+    }
+
+    #[test]
+    fn build_manifest_accepts_gcc_collect2_plugin_and_dwo_dir_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = test_roots(tmp.path(), tmp.path());
+        let digests = HashMap::new();
+        let lld_args: Vec<String> = [
+            "-plugin",
+            "/usr/libexec/gcc/x86_64-linux-gnu/15/liblto_plugin.so",
+            "-plugin-opt=/usr/libexec/gcc/x86_64-linux-gnu/15/lto-wrapper",
+            "-plugin-opt=-fresolution=/tmp/cczfxUYz.res",
+            "-plugin-opt=-pass-through=-lgcc",
+            "-plugin-opt=dwo_dir=/__shardc__/emit/dwo",
+            "--build-id",
+            "--eh-frame-hdr",
+            "-m",
+            "elf_x86_64",
+            "--hash-style=gnu",
+            "--as-needed",
+            "-dynamic-linker",
+            "/lib64/ld-linux-x86-64.so.2",
+            "-pie",
+            "-z",
+            "now",
+            "-z",
+            "relro",
+            "--gc-sections",
+            "--no-threads",
+            "/__shardc__/dtlto/mod0.bc",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        let m = build_thin_link_manifest(
+            &lld_args,
+            "/__shardc__/ws",
+            "x86_64-unknown-linux-gnu",
+            THIN_LINK_EMIT_SUBDIR,
+            &roots,
+            &digests,
+        )
+        .expect("GCC collect2 -plugin/-plugin-opt flags should be accepted");
+        assert!(m.is_pie);
+        assert!(m.gc_sections);
+
+        // Non-GCC/unknown plugins must still be rejected.
+        let mut bad_args = lld_args;
+        bad_args[1] = "/tmp/custom_plugin.so".to_string();
+        assert!(
+            build_thin_link_manifest(
+                &bad_args,
+                "/__shardc__/ws",
+                "x86_64-unknown-linux-gnu",
+                THIN_LINK_EMIT_SUBDIR,
+                &roots,
+                &digests,
+            )
+            .is_err()
+        );
     }
 }
