@@ -12,7 +12,7 @@ PREFIX ?= /usr/local
 CXXFLAGS := -O3 -std=c++17 -Wall -Wextra -pthread $(LLVM_CXXFLAGS)
 LDFLAGS := $(shell $(LLVM_CONFIG) --ldflags --libs core object bitreader bitwriter lto ipo analysis support --link-shared) -lpthread $(RPATH_FLAGS) $(EXTRA_LDFLAGS)
 
-SRCS := main.cpp manifest.cpp resolver.cpp summary_cache.cpp thin_link.cpp
+SRCS := main.cpp manifest.cpp parallel_import.cpp resolver.cpp summary_cache.cpp thin_link.cpp
 OBJS := $(SRCS:.cpp=.o)
 DEPS := $(OBJS:.o=.d)
 

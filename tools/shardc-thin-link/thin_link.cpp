@@ -1,3 +1,4 @@
+#include "parallel_import.h"
 #include "summary_cache.h"
 #include "thin_link.h"
 
@@ -250,8 +251,7 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
     return llvm::PrevailingType::Unknown;
   };
 
-  llvm::FunctionImporter::ImportListsTy ImportLists(
-      resolved.bitcode_modules.size());
+  ParallelImportLists ImportLists;
   llvm::DenseMap<llvm::StringRef, llvm::FunctionImporter::ExportSetTy>
       ExportLists;
 
@@ -270,8 +270,10 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
   llvm::computeDeadSymbolsWithConstProp(CombinedIndex, resolved.preserved_guids,
                                         isPrevailingType,
                                         /*ImportEnabled=*/true);
-  llvm::ComputeCrossModuleImport(CombinedIndex, ModuleToDefinedGVSummaries,
-                                 isPrevailingSummary, ImportLists, ExportLists);
+  compute_cross_module_import_parallel(CombinedIndex,
+                                       ModuleToDefinedGVSummaries,
+                                       isPrevailingSummary, workers,
+                                       ImportLists, ExportLists);
   llvm::thinLTOInternalizeAndPromoteInIndex(CombinedIndex, isExported,
                                             isPrevailingSummary);
   llvm::thinLTOResolvePrevailingInIndex(LtoCfg, CombinedIndex,
