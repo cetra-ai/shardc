@@ -1381,17 +1381,26 @@ pub fn build_thin_link_manifest(
             return Err("invalid root path as linker input".to_string());
         }
         let blake3_digest = if let Some(rel) = norm.strip_prefix(&dtlto_dir_prefix) {
-            if rel.is_empty() || rel.contains('/') {
+            if rel.is_empty() {
                 return Err(format!("invalid staged DTLTO input path {norm:?}"));
             }
-            if rel.ends_with(".bc") {
-                has_bitcode_input = true;
-                staged_bc_digests
-                    .get(rel)
-                    .map(|(digest, _)| digest.clone())
-                    .unwrap_or_default()
-            } else {
+            if !rel.contains('/') {
+                if rel.ends_with(".bc") {
+                    has_bitcode_input = true;
+                    staged_bc_digests
+                        .get(rel)
+                        .map(|(digest, _)| digest.clone())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            } else if rel
+                .strip_prefix("native/")
+                .is_some_and(|n| !n.is_empty() && !n.contains('/'))
+            {
                 String::new()
+            } else {
+                return Err(format!("invalid staged DTLTO input path {norm:?}"));
             }
         } else {
             String::new()
