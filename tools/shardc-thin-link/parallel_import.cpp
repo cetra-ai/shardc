@@ -419,14 +419,11 @@ void compute_cross_module_import_parallel(
             }
           }
         }
-        for (auto ei = new_exports.begin(); ei != new_exports.end();) {
-          if (!defined_gv_summaries.count(ei->getGUID())) {
-            new_exports.erase(ei++);
-          } else {
-            ++ei;
+        for (const llvm::ValueInfo &vi : new_exports) {
+          if (defined_gv_summaries.count(vi.getGUID())) {
+            export_set.insert(vi);
           }
         }
-        export_set.insert(new_exports.begin(), new_exports.end());
       }
     };
 
