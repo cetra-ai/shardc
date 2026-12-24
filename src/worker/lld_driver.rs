@@ -60,6 +60,7 @@ pub enum LldDtltoIpcRequest {
         cwd: String,
     },
     Distribute { dist_file_path: String },
+    ResetForLldDtltoFallback { reason: String },
     CleanupForFallback { reason: String },
 }
 
@@ -2660,6 +2661,23 @@ fn request_thin_link_over_uds(
     }
 }
 
+fn request_reset_for_lld_dtlto_fallback_over_uds(
+    ipc_sock: &Path,
+    reason: &str,
+) -> Result<(), String> {
+    let req = LldDtltoIpcRequest::ResetForLldDtltoFallback {
+        reason: reason.to_string(),
+    };
+    let resp = send_dtlto_ipc_request(ipc_sock, &req, "ResetForLldDtltoFallback", None)?;
+    if resp.ok {
+        Ok(())
+    } else if resp.error.is_empty() {
+        Err("DTLTO reset for rust-lld fallback failed".to_string())
+    } else {
+        Err(resp.error)
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct MaterializedDistFileJson {
     #[serde(default)]
@@ -3419,7 +3437,8 @@ fn run_lld_driver_inner(
                                         let s = String::from_utf8_lossy(&mold_stderr);
                                         mold_err_snippet = s
                                             .lines()
-                                            .filter(|l| !l.trim().is_empty())
+                                            .map(str::trim)
+                                            .filter(|l| !l.is_empty())
                                             .take(3)
                                             .collect::<Vec<_>>()
                                             .join(" | ");
@@ -3451,30 +3470,59 @@ fn run_lld_driver_inner(
                                     let lld_s = String::from_utf8_lossy(&lld_stderr);
                                     let lld_snippet = lld_s
                                         .lines()
-                                        .filter(|l| !l.trim().is_empty())
+                                        .map(str::trim)
+                                        .filter(|l| !l.is_empty())
                                         .take(3)
                                         .collect::<Vec<_>>()
                                         .join(" | ");
-                                    let detail = if !lld_snippet.is_empty() {
+                                    let raw_detail = if !lld_snippet.is_empty() {
                                         lld_snippet
                                     } else {
                                         mold_err_snippet
                                     };
-                                    let reason = format!(
-                                        "shardc-thin-link final native link failed (code={lld_code}): {detail}"
-                                    );
-                                    return run_dtlto_whole_link_fallback(
-                                        dtlto_cfg,
-                                        &reason,
-                                        lld_boost_sock,
-                                        initial_max_threads,
-                                        &mut original_lld_args,
-                                        lld_bin,
-                                        &prefix_args,
-                                        &tmp_dir,
-                                        meta.flavor,
-                                        fallback_ref,
-                                    );
+                                    let detail = if raw_detail.trim().is_empty() {
+                                        format!("code={lld_code}")
+                                    } else {
+                                        raw_detail.trim().to_string()
+                                    };
+                                    let stripped = detail
+                                        .strip_prefix("rust-lld: error: ")
+                                        .or_else(|| detail.strip_prefix("ld.lld: error: "))
+                                        .or_else(|| detail.strip_prefix("mold: error: "))
+                                        .unwrap_or(&detail)
+                                        .trim();
+                                    let compact_detail = if stripped.is_empty() {
+                                        format!("code={lld_code}")
+                                    } else {
+                                        stripped.to_string()
+                                    };
+                                    match request_reset_for_lld_dtlto_fallback_over_uds(
+                                        dtlto_cfg.ipc_sock,
+                                        &compact_detail,
+                                    ) {
+                                        Ok(()) => {
+                                            eprintln!(
+                                                "{LLD_DRIVER_BIN_NAME} (dtlto-thin-link): final native link failed (code={lld_code}): {detail}; falling back to rust-lld DTLTO"
+                                            );
+                                        }
+                                        Err(reset_err) => {
+                                            let reason = format!(
+                                                "thin-link reset failed ({reset_err}); native link: {detail}"
+                                            );
+                                            return run_dtlto_whole_link_fallback(
+                                                dtlto_cfg,
+                                                &reason,
+                                                lld_boost_sock,
+                                                initial_max_threads,
+                                                &mut original_lld_args,
+                                                lld_bin,
+                                                &prefix_args,
+                                                &tmp_dir,
+                                                meta.flavor,
+                                                fallback_ref,
+                                            );
+                                        }
+                                    }
                                 }
                                 Err(err) => {
                                     return run_dtlto_whole_link_fallback(
@@ -8182,5 +8230,259 @@ exit 0
         assert!(!lld_args.iter().any(|a| a.starts_with("--thinlto-distributor")));
         assert!(!lld_args.iter().any(|a| a.contains("plugin-opt")));
         assert!(lld_args.contains(&"--threads=6".to_string()));
+    }
+
+    #[test]
+    fn dtlto_host_thin_link_final_native_link_error_falls_back_to_rust_lld_dtlto() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sysroot_dir = dir.path().join("sysroot");
+        let rustc_sysroot = dir.path().join("rustc_sysroot");
+        let dtlto_dir = dir.path().join("dtlto");
+        std::fs::create_dir_all(sysroot_dir.join("crt")).unwrap();
+        for crt in ["Scrt1.o", "crti.o", "crtbeginS.o", "crtendS.o", "crtn.o"] {
+            std::fs::write(sysroot_dir.join("crt").join(crt), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        }
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+        let meta = sample_meta(true);
+        std::fs::write(
+            sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let main_o = dir.path().join("main.o");
+        let dep_rlib = dir.path().join("libdep.rlib");
+        std::fs::write(&main_o, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        std::fs::write(&dep_rlib, b"rlib").unwrap();
+
+        let dist_file_on_disk = dir.path().join("dist-file.json");
+        std::fs::write(
+            &dist_file_on_disk,
+            serde_json::to_vec(&serde_json::json!({
+                "common": { "args": ["/__shardc__/dtlto-clang", "-c"], "inputs": [] },
+                "jobs": [
+                    {
+                        "args": [],
+                        "inputs": ["/__shardc__/dtlto/deadbeef.bc", "/__shardc__/emit/tl/deadbeef.thinlto.bc"],
+                        "outputs": ["/__shardc__/emit/tl/0.o"]
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let dist_file_str = dist_file_on_disk.to_string_lossy().into_owned();
+
+        let ipc_sock = std::env::temp_dir().join(format!(
+            "mr-test-tl-fb-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let _ = std::fs::remove_file(&ipc_sock);
+        let listener = UnixListener::bind(&ipc_sock).unwrap();
+
+        let lld_calls_out = dir.path().join("lld_calls.txt");
+        let lld_second_args_out = dir.path().join("lld_second_args.txt");
+        let fake_rust_lld = dir.path().join("rust-lld");
+        let fake_helper = dir.path().join("shardc-helper");
+        std::fs::write(&fake_helper, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(
+            &fake_rust_lld,
+            format!(
+                r#"#!/bin/sh
+set -eu
+is_dtlto=0
+for arg in "$@"; do
+  case "$arg" in
+    --thinlto-distributor=*) is_dtlto=1 ;;
+  esac
+done
+printf '%s\n' "$is_dtlto" >> '{calls}'
+if [ "$is_dtlto" = "0" ]; then
+  echo 'rust-lld: error: undefined hidden symbol: foo_bar_baz' >&2
+  exit 1
+fi
+printf '%s\n' "$@" > '{second_args}'
+/usr/bin/python3 -c '
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+s.sendall((json.dumps({{"kind": "distribute", "dist_file_path": "/__shardc__/emit/out.dist-file.json"}}) + "\n").encode())
+resp = json.loads(s.recv(4096).decode().strip())
+assert resp["ok"], resp
+' '{sock}'
+exit 0
+"#,
+                calls = lld_calls_out.display(),
+                second_args = lld_second_args_out.display(),
+                sock = ipc_sock.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rust_lld, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dep_rlib_str = dep_rlib.to_string_lossy().into_owned();
+        let dist_file_srv = dist_file_str.clone();
+        let server = std::thread::spawn(move || {
+            // 1. StageInputs
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut r1 = BufReader::new(&mut s1);
+            let mut l1 = String::new();
+            r1.read_line(&mut l1).unwrap();
+            let req1: LldDtltoIpcRequest = serde_json::from_str(l1.trim()).unwrap();
+            let rewritten = match req1 {
+                LldDtltoIpcRequest::StageInputs { lld_args, .. } => lld_args
+                    .into_iter()
+                    .map(|a| {
+                        if a == dep_rlib_str {
+                            "/__shardc__/dtlto/deadbeef.bc".to_string()
+                        } else {
+                            a
+                        }
+                    })
+                    .collect(),
+                other => panic!("expected StageInputs, got {other:?}"),
+            };
+            let resp1 = LldDtltoIpcResponse {
+                ok: true,
+                fallback_whole_link: false,
+                error: String::new(),
+                rewritten_args: rewritten,
+                staged_bitcode_count: 1,
+                staged_native_count: 0,
+                staged_total_bytes: 64,
+                prelink_cache_hit: false,
+                handoff_to_mold: false,
+                resumed_threads: 0,
+                dist_file_path: String::new(),
+            };
+            let mut p1 = serde_json::to_string(&resp1).unwrap();
+            p1.push('\n');
+            s1.write_all(p1.as_bytes()).unwrap();
+            s1.flush().unwrap();
+
+            // 2. ThinLink -> ok
+            let (mut s_tl, _) = listener.accept().unwrap();
+            let mut r_tl = BufReader::new(&mut s_tl);
+            let mut l_tl = String::new();
+            r_tl.read_line(&mut l_tl).unwrap();
+            let req_tl: LldDtltoIpcRequest = serde_json::from_str(l_tl.trim()).unwrap();
+            assert!(matches!(req_tl, LldDtltoIpcRequest::ThinLink { .. }));
+            let resp_tl = LldDtltoIpcResponse {
+                dist_file_path: dist_file_srv.clone(),
+                ..LldDtltoIpcResponse::ok_empty()
+            };
+            let mut p_tl = serde_json::to_string(&resp_tl).unwrap();
+            p_tl.push('\n');
+            s_tl.write_all(p_tl.as_bytes()).unwrap();
+            s_tl.flush().unwrap();
+
+            // 3. Distribute #1 -> ok (handoff_to_mold=false)
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut r2 = BufReader::new(&mut s2);
+            let mut l2 = String::new();
+            r2.read_line(&mut l2).unwrap();
+            let req2: LldDtltoIpcRequest = serde_json::from_str(l2.trim()).unwrap();
+            assert!(
+                matches!(req2, LldDtltoIpcRequest::Distribute { ref dist_file_path } if dist_file_path == &dist_file_srv),
+                "expected Distribute #1, got {req2:?}"
+            );
+            let mut p2 = serde_json::to_string(&LldDtltoIpcResponse::ok_empty()).unwrap();
+            p2.push('\n');
+            s2.write_all(p2.as_bytes()).unwrap();
+            s2.flush().unwrap();
+
+            // 4. ResetForLldDtltoFallback with prefix-stripped compact stderr
+            let (mut s_rst, _) = listener.accept().unwrap();
+            let mut r_rst = BufReader::new(&mut s_rst);
+            let mut l_rst = String::new();
+            r_rst.read_line(&mut l_rst).unwrap();
+            let req_rst: LldDtltoIpcRequest = serde_json::from_str(l_rst.trim()).unwrap();
+            match req_rst {
+                LldDtltoIpcRequest::ResetForLldDtltoFallback { reason } => {
+                    assert!(
+                        reason.contains("undefined hidden symbol: foo_bar_baz"),
+                        "unexpected ResetForLldDtltoFallback reason: {reason}"
+                    );
+                    assert!(
+                        !reason.starts_with("rust-lld: error:"),
+                        "expected prefix to be stripped, got: {reason}"
+                    );
+                }
+                other => panic!("expected ResetForLldDtltoFallback, got {other:?}"),
+            }
+            let mut p_rst = serde_json::to_string(&LldDtltoIpcResponse::ok_empty()).unwrap();
+            p_rst.push('\n');
+            s_rst.write_all(p_rst.as_bytes()).unwrap();
+            s_rst.flush().unwrap();
+
+            // 5. Distribute #2 from rust-lld --thinlto-distributor=
+            let (mut s3, _) = listener.accept().unwrap();
+            let mut r3 = BufReader::new(&mut s3);
+            let mut l3 = String::new();
+            r3.read_line(&mut l3).unwrap();
+            let req3: LldDtltoIpcRequest = serde_json::from_str(l3.trim()).unwrap();
+            assert!(
+                matches!(req3, LldDtltoIpcRequest::Distribute { .. }),
+                "expected Distribute #2, got {req3:?}"
+            );
+            let mut p3 = serde_json::to_string(&LldDtltoIpcResponse::ok_empty()).unwrap();
+            p3.push('\n');
+            s3.write_all(p3.as_bytes()).unwrap();
+            s3.flush().unwrap();
+        });
+
+        let sentinel = dir.path().join("dtlto_fallback");
+        let fallback_file = dir.path().join("lld_fallback.txt");
+        let code = run_lld_driver_inner(
+            &[
+                "-pie".to_string(),
+                main_o.to_string_lossy().into_owned(),
+                dep_rlib.to_string_lossy().into_owned(),
+                "-o".to_string(),
+                "app".to_string(),
+            ],
+            &fake_rust_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            None,
+            None,
+            Some(2),
+            None,
+            Some(DtltoDriverConfig {
+                ipc_sock: &ipc_sock,
+                dtlto_dir: &dtlto_dir,
+                helper: &fake_helper,
+                fallback_sentinel: Some(&sentinel),
+                transparent_dtlto: true,
+                extract_embedded_llvmbc: true,
+                host_stage: true,
+                mold_bin: None,
+            }),
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&ipc_sock);
+
+        assert_eq!(code, 0);
+        assert!(!sentinel.exists(), "must not trigger whole-link sentinel");
+        assert!(!fallback_file.exists(), "must not trigger whole-link fallback");
+        let calls: Vec<String> = std::fs::read_to_string(&lld_calls_out)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(calls, vec!["0".to_string(), "1".to_string()]);
+        let second_args: Vec<String> = std::fs::read_to_string(&lld_second_args_out)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(second_args.iter().any(|a| a.starts_with("--thinlto-distributor=")));
+        assert!(second_args.contains(&"/__shardc__/dtlto/deadbeef.bc".to_string()));
     }
 }
