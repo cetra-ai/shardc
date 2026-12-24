@@ -2024,15 +2024,12 @@ private:
           mod.canonical_path = entry.canonical_path;
           mod.buffer = std::move(f.bc_buffer);
           mod.cached_summary = std::move(f.cached_summary);
-          mod.symbols.resize(f.bc_syms.size());
 
           PerModGuids &guids = per_mod_guids[pos];
           const std::vector<SymState *> &sym_states = bc_sym_states_[idx];
 
           for (size_t sym_idx = 0; sym_idx < f.bc_syms.size(); ++sym_idx) {
             const ScannedBitcodeSym &sym = f.bc_syms[sym_idx];
-            ResolvedBitcodeSymbol &out_sym = mod.symbols[sym_idx];
-            out_sym.guid = sym.guid;
 
             if (sym.guid != 0) {
               guids.seen.push_back(sym.guid);
@@ -2091,11 +2088,16 @@ private:
                 !st->owner_is_absolute &&
                 (!manifest_.is_shared || is_hidden_or_protected);
 
-            out_sym.res.Prevailing = prevailing;
-            out_sym.res.VisibleToRegularObj = visible_to_regular_obj;
-            out_sym.res.FinalDefinitionInLinkageUnit = final_in_linkage_unit;
-            out_sym.res.ExportDynamic = is_exported_dyn;
-            out_sym.res.LinkerRedefined = false;
+            if (!sym.is_undefined && sym.guid != 0 &&
+                (visible_to_regular_obj || final_in_linkage_unit)) {
+              llvm::lto::SymbolResolution res;
+              res.Prevailing = prevailing;
+              res.VisibleToRegularObj = visible_to_regular_obj;
+              res.FinalDefinitionInLinkageUnit = final_in_linkage_unit;
+              res.ExportDynamic = is_exported_dyn;
+              res.LinkerRedefined = false;
+              mod.symbols.push_back(ResolvedBitcodeSymbol{sym.guid, res});
+            }
 
             if (prevailing && sym.guid != 0) {
               guids.prevailing.push_back(sym.guid);
@@ -2139,6 +2141,7 @@ private:
     out.all_prevailing_bitcode_guids.reserve(total_prevailing);
     out.preserved_guids.reserve(total_preserved);
     out.exported_guids.reserve(total_exported);
+    out.prevailing_module_by_guid.reserve(total_prevailing);
 
     for (size_t pos = 0; pos < part_indices.size(); ++pos) {
       const PerModGuids &g = per_mod_guids[pos];
@@ -2148,11 +2151,12 @@ private:
       out.preserved_guids.insert(g.preserved.begin(), g.preserved.end());
       out.exported_guids.insert(g.exported.begin(), g.exported.end());
 
-      llvm::DenseSet<llvm::GlobalValue::GUID> &mod_prevailing =
-          out.prevailing_guids_by_module[out.bitcode_modules[pos]
-                                             .canonical_path];
-      mod_prevailing.reserve(g.prevailing.size());
-      mod_prevailing.insert(g.prevailing.begin(), g.prevailing.end());
+      for (llvm::GlobalValue::GUID guid : g.prevailing) {
+        auto [it, inserted] = out.prevailing_module_by_guid.try_emplace(guid, pos);
+        if (!inserted && it->second != pos) {
+          out.prevailing_guid_collisions.emplace_back(guid, pos);
+        }
+      }
     }
 
     return kExitOk;
