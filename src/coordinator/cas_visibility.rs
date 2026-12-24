@@ -486,8 +486,6 @@ impl CasVisibilityStore {
         Ok(pruned)
     }
 
-    /// Returns `false` if `namespace.is_empty()`. Otherwise returns `true` iff
-    /// `(namespace, digest)` OR `("public", digest)` is tracked.
     pub fn checkpoint_passive(&self) -> anyhow::Result<()> {
         let db = self.db.lock().unwrap_or_else(|p| p.into_inner());
         db.conn
@@ -496,6 +494,8 @@ impl CasVisibilityStore {
         Ok(())
     }
 
+    /// Returns `false` if `namespace.is_empty()`. Otherwise returns `true` iff
+    /// `(namespace, digest)` OR `("public", digest)` is tracked.
     pub fn is_visible(&self, namespace: &str, digest: &str) -> bool {
         if namespace.is_empty() {
             return false;
