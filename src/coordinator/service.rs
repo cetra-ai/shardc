@@ -396,33 +396,6 @@ pub(super) fn record_visibility_blob_status(
     Ok(())
 }
 
-fn record_visibility_blobs_batch_status(
-    state: &CoordinatorState,
-    namespace: &str,
-    blobs: &[(String, u64)],
-) -> Result<(), Status> {
-    if let Some(vis) = &state.cas_visibility
-        && !blobs.is_empty()
-    {
-        vis.record_blobs_batch(namespace, blobs).map_err(|e| {
-            Status::internal(format!("failed to record CAS visibility batch: {e}"))
-        })?;
-    }
-    Ok(())
-}
-
-fn record_visibility_blob_anyhow(
-    state: &CoordinatorState,
-    namespace: &str,
-    digest: &str,
-    size_bytes: u64,
-) -> anyhow::Result<()> {
-    if let Some(vis) = &state.cas_visibility {
-        vis.record_blob(namespace, digest, size_bytes)?;
-    }
-    Ok(())
-}
-
 fn record_visibility_blobs_batch_anyhow(
     state: &CoordinatorState,
     namespace: &str,
@@ -563,6 +536,201 @@ fn record_ingested_inline_output_blobs(
         }
     }
     record_output_visibility_for_job(state, caller_namespace, outputs, &pairs, is_linked_binary)?;
+    for (d, sz) in pairs {
+        state.enqueue_s3_spill(d, sz);
+    }
+    Ok(())
+}
+
+async fn record_visibility_blob_status_async(
+    state: &CoordinatorState,
+    namespace: &str,
+    digest: &str,
+    size_bytes: u64,
+) -> Result<(), Status> {
+    let Some(vis) = state.cas_visibility.as_ref().map(Arc::clone) else {
+        return Ok(());
+    };
+    let ns = namespace.to_string();
+    let d = digest.to_string();
+    tokio::task::spawn_blocking(move || vis.record_blob(&ns, &d, size_bytes))
+        .await
+        .map_err(|e| Status::internal(format!("CAS visibility task failed: {e}")))?
+        .map_err(|e| Status::internal(format!("failed to record CAS visibility: {e}")))
+}
+
+async fn record_visibility_blobs_batch_status_async(
+    state: &CoordinatorState,
+    namespace: &str,
+    blobs: &[(String, u64)],
+) -> Result<(), Status> {
+    let Some(vis) = state.cas_visibility.as_ref().map(Arc::clone) else {
+        return Ok(());
+    };
+    if blobs.is_empty() {
+        return Ok(());
+    }
+    let ns = namespace.to_string();
+    let owned = blobs.to_vec();
+    tokio::task::spawn_blocking(move || vis.record_blobs_batch(&ns, &owned))
+        .await
+        .map_err(|e| Status::internal(format!("CAS visibility batch task failed: {e}")))?
+        .map_err(|e| Status::internal(format!("failed to record CAS visibility batch: {e}")))
+}
+
+async fn record_visibility_blob_anyhow_async(
+    state: &CoordinatorState,
+    namespace: &str,
+    digest: &str,
+    size_bytes: u64,
+) -> anyhow::Result<()> {
+    let Some(vis) = state.cas_visibility.as_ref().map(Arc::clone) else {
+        return Ok(());
+    };
+    let ns = namespace.to_string();
+    let d = digest.to_string();
+    tokio::task::spawn_blocking(move || vis.record_blob(&ns, &d, size_bytes))
+        .await
+        .map_err(|e| anyhow::anyhow!("CAS visibility task failed: {e}"))?
+}
+
+async fn record_visibility_blobs_batch_with_kind_anyhow_async(
+    state: &CoordinatorState,
+    namespace: &str,
+    blobs: &[(String, u64)],
+    is_linked_binary: bool,
+) -> anyhow::Result<()> {
+    let Some(vis) = state.cas_visibility.as_ref().map(Arc::clone) else {
+        return Ok(());
+    };
+    if blobs.is_empty() {
+        return Ok(());
+    }
+    let ns = namespace.to_string();
+    let owned = blobs.to_vec();
+    tokio::task::spawn_blocking(move || {
+        vis.record_blobs_batch_with_kind(&ns, &owned, is_linked_binary)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("CAS visibility batch task failed: {e}"))?
+}
+
+async fn record_ingested_inline_pairs_async(
+    state: &CoordinatorState,
+    caller_namespace: &str,
+    worker_token_id: Option<&str>,
+    pairs: &[(String, u64)],
+    is_client_upload: bool,
+    is_linked_binary: bool,
+) -> anyhow::Result<()> {
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    if let Some(tid) = worker_token_id {
+        for (digest, _) in pairs {
+            state.record_worker_uploaded_digest(tid, digest);
+        }
+    }
+    record_visibility_blobs_batch_with_kind_anyhow_async(
+        state,
+        caller_namespace,
+        pairs,
+        is_linked_binary,
+    )
+    .await?;
+    for (d, sz) in pairs {
+        state.enqueue_s3_spill(d.clone(), *sz);
+    }
+    if is_client_upload {
+        let total_bytes: u64 = pairs
+            .iter()
+            .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz));
+        state
+            .usage
+            .record_cas_upload(caller_namespace, total_bytes);
+    }
+    Ok(())
+}
+
+async fn record_output_visibility_for_job_async(
+    state: &CoordinatorState,
+    namespace: &str,
+    outputs: &[OutputFile],
+    committed_outputs: &[(String, u64)],
+    is_linked_binary: bool,
+) -> anyhow::Result<()> {
+    if !is_linked_binary {
+        return record_visibility_blobs_batch_with_kind_anyhow_async(
+            state,
+            namespace,
+            committed_outputs,
+            false,
+        )
+        .await;
+    }
+    let non_dwo_digests: HashSet<&str> = outputs
+        .iter()
+        .filter(|o| !crate::stub::is_dwo_output(&o.rel_path))
+        .map(|o| o.digest.as_str())
+        .collect();
+    let mut non_dwo_blobs = Vec::with_capacity(committed_outputs.len());
+    let mut dwo_only_blobs = Vec::new();
+    for (digest, size) in committed_outputs {
+        if non_dwo_digests.contains(digest.as_str()) {
+            non_dwo_blobs.push((digest.clone(), *size));
+        } else {
+            dwo_only_blobs.push((digest.clone(), *size));
+        }
+    }
+    if !non_dwo_blobs.is_empty() {
+        record_visibility_blobs_batch_with_kind_anyhow_async(
+            state,
+            namespace,
+            &non_dwo_blobs,
+            true,
+        )
+        .await?;
+    }
+    if !dwo_only_blobs.is_empty() {
+        record_visibility_blobs_batch_with_kind_anyhow_async(
+            state,
+            namespace,
+            &dwo_only_blobs,
+            false,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn record_ingested_inline_output_blobs_async(
+    state: &CoordinatorState,
+    caller_namespace: &str,
+    worker_token_id: Option<&str>,
+    outputs: &[OutputFile],
+    verified_bytes: &HashMap<String, Vec<u8>>,
+    is_linked_binary: bool,
+) -> anyhow::Result<()> {
+    if verified_bytes.is_empty() {
+        return Ok(());
+    }
+    let pairs: Vec<(String, u64)> = verified_bytes
+        .iter()
+        .map(|(d, raw)| (d.clone(), raw.len() as u64))
+        .collect();
+    if let Some(tid) = worker_token_id {
+        for (digest, _) in &pairs {
+            state.record_worker_uploaded_digest(tid, digest);
+        }
+    }
+    record_output_visibility_for_job_async(
+        state,
+        caller_namespace,
+        outputs,
+        &pairs,
+        is_linked_binary,
+    )
+    .await?;
     for (d, sz) in pairs {
         state.enqueue_s3_spill(d, sz);
     }
@@ -1852,7 +2020,7 @@ impl CasService for CasServiceImpl {
         match &principal {
             AuthPrincipal::Tenant { .. } | AuthPrincipal::Prewarmer { .. } => {
                 let ns = principal_namespace(&principal);
-                record_visibility_blob_status(&self.state, ns, &resp.digest, resp.committed_bytes)?;
+                record_visibility_blob_status_async(&self.state, ns, &resp.digest, resp.committed_bytes).await?;
                 self.state.pin_digests_for_session_in(
                     ns,
                     &session_id,
@@ -2254,7 +2422,7 @@ impl CasService for CasServiceImpl {
                 .iter()
                 .map(|r| (r.digest.clone(), r.committed_bytes))
                 .collect();
-            record_visibility_blobs_batch_status(&self.state, ns, &committed_pairs)?;
+            record_visibility_blobs_batch_status_async(&self.state, ns, &committed_pairs).await?;
         }
         let mut by_session: HashMap<&str, Vec<&str>> = HashMap::new();
         for (sid, digest) in &session_bindings {
@@ -4583,7 +4751,7 @@ impl ExecutionService for ExecutionServiceImpl {
             .await
             .map_err(|e| Status::internal(format!("inline object store task failed: {e}")))??;
 
-            record_visibility_blob_status(&self.state, ns, &obj.digest, obj.size_bytes)?;
+            record_visibility_blob_status_async(&self.state, ns, &obj.digest, obj.size_bytes).await?;
             self.state.usage.record_cas_upload(ns, obj.size_bytes);
             self.state
                 .enqueue_s3_spill(obj.digest.clone(), obj.size_bytes);
@@ -4734,12 +4902,13 @@ impl ExecutionService for ExecutionServiceImpl {
             .await
             .map_err(|e| Status::internal(format!("inline preprocessed store task failed: {e}")))??;
 
-            record_visibility_blob_status(
+            record_visibility_blob_status_async(
                 &self.state,
                 ns,
                 &req.preprocessed_digest,
                 req.preprocessed_size_bytes,
-            )?;
+            )
+            .await?;
             self.state
                 .usage
                 .record_cas_upload(ns, req.preprocessed_size_bytes);
@@ -5406,7 +5575,7 @@ async fn run_execute_c_dispatch(
                     if let Some(ref tid) = assigned.owner_token_id {
                         state.record_worker_uploaded_digest(tid, &obj.digest);
                     }
-                    record_visibility_blob_status(&state, &ns, &obj.digest, obj.size_bytes)?;
+                    record_visibility_blob_status_async(&state, &ns, &obj.digest, obj.size_bytes).await?;
                     post_record_visibility_quota_check(
                         &state,
                         &ns,
@@ -5437,7 +5606,7 @@ async fn run_execute_c_dispatch(
                             });
                         }
                     };
-                    record_visibility_blob_status(&state, &ns, &obj.digest, obj.size_bytes)?;
+                    record_visibility_blob_status_async(&state, &ns, &obj.digest, obj.size_bytes).await?;
                     post_record_visibility_quota_check(
                         &state,
                         &ns,
@@ -5574,14 +5743,16 @@ async fn run_execute_shards_task(
             .await
         {
             Ok(Ok((pins, ingested_meta))) => {
-                if let Err(err) = record_ingested_inline_pairs(
+                if let Err(err) = record_ingested_inline_pairs_async(
                     &state,
                     &caller_namespace,
                     None,
                     &ingested_meta,
                     true,
                     false,
-                ) {
+                )
+                .await
+                {
                     let _ = send_execute_shards_event(
                         &tx,
                         execute_shards_event::Event::UnavailableReason(format!(
@@ -6581,12 +6752,14 @@ async fn forward_pipelined_metadata(
                 if let Some(tid) = worker_owner_token {
                     state.record_worker_uploaded_digest(tid, &meta.digest);
                 }
-                if let Err(err) = record_visibility_blob_anyhow(
+                if let Err(err) = record_visibility_blob_anyhow_async(
                     state,
                     caller_namespace,
                     &meta.digest,
                     data.len() as u64,
-                ) {
+                )
+                .await
+                {
                     tracing::warn!(%action_key, %worker_id, digest = %meta.digest, error = %err, "failed to persist pipelined inline metadata CAS visibility");
                     return true;
                 }
@@ -6640,7 +6813,8 @@ async fn forward_pipelined_metadata(
             }
         };
         if let Err(err) =
-            record_visibility_blob_anyhow(state, caller_namespace, &meta.digest, actual_size)
+            record_visibility_blob_anyhow_async(state, caller_namespace, &meta.digest, actual_size)
+                .await
         {
             tracing::warn!(%action_key, %worker_id, digest = %meta.digest, error = %err, "failed to persist pipelined metadata CAS visibility");
             return true;
@@ -7370,13 +7544,15 @@ async fn run_bitcode_sharded_attempt(
                                 .all(|o| committed_digests.contains(o.digest.as_str()))
                         };
                         let should_write_ac = should_write_ac && all_outputs_committed;
-                        if let Err(err) = record_output_visibility_for_job(
+                        if let Err(err) = record_output_visibility_for_job_async(
                             state,
                             caller_namespace,
                             &result.outputs,
                             &committed_outputs,
                             is_linked_bin,
-                        ) {
+                        )
+                        .await
+                        {
                             tracing::warn!(worker_id = %shard0_worker_id, error = %err, "failed to persist bitcode shard0 CAS visibility");
                             return ShardedAttemptOutcome::FallbackUnsharded {
                                 reason: format!(
@@ -8644,14 +8820,16 @@ async fn run_execute_task(
             .await
         {
             Ok(Ok((pins, ingested_meta))) => {
-                if let Err(err) = record_ingested_inline_pairs(
+                if let Err(err) = record_ingested_inline_pairs_async(
                     &state,
                     &caller_namespace,
                     None,
                     &ingested_meta,
                     true,
                     false,
-                ) {
+                )
+                .await
+                {
                     record_deferred_rust_ac_miss(&state, &caller_namespace, &mut pending_ac_miss);
                     let _ = send_execute_event(
                         &tx,
@@ -9560,14 +9738,16 @@ async fn run_execute_dispatch_body(
                             .await
                             {
                                 Ok(Ok((pins, bytes))) => {
-                                    if let Err(err) = record_ingested_inline_output_blobs(
+                                    if let Err(err) = record_ingested_inline_output_blobs_async(
                                         &state,
                                         &caller_namespace,
                                         worker_owner_token.as_deref(),
                                         &result.outputs,
                                         &bytes,
                                         is_linked_bin,
-                                    ) {
+                                    )
+                                    .await
+                                    {
                                         tracing::warn!(%action_key, %worker_id, error = %err, "failed to persist inline output CAS visibility");
                                         state.usage.record_job(&caller_namespace, true, 0, 0);
                                         let _ = send_execute_event(
@@ -9672,13 +9852,15 @@ async fn run_execute_dispatch_body(
                                     })
                                 };
                                 let should_write_ac = should_write_ac && all_outputs_committed;
-                                if let Err(err) = record_output_visibility_for_job(
+                                if let Err(err) = record_output_visibility_for_job_async(
                                     &state,
                                     &caller_namespace,
                                     &result.outputs,
                                     &committed_outputs,
                                     is_linked_bin,
-                                ) {
+                                )
+                                .await
+                                {
                                     tracing::warn!(%action_key, %worker_id, error = %err, "failed to persist completed job CAS visibility");
                                     state.usage.record_job(&caller_namespace, true, 0, 0);
                                     let _ = send_execute_event(
@@ -9778,14 +9960,22 @@ async fn run_execute_dispatch_body(
                                             &result,
                                         )
                                     } else {
-                                        match state.action_cache.put_in(
-                                            &caller_namespace,
-                                            &action_key,
-                                            &result,
-                                        ) {
-                                            Ok(()) => true,
-                                            Err(e) => {
+                                        let ac = Arc::clone(&state.action_cache);
+                                        let ns = caller_namespace.clone();
+                                        let ak = action_key.clone();
+                                        let res_clone = result.clone();
+                                        match tokio::task::spawn_blocking(move || {
+                                            ac.put_in(&ns, &ak, &res_clone)
+                                        })
+                                        .await
+                                        {
+                                            Ok(Ok(())) => true,
+                                            Ok(Err(e)) => {
                                                 tracing::warn!(%action_key, error = %e, "failed to store action cache entry");
+                                                false
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(%action_key, error = %e, "action cache put task failed");
                                                 false
                                             }
                                         }
