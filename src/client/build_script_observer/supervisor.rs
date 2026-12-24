@@ -2962,6 +2962,20 @@ fn handle_notification(
             TtyPathContext::Other,
             false,
         ),
+        libc::SYS_fchdir => {
+            dispatch_fd_only(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                sup_cache,
+                args[0] as i32,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: false,
+                },
+            );
+            SyscallReply::Continue
+        }
         libc::SYS_getdents64 => {
             dispatch_fd_only(
                 listener_fd,

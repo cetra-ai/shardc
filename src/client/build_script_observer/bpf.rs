@@ -50,6 +50,35 @@ const RET_USER_NOTIF: u32 = libc::SECCOMP_RET_USER_NOTIF;
 const RET_ENOSYS: u32 =
     libc::SECCOMP_RET_ERRNO | (libc::ENOSYS as u32 & libc::SECCOMP_RET_DATA);
 
+/// Hottest untrapped syscalls on Linux (`x86_64` and `aarch64`), hoisted to
+/// immediate `RET_ALLOW` before the trapped-syscall table. Must remain strictly
+/// disjoint from `clone`, `clone3`, `socket`, `TRAPPED_COMMON_SYSCALLS`,
+/// `IMMEDIATE_BYPASS_SYSCALLS`, `X86_64_HOT_LEGACY_TRAPPED_SYSCALLS`, and
+/// `X86_64_LEGACY_TRAPPED_SYSCALLS`.
+const HOT_ALLOW_SYSCALLS: &[libc::c_long] = &[
+    libc::SYS_lseek,
+    libc::SYS_read,
+    libc::SYS_mmap,
+    libc::SYS_rt_sigaction,
+    libc::SYS_rt_sigprocmask,
+    libc::SYS_close,
+    libc::SYS_brk,
+    libc::SYS_fstat,
+    libc::SYS_write,
+    libc::SYS_fcntl,
+    libc::SYS_mprotect,
+    libc::SYS_pread64,
+    libc::SYS_munmap,
+    libc::SYS_ioctl,
+    libc::SYS_futex,
+];
+
+#[cfg(target_arch = "x86_64")]
+const X86_64_HOT_LEGACY_TRAPPED_SYSCALLS: &[libc::c_long] = &[
+    libc::SYS_readlink,
+    libc::SYS_access,
+];
+
 const IMMEDIATE_BYPASS_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_io_uring_setup,
     libc::SYS_unshare,
@@ -70,18 +99,20 @@ const IMMEDIATE_BYPASS_SYSCALLS: &[libc::c_long] = &[
 ];
 
 const TRAPPED_COMMON_SYSCALLS: &[libc::c_long] = &[
-    // Reads/stats/links/dirs
+    // Hottest trapped syscalls first (ordered by observed frequency)
     libc::SYS_openat,
-    libc::SYS_openat2,
     libc::SYS_newfstatat,
     libc::SYS_statx,
+    libc::SYS_execve,
     libc::SYS_faccessat,
     libc::SYS_faccessat2,
     libc::SYS_readlinkat,
-    libc::SYS_chdir,
-    libc::SYS_getdents64,
-    // Mutations
     libc::SYS_unlinkat,
+    libc::SYS_getdents64,
+    libc::SYS_chdir,
+    libc::SYS_fchdir,
+    // Remaining reads/stats/mutations/exec/sockets
+    libc::SYS_openat2,
     SYS_RENAMEAT_NR,
     libc::SYS_renameat2,
     libc::SYS_mkdirat,
@@ -102,10 +133,7 @@ const TRAPPED_COMMON_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_removexattr,
     libc::SYS_lremovexattr,
     libc::SYS_fremovexattr,
-    // Exec
-    libc::SYS_execve,
     libc::SYS_execveat,
-    // Sockets
     libc::SYS_connect,
     libc::SYS_bind,
     libc::SYS_sendto,
@@ -115,14 +143,12 @@ const TRAPPED_COMMON_SYSCALLS: &[libc::c_long] = &[
 
 #[cfg(target_arch = "x86_64")]
 const X86_64_LEGACY_TRAPPED_SYSCALLS: &[libc::c_long] = &[
-    libc::SYS_open,
-    libc::SYS_creat,
     libc::SYS_stat,
     libc::SYS_lstat,
-    libc::SYS_access,
-    libc::SYS_readlink,
-    libc::SYS_getdents,
+    libc::SYS_open,
     libc::SYS_unlink,
+    libc::SYS_creat,
+    libc::SYS_getdents,
     libc::SYS_rename,
     libc::SYS_mkdir,
     libc::SYS_rmdir,
@@ -310,6 +336,16 @@ pub(crate) fn build_observer_bpf_insns() -> anyhow::Result<Vec<libc::sock_filter
         JumpTarget::Rel(0),
     );
 
+    // 3b. Hoist hottest untrapped syscalls to immediate RET_ALLOW.
+    for &nr in HOT_ALLOW_SYSCALLS {
+        b.jmp(
+            libc::BPF_JEQ,
+            nr as u32,
+            JumpTarget::Allow,
+            JumpTarget::Rel(0),
+        );
+    }
+
     // 4. Return ENOSYS for clone3 so glibc/musl falls back cleanly to clone(2).
     b.jmp(
         libc::BPF_JEQ,
@@ -347,6 +383,17 @@ pub(crate) fn build_observer_bpf_insns() -> anyhow::Result<Vec<libc::sock_filter
         JumpTarget::Allow,
         JumpTarget::UserNotif,
     );
+
+    // 6b. x86_64-only hot legacy trapped syscalls (readlink, access).
+    #[cfg(target_arch = "x86_64")]
+    for &nr in X86_64_HOT_LEGACY_TRAPPED_SYSCALLS {
+        b.jmp(
+            libc::BPF_JEQ,
+            nr as u32,
+            JumpTarget::UserNotif,
+            JumpTarget::Rel(0),
+        );
+    }
 
     // 7. Trapped common syscalls (reads/stats/dirs, mutations, exec, sockets).
     for &nr in TRAPPED_COMMON_SYSCALLS {
@@ -767,6 +814,7 @@ mod tests {
             libc::SYS_openat,
             libc::SYS_openat2,
             libc::SYS_statx,
+            libc::SYS_fchdir,
             libc::SYS_execve,
             libc::SYS_sendmmsg,
             libc::SYS_io_uring_setup,
@@ -801,11 +849,51 @@ mod tests {
         assert!(!is_immediate_bypass_syscall(libc::SYS_read as i32));
 
         #[cfg(target_arch = "x86_64")]
-        for &nr in X86_64_LEGACY_TRAPPED_SYSCALLS {
+        for &nr in X86_64_HOT_LEGACY_TRAPPED_SYSCALLS
+            .iter()
+            .chain(X86_64_LEGACY_TRAPPED_SYSCALLS.iter())
+        {
             assert_eq!(
                 eval_cbpf(&insns, &make_seccomp_data(arch, nr as u32, 0)),
                 libc::SECCOMP_RET_USER_NOTIF,
                 "expected x86_64 legacy syscall {nr} to trigger USER_NOTIF"
+            );
+        }
+    }
+
+    #[test]
+    fn hot_allow_syscalls_are_disjoint_from_all_trapped_and_return_allow() {
+        let insns = build_observer_bpf_insns().expect("build_observer_bpf_insns");
+        let arch = AUDIT_ARCH_NATIVE;
+
+        for &nr in HOT_ALLOW_SYSCALLS {
+            assert!(
+                !TRAPPED_COMMON_SYSCALLS.contains(&nr),
+                "hot allow syscall {nr} must not be in TRAPPED_COMMON_SYSCALLS"
+            );
+            assert!(
+                !IMMEDIATE_BYPASS_SYSCALLS.contains(&nr),
+                "hot allow syscall {nr} must not be in IMMEDIATE_BYPASS_SYSCALLS"
+            );
+            #[cfg(target_arch = "x86_64")]
+            {
+                assert!(
+                    !X86_64_HOT_LEGACY_TRAPPED_SYSCALLS.contains(&nr),
+                    "hot allow syscall {nr} must not be in X86_64_HOT_LEGACY_TRAPPED_SYSCALLS"
+                );
+                assert!(
+                    !X86_64_LEGACY_TRAPPED_SYSCALLS.contains(&nr),
+                    "hot allow syscall {nr} must not be in X86_64_LEGACY_TRAPPED_SYSCALLS"
+                );
+            }
+            assert!(
+                nr != libc::SYS_clone && nr != libc::SYS_clone3 && nr != libc::SYS_socket,
+                "hot allow syscall {nr} must not be clone/clone3/socket"
+            );
+            assert_eq!(
+                eval_cbpf(&insns, &make_seccomp_data(arch, nr as u32, 0)),
+                libc::SECCOMP_RET_ALLOW,
+                "expected hot allow syscall {nr} to return SECCOMP_RET_ALLOW"
             );
         }
     }
