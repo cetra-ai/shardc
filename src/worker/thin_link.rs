@@ -22,7 +22,7 @@ pub const THIN_LINK_DIST_FILE_NAME: &str = "dist-file.json";
 pub const THIN_LINK_MANIFEST_SANDBOX_PATH: &str = "/__shardc__/tl-manifest.json";
 pub const THIN_LINK_TIMEOUT_SECS: u64 = 120;
 pub const THIN_LINK_SUMMARY_CACHE_SANDBOX_DIR: &str = "/__shardc__/tl-cache";
-pub const DEFAULT_THIN_LINK_SUMMARY_CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+pub const DEFAULT_THIN_LINK_SUMMARY_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 pub const THIN_LINK_SUMMARY_CACHE_SUBDIR: &str = "thin_link_summary_cache";
 pub const ENV_SHARDC_THIN_LINK_BIN_S3_URI: &str = "SHARDC_THIN_LINK_BIN_S3_URI";
 pub const ENV_SHARDC_THIN_LINK_BIN_SHA256: &str = "SHARDC_THIN_LINK_BIN_SHA256";
@@ -1790,6 +1790,48 @@ fn extract_stats_line(stderr_text: &str) -> Option<String> {
         .map(str::trim)
         .find(|line| line.starts_with("shardc-thin-link: stats "))
         .map(str::to_string)
+}
+
+/// Parses a `shardc-thin-link: stats ...` line into a compact, path-scrubber-safe
+/// tag: `r<resolve_ms>,s<summary_ms>,a<analyze_ms>,e<emit_ms>,h<cache_hits>,m<cache_misses>`.
+/// Returns `None` if any required numeric field is missing or unparseable.
+pub fn format_compact_thin_link_stats(stats_line: &str) -> Option<String> {
+    let rest = stats_line.trim().strip_prefix("shardc-thin-link: stats ")?;
+
+    let parse_ms = |val: &str| -> Option<u64> {
+        let parsed: f64 = val.parse().ok()?;
+        if !parsed.is_finite() || parsed < 0.0 {
+            return None;
+        }
+        Some(parsed.round() as u64)
+    };
+
+    let mut resolve_ms = None;
+    let mut summary_ms = None;
+    let mut analyze_ms = None;
+    let mut emit_ms = None;
+    let mut cache_hits = None;
+    let mut cache_misses = None;
+
+    for token in rest.split_whitespace() {
+        let Some((key, val)) = token.split_once('=') else {
+            continue;
+        };
+        match key {
+            "resolve_ms" => resolve_ms = Some(parse_ms(val)?),
+            "summary_ms" => summary_ms = Some(parse_ms(val)?),
+            "analyze_ms" => analyze_ms = Some(parse_ms(val)?),
+            "emit_ms" => emit_ms = Some(parse_ms(val)?),
+            "cache_hits" => cache_hits = Some(val.parse::<u64>().ok()?),
+            "cache_misses" => cache_misses = Some(val.parse::<u64>().ok()?),
+            _ => {}
+        }
+    }
+
+    Some(format!(
+        "r{},s{},a{},e{},h{},m{}",
+        resolve_ms?, summary_ms?, analyze_ms?, emit_ms?, cache_hits?, cache_misses?
+    ))
 }
 
 /// Executes `shardc-thin-link` inside an isolated `bwrap` sandbox and deletes
@@ -3639,6 +3681,50 @@ mv -f "$tmp_dl" "$dest"
                 "/__shardc__/native/libgcc_s.so.1",
                 "/__shardc__/native/libgcc.a",
             ]
+        );
+    }
+
+    #[test]
+    fn format_compact_thin_link_stats_parses_full_line() {
+        let line = "shardc-thin-link: stats modules=1630 scan_ms=0.00 resolve_ms=143.63 summary_ms=88.26 analyze_ms=246.48 emit_ms=40.27 cache_hits=1630 cache_misses=0";
+        assert_eq!(
+            format_compact_thin_link_stats(line).as_deref(),
+            Some("r144,s88,a246,e40,h1630,m0")
+        );
+    }
+
+    #[test]
+    fn format_compact_thin_link_stats_rejects_missing_or_invalid_fields() {
+        assert_eq!(format_compact_thin_link_stats(""), None);
+        assert_eq!(
+            format_compact_thin_link_stats(
+                "other-tool: stats resolve_ms=1 summary_ms=2 analyze_ms=3 emit_ms=4 cache_hits=5 cache_misses=6"
+            ),
+            None
+        );
+        assert_eq!(
+            format_compact_thin_link_stats(
+                "shardc-thin-link: stats resolve_ms=1 summary_ms=2 analyze_ms=3 emit_ms=4 cache_hits=5"
+            ),
+            None
+        );
+        assert_eq!(
+            format_compact_thin_link_stats(
+                "shardc-thin-link: stats resolve_ms=-1.0 summary_ms=2 analyze_ms=3 emit_ms=4 cache_hits=5 cache_misses=6"
+            ),
+            None
+        );
+        assert_eq!(
+            format_compact_thin_link_stats(
+                "shardc-thin-link: stats resolve_ms=NaN summary_ms=2 analyze_ms=3 emit_ms=4 cache_hits=5 cache_misses=6"
+            ),
+            None
+        );
+        assert_eq!(
+            format_compact_thin_link_stats(
+                "shardc-thin-link: stats resolve_ms=inf summary_ms=2 analyze_ms=3 emit_ms=4 cache_hits=5 cache_misses=6"
+            ),
+            None
         );
     }
 }
