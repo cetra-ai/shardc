@@ -38,6 +38,8 @@ const MAX_ENVP_SCAN_ENTRIES: usize = 1024;
 const GRACE_WINDOW_MS: u64 = 50;
 const MAX_NOTIFS_PER_POLL: usize = 64;
 const MAX_TID_TGID_CACHE_ENTRIES: usize = 4_096;
+const MAX_TID_CWD_CACHE_ENTRIES: usize = 4_096;
+const STACK_PATH_BUF_LEN: usize = 256;
 const ENVP_PTR_CHUNK_ENTRIES: usize = 64;
 const MIN_OBSERVER_WORKERS: usize = 2;
 const MAX_OBSERVER_WORKERS: usize = 6;
@@ -52,6 +54,9 @@ fn observer_worker_count() -> usize {
 #[derive(Default)]
 struct SupervisorCache {
     tid_to_tgid: HashMap<u32, u32>,
+    tid_to_cwd: HashMap<u32, Arc<PathBuf>>,
+    cwd_epoch: u64,
+    cwd_cache_disabled: bool,
 }
 
 impl SupervisorCache {
@@ -101,24 +106,89 @@ impl SharedSupervisorCache {
             guard.commit_tgid(pending);
         }
     }
+
+    /// Returns `(Some(cached_cwd), None)` on hit; when disabled or on miss, reads `/proc/{tid}/cwd`
+    /// outside the mutex and returns `(Some(cwd), Some((tid, cwd_arc, observed_epoch)))` when
+    /// caching is enabled (`pending` is `None` when `cwd_cache_disabled == true`), or `(None, None)`
+    /// if `/proc/{tid}/cwd` could not be read. `pending` MUST be committed via `commit_cwd` ONLY
+    /// after `validate_notif_or_discard` succeeds.
+    fn lookup_cwd(&self, tid: u32) -> (Option<Arc<PathBuf>>, Option<(u32, Arc<PathBuf>, u64)>) {
+        let (disabled, observed_epoch) = {
+            let guard = self.inner.lock().expect("supervisor cache mutex");
+            if !guard.cwd_cache_disabled
+                && let Some(cached) = guard.tid_to_cwd.get(&tid)
+            {
+                return (Some(Arc::clone(cached)), None);
+            }
+            (guard.cwd_cache_disabled, guard.cwd_epoch)
+        };
+        let Some(p) = read_tracee_cwd(tid) else {
+            return (None, None);
+        };
+        let arc = Arc::new(p);
+        if disabled {
+            (Some(arc), None)
+        } else {
+            (Some(Arc::clone(&arc)), Some((tid, arc, observed_epoch)))
+        }
+    }
+
+    fn commit_cwd(&self, pending: Option<(u32, Arc<PathBuf>, u64)>) {
+        if let Some((tid, cwd, observed_epoch)) = pending {
+            let mut guard = self.inner.lock().expect("supervisor cache mutex");
+            if guard.cwd_cache_disabled || guard.cwd_epoch != observed_epoch {
+                return;
+            }
+            if guard.tid_to_cwd.len() >= MAX_TID_CWD_CACHE_ENTRIES
+                && !guard.tid_to_cwd.contains_key(&tid)
+            {
+                guard.tid_to_cwd.clear();
+            }
+            guard.tid_to_cwd.insert(tid, cwd);
+        }
+    }
+
+    /// Increments `cwd_epoch`, clears `tid_to_cwd`, and if `disable_permanently` is `true`,
+    /// sets `cwd_cache_disabled = true` for the remainder of the run.
+    fn invalidate_all_cwds(&self, disable_permanently: bool) {
+        let mut guard = self.inner.lock().expect("supervisor cache mutex");
+        guard.cwd_epoch = guard.cwd_epoch.wrapping_add(1);
+        guard.tid_to_cwd.clear();
+        if disable_permanently {
+            guard.cwd_cache_disabled = true;
+        }
+    }
+
+    /// Removes `tid` from `tid_to_cwd` (called on `SYS_execve` / `SYS_execveat`).
+    fn invalidate_tid_cwd(&self, tid: u32) {
+        let mut guard = self.inner.lock().expect("supervisor cache mutex");
+        guard.tid_to_cwd.remove(&tid);
+    }
 }
 
 struct SharedObserverState {
     state: RwLock<ObserverState>,
     disqualified: AtomicBool,
+    has_rustc_processes: AtomicBool,
 }
 
 impl SharedObserverState {
     fn new(state: ObserverState) -> Self {
         let disqualified = AtomicBool::new(state.is_disqualified());
+        let has_rustc_processes = AtomicBool::new(state.has_rustc_processes());
         Self {
             state: RwLock::new(state),
             disqualified,
+            has_rustc_processes,
         }
     }
 
     fn is_disqualified(&self) -> bool {
         self.disqualified.load(Ordering::Acquire)
+    }
+
+    fn has_rustc_processes(&self) -> bool {
+        self.has_rustc_processes.load(Ordering::Acquire)
     }
 
     fn with_read_lock<R>(&self, f: impl FnOnce(&ObserverState) -> R) -> R {
@@ -132,6 +202,8 @@ impl SharedObserverState {
         if guard.is_disqualified() {
             self.disqualified.store(true, Ordering::Release);
         }
+        self.has_rustc_processes
+            .store(guard.has_rustc_processes(), Ordering::Release);
         res
     }
 
@@ -1707,6 +1779,17 @@ fn read_tracee_tgid(tid: u32) -> Option<u32> {
     None
 }
 
+/// Reads `Threads:` from `/proc/{tid}/status`. Returns `Some(count)` on success.
+fn read_tracee_thread_count(tid: u32) -> Option<u32> {
+    let status = fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Threads:") {
+            return rest.trim().parse::<u32>().ok();
+        }
+    }
+    None
+}
+
 fn read_tracee_cwd(tid: u32) -> Option<PathBuf> {
     fs::read_link(format!("/proc/{tid}/cwd")).ok()
 }
@@ -1726,6 +1809,29 @@ fn read_tracee_dirfd(tid: u32, dirfd: i32) -> Option<FdTargetKind> {
         read_tracee_cwd(tid).map(FdTargetKind::FilesystemPath)
     } else {
         read_tracee_real_fd(tid, dirfd)
+    }
+}
+
+enum CachedFdTarget {
+    NonFilesystemPseudo,
+    CachedCwd(Arc<PathBuf>),
+    OwnedPath(PathBuf),
+}
+
+fn read_tracee_dirfd_cached(
+    tid: u32,
+    dirfd: i32,
+    sup_cache: &SharedSupervisorCache,
+) -> (Option<CachedFdTarget>, Option<(u32, Arc<PathBuf>, u64)>) {
+    if dirfd == libc::AT_FDCWD {
+        let (cwd, pending) = sup_cache.lookup_cwd(tid);
+        (cwd.map(CachedFdTarget::CachedCwd), pending)
+    } else {
+        let target = read_tracee_real_fd(tid, dirfd).map(|k| match k {
+            FdTargetKind::NonFilesystemPseudo => CachedFdTarget::NonFilesystemPseudo,
+            FdTargetKind::FilesystemPath(p) => CachedFdTarget::OwnedPath(p),
+        });
+        (target, None)
     }
 }
 
@@ -1830,14 +1936,98 @@ fn read_tracee_cstr_from_file(mem_file: &File, ptr: u64, max_len: usize) -> Opti
     None
 }
 
-fn read_tracee_cstr(tid: u32, ptr: u64, max_len: usize) -> Option<Vec<u8>> {
+enum StackOrHeapBytes {
+    Stack {
+        buf: [u8; STACK_PATH_BUF_LEN],
+        len: usize,
+    },
+    Heap(Vec<u8>),
+}
+
+impl StackOrHeapBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Stack { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
+enum BaseDirPath {
+    Root,
+    Cached(Arc<PathBuf>),
+    Owned(PathBuf),
+}
+
+impl BaseDirPath {
+    fn as_path(&self) -> &Path {
+        match self {
+            Self::Root => Path::new("/"),
+            Self::Cached(p) => p.as_path(),
+            Self::Owned(p) => p.as_path(),
+        }
+    }
+}
+
+enum RawPath {
+    StackOrHeap(StackOrHeapBytes),
+    Cached(Arc<PathBuf>),
+    Owned(PathBuf),
+}
+
+impl RawPath {
+    fn as_path(&self) -> &Path {
+        match self {
+            Self::StackOrHeap(b) => Path::new(OsStr::from_bytes(b.as_slice())),
+            Self::Cached(p) => p.as_path(),
+            Self::Owned(p) => p.as_path(),
+        }
+    }
+}
+
+fn read_tracee_cstr_buf(tid: u32, ptr: u64, max_len: usize) -> Option<StackOrHeapBytes> {
     if ptr == 0 {
         return None;
     }
     let _ = i64::try_from(ptr).ok()?;
 
-    let mut out = Vec::new();
+    let mut stack_buf = [0u8; STACK_PATH_BUF_LEN];
     let mut offset = 0usize;
+    let stack_limit = max_len.min(STACK_PATH_BUF_LEN);
+
+    while offset < stack_limit {
+        let cur_addr = ptr.checked_add(offset as u64)?;
+        let _ = i64::try_from(cur_addr).ok()?;
+        match process_vm_read_page_clamped(tid, cur_addr, &mut stack_buf[offset..stack_limit]) {
+            VmReadOutcome::Read(0) => return None,
+            VmReadOutcome::Read(n) => {
+                if let Some(nul_pos) = stack_buf[offset..offset + n].iter().position(|&b| b == 0) {
+                    return Some(StackOrHeapBytes::Stack {
+                        buf: stack_buf,
+                        len: offset + nul_pos,
+                    });
+                }
+                offset += n;
+            }
+            VmReadOutcome::FallbackToProcMem => {
+                let mem_file = File::open(format!("/proc/{tid}/mem")).ok()?;
+                return read_tracee_cstr_from_file(&mem_file, ptr, max_len)
+                    .map(StackOrHeapBytes::Heap);
+            }
+            VmReadOutcome::Failed => return None,
+        }
+    }
+
+    if offset >= max_len {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(offset + 256);
+    out.extend_from_slice(&stack_buf[..offset]);
     let mut chunk = [0u8; 256];
 
     while offset < max_len {
@@ -1849,19 +2039,24 @@ fn read_tracee_cstr(tid: u32, ptr: u64, max_len: usize) -> Option<Vec<u8>> {
             VmReadOutcome::Read(n) => {
                 if let Some(nul_pos) = chunk[..n].iter().position(|&b| b == 0) {
                     out.extend_from_slice(&chunk[..nul_pos]);
-                    return Some(out);
+                    return Some(StackOrHeapBytes::Heap(out));
                 }
                 out.extend_from_slice(&chunk[..n]);
                 offset += n;
             }
             VmReadOutcome::FallbackToProcMem => {
                 let mem_file = File::open(format!("/proc/{tid}/mem")).ok()?;
-                return read_tracee_cstr_from_file(&mem_file, ptr, max_len);
+                return read_tracee_cstr_from_file(&mem_file, ptr, max_len)
+                    .map(StackOrHeapBytes::Heap);
             }
             VmReadOutcome::Failed => return None,
         }
     }
     None
+}
+
+fn read_tracee_cstr(tid: u32, ptr: u64, max_len: usize) -> Option<Vec<u8>> {
+    read_tracee_cstr_buf(tid, ptr, max_len).map(|b| b.as_slice().to_vec())
 }
 
 fn read_tracee_bytes(tid: u32, ptr: u64, len: usize) -> Option<Vec<u8>> {
@@ -2211,6 +2406,239 @@ fn read_tracee_path_with_base(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn dispatch_path_with_base(
+    listener_fd: RawFd,
+    notif_id: u64,
+    tid: u32,
+    state: &SharedObserverState,
+    sup_cache: &SharedSupervisorCache,
+    base_kind: PathBaseKind,
+    path_ptr: u64,
+    null_means_empty: bool,
+    adjust_empty_kind: bool,
+    kind_if_nonempty: AccessKind,
+    tty_ctx: TtyPathContext,
+) -> SyscallReply {
+    enum Prep {
+        Pseudo,
+        EmptyNoOp,
+        Ready {
+            base_dir: BaseDirPath,
+            raw_path: RawPath,
+            kind: AccessKind,
+        },
+    }
+
+    let restricted_resolve = match base_kind {
+        PathBaseKind::Cwd => false,
+        PathBaseKind::At {
+            restricted_resolve, ..
+        } => restricted_resolve,
+    };
+
+    let mut pending_cwd: Option<(u32, Arc<PathBuf>, u64)> = None;
+    let prep_res: Result<Prep, String> = if path_ptr == 0 && !null_means_empty {
+        // Linux unconditionally returns -EFAULT on getname(NULL) without touching the
+        // filesystem (e.g., Rust std's `statx(0, NULL, 0, STATX_ALL, NULL)` weak probe).
+        Ok(Prep::EmptyNoOp)
+    } else {
+        let raw_bytes_opt = if path_ptr == 0 {
+            Some(StackOrHeapBytes::Stack {
+                buf: [0u8; STACK_PATH_BUF_LEN],
+                len: 0,
+            })
+        } else {
+            read_tracee_cstr_buf(tid, path_ptr, MAX_TRACEE_PATH_BYTES)
+        };
+        match raw_bytes_opt {
+            None => Err(format!("failed reading tracee path string at 0x{path_ptr:x}")),
+            Some(bytes) if bytes.is_empty() => match base_kind {
+                PathBaseKind::At {
+                    dirfd,
+                    allow_empty_path: true,
+                    ..
+                } => {
+                    let (target, p_cwd) = read_tracee_dirfd_cached(tid, dirfd, sup_cache);
+                    pending_cwd = p_cwd;
+                    match target {
+                        Some(CachedFdTarget::NonFilesystemPseudo) => Ok(Prep::Pseudo),
+                        Some(CachedFdTarget::CachedCwd(p)) => {
+                            let eff_kind = if adjust_empty_kind {
+                                empty_path_access_kind(kind_if_nonempty)
+                            } else {
+                                kind_if_nonempty
+                            };
+                            Ok(Prep::Ready {
+                                base_dir: BaseDirPath::Root,
+                                raw_path: RawPath::Cached(p),
+                                kind: eff_kind,
+                            })
+                        }
+                        Some(CachedFdTarget::OwnedPath(p)) => {
+                            let eff_kind = if adjust_empty_kind {
+                                empty_path_access_kind(kind_if_nonempty)
+                            } else {
+                                kind_if_nonempty
+                            };
+                            Ok(Prep::Ready {
+                                base_dir: BaseDirPath::Root,
+                                raw_path: RawPath::Owned(p),
+                                kind: eff_kind,
+                            })
+                        }
+                        None => Err(format!(
+                            "failed reading /proc/{tid}/fd/{dirfd} for AT_EMPTY_PATH"
+                        )),
+                    }
+                }
+                _ => Ok(Prep::EmptyNoOp),
+            },
+            Some(bytes) => {
+                let is_abs = bytes.as_slice().starts_with(b"/");
+                match base_kind {
+                    PathBaseKind::Cwd => {
+                        if is_abs {
+                            Ok(Prep::Ready {
+                                base_dir: BaseDirPath::Root,
+                                raw_path: RawPath::StackOrHeap(bytes),
+                                kind: kind_if_nonempty,
+                            })
+                        } else {
+                            let (cwd, p_cwd) = sup_cache.lookup_cwd(tid);
+                            pending_cwd = p_cwd;
+                            match cwd {
+                                Some(p) => Ok(Prep::Ready {
+                                    base_dir: BaseDirPath::Cached(p),
+                                    raw_path: RawPath::StackOrHeap(bytes),
+                                    kind: kind_if_nonempty,
+                                }),
+                                None => Err(format!("failed reading /proc/{tid}/cwd")),
+                            }
+                        }
+                    }
+                    PathBaseKind::At {
+                        dirfd,
+                        restricted_resolve,
+                        ..
+                    } => {
+                        if is_abs && !restricted_resolve {
+                            Ok(Prep::Ready {
+                                base_dir: BaseDirPath::Root,
+                                raw_path: RawPath::StackOrHeap(bytes),
+                                kind: kind_if_nonempty,
+                            })
+                        } else {
+                            let (target, p_cwd) = read_tracee_dirfd_cached(tid, dirfd, sup_cache);
+                            pending_cwd = p_cwd;
+                            match target {
+                                Some(CachedFdTarget::NonFilesystemPseudo) => Ok(Prep::Pseudo),
+                                Some(CachedFdTarget::CachedCwd(p)) => Ok(Prep::Ready {
+                                    base_dir: BaseDirPath::Cached(p),
+                                    raw_path: RawPath::StackOrHeap(bytes),
+                                    kind: kind_if_nonempty,
+                                }),
+                                Some(CachedFdTarget::OwnedPath(p)) => Ok(Prep::Ready {
+                                    base_dir: BaseDirPath::Owned(p),
+                                    raw_path: RawPath::StackOrHeap(bytes),
+                                    kind: kind_if_nonempty,
+                                }),
+                                None => Err(format!("failed reading /proc/{tid}/fd/{dirfd}")),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    match prep_res {
+        Ok(Prep::Pseudo | Prep::EmptyNoOp) => {
+            if !validate_notif_or_discard(listener_fd, notif_id, state) {
+                return SyscallReply::Continue;
+            }
+            sup_cache.commit_cwd(pending_cwd);
+            SyscallReply::Continue
+        }
+        Ok(Prep::Ready {
+            base_dir,
+            raw_path,
+            kind: eff_kind,
+        }) => {
+            let mut looked_up_tgid: Option<(u32, Option<(u32, u32)>)> = None;
+            if !restricted_resolve
+                && matches!(eff_kind, AccessKind::ReadOrStat { .. } | AccessKind::DirListing)
+            {
+                let (fast_tgid, pending_tgid) = if state.has_rustc_processes() {
+                    let res = sup_cache.lookup_tgid(tid, false);
+                    looked_up_tgid = Some(res);
+                    res
+                } else {
+                    (0, None)
+                };
+                if let Some(reply) = state.with_read_lock(|s| {
+                    s.try_fast_observe_path_op(
+                        fast_tgid,
+                        base_dir.as_path(),
+                        raw_path.as_path(),
+                        eff_kind,
+                        restricted_resolve,
+                    )
+                }) {
+                    if pending_cwd.is_none() && pending_tgid.is_none() {
+                        return reply;
+                    }
+                    if validate_notif_or_discard(listener_fd, notif_id, state) {
+                        sup_cache.commit_cwd(pending_cwd);
+                        sup_cache.commit_tgid(pending_tgid);
+                    }
+                    return reply;
+                }
+            }
+
+            let (tgid, pending_tgid) = match looked_up_tgid {
+                Some(res) => res,
+                None => sup_cache.lookup_tgid(tid, false),
+            };
+            if !validate_notif_or_discard(listener_fd, notif_id, state) {
+                return SyscallReply::Continue;
+            }
+            sup_cache.commit_cwd(pending_cwd);
+            sup_cache.commit_tgid(pending_tgid);
+            state.with_lock(|s| {
+                s.observe_path_op_with_tty_ctx(
+                    tgid,
+                    tid,
+                    base_dir.as_path(),
+                    raw_path.as_path(),
+                    eff_kind,
+                    tty_ctx,
+                    restricted_resolve,
+                )
+            })
+        }
+        Err(msg) => {
+            if !validate_notif_or_discard(listener_fd, notif_id, state) {
+                return SyscallReply::Continue;
+            }
+            state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg));
+            SyscallReply::Continue
+        }
+    }
+}
+
+fn empty_path_access_kind(kind_if_nonempty: AccessKind) -> AccessKind {
+    match kind_if_nonempty {
+        AccessKind::ReadOrStat { .. } => AccessKind::ReadOrStat {
+            follow_symlinks: false,
+        },
+        AccessKind::Mutation { .. } => AccessKind::Mutation {
+            follow_symlinks: false,
+        },
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dispatch_single_path(
     listener_fd: RawFd,
     notif_id: u64,
@@ -2224,50 +2652,31 @@ fn dispatch_single_path(
     tty_ctx: TtyPathContext,
     restricted_openat2_resolve: bool,
 ) -> SyscallReply {
-    let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
-    let resolved = read_tracee_path_with_base(tid, base_kind, path_ptr, null_means_empty);
-
-    if !validate_notif_or_discard(listener_fd, notif_id, state) {
-        return SyscallReply::Continue;
-    }
-    sup_cache.commit_tgid(pending_tgid);
-
-    match resolved {
-        Ok(ResolvedTraceePath::NullEfaultNoOp | ResolvedTraceePath::NonFilesystemPseudo) => {
-            SyscallReply::Continue
-        }
-        Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => {
-            if !restricted_openat2_resolve
-                && matches!(kind, AccessKind::ReadOrStat { .. } | AccessKind::DirListing)
-                && let Some(reply) = state.with_read_lock(|s| {
-                    s.try_fast_observe_path_op(
-                        tgid,
-                        &base_dir,
-                        &raw_path,
-                        kind,
-                        restricted_openat2_resolve,
-                    )
-                })
-            {
-                return reply;
-            }
-            state.with_lock(|s| {
-                s.observe_path_op_with_tty_ctx(
-                    tgid,
-                    tid,
-                    &base_dir,
-                    &raw_path,
-                    kind,
-                    tty_ctx,
-                    restricted_openat2_resolve,
-                )
-            })
-        }
-        Err(msg) => {
-            state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg));
-            SyscallReply::Continue
-        }
-    }
+    let base_kind = match base_kind {
+        PathBaseKind::Cwd => PathBaseKind::Cwd,
+        PathBaseKind::At {
+            dirfd,
+            allow_empty_path,
+            ..
+        } => PathBaseKind::At {
+            dirfd,
+            allow_empty_path,
+            restricted_resolve: restricted_openat2_resolve,
+        },
+    };
+    dispatch_path_with_base(
+        listener_fd,
+        notif_id,
+        tid,
+        state,
+        sup_cache,
+        base_kind,
+        path_ptr,
+        null_means_empty,
+        false,
+        kind,
+        tty_ctx,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2285,116 +2694,23 @@ fn dispatch_at_path_maybe_empty(
     kind_if_nonempty: AccessKind,
     tty_ctx: TtyPathContext,
 ) -> SyscallReply {
-    let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
-    let raw_bytes_res = if null_means_empty && path_ptr == 0 {
-        Ok(Vec::new())
-    } else if path_ptr == 0 {
-        // Linux unconditionally returns -EFAULT on getname(NULL) without touching the
-        // filesystem (e.g., Rust std's `statx(0, NULL, 0, STATX_ALL, NULL)` weak probe).
-        let _ = validate_notif_or_discard(listener_fd, notif_id, state);
-        return SyscallReply::Continue;
-    } else {
-        read_tracee_cstr(tid, path_ptr, MAX_TRACEE_PATH_BYTES)
-            .ok_or_else(|| format!("failed reading tracee path string at 0x{path_ptr:x}"))
-    };
-
-    enum Prep {
-        Pseudo,
-        EmptyNoOp,
-        Ready {
-            base_dir: PathBuf,
-            raw_path: PathBuf,
-            kind: AccessKind,
+    dispatch_path_with_base(
+        listener_fd,
+        notif_id,
+        tid,
+        state,
+        sup_cache,
+        PathBaseKind::At {
+            dirfd,
+            allow_empty_path,
+            restricted_resolve,
         },
-    }
-
-    let prep_res: Result<Prep, String> = raw_bytes_res.and_then(|bytes| {
-        if bytes.is_empty() {
-            if allow_empty_path {
-                match read_tracee_dirfd(tid, dirfd) {
-                    Some(FdTargetKind::NonFilesystemPseudo) => Ok(Prep::Pseudo),
-                    Some(FdTargetKind::FilesystemPath(p)) => {
-                        let kind = match kind_if_nonempty {
-                            AccessKind::ReadOrStat { .. } => AccessKind::ReadOrStat {
-                                follow_symlinks: false,
-                            },
-                            AccessKind::Mutation { .. } => AccessKind::Mutation {
-                                follow_symlinks: false,
-                            },
-                            other => other,
-                        };
-                        Ok(Prep::Ready {
-                            base_dir: PathBuf::from("/"),
-                            raw_path: p,
-                            kind,
-                        })
-                    }
-                    None => Err(format!("failed reading /proc/{tid}/fd/{dirfd} for AT_EMPTY_PATH")),
-                }
-            } else {
-                Ok(Prep::EmptyNoOp)
-            }
-        } else {
-            let base_dir = if bytes.starts_with(b"/") && !restricted_resolve {
-                PathBuf::from("/")
-            } else {
-                match read_tracee_dirfd(tid, dirfd) {
-                    Some(FdTargetKind::NonFilesystemPseudo) => return Ok(Prep::Pseudo),
-                    Some(FdTargetKind::FilesystemPath(p)) => p,
-                    None => return Err(format!("failed reading /proc/{tid}/fd/{dirfd}")),
-                }
-            };
-            Ok(Prep::Ready {
-                base_dir,
-                raw_path: PathBuf::from(OsStr::from_bytes(&bytes)),
-                kind: kind_if_nonempty,
-            })
-        }
-    });
-
-    if !validate_notif_or_discard(listener_fd, notif_id, state) {
-        return SyscallReply::Continue;
-    }
-    sup_cache.commit_tgid(pending_tgid);
-
-    match prep_res {
-        Ok(Prep::Pseudo | Prep::EmptyNoOp) => SyscallReply::Continue,
-        Ok(Prep::Ready {
-            base_dir,
-            raw_path,
-            kind,
-        }) => {
-            if !restricted_resolve
-                && matches!(kind, AccessKind::ReadOrStat { .. } | AccessKind::DirListing)
-                && let Some(reply) = state.with_read_lock(|s| {
-                    s.try_fast_observe_path_op(
-                        tgid,
-                        &base_dir,
-                        &raw_path,
-                        kind,
-                        restricted_resolve,
-                    )
-                })
-            {
-                return reply;
-            }
-            state.with_lock(|s| {
-                s.observe_path_op_with_tty_ctx(
-                    tgid,
-                    tid,
-                    &base_dir,
-                    &raw_path,
-                    kind,
-                    tty_ctx,
-                    restricted_resolve,
-                )
-            })
-        }
-        Err(msg) => {
-            state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg));
-            SyscallReply::Continue
-        }
-    }
+        path_ptr,
+        null_means_empty,
+        true,
+        kind_if_nonempty,
+        tty_ctx,
+    )
 }
 
 fn dispatch_fd_only(
@@ -2406,36 +2722,56 @@ fn dispatch_fd_only(
     fd: i32,
     kind: AccessKind,
 ) {
-    let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
     // Pure-fd syscalls (getdents*, fchmod, fchown, ftruncate, f*xattr, futimens/futimes)
     // operate strictly on open fds, never AT_FDCWD.
     let target = read_tracee_real_fd(tid, fd);
 
-    if !validate_notif_or_discard(listener_fd, notif_id, state) {
-        return;
-    }
-    sup_cache.commit_tgid(pending_tgid);
-
     match target {
-        Some(FdTargetKind::NonFilesystemPseudo) => {}
+        Some(FdTargetKind::NonFilesystemPseudo) => {
+            let _ = validate_notif_or_discard(listener_fd, notif_id, state);
+        }
         Some(FdTargetKind::FilesystemPath(p)) => {
-            if matches!(kind, AccessKind::DirListing)
-                && state
+            let mut looked_up_tgid: Option<(u32, Option<(u32, u32)>)> = None;
+            if matches!(kind, AccessKind::DirListing) {
+                let (fast_tgid, pending_tgid) = if state.has_rustc_processes() {
+                    let res = sup_cache.lookup_tgid(tid, false);
+                    looked_up_tgid = Some(res);
+                    res
+                } else {
+                    (0, None)
+                };
+                if state
                     .with_read_lock(|s| {
-                        s.try_fast_observe_path_op(tgid, Path::new("/"), &p, kind, false)
+                        s.try_fast_observe_path_op(fast_tgid, Path::new("/"), &p, kind, false)
                     })
                     .is_some()
-            {
+                {
+                    if pending_tgid.is_some()
+                        && validate_notif_or_discard(listener_fd, notif_id, state)
+                    {
+                        sup_cache.commit_tgid(pending_tgid);
+                    }
+                    return;
+                }
+            }
+            let (tgid, pending_tgid) = match looked_up_tgid {
+                Some(res) => res,
+                None => sup_cache.lookup_tgid(tid, false),
+            };
+            if !validate_notif_or_discard(listener_fd, notif_id, state) {
                 return;
             }
+            sup_cache.commit_tgid(pending_tgid);
             state.with_lock(|s| {
                 s.observe_path_op(tgid, tid, Path::new("/"), &p, kind, false, false);
             });
         }
         None => {
-            state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(format!(
-                "failed reading /proc/{tid}/fd/{fd}"
-            )));
+            if validate_notif_or_discard(listener_fd, notif_id, state) {
+                state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(format!(
+                    "failed reading /proc/{tid}/fd/{fd}"
+                )));
+            }
         }
     }
 }
@@ -2947,21 +3283,26 @@ fn handle_notification(
             },
             TtyPathContext::Other,
         ),
-        libc::SYS_chdir => dispatch_single_path(
-            listener_fd,
-            notif.id,
-            tid,
-            state,
-            sup_cache,
-            PathBaseKind::Cwd,
-            args[0],
-            false,
-            AccessKind::ReadOrStat {
-                follow_symlinks: true,
-            },
-            TtyPathContext::Other,
-            false,
-        ),
+        libc::SYS_chdir => {
+            let reply = dispatch_single_path(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                sup_cache,
+                PathBaseKind::Cwd,
+                args[0],
+                false,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::Other,
+                false,
+            );
+            let disable = read_tracee_thread_count(tid) != Some(1);
+            sup_cache.invalidate_all_cwds(disable);
+            reply
+        }
         libc::SYS_fchdir => {
             dispatch_fd_only(
                 listener_fd,
@@ -2974,6 +3315,8 @@ fn handle_notification(
                     follow_symlinks: false,
                 },
             );
+            let disable = read_tracee_thread_count(tid) != Some(1);
+            sup_cache.invalidate_all_cwds(disable);
             SyscallReply::Continue
         }
         libc::SYS_getdents64 => {
@@ -3328,6 +3671,7 @@ fn handle_notification(
                 return SyscallReply::Continue;
             }
             sup_cache.commit_tgid(pending_tgid);
+            sup_cache.invalidate_tid_cwd(tid);
             match path_res {
                 Ok(ResolvedTraceePath::NullEfaultNoOp) => {}
                 Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => {
@@ -3373,6 +3717,7 @@ fn handle_notification(
                 return SyscallReply::Continue;
             }
             sup_cache.commit_tgid(pending_tgid);
+            sup_cache.invalidate_tid_cwd(tid);
             match path_res {
                 Ok(ResolvedTraceePath::NullEfaultNoOp) => {}
                 Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => {
@@ -4188,5 +4533,183 @@ mod tests {
             read_tracee_path_env(cur_tid, straddle_ptrs.as_ptr() as u64),
             Some("/across".to_string())
         );
+    }
+
+    #[test]
+    fn supervisor_cwd_cache_hit_miss_epoch_invalidation_disable_and_cap() {
+        // SAFETY: SYS_gettid takes no arguments.
+        let cur_tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+        let expected_cwd = read_tracee_cwd(cur_tid).expect("read_tracee_cwd");
+
+        let cache = SharedSupervisorCache::new();
+
+        // 1. Miss returns cwd + pending without inserting before commit_cwd.
+        let (cwd1, pending1) = cache.lookup_cwd(cur_tid);
+        assert_eq!(cwd1.as_deref(), Some(&expected_cwd));
+        assert!(pending1.is_some());
+        assert!(
+            cache.inner.lock().unwrap().tid_to_cwd.is_empty(),
+            "lookup_cwd must not insert before commit_cwd"
+        );
+
+        // 2. commit_cwd caches it; second lookup hits with pending == None.
+        cache.commit_cwd(pending1);
+        assert_eq!(
+            cache
+                .inner
+                .lock()
+                .unwrap()
+                .tid_to_cwd
+                .get(&cur_tid)
+                .map(|a| a.as_ref()),
+            Some(&expected_cwd)
+        );
+        let (cwd2, pending2) = cache.lookup_cwd(cur_tid);
+        assert_eq!(cwd2.as_deref(), Some(&expected_cwd));
+        assert!(pending2.is_none());
+
+        // 3. Stale commit test: epoch bump invalidates pending commit.
+        cache.invalidate_all_cwds(false);
+        assert!(cache.inner.lock().unwrap().tid_to_cwd.is_empty());
+        let (cwd3, stale_pending) = cache.lookup_cwd(cur_tid);
+        assert_eq!(cwd3.as_deref(), Some(&expected_cwd));
+        assert!(stale_pending.is_some());
+        cache.invalidate_all_cwds(false);
+        cache.commit_cwd(stale_pending);
+        assert!(
+            cache.inner.lock().unwrap().tid_to_cwd.is_empty(),
+            "stale epoch commit must be ignored"
+        );
+
+        // 4. Permanent disable test.
+        cache.invalidate_all_cwds(true);
+        assert!(cache.inner.lock().unwrap().cwd_cache_disabled);
+        let (cwd4, pending4) = cache.lookup_cwd(cur_tid);
+        assert_eq!(cwd4.as_deref(), Some(&expected_cwd));
+        assert!(pending4.is_none());
+        let disabled_epoch = cache.inner.lock().unwrap().cwd_epoch;
+        cache.commit_cwd(Some((
+            cur_tid,
+            Arc::new(PathBuf::from("/tmp")),
+            disabled_epoch,
+        )));
+        assert!(cache.inner.lock().unwrap().tid_to_cwd.is_empty());
+
+        // 5. invalidate_tid_cwd removes only that tid.
+        let tid_cache = SharedSupervisorCache::new();
+        let other_tid = cur_tid.wrapping_add(1);
+        tid_cache.commit_cwd(Some((cur_tid, Arc::new(expected_cwd.clone()), 0)));
+        tid_cache.commit_cwd(Some((other_tid, Arc::new(PathBuf::from("/tmp")), 0)));
+        tid_cache.invalidate_tid_cwd(cur_tid);
+        {
+            let guard = tid_cache.inner.lock().unwrap();
+            assert!(!guard.tid_to_cwd.contains_key(&cur_tid));
+            assert_eq!(
+                guard.tid_to_cwd.get(&other_tid).map(|a| a.as_path()),
+                Some(Path::new("/tmp"))
+            );
+        }
+
+        // 6. Capacity eviction at MAX_TID_CWD_CACHE_ENTRIES.
+        let cap_cache = SharedSupervisorCache::new();
+        for i in 0..MAX_TID_CWD_CACHE_ENTRIES as u32 {
+            cap_cache.commit_cwd(Some((1_000_000 + i, Arc::new(PathBuf::from("/tmp")), 0)));
+        }
+        assert_eq!(
+            cap_cache.inner.lock().unwrap().tid_to_cwd.len(),
+            MAX_TID_CWD_CACHE_ENTRIES
+        );
+
+        // Updating an already-cached key at capacity does not trigger a clear.
+        cap_cache.commit_cwd(Some((1_000_000, Arc::new(PathBuf::from("/var")), 0)));
+        assert_eq!(
+            cap_cache.inner.lock().unwrap().tid_to_cwd.len(),
+            MAX_TID_CWD_CACHE_ENTRIES
+        );
+
+        // Inserting a new key at capacity clears the map before inserting.
+        cap_cache.commit_cwd(Some((3_000_000, Arc::new(PathBuf::from("/etc")), 0)));
+        let cap_guard = cap_cache.inner.lock().unwrap();
+        assert_eq!(cap_guard.tid_to_cwd.len(), 1);
+        assert_eq!(
+            cap_guard.tid_to_cwd.get(&3_000_000).map(|a| a.as_path()),
+            Some(Path::new("/etc"))
+        );
+    }
+
+    #[test]
+    fn shared_observer_state_tracks_has_rustc_processes_atomic() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = test_config(tmp.path());
+        let obs_state = ObserverState::new(&cfg, tmp.path().join("priv"));
+        let shared = SharedObserverState::new(obs_state);
+
+        assert!(!shared.has_rustc_processes());
+        shared.with_lock(|s| s.note_process_is_rustc(123, true));
+        assert!(shared.has_rustc_processes());
+        shared.with_lock(|s| s.note_process_is_rustc(123, false));
+        assert!(!shared.has_rustc_processes());
+    }
+
+    #[test]
+    fn read_tracee_cstr_buf_stack_and_heap_paths() {
+        // SAFETY: SYS_gettid takes no arguments.
+        let cur_tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+        let page_size = system_page_size();
+
+        // 1. Short C-string (< 256 payload bytes) stays on stack.
+        let short = CString::new("/usr/lib/libc.so.6").expect("CString");
+        let short_res = read_tracee_cstr_buf(cur_tid, short.as_ptr() as u64, MAX_TRACEE_PATH_BYTES)
+            .expect("short cstr");
+        assert!(matches!(short_res, StackOrHeapBytes::Stack { .. }));
+        assert_eq!(short_res.as_slice(), b"/usr/lib/libc.so.6");
+
+        // Boundary: 255 payload bytes + NUL fits in STACK_PATH_BUF_LEN (256).
+        let mut max_stack_vec = vec![b's'; STACK_PATH_BUF_LEN - 1];
+        max_stack_vec.push(0);
+        let max_stack_res = read_tracee_cstr_buf(
+            cur_tid,
+            max_stack_vec.as_ptr() as u64,
+            MAX_TRACEE_PATH_BYTES,
+        )
+        .expect("255-byte cstr");
+        assert!(matches!(max_stack_res, StackOrHeapBytes::Stack { .. }));
+        assert_eq!(max_stack_res.as_slice(), &max_stack_vec[..STACK_PATH_BUF_LEN - 1]);
+
+        // 2. Short C-string straddling a 4 KiB page boundary stays on stack.
+        let len = page_size * 2;
+        // SAFETY: anonymous private mapping with positive page-multiple length.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED, "mmap failed");
+        let straddle = b"/tmp/straddle_page_boundary/file\0";
+        // SAFETY: `page_size - 10 + straddle.len() <= 2 * page_size`.
+        let straddle_res = unsafe {
+            let start = ptr.cast::<u8>().add(page_size - 10);
+            std::ptr::copy_nonoverlapping(straddle.as_ptr(), start, straddle.len());
+            let res = read_tracee_cstr_buf(cur_tid, start as u64, MAX_TRACEE_PATH_BYTES);
+            libc::munmap(ptr, len);
+            res
+        }
+        .expect("straddle cstr");
+        assert!(matches!(straddle_res, StackOrHeapBytes::Stack { .. }));
+        assert_eq!(straddle_res.as_slice(), b"/tmp/straddle_page_boundary/file");
+
+        // 3. Long C-string (>= 256 payload bytes, e.g. 400 bytes) promotes to Heap.
+        let long_payload = vec![b'x'; 400];
+        let long_cstr = CString::new(long_payload.clone()).expect("CString");
+        let long_res =
+            read_tracee_cstr_buf(cur_tid, long_cstr.as_ptr() as u64, MAX_TRACEE_PATH_BYTES)
+                .expect("long cstr");
+        assert!(matches!(long_res, StackOrHeapBytes::Heap(_)));
+        assert_eq!(long_res.as_slice(), long_payload.as_slice());
     }
 }

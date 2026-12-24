@@ -852,6 +852,10 @@ impl ObserverState {
         self.rustc_tgids.contains(&tgid)
     }
 
+    pub(crate) fn has_rustc_processes(&self) -> bool {
+        !self.rustc_tgids.is_empty()
+    }
+
     /// Lock-free (shared `&self`) fast-path check for hot path operations (`ReadOrStat` and
     /// `DirListing`) that never mutate `ObserverState` (neither `immutable_read_fast_map` nor
     /// scratch fd invalidation). Returns `Some(SyscallReply::Continue)` on hit, or `None`
