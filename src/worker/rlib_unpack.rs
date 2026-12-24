@@ -46,12 +46,13 @@ pub const MEGA_BITCODE_SPLIT_WAYS: usize = crate::dtlto_validate::RLIB_SPLIT_WAY
 /// A 1.5 GiB `codegen-units=1` member (e.g. `libdatabend_common_functions`) takes ~183s idle
 /// and ~260–350s under concurrent build contention, so 600s avoids spurious unsplit fallback.
 const GIANT_BITCODE_SPLIT_TIMEOUT_SECS: u64 = 600;
-const MAX_CONCURRENT_GIANT_SPLITS: usize = 16;
-const MAX_PARALLEL_STAGE_RLIB_WORKERS: usize = 8;
+const MAX_CONCURRENT_GIANT_SPLITS: usize = 32;
+const MAX_PARALLEL_STAGE_RLIB_WORKERS: usize = 32;
+const MAX_CONCURRENT_MEMBER_EXTRACTS: usize = 16;
 const SINGLEFLIGHT_WAIT_POLL_MS: u64 = 50;
 pub const PROACTIVE_RLIB_PREWARM_MIN_BYTES: u64 =
     crate::dtlto_validate::RLIB_SPLIT_MIN_MEMBER_BYTES;
-const PROACTIVE_PREWARM_MAX_WORKERS: usize = 8;
+const PROACTIVE_PREWARM_MAX_WORKERS: usize = 16;
 const PROACTIVE_PREWARM_MAX_QUEUE: usize = 64;
 pub const INTERNAL_UNIQUIFY_BC_SUBCOMMAND: &str = "__internal-uniquify-bc";
 
@@ -558,6 +559,68 @@ fn stream_slice_to_temp<R: Read + Seek>(
 
     let digest = hasher.finalize().to_hex().to_string();
     Ok((guard, tmp_path, digest, written_bytes))
+}
+
+struct PreadCursor<'a> {
+    file: &'a File,
+    pos: u64,
+}
+
+impl<'a> PreadCursor<'a> {
+    fn new(file: &'a File) -> Self {
+        Self { file, pos: 0 }
+    }
+}
+
+impl Read for PreadCursor<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        let n = self.file.read_at(buf, self.pos)?;
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl Seek for PreadCursor<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match pos {
+            SeekFrom::Start(offset) => {
+                self.pos = offset;
+                Ok(self.pos)
+            }
+            SeekFrom::Current(delta) => {
+                let next = if delta >= 0 {
+                    self.pos.checked_add(delta as u64)
+                } else {
+                    self.pos.checked_sub(delta.unsigned_abs())
+                }
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid seek offset on PreadCursor",
+                    )
+                })?;
+                self.pos = next;
+                Ok(self.pos)
+            }
+            SeekFrom::End(delta) => {
+                let len = self.file.metadata()?.len();
+                let next = if delta >= 0 {
+                    len.checked_add(delta as u64)
+                } else {
+                    len.checked_sub(delta.unsigned_abs())
+                }
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid seek-from-end offset on PreadCursor",
+                    )
+                })?;
+                self.pos = next;
+                Ok(self.pos)
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1405,6 +1468,17 @@ impl OptPermitPool {
             pool: Arc::clone(self),
         })
     }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<OptPermitGuard> {
+        let mut avail = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *avail == 0 {
+            return None;
+        }
+        *avail -= 1;
+        Some(OptPermitGuard {
+            pool: Arc::clone(self),
+        })
+    }
 }
 
 struct OptPermitGuard {
@@ -1458,6 +1532,7 @@ pub struct RlibUnpackCache {
     max_bytes: u64,
     pin_grace: Duration,
     opt_pool: Arc<OptPermitPool>,
+    extract_pool: Arc<OptPermitPool>,
     /// Memoizes `(dev, ino, ctime, mtime, len) -> blake3_digest`
     /// for immutable host-mounted .rlib files not directly listed in `input_manifest`
     /// (e.g. Rust toolchain sysroot `libstd-*.rlib` / `libcore-*.rlib` or TreeBundle `.rlib`s).
@@ -2170,6 +2245,19 @@ pub(crate) fn try_split_giant_bitcode_member(
 
     let deadline = Instant::now() + Duration::from_secs(GIANT_BITCODE_SPLIT_TIMEOUT_SECS);
     if let Some(ref fused_bin) = tools.fused_split_bin {
+        let local_abort = AtomicBool::new(false);
+        let Some(_fused_permit) = opt_pool.acquire(cancel, &local_abort, deadline) else {
+            if cancel.load(Ordering::Acquire) {
+                return Err(UnpackRlibsError::Fallback(
+                    "DTLTO input staging cancelled".to_string(),
+                ));
+            }
+            tracing::warn!(
+                bc_path = %bc_path.display(),
+                "timed out waiting for split permit before fused shardc-bc-split; failing open"
+            );
+            return Ok(None);
+        };
         match try_run_fused_split_binary(
             fused_bin,
             bc_path,
@@ -2637,7 +2725,7 @@ impl RlibUnpackCache {
         let opt_limit = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(4, 16);
+            .clamp(4, 32);
         Ok(Arc::new(Self {
             inner: Mutex::new(index),
             in_flight: Mutex::new(HashMap::new()),
@@ -2646,6 +2734,7 @@ impl RlibUnpackCache {
             max_bytes,
             pin_grace,
             opt_pool: Arc::new(OptPermitPool::new(opt_limit)),
+            extract_pool: Arc::new(OptPermitPool::new(opt_limit)),
             host_file_digests: Mutex::new(loaded_host_digests),
             host_file_digests_dirty: AtomicBool::new(false),
             stat_cache_path,
@@ -3567,8 +3656,18 @@ impl RlibUnpackCache {
                 member_idx: usize,
                 payload: ExtractedMemberPayload,
             }
-            let mut entries: Vec<ExtractedEntry> = Vec::with_capacity(cached_members.len());
-            let mut raw_extracted_bytes: u64 = 0;
+            struct LocalExtractJob {
+                member_idx: usize,
+                is_bitcode: bool,
+                src_offset: u64,
+                src_len: u64,
+            }
+            let member_count = cached_members.len();
+            let mut entries_slots: Vec<Option<ExtractedEntry>> =
+                (0..member_count).map(|_| None).collect();
+            let mut planned_bytes: u64 = 0;
+            let mut remote_bytes: u64 = 0;
+            let mut local_jobs: Vec<LocalExtractJob> = Vec::new();
             for (cur_member_idx, (kind, payload_offset, payload_len)) in
                 cached_members.into_iter().enumerate()
             {
@@ -3580,17 +3679,22 @@ impl RlibUnpackCache {
                 if let Some((slice_total_bytes, remote_members, remote_split_meta)) =
                     remote_covered.remove(&cur_member_idx)
                 {
-                    raw_extracted_bytes = raw_extracted_bytes
+                    planned_bytes = planned_bytes
                         .checked_add(slice_total_bytes)
                         .ok_or_else(|| {
                             UnpackRlibsError::Fallback("rlib unpack byte overflow".to_string())
                         })?;
-                    if raw_extracted_bytes > max_rlib_extract_bytes {
+                    if planned_bytes > max_rlib_extract_bytes {
                         return Err(UnpackRlibsError::Fallback(format!(
-                            "DTLTO staged bytes exceeded cap ({raw_extracted_bytes} > {max_rlib_extract_bytes})"
+                            "DTLTO staged bytes exceeded cap ({planned_bytes} > {max_rlib_extract_bytes})"
                         )));
                     }
-                    entries.push(ExtractedEntry {
+                    remote_bytes = remote_bytes
+                        .checked_add(slice_total_bytes)
+                        .ok_or_else(|| {
+                            UnpackRlibsError::Fallback("rlib unpack byte overflow".to_string())
+                        })?;
+                    entries_slots[cur_member_idx] = Some(ExtractedEntry {
                         member_idx: cur_member_idx,
                         payload: ExtractedMemberPayload::RemoteSplit {
                             members: remote_members,
@@ -3611,17 +3715,43 @@ impl RlibUnpackCache {
                     }
                     RlibMemberKind::NativeElf => (false, payload_offset, payload_len),
                 };
-                let (mut file_guard, tmp_path, digest, written_bytes) = stream_slice_to_temp(
-                    &mut file,
+                planned_bytes = planned_bytes.checked_add(src_len).ok_or_else(|| {
+                    UnpackRlibsError::Fallback("rlib unpack byte overflow".to_string())
+                })?;
+                if planned_bytes > max_rlib_extract_bytes {
+                    return Err(UnpackRlibsError::Fallback(format!(
+                        "DTLTO staged bytes exceeded cap ({planned_bytes} > {max_rlib_extract_bytes})"
+                    )));
+                }
+                local_jobs.push(LocalExtractJob {
+                    member_idx: cur_member_idx,
+                    is_bitcode,
                     src_offset,
                     src_len,
-                    &temp_dir,
-                    raw_extracted_bytes,
-                    max_rlib_extract_bytes,
+                });
+            }
+
+            let has_split_tools = effective_split_tools.is_some();
+            fn extract_one(
+                file: &File,
+                job: &LocalExtractJob,
+                temp_dir: &Path,
+                split_threshold_bytes: u64,
+                has_split_tools: bool,
+                cancel: &AtomicBool,
+            ) -> Result<ExtractedEntry, UnpackRlibsError> {
+                let mut cursor = PreadCursor::new(file);
+                let (mut file_guard, tmp_path, digest, written_bytes) = stream_slice_to_temp(
+                    &mut cursor,
+                    job.src_offset,
+                    job.src_len,
+                    temp_dir,
+                    0,
+                    job.src_len,
                     Some(cancel),
                 )?;
-                let ext = if is_bitcode { "bc" } else { "o" };
-                let file_name = format!("m{cur_member_idx}.{ext}");
+                let ext = if job.is_bitcode { "bc" } else { "o" };
+                let file_name = format!("m{}.{ext}", job.member_idx);
                 let dst = temp_dir.join(&file_name);
                 fs::rename(&tmp_path, &dst).map_err(|e| {
                     UnpackRlibsError::Fallback(format!(
@@ -3631,13 +3761,9 @@ impl RlibUnpackCache {
                     ))
                 })?;
                 file_guard.disarm();
-                raw_extracted_bytes =
-                    raw_extracted_bytes.checked_add(written_bytes).ok_or_else(|| {
-                        UnpackRlibsError::Fallback("rlib unpack byte overflow".to_string())
-                    })?;
                 let eligible_for_split =
-                    is_bitcode && written_bytes >= split_threshold_bytes && effective_split_tools.is_some();
-                let member = if is_bitcode {
+                    job.is_bitcode && written_bytes >= split_threshold_bytes && has_split_tools;
+                let member = if job.is_bitcode {
                     CachedRlibMember::Bitcode {
                         file_name,
                         digest,
@@ -3650,15 +3776,168 @@ impl RlibUnpackCache {
                         size_bytes: written_bytes,
                     }
                 };
-                entries.push(ExtractedEntry {
-                    member_idx: cur_member_idx,
+                Ok(ExtractedEntry {
+                    member_idx: job.member_idx,
                     payload: ExtractedMemberPayload::Local {
                         dst,
                         member,
                         written_bytes,
                         eligible_for_split,
                     },
-                });
+                })
+            }
+
+            match local_jobs.len() {
+                0 => {}
+                1 => {
+                    let entry = extract_one(
+                        &file,
+                        &local_jobs[0],
+                        &temp_dir,
+                        split_threshold_bytes,
+                        has_split_tools,
+                        cancel,
+                    )?;
+                    let member_idx = entry.member_idx;
+                    entries_slots[member_idx] = Some(entry);
+                }
+                _ => {
+                    local_jobs.sort_by(|a, b| {
+                        b.src_len
+                            .cmp(&a.src_len)
+                            .then_with(|| a.member_idx.cmp(&b.member_idx))
+                    });
+                    let max_extra = local_jobs
+                        .len()
+                        .min(MAX_CONCURRENT_MEMBER_EXTRACTS)
+                        .saturating_sub(1);
+                    let mut extra_permits = Vec::with_capacity(max_extra);
+                    for _ in 0..max_extra {
+                        let Some(permit) = self.extract_pool.try_acquire() else {
+                            break;
+                        };
+                        extra_permits.push(permit);
+                    }
+                    if extra_permits.is_empty() {
+                        for job in &local_jobs {
+                            if cancel.load(Ordering::Acquire) {
+                                return Err(UnpackRlibsError::Fallback(
+                                    "DTLTO input staging cancelled".to_string(),
+                                ));
+                            }
+                            let entry = extract_one(
+                                &file,
+                                job,
+                                &temp_dir,
+                                split_threshold_bytes,
+                                has_split_tools,
+                                cancel,
+                            )?;
+                            let member_idx = entry.member_idx;
+                            entries_slots[member_idx] = Some(entry);
+                        }
+                    } else {
+                        let next_job = AtomicUsize::new(0);
+                        let local_stop = AtomicBool::new(false);
+                        let first_err: Mutex<Option<UnpackRlibsError>> = Mutex::new(None);
+                        let results_slots: Vec<Mutex<Option<ExtractedEntry>>> =
+                            (0..local_jobs.len()).map(|_| Mutex::new(None)).collect();
+
+                        let file_ref = &file;
+                        let local_jobs_ref = &local_jobs;
+                        let temp_dir_ref = &temp_dir;
+                        let next_job_ref = &next_job;
+                        let local_stop_ref = &local_stop;
+                        let first_err_ref = &first_err;
+                        let results_slots_ref = &results_slots;
+                        let run_worker = || {
+                            loop {
+                                if cancel.load(Ordering::Acquire)
+                                    || local_stop_ref.load(Ordering::Acquire)
+                                {
+                                    break;
+                                }
+                                let pos = next_job_ref.fetch_add(1, Ordering::Relaxed);
+                                if pos >= local_jobs_ref.len() {
+                                    break;
+                                }
+                                match extract_one(
+                                    file_ref,
+                                    &local_jobs_ref[pos],
+                                    temp_dir_ref,
+                                    split_threshold_bytes,
+                                    has_split_tools,
+                                    cancel,
+                                ) {
+                                    Ok(entry) => {
+                                        *results_slots_ref[pos]
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) = Some(entry);
+                                    }
+                                    Err(err) => {
+                                        let mut guard = first_err_ref
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        if guard.is_none() {
+                                            *guard = Some(err);
+                                        }
+                                        local_stop_ref.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                }
+                            }
+                        };
+                        let run_worker_ref = &run_worker;
+
+                        std::thread::scope(|s| {
+                            for permit in extra_permits {
+                                s.spawn(move || {
+                                    let _permit = permit;
+                                    run_worker_ref();
+                                });
+                            }
+                            run_worker_ref();
+                        });
+
+                        if let Some(err) =
+                            first_err.into_inner().unwrap_or_else(|e| e.into_inner())
+                        {
+                            return Err(err);
+                        }
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(UnpackRlibsError::Fallback(
+                                "DTLTO input staging cancelled".to_string(),
+                            ));
+                        }
+                        for slot in results_slots {
+                            let entry = slot
+                                .into_inner()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .expect("every local extraction job populated");
+                            let member_idx = entry.member_idx;
+                            entries_slots[member_idx] = Some(entry);
+                        }
+                    }
+                }
+            }
+
+            let entries: Vec<ExtractedEntry> = entries_slots
+                .into_iter()
+                .map(|e| e.expect("every member populated"))
+                .collect();
+            let mut raw_extracted_bytes: u64 = remote_bytes;
+            for entry in &entries {
+                if let ExtractedMemberPayload::Local { written_bytes, .. } = &entry.payload {
+                    raw_extracted_bytes =
+                        raw_extracted_bytes.checked_add(*written_bytes).ok_or_else(|| {
+                            UnpackRlibsError::Fallback("rlib unpack byte overflow".to_string())
+                        })?;
+                    if raw_extracted_bytes > max_rlib_extract_bytes {
+                        return Err(UnpackRlibsError::Fallback(format!(
+                            "DTLTO staged bytes exceeded cap ({raw_extracted_bytes} > {max_rlib_extract_bytes})"
+                        )));
+                    }
+                }
             }
 
             let giant_indices: Vec<usize> = entries
@@ -9968,5 +10247,226 @@ cat "$in" > "$out"
         }
         publisher.published.lock().unwrap().clear();
         drop(pin_e1);
+    }
+
+    #[test]
+    fn parallel_member_extraction_preserves_order_digests_and_byte_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rlib = b"!<arch>\n".to_vec();
+        let mut expected: Vec<(bool, String, u64, Vec<u8>)> = Vec::with_capacity(20);
+        let mut total_expected_bytes: u64 = 0;
+
+        for idx in 0..20usize {
+            let payload_len = ((idx * 7 + 3) % 20 + 1) * 4096 + idx * 137;
+            let fill: Vec<u8> = (0..payload_len)
+                .map(|j| ((idx.wrapping_mul(31).wrapping_add(j)) & 0xff) as u8)
+                .collect();
+            let is_bitcode = idx % 2 == 0;
+            let data = if is_bitcode {
+                make_bitcode(&fill)
+            } else {
+                make_minimal_elf64_le_rel(&fill)
+            };
+            let digest = blake3::hash(&data).to_hex().to_string();
+            let size_bytes = data.len() as u64;
+            total_expected_bytes += size_bytes;
+            let name = format!("mem{idx:02}.o/");
+            push_ar_member(&mut rlib, &name, &data);
+            expected.push((is_bitcode, digest, size_bytes, data));
+        }
+
+        let rlib_path = tmp.path().join("libparallel20.rlib");
+        fs::write(&rlib_path, &rlib).unwrap();
+        let rlib_digest = blake3::hash(&rlib).to_hex().to_string();
+        let key = RlibUnpackCacheKey {
+            rlib_digest,
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 0,
+            split_uniquified: false,
+        };
+        let cancel = AtomicBool::new(false);
+
+        let cache1 = RlibUnpackCache::open(&tmp.path().join("cas1"), DEFAULT_RLIB_UNPACK_CACHE_MAX_BYTES)
+            .unwrap();
+        let (entry_dir, manifest, pin, hit) = cache1
+            .get_or_unpack_and_pin_inner(
+                &rlib_path,
+                &key,
+                DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                None,
+                GIANT_BITCODE_SPLIT_THRESHOLD_BYTES,
+                None,
+                None,
+                &cancel,
+            )
+            .unwrap();
+        assert!(!hit);
+        assert!(!manifest.pure_native);
+        assert_eq!(manifest.members.len(), 20);
+
+        for (idx, (member, (exp_bc, exp_digest, exp_size, exp_bytes))) in
+            manifest.members.iter().zip(expected.iter()).enumerate()
+        {
+            match (member, *exp_bc) {
+                (
+                    CachedRlibMember::Bitcode {
+                        file_name,
+                        digest,
+                        size_bytes,
+                    },
+                    true,
+                ) => {
+                    assert_eq!(file_name, &format!("m{idx}.bc"));
+                    assert_eq!(digest, exp_digest);
+                    assert_eq!(size_bytes, exp_size);
+                    assert_eq!(fs::read(entry_dir.join(file_name)).unwrap(), *exp_bytes);
+                }
+                (
+                    CachedRlibMember::Native {
+                        file_name,
+                        digest,
+                        size_bytes,
+                    },
+                    false,
+                ) => {
+                    assert_eq!(file_name, &format!("m{idx}.o"));
+                    assert_eq!(digest, exp_digest);
+                    assert_eq!(size_bytes, exp_size);
+                    assert_eq!(fs::read(entry_dir.join(file_name)).unwrap(), *exp_bytes);
+                }
+                _ => panic!("member {idx} kind mismatch"),
+            }
+        }
+        drop(pin);
+
+        let cache2 = RlibUnpackCache::open(&tmp.path().join("cas2"), DEFAULT_RLIB_UNPACK_CACHE_MAX_BYTES)
+            .unwrap();
+        let err = cache2
+            .get_or_unpack_and_pin_inner(
+                &rlib_path,
+                &key,
+                total_expected_bytes - 1,
+                None,
+                GIANT_BITCODE_SPLIT_THRESHOLD_BYTES,
+                None,
+                None,
+                &cancel,
+            )
+            .expect_err("cap exceeded by 1 byte must fail closed");
+        assert!(matches!(err, UnpackRlibsError::Fallback(_)));
+        assert_eq!(fs::read_dir(&cache2.tmp_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn parallel_member_extraction_handles_cancel_without_panicking() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. PreadCursor read/seek round-trip (Start, Current +/-, End, out-of-bounds).
+        let cursor_path = tmp.path().join("cursor.bin");
+        fs::write(&cursor_path, b"0123456789abcdef").unwrap();
+        let cursor_file = File::open(&cursor_path).unwrap();
+        let mut cursor = PreadCursor::new(&cursor_file);
+
+        let mut buf = [0u8; 4];
+        assert_eq!(cursor.seek(SeekFrom::Start(4)).unwrap(), 4);
+        cursor.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"4567");
+
+        let mut two = [0u8; 2];
+        assert_eq!(cursor.seek(SeekFrom::Current(2)).unwrap(), 10);
+        cursor.read_exact(&mut two).unwrap();
+        assert_eq!(&two, b"ab");
+
+        assert_eq!(cursor.seek(SeekFrom::Current(-4)).unwrap(), 8);
+        cursor.read_exact(&mut two).unwrap();
+        assert_eq!(&two, b"89");
+
+        let neg_cur_err = cursor.seek(SeekFrom::Current(-100)).unwrap_err();
+        assert_eq!(neg_cur_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        assert_eq!(cursor.seek(SeekFrom::End(-4)).unwrap(), 12);
+        cursor.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"cdef");
+
+        let neg_end_err = cursor.seek(SeekFrom::End(-100)).unwrap_err();
+        assert_eq!(neg_end_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        assert_eq!(cursor.seek(SeekFrom::End(0)).unwrap(), 16);
+        assert_eq!(cursor.read(&mut two).unwrap(), 0);
+
+        // 2. OptPermitPool::try_acquire exhaustion and drop-release.
+        let pool = Arc::new(OptPermitPool::new(2));
+        let p1 = pool.try_acquire().expect("first permit");
+        let p2 = pool.try_acquire().expect("second permit");
+        assert!(pool.try_acquire().is_none(), "pool must be exhausted");
+        drop(p1);
+        let p3 = pool.try_acquire().expect("released permit re-acquired");
+        assert!(pool.try_acquire().is_none(), "pool exhausted again");
+        drop((p2, p3));
+        assert!(pool.try_acquire().is_some(), "all permits released");
+
+        // 3. Cancellation: deterministic early return + concurrent cancel flip during unpack.
+        let mut rlib = b"!<arch>\n".to_vec();
+        let big_bc = make_bitcode(&vec![0xABu8; 256 * 1024]);
+        for idx in 0..16usize {
+            push_ar_member(&mut rlib, &format!("c{idx:02}.o/"), &big_bc);
+        }
+        let rlib_path = tmp.path().join("libcancel.rlib");
+        fs::write(&rlib_path, &rlib).unwrap();
+        let rlib_digest = blake3::hash(&rlib).to_hex().to_string();
+        let key = RlibUnpackCacheKey {
+            rlib_digest,
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 0,
+            split_uniquified: false,
+        };
+
+        let cache = RlibUnpackCache::open(&tmp.path().join("cas_cancel"), DEFAULT_RLIB_UNPACK_CACHE_MAX_BYTES)
+            .unwrap();
+        let cancel_early = AtomicBool::new(true);
+        let err = cache
+            .get_or_unpack_and_pin_inner(
+                &rlib_path,
+                &key,
+                DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                None,
+                GIANT_BITCODE_SPLIT_THRESHOLD_BYTES,
+                None,
+                None,
+                &cancel_early,
+            )
+            .expect_err("pre-cancelled unpack must return Fallback");
+        assert!(matches!(err, UnpackRlibsError::Fallback(_)));
+        assert_eq!(fs::read_dir(&cache.tmp_dir).unwrap().count(), 0);
+
+        let cache_concurrent = RlibUnpackCache::open(
+            &tmp.path().join("cas_concurrent_cancel"),
+            DEFAULT_RLIB_UNPACK_CACHE_MAX_BYTES,
+        )
+        .unwrap();
+        let cancel_live = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let cancel_ref = &cancel_live;
+            let flipper = s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(1));
+                cancel_ref.store(true, Ordering::Release);
+            });
+            let res = cache_concurrent.get_or_unpack_and_pin_inner(
+                &rlib_path,
+                &key,
+                DEFAULT_MAX_DTLTO_STAGED_BYTES,
+                None,
+                GIANT_BITCODE_SPLIT_THRESHOLD_BYTES,
+                None,
+                None,
+                &cancel_live,
+            );
+            flipper.join().unwrap();
+            match res {
+                Err(UnpackRlibsError::Fallback(_)) => {}
+                Ok((_, _, pin, _)) => drop(pin),
+            }
+        });
+        assert_eq!(fs::read_dir(&cache_concurrent.tmp_dir).unwrap().count(), 0);
     }
 }
