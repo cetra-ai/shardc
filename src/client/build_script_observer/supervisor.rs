@@ -1920,7 +1920,7 @@ fn read_sockaddr_endpoint(tid: u32, addr_ptr: u64, addrlen: u32) -> Option<Socke
     }
 }
 
-fn read_tracee_path_env(tid: u32, envp_ptr: u64) -> Option<String> {
+fn read_tracee_path_env_proc_mem(tid: u32, envp_ptr: u64) -> Option<String> {
     if envp_ptr == 0 {
         return None;
     }
@@ -1962,6 +1962,140 @@ fn read_tracee_path_env(tid: u32, envp_ptr: u64) -> Option<String> {
             let val_ptr = str_ptr.checked_add(5)?;
             let val_bytes = read_tracee_cstr_from_file(&mem_file, val_ptr, MAX_TRACEE_PATH_BYTES)?;
             return String::from_utf8(val_bytes).ok();
+        }
+        idx += count;
+    }
+    None
+}
+
+fn read_tracee_path_env(tid: u32, envp_ptr: u64) -> Option<String> {
+    if envp_ptr == 0 {
+        return None;
+    }
+    let _ = i64::try_from(envp_ptr).ok()?;
+    let Ok(pid) = libc::pid_t::try_from(tid) else {
+        return None;
+    };
+    if pid <= 0 {
+        return None;
+    }
+
+    let page_size = system_page_size();
+    let mut chunk_buf = [0u8; ENVP_PTR_CHUNK_ENTRIES * 8];
+    let mut prefixes = [[0u8; 5]; ENVP_PTR_CHUNK_ENTRIES];
+    let mut ptrs = Vec::with_capacity(ENVP_PTR_CHUNK_ENTRIES);
+    let mut local_iovs = Vec::with_capacity(ENVP_PTR_CHUNK_ENTRIES);
+    let mut remote_iovs = Vec::with_capacity(ENVP_PTR_CHUNK_ENTRIES);
+    let mut want_lens = Vec::with_capacity(ENVP_PTR_CHUNK_ENTRIES);
+
+    let mut idx = 0usize;
+    while idx < MAX_ENVP_SCAN_ENTRIES {
+        let chunk_addr = envp_ptr.checked_add((idx * 8) as u64)?;
+        let _ = i64::try_from(chunk_addr).ok()?;
+        let max_by_entries = (MAX_ENVP_SCAN_ENTRIES - idx).min(ENVP_PTR_CHUNK_ENTRIES) * 8;
+        let max_by_addr = usize::try_from((i64::MAX as u64).saturating_sub(chunk_addr))
+            .unwrap_or(usize::MAX)
+            & !7usize;
+        let want_bytes = max_by_entries.min(max_by_addr);
+        if want_bytes < 8 {
+            return None;
+        }
+        let n = match process_vm_read_page_clamped(tid, chunk_addr, &mut chunk_buf[..want_bytes]) {
+            VmReadOutcome::Read(n) => n,
+            VmReadOutcome::FallbackToProcMem => {
+                return read_tracee_path_env_proc_mem(tid, envp_ptr);
+            }
+            VmReadOutcome::Failed => return None,
+        };
+        let count = n / 8;
+        if count == 0 {
+            return read_tracee_path_env_proc_mem(tid, envp_ptr);
+        }
+
+        ptrs.clear();
+        let mut hit_null = false;
+        for slot in 0..count {
+            let str_ptr =
+                u64::from_ne_bytes(chunk_buf[slot * 8..(slot + 1) * 8].try_into().unwrap());
+            if str_ptr == 0 {
+                hit_null = true;
+                break;
+            }
+            if i64::try_from(str_ptr).is_err() || usize::try_from(str_ptr).is_err() {
+                // Fall back to sequential scan so an earlier valid "PATH=" entry in this
+                // chunk is still found identically to `read_tracee_path_env_proc_mem`.
+                return read_tracee_path_env_proc_mem(tid, envp_ptr);
+            }
+            ptrs.push(str_ptr);
+        }
+
+        if !ptrs.is_empty() {
+            local_iovs.clear();
+            remote_iovs.clear();
+            want_lens.clear();
+            let mut total_expected = 0usize;
+
+            for (prefix_buf, &str_ptr) in prefixes.iter_mut().zip(ptrs.iter()) {
+                let p_usize = str_ptr as usize;
+                let page_rem = page_size - (p_usize & (page_size - 1));
+                let want_len = 5usize.min(page_rem);
+                // CRITICAL: BOTH `local_iov.iov_len` and `remote_iov.iov_len` MUST be
+                // `want_len`; Linux `process_vm_readv` packs remote bytes sequentially across
+                // local iovecs, so mismatched lengths would shift subsequent prefixes.
+                local_iovs.push(libc::iovec {
+                    iov_base: prefix_buf.as_mut_ptr().cast(),
+                    iov_len: want_len,
+                });
+                remote_iovs.push(libc::iovec {
+                    iov_base: p_usize as *mut libc::c_void,
+                    iov_len: want_len,
+                });
+                want_lens.push(want_len);
+                total_expected += want_len;
+            }
+
+            let read_res = loop {
+                // SAFETY: `local_iovs` points into disjoint `prefixes[..ptrs.len()]` slices of
+                // length `want_len <= 5`, and `remote_iovs` are kernel-validated tracee addresses
+                // clamped to a single page.
+                let rc = unsafe {
+                    libc::process_vm_readv(
+                        pid,
+                        local_iovs.as_ptr(),
+                        local_iovs.len() as libc::c_ulong,
+                        remote_iovs.as_ptr(),
+                        remote_iovs.len() as libc::c_ulong,
+                        0,
+                    )
+                };
+                if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break rc;
+            };
+            if read_res < 0 || (read_res as usize) != total_expected {
+                return read_tracee_path_env_proc_mem(tid, envp_ptr);
+            }
+
+            for (slot, &str_ptr) in ptrs.iter().enumerate() {
+                let want_len = want_lens[slot];
+                if want_len < 5 {
+                    if &prefixes[slot][..want_len] == &b"PATH="[..want_len] {
+                        return read_tracee_path_env_proc_mem(tid, envp_ptr);
+                    }
+                    continue;
+                }
+                if &prefixes[slot] != b"PATH=" {
+                    continue;
+                }
+                let val_ptr = str_ptr.checked_add(5)?;
+                let val_bytes = read_tracee_cstr(tid, val_ptr, MAX_TRACEE_PATH_BYTES)?;
+                return String::from_utf8(val_bytes).ok();
+            }
+        }
+
+        if hit_null {
+            return None;
         }
         idx += count;
     }
@@ -3882,5 +4016,155 @@ mod tests {
         assert_eq!(read_tracee_cstr(cur_tid, u64::MAX, 16), None);
         assert_eq!(read_tracee_bytes(cur_tid, 0, 16), None);
         assert_eq!(read_tracee_bytes(cur_tid, u64::MAX, 16), None);
+    }
+
+    #[test]
+    fn read_tracee_path_env_batched_vm_readv_matches_proc_mem_and_page_boundaries() {
+        struct MmapGuard {
+            ptr: *mut libc::c_void,
+            len: usize,
+        }
+
+        impl MmapGuard {
+            fn new_rw(len: usize) -> Self {
+                // SAFETY: anonymous private mapping with a positive page-multiple length.
+                let ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+                assert_ne!(
+                    ptr,
+                    libc::MAP_FAILED,
+                    "mmap failed: {}",
+                    io::Error::last_os_error()
+                );
+                Self { ptr, len }
+            }
+
+            fn as_ptr(&self) -> *mut u8 {
+                self.ptr.cast::<u8>()
+            }
+        }
+
+        impl Drop for MmapGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.ptr` and `self.len` come from a successful `mmap`.
+                unsafe {
+                    libc::munmap(self.ptr, self.len);
+                }
+            }
+        }
+
+        // SAFETY: SYS_gettid takes no arguments.
+        let cur_tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+
+        // 1. 75 entries spanning 2 chunks, including short entries and PATH= in chunk 2.
+        let mut multi_strings = Vec::with_capacity(ENVP_PTR_CHUNK_ENTRIES + 11);
+        for i in 0..(ENVP_PTR_CHUNK_ENTRIES + 11) {
+            let s = if i == 0 {
+                "A=1".to_string()
+            } else if i == 1 {
+                "PAT=x".to_string()
+            } else if i == ENVP_PTR_CHUNK_ENTRIES + 5 {
+                "PATH=/custom/bin:/usr/bin".to_string()
+            } else {
+                format!("VAR_{i}=value_{i}")
+            };
+            multi_strings.push(CString::new(s).expect("CString"));
+        }
+        let mut multi_ptrs: Vec<u64> = multi_strings.iter().map(|s| s.as_ptr() as u64).collect();
+        multi_ptrs.push(0);
+        assert_eq!(
+            read_tracee_path_env(cur_tid, multi_ptrs.as_ptr() as u64),
+            Some("/custom/bin:/usr/bin".to_string())
+        );
+        assert_eq!(
+            read_tracee_path_env_proc_mem(cur_tid, multi_ptrs.as_ptr() as u64),
+            Some("/custom/bin:/usr/bin".to_string())
+        );
+
+        // 2. envp without PATH= returns None.
+        let no_path_strings: Vec<CString> = (0..(ENVP_PTR_CHUNK_ENTRIES + 11))
+            .map(|i| CString::new(format!("OTHER_{i}=value_{i}")).expect("CString"))
+            .collect();
+        let mut no_path_ptrs: Vec<u64> =
+            no_path_strings.iter().map(|s| s.as_ptr() as u64).collect();
+        no_path_ptrs.push(0);
+        assert_eq!(
+            read_tracee_path_env(cur_tid, no_path_ptrs.as_ptr() as u64),
+            None
+        );
+        assert_eq!(
+            read_tracee_path_env_proc_mem(cur_tid, no_path_ptrs.as_ptr() as u64),
+            None
+        );
+
+        // 3. Page-boundary tests with a 2-page mmap region.
+        let page_size = system_page_size();
+        let region = MmapGuard::new_rw(page_size * 2);
+
+        // (a) Guard-page short entry before PATH= in the same chunk.
+        // SAFETY: `region` has length `2 * page_size`.
+        let mprotect_none_rc = unsafe {
+            libc::mprotect(
+                region.as_ptr().add(page_size).cast::<libc::c_void>(),
+                page_size,
+                libc::PROT_NONE,
+            )
+        };
+        assert_eq!(
+            mprotect_none_rc,
+            0,
+            "mprotect PROT_NONE failed: {}",
+            io::Error::last_os_error()
+        );
+        let short_entry = b"A=1\0";
+        // SAFETY: `page_size - 4 .. page_size` is inside page 1 (RW).
+        let short_ptr = unsafe {
+            let p = region.as_ptr().add(page_size - 4);
+            std::ptr::copy_nonoverlapping(short_entry.as_ptr(), p, short_entry.len());
+            p as u64
+        };
+        let after_short = CString::new("PATH=/after-short").expect("CString");
+        let guard_chunk_ptrs = [short_ptr, after_short.as_ptr() as u64, 0];
+        assert_eq!(
+            read_tracee_path_env(cur_tid, guard_chunk_ptrs.as_ptr() as u64),
+            Some("/after-short".to_string())
+        );
+
+        // (b) Page-straddling PATH= across two mapped pages.
+        // SAFETY: `region` has length `2 * page_size`.
+        let mprotect_rw_rc = unsafe {
+            libc::mprotect(
+                region.as_ptr().add(page_size).cast::<libc::c_void>(),
+                page_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        };
+        assert_eq!(
+            mprotect_rw_rc,
+            0,
+            "mprotect PROT_READ|PROT_WRITE failed: {}",
+            io::Error::last_os_error()
+        );
+        let straddle_entry = b"PATH=/across\0";
+        // SAFETY: `page_size - 2 .. page_size - 2 + 13` lies inside the 2-page RW mapping.
+        let straddle_ptr = unsafe {
+            let p = region.as_ptr().add(page_size - 2);
+            std::ptr::copy_nonoverlapping(straddle_entry.as_ptr(), p, straddle_entry.len());
+            p as u64
+        };
+        let other_entry = CString::new("FOO=bar").expect("CString");
+        let straddle_ptrs = [other_entry.as_ptr() as u64, straddle_ptr, 0];
+        assert_eq!(
+            read_tracee_path_env(cur_tid, straddle_ptrs.as_ptr() as u64),
+            Some("/across".to_string())
+        );
     }
 }
