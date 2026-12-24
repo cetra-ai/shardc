@@ -2,6 +2,7 @@
 #include "summary_cache.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSet.h"
@@ -19,12 +20,15 @@
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/xxhash.h"
 #include "llvm/TargetParser/Triple.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstdint>
+#include <cstring>
+#include <deque>
 #include <filesystem>
 #include <limits>
 #include <optional>
@@ -63,13 +67,59 @@ struct VersionScriptInfo {
   llvm::StringSet<> globals;
 };
 
+struct HashedStrRef {
+  const char *data = nullptr;
+  size_t len = 0;
+  uint64_t hash = 0;
+
+  llvm::StringRef str_ref() const { return llvm::StringRef(data, len); }
+};
+
+inline HashedStrRef make_hashed_str(const std::string &s, uint64_t hash) {
+  return HashedStrRef{s.data(), s.size(), hash};
+}
+
+inline HashedStrRef hash_str_ref(llvm::StringRef s) {
+  return HashedStrRef{s.data(), s.size(), llvm::xxh3_64bits(s)};
+}
+
+struct HashedStrRefInfo {
+  static HashedStrRef getEmptyKey() {
+    return {reinterpret_cast<const char *>(~uintptr_t(0)), 0, 0};
+  }
+  static HashedStrRef getTombstoneKey() {
+    return {reinterpret_cast<const char *>(~uintptr_t(0) - 1), 0, 0};
+  }
+  static unsigned getHashValue(const HashedStrRef &k) {
+    return static_cast<unsigned>(k.hash ^ (k.hash >> 32));
+  }
+  static bool isEqual(const HashedStrRef &a, const HashedStrRef &b) {
+    if (a.data == b.data && a.len == b.len) {
+      return true;
+    }
+    if (a.hash != b.hash || a.len != b.len) {
+      return false;
+    }
+    const uintptr_t empty_ptr = ~uintptr_t(0);
+    const uintptr_t tomb_ptr = ~uintptr_t(0) - 1;
+    const uintptr_t ap = reinterpret_cast<uintptr_t>(a.data);
+    const uintptr_t bp = reinterpret_cast<uintptr_t>(b.data);
+    if (ap == empty_ptr || ap == tomb_ptr || bp == empty_ptr || bp == tomb_ptr) {
+      return false;
+    }
+    return a.len == 0 || std::memcmp(a.data, b.data, a.len) == 0;
+  }
+};
+
 struct ComdatGroup {
   std::string name;
   bool no_deduplicate = false;
+  uint64_t name_hash = 0;
 };
 
 struct ScannedElfSym {
   std::string name;
+  uint64_t name_hash = 0;
   bool is_undefined = false;
   SymStrength strength = SymStrength::Strong;
   uint64_t common_size = 0;
@@ -80,6 +130,7 @@ struct ScannedElfSym {
 
 struct ScannedBitcodeSym {
   std::string name;
+  uint64_t name_hash = 0;
   llvm::GlobalValue::GUID guid = 0;
   bool ir_name_empty = false;
   bool is_undefined = false;
@@ -95,6 +146,7 @@ struct ScannedBitcodeSym {
 
 struct ArchiveSymEntry {
   std::string name;
+  uint64_t name_hash = 0;
   size_t member_idx = 0;
 };
 
@@ -519,8 +571,10 @@ int extract_elf_relocatable_impl(
     }
 
     int32_t group_idx = static_cast<int32_t>(out_comdat_groups.size());
+    std::string sig_name = sig_or_err->str();
+    const uint64_t sig_hash = llvm::xxh3_64bits(sig_name);
     out_comdat_groups.push_back(
-        ComdatGroup{sig_or_err->str(), /*no_deduplicate=*/false});
+        ComdatGroup{std::move(sig_name), /*no_deduplicate=*/false, sig_hash});
     for (size_t k = 1; k < entries.size(); ++k) {
       sec_to_comdat.try_emplace(static_cast<uint32_t>(entries[k]), group_idx);
     }
@@ -544,6 +598,7 @@ int extract_elf_relocatable_impl(
 
     ScannedElfSym entry;
     entry.name.assign(name_or_err->data(), name_or_err->size());
+    entry.name_hash = llvm::xxh3_64bits(*name_or_err);
     entry.is_undefined = sym.isUndefined();
     const bool is_common = sym.isCommon();
     entry.is_absolute = sym.isAbsolute();
@@ -812,9 +867,15 @@ int parse_elf_shared_mem(llvm::MemoryBufferRef mb,
     return kExitError;
   }
 
-  return dispatch_elf_object(elf_obj, path, err, [&](const auto &typed_elf) {
+  int rc = dispatch_elf_object(elf_obj, path, err, [&](const auto &typed_elf) {
     return extract_elf_shared_impl(typed_elf, path, out_syms, err);
   });
+  if (rc == kExitOk) {
+    for (auto &s : out_syms) {
+      s.name_hash = llvm::xxh3_64bits(s.name);
+    }
+  }
+  return rc;
 }
 
 int parse_archive_member(const llvm::object::Archive::Child &child,
@@ -1107,13 +1168,15 @@ int scan_file_recursive(const std::string &path,
       file.bc_target_triple = std::move(cached.target_triple);
       file.comdat_groups.reserve(cached.comdat_groups.size());
       for (CachedComdatGroup &grp : cached.comdat_groups) {
+        const uint64_t h = llvm::xxh3_64bits(grp.name);
         file.comdat_groups.push_back(
-            ComdatGroup{std::move(grp.name), grp.no_deduplicate});
+            ComdatGroup{std::move(grp.name), grp.no_deduplicate, h});
       }
       file.bc_syms.reserve(cached.syms.size());
       for (CachedBitcodeSym &cs : cached.syms) {
         ScannedBitcodeSym s;
         s.name = std::move(cs.name);
+        s.name_hash = llvm::xxh3_64bits(s.name);
         s.guid = cs.guid;
         s.ir_name_empty = cs.ir_name_empty;
         s.is_undefined = cs.is_undefined;
@@ -1202,7 +1265,8 @@ int scan_file_recursive(const std::string &path,
     for (const auto &entry : input->getComdatTable()) {
       file.comdat_groups.push_back(
           ComdatGroup{entry.first.str(),
-                      entry.second == llvm::Comdat::NoDeduplicate});
+                      entry.second == llvm::Comdat::NoDeduplicate,
+                      llvm::xxh3_64bits(entry.first)});
     }
     file.bc_syms.reserve(input->symbols().size());
 
@@ -1231,6 +1295,7 @@ int scan_file_recursive(const std::string &path,
       ScannedBitcodeSym s;
       llvm::StringRef sym_name = sym.getName();
       s.name.assign(sym_name.data(), sym_name.size());
+      s.name_hash = llvm::xxh3_64bits(sym_name);
       llvm::StringRef ir_name = sym.getIRName();
       s.ir_name_empty = ir_name.empty();
       if (ir_name.empty()) {
@@ -1395,6 +1460,7 @@ int scan_file_recursive(const std::string &path,
         ArchiveSymEntry entry;
         llvm::StringRef sname = sym.getName();
         entry.name.assign(sname.data(), sname.size());
+        entry.name_hash = llvm::xxh3_64bits(sname);
         entry.member_idx = it->second;
         file.ar_symtab.push_back(std::move(entry));
       }
@@ -1513,6 +1579,50 @@ unsigned compute_symtab_init_size(const std::vector<ScannedInput> &scanned) {
   return static_cast<unsigned>(est);
 }
 
+unsigned compute_comdat_init_size(const std::vector<ScannedInput> &scanned) {
+  size_t est = 0;
+  for (const ScannedInput &inp : scanned) {
+    for (const ScannedFile &f : inp.files) {
+      est += f.comdat_groups.size();
+      for (const ScannedArchiveMember &m : f.whole_archive_members) {
+        est += m.comdat_groups.size();
+      }
+    }
+  }
+  est = std::min<size_t>(est, 1u << 21);
+  return static_cast<unsigned>(est);
+}
+
+unsigned compute_lazy_init_size(const ThinLinkManifest &manifest,
+                                const std::vector<ScannedInput> &scanned) {
+  size_t est = 0;
+  bool in_start_lib = false;
+  for (size_t idx = 0; idx < manifest.inputs.size(); ++idx) {
+    switch (manifest.inputs[idx].kind) {
+    case InputEntryKind::StartLib:
+      in_start_lib = true;
+      break;
+    case InputEntryKind::EndLib:
+      in_start_lib = false;
+      break;
+    case InputEntryKind::File:
+      for (const ScannedFile &f : scanned[idx].files) {
+        est += f.ar_symtab.size();
+        if (in_start_lib &&
+            (f.kind == ScannedFileKind::Bitcode ||
+             f.kind == ScannedFileKind::ElfObject)) {
+          est += f.bc_syms.size() + f.elf_syms.size();
+        }
+      }
+      break;
+    default:
+      break;
+    }
+  }
+  est = std::min<size_t>(est, 1u << 21);
+  return static_cast<unsigned>(est);
+}
+
 class SymbolResolver {
 public:
   SymbolResolver(const ThinLinkManifest &manifest,
@@ -1526,7 +1636,10 @@ public:
         participating_bitcode_(manifest.inputs.size(), false),
         extracted_start_lib_(manifest.inputs.size(), false),
         bc_sym_states_(manifest.inputs.size()),
-        symtab_(compute_symtab_init_size(scanned)) {}
+        symtab_(compute_symtab_init_size(scanned)) {
+    seen_comdats_.reserve(compute_comdat_init_size(scanned));
+    lazy_providers_.reserve(compute_lazy_init_size(manifest, scanned));
+  }
 
   int run(ResolutionResult &out, std::string &err) {
     seed_undefined_roots();
@@ -1609,7 +1722,7 @@ public:
       st.has_strong_undef = true;
       st.is_undefined_root = true;
       if (st.owner_kind == OwnerKind::None) {
-        enqueue_if_lazy(manifest_.entry_symbol);
+        enqueue_if_lazy(hash_str_ref(manifest_.entry_symbol));
       }
       int rc = drain_worklist(err);
       if (rc != kExitOk) {
@@ -1635,7 +1748,7 @@ public:
                           : manifest_.target_triple);
       for (const char *sym_name :
            llvm::lto::LTO::getRuntimeLibcallSymbols(tt)) {
-        auto lp_it = lazy_providers_.find(sym_name);
+        auto lp_it = lazy_providers_.find(hash_str_ref(sym_name));
         if (lp_it == lazy_providers_.end() ||
             lp_it->second.is_archive_member) {
           continue;
@@ -1708,10 +1821,10 @@ private:
     st.has_strong_undef = false;
   }
 
-  void enqueue_if_lazy(llvm::StringRef name) {
-    auto it = lazy_providers_.find(name);
+  void enqueue_if_lazy(const HashedStrRef &key) {
+    auto it = lazy_providers_.find(key);
     if (it != lazy_providers_.end()) {
-      worklist_.push_back({name.str(), it->second, /*force=*/false});
+      worklist_.push_back({key.str_ref().str(), it->second, /*force=*/false});
     }
   }
 
@@ -1721,7 +1834,8 @@ private:
     for (size_t i = 0; i < comdat_groups.size(); ++i) {
       const ComdatGroup &g = comdat_groups[i];
       if (!g.no_deduplicate) {
-        kept[i] = seen_comdats_.insert(g.name).second;
+        kept[i] =
+            seen_comdats_.insert(make_hashed_str(g.name, g.name_hash)).second;
       }
     }
     return kept;
@@ -1783,7 +1897,7 @@ private:
       if (sym.strength != SymStrength::Weak &&
           st.owner_kind == OwnerKind::None) {
         st.has_strong_undef = true;
-        enqueue_if_lazy(sym.name);
+        enqueue_if_lazy(make_hashed_str(sym.name, sym.name_hash));
       }
     }
   }
@@ -1823,7 +1937,7 @@ private:
       if (sym.strength != SymStrength::Weak &&
           st.owner_kind == OwnerKind::None) {
         st.has_strong_undef = true;
-        enqueue_if_lazy(sym.name);
+        enqueue_if_lazy(make_hashed_str(sym.name, sym.name_hash));
       }
     }
   }
@@ -1835,7 +1949,8 @@ private:
         if (sym.is_undefined || sym.name.empty()) {
           continue;
         }
-        lazy_providers_.try_emplace(sym.name, provider);
+        lazy_providers_.try_emplace(make_hashed_str(sym.name, sym.name_hash),
+                                    provider);
         auto it = symtab_.find(sym.name);
         if (it != symtab_.end() && it->second.has_strong_undef &&
             it->second.owner_kind == OwnerKind::None) {
@@ -1847,7 +1962,8 @@ private:
         if (sym.is_undefined || sym.name.empty()) {
           continue;
         }
-        lazy_providers_.try_emplace(sym.name, provider);
+        lazy_providers_.try_emplace(make_hashed_str(sym.name, sym.name_hash),
+                                    provider);
         auto it = symtab_.find(sym.name);
         if (it != symtab_.end() && it->second.has_strong_undef &&
             it->second.owner_kind == OwnerKind::None) {
@@ -1873,7 +1989,8 @@ private:
         continue;
       }
       LazyProvider provider{true, input_idx, file_idx, entry.member_idx};
-      lazy_providers_.try_emplace(entry.name, provider);
+      lazy_providers_.try_emplace(make_hashed_str(entry.name, entry.name_hash),
+                                  provider);
       auto it = symtab_.find(entry.name);
       if (it != symtab_.end() && it->second.has_strong_undef &&
           it->second.owner_kind == OwnerKind::None) {
@@ -1892,7 +2009,7 @@ private:
       if (!sym.is_undefined) {
         st.exported_to_dso = true;
         if (st.merged_visibility == llvm::ELF::STV_DEFAULT) {
-          lazy_providers_.erase(sym.name);
+          lazy_providers_.erase(make_hashed_str(sym.name, sym.name_hash));
           if (st.owner_kind == OwnerKind::None) {
             st.owner_kind = OwnerKind::SharedLib;
             st.owner_input_idx = kNoIndex;
@@ -1931,15 +2048,14 @@ private:
           continue;
         }
         const ScannedFile &ar = scanned_[prov.input_idx].files[prov.file_idx];
-        std::vector<ScannedElfSym> member_syms;
-        std::vector<ComdatGroup> member_comdat_groups;
+        ScannedArchiveMember &member = extracted_archive_storage_.emplace_back();
         int rc = parse_archive_member(ar.ar_unique_members[prov.member_idx],
-                                      ar.path, member_syms,
-                                      member_comdat_groups, err);
+                                      ar.path, member.syms,
+                                      member.comdat_groups, err);
         if (rc != kExitOk) {
           return rc;
         }
-        include_elf_symbols(member_syms, member_comdat_groups, prov.input_idx);
+        include_elf_symbols(member.syms, member.comdat_groups, prov.input_idx);
       } else {
         if (extracted_start_lib_[prov.input_idx]) {
           continue;
@@ -2170,9 +2286,10 @@ private:
   std::vector<bool> extracted_start_lib_;
   std::vector<std::vector<SymState *>> bc_sym_states_;
   llvm::DenseSet<ArchiveCacheKey, ArchiveCacheKeyInfo> extracted_archive_members_;
-  llvm::StringSet<> seen_comdats_;
+  std::deque<ScannedArchiveMember> extracted_archive_storage_;
+  llvm::DenseSet<HashedStrRef, HashedStrRefInfo> seen_comdats_;
   llvm::StringMap<SymState> symtab_;
-  llvm::StringMap<LazyProvider> lazy_providers_;
+  llvm::DenseMap<HashedStrRef, LazyProvider, HashedStrRefInfo> lazy_providers_;
   std::vector<WorklistItem> worklist_;
 };
 
@@ -2259,8 +2376,11 @@ int resolve_link_inputs(const ThinLinkManifest &manifest,
     }
   }
 
-  SymbolResolver resolver(manifest, version_script, scanned, num_threads);
-  int resolve_rc = resolver.run(out, err);
+  int resolve_rc = kExitOk;
+  {
+    SymbolResolver resolver(manifest, version_script, scanned, num_threads);
+    resolve_rc = resolver.run(out, err);
+  }
 
   if (!file_indices.empty()) {
     unsigned free_workers = std::min<unsigned>(
