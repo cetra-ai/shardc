@@ -3006,22 +3006,26 @@ fn handle_notification(
             },
             TtyPathContext::Other,
         ),
-        libc::SYS_symlinkat => dispatch_at_path_maybe_empty(
-            listener_fd,
-            notif.id,
-            tid,
-            state,
-            sup_cache,
-            args[1] as i32,
-            args[2],
-            false,
-            false,
-            false,
-            AccessKind::Mutation {
-                follow_symlinks: false,
-            },
-            TtyPathContext::Other,
-        ),
+        libc::SYS_symlinkat => {
+            let reply = dispatch_at_path_maybe_empty(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                sup_cache,
+                args[1] as i32,
+                args[2],
+                false,
+                false,
+                false,
+                AccessKind::Mutation {
+                    follow_symlinks: false,
+                },
+                TtyPathContext::Other,
+            );
+            state.with_lock(|s| s.mark_scratch_may_contain_symlinks());
+            reply
+        }
         libc::SYS_fchmod
         | libc::SYS_fchown
         | libc::SYS_ftruncate
@@ -3510,21 +3514,25 @@ fn handle_notification(
             false,
         ),
         #[cfg(target_arch = "x86_64")]
-        libc::SYS_symlink => dispatch_single_path(
-            listener_fd,
-            notif.id,
-            tid,
-            state,
-            sup_cache,
-            PathBaseKind::Cwd,
-            args[1],
-            false,
-            AccessKind::Mutation {
-                follow_symlinks: false,
-            },
-            TtyPathContext::Other,
-            false,
-        ),
+        libc::SYS_symlink => {
+            let reply = dispatch_single_path(
+                listener_fd,
+                notif.id,
+                tid,
+                state,
+                sup_cache,
+                PathBaseKind::Cwd,
+                args[1],
+                false,
+                AccessKind::Mutation {
+                    follow_symlinks: false,
+                },
+                TtyPathContext::Other,
+                false,
+            );
+            state.with_lock(|s| s.mark_scratch_may_contain_symlinks());
+            reply
+        }
         #[cfg(target_arch = "x86_64")]
         libc::SYS_chmod | libc::SYS_chown | libc::SYS_utime | libc::SYS_utimes => {
             dispatch_single_path(

@@ -308,6 +308,8 @@ pub(crate) struct ObserverState {
     immutable_read_fast_map: HashMap<OsString, u8>,
     out_dir_fd: Option<OwnedFd>,
     private_tmp_dir_fd: Option<OwnedFd>,
+    out_dir_symlink_free: bool,
+    private_tmp_dir_symlink_free: bool,
 }
 
 impl ObserverState {
@@ -404,6 +406,10 @@ impl ObserverState {
                 .ok()
             })
             .flatten();
+        let out_dir_symlink_free =
+            out_dir_fd.is_some() && is_dir_shallow_symlink_free(&out_dir.lexical);
+        let private_tmp_dir_symlink_free =
+            private_tmp_dir_fd.is_some() && is_dir_shallow_symlink_free(&private_tmp_pair.lexical);
 
         Self {
             allow_tier2: config.allow_tier2,
@@ -440,6 +446,8 @@ impl ObserverState {
             immutable_read_fast_map: HashMap::new(),
             out_dir_fd,
             private_tmp_dir_fd,
+            out_dir_symlink_free,
+            private_tmp_dir_symlink_free,
         }
     }
 
@@ -452,6 +460,7 @@ impl ObserverState {
                 .is_some_and(|c| c.starts_with(path))
         {
             self.out_dir_fd = None;
+            self.out_dir_symlink_free = false;
         }
         if self.private_tmp_dir.lexical.starts_with(path)
             || self
@@ -461,7 +470,13 @@ impl ObserverState {
                 .is_some_and(|c| c.starts_with(path))
         {
             self.private_tmp_dir_fd = None;
+            self.private_tmp_dir_symlink_free = false;
         }
+    }
+
+    pub(crate) fn mark_scratch_may_contain_symlinks(&mut self) {
+        self.out_dir_symlink_free = false;
+        self.private_tmp_dir_symlink_free = false;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -821,6 +836,8 @@ impl ObserverState {
         self.immutable_exec_cache.clear();
         self.out_dir_fd = None;
         self.private_tmp_dir_fd = None;
+        self.out_dir_symlink_free = false;
+        self.private_tmp_dir_symlink_free = false;
     }
 
     pub(crate) fn note_process_is_rustc(&mut self, tgid: u32, is_rustc: bool) {
@@ -890,18 +907,18 @@ impl ObserverState {
                         && let Ok(rel) = lexical_abs.strip_prefix(&self.out_dir.lexical)
                         && !rel.as_os_str().is_empty()
                     {
-                        Some((fd.as_raw_fd(), rel))
+                        Some((fd.as_raw_fd(), rel, self.out_dir_symlink_free))
                     } else if let Some(ref fd) = self.private_tmp_dir_fd
                         && let Ok(rel) = lexical_abs.strip_prefix(&self.private_tmp_dir.lexical)
                         && !rel.as_os_str().is_empty()
                     {
-                        Some((fd.as_raw_fd(), rel))
+                        Some((fd.as_raw_fd(), rel, self.private_tmp_dir_symlink_free))
                     } else {
                         None
                     };
-                    if let Some((root_fd, rel)) = scratch_target
+                    if let Some((root_fd, rel, symlink_free)) = scratch_target
                         && self.match_outer_path_indices(&lexical_abs).is_none()
-                        && verify_rel_beneath_no_symlinks(root_fd, rel)
+                        && (symlink_free || verify_rel_beneath_no_symlinks(root_fd, rel))
                     {
                         self.notifications_handled.fetch_add(1, Ordering::Relaxed);
                         return Some(SyscallReply::Continue);
@@ -1035,18 +1052,18 @@ impl ObserverState {
                 && let Ok(rel) = lexical_abs.strip_prefix(&self.out_dir.lexical)
                 && !rel.as_os_str().is_empty()
             {
-                Some((fd.as_raw_fd(), rel))
+                Some((fd.as_raw_fd(), rel, self.out_dir_symlink_free))
             } else if let Some(ref fd) = self.private_tmp_dir_fd
                 && let Ok(rel) = lexical_abs.strip_prefix(&self.private_tmp_dir.lexical)
                 && !rel.as_os_str().is_empty()
             {
-                Some((fd.as_raw_fd(), rel))
+                Some((fd.as_raw_fd(), rel, self.private_tmp_dir_symlink_free))
             } else {
                 None
             };
-            if let Some((root_fd, rel)) = scratch_target
+            if let Some((root_fd, rel, symlink_free)) = scratch_target
                 && self.match_outer_path_indices(&lexical_abs).is_none()
-                && verify_rel_beneath_no_symlinks(root_fd, rel)
+                && (symlink_free || verify_rel_beneath_no_symlinks(root_fd, rel))
             {
                 if matches!(kind, AccessKind::Mutation { .. }) {
                     self.invalidate_scratch_fds_for_path(&lexical_abs);
@@ -1554,6 +1571,17 @@ impl ObserverState {
                 new_resolved.display()
             )));
             return;
+        }
+        if self.out_dir_symlink_free
+            && (self.out_dir.contains(&old_resolved) != self.out_dir.contains(&new_resolved))
+        {
+            self.out_dir_symlink_free = false;
+        }
+        if self.private_tmp_dir_symlink_free
+            && (self.private_tmp_dir.contains(&old_resolved)
+                != self.private_tmp_dir.contains(&new_resolved))
+        {
+            self.private_tmp_dir_symlink_free = false;
         }
         self.invalidate_scratch_fds_for_path(&old_resolved);
         self.invalidate_scratch_fds_for_path(&new_resolved);
@@ -2535,6 +2563,27 @@ fn fstatat_is_enoent_nofollow(dirfd: RawFd, name: &OsStr) -> bool {
         return false;
     }
     std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
+}
+
+/// Returns `true` iff `path` is readable as a directory and contains zero symlinks
+/// and zero subdirectories (flat regular files / FIFOs such as `.shardc-jobserver.fifo`
+/// are allowed because they cannot be traversed as symlinks or contain nested symlinks).
+fn is_dir_shallow_symlink_free(path: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            return false;
+        };
+        let Ok(ft) = entry.file_type() else {
+            return false;
+        };
+        if ft.is_symlink() || ft.is_dir() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Returns `true` iff the Linux kernel proves that `rel` stays strictly beneath `root_fd`
@@ -5450,5 +5499,138 @@ mod tests {
             state.immutable_exec_cache.is_empty(),
             "immutable_exec_cache must be cleared on disqualification"
         );
+    }
+
+    #[test]
+    fn scratch_symlink_free_flag_startup_and_invalidation() {
+        let td = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let root = fs::canonicalize(td.path()).unwrap();
+
+        // 1. Empty `out_dir` + `private_tmp_dir` containing a flat regular file initialize both
+        //    `out_dir_symlink_free == true` and `private_tmp_dir_symlink_free == true`.
+        let priv_tmp = root.join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+        fs::write(priv_tmp.join(".shardc-jobserver.fifo"), b"flat").unwrap();
+        let mut cfg = base_test_config(&root);
+        cfg.allow_tier2 = false;
+        fs::create_dir_all(&cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&cfg.out_dir).unwrap();
+
+        let mut state = ObserverState::new(&cfg, priv_tmp.clone());
+        assert!(state.out_dir_fd.is_some());
+        assert!(state.private_tmp_dir_fd.is_some());
+        assert!(state.out_dir_symlink_free);
+        assert!(state.private_tmp_dir_symlink_free);
+
+        // 2. `out_dir` containing a subdirectory or symlink initializes `out_dir_symlink_free == false`.
+        let sub_dir_root = root.join("with_subdir");
+        let sub_priv = sub_dir_root.join("priv");
+        fs::create_dir_all(&sub_priv).unwrap();
+        let sub_cfg = base_test_config(&sub_dir_root);
+        fs::create_dir_all(&sub_cfg.manifest_dir).unwrap();
+        fs::create_dir_all(sub_cfg.out_dir.join("nested")).unwrap();
+        let sub_state = ObserverState::new(&sub_cfg, sub_priv);
+        assert!(sub_state.out_dir_fd.is_some());
+        assert!(!sub_state.out_dir_symlink_free);
+        assert!(sub_state.private_tmp_dir_symlink_free);
+
+        let sym_root = root.join("with_symlink");
+        let sym_priv = sym_root.join("priv");
+        fs::create_dir_all(&sym_priv).unwrap();
+        let sym_cfg = base_test_config(&sym_root);
+        fs::create_dir_all(&sym_cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&sym_cfg.out_dir).unwrap();
+        symlink("/etc/passwd", sym_cfg.out_dir.join("escape")).unwrap();
+        let sym_state = ObserverState::new(&sym_cfg, sym_priv);
+        assert!(sym_state.out_dir_fd.is_some());
+        assert!(!sym_state.out_dir_symlink_free);
+        assert!(sym_state.private_tmp_dir_symlink_free);
+
+        // 3. Calling `mark_scratch_may_contain_symlinks()` flips both to `false`, and a
+        //    subsequent read of a symlink escaping `out_dir` falls back to
+        //    `verify_rel_beneath_no_symlinks` -> `resolve_path_components` and disqualifies in Tier-1.
+        let escape_link = cfg.out_dir.join("escape");
+        symlink("/etc/passwd", &escape_link).unwrap();
+        state.mark_scratch_may_contain_symlinks();
+        assert!(!state.out_dir_symlink_free);
+        assert!(!state.private_tmp_dir_symlink_free);
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &escape_link,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            None
+        );
+        state.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            &escape_link,
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::OpenReadOnly,
+            false,
+        );
+        assert!(matches!(
+            state.disqualified,
+            Some(DisqualificationReason::ExternalDependencyInTier1Only(_))
+        ));
+        assert!(!state.out_dir_symlink_free);
+        assert!(!state.private_tmp_dir_symlink_free);
+
+        // 4. Cross-root `observe_dual_path_mutation` in BOTH directions (`private_tmp_dir -> out_dir`
+        //    and `out_dir -> private_tmp_dir`, modeling `RENAME_EXCHANGE`) flips `out_dir_symlink_free`
+        //    to `false`.
+        let dir_a_root = root.join("cross_a");
+        let dir_a_priv = dir_a_root.join("priv");
+        fs::create_dir_all(&dir_a_priv).unwrap();
+        let cfg_a = base_test_config(&dir_a_root);
+        fs::create_dir_all(&cfg_a.manifest_dir).unwrap();
+        fs::create_dir_all(&cfg_a.out_dir).unwrap();
+        let mut state_a = ObserverState::new(&cfg_a, dir_a_priv.clone());
+        assert!(state_a.out_dir_symlink_free);
+        assert!(state_a.private_tmp_dir_symlink_free);
+        state_a.observe_dual_path_mutation(
+            1,
+            1,
+            Path::new("/"),
+            &dir_a_priv.join("src"),
+            false,
+            Path::new("/"),
+            &cfg_a.out_dir.join("dst"),
+            true,
+        );
+        assert!(!state_a.is_disqualified());
+        assert!(!state_a.out_dir_symlink_free);
+        assert!(!state_a.private_tmp_dir_symlink_free);
+
+        let dir_b_root = root.join("cross_b");
+        let dir_b_priv = dir_b_root.join("priv");
+        fs::create_dir_all(&dir_b_priv).unwrap();
+        let cfg_b = base_test_config(&dir_b_root);
+        fs::create_dir_all(&cfg_b.manifest_dir).unwrap();
+        fs::create_dir_all(&cfg_b.out_dir).unwrap();
+        let mut state_b = ObserverState::new(&cfg_b, dir_b_priv.clone());
+        assert!(state_b.out_dir_symlink_free);
+        assert!(state_b.private_tmp_dir_symlink_free);
+        state_b.observe_dual_path_mutation(
+            1,
+            1,
+            Path::new("/"),
+            &cfg_b.out_dir.join("src"),
+            false,
+            Path::new("/"),
+            &dir_b_priv.join("dst"),
+            true,
+        );
+        assert!(!state_b.is_disqualified());
+        assert!(!state_b.out_dir_symlink_free);
+        assert!(!state_b.private_tmp_dir_symlink_free);
     }
 }
