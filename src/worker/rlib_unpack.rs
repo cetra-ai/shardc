@@ -37,14 +37,11 @@ pub const XLARGE_BITCODE_SPLIT_THRESHOLD_BYTES: u64 =
     crate::dtlto_validate::RLIB_SPLIT_XLARGE_MEMBER_BYTES;
 pub const MEGA_BITCODE_SPLIT_THRESHOLD_BYTES: u64 =
     crate::dtlto_validate::RLIB_SPLIT_MEGA_MEMBER_BYTES;
-pub const GIGA_BITCODE_SPLIT_THRESHOLD_BYTES: u64 =
-    crate::dtlto_validate::RLIB_SPLIT_GIGA_MEMBER_BYTES;
 pub const SMALL_BITCODE_SPLIT_WAYS: usize = crate::dtlto_validate::RLIB_SPLIT_WAYS_SMALL;
 pub const MEDIUM_BITCODE_SPLIT_WAYS: usize = crate::dtlto_validate::RLIB_SPLIT_WAYS_MEDIUM;
 pub const GIANT_BITCODE_SPLIT_WAYS: usize = crate::dtlto_validate::RLIB_SPLIT_WAYS_DEFAULT;
 pub const XLARGE_BITCODE_SPLIT_WAYS: usize = crate::dtlto_validate::RLIB_SPLIT_WAYS_XLARGE;
 pub const MEGA_BITCODE_SPLIT_WAYS: usize = crate::dtlto_validate::RLIB_SPLIT_WAYS_MEGA;
-pub const GIGA_BITCODE_SPLIT_WAYS: usize = crate::dtlto_validate::RLIB_SPLIT_WAYS_GIGA;
 /// Timeout per giant bitcode member split (covers `shardc-bc-split` or 3-tool fallback).
 /// A 1.5 GiB `codegen-units=1` member (e.g. `libdatabend_common_functions`) takes ~183s idle
 /// and ~260–350s under concurrent build contention, so 600s avoids spurious unsplit fallback.
@@ -60,9 +57,9 @@ const PROACTIVE_PREWARM_MAX_QUEUE: usize = 256;
 pub const INTERNAL_UNIQUIFY_BC_SUBCOMMAND: &str = "__internal-uniquify-bc";
 
 /// Selects the `llvm-split` partition count for an eligible giant bitcode member:
-/// `48` slices for monoliths `>= 320 MiB` (e.g. `databend_common_functions` 587 MiB cgu.00),
-/// `32` slices for `160..320 MiB`, `16` slices for `80..160 MiB`, `8` slices for `40..80 MiB`,
-/// `4` slices for `20..40 MiB`, and `2` slices for `10..20 MiB`.
+/// `32` slices for monoliths `>= 384 MiB` (e.g. `databend_common_functions` 587 MiB cgu.00),
+/// `16` slices for `80..384 MiB`, `8` slices for `40..80 MiB`, `4` slices for `20..40 MiB`,
+/// and `2` slices for `10..20 MiB`.
 pub(crate) fn giant_bitcode_split_ways(member_bytes: u64) -> usize {
     crate::dtlto_validate::rlib_split_expected_ways(member_bytes)
 }
@@ -1237,7 +1234,7 @@ pub enum CachedRlibMember {
 }
 
 pub const CACHED_RLIB_MANIFEST_VERSION_UNSPLIT: u32 = 4;
-pub const CACHED_RLIB_MANIFEST_VERSION_SPLIT: u32 = 8;
+pub const CACHED_RLIB_MANIFEST_VERSION_SPLIT: u32 = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CachedRlibSplitSlice {
@@ -1255,9 +1252,9 @@ pub struct CachedRlibSplitMember {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CachedRlibManifest {
-    /// `4` for unsplit entries (`split_llvm_major == 0`), `8` for split entries
-    /// (uniquified + `has_embedded_llvmbc` + adaptive 2/4/8/16/32/48-way split schema with `.dwo`
-    /// members skipped, invalidating pre-existing v1–v7 manifests).
+    /// `4` for unsplit entries (`split_llvm_major == 0`), `9` for split entries
+    /// (uniquified + `has_embedded_llvmbc` + adaptive 2/4/8/16/32-way split schema with `.dwo`
+    /// members skipped, invalidating pre-existing v1–v8 manifests).
     pub version: u32,
     pub pure_native: bool,
     #[serde(default)]
@@ -7361,16 +7358,8 @@ cat "$in" > "$out"
             MEGA_BITCODE_SPLIT_WAYS
         );
         assert_eq!(
-            giant_bitcode_split_ways(GIGA_BITCODE_SPLIT_THRESHOLD_BYTES - 1),
-            MEGA_BITCODE_SPLIT_WAYS
-        );
-        assert_eq!(
-            giant_bitcode_split_ways(GIGA_BITCODE_SPLIT_THRESHOLD_BYTES),
-            GIGA_BITCODE_SPLIT_WAYS
-        );
-        assert_eq!(
             giant_bitcode_split_ways(587 * 1024 * 1024),
-            GIGA_BITCODE_SPLIT_WAYS
+            MEGA_BITCODE_SPLIT_WAYS
         );
         // Cache reopen loads and validates the _e0_s23 manifest cleanly.
         let reopened = RlibUnpackCache::open(&cas_ok, 64 * 1024 * 1024).unwrap();
@@ -8943,6 +8932,11 @@ cat "$in" > "$out"
         stale_v7_split.version = 7;
         let dir_v7 = copy_entry("stale_v7", &stale_v7_split);
         assert!(RlibUnpackCache::load_and_validate_manifest(&dir_v7, true).is_none());
+
+        let mut stale_v8_split = manifest.clone();
+        stale_v8_split.version = 8;
+        let dir_v8 = copy_entry("stale_v8", &stale_v8_split);
+        assert!(RlibUnpackCache::load_and_validate_manifest(&dir_v8, true).is_none());
     }
 
     #[test]
