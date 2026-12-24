@@ -247,6 +247,13 @@ enum CachedMetaEntry {
 }
 
 #[derive(Debug, Clone)]
+struct CachedExecInfo {
+    is_regular_file: bool,
+    is_executable: bool,
+    shebang: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
 enum ResolveOutcome {
     Resolved {
         path: PathBuf,
@@ -297,6 +304,7 @@ pub(crate) struct ObserverState {
     live_dir_listing_count: usize,
     notifications_handled: AtomicU64,
     immutable_meta_cache: HashMap<PathBuf, CachedMetaEntry>,
+    immutable_exec_cache: HashMap<PathBuf, CachedExecInfo>,
     immutable_read_fast_map: HashMap<OsString, u8>,
     out_dir_fd: Option<OwnedFd>,
     private_tmp_dir_fd: Option<OwnedFd>,
@@ -428,6 +436,7 @@ impl ObserverState {
             live_dir_listing_count: 0,
             notifications_handled: AtomicU64::new(0),
             immutable_meta_cache: HashMap::new(),
+            immutable_exec_cache: HashMap::new(),
             immutable_read_fast_map: HashMap::new(),
             out_dir_fd,
             private_tmp_dir_fd,
@@ -592,6 +601,43 @@ impl ObserverState {
                 .insert(path.to_path_buf(), entry.clone());
         }
         entry
+    }
+
+    fn lookup_exec_info(&mut self, path: &Path) -> CachedExecInfo {
+        let cacheable = self.is_cacheable_immutable_path(path);
+        if cacheable
+            && let Some(cached) = self.immutable_exec_cache.get(path)
+        {
+            return cached.clone();
+        }
+        let info = match fs::metadata(path) {
+            Ok(m) if m.is_file() => {
+                let is_executable = (m.permissions().mode() & 0o111) != 0;
+                let shebang = fs::File::open(path).ok().and_then(|mut file| {
+                    let mut head = [0u8; 256];
+                    let n = file.read(&mut head).ok()?;
+                    parse_shebang_interpreter(&head[..n])
+                });
+                CachedExecInfo {
+                    is_regular_file: true,
+                    is_executable,
+                    shebang,
+                }
+            }
+            _ => CachedExecInfo {
+                is_regular_file: false,
+                is_executable: false,
+                shebang: None,
+            },
+        };
+        if cacheable {
+            if self.immutable_exec_cache.len() >= MAX_PATH_META_CACHE_ENTRIES {
+                self.immutable_exec_cache.clear();
+            }
+            self.immutable_exec_cache
+                .insert(path.to_path_buf(), info.clone());
+        }
+        info
     }
 
     fn resolve_path_components(
@@ -772,6 +818,7 @@ impl ObserverState {
             self.disqualified = Some(reason);
         }
         self.immutable_read_fast_map.clear();
+        self.immutable_exec_cache.clear();
         self.out_dir_fd = None;
         self.private_tmp_dir_fd = None;
     }
@@ -1547,34 +1594,37 @@ impl ObserverState {
         }
 
         let joined = join_raw(base_dir, raw_path);
-        let resolved_exec = match self.resolve_path_components(tgid, tid, &joined, true) {
-            ResolveOutcome::Resolved {
-                path,
-                missing_intermediate,
-                ..
-            } => {
-                if is_forbidden_tool_name(&path) {
-                    self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
-                        "forbidden tool exec (resolved): {}",
-                        path.display()
-                    )));
-                    return;
-                }
-                if !missing_intermediate
-                    && let Ok(m) = fs::metadata(&path)
-                    && m.is_file()
-                {
-                    if (m.permissions().mode() & 0o111) != 0 {
-                        let is_rustc = self.is_under_rustc_sysroot(&path);
-                        self.note_process_is_rustc(tgid, is_rustc);
+        let initial_shebang: Option<PathBuf> =
+            match self.resolve_path_components(tgid, tid, &joined, true) {
+                ResolveOutcome::Resolved {
+                    path,
+                    missing_intermediate,
+                    ..
+                } => {
+                    if is_forbidden_tool_name(&path) {
+                        self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                            "forbidden tool exec (resolved): {}",
+                            path.display()
+                        )));
+                        return;
                     }
-                    Some(path)
-                } else {
-                    None
+                    if !missing_intermediate {
+                        let info = self.lookup_exec_info(&path);
+                        if info.is_regular_file {
+                            if info.is_executable {
+                                let is_rustc = self.is_under_rustc_sysroot(&path);
+                                self.note_process_is_rustc(tgid, is_rustc);
+                            }
+                            info.shebang
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 }
-            }
-            _ => None,
-        };
+                _ => None,
+            };
 
         let _ = self.observe_path_op_inner(
             tgid,
@@ -1590,19 +1640,10 @@ impl ObserverState {
             return;
         }
 
-        let Some(mut current_script) = resolved_exec else {
-            return;
-        };
+        let mut next_shebang: Option<PathBuf> = initial_shebang;
 
         for _ in 0..MAX_BINFMT_SCRIPT_RECURSION {
-            let Ok(mut file) = fs::File::open(&current_script) else {
-                break;
-            };
-            let mut head = [0u8; 256];
-            let Ok(n) = file.read(&mut head) else {
-                break;
-            };
-            let Some(interp_raw) = parse_shebang_interpreter(&head[..n]) else {
+            let Some(interp_raw) = next_shebang.take() else {
                 break;
             };
             if is_forbidden_tool_name(&interp_raw) {
@@ -1624,27 +1665,33 @@ impl ObserverState {
                 return;
             };
             let interp_joined = join_raw(interp_base, &interp_raw);
-            let next_script = match self.resolve_path_components(tgid, tid, &interp_joined, true) {
-                ResolveOutcome::Resolved {
-                    path,
-                    missing_intermediate,
-                    ..
-                } => {
-                    if is_forbidden_tool_name(&path) {
-                        self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
-                            "forbidden shebang interpreter (resolved): {}",
-                            path.display()
-                        )));
-                        return;
+            let next_interp_shebang: Option<PathBuf> =
+                match self.resolve_path_components(tgid, tid, &interp_joined, true) {
+                    ResolveOutcome::Resolved {
+                        path,
+                        missing_intermediate,
+                        ..
+                    } => {
+                        if is_forbidden_tool_name(&path) {
+                            self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                                "forbidden shebang interpreter (resolved): {}",
+                                path.display()
+                            )));
+                            return;
+                        }
+                        if !missing_intermediate {
+                            let interp_info = self.lookup_exec_info(&path);
+                            if interp_info.is_regular_file {
+                                interp_info.shebang
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
                     }
-                    if !missing_intermediate && fs::metadata(&path).is_ok_and(|m| m.is_file()) {
-                        Some(path)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
+                    _ => None,
+                };
             let _ = self.observe_path_op_inner(
                 tgid,
                 tid,
@@ -1658,10 +1705,7 @@ impl ObserverState {
             if self.is_disqualified() {
                 return;
             }
-            let Some(next) = next_script else {
-                break;
-            };
-            current_script = next;
+            next_shebang = next_interp_shebang;
         }
     }
 
@@ -5318,5 +5362,93 @@ mod tests {
             Some(SyscallReply::Continue)
         );
         assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn immutable_exec_cache_caches_manifest_scripts_skips_mutable_out_dir_and_clears_on_disqualify()
+    {
+        let td = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        assert!(
+            !td.path().starts_with("/tmp"),
+            "tempdir_in(current_dir) must not live under /tmp: {}",
+            td.path().display()
+        );
+        let root = fs::canonicalize(td.path()).unwrap();
+        let priv_tmp = root.join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+        let cfg = base_test_config(&root);
+        fs::create_dir_all(&cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&cfg.out_dir).unwrap();
+
+        let manifest_script = cfg.manifest_dir.join("helper.sh");
+        fs::write(&manifest_script, b"#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(&manifest_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out_dir_script = cfg.out_dir.join("generated.sh");
+        fs::write(&out_dir_script, b"#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(&out_dir_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut state = ObserverState::new(&cfg, priv_tmp);
+
+        // 1. Executing immutable manifest script caches both the script and resolved `/bin/sh`.
+        state.observe_exec(
+            100,
+            100,
+            Path::new("/"),
+            &manifest_script,
+            Some(Path::new("/")),
+            None,
+        );
+        assert!(!state.is_disqualified());
+        let cached_manifest = state
+            .immutable_exec_cache
+            .get(&manifest_script)
+            .expect("manifest script must be cached in immutable_exec_cache");
+        assert!(cached_manifest.is_regular_file);
+        assert!(cached_manifest.is_executable);
+        assert_eq!(cached_manifest.shebang, Some(PathBuf::from("/bin/sh")));
+
+        let resolved_sh = fs::canonicalize("/bin/sh").unwrap();
+        let cached_sh = state
+            .immutable_exec_cache
+            .get(&resolved_sh)
+            .expect("resolved /bin/sh target must be cached in immutable_exec_cache");
+        assert!(cached_sh.is_regular_file);
+        assert!(cached_sh.is_executable);
+
+        // 2. Executing mutable OUT_DIR script must NOT cache the OUT_DIR script.
+        state.observe_exec(
+            101,
+            101,
+            Path::new("/"),
+            &out_dir_script,
+            Some(Path::new("/")),
+            None,
+        );
+        assert!(!state.is_disqualified());
+        assert!(
+            !state.immutable_exec_cache.contains_key(&out_dir_script),
+            "mutable out_dir script must never be cached"
+        );
+
+        // 3. Rewriting the OUT_DIR script to a forbidden shebang is observed live,
+        //    disqualifies with VcsOrNestedCargo, and clears `immutable_exec_cache`.
+        fs::write(&out_dir_script, b"#!/usr/bin/git\necho bad\n").unwrap();
+        state.observe_exec(
+            102,
+            102,
+            Path::new("/"),
+            &out_dir_script,
+            Some(Path::new("/")),
+            None,
+        );
+        assert!(matches!(
+            state.disqualified,
+            Some(DisqualificationReason::VcsOrNestedCargo(_))
+        ));
+        assert!(
+            state.immutable_exec_cache.is_empty(),
+            "immutable_exec_cache must be cleared on disqualification"
+        );
     }
 }
