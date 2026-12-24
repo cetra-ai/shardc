@@ -2812,6 +2812,9 @@ struct CoordinatorLocalAcState {
     runner_active: bool,
 }
 
+const MAX_CONCURRENT_PRESIGNED_RPC_CHUNKS: usize = 8;
+const MAX_CONCURRENT_PRESIGNED_CLIENT_DOWNLOADS: usize = 64;
+
 struct CasChannelPool {
     channel_gen: u64,
     channels: Vec<CoordinatorChannel>,
@@ -2855,14 +2858,11 @@ impl CasChannelPool {
                 unique_digests.push(d.clone());
             }
         }
-        for chunk in unique_digests.chunks(crate::proto::MAX_PRESIGNED_RPC_ITEMS) {
-            if !self.presigned_download_supported.load(Ordering::Relaxed) {
-                break;
-            }
+        if unique_digests.len() <= crate::proto::MAX_PRESIGNED_RPC_ITEMS {
             let mut client = self.next_client();
             match client
                 .get_presigned_download_urls(crate::proto::GetPresignedDownloadUrlsRequest {
-                    digests: chunk.to_vec(),
+                    digests: unique_digests,
                 })
                 .await
             {
@@ -2885,7 +2885,6 @@ impl CasChannelPool {
                 Err(status) if status.code() == Code::Unimplemented => {
                     self.presigned_download_supported
                         .store(false, Ordering::Relaxed);
-                    break;
                 }
                 Err(status) => {
                     tracing::debug!(
@@ -2893,7 +2892,77 @@ impl CasChannelPool {
                         message = %status.message(),
                         "GetPresignedDownloadUrls failed; falling back to gRPC CAS"
                     );
+                }
+            }
+            return urls;
+        }
+
+        let mut pending_chunks: VecDeque<Vec<String>> = unique_digests
+            .chunks(crate::proto::MAX_PRESIGNED_RPC_ITEMS)
+            .map(|c| c.to_vec())
+            .collect();
+        let mut join_set: JoinSet<Result<Vec<crate::proto::PresignedBlobUrl>, tonic::Status>> =
+            JoinSet::new();
+        let mut stop_spawning = false;
+        while (!stop_spawning && !pending_chunks.is_empty()) || !join_set.is_empty() {
+            while !stop_spawning && join_set.len() < MAX_CONCURRENT_PRESIGNED_RPC_CHUNKS {
+                if !self.presigned_download_supported.load(Ordering::Relaxed) {
+                    stop_spawning = true;
                     break;
+                }
+                let Some(chunk) = pending_chunks.pop_front() else {
+                    break;
+                };
+                let mut client = self.next_client();
+                join_set.spawn(async move {
+                    client
+                        .get_presigned_download_urls(crate::proto::GetPresignedDownloadUrlsRequest {
+                            digests: chunk,
+                        })
+                        .await
+                        .map(|r| r.into_inner().urls)
+                });
+            }
+            let Some(joined) = join_set.join_next().await else {
+                break;
+            };
+            match joined {
+                Ok(Ok(entries)) => {
+                    for entry in entries {
+                        if !requested.contains(entry.digest.as_str()) {
+                            continue;
+                        }
+                        if let Err(err) = validate_presigned_download_url(&entry.url) {
+                            tracing::debug!(
+                                digest = %entry.digest,
+                                error = %err,
+                                "ignoring invalid presigned download URL"
+                            );
+                            continue;
+                        }
+                        urls.insert(entry.digest, entry.url);
+                    }
+                }
+                Ok(Err(status)) if status.code() == Code::Unimplemented => {
+                    self.presigned_download_supported
+                        .store(false, Ordering::Relaxed);
+                    join_set.abort_all();
+                    break;
+                }
+                Ok(Err(status)) => {
+                    tracing::debug!(
+                        code = ?status.code(),
+                        message = %status.message(),
+                        "GetPresignedDownloadUrls chunk failed; falling back to gRPC CAS for missing digests"
+                    );
+                    stop_spawning = true;
+                }
+                Err(join_err) => {
+                    tracing::debug!(
+                        error = %join_err,
+                        "GetPresignedDownloadUrls chunk task failed"
+                    );
+                    stop_spawning = true;
                 }
             }
         }
@@ -7968,10 +8037,17 @@ async fn handle_connection_with_guard(
                 let mut missing_set: BTreeSet<String> = BTreeSet::new();
                 if !misses.is_empty() {
                     let cas_pool = state.get_or_connect_cas_pool(&coordinator_url).await?;
+                    misses.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
                     let miss_digests: Vec<String> =
                         misses.iter().map(|m| m.digest.clone()).collect();
                     let presigned_urls =
                         cas_pool.fetch_presigned_download_urls(&miss_digests).await;
+                    let max_in_flight = if presigned_urls.is_empty() {
+                        MAX_CONCURRENT_CAS_TRANSFERS
+                    } else {
+                        MAX_CONCURRENT_PRESIGNED_CLIENT_DOWNLOADS
+                    };
+                    let grpc_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS));
                     let preferred_zstd_level = state.preferred_download_zstd_level(&coordinator_url);
 
                     let mut join_set: JoinSet<(
@@ -7980,7 +8056,7 @@ async fn handle_connection_with_guard(
                     )> = JoinSet::new();
                     let mut misses_iter = misses.into_iter().peekable();
                     while misses_iter.peek().is_some() || !join_set.is_empty() {
-                        while join_set.len() < MAX_CONCURRENT_CAS_TRANSFERS
+                        while join_set.len() < max_in_flight
                             && let Some(req) = misses_iter.next()
                         {
                             let presigned_url = presigned_urls.get(&req.digest).cloned();
@@ -7989,6 +8065,7 @@ async fn handle_connection_with_guard(
                             let cas_client = cas_pool.next_client();
                             let http_client = cas_pool.http_client.clone();
                             let coord_c = coordinator_url.clone();
+                            let grpc_sem_c = Arc::clone(&grpc_sem);
                             join_set.spawn(async move {
                                 let res = fetch_or_pin_local_cas_blob(
                                     cas_c,
@@ -8002,6 +8079,7 @@ async fn handle_connection_with_guard(
                                     presigned_url,
                                     None,
                                     preferred_zstd_level,
+                                    Some(grpc_sem_c),
                                 )
                                 .await;
                                 (req, res)
@@ -10623,6 +10701,7 @@ async fn fetch_or_pin_build_script_blob(
         presigned_url,
         None,
         0,
+        None,
     )
     .await
     {
@@ -17475,6 +17554,7 @@ async fn download_verified_blob_to_local_cas(
     presigned_url: Option<&str>,
     direct_attempt: Option<(DirectCasPool, (String, String))>,
     preferred_zstd_level: u32,
+    grpc_sem: Option<Arc<Semaphore>>,
 ) -> Result<PinGuard, OutputDownloadError> {
     if let Some(url) = presigned_url {
         match download_verified_blob_from_presigned_url_to_cas(
@@ -17498,6 +17578,10 @@ async fn download_verified_blob_to_local_cas(
         }
     }
 
+    let _grpc_permit = match grpc_sem.as_ref() {
+        Some(sem) => Some(sem.acquire().await.expect("grpc_sem not closed")),
+        None => None,
+    };
     let cas_direct = Arc::clone(cas);
     let cas_coord = Arc::clone(cas);
     fetch_with_direct_fallback(
@@ -17546,6 +17630,7 @@ async fn fetch_or_pin_local_cas_blob(
     presigned_url: Option<String>,
     direct_attempt: Option<(DirectCasPool, (String, String))>,
     preferred_zstd_level: u32,
+    grpc_sem: Option<Arc<Semaphore>>,
 ) -> Result<LocalCasFetchResult, OutputDownloadError> {
     if let Some((pin, path)) =
         try_pin_local_cas_blob_or_copy_exec(&cas, &digest, expected_size, is_executable).await?
@@ -17594,6 +17679,7 @@ async fn fetch_or_pin_local_cas_blob(
                         presigned_url.as_deref(),
                         direct_attempt,
                         preferred_zstd_level,
+                        grpc_sem,
                     )
                     .await
                     .map(Arc::new)
@@ -17855,13 +17941,20 @@ async fn download_action_outputs_staged_with_skip(
         }
 
         // Pass 2: deduplicate network fetches via daemon singleflight into `CasStore`.
+        miss_outputs.sort_by(|a, b| b.1.cmp(&a.1));
         let miss_digests: Vec<String> = miss_outputs.iter().map(|(d, _, _)| d.clone()).collect();
         let mut presigned_urls = cas_pool.fetch_presigned_download_urls(&miss_digests).await;
+        let max_in_flight = if presigned_urls.is_empty() {
+            MAX_CONCURRENT_CAS_TRANSFERS
+        } else {
+            MAX_CONCURRENT_PRESIGNED_CLIENT_DOWNLOADS
+        };
+        let grpc_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS));
         let mut join_set: JoinSet<Result<(String, u64, LocalCasFetchResult), OutputDownloadError>> =
             JoinSet::new();
 
         for (digest, expected_size, is_exec) in miss_outputs {
-            while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
+            while join_set.len() >= max_in_flight {
                 let (d, sz, res) = join_set
                     .join_next()
                     .await
@@ -17887,6 +17980,7 @@ async fn download_action_outputs_staged_with_skip(
             let direct_attempt = direct_pool_opt
                 .as_ref()
                 .and_then(|pool| direct_hints.remove(&digest).map(|hint| (pool.clone(), hint)));
+            let grpc_sem_c = Arc::clone(&grpc_sem);
             join_set.spawn(async move {
                 let res = fetch_or_pin_local_cas_blob(
                     cas_c,
@@ -17900,6 +17994,7 @@ async fn download_action_outputs_staged_with_skip(
                     presigned_url,
                     direct_attempt,
                     preferred_zstd_level,
+                    Some(grpc_sem_c),
                 )
                 .await?;
                 Ok((digest, expected_size, res))
@@ -17918,14 +18013,21 @@ async fn download_action_outputs_staged_with_skip(
             cas_pin_guards.push(res.pin);
         }
     } else {
+        pending_outputs.sort_by(|a, b| b.1.cmp(&a.1));
         let needed_digests: Vec<String> = pending_outputs.iter().map(|(d, _, _)| d.clone()).collect();
         let mut presigned_urls = cas_pool.fetch_presigned_download_urls(&needed_digests).await;
+        let max_in_flight = if presigned_urls.is_empty() {
+            MAX_CONCURRENT_CAS_TRANSFERS
+        } else {
+            MAX_CONCURRENT_PRESIGNED_CLIENT_DOWNLOADS
+        };
+        let grpc_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS));
 
         let mut join_set: JoinSet<Result<(String, u64, PathBuf), OutputDownloadError>> =
             JoinSet::new();
 
         for (digest, expected_size, _is_exec) in pending_outputs {
-            while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
+            while join_set.len() >= max_in_flight {
                 let (d, sz, path) = join_set
                     .join_next()
                     .await
@@ -17946,6 +18048,7 @@ async fn download_action_outputs_staged_with_skip(
             let direct_attempt = direct_pool_opt
                 .as_ref()
                 .and_then(|pool| direct_hints.remove(&digest).map(|hint| (pool.clone(), hint)));
+            let grpc_sem_c = Arc::clone(&grpc_sem);
             join_set.spawn(async move {
                 if let Some(url) = presigned_url {
                     match download_verified_blob_from_presigned_url_to_staging(
@@ -17968,6 +18071,10 @@ async fn download_action_outputs_staged_with_skip(
                         }
                     }
                 }
+                let _grpc_permit = grpc_sem_c
+                    .acquire_owned()
+                    .await
+                    .expect("grpc_sem not closed");
                 let path = fetch_with_direct_fallback(
                     &digest,
                     direct_attempt,
@@ -18170,6 +18277,7 @@ async fn hydrate_targets_via_local_cas(
                     presigned_url,
                     None,
                     preferred_zstd_level,
+                    None,
                 )
                 .await?;
                 tracing::debug!(
@@ -42447,6 +42555,982 @@ esac
     }
 
     #[tokio::test]
+    async fn fetch_presigned_download_urls_parallelizes_chunks_and_handles_errors() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            FindMissingBlobsResponse, PresignedBlobUrl, ReleaseSessionLeaseResponse,
+            RenewSessionLeaseResponse, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tokio::sync::Barrier;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        enum MockPresignedMode {
+            ParallelOk {
+                barrier: Arc<Barrier>,
+                bad_scheme_digest: String,
+                call_counter: Arc<AtomicUsize>,
+                active: Arc<AtomicUsize>,
+                peak: Arc<AtomicUsize>,
+            },
+            PartialError {
+                fail_marker: String,
+            },
+            Unimplemented {
+                calls: Arc<AtomicUsize>,
+                seen_digests: Arc<std::sync::Mutex<Vec<String>>>,
+            },
+        }
+
+        #[derive(Clone)]
+        struct ParallelPresignedTestCas {
+            mode: MockPresignedMode,
+        }
+
+        struct ActiveCounterGuard(Arc<AtomicUsize>);
+        impl Drop for ActiveCounterGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        #[tonic::async_trait]
+        impl CasService for ParallelPresignedTestCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                let req_digests = request.into_inner().digests;
+                match &self.mode {
+                    MockPresignedMode::ParallelOk {
+                        barrier,
+                        bad_scheme_digest,
+                        call_counter,
+                        active,
+                        peak,
+                    } => {
+                        let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(cur, Ordering::SeqCst);
+                        let _guard = ActiveCounterGuard(Arc::clone(active));
+                        let idx = call_counter.fetch_add(1, Ordering::SeqCst);
+                        if idx < 2 {
+                            tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+                                .await
+                                .expect("parallel presign RPC barrier timed out");
+                        }
+                        let mut urls = Vec::with_capacity(req_digests.len() + 1);
+                        for d in req_digests {
+                            let url = if d == *bad_scheme_digest {
+                                "ftp://127.0.0.1/invalid-scheme".to_string()
+                            } else {
+                                format!("https://example.com/cas/{d}")
+                            };
+                            urls.push(PresignedBlobUrl {
+                                digest: d,
+                                url,
+                                raw_size_bytes: 16,
+                                expires_at_unix_secs: 0,
+                            });
+                        }
+                        urls.push(PresignedBlobUrl {
+                            digest: format!("unrequested-digest-{idx}"),
+                            url: "https://example.com/cas/unrequested".to_string(),
+                            raw_size_bytes: 16,
+                            expires_at_unix_secs: 0,
+                        });
+                        Ok(tonic::Response::new(
+                            crate::proto::GetPresignedDownloadUrlsResponse { urls },
+                        ))
+                    }
+                    MockPresignedMode::PartialError { fail_marker } => {
+                        if req_digests.iter().any(|d| d == fail_marker) {
+                            return Err(tonic::Status::internal("injected presign chunk failure"));
+                        }
+                        let urls = req_digests
+                            .into_iter()
+                            .map(|d| PresignedBlobUrl {
+                                url: format!("https://example.com/cas/{d}"),
+                                digest: d,
+                                raw_size_bytes: 16,
+                                expires_at_unix_secs: 0,
+                            })
+                            .collect();
+                        Ok(tonic::Response::new(
+                            crate::proto::GetPresignedDownloadUrlsResponse { urls },
+                        ))
+                    }
+                    MockPresignedMode::Unimplemented {
+                        calls,
+                        seen_digests,
+                    } => {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        seen_digests.lock().unwrap().extend(req_digests);
+                        Err(tonic::Status::unimplemented("S3 presigned disabled"))
+                    }
+                }
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        async fn spawn_test_pool(
+            cas: ParallelPresignedTestCas,
+        ) -> (CasChannelPool, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let coord_url = format!("http://{addr}");
+            let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+            let task = tokio::spawn(async move {
+                let _ = tonic::transport::Server::builder()
+                    .add_service(CasServiceServer::new(cas))
+                    .serve_with_incoming(incoming)
+                    .await;
+            });
+            let ch1 = Endpoint::from_shared(coord_url.clone())
+                .unwrap()
+                .connect()
+                .await
+                .unwrap();
+            let ch2 = Endpoint::from_shared(coord_url)
+                .unwrap()
+                .connect()
+                .await
+                .unwrap();
+            let pool = CasChannelPool::new(
+                1,
+                vec![
+                    crate::transport::wrap_unauthenticated_channel(ch1),
+                    crate::transport::wrap_unauthenticated_channel(ch2),
+                ],
+            );
+            (pool, task)
+        }
+
+        // Subcase A: 600 unique digests (3 chunks) execute concurrently and filter unrequested/invalid URLs.
+        let digests_a: Vec<String> = (0..600).map(|i| format!("digest-a-{i:04}")).collect();
+        let bad_scheme_digest = digests_a[0].clone();
+        let active_a = Arc::new(AtomicUsize::new(0));
+        let peak_a = Arc::new(AtomicUsize::new(0));
+        let (pool_a, task_a) = spawn_test_pool(ParallelPresignedTestCas {
+            mode: MockPresignedMode::ParallelOk {
+                barrier: Arc::new(Barrier::new(2)),
+                bad_scheme_digest: bad_scheme_digest.clone(),
+                call_counter: Arc::new(AtomicUsize::new(0)),
+                active: Arc::clone(&active_a),
+                peak: Arc::clone(&peak_a),
+            },
+        })
+        .await;
+        let urls_a = pool_a.fetch_presigned_download_urls(&digests_a).await;
+        assert!(
+            peak_a.load(Ordering::SeqCst) >= 2,
+            "expected >= 2 concurrent presign RPCs, got {}",
+            peak_a.load(Ordering::SeqCst)
+        );
+        assert_eq!(urls_a.len(), 599);
+        assert!(!urls_a.contains_key(&bad_scheme_digest));
+        for idx in 0..3 {
+            assert!(!urls_a.contains_key(&format!("unrequested-digest-{idx}")));
+        }
+        assert_eq!(
+            urls_a.get(&digests_a[1]).map(String::as_str),
+            Some("https://example.com/cas/digest-a-0001")
+        );
+        assert_eq!(
+            urls_a.get(&digests_a[300]).map(String::as_str),
+            Some("https://example.com/cas/digest-a-0300")
+        );
+        assert_eq!(
+            urls_a.get(&digests_a[599]).map(String::as_str),
+            Some("https://example.com/cas/digest-a-0599")
+        );
+        task_a.abort();
+
+        // Subcase B: Partial chunk error drains and preserves sibling Ok chunks, keeping presigned enabled.
+        let digests_b: Vec<String> = (0..600).map(|i| format!("digest-b-{i:04}")).collect();
+        let (pool_b, task_b) = spawn_test_pool(ParallelPresignedTestCas {
+            mode: MockPresignedMode::PartialError {
+                fail_marker: digests_b[300].clone(),
+            },
+        })
+        .await;
+        let urls_b = pool_b.fetch_presigned_download_urls(&digests_b).await;
+        assert_eq!(urls_b.len(), 256 + 88);
+        assert!(urls_b.contains_key(&digests_b[0]));
+        assert!(!urls_b.contains_key(&digests_b[300]));
+        assert!(urls_b.contains_key(&digests_b[550]));
+        assert!(pool_b.presigned_download_supported.load(Ordering::Relaxed));
+        task_b.abort();
+
+        // Subcase C: Sticky Code::Unimplemented disables presigned downloads for subsequent calls.
+        let digests_c: Vec<String> = (0..600).map(|i| format!("digest-c-{i:04}")).collect();
+        let unimpl_calls = Arc::new(AtomicUsize::new(0));
+        let seen_digests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (pool_c, task_c) = spawn_test_pool(ParallelPresignedTestCas {
+            mode: MockPresignedMode::Unimplemented {
+                calls: Arc::clone(&unimpl_calls),
+                seen_digests: Arc::clone(&seen_digests),
+            },
+        })
+        .await;
+        let urls_c1 = pool_c.fetch_presigned_download_urls(&digests_c).await;
+        assert!(urls_c1.is_empty());
+        assert!(!pool_c.presigned_download_supported.load(Ordering::Relaxed));
+        let call1_count = unimpl_calls.load(Ordering::SeqCst);
+        assert!(
+            (1..=3).contains(&call1_count),
+            "expected Call-1 RPC count in 1..=3, got {call1_count}"
+        );
+        let sentinel = "after-unimpl-sentinel".to_string();
+        let urls_c2 = pool_c
+            .fetch_presigned_download_urls(std::slice::from_ref(&sentinel))
+            .await;
+        assert!(urls_c2.is_empty());
+        assert!(
+            !seen_digests.lock().unwrap().iter().any(|d| d == &sentinel),
+            "second call after sticky Unimplemented must not send RPC"
+        );
+        task_c.abort();
+    }
+
+    #[tokio::test]
+    async fn download_action_outputs_lpt_presigned_64_way_and_grpc_sem_cap() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            FindMissingBlobsResponse, PresignedBlobUrl, ReleaseSessionLeaseResponse,
+            RenewSessionLeaseResponse, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct LptAndSemMockCas {
+            blobs: Arc<HashMap<String, Vec<u8>>>,
+            presigned_urls: Arc<HashMap<String, String>>,
+            presigned_req_digests: Arc<std::sync::Mutex<Vec<String>>>,
+            reject_grpc_download: bool,
+            grpc_active: Arc<AtomicUsize>,
+            grpc_peak: Arc<AtomicUsize>,
+            grpc_calls: Arc<AtomicUsize>,
+        }
+
+        struct GrpcActiveGuard(Arc<AtomicUsize>);
+        impl Drop for GrpcActiveGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        #[tonic::async_trait]
+        impl CasService for LptAndSemMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                if self.reject_grpc_download {
+                    return Err(tonic::Status::internal("unexpected gRPC fallback"));
+                }
+                let digest = request.into_inner().digest;
+                self.grpc_calls.fetch_add(1, Ordering::SeqCst);
+                let cur = self.grpc_active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.grpc_peak.fetch_max(cur, Ordering::SeqCst);
+                let guard = GrpcActiveGuard(Arc::clone(&self.grpc_active));
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let Some(bytes) = self.blobs.get(&digest) else {
+                    return Err(tonic::Status::not_found(digest));
+                };
+                let chunks = encode_blob_chunks(&digest, bytes)
+                    .map_err(|e| tonic::Status::internal(e.to_string()))?;
+                let (tx, rx) = mpsc::channel(8);
+                tokio::spawn(async move {
+                    for c in chunks {
+                        let _ = tx.send(Ok(c)).await;
+                    }
+                });
+                drop(guard);
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                let req_digests = request.into_inner().digests;
+                self.presigned_req_digests
+                    .lock()
+                    .unwrap()
+                    .extend(req_digests.iter().cloned());
+                let mut urls = Vec::new();
+                for digest in req_digests {
+                    if let Some(url) = self.presigned_urls.get(&digest) {
+                        let raw_size_bytes =
+                            self.blobs.get(&digest).map_or(0, |b| b.len() as u64);
+                        urls.push(PresignedBlobUrl {
+                            digest,
+                            url: url.clone(),
+                            raw_size_bytes,
+                            expires_at_unix_secs: 0,
+                        });
+                    }
+                }
+                Ok(tonic::Response::new(
+                    crate::proto::GetPresignedDownloadUrlsResponse { urls },
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        fn make_test_daemon_state(dir: &Path, cas: Arc<CasStore>) -> DaemonState {
+            let overlays_dir = dir.join("overlays-test");
+            std::fs::create_dir_all(&overlays_dir).unwrap();
+            let jobserver = LocalSlotBroker::new(dir.to_path_buf(), 2).unwrap();
+            let (rpc_shutdown_tx, _rx) = watch::channel(false);
+            DaemonState {
+                jobserver,
+                hash_cache: Arc::new(FileHashCache::new(16)),
+                probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
+                transport: CoordinatorClientTransport::default(),
+                channels: Mutex::new(HashMap::new()),
+                cas_channels: Mutex::new(HashMap::new()),
+                cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
+                direct_cas_pool: DirectCasPool::disabled(),
+                control_channels: Mutex::new(HashMap::new()),
+                next_channel_gen: AtomicU64::new(1),
+                active_conns: AtomicUsize::new(0),
+                last_activity: std::sync::Mutex::new(Instant::now()),
+                rpc_shutdown_tx,
+                local_speed_score: 4.0,
+                pending_local_claims: Arc::new(AtomicUsize::new(0)),
+                handoff_claims: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+                normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
+                speculative_notify: Arc::new(Notify::new()),
+                known_remote_digests: std::sync::Mutex::new(HashMap::new()),
+                cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
+                cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
+                crate_times: CrateTimeStore::open(dir.join("crate_times.json")),
+                binary_base_cache: BinaryBaseStatCache::open(
+                    dir.join("binary_base_stat_v1.json"),
+                ),
+                output_stat_cache: OutputStatCache::open(dir.join(OUTPUT_STAT_CACHE_FILE_NAME)),
+                learned_env: LearnedEnvStore::open(dir.join("learned_env.json")),
+                in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                upload_scheduler: UploadScheduler::new(
+                    MAX_CONCURRENT_CAS_TRANSFERS,
+                    MAX_CONCURRENT_WAN_UPLOADS,
+                    MAX_CONCURRENT_BG_C_PUTS,
+                ),
+                bg_c_put_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_BG_C_PUTS)),
+                bg_c_puts_in_flight: AtomicUsize::new(0),
+                bg_c_puts_notify: Notify::new(),
+                bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
+                bg_bs_puts_in_flight: AtomicUsize::new(0),
+                bg_bs_puts_notify: Notify::new(),
+                tree_cache: Arc::new(TreeBundleCache::new(
+                    TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
+                    TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
+                )),
+                batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                session_leases: Arc::new(Mutex::new(HashMap::new())),
+                session_lease_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                session_lease_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                next_session_seq: AtomicU64::new(1),
+                base_sysroots: Mutex::new(HashMap::new()),
+                base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
+                elf_stub_cache: Arc::new(std::sync::Mutex::new(
+                    crate::client::sysroot::ElfStubCache::new(),
+                )),
+                augmented_sysroot_cache: Arc::new(std::sync::Mutex::new(
+                    AugmentedSysrootCache::default(),
+                )),
+                in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
+                staging_dir: dir.join("staging"),
+                swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
+                prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
+                c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+                execute_c_unsupported: std::sync::Mutex::new(HashMap::new()),
+                build_script_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+                build_script_stats: std::sync::Mutex::new(BuildScriptCacheStats::default()),
+                build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
+                build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
+                bg_telemetry_in_flight: AtomicUsize::new(0),
+                bg_telemetry_notify: Notify::new(),
+                coordinator_rtt_ms: std::sync::Mutex::new(HashMap::new()),
+                sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
+                wan_rtt_threshold_ms: 10,
+                wan_zstd_level: 5,
+                shadow_negative_cache: std::sync::Mutex::new(HashMap::new()),
+                last_trial_notice_at: std::sync::Mutex::new(None),
+                runtime_meta: DaemonRuntimeMeta::for_test(),
+                local_ac: None,
+                registered_builds: std::sync::Mutex::new(HashMap::new()),
+                local_ac_verify: std::sync::Mutex::new(HashMap::new()),
+                local_ac_verify_notify: std::sync::Mutex::new(HashMap::new()),
+                verify_and_pin_unsupported: std::sync::Mutex::new(HashMap::new()),
+                local_cas: Some(cas),
+                client_cas_key: "0123456789abcdef".to_string(),
+                client_cas_dir: Some(dir.join("cas-test")),
+                overlays_dir,
+                in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+            }
+        }
+
+        // Subcase A: 70 outputs in ascending size order -> LPT wave 1 runs 64 concurrent presigned
+        // HTTP downloads containing the largest blob and excluding the smallest blob.
+        let mut raw_blobs_a = HashMap::new();
+        let mut zstd_blobs_a = HashMap::new();
+        let mut outputs_a = Vec::with_capacity(70);
+        for i in 0..70usize {
+            let size = 64 + i * 32;
+            let payload: Vec<u8> = (0..size).map(|j| ((i * 13 + j) % 251) as u8).collect();
+            let digest = blake3::hash(&payload).to_hex().to_string();
+            let zstd = zstd::encode_all(payload.as_slice(), 0).unwrap();
+            outputs_a.push(OutputFile {
+                rel_path: format!("out_{i:03}.dwo"),
+                digest: digest.clone(),
+                size_bytes: payload.len() as u64,
+                is_executable: false,
+            });
+            raw_blobs_a.insert(digest.clone(), payload);
+            zstd_blobs_a.insert(digest, zstd);
+        }
+        let smallest_digest = outputs_a[0].digest.clone();
+        let largest_digest = outputs_a[69].digest.clone();
+
+        let http_listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_base_a = format!("http://{}", http_listener_a.local_addr().unwrap());
+        let http_active_a = Arc::new(AtomicUsize::new(0));
+        let http_peak_a = Arc::new(AtomicUsize::new(0));
+        let seen_before_release = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let (release_tx, release_rx) = watch::channel(false);
+        let release_tx = Arc::new(release_tx);
+        let zstd_blobs_a = Arc::new(zstd_blobs_a);
+        let http_active_srv = Arc::clone(&http_active_a);
+        let http_peak_srv = Arc::clone(&http_peak_a);
+        let seen_srv = Arc::clone(&seen_before_release);
+        let http_task_a = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = http_listener_a.accept().await else {
+                    break;
+                };
+                let blobs = Arc::clone(&zstd_blobs_a);
+                let active = Arc::clone(&http_active_srv);
+                let peak = Arc::clone(&http_peak_srv);
+                let seen = Arc::clone(&seen_srv);
+                let rel_tx = Arc::clone(&release_tx);
+                let rel_rx = release_rx.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&tmp[..n]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                                    || req_buf.len() > 16 * 1024
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let req_line = String::from_utf8_lossy(&req_buf);
+                    let raw_target = req_line
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let digest = raw_target
+                        .strip_prefix("/blob/")
+                        .unwrap_or("")
+                        .split('?')
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    let _guard = GrpcActiveGuard(active);
+
+                    let should_wait = {
+                        let mut guard = seen.lock().unwrap();
+                        if !*rel_rx.borrow() {
+                            guard.insert(digest.clone());
+                            if guard.len() >= MAX_CONCURRENT_PRESIGNED_CLIENT_DOWNLOADS {
+                                let _ = rel_tx.send(true);
+                                false
+                            } else {
+                                true
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if should_wait {
+                        let mut rx = rel_rx.clone();
+                        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|v| *v))
+                            .await
+                            .expect("64-way presigned HTTP wave-1 barrier timed out")
+                            .expect("release channel closed");
+                    }
+
+                    if let Some(body) = blobs.get(&digest) {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    } else {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let presigned_urls_a: HashMap<String, String> = raw_blobs_a
+            .keys()
+            .map(|d| (d.clone(), format!("{http_base_a}/blob/{d}")))
+            .collect();
+        let presigned_req_digests_a = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock_cas_a = LptAndSemMockCas {
+            blobs: Arc::new(raw_blobs_a.clone()),
+            presigned_urls: Arc::new(presigned_urls_a),
+            presigned_req_digests: Arc::clone(&presigned_req_digests_a),
+            reject_grpc_download: true,
+            grpc_active: Arc::new(AtomicUsize::new(0)),
+            grpc_peak: Arc::new(AtomicUsize::new(0)),
+            grpc_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let grpc_listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url_a = format!("http://{}", grpc_listener_a.local_addr().unwrap());
+        let incoming_a = TcpIncoming::from(grpc_listener_a).with_nodelay(Some(true));
+        let grpc_task_a = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas_a))
+                .serve_with_incoming(incoming_a)
+                .await;
+        });
+        let channel_a = Endpoint::from_shared(coord_url_a.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_pool_a = CasChannelPool::from_single_channel(
+            1,
+            crate::transport::wrap_unauthenticated_channel(channel_a),
+        );
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let cas_a = CasStore::open(
+            dir_a.path().join("cas-test"),
+            CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let state_a = make_test_daemon_state(dir_a.path(), Arc::clone(&cas_a));
+        let staging_a = dir_a.path().join("staging-out");
+        let tracker_a = SharedStagedTracker::new();
+        let _guard_a = StagedFilesGuard {
+            tracker: tracker_a.clone(),
+        };
+        let action_result_a = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: outputs_a,
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let skip_empty = HashSet::new();
+        let out_a = download_action_outputs_staged_with_skip(
+            &cas_pool_a,
+            &action_result_a,
+            HashMap::new(),
+            false,
+            false,
+            &staging_a,
+            &tracker_a,
+            None,
+            0,
+            Some((&state_a, &coord_url_a)),
+            &skip_empty,
+        )
+        .await
+        .expect("70-output LPT presigned local_cas download should succeed");
+
+        assert_eq!(out_a.staged_output_files.len(), 70);
+        for (digest, payload) in &raw_blobs_a {
+            assert_eq!(
+                std::fs::read(&out_a.staged_output_files[digest]).unwrap(),
+                *payload
+            );
+        }
+        assert_eq!(
+            http_peak_a.load(Ordering::SeqCst),
+            MAX_CONCURRENT_PRESIGNED_CLIENT_DOWNLOADS
+        );
+        {
+            let seen = seen_before_release.lock().unwrap();
+            assert_eq!(seen.len(), MAX_CONCURRENT_PRESIGNED_CLIENT_DOWNLOADS);
+            assert!(
+                seen.contains(&largest_digest),
+                "largest blob must be in wave 1"
+            );
+            assert!(
+                !seen.contains(&smallest_digest),
+                "smallest blob must not be in wave 1"
+            );
+        }
+        assert_eq!(
+            presigned_req_digests_a.lock().unwrap().first(),
+            Some(&largest_digest)
+        );
+        http_task_a.abort();
+        grpc_task_a.abort();
+
+        // Subcases B & C: 24 blobs (1 HTTP 200 + 23 HTTP 500 fallback) -> grpc_sem caps gRPC
+        // concurrency <= 16 in both local_cas Pass 2 and non-local_cas staged branch.
+        let mut raw_blobs_bc = HashMap::new();
+        let mut outputs_bc = Vec::with_capacity(24);
+        let mut routes_bc = HashMap::new();
+        for i in 0..24usize {
+            let payload: Vec<u8> = (0..(1024 + i * 64))
+                .map(|j| ((i * 19 + j) % 241) as u8)
+                .collect();
+            let digest = blake3::hash(&payload).to_hex().to_string();
+            if i == 0 {
+                let zstd = zstd::encode_all(payload.as_slice(), 0).unwrap();
+                routes_bc.insert(format!("/blob/{digest}"), MockHttpRoute::Ok(zstd));
+            } else {
+                routes_bc.insert(format!("/blob/{digest}"), MockHttpRoute::Status(500));
+            }
+            outputs_bc.push(OutputFile {
+                rel_path: format!("bc_out_{i:02}.dwo"),
+                digest: digest.clone(),
+                size_bytes: payload.len() as u64,
+                is_executable: false,
+            });
+            raw_blobs_bc.insert(digest, payload);
+        }
+        let (http_base_bc, http_task_bc) = spawn_mock_presigned_http_server(routes_bc).await;
+        let presigned_urls_bc: HashMap<String, String> = raw_blobs_bc
+            .keys()
+            .map(|d| (d.clone(), format!("{http_base_bc}/blob/{d}")))
+            .collect();
+        let grpc_active_bc = Arc::new(AtomicUsize::new(0));
+        let grpc_peak_bc = Arc::new(AtomicUsize::new(0));
+        let grpc_calls_bc = Arc::new(AtomicUsize::new(0));
+        let mock_cas_bc = LptAndSemMockCas {
+            blobs: Arc::new(raw_blobs_bc.clone()),
+            presigned_urls: Arc::new(presigned_urls_bc),
+            presigned_req_digests: Arc::new(std::sync::Mutex::new(Vec::new())),
+            reject_grpc_download: false,
+            grpc_active: Arc::clone(&grpc_active_bc),
+            grpc_peak: Arc::clone(&grpc_peak_bc),
+            grpc_calls: Arc::clone(&grpc_calls_bc),
+        };
+        let grpc_listener_bc = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url_bc = format!("http://{}", grpc_listener_bc.local_addr().unwrap());
+        let incoming_bc = TcpIncoming::from(grpc_listener_bc).with_nodelay(Some(true));
+        let grpc_task_bc = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas_bc))
+                .serve_with_incoming(incoming_bc)
+                .await;
+        });
+        let channel_bc = Endpoint::from_shared(coord_url_bc.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_pool_bc = CasChannelPool::from_single_channel(
+            2,
+            crate::transport::wrap_unauthenticated_channel(channel_bc),
+        );
+        let action_result_bc = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: outputs_bc,
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+
+        // Subcase B: local_cas Pass 2
+        let dir_b = tempfile::tempdir().unwrap();
+        let cas_b = CasStore::open(
+            dir_b.path().join("cas-test"),
+            CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let state_b = make_test_daemon_state(dir_b.path(), Arc::clone(&cas_b));
+        let staging_b = dir_b.path().join("staging-out");
+        let tracker_b = SharedStagedTracker::new();
+        let _guard_b = StagedFilesGuard {
+            tracker: tracker_b.clone(),
+        };
+        let out_b = download_action_outputs_staged_with_skip(
+            &cas_pool_bc,
+            &action_result_bc,
+            HashMap::new(),
+            false,
+            false,
+            &staging_b,
+            &tracker_b,
+            None,
+            0,
+            Some((&state_b, &coord_url_bc)),
+            &skip_empty,
+        )
+        .await
+        .expect("24-blob mixed HTTP-500 fallback in local_cas Pass 2 should succeed");
+        assert_eq!(out_b.staged_output_files.len(), 24);
+        for (digest, payload) in &raw_blobs_bc {
+            assert_eq!(
+                std::fs::read(&out_b.staged_output_files[digest]).unwrap(),
+                *payload
+            );
+        }
+        assert_eq!(grpc_calls_bc.load(Ordering::SeqCst), 23);
+        let peak_b = grpc_peak_bc.load(Ordering::SeqCst);
+        assert!(
+            (1..=MAX_CONCURRENT_CAS_TRANSFERS).contains(&peak_b),
+            "expected local_cas Pass 2 gRPC fallback peak in 1..={}, got {peak_b}",
+            MAX_CONCURRENT_CAS_TRANSFERS
+        );
+
+        // Subcase C: non-local_cas staged branch
+        grpc_peak_bc.store(0, Ordering::SeqCst);
+        grpc_calls_bc.store(0, Ordering::SeqCst);
+        let dir_c = tempfile::tempdir().unwrap();
+        let staging_c = dir_c.path().join("staging-out");
+        let tracker_c = SharedStagedTracker::new();
+        let _guard_c = StagedFilesGuard {
+            tracker: tracker_c.clone(),
+        };
+        let out_c = download_action_outputs_staged_with_skip(
+            &cas_pool_bc,
+            &action_result_bc,
+            HashMap::new(),
+            false,
+            false,
+            &staging_c,
+            &tracker_c,
+            None,
+            0,
+            None,
+            &skip_empty,
+        )
+        .await
+        .expect("24-blob mixed HTTP-500 fallback in non-local_cas branch should succeed");
+        assert_eq!(out_c.staged_output_files.len(), 24);
+        for (digest, payload) in &raw_blobs_bc {
+            assert_eq!(
+                std::fs::read(&out_c.staged_output_files[digest]).unwrap(),
+                *payload
+            );
+        }
+        assert_eq!(grpc_calls_bc.load(Ordering::SeqCst), 23);
+        let peak_c = grpc_peak_bc.load(Ordering::SeqCst);
+        assert!(
+            (1..=MAX_CONCURRENT_CAS_TRANSFERS).contains(&peak_c),
+            "expected non-local_cas gRPC fallback peak in 1..={}, got {peak_c}",
+            MAX_CONCURRENT_CAS_TRANSFERS
+        );
+
+        http_task_bc.abort();
+        grpc_task_bc.abort();
+    }
+
+    #[tokio::test]
     async fn hydrate_targets_via_cas_uses_presigned_http_and_falls_back_on_error() {
         use crate::proto::cas_service_server::{CasService, CasServiceServer};
         use crate::proto::{
@@ -47526,6 +48610,7 @@ esac
                     None,
                     None,
                     0,
+                    None,
                 )
                 .await
             }));
@@ -47566,6 +48651,7 @@ esac
             None,
             None,
             0,
+            None,
         )
         .await
         .expect("cross-exec copy should succeed without network");
