@@ -75,7 +75,9 @@ use crate::client::local_dtlto::{
     ActiveLocalDtltoBridge, LocalDtltoSessionConfig, probe_local_dtlto_prereqs,
 };
 use crate::client::trace::TraceSession;
-use crate::config::{ClientConfig, Config, SplitDebuginfoMode, ThinLtoLeaderMode, ThinLtoScope};
+use crate::config::{
+    ClientConfig, Config, SplitDebuginfoMode, ThinLtoCodegenUnits, ThinLtoLeaderMode, ThinLtoScope,
+};
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::identity_service_client::IdentityServiceClient;
 #[cfg(unix)]
@@ -811,25 +813,115 @@ fn is_codegen_units_opt(opt: &str) -> bool {
         == "codegen-units"
 }
 
+/// Minimum total `.rs` source bytes (across `manifest_dir/src` and optional `OUT_DIR`)
+/// required before a scope-stripped third-party `cgu=1` crate is bumped to multi-CGU.
+const STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES: u64 = 768 * 1024; // 768 KiB
+
+/// Maximum CGU count assigned to a scope-stripped third-party crate under
+/// `ThinLtoCodegenUnits::Auto` (limits Split DWARF `.rcgu.dwo` fanout while still
+/// unlocking 16-way parallel codegen for giant registry crates like `aws_sdk_glue`).
+const STRIPPED_SCOPE_AUTO_MAX_CGU: u32 = 16;
+
+/// Minimum total `.rs` source bytes required for a ThinLTO crate under
+/// `ThinLtoCodegenUnits::Auto` to escalate from `DEFAULT_AUTO_THINLTO_CODEGEN_UNITS` (32)
+/// to `GIANT_AUTO_THINLTO_CODEGEN_UNITS` (64).
+const GIANT_THINLTO_CGU_MIN_SOURCE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
+
+/// Target CGU count for giant ThinLTO crates (`>= 2 MiB` `.rs` source) under `Auto`.
+const GIANT_AUTO_THINLTO_CODEGEN_UNITS: u32 = 64;
+
+/// Hard cap on directory entries visited by `crate_rs_source_bytes_reaches` so a pathologically
+/// deep `OUT_DIR` (e.g., C build trees) never slows down client argument classification.
+const MAX_CGU_SIZE_SCAN_ENTRIES: usize = 4_096;
+
+/// Returns `true` iff total `.rs` file bytes under `manifest_dir/src` (plus `out_dir`, if given
+/// and non-overlapping with `manifest_dir/src`) reach `threshold`. Uses non-symlink-following
+/// bounded DFS (visiting `manifest_dir/src` before `out_dir`) and exits immediately once
+/// `total >= threshold` or `MAX_CGU_SIZE_SCAN_ENTRIES` entries have been visited.
+fn crate_rs_source_bytes_reaches(
+    manifest_dir: &Path,
+    out_dir: Option<&Path>,
+    threshold: u64,
+) -> bool {
+    if threshold == 0 {
+        return true;
+    }
+    let mut total: u64 = 0;
+    let mut visited: usize = 0;
+    let src_dir = manifest_dir.join("src");
+    let has_src = fs::symlink_metadata(&src_dir).is_ok_and(|m| m.is_dir());
+    let has_out = out_dir.is_some_and(|od| {
+        fs::symlink_metadata(od).is_ok_and(|m| m.is_dir())
+            && (!has_src || (!od.starts_with(&src_dir) && !src_dir.starts_with(od)))
+    });
+    // Push `out_dir` before `src_dir` so LIFO `stack.pop()` scans `manifest_dir/src` first
+    // and never lets a huge `OUT_DIR` starve `src/` against `MAX_CGU_SIZE_SCAN_ENTRIES`.
+    let mut stack: Vec<PathBuf> = Vec::with_capacity(2);
+    if has_out
+        && let Some(od) = out_dir
+    {
+        stack.push(od.to_path_buf());
+    }
+    if has_src {
+        stack.push(src_dir);
+    }
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_CGU_SIZE_SCAN_ENTRIES {
+                return false;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file()
+                && Path::new(&entry.file_name())
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    == Some("rs")
+                && let Ok(meta) = entry.metadata()
+            {
+                total = total.saturating_add(meta.len());
+                if total >= threshold {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Rewrites `-C codegen-units=<N>` on Cargo-invoked optimized `lib`/`rlib` crates that either
 /// still emit ThinLTO bitcode or had ThinLTO stripped by `rewrite_thinlto_scope_args` (when
-/// `scope_stripped_thinlto` is `true`, effective `opt-level` is optimized and not `3`, and
-/// explicit `-C codegen-units=1` is present):
-/// - `ThinLtoCodegenUnits::Auto`: rewrites only when an explicit `-C codegen-units=<C>` with
-///   `C < 32` is present.
+/// `scope_stripped_thinlto` is `true`, effective `opt-level` is optimized and not `3`, explicit
+/// `-C codegen-units=1` is present, and `.rs` source bytes across `manifest_dir/src` and optional
+/// `out_dir` reach `STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES` = 768 KiB):
+/// - `ThinLtoCodegenUnits::Auto`: lifts explicit `-C codegen-units=<C>` with `C < 32` to `32`
+///   (or `C < 64` to `64` for giant ThinLTO crates reaching `GIANT_THINLTO_CGU_MIN_SOURCE_BYTES`
+///   = 2 MiB `.rs` source); for eligible `scope_stripped_thinlto` crates without bitcode/LTO,
+///   lifts explicit `cgu=1` (non-`opt-level=3`) to `16` (`STRIPPED_SCOPE_AUTO_MAX_CGU`).
 /// - `ThinLtoCodegenUnits::Off`: never rewrites.
-/// - `ThinLtoCodegenUnits::Fixed(N)`: rewrites when the existing CGU count is absent or `< N`
-///   (for `scope_stripped_thinlto` crates without bitcode/LTO, only when explicit
-///   `-C codegen-units=1` is present and `N > 1`).
+/// - `ThinLtoCodegenUnits::Fixed(N)`: lifts absent or `< N` to `N` (for `scope_stripped_thinlto`
+///   crates without bitcode/LTO, only when explicit `-C codegen-units=1` is present,
+///   non-`opt-level=3`, `N > 1`, and `.rs` source reaches 768 KiB).
 pub(crate) fn rewrite_thinlto_codegen_units_args(
     args: &[String],
     config: &ClientConfig,
     manifest_dir: Option<&Path>,
+    out_dir: Option<&Path>,
     scope_stripped_thinlto: bool,
 ) -> Option<Vec<String>> {
     let target_cgu = config.thinlto_codegen_units.target_cgu()?;
     let rewrite_when_absent = config.thinlto_codegen_units.rewrite_when_absent();
-    manifest_dir?;
+    let manifest_dir = manifest_dir?;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum OptLevelKind {
@@ -1033,19 +1125,53 @@ pub(crate) fn rewrite_thinlto_codegen_units_args(
     if !emit_kinds.is_empty() && emit_kinds.iter().all(|k| matches!(*k, "metadata" | "dep-info")) {
         return None;
     }
-    let is_optimized_opt_level = opt_level != OptLevelKind::Unoptimized;
-    let eligible_for_stripped_cgu1 =
-        scope_stripped_thinlto && opt_level == OptLevelKind::OptimizedNon3 && existing_cgu == Some(1);
-    if !embed_bitcode && !has_linker_plugin_lto && !eligible_for_stripped_cgu1 {
+    if existing_cgu.is_none() && !rewrite_when_absent {
         return None;
     }
+    let is_optimized_opt_level = opt_level != OptLevelKind::Unoptimized;
     if !(has_linker_plugin_lto || has_lto_thin || is_optimized_opt_level) {
         return None;
     }
-    match existing_cgu {
-        Some(c) if c >= target_cgu => return None,
-        None if !rewrite_when_absent => return None,
-        _ => {}
+    let is_thinlto_eligible = embed_bitcode || has_linker_plugin_lto;
+    let is_auto = matches!(config.thinlto_codegen_units, ThinLtoCodegenUnits::Auto);
+    let effective_target_cgu = if is_thinlto_eligible {
+        if is_auto
+            && existing_cgu.is_some_and(|c| c < GIANT_AUTO_THINLTO_CODEGEN_UNITS)
+            && crate_rs_source_bytes_reaches(
+                manifest_dir,
+                out_dir,
+                GIANT_THINLTO_CGU_MIN_SOURCE_BYTES,
+            )
+        {
+            target_cgu.max(GIANT_AUTO_THINLTO_CODEGEN_UNITS)
+        } else {
+            target_cgu
+        }
+    } else {
+        let stripped_target = if is_auto {
+            target_cgu.min(STRIPPED_SCOPE_AUTO_MAX_CGU)
+        } else {
+            target_cgu
+        };
+        let stripped_cgu1_candidate = scope_stripped_thinlto
+            && opt_level == OptLevelKind::OptimizedNon3
+            && existing_cgu == Some(1)
+            && stripped_target > 1;
+        if !stripped_cgu1_candidate
+            || !crate_rs_source_bytes_reaches(
+                manifest_dir,
+                out_dir,
+                STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES,
+            )
+        {
+            return None;
+        }
+        stripped_target
+    };
+    if let Some(c) = existing_cgu
+        && c >= effective_target_cgu
+    {
+        return None;
     }
 
     let scan_end = double_dash_idx.unwrap_or(args.len());
@@ -1093,7 +1219,7 @@ pub(crate) fn rewrite_thinlto_codegen_units_args(
     }
 
     rewritten.push("-C".to_string());
-    rewritten.push(format!("codegen-units={target_cgu}"));
+    rewritten.push(format!("codegen-units={effective_target_cgu}"));
     if let Some(dd_idx) = double_dash_idx {
         rewritten.extend_from_slice(&args[dd_idx..]);
     }
@@ -2910,6 +3036,7 @@ async fn run_wrap_traced(
         &scoped_args,
         &config.client,
         manifest_dir,
+        out_dir_env,
         scope_stripped_thinlto,
     ) {
         Some(rewritten) => Cow::Owned(rewritten),
@@ -11445,8 +11572,6 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
-
-    use crate::config::ThinLtoCodegenUnits;
 
     use crate::client::classify::{SearchDir, classify_rustc_args};
     use crate::client::daemon::{CachedBaseSysrootMeta, RemoteDaemonOutcome};
@@ -23306,7 +23431,7 @@ exit 0
             "src/lib.rs",
         ]);
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&args_16, &cfg, Some(&ws_manifest), false),
+            rewrite_thinlto_codegen_units_args(&args_16, &cfg, Some(&ws_manifest), None, false),
             Some(vec_args(&[
                 "--crate-name",
                 "databend_common_functions",
@@ -23333,7 +23458,13 @@ exit 0
             "src/lib.rs",
         ]);
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&args_variants, &cfg, Some(&ws_manifest), false),
+            rewrite_thinlto_codegen_units_args(
+                &args_variants,
+                &cfg,
+                Some(&ws_manifest),
+                None,
+                false
+            ),
             Some(vec_args(&[
                 "--crate-name",
                 "my_rlib",
@@ -23356,7 +23487,13 @@ exit 0
             "src/lib.rs",
         ]);
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&args_omitted, &cfg, Some(&ws_manifest), false),
+            rewrite_thinlto_codegen_units_args(
+                &args_omitted,
+                &cfg,
+                Some(&ws_manifest),
+                None,
+                false
+            ),
             Some(vec_args(&[
                 "--crate-name",
                 "my_rlib",
@@ -23393,6 +23530,7 @@ exit 0
                 &embed_no_with_lplto,
                 &cfg,
                 Some(&ws_manifest),
+                None,
                 false
             ),
             Some(vec_args(&[
@@ -23428,6 +23566,7 @@ exit 0
                 &embed_no_plain_opt,
                 &cfg,
                 Some(&ws_manifest),
+                None,
                 false
             ),
             None
@@ -23455,7 +23594,7 @@ exit 0
             rewrite_thinlto_scope_args(&third_party_rlib, &wsl_cfg, Some(&reg_manifest), &env)
                 .unwrap();
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&scoped, &wsl_cfg, Some(&reg_manifest), true),
+            rewrite_thinlto_codegen_units_args(&scoped, &wsl_cfg, Some(&reg_manifest), None, true),
             None
         );
 
@@ -23473,7 +23612,13 @@ exit 0
                 "src/lib.rs",
             ]);
             assert_eq!(
-                rewrite_thinlto_codegen_units_args(&args_higher, &cfg, Some(&ws_manifest), false),
+                rewrite_thinlto_codegen_units_args(
+                    &args_higher,
+                    &cfg,
+                    Some(&ws_manifest),
+                    None,
+                    false
+                ),
                 None,
                 "expected None when existing codegen-units={higher}"
             );
@@ -23612,21 +23757,22 @@ exit 0
             ]),
         ] {
             assert_eq!(
-                rewrite_thinlto_codegen_units_args(&skipped, &cfg, Some(&ws_manifest), false),
+                rewrite_thinlto_codegen_units_args(&skipped, &cfg, Some(&ws_manifest), None, false),
                 None,
                 "expected None for {skipped:?}"
             );
         }
 
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&args_16, &cfg, None, false),
+            rewrite_thinlto_codegen_units_args(&args_16, &cfg, None, None, false),
             None
         );
     }
 
     #[test]
     fn rewrite_thinlto_codegen_units_auto_and_off() {
-        let ws_manifest = PathBuf::from("/workspace/crates/my_crate");
+        let tmp = TempDir::new().unwrap();
+        let ws_manifest = tmp.path().join("workspace/crates/my_crate");
         let auto_cfg = ClientConfig::default();
         assert_eq!(auto_cfg.thinlto_codegen_units, ThinLtoCodegenUnits::Auto);
 
@@ -23642,7 +23788,13 @@ exit 0
             "src/lib.rs",
         ]);
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&args_cgu_1, &auto_cfg, Some(&ws_manifest), false),
+            rewrite_thinlto_codegen_units_args(
+                &args_cgu_1,
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                false
+            ),
             Some(vec_args(&[
                 "--crate-name",
                 "databend_common_functions",
@@ -23668,7 +23820,13 @@ exit 0
             "src/lib.rs",
         ]);
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&args_cgu_4, &auto_cfg, Some(&ws_manifest), false),
+            rewrite_thinlto_codegen_units_args(
+                &args_cgu_4,
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                false
+            ),
             Some(vec_args(&[
                 "--crate-name",
                 "my_rlib",
@@ -23694,7 +23852,13 @@ exit 0
             "src/lib.rs",
         ]);
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&args_cgu_16, &auto_cfg, Some(&ws_manifest), false),
+            rewrite_thinlto_codegen_units_args(
+                &args_cgu_16,
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                false
+            ),
             Some(vec_args(&[
                 "--crate-name",
                 "my_rlib",
@@ -23746,6 +23910,7 @@ exit 0
                     &unchanged,
                     &auto_cfg,
                     Some(&ws_manifest),
+                    None,
                     false
                 ),
                 None,
@@ -23759,7 +23924,7 @@ exit 0
         };
         for args in [&args_cgu_1, &args_cgu_4] {
             assert_eq!(
-                rewrite_thinlto_codegen_units_args(args, &off_cfg, Some(&ws_manifest), false),
+                rewrite_thinlto_codegen_units_args(args, &off_cfg, Some(&ws_manifest), None, false),
                 None
             );
         }
@@ -23773,7 +23938,13 @@ exit 0
             "src/lib.rs",
         ]);
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&args_absent, &off_cfg, Some(&ws_manifest), false),
+            rewrite_thinlto_codegen_units_args(
+                &args_absent,
+                &off_cfg,
+                Some(&ws_manifest),
+                None,
+                false
+            ),
             None
         );
     }
@@ -23783,6 +23954,12 @@ exit 0
         let tmp = TempDir::new().unwrap();
         let cargo_home = tmp.path().join("cargo-home");
         let reg_manifest = cargo_home.join("registry/src/index.crates.io-123/aws-sdk-glue-1.0.0");
+        fs::create_dir_all(reg_manifest.join("src")).unwrap();
+        fs::write(
+            reg_manifest.join("src/big.rs"),
+            vec![b'a'; STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES as usize],
+        )
+        .unwrap();
         let mut env = HashMap::new();
         env.insert(
             "CARGO_HOME".to_string(),
@@ -23796,7 +23973,7 @@ exit 0
         };
 
         // 1. aws_sdk_glue shape: opt-level=s, codegen-units=1, implicit embed-bitcode=yes,
-        //    lto=thin + linker-plugin-lto stripped by rewrite_thinlto_scope_args -> bumped to 32.
+        //    lto=thin + linker-plugin-lto stripped by rewrite_thinlto_scope_args -> bumped to 16.
         let aws_glue_args = vec_args(&[
             "--crate-name",
             "aws_sdk_glue",
@@ -23821,7 +23998,13 @@ exit 0
         )
         .expect("WorkspaceLibs should strip ThinLTO from third-party lib");
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&scoped, &auto_wsl_cfg, Some(&reg_manifest), true),
+            rewrite_thinlto_codegen_units_args(
+                &scoped,
+                &auto_wsl_cfg,
+                Some(&reg_manifest),
+                None,
+                true
+            ),
             Some(vec_args(&[
                 "--crate-name",
                 "aws_sdk_glue",
@@ -23832,14 +24015,14 @@ exit 0
                 "-C",
                 "embed-bitcode=no",
                 "-C",
-                "codegen-units=32",
+                "codegen-units=16",
                 "--",
                 "src/lib.rs",
             ]))
         );
 
         // 2. Other non-3 optimized levels (opt-level=2, z, 1, and -O) with codegen-units=1
-        //    and scope_stripped_thinlto = true -> bumped to 32.
+        //    and scope_stripped_thinlto = true -> bumped to 16.
         for opt_flags in [
             vec!["-C", "opt-level=2"],
             vec!["-C", "opt-level=z"],
@@ -23867,12 +24050,13 @@ exit 0
                 "embed-bitcode=no",
             ];
             expected_raw.extend(opt_flags.iter().copied());
-            expected_raw.extend(["src/lib.rs", "-C", "codegen-units=32"]);
+            expected_raw.extend(["src/lib.rs", "-C", "codegen-units=16"]);
             assert_eq!(
                 rewrite_thinlto_codegen_units_args(
                     &args,
                     &auto_wsl_cfg,
                     Some(&reg_manifest),
+                    None,
                     true
                 ),
                 Some(vec_args(&expected_raw)),
@@ -23900,7 +24084,13 @@ exit 0
             "src/lib.rs",
         ]);
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&s_cgu1, &fixed64_cfg, Some(&reg_manifest), true),
+            rewrite_thinlto_codegen_units_args(
+                &s_cgu1,
+                &fixed64_cfg,
+                Some(&reg_manifest),
+                None,
+                true
+            ),
             Some(vec_args(&[
                 "--crate-name",
                 "some_dep",
@@ -23937,6 +24127,7 @@ exit 0
                 &opt3_then_s,
                 &auto_wsl_cfg,
                 Some(&reg_manifest),
+                None,
                 true
             ),
             Some(vec_args(&[
@@ -23952,7 +24143,7 @@ exit 0
                 "embed-bitcode=no",
                 "src/lib.rs",
                 "-C",
-                "codegen-units=32",
+                "codegen-units=16",
             ]))
         );
 
@@ -23975,6 +24166,7 @@ exit 0
                 &opt3_then_o,
                 &auto_wsl_cfg,
                 Some(&reg_manifest),
+                None,
                 true
             ),
             Some(vec_args(&[
@@ -23989,7 +24181,7 @@ exit 0
                 "embed-bitcode=no",
                 "src/lib.rs",
                 "-C",
-                "codegen-units=32",
+                "codegen-units=16",
             ]))
         );
 
@@ -24057,6 +24249,7 @@ exit 0
                     &skipped_last_flag,
                     &auto_wsl_cfg,
                     Some(&reg_manifest),
+                    None,
                     true
                 ),
                 None,
@@ -24067,7 +24260,13 @@ exit 0
         // 5. Exclusions: all MUST return None.
         // 5a. Normal non-LTO build (scope_stripped_thinlto = false).
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&s_cgu1, &auto_wsl_cfg, Some(&reg_manifest), false),
+            rewrite_thinlto_codegen_units_args(
+                &s_cgu1,
+                &auto_wsl_cfg,
+                Some(&reg_manifest),
+                None,
+                false
+            ),
             None
         );
 
@@ -24142,6 +24341,7 @@ exit 0
                     &excluded_args,
                     &auto_wsl_cfg,
                     Some(&reg_manifest),
+                    None,
                     true
                 ),
                 None,
@@ -24162,7 +24362,13 @@ exit 0
             "src/lib.rs",
         ]);
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&s_no_cgu, &fixed64_cfg, Some(&reg_manifest), true),
+            rewrite_thinlto_codegen_units_args(
+                &s_no_cgu,
+                &fixed64_cfg,
+                Some(&reg_manifest),
+                None,
+                true
+            ),
             None
         );
 
@@ -24173,7 +24379,7 @@ exit 0
             ..ClientConfig::default()
         };
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&s_cgu1, &off_cfg, Some(&reg_manifest), true),
+            rewrite_thinlto_codegen_units_args(&s_cgu1, &off_cfg, Some(&reg_manifest), None, true),
             None
         );
 
@@ -24183,9 +24389,442 @@ exit 0
             ..ClientConfig::default()
         };
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&s_cgu1, &fixed1_cfg, Some(&reg_manifest), true),
+            rewrite_thinlto_codegen_units_args(
+                &s_cgu1,
+                &fixed1_cfg,
+                Some(&reg_manifest),
+                None,
+                true
+            ),
             None
         );
+    }
+
+    #[test]
+    fn rewrite_thinlto_codegen_units_skips_small_scope_stripped_and_detects_out_dir_rs() {
+        let tmp = TempDir::new().unwrap();
+        let reg_manifest = tmp.path().join("cargo-home/registry/src/small-crate-1.0.0");
+        let out_dir = tmp.path().join("target/release/build/small-crate/out");
+
+        let auto_wsl_cfg = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Auto,
+            ..ClientConfig::default()
+        };
+        let fixed64_cfg = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(64),
+            ..ClientConfig::default()
+        };
+        let s_cgu1 = vec_args(&[
+            "--crate-name",
+            "small_dep",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "embed-bitcode=no",
+            "-C",
+            "opt-level=s",
+            "-C",
+            "codegen-units=1",
+            "src/lib.rs",
+        ]);
+
+        // Missing reg_manifest -> None.
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &s_cgu1,
+                &auto_wsl_cfg,
+                Some(&reg_manifest),
+                None,
+                true
+            ),
+            None
+        );
+
+        // Small reg_manifest/src/lib.rs (threshold - 1) -> None under both Auto and Fixed(64).
+        fs::create_dir_all(reg_manifest.join("src")).unwrap();
+        let lib_rs = reg_manifest.join("src/lib.rs");
+        fs::write(
+            &lib_rs,
+            vec![b'a'; STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES as usize - 1],
+        )
+        .unwrap();
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &s_cgu1,
+                &auto_wsl_cfg,
+                Some(&reg_manifest),
+                None,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &s_cgu1,
+                &fixed64_cfg,
+                Some(&reg_manifest),
+                None,
+                true
+            ),
+            None
+        );
+
+        // Exact threshold -> codegen-units=16 under Auto, codegen-units=64 under Fixed(64).
+        fs::write(
+            &lib_rs,
+            vec![b'a'; STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES as usize],
+        )
+        .unwrap();
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &s_cgu1,
+                &auto_wsl_cfg,
+                Some(&reg_manifest),
+                None,
+                true
+            ),
+            Some(vec_args(&[
+                "--crate-name",
+                "small_dep",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "opt-level=s",
+                "src/lib.rs",
+                "-C",
+                "codegen-units=16",
+            ]))
+        );
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &s_cgu1,
+                &fixed64_cfg,
+                Some(&reg_manifest),
+                None,
+                true
+            ),
+            Some(vec_args(&[
+                "--crate-name",
+                "small_dep",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "opt-level=s",
+                "src/lib.rs",
+                "-C",
+                "codegen-units=64",
+            ]))
+        );
+
+        // Small src/lib.rs (4 KiB) + generated .rs in out_dir reaching 768 KiB combined -> 16 under Auto.
+        let small_bytes = 4 * 1024;
+        fs::write(&lib_rs, vec![b'a'; small_bytes]).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(
+            out_dir.join("generated.rs"),
+            vec![b'b'; STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES as usize - small_bytes],
+        )
+        .unwrap();
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &s_cgu1,
+                &auto_wsl_cfg,
+                Some(&reg_manifest),
+                Some(&out_dir),
+                true
+            ),
+            Some(vec_args(&[
+                "--crate-name",
+                "small_dep",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "opt-level=s",
+                "src/lib.rs",
+                "-C",
+                "codegen-units=16",
+            ]))
+        );
+    }
+
+    #[test]
+    fn rewrite_thinlto_codegen_units_auto_escalates_giant_thinlto_crate_to_64() {
+        let tmp = TempDir::new().unwrap();
+        let ws_manifest = tmp.path().join("workspace/crates/giant_crate");
+        let out_dir = tmp.path().join("target/release/build/giant_crate/out");
+        fs::create_dir_all(ws_manifest.join("src")).unwrap();
+        let lib_rs = ws_manifest.join("src/lib.rs");
+
+        let auto_cfg = ClientConfig::default();
+        let fixed32_cfg = ClientConfig {
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(32),
+            ..ClientConfig::default()
+        };
+        let off_cfg = ClientConfig {
+            thinlto_codegen_units: ThinLtoCodegenUnits::Off,
+            ..ClientConfig::default()
+        };
+
+        let make_args = |cgu: Option<&str>| {
+            let mut raw = vec![
+                "--crate-name",
+                "giant_crate",
+                "--crate-type",
+                "lib",
+                "-C",
+                "embed-bitcode=yes",
+                "-C",
+                "opt-level=s",
+            ];
+            if let Some(c) = cgu {
+                raw.push("-C");
+                raw.push(c);
+            }
+            raw.push("src/lib.rs");
+            vec_args(&raw)
+        };
+        let expected_cgu = |cgu: &str| {
+            vec_args(&[
+                "--crate-name",
+                "giant_crate",
+                "--crate-type",
+                "lib",
+                "-C",
+                "embed-bitcode=yes",
+                "-C",
+                "opt-level=s",
+                "src/lib.rs",
+                "-C",
+                cgu,
+            ])
+        };
+
+        // Below 2 MiB threshold: cgu=1 -> 32, cgu=32 -> None.
+        fs::write(
+            &lib_rs,
+            vec![b'a'; GIANT_THINLTO_CGU_MIN_SOURCE_BYTES as usize - 1],
+        )
+        .unwrap();
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &make_args(Some("codegen-units=1")),
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                false
+            ),
+            Some(expected_cgu("codegen-units=32"))
+        );
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &make_args(Some("codegen-units=32")),
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                false
+            ),
+            None
+        );
+
+        // Exact 2 MiB threshold: cgu=1 -> 64, cgu=32 -> 64, cgu=64 -> None, omitted -> None.
+        fs::write(
+            &lib_rs,
+            vec![b'a'; GIANT_THINLTO_CGU_MIN_SOURCE_BYTES as usize],
+        )
+        .unwrap();
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &make_args(Some("codegen-units=1")),
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                false
+            ),
+            Some(expected_cgu("codegen-units=64"))
+        );
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &make_args(Some("codegen-units=32")),
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                false
+            ),
+            Some(expected_cgu("codegen-units=64"))
+        );
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &make_args(Some("codegen-units=64")),
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &make_args(None),
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                false
+            ),
+            None
+        );
+
+        // Fixed(32) does not escalate to 64; Off returns None.
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &make_args(Some("codegen-units=1")),
+                &fixed32_cfg,
+                Some(&ws_manifest),
+                None,
+                false
+            ),
+            Some(expected_cgu("codegen-units=32"))
+        );
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &make_args(Some("codegen-units=32")),
+                &fixed32_cfg,
+                Some(&ws_manifest),
+                None,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &make_args(Some("codegen-units=1")),
+                &off_cfg,
+                Some(&ws_manifest),
+                None,
+                false
+            ),
+            None
+        );
+
+        // 1 MiB in src + 1 MiB in out_dir combined (>= 2 MiB) -> cgu=32 escalates to 64 under Auto.
+        let one_mib = 1024 * 1024;
+        fs::write(&lib_rs, vec![b'a'; one_mib]).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(out_dir.join("gen.rs"), vec![b'b'; one_mib]).unwrap();
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &make_args(Some("codegen-units=32")),
+                &auto_cfg,
+                Some(&ws_manifest),
+                Some(&out_dir),
+                false
+            ),
+            Some(expected_cgu("codegen-units=64"))
+        );
+    }
+
+    #[test]
+    fn crate_rs_source_bytes_reaches_symlinks_order_overlap_and_cap() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Non-.rs files and symlinked .rs files / symlinked src root are ignored.
+        let real_outside = tmp.path().join("outside");
+        fs::create_dir_all(&real_outside).unwrap();
+        let outside_rs = real_outside.join("huge.rs");
+        fs::write(
+            &outside_rs,
+            vec![b'x'; GIANT_THINLTO_CGU_MIN_SOURCE_BYTES as usize],
+        )
+        .unwrap();
+
+        let crate_a = tmp.path().join("crate_a");
+        fs::create_dir_all(crate_a.join("src")).unwrap();
+        fs::write(
+            crate_a.join("src/blob.bin"),
+            vec![b'y'; GIANT_THINLTO_CGU_MIN_SOURCE_BYTES as usize],
+        )
+        .unwrap();
+        fs::write(
+            crate_a.join("src/native.c"),
+            vec![b'z'; GIANT_THINLTO_CGU_MIN_SOURCE_BYTES as usize],
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_rs, crate_a.join("src/link.rs")).unwrap();
+        assert!(!crate_rs_source_bytes_reaches(
+            &crate_a,
+            None,
+            STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES
+        ));
+
+        let crate_sym_root = tmp.path().join("crate_sym_root");
+        fs::create_dir_all(&crate_sym_root).unwrap();
+        std::os::unix::fs::symlink(&real_outside, crate_sym_root.join("src")).unwrap();
+        assert!(!crate_rs_source_bytes_reaches(
+            &crate_sym_root,
+            None,
+            STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES
+        ));
+
+        // 2. Overlapping out_dir == src_dir or out_dir inside src_dir does not double-count.
+        let crate_overlap = tmp.path().join("crate_overlap");
+        let overlap_src = crate_overlap.join("src");
+        let overlap_sub = overlap_src.join("nested");
+        fs::create_dir_all(&overlap_sub).unwrap();
+        fs::write(overlap_sub.join("part.rs"), vec![b'a'; 400 * 1024]).unwrap();
+        assert!(!crate_rs_source_bytes_reaches(
+            &crate_overlap,
+            Some(&overlap_src),
+            STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES
+        ));
+        assert!(!crate_rs_source_bytes_reaches(
+            &crate_overlap,
+            Some(&overlap_sub),
+            STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES
+        ));
+
+        // 3. src/ is walked before out_dir so an enormous out_dir cannot starve src/.
+        let crate_order = tmp.path().join("crate_order");
+        fs::create_dir_all(crate_order.join("src")).unwrap();
+        fs::write(
+            crate_order.join("src/big.rs"),
+            vec![b'a'; STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES as usize],
+        )
+        .unwrap();
+        let huge_out = tmp.path().join("huge_out");
+        fs::create_dir_all(&huge_out).unwrap();
+        for idx in 0..(MAX_CGU_SIZE_SCAN_ENTRIES + 10) {
+            fs::write(huge_out.join(format!("f_{idx}.txt")), b"1").unwrap();
+        }
+        assert!(crate_rs_source_bytes_reaches(
+            &crate_order,
+            Some(&huge_out),
+            STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES
+        ));
+
+        // 4. Deterministic cap test: MAX_CGU_SIZE_SCAN_ENTRIES dummy .txt files directly in src/
+        //    exhausts the entry cap before src/sub/big.rs (2 MiB) can be popped.
+        let crate_cap = tmp.path().join("crate_cap");
+        fs::create_dir_all(crate_cap.join("src/sub")).unwrap();
+        fs::write(
+            crate_cap.join("src/sub/big.rs"),
+            vec![b'a'; GIANT_THINLTO_CGU_MIN_SOURCE_BYTES as usize],
+        )
+        .unwrap();
+        for idx in 0..MAX_CGU_SIZE_SCAN_ENTRIES {
+            fs::write(crate_cap.join(format!("src/d_{idx}.txt")), b"1").unwrap();
+        }
+        assert!(!crate_rs_source_bytes_reaches(
+            &crate_cap,
+            None,
+            STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES
+        ));
     }
 
     #[test]
