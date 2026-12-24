@@ -3395,25 +3395,36 @@ fn run_lld_driver_inner(
                             };
                             match native_args_res {
                                 Ok(mut native_args) => {
+                                    let mut mold_err_snippet = String::new();
                                     if let Some(mold_bin) = dtlto_cfg.mold_bin
                                         && let Some(mold_args) = prepare_mold_args_for_native_link(
                                             &native_args,
                                             native_threads,
                                         )
                                     {
-                                        let mold_code = spawn_lld_with_optional_rsp(
-                                            mold_bin,
-                                            &[],
-                                            &mold_args,
-                                            &tmp_dir,
-                                            meta.flavor,
-                                            None,
-                                        );
+                                        let (mold_code, mold_stderr) =
+                                            spawn_lld_with_optional_rsp_with_opts(
+                                                mold_bin,
+                                                &[],
+                                                &mold_args,
+                                                &tmp_dir,
+                                                meta.flavor,
+                                                None,
+                                                None,
+                                                true,
+                                            );
                                         if mold_code == 0 {
                                             return 0;
                                         }
+                                        let s = String::from_utf8_lossy(&mold_stderr);
+                                        mold_err_snippet = s
+                                            .lines()
+                                            .filter(|l| !l.trim().is_empty())
+                                            .take(3)
+                                            .collect::<Vec<_>>()
+                                            .join(" | ");
                                         eprintln!(
-                                            "{LLD_DRIVER_BIN_NAME} (dtlto-mold): mold exited {mold_code}; falling back to rust-lld"
+                                            "{LLD_DRIVER_BIN_NAME} (dtlto-mold): mold exited {mold_code} ({mold_err_snippet}); falling back to rust-lld"
                                         );
                                     }
                                     if let Some(threads) = native_threads {
@@ -3423,10 +3434,43 @@ fn run_lld_driver_inner(
                                             meta.flavor,
                                         );
                                     }
-                                    return spawn_lld_with_optional_rsp(
+                                    let (lld_code, lld_stderr) =
+                                        spawn_lld_with_optional_rsp_with_opts(
+                                            lld_bin,
+                                            &prefix_args,
+                                            &native_args,
+                                            &tmp_dir,
+                                            meta.flavor,
+                                            None,
+                                            None,
+                                            true,
+                                        );
+                                    if lld_code == 0 {
+                                        return 0;
+                                    }
+                                    let lld_s = String::from_utf8_lossy(&lld_stderr);
+                                    let lld_snippet = lld_s
+                                        .lines()
+                                        .filter(|l| !l.trim().is_empty())
+                                        .take(3)
+                                        .collect::<Vec<_>>()
+                                        .join(" | ");
+                                    let detail = if !lld_snippet.is_empty() {
+                                        lld_snippet
+                                    } else {
+                                        mold_err_snippet
+                                    };
+                                    let reason = format!(
+                                        "shardc-thin-link final native link failed (code={lld_code}): {detail}"
+                                    );
+                                    return run_dtlto_whole_link_fallback(
+                                        dtlto_cfg,
+                                        &reason,
+                                        lld_boost_sock,
+                                        initial_max_threads,
+                                        &mut original_lld_args,
                                         lld_bin,
                                         &prefix_args,
-                                        &native_args,
                                         &tmp_dir,
                                         meta.flavor,
                                         fallback_ref,

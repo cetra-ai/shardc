@@ -3190,6 +3190,19 @@ async fn handle_dtlto_ipc_connection(
             };
             send_dtlto_ipc_response(&mut stream, &resp).await;
             let trimmed = reason.trim();
+            if !trimmed.is_empty() {
+                tracing::warn!(
+                    job_id = %job_id,
+                    reason = %trimmed,
+                    "dtlto CleanupForFallback requested by lld_driver"
+                );
+                let mut tel = abort_state
+                    .telemetry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let short: String = trimmed.chars().take(200).collect();
+                tel.thin_link_backend = format!("fail_open:{short}");
+            }
             return DtltoConnOutcome::Done {
                 resumed_slots: None,
                 stage_handled: stage_already_handled,
