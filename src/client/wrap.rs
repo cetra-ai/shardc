@@ -1259,6 +1259,289 @@ pub(crate) fn rewrite_thinlto_codegen_units_args(
     Some(rewritten)
 }
 
+fn is_codegen_on_value(v: &str) -> bool {
+    matches!(v.to_ascii_lowercase().as_str(), "yes" | "on" | "true" | "y")
+}
+
+/// Transparently appends `-C no-prepopulate-passes` (before `"--"` if present) on giant
+/// (`>= GIANT_THINLTO_CGU_MIN_SOURCE_BYTES` = 2 MiB `.rs` source) optimized workspace
+/// `lib`/`rlib` crates compiled with boolean `-C linker-plugin-lto` so `rustc` skips
+/// single-threaded pre-link LLVM passes on huge CGUs and defers full optimization to
+/// parallel ThinLTO/DTLTO backends.
+pub(crate) fn rewrite_thinlto_no_prepopulate_passes_args(
+    args: &[String],
+    config: &ClientConfig,
+    manifest_dir: Option<&Path>,
+    out_dir: Option<&Path>,
+    client_env: &HashMap<String, String>,
+    is_rustc_driver: bool,
+) -> Option<Vec<String>> {
+    if !is_rustc_driver || config.thinlto_codegen_units == ThinLtoCodegenUnits::Off {
+        return None;
+    }
+    if !detect_is_workspace_crate(manifest_dir, client_env) {
+        return None;
+    }
+    let manifest_dir = manifest_dir?;
+    let cb = crate::action_key::parse_effective_codegen_backend(args);
+    if cb.effective == crate::action_key::CodegenBackend::Cranelift
+        || (cb.has_explicit_flag && cb.effective != crate::action_key::CodegenBackend::Llvm)
+    {
+        return None;
+    }
+
+    let mut dashdash_pos = args.len();
+    let mut crate_name: Option<&str> = None;
+    let mut crate_types: Vec<&str> = Vec::new();
+    let mut emit_kinds: Vec<&str> = Vec::new();
+    let mut prefer_dynamic = false;
+    let mut has_linker_plugin_lto = false;
+    let mut has_path_linker_plugin_lto = false;
+    let mut is_optimized = false;
+    let mut has_explicit_no_prepopulate_passes = false;
+    let mut has_incompatible_pass_opt = false;
+
+    fn apply_codegen_opt(
+        opt: &str,
+        prefer_dynamic: &mut bool,
+        has_linker_plugin_lto: &mut bool,
+        has_path_linker_plugin_lto: &mut bool,
+        is_optimized: &mut bool,
+        has_explicit_no_prepopulate_passes: &mut bool,
+        has_incompatible_pass_opt: &mut bool,
+    ) {
+        let (raw_key, rhs) = match opt.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (opt, None),
+        };
+        match raw_key.replace('_', "-").as_str() {
+            "linker-plugin-lto" => match rhs {
+                None => *has_linker_plugin_lto = true,
+                Some(v) if is_codegen_on_value(v) => *has_linker_plugin_lto = true,
+                Some(v) if is_codegen_off_value(v) => *has_linker_plugin_lto = false,
+                Some(_) => {
+                    *has_linker_plugin_lto = false;
+                    *has_path_linker_plugin_lto = true;
+                }
+            },
+            "prefer-dynamic" => {
+                *prefer_dynamic = rhs.is_none_or(|v| !is_codegen_off_value(v));
+            }
+            "opt-level" => {
+                *is_optimized = matches!(rhs, Some("1" | "2" | "3" | "s" | "z"));
+            }
+            "no-prepopulate-passes" => {
+                *has_explicit_no_prepopulate_passes = true;
+            }
+            "passes"
+            | "llvm-args"
+            | "remark"
+            | "remark-dir"
+            | "save-temps"
+            | "instrument-coverage"
+            | "profile-generate"
+            | "profile-use"
+            | "profile-sample-use" => {
+                *has_incompatible_pass_opt = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_z_opt(val: &str, has_incompatible_pass_opt: &mut bool) {
+        let raw_key = val.split_once('=').map_or(val, |(k, _)| k);
+        let key = raw_key.replace('_', "-");
+        if key == "sanitizer"
+            || key.starts_with("sanitizer-")
+            || key == "instrument-xray"
+            || key == "profile"
+        {
+            *has_incompatible_pass_opt = true;
+        }
+    }
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            dashdash_pos = i;
+            break;
+        }
+        if arg.starts_with('@') || arg == "--test" {
+            return None;
+        }
+        if arg == "--crate-name" {
+            let Some(val) = args.get(i + 1) else {
+                return None;
+            };
+            if val == "--" {
+                dashdash_pos = i + 1;
+                break;
+            }
+            crate_name = Some(val.as_str());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--crate-name=") {
+            crate_name = Some(val);
+            i += 1;
+            continue;
+        }
+        if arg == "--crate-type" {
+            let Some(val) = args.get(i + 1) else {
+                return None;
+            };
+            if val == "--" {
+                dashdash_pos = i + 1;
+                break;
+            }
+            crate_types.extend(val.split(','));
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--crate-type=") {
+            crate_types.extend(val.split(','));
+            i += 1;
+            continue;
+        }
+        if arg == "--emit" {
+            let Some(val) = args.get(i + 1) else {
+                return None;
+            };
+            if val == "--" {
+                dashdash_pos = i + 1;
+                break;
+            }
+            for part in val.split(',') {
+                let kind = part.split_once('=').map_or(part, |(k, _)| k);
+                if !kind.is_empty() {
+                    emit_kinds.push(kind);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--emit=") {
+            for part in val.split(',') {
+                let kind = part.split_once('=').map_or(part, |(k, _)| k);
+                if !kind.is_empty() {
+                    emit_kinds.push(kind);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "-O" {
+            is_optimized = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-C" || arg == "--codegen" {
+            let Some(opt) = args.get(i + 1) else {
+                return None;
+            };
+            if opt == "--" {
+                dashdash_pos = i + 1;
+                break;
+            }
+            apply_codegen_opt(
+                opt,
+                &mut prefer_dynamic,
+                &mut has_linker_plugin_lto,
+                &mut has_path_linker_plugin_lto,
+                &mut is_optimized,
+                &mut has_explicit_no_prepopulate_passes,
+                &mut has_incompatible_pass_opt,
+            );
+            i += 2;
+            continue;
+        }
+        if let Some(opt) = arg
+            .strip_prefix("-C")
+            .filter(|s| !s.is_empty())
+            .or_else(|| arg.strip_prefix("--codegen="))
+        {
+            apply_codegen_opt(
+                opt,
+                &mut prefer_dynamic,
+                &mut has_linker_plugin_lto,
+                &mut has_path_linker_plugin_lto,
+                &mut is_optimized,
+                &mut has_explicit_no_prepopulate_passes,
+                &mut has_incompatible_pass_opt,
+            );
+            i += 1;
+            continue;
+        }
+        if arg == "-Z" {
+            let Some(val) = args.get(i + 1) else {
+                return None;
+            };
+            if val == "--" {
+                dashdash_pos = i + 1;
+                break;
+            }
+            apply_z_opt(val, &mut has_incompatible_pass_opt);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-Z").filter(|s| !s.is_empty()) {
+            apply_z_opt(val, &mut has_incompatible_pass_opt);
+            i += 1;
+            continue;
+        }
+        if is_known_two_arg_flag(arg) {
+            let Some(val) = args.get(i + 1) else {
+                return None;
+            };
+            if val == "--" {
+                dashdash_pos = i + 1;
+                break;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    if crate_types.is_empty() || crate_name.is_some_and(|n| n.starts_with("build_script_")) {
+        return None;
+    }
+    if !crate_types.iter().all(|ct| matches!(*ct, "lib" | "rlib")) {
+        return None;
+    }
+    if prefer_dynamic && crate_types.contains(&"lib") {
+        return None;
+    }
+    if !emit_kinds.is_empty()
+        && !(emit_kinds
+            .iter()
+            .all(|k| matches!(*k, "dep-info" | "metadata" | "link"))
+            && emit_kinds.iter().any(|k| *k == "link"))
+    {
+        return None;
+    }
+    if !has_linker_plugin_lto || has_path_linker_plugin_lto {
+        return None;
+    }
+    if !is_optimized {
+        return None;
+    }
+    if has_explicit_no_prepopulate_passes || has_incompatible_pass_opt {
+        return None;
+    }
+    if !crate_rs_source_bytes_reaches(manifest_dir, out_dir, GIANT_THINLTO_CGU_MIN_SOURCE_BYTES) {
+        return None;
+    }
+
+    let mut rewritten = Vec::with_capacity(args.len() + 2);
+    rewritten.extend_from_slice(&args[..dashdash_pos]);
+    rewritten.push("-C".to_string());
+    rewritten.push("no-prepopulate-passes".to_string());
+    rewritten.extend_from_slice(&args[dashdash_pos..]);
+    Some(rewritten)
+}
+
 /// Transparently appends `-C split-debuginfo=unpacked` (inserted before `"--"` if present)
 /// on Linux `rustc` invocations with debuginfo enabled when `client.split_debuginfo` is
 /// `Auto` or `Unpacked`. Returns `None` (leaving `args` unmodified) when:
@@ -3075,17 +3358,29 @@ async fn run_wrap_traced(
         Some(rewritten) => Cow::Owned(rewritten),
         None => scoped_args,
     };
-    let split_debuginfo_args: Cow<'_, [String]> = match rewrite_split_debuginfo_args(
+    let is_rustc_driver = crate::toolchain::driver_basename_matches(rustc_path, "rustc");
+    let npp_args: Cow<'_, [String]> = match rewrite_thinlto_no_prepopulate_passes_args(
         &cgu_args,
         &config.client,
+        manifest_dir,
+        out_dir_env,
+        client_env,
+        is_rustc_driver,
+    ) {
+        Some(rewritten) => Cow::Owned(rewritten),
+        None => cgu_args,
+    };
+    let split_debuginfo_args: Cow<'_, [String]> = match rewrite_split_debuginfo_args(
+        &npp_args,
+        &config.client,
         cwd,
-        crate::toolchain::driver_basename_matches(rustc_path, "rustc"),
+        is_rustc_driver,
         crate::toolchain::native_host_default_target_triple(),
         cfg!(target_os = "linux"),
         original_had_linker_plugin_lto,
     ) {
         Some(rewritten) => Cow::Owned(rewritten),
-        None => cgu_args,
+        None => npp_args,
     };
     let args: &[String] = &split_debuginfo_args;
     let stripped_linker_plugin_lto = original_had_linker_plugin_lto
@@ -25047,6 +25342,701 @@ exit 0
                 None
             );
         }
+    }
+
+    #[test]
+    fn rewrite_thinlto_no_prepopulate_passes_rewrites_giant_workspace_lplto_rlibs_and_skips_ineligible()
+    {
+        let tmp = TempDir::new().unwrap();
+        let cargo_home = tmp.path().join("cargo_home");
+        let ws_manifest = tmp.path().join("workspace/crates/giant_ws");
+        let reg_manifest = cargo_home.join("registry/src/idx/giant_dep-1.0.0");
+        let out_dir = tmp.path().join("target/release/build/giant_ws/out");
+        let emit_dir = tmp.path().join("target/release/deps");
+        fs::create_dir_all(ws_manifest.join("src")).unwrap();
+        fs::create_dir_all(reg_manifest.join("src")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&emit_dir).unwrap();
+
+        let ws_lib_rs = ws_manifest.join("src/lib.rs");
+        let reg_lib_rs = reg_manifest.join("src/lib.rs");
+        fs::write(
+            &ws_lib_rs,
+            vec![b'a'; GIANT_THINLTO_CGU_MIN_SOURCE_BYTES as usize],
+        )
+        .unwrap();
+        fs::write(
+            &reg_lib_rs,
+            vec![b'a'; GIANT_THINLTO_CGU_MIN_SOURCE_BYTES as usize],
+        )
+        .unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            "CARGO_HOME".to_string(),
+            cargo_home.to_string_lossy().into_owned(),
+        );
+
+        let auto_cfg = ClientConfig::default();
+        let fixed32_cfg = ClientConfig {
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(32),
+            ..ClientConfig::default()
+        };
+        let off_cfg = ClientConfig {
+            thinlto_codegen_units: ThinLtoCodegenUnits::Off,
+            ..ClientConfig::default()
+        };
+
+        let base_args = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type",
+            "lib",
+            "-C",
+            "opt-level=s",
+            "-C",
+            "linker-plugin-lto",
+            "src/lib.rs",
+        ]);
+        let expected_base = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type",
+            "lib",
+            "-C",
+            "opt-level=s",
+            "-C",
+            "linker-plugin-lto",
+            "src/lib.rs",
+            "-C",
+            "no-prepopulate-passes",
+        ]);
+
+        // 1. Giant workspace crate under Auto and Fixed(32), with and without "--", plus src + out_dir combined.
+        assert_eq!(
+            rewrite_thinlto_no_prepopulate_passes_args(
+                &base_args,
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                &env,
+                true,
+            ),
+            Some(expected_base.clone())
+        );
+        assert_eq!(
+            rewrite_thinlto_no_prepopulate_passes_args(
+                &base_args,
+                &fixed32_cfg,
+                Some(&ws_manifest),
+                None,
+                &env,
+                true,
+            ),
+            Some(expected_base)
+        );
+        let with_dd = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type=rlib",
+            "-O",
+            "-Clinker_plugin_lto=true",
+            "src/lib.rs",
+            "--",
+            "ignored_extra",
+        ]);
+        let expected_with_dd = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type=rlib",
+            "-O",
+            "-Clinker_plugin_lto=true",
+            "src/lib.rs",
+            "-C",
+            "no-prepopulate-passes",
+            "--",
+            "ignored_extra",
+        ]);
+        assert_eq!(
+            rewrite_thinlto_no_prepopulate_passes_args(
+                &with_dd,
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                &env,
+                true,
+            ),
+            Some(expected_with_dd)
+        );
+
+        // 2. Below 2 MiB -> None; 1 MiB in src/ + 1 MiB in out_dir -> rewrites.
+        fs::write(
+            &ws_lib_rs,
+            vec![b'a'; GIANT_THINLTO_CGU_MIN_SOURCE_BYTES as usize - 1],
+        )
+        .unwrap();
+        assert_eq!(
+            rewrite_thinlto_no_prepopulate_passes_args(
+                &base_args,
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                &env,
+                true,
+            ),
+            None
+        );
+        let one_mib = 1024 * 1024;
+        fs::write(&ws_lib_rs, vec![b'a'; one_mib]).unwrap();
+        fs::write(out_dir.join("generated.rs"), vec![b'b'; one_mib]).unwrap();
+        assert!(
+            rewrite_thinlto_no_prepopulate_passes_args(
+                &base_args,
+                &auto_cfg,
+                Some(&ws_manifest),
+                Some(&out_dir),
+                &env,
+                true,
+            )
+            .is_some()
+        );
+
+        // Restore full 2 MiB in ws_lib_rs for the remaining checks.
+        fs::write(
+            &ws_lib_rs,
+            vec![b'a'; GIANT_THINLTO_CGU_MIN_SOURCE_BYTES as usize],
+        )
+        .unwrap();
+
+        // 3. Giant registry crate (not workspace) -> None.
+        assert_eq!(
+            rewrite_thinlto_no_prepopulate_passes_args(
+                &base_args,
+                &auto_cfg,
+                Some(&reg_manifest),
+                None,
+                &env,
+                true,
+            ),
+            None
+        );
+
+        // 4. ThinLtoCodegenUnits::Off -> None.
+        assert_eq!(
+            rewrite_thinlto_no_prepopulate_passes_args(
+                &base_args,
+                &off_cfg,
+                Some(&ws_manifest),
+                None,
+                &env,
+                true,
+            ),
+            None
+        );
+
+        // 5. Non-rustc driver (e.g. clippy-driver) -> None.
+        assert_eq!(
+            rewrite_thinlto_no_prepopulate_passes_args(
+                &base_args,
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                &env,
+                false,
+            ),
+            None
+        );
+
+        // 6. linker-plugin-lto state & last-flag-wins opt-level/linker-plugin-lto.
+        let no_lplto = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type",
+            "lib",
+            "-C",
+            "opt-level=2",
+            "src/lib.rs",
+        ]);
+        let off_lplto = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type",
+            "lib",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "linker-plugin-lto=off",
+            "src/lib.rs",
+        ]);
+        let sticky_path_lplto = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type",
+            "lib",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "linker-plugin-lto=/tmp/plugin.so",
+            "-C",
+            "linker-plugin-lto=yes",
+            "src/lib.rs",
+        ]);
+        let toggled_on_lplto = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type",
+            "lib",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "linker-plugin-lto=off",
+            "-C",
+            "linker-plugin-lto=yes",
+            "src/lib.rs",
+        ]);
+        let opt_then_zero = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type",
+            "lib",
+            "-O",
+            "-C",
+            "opt-level=0",
+            "-C",
+            "linker-plugin-lto",
+            "src/lib.rs",
+        ]);
+        for skip_args in [&no_lplto, &off_lplto, &sticky_path_lplto, &opt_then_zero] {
+            assert_eq!(
+                rewrite_thinlto_no_prepopulate_passes_args(
+                    skip_args,
+                    &auto_cfg,
+                    Some(&ws_manifest),
+                    None,
+                    &env,
+                    true,
+                ),
+                None,
+                "expected None for {skip_args:?}"
+            );
+        }
+        assert!(
+            rewrite_thinlto_no_prepopulate_passes_args(
+                &toggled_on_lplto,
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                &env,
+                true,
+            )
+            .is_some()
+        );
+
+        // 7. Ineligible crate types, flags, --emit modes, opt-level=0, and non-LLVM backends.
+        let rsp_path = tmp.path().join("args.rsp");
+        fs::write(&rsp_path, "--crate-type\nlib\n").unwrap();
+        let rsp_flag = format!("@{}", rsp_path.display());
+        let ineligible_cases: Vec<Vec<String>> = vec![
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "bin",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/main.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "cdylib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "proc-macro",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "--test",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[&rsp_flag, "-C", "opt-level=2", "-C", "linker-plugin-lto"]),
+            vec_args(&[
+                "--crate-name",
+                "build_script_build",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "build.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "prefer-dynamic",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "--emit=asm",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "--emit=llvm-ir",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "--emit=obj",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "--emit=link,asm",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=0",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-Z",
+                "codegen-backend=cranelift",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-Z",
+                "codegen-backend=gcc",
+                "src/lib.rs",
+            ]),
+        ];
+        for case in &ineligible_cases {
+            assert_eq!(
+                rewrite_thinlto_no_prepopulate_passes_args(
+                    case,
+                    &auto_cfg,
+                    Some(&ws_manifest),
+                    None,
+                    &env,
+                    true,
+                ),
+                None,
+                "expected None for ineligible case {case:?}"
+            );
+        }
+
+        // 8. Explicit no-prepopulate-passes or incompatible pass/instrumentation flags -> None.
+        let explicit_or_incompatible: Vec<Vec<String>> = vec![
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "no-prepopulate-passes",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-Cno_prepopulate_passes=no",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "passes=default<O2>",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "llvm-args=-print-after-all",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "remark=all",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "save-temps",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "instrument-coverage",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "profile-generate=/tmp/prof",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-Z",
+                "sanitizer=address",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-Z",
+                "instrument-xray",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-Z",
+                "profile",
+                "src/lib.rs",
+            ]),
+        ];
+        for case in &explicit_or_incompatible {
+            assert_eq!(
+                rewrite_thinlto_no_prepopulate_passes_args(
+                    case,
+                    &auto_cfg,
+                    Some(&ws_manifest),
+                    None,
+                    &env,
+                    true,
+                ),
+                None,
+                "expected None for explicit/incompatible case {case:?}"
+            );
+        }
+
+        // 9. Rewritten args classify as RemoteEligible and pass coordinator ExecuteRequest validation.
+        let classify_input = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,link",
+            "--out-dir",
+            &emit_dir.to_string_lossy(),
+            "-C",
+            "opt-level=s",
+            "-C",
+            "linker-plugin-lto",
+            "src/lib.rs",
+        ]);
+        let rewritten = rewrite_thinlto_no_prepopulate_passes_args(
+            &classify_input,
+            &auto_cfg,
+            Some(&ws_manifest),
+            None,
+            &env,
+            true,
+        )
+        .expect("giant workspace lplto crate should rewrite");
+        let Classification::RemoteEligible(classified) = crate::client::classify::classify_rustc_args(
+            &rewritten,
+            &ws_manifest,
+            Some(&ws_manifest),
+            None,
+            None,
+            &[],
+        ) else {
+            panic!("expected RemoteEligible for rewritten args: {rewritten:?}");
+        };
+        assert!(
+            classified
+                .normalized_args
+                .windows(2)
+                .any(|w| w == ["-C", "no-prepopulate-passes"])
+        );
+        let req = ExecuteRequest {
+            protocol_version: PROTOCOL_VERSION,
+            rustc_release: "1.88.0".to_string(),
+            rustc_commit_hash: "0123456789abcdef".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "20.1.0".to_string(),
+            normalized_args: classified.normalized_args,
+            normalized_env: vec![crate::proto::EnvVar {
+                key: "CARGO_MANIFEST_DIR".to_string(),
+                value: "/__shardc__/ws".to_string(),
+            }],
+            link_mode: LinkMode::None as i32,
+            ..Default::default()
+        };
+        crate::coordinator::validate::validate_execute_request_args_and_env(&req)
+            .expect("coordinator validation should accept -C no-prepopulate-passes");
     }
 
     #[test]
