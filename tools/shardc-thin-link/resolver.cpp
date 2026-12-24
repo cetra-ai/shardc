@@ -45,6 +45,7 @@ namespace {
 constexpr int kMaxLinkerScriptDepth = 8;
 constexpr size_t kNoIndex = std::numeric_limits<size_t>::max();
 constexpr size_t kPartitionExternal = kNoIndex - 1;
+constexpr uint32_t kNoSymId = std::numeric_limits<uint32_t>::max();
 
 enum class OwnerKind {
   None,
@@ -1504,7 +1505,7 @@ struct LazyProvider {
 };
 
 struct WorklistItem {
-  std::string triggering_sym;
+  uint32_t triggering_sym_id = kNoSymId;
   LazyProvider provider;
   bool force = false;
 };
@@ -1635,8 +1636,10 @@ public:
         num_threads_(num_threads),
         participating_bitcode_(manifest.inputs.size(), false),
         extracted_start_lib_(manifest.inputs.size(), false),
-        bc_sym_states_(manifest.inputs.size()),
-        symtab_(compute_symtab_init_size(scanned)) {
+        bc_sym_states_(manifest.inputs.size()) {
+    const unsigned init_syms = compute_symtab_init_size(scanned);
+    symtab_.reserve(init_syms);
+    sym_states_.reserve(init_syms);
     seen_comdats_.reserve(compute_comdat_init_size(scanned));
     lazy_providers_.reserve(compute_lazy_init_size(manifest, scanned));
   }
@@ -1718,11 +1721,13 @@ public:
     // Seed entry_symbol after all inputs so it only extracts lazy members if
     // not already defined (lld/ELF/Driver.cpp:3273).
     if (!manifest_.entry_symbol.empty()) {
-      SymState &st = symtab_[manifest_.entry_symbol];
+      const HashedStrRef key = hash_str_ref(manifest_.entry_symbol);
+      const uint32_t sym_id = get_or_create_sym_id(key);
+      SymState &st = sym_states_[sym_id];
       st.has_strong_undef = true;
       st.is_undefined_root = true;
       if (st.owner_kind == OwnerKind::None) {
-        enqueue_if_lazy(hash_str_ref(manifest_.entry_symbol));
+        enqueue_if_lazy(key, sym_id);
       }
       int rc = drain_worklist(err);
       if (rc != kExitOk) {
@@ -1748,7 +1753,8 @@ public:
                           : manifest_.target_triple);
       for (const char *sym_name :
            llvm::lto::LTO::getRuntimeLibcallSymbols(tt)) {
-        auto lp_it = lazy_providers_.find(hash_str_ref(sym_name));
+        HashedStrRef key = hash_str_ref(sym_name);
+        auto lp_it = lazy_providers_.find(key);
         if (lp_it == lazy_providers_.end() ||
             lp_it->second.is_archive_member) {
           continue;
@@ -1757,10 +1763,10 @@ public:
             ScannedFileKind::Bitcode) {
           continue;
         }
-        auto st_it = symtab_.find(sym_name);
+        auto st_it = symtab_.find(key);
         if (st_it == symtab_.end() ||
-            st_it->second.owner_kind == OwnerKind::None) {
-          worklist_.push_back({sym_name, lp_it->second, /*force=*/true});
+            sym_states_[st_it->second].owner_kind == OwnerKind::None) {
+          worklist_.push_back({kNoSymId, lp_it->second, /*force=*/true});
           int rc = drain_worklist(err);
           if (rc != kExitOk) {
             return rc;
@@ -1773,10 +1779,20 @@ public:
   }
 
 private:
+  uint32_t get_or_create_sym_id(const HashedStrRef &key) {
+    auto [it, inserted] =
+        symtab_.try_emplace(key, static_cast<uint32_t>(sym_states_.size()));
+    if (inserted) {
+      sym_states_.emplace_back();
+    }
+    return it->second;
+  }
+
   void seed_undefined_roots() {
     for (const std::string &u : manifest_.undefined_symbols) {
       if (!u.empty()) {
-        SymState &st = symtab_[u];
+        const uint32_t sym_id = get_or_create_sym_id(hash_str_ref(u));
+        SymState &st = sym_states_[sym_id];
         st.has_strong_undef = true;
         st.is_undefined_root = true;
       }
@@ -1821,10 +1837,10 @@ private:
     st.has_strong_undef = false;
   }
 
-  void enqueue_if_lazy(const HashedStrRef &key) {
+  void enqueue_if_lazy(const HashedStrRef &key, uint32_t sym_id) {
     auto it = lazy_providers_.find(key);
     if (it != lazy_providers_.end()) {
-      worklist_.push_back({key.str_ref().str(), it->second, /*force=*/false});
+      worklist_.push_back({sym_id, it->second, /*force=*/false});
     }
   }
 
@@ -1843,12 +1859,13 @@ private:
 
   void include_bitcode_module(size_t input_idx, const ScannedFile &f) {
     participating_bitcode_[input_idx] = true;
-    bc_sym_states_[input_idx].assign(f.bc_syms.size(), nullptr);
+    bc_sym_states_[input_idx].assign(f.bc_syms.size(), kNoSymId);
     const std::vector<bool> kept_comdat = compute_kept_comdats(f.comdat_groups);
 
     auto record_bc_sym = [&](size_t sym_idx, const ScannedBitcodeSym &sym,
-                             SymState &st) {
-      bc_sym_states_[input_idx][sym_idx] = &st;
+                             uint32_t sym_id) {
+      bc_sym_states_[input_idx][sym_idx] = sym_id;
+      SymState &st = sym_states_[sym_id];
       if (sym.is_used || sym.is_libcall || sym.ir_name_empty) {
         st.visible_outside_summary = true;
         st.bc_partition = kPartitionExternal;
@@ -1866,8 +1883,10 @@ private:
       if (sym.name.empty() || sym.is_undefined) {
         continue;
       }
-      SymState &st = symtab_[sym.name];
-      record_bc_sym(i, sym, st);
+      const uint32_t sym_id =
+          get_or_create_sym_id(make_hashed_str(sym.name, sym.name_hash));
+      record_bc_sym(i, sym, sym_id);
+      SymState &st = sym_states_[sym_id];
       if (sym.ir_name_empty || sym.is_used) {
         st.referenced_by_native = true;
       }
@@ -1888,8 +1907,10 @@ private:
       if (sym.name.empty() || !sym.is_undefined) {
         continue;
       }
-      SymState &st = symtab_[sym.name];
-      record_bc_sym(i, sym, st);
+      const HashedStrRef key = make_hashed_str(sym.name, sym.name_hash);
+      const uint32_t sym_id = get_or_create_sym_id(key);
+      record_bc_sym(i, sym, sym_id);
+      SymState &st = sym_states_[sym_id];
       if (sym.ir_name_empty) {
         st.referenced_by_native = true;
       }
@@ -1897,7 +1918,7 @@ private:
       if (sym.strength != SymStrength::Weak &&
           st.owner_kind == OwnerKind::None) {
         st.has_strong_undef = true;
-        enqueue_if_lazy(make_hashed_str(sym.name, sym.name_hash));
+        enqueue_if_lazy(key, sym_id);
       }
     }
   }
@@ -1913,7 +1934,9 @@ private:
       if (sym.name.empty() || sym.is_undefined) {
         continue;
       }
-      SymState &st = symtab_[sym.name];
+      const uint32_t sym_id =
+          get_or_create_sym_id(make_hashed_str(sym.name, sym.name_hash));
+      SymState &st = sym_states_[sym_id];
       st.referenced_by_native = true;
       merge_visibility(st, sym.visibility);
       if (sym.comdat_group_idx >= 0 &&
@@ -1931,13 +1954,15 @@ private:
       if (sym.name.empty() || !sym.is_undefined) {
         continue;
       }
-      SymState &st = symtab_[sym.name];
+      const HashedStrRef key = make_hashed_str(sym.name, sym.name_hash);
+      const uint32_t sym_id = get_or_create_sym_id(key);
+      SymState &st = sym_states_[sym_id];
       st.referenced_by_native = true;
       merge_visibility(st, sym.visibility);
       if (sym.strength != SymStrength::Weak &&
           st.owner_kind == OwnerKind::None) {
         st.has_strong_undef = true;
-        enqueue_if_lazy(make_hashed_str(sym.name, sym.name_hash));
+        enqueue_if_lazy(key, sym_id);
       }
     }
   }
@@ -1949,12 +1974,13 @@ private:
         if (sym.is_undefined || sym.name.empty()) {
           continue;
         }
-        lazy_providers_.try_emplace(make_hashed_str(sym.name, sym.name_hash),
-                                    provider);
-        auto it = symtab_.find(sym.name);
-        if (it != symtab_.end() && it->second.has_strong_undef &&
-            it->second.owner_kind == OwnerKind::None) {
-          worklist_.push_back({sym.name, provider, /*force=*/false});
+        const HashedStrRef key = make_hashed_str(sym.name, sym.name_hash);
+        lazy_providers_.try_emplace(key, provider);
+        auto it = symtab_.find(key);
+        if (it != symtab_.end() &&
+            sym_states_[it->second].has_strong_undef &&
+            sym_states_[it->second].owner_kind == OwnerKind::None) {
+          worklist_.push_back({it->second, provider, /*force=*/false});
         }
       }
     } else if (f.kind == ScannedFileKind::ElfObject) {
@@ -1962,12 +1988,13 @@ private:
         if (sym.is_undefined || sym.name.empty()) {
           continue;
         }
-        lazy_providers_.try_emplace(make_hashed_str(sym.name, sym.name_hash),
-                                    provider);
-        auto it = symtab_.find(sym.name);
-        if (it != symtab_.end() && it->second.has_strong_undef &&
-            it->second.owner_kind == OwnerKind::None) {
-          worklist_.push_back({sym.name, provider, /*force=*/false});
+        const HashedStrRef key = make_hashed_str(sym.name, sym.name_hash);
+        lazy_providers_.try_emplace(key, provider);
+        auto it = symtab_.find(key);
+        if (it != symtab_.end() &&
+            sym_states_[it->second].has_strong_undef &&
+            sym_states_[it->second].owner_kind == OwnerKind::None) {
+          worklist_.push_back({it->second, provider, /*force=*/false});
         }
       }
     }
@@ -1989,12 +2016,13 @@ private:
         continue;
       }
       LazyProvider provider{true, input_idx, file_idx, entry.member_idx};
-      lazy_providers_.try_emplace(make_hashed_str(entry.name, entry.name_hash),
-                                  provider);
-      auto it = symtab_.find(entry.name);
-      if (it != symtab_.end() && it->second.has_strong_undef &&
-          it->second.owner_kind == OwnerKind::None) {
-        worklist_.push_back({entry.name, provider, /*force=*/false});
+      const HashedStrRef key = make_hashed_str(entry.name, entry.name_hash);
+      lazy_providers_.try_emplace(key, provider);
+      auto it = symtab_.find(key);
+      if (it != symtab_.end() &&
+          sym_states_[it->second].has_strong_undef &&
+          sym_states_[it->second].owner_kind == OwnerKind::None) {
+        worklist_.push_back({it->second, provider, /*force=*/false});
       }
     }
   }
@@ -2005,11 +2033,13 @@ private:
       if (sym.name.empty()) {
         continue;
       }
-      SymState &st = symtab_[sym.name];
+      const HashedStrRef key = make_hashed_str(sym.name, sym.name_hash);
+      const uint32_t sym_id = get_or_create_sym_id(key);
+      SymState &st = sym_states_[sym_id];
       if (!sym.is_undefined) {
         st.exported_to_dso = true;
         if (st.merged_visibility == llvm::ELF::STV_DEFAULT) {
-          lazy_providers_.erase(make_hashed_str(sym.name, sym.name_hash));
+          lazy_providers_.erase(key);
           if (st.owner_kind == OwnerKind::None) {
             st.owner_kind = OwnerKind::SharedLib;
             st.owner_input_idx = kNoIndex;
@@ -2035,8 +2065,8 @@ private:
       worklist_.pop_back();
 
       if (!item.force) {
-        auto it = symtab_.find(item.triggering_sym);
-        if (it == symtab_.end() || it->second.owner_kind != OwnerKind::None) {
+        if (item.triggering_sym_id == kNoSymId ||
+            sym_states_[item.triggering_sym_id].owner_kind != OwnerKind::None) {
           continue;
         }
       }
@@ -2080,7 +2110,7 @@ private:
     // symtab_ so symbols in matching custom sections are preserved.
     llvm::StringSet<> used_start_stop;
     for (const auto &kv : symtab_) {
-      llvm::StringRef name = kv.getKey();
+      llvm::StringRef name = kv.first.str_ref();
       if (name.starts_with("__start_")) {
         llvm::StringRef sec = name.drop_front(sizeof("__start_") - 1);
         if (!sec.empty()) {
@@ -2142,7 +2172,6 @@ private:
           mod.cached_summary = std::move(f.cached_summary);
 
           PerModGuids &guids = per_mod_guids[pos];
-          const std::vector<SymState *> &sym_states = bc_sym_states_[idx];
 
           for (size_t sym_idx = 0; sym_idx < f.bc_syms.size(); ++sym_idx) {
             const ScannedBitcodeSym &sym = f.bc_syms[sym_idx];
@@ -2155,7 +2184,9 @@ private:
               continue;
             }
 
-            const SymState *st = sym_states[sym_idx];
+            const uint32_t sym_id = bc_sym_states_[idx][sym_idx];
+            const SymState *st =
+                (sym_id != kNoSymId) ? &sym_states_[sym_id] : nullptr;
 
             bool prevailing =
                 (st != nullptr && st->owner_kind == OwnerKind::Bitcode &&
@@ -2284,11 +2315,12 @@ private:
   unsigned num_threads_ = 1;
   std::vector<bool> participating_bitcode_;
   std::vector<bool> extracted_start_lib_;
-  std::vector<std::vector<SymState *>> bc_sym_states_;
+  std::vector<std::vector<uint32_t>> bc_sym_states_;
   llvm::DenseSet<ArchiveCacheKey, ArchiveCacheKeyInfo> extracted_archive_members_;
   std::deque<ScannedArchiveMember> extracted_archive_storage_;
   llvm::DenseSet<HashedStrRef, HashedStrRefInfo> seen_comdats_;
-  llvm::StringMap<SymState> symtab_;
+  llvm::DenseMap<HashedStrRef, uint32_t, HashedStrRefInfo> symtab_;
+  std::vector<SymState> sym_states_;
   llvm::DenseMap<HashedStrRef, LazyProvider, HashedStrRefInfo> lazy_providers_;
   std::vector<WorklistItem> worklist_;
 };
