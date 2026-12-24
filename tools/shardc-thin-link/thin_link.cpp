@@ -2,6 +2,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Analysis/StackSafetyAnalysis.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/GlobalValue.h"
@@ -11,6 +12,7 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/IPO/FunctionAttrs.h"
 #include "llvm/Transforms/IPO/FunctionImport.h"
 
 #include <algorithm>
@@ -119,8 +121,8 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
           if (sym.res.VisibleToRegularObj) {
             S->setCanAutoHide(false);
           }
-          if (!sym.res.FinalDefinitionInLinkageUnit) {
-            S->setDSOLocal(false);
+          if (sym.res.FinalDefinitionInLinkageUnit) {
+            S->setDSOLocal(true);
           }
         }
       }
@@ -130,6 +132,9 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
   llvm::DenseMap<llvm::StringRef, llvm::GVSummaryMapTy>
       ModuleToDefinedGVSummaries;
   CombinedIndex.collectDefinedGVSummariesPerModule(ModuleToDefinedGVSummaries);
+  for (const auto &mod : resolved.bitcode_modules) {
+    ModuleToDefinedGVSummaries.try_emplace(mod.canonical_path);
+  }
 
   auto isPrevailingSummary = [&](llvm::GlobalValue::GUID GUID,
                                  const llvm::GlobalValueSummary *S) {
@@ -159,7 +164,8 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
   auto isExported = [&](llvm::StringRef ModuleIdentifier, llvm::ValueInfo VI) {
     auto It = ExportLists.find(ModuleIdentifier);
     return (It != ExportLists.end() && It->second.count(VI)) ||
-           resolved.preserved_guids.count(VI.getGUID());
+           (resolved.exported_guids.count(VI.getGUID()) &&
+            CombinedIndex.isGUIDLive(VI.getGUID()));
   };
 
   llvm::lto::Config LtoCfg;
@@ -172,12 +178,13 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
                                         /*ImportEnabled=*/true);
   llvm::ComputeCrossModuleImport(CombinedIndex, ModuleToDefinedGVSummaries,
                                  isPrevailingSummary, ImportLists, ExportLists);
+  llvm::thinLTOInternalizeAndPromoteInIndex(CombinedIndex, isExported,
+                                            isPrevailingSummary);
   llvm::thinLTOResolvePrevailingInIndex(LtoCfg, CombinedIndex,
                                         isPrevailingSummary, recordNewLinkage,
                                         resolved.preserved_guids);
-  llvm::thinLTOInternalizeAndPromoteInIndex(CombinedIndex, isExported,
-                                            isPrevailingSummary);
-  CombinedIndex.propagateAttributes(resolved.preserved_guids);
+  llvm::thinLTOPropagateFunctionAttrs(CombinedIndex, isPrevailingSummary);
+  llvm::generateParamAccessSummary(CombinedIndex);
 
   const Clock::time_point t_analyze_end = Clock::now();
 
