@@ -1400,6 +1400,7 @@ struct SymState {
 
   bool has_strong_undef = false;
   bool referenced_by_native = false;
+  bool visible_outside_summary = false;
   bool exported_to_dso = false;
   bool is_undefined_root = false;
 };
@@ -1934,6 +1935,10 @@ private:
           continue;
         }
         SymState &st = symtab_[sym.name];
+        if (sym.is_used || sym.is_libcall || sym.ir_name_empty) {
+          st.visible_outside_summary = true;
+          st.bc_partition = kPartitionExternal;
+        }
         if (st.bc_partition == kNoIndex) {
           st.bc_partition = idx;
         } else if (st.bc_partition != idx) {
@@ -2011,11 +2016,12 @@ private:
              exported_to_dso);
 
         bool referenced_by_native = st ? st->referenced_by_native : false;
+        bool visible_outside_summary = st ? st->visible_outside_summary : false;
         bool in_undefined_roots = st ? st->is_undefined_root : false;
 
         bool visible_to_regular_obj =
-            referenced_by_native || is_exported_dyn || sym.is_used ||
-            sym.is_libcall ||
+            referenced_by_native || visible_outside_summary || is_exported_dyn ||
+            sym.is_used || sym.is_libcall ||
             (!sym.section_name.empty() &&
              used_start_stop.count(sym.section_name)) ||
             (!manifest_.entry_symbol.empty() &&
