@@ -3836,6 +3836,7 @@ async fn handle_dtlto_ipc_connection(
                         manifest: &manifest,
                         threads,
                         timeout,
+                        summary_cache_host_dir: None,
                     },
                 )
             })
