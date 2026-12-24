@@ -7073,6 +7073,7 @@ pub async fn run_daemon_with_shutdown(
     lease_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     lease_tick.tick().await;
     let lease_renew_in_flight = Arc::new(AtomicBool::new(false));
+    let flush_in_flight = Arc::new(AtomicBool::new(false));
 
     loop {
         tokio::select! {
@@ -7141,17 +7142,32 @@ pub async fn run_daemon_with_shutdown(
                 }
             }
             _ = flush_tick.tick() => {
-                let ct = Arc::clone(&state.crate_times);
-                let le = Arc::clone(&state.learned_env);
-                let bb = Arc::clone(&state.binary_base_cache);
-                let osc = Arc::clone(&state.output_stat_cache);
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = ct.flush_if_dirty();
-                    let _ = le.flush_if_dirty();
-                    let _ = bb.flush_if_dirty();
-                    let _ = osc.flush_if_dirty();
-                })
-                .await;
+                if flush_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    struct FlushResetGuard(Arc<AtomicBool>);
+                    impl Drop for FlushResetGuard {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
+                    }
+                    let ct = Arc::clone(&state.crate_times);
+                    let le = Arc::clone(&state.learned_env);
+                    let bb = Arc::clone(&state.binary_base_cache);
+                    let osc = Arc::clone(&state.output_stat_cache);
+                    let flag_guard = FlushResetGuard(Arc::clone(&flush_in_flight));
+                    tokio::spawn(async move {
+                        let _guard = flag_guard;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = ct.flush_if_dirty();
+                            let _ = le.flush_if_dirty();
+                            let _ = bb.flush_if_dirty();
+                            let _ = osc.flush_if_dirty();
+                        })
+                        .await;
+                    });
+                }
             }
             _ = lease_tick.tick() => {
                 let last_elapsed = state
@@ -43225,7 +43241,7 @@ esac
 
                     let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(cur, Ordering::SeqCst);
-                    let _guard = GrpcActiveGuard(active);
+                    let active_guard = GrpcActiveGuard(active);
 
                     let should_wait = {
                         let mut guard = seen.lock().unwrap();
@@ -43248,6 +43264,7 @@ esac
                             .expect("64-way presigned HTTP wave-1 barrier timed out")
                             .expect("release channel closed");
                     }
+                    drop(active_guard);
 
                     if let Some(body) = blobs.get(&digest) {
                         let header = format!(
