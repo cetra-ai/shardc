@@ -12337,7 +12337,18 @@ async fn maybe_store_local_ac_entry(
     }
 
     let tenant_scope = state.transport.tenant_scope();
-    let Ok(Some(scope_meta)) = local_ac.get_scope_meta(coordinator_url, &tenant_scope) else {
+    let lac_meta = Arc::clone(local_ac);
+    let coord_meta = coordinator_url.to_string();
+    let tenant_meta = tenant_scope.clone();
+    let Some(scope_meta) = tokio::task::spawn_blocking(move || {
+        lac_meta
+            .get_scope_meta(&coord_meta, &tenant_meta)
+            .ok()
+            .flatten()
+    })
+    .await
+    .ok()
+    .flatten() else {
         return;
     };
     if scope_meta.cache_epoch != epoch {
@@ -12391,15 +12402,25 @@ async fn maybe_store_local_ac_entry(
         }
     }
 
-    let _ = local_ac.put_if_epoch_matches(
-        coordinator_url,
-        &tenant_scope,
-        workspace_key,
-        epoch,
-        mk,
-        result,
-        &small_blobs,
-    );
+    let lac_put = Arc::clone(local_ac);
+    let coord_put = coordinator_url.to_string();
+    let tenant_put = tenant_scope;
+    let ws_put = workspace_key.to_string();
+    let epoch_put = epoch.to_string();
+    let mk_put = mk.to_string();
+    let result_put = result.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        lac_put.put_if_epoch_matches(
+            &coord_put,
+            &tenant_put,
+            &ws_put,
+            &epoch_put,
+            &mk_put,
+            &result_put,
+            &small_blobs,
+        )
+    })
+    .await;
 }
 
 fn compute_disk_skipped_dwo_outputs(
@@ -13497,13 +13518,34 @@ async fn execute_remote_pipeline_with_delta(
         && !state.is_verify_and_pin_unsupported(coordinator_url, current_channel_gen)
     {
         let tenant_scope = state.transport.tenant_scope();
-        if let Ok(Some(entry)) = local_ac.get(
-            coordinator_url,
-            &tenant_scope,
-            action_key,
-            secondary_action_key.as_deref(),
-            bitcode_action_key.as_deref(),
-        ) && let Ok(Some(scope_meta)) = local_ac.get_scope_meta(coordinator_url, &tenant_scope)
+        let local_ac_lookup = Arc::clone(local_ac);
+        let coord_owned = coordinator_url.to_string();
+        let tenant_owned = tenant_scope.clone();
+        let ak_owned = action_key.to_string();
+        let sec_owned = secondary_action_key.clone();
+        let bc_owned = bitcode_action_key.clone();
+        let lookup_res: Option<(
+            crate::client::local_ac::LocalAcEntry,
+            crate::client::local_ac::ScopeMeta,
+        )> = tokio::task::spawn_blocking(move || {
+            let entry = local_ac_lookup
+                .get(
+                    &coord_owned,
+                    &tenant_owned,
+                    &ak_owned,
+                    sec_owned.as_deref(),
+                    bc_owned.as_deref(),
+                )
+                .ok()??;
+            let scope_meta = local_ac_lookup
+                .get_scope_meta(&coord_owned, &tenant_owned)
+                .ok()??;
+            Some((entry, scope_meta))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some((entry, scope_meta)) = lookup_res
             && linked_glibc_compatible_for_request(&req, &entry.result)
             && (!is_linked_binary
                 || (scope_meta.max_cached_binary_bytes > 0
@@ -13691,12 +13733,15 @@ async fn execute_remote_pipeline_with_delta(
                     stats.output_files = entry.result.outputs.len() as u32;
                     stats.orig_compile_ms = entry.result.orig_compile_ms;
                     stats.orig_worker_speed_score = entry.result.orig_worker_speed_score;
-                    let _ = local_ac.touch_hit(
-                        coordinator_url,
-                        &tenant_scope,
-                        workspace_key,
-                        &entry.matched_action_key,
-                    );
+                    let local_ac_touch = Arc::clone(local_ac);
+                    let coord_touch = coordinator_url.to_string();
+                    let tenant_touch = tenant_scope.clone();
+                    let ws_touch = workspace_key.clone();
+                    let ak_touch = entry.matched_action_key.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        local_ac_touch.touch_hit(&coord_touch, &tenant_touch, &ws_touch, &ak_touch)
+                    })
+                    .await;
                     state.mark_remote_digests_known(
                         coordinator_url,
                         required_remote,
@@ -13723,13 +13768,24 @@ async fn execute_remote_pipeline_with_delta(
 
     // Snapshot pre-RPC cache_epoch BEFORE issuing PrepareAction / GetActionResult / Execute.
     let pre_rpc_epoch: Option<String> = if local_ac_enabled && registered_build.is_some() {
-        let tenant_scope = state.transport.tenant_scope();
-        state
-            .local_ac
-            .as_ref()
-            .and_then(|lac| lac.get_scope_meta(coordinator_url, &tenant_scope).ok().flatten())
+        if let Some(lac) = state.local_ac.as_ref() {
+            let lac_epoch = Arc::clone(lac);
+            let coord_epoch = coordinator_url.to_string();
+            let tenant_epoch = state.transport.tenant_scope();
+            tokio::task::spawn_blocking(move || {
+                lac_epoch
+                    .get_scope_meta(&coord_epoch, &tenant_epoch)
+                    .ok()
+                    .flatten()
+            })
+            .await
+            .ok()
+            .flatten()
             .map(|m| m.cache_epoch)
             .filter(|e| !e.is_empty())
+        } else {
+            None
+        }
     } else {
         None
     };
