@@ -3801,6 +3801,22 @@ async fn handle_dtlto_ipc_connection(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
+            let summary_cache_dir = if std::env::var("SHARDC_DISABLE_THIN_LINK_CACHE")
+                .ok()
+                .as_deref()
+                == Some("1")
+                || dtlto_cfg.work_dir.as_os_str().is_empty()
+                || dtlto_cfg.llvm_major == 0
+            {
+                None
+            } else {
+                Some(
+                    dtlto_cfg
+                        .work_dir
+                        .join(crate::worker::thin_link::THIN_LINK_SUMMARY_CACHE_SUBDIR)
+                        .join(format!("llvm-{}", dtlto_cfg.llvm_major)),
+                )
+            };
             let target_triple_c = dtlto_cfg.target_triple.clone();
             let dtlto_dir_c = dtlto_dir.clone();
             let emit_dir_c = emit_dir.clone();
@@ -3825,7 +3841,7 @@ async fn handle_dtlto_ipc_connection(
                 let timeout = remaining_timeout.min(Duration::from_secs(
                     crate::worker::thin_link::THIN_LINK_TIMEOUT_SECS,
                 ));
-                crate::worker::thin_link::run_thin_link_in_bwrap(
+                let outcome = crate::worker::thin_link::run_thin_link_in_bwrap(
                     &crate::worker::thin_link::ThinLinkBwrapSpec {
                         bwrap_bin: &bwrap_bin,
                         thin_link_bin: &thin_link_bin,
@@ -3836,8 +3852,27 @@ async fn handle_dtlto_ipc_connection(
                         manifest: &manifest,
                         threads,
                         timeout,
+                        summary_cache_host_dir: summary_cache_dir.as_deref(),
                     },
-                )
+                );
+                if let Some(ref cache_dir) = summary_cache_dir {
+                    let prune_stats = crate::worker::thin_link::prune_thin_link_summary_cache(
+                        cache_dir,
+                        crate::worker::thin_link::DEFAULT_THIN_LINK_SUMMARY_CACHE_MAX_BYTES,
+                        Duration::from_secs(600),
+                    );
+                    if prune_stats.removed_entries > 0 || prune_stats.removed_stale_tmps > 0 {
+                        tracing::debug!(
+                            cache_dir = %cache_dir.display(),
+                            total_bytes_before = prune_stats.total_bytes_before,
+                            total_bytes_after = prune_stats.total_bytes_after,
+                            removed_entries = prune_stats.removed_entries,
+                            removed_stale_tmps = prune_stats.removed_stale_tmps,
+                            "pruned thin_link summary cache"
+                        );
+                    }
+                }
+                outcome
             })
             .await
             {
@@ -23461,28 +23496,43 @@ with open(os.path.join(emit_dir, "app"), "wb") as f:
         use std::os::unix::fs::PermissionsExt as _;
 
         let dir = tempfile::tempdir().unwrap();
+        let capture_file = dir.path().join("mock_bwrap_tl_capture.txt");
         let mock_bwrap = dir.path().join("mock_bwrap_tl.sh");
-        std::fs::write(
-            &mock_bwrap,
+        let mock_script = format!(
             r#"#!/bin/sh
 set -eu
-bind_host=""
+emit_bind_host=""
+cache_bind_host=""
+summary_cache_arg=""
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--bind" ]; then
-    bind_host="$2"
+    case "$3" in
+      /__shardc__/emit/tl) emit_bind_host="$2" ;;
+      /__shardc__/tl-cache) cache_bind_host="$2" ;;
+    esac
     shift 3
+    continue
+  fi
+  if [ "$1" = "--summary-cache-dir" ]; then
+    summary_cache_arg="$2"
+    shift 2
     continue
   fi
   shift
 done
+test -n "$emit_bind_host"
+test -n "$cache_bind_host"
+test "$summary_cache_arg" = "/__shardc__/tl-cache"
+printf '%s\n%s\n' "$cache_bind_host" "$summary_cache_arg" > '{}'
 sleep 0.01
-echo '{"common":{"args":[],"inputs":[]},"jobs":[]}' > "$bind_host/dist-file.json"
-echo 'bc-idx' > "$bind_host/0.thinlto.bc"
+echo '{{"common":{{"args":[],"inputs":[]}},"jobs":[]}}' > "$emit_bind_host/dist-file.json"
+echo 'bc-idx' > "$emit_bind_host/0.thinlto.bc"
 echo 'shardc-thin-link: stats modules=1 scan_ms=0.10' >&2
 exit 0
 "#,
-        )
-        .unwrap();
+            capture_file.display()
+        );
+        std::fs::write(&mock_bwrap, mock_script).unwrap();
         std::fs::set_permissions(&mock_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let tl_bin = dir.path().join("shardc-thin-link-22");
@@ -23546,6 +23596,24 @@ exit 0
         );
         assert!(resp.ok, "ThinLink failed: {}", resp.error);
         assert!(!resp.fallback_whole_link);
+        let expected_cache_dir = cfg
+            .work_dir
+            .join(crate::worker::thin_link::THIN_LINK_SUMMARY_CACHE_SUBDIR)
+            .join(format!("llvm-{}", cfg.llvm_major));
+        assert!(
+            expected_cache_dir.is_dir(),
+            "expected summary cache dir to exist: {}",
+            expected_cache_dir.display()
+        );
+        let captured = std::fs::read_to_string(&capture_file).unwrap();
+        let captured_lines: Vec<&str> = captured.lines().collect();
+        assert_eq!(
+            captured_lines,
+            vec![
+                expected_cache_dir.to_string_lossy().as_ref(),
+                crate::worker::thin_link::THIN_LINK_SUMMARY_CACHE_SANDBOX_DIR,
+            ]
+        );
         assert_eq!(
             resp.dist_file_path,
             format!(
@@ -23603,5 +23671,201 @@ exit 0
             !emit_dir.join("tl").exists(),
             "CleanupForFallback must remove <emit_dir>/tl"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn handle_dtlto_ipc_thin_link_prunes_stale_tmp_and_skips_cache_when_disabled() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_bwrap_no_cache = dir.path().join("mock_bwrap_no_cache.sh");
+        std::fs::write(
+            &mock_bwrap_no_cache,
+            r#"#!/bin/sh
+set -eu
+emit_bind_host=""
+has_cache=0
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--bind" ]; then
+    case "$3" in
+      /__shardc__/emit/tl) emit_bind_host="$2" ;;
+      /__shardc__/tl-cache) has_cache=1 ;;
+    esac
+    shift 3
+    continue
+  fi
+  if [ "$1" = "--summary-cache-dir" ]; then
+    has_cache=1
+    shift 2
+    continue
+  fi
+  shift
+done
+test -n "$emit_bind_host"
+test "$has_cache" -eq 0
+echo '{"common":{"args":[],"inputs":[]},"jobs":[]}' > "$emit_bind_host/dist-file.json"
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &mock_bwrap_no_cache,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        let tl_bin = dir.path().join("shardc-thin-link-22");
+        std::fs::write(&tl_bin, b"stub").unwrap();
+
+        // 1. llvm_major == 0 skips mounting/passing summary cache dir.
+        let root_a = dir.path().join("case_llvm0");
+        let (mut cfg_a, host_ctx_a) = make_thin_link_test_contexts(&root_a, Some(tl_bin.clone()));
+        cfg_a.llvm_major = 0;
+        let job_a = root_a.join("job");
+        let abort_a = Arc::new(DtltoAbortState::default());
+        abort_a
+            .staged_bc_digests
+            .lock()
+            .unwrap()
+            .insert("deadbeef.bc".to_string(), ("e".repeat(64), 64));
+        let sandbox_no_cache = WorkerSandboxMode::LinuxNs {
+            bwrap_bin: mock_bwrap_no_cache,
+            max_job_fsize_bytes: 0,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        };
+        let (cli_a, srv_a) = tokio::net::UnixStream::pair().unwrap();
+        let (_, resp_a) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv_a,
+                "job-tl-llvm0".to_string(),
+                job_a.join("emit"),
+                job_a.join("dtlto"),
+                cfg_a,
+                sandbox_no_cache,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::new(std::sync::Mutex::new(HashSet::new())),
+                abort_a,
+                Some(host_ctx_a),
+                true,
+                false,
+            ),
+            send_thin_link_test_ipc(
+                cli_a,
+                crate::worker::lld_driver::LldDtltoIpcRequest::ThinLink {
+                    lld_args: vec![
+                        "-pie".to_string(),
+                        format!(
+                            "{}/deadbeef.bc",
+                            crate::dtlto_validate::DTLTO_CANONICAL_DIR
+                        ),
+                        "-o".to_string(),
+                        format!("{CANONICAL_PREFIX}/emit/app"),
+                    ],
+                    cwd: format!("{CANONICAL_PREFIX}/src"),
+                },
+            ),
+        );
+        assert!(resp_a.ok, "ThinLink failed: {}", resp_a.error);
+
+        // 2. Post-run pruning reaps stale .*.tlcache.tmp.* (>600s) and keeps fresh ones.
+        let mock_bwrap_ok = dir.path().join("mock_bwrap_ok.sh");
+        std::fs::write(
+            &mock_bwrap_ok,
+            r#"#!/bin/sh
+set -eu
+emit_bind_host=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--bind" ]; then
+    if [ "$3" = "/__shardc__/emit/tl" ]; then
+      emit_bind_host="$2"
+    fi
+    shift 3
+    continue
+  fi
+  shift
+done
+echo '{"common":{"args":[],"inputs":[]},"jobs":[]}' > "$emit_bind_host/dist-file.json"
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_bwrap_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let root_b = dir.path().join("case_prune");
+        let (cfg_b, host_ctx_b) = make_thin_link_test_contexts(&root_b, Some(tl_bin));
+        let cache_dir_b = cfg_b
+            .work_dir
+            .join(crate::worker::thin_link::THIN_LINK_SUMMARY_CACHE_SUBDIR)
+            .join(format!("llvm-{}", cfg_b.llvm_major));
+        std::fs::create_dir_all(&cache_dir_b).unwrap();
+        let stale_tmp = cache_dir_b.join(".stale.tlcache.tmp.1.1");
+        let fresh_tmp = cache_dir_b.join(".fresh.tlcache.tmp.1.2");
+        std::fs::write(&stale_tmp, b"stale").unwrap();
+        std::fs::write(&fresh_tmp, b"fresh").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&stale_tmp)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(700))
+            .unwrap();
+
+        let job_b = root_b.join("job");
+        let abort_b = Arc::new(DtltoAbortState::default());
+        abort_b
+            .staged_bc_digests
+            .lock()
+            .unwrap()
+            .insert("deadbeef.bc".to_string(), ("e".repeat(64), 64));
+        let sandbox_ok = WorkerSandboxMode::LinuxNs {
+            bwrap_bin: mock_bwrap_ok,
+            max_job_fsize_bytes: 0,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        };
+        let (cli_b, srv_b) = tokio::net::UnixStream::pair().unwrap();
+        let (_, resp_b) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv_b,
+                "job-tl-prune".to_string(),
+                job_b.join("emit"),
+                job_b.join("dtlto"),
+                cfg_b,
+                sandbox_ok,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::new(std::sync::Mutex::new(HashSet::new())),
+                abort_b,
+                Some(host_ctx_b),
+                true,
+                false,
+            ),
+            send_thin_link_test_ipc(
+                cli_b,
+                crate::worker::lld_driver::LldDtltoIpcRequest::ThinLink {
+                    lld_args: vec![
+                        "-pie".to_string(),
+                        format!(
+                            "{}/deadbeef.bc",
+                            crate::dtlto_validate::DTLTO_CANONICAL_DIR
+                        ),
+                        "-o".to_string(),
+                        format!("{CANONICAL_PREFIX}/emit/app"),
+                    ],
+                    cwd: format!("{CANONICAL_PREFIX}/src"),
+                },
+            ),
+        );
+        assert!(resp_b.ok, "ThinLink failed: {}", resp_b.error);
+        assert!(!stale_tmp.exists(), "stale tmp should be pruned post-run");
+        assert!(fresh_tmp.is_file(), "fresh tmp should be preserved");
     }
 }

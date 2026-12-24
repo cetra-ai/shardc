@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{ChildStderr, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::coordinator::validate::{
     validate_canonical_ws_manifest_dir, validate_real_manifest_dir_mount_path,
@@ -21,6 +21,9 @@ pub const THIN_LINK_EMIT_SUBDIR: &str = "tl";
 pub const THIN_LINK_DIST_FILE_NAME: &str = "dist-file.json";
 pub const THIN_LINK_MANIFEST_SANDBOX_PATH: &str = "/__shardc__/tl-manifest.json";
 pub const THIN_LINK_TIMEOUT_SECS: u64 = 120;
+pub const THIN_LINK_SUMMARY_CACHE_SANDBOX_DIR: &str = "/__shardc__/tl-cache";
+pub const DEFAULT_THIN_LINK_SUMMARY_CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+pub const THIN_LINK_SUMMARY_CACHE_SUBDIR: &str = "thin_link_summary_cache";
 
 const MAX_THIN_LINK_STDERR_BYTES: usize = 256 * 1024;
 const BASE_SYSTEM_ENTRIES: &[&str] = &["/lib", "/lib64", "/bin", "/sbin"];
@@ -126,6 +129,7 @@ pub enum ThinLinkOutcome {
     Failed(String),
 }
 
+#[derive(Clone, Copy)]
 pub struct ThinLinkBwrapSpec<'a> {
     pub bwrap_bin: &'a Path,
     pub thin_link_bin: &'a Path,
@@ -136,6 +140,17 @@ pub struct ThinLinkBwrapSpec<'a> {
     pub manifest: &'a ThinLinkManifestJson,
     pub threads: u32,
     pub timeout: Duration,
+    /// Optional host-owned summary cache directory mounted RW at `/__shardc__/tl-cache`
+    /// ONLY inside `shardc-thin-link`'s dedicated bwrap (never into `bwrap_rustc`).
+    pub summary_cache_host_dir: Option<&'a Path>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThinLinkCachePruneStats {
+    pub total_bytes_before: u64,
+    pub total_bytes_after: u64,
+    pub removed_entries: usize,
+    pub removed_stale_tmps: usize,
 }
 
 fn validate_emit_subdir_name(name: &str) -> Result<(), String> {
@@ -1152,6 +1167,12 @@ pub fn build_thin_link_bwrap_args(
     args.push(path_to_utf8_string(&emit_subdir_host, "emit_subdir_host")?);
     args.push(format!("{CANONICAL_PREFIX}/emit/{}", spec.emit_subdir_name));
 
+    if let Some(cache_dir) = spec.summary_cache_host_dir {
+        args.push("--bind".to_string());
+        args.push(path_to_utf8_string(cache_dir, "summary_cache_host_dir")?);
+        args.push(THIN_LINK_SUMMARY_CACHE_SANDBOX_DIR.to_string());
+    }
+
     args.push("--".to_string());
     args.push(canon_thin_link_str);
     args.push("-j".to_string());
@@ -1159,6 +1180,10 @@ pub fn build_thin_link_bwrap_args(
     args.push("--stats".to_string());
     args.push("--manifest".to_string());
     args.push(THIN_LINK_MANIFEST_SANDBOX_PATH.to_string());
+    if spec.summary_cache_host_dir.is_some() {
+        args.push("--summary-cache-dir".to_string());
+        args.push(THIN_LINK_SUMMARY_CACHE_SANDBOX_DIR.to_string());
+    }
 
     Ok(args)
 }
@@ -1255,7 +1280,16 @@ pub fn run_thin_link_in_bwrap(spec: &ThinLinkBwrapSpec<'_>) -> ThinLinkOutcome {
         ));
     }
 
-    let bwrap_args = match build_thin_link_bwrap_args(spec, manifest_tmp.path()) {
+    let mut effective_spec = *spec;
+    if let Some(cache_dir) = effective_spec.summary_cache_host_dir {
+        let ok = std::fs::create_dir_all(cache_dir).is_ok()
+            && std::fs::symlink_metadata(cache_dir).is_ok_and(|m| m.file_type().is_dir());
+        if !ok {
+            effective_spec.summary_cache_host_dir = None;
+        }
+    }
+
+    let bwrap_args = match build_thin_link_bwrap_args(&effective_spec, manifest_tmp.path()) {
         Ok(args) => args,
         Err(err) => {
             cleanup_emit_subdir(spec.emit_host_dir, spec.emit_subdir_name);
@@ -1362,6 +1396,82 @@ pub fn run_thin_link_in_bwrap(spec: &ThinLinkBwrapSpec<'_>) -> ThinLinkOutcome {
             ThinLinkOutcome::Failed(msg)
         }
     }
+}
+
+/// Best-effort bounded LRU pruner for `<cache_dir>`:
+/// 1. Removes stale temp files (`.*.tlcache.tmp.*`) whose mtime is older than `stale_tmp_age`.
+/// 2. Sums sizes of regular `*.tlcache` files (via `symlink_metadata`, never following symlinks).
+/// 3. If `total_bytes > max_bytes`, sorts entries by `(mtime, name)` ascending (oldest first)
+///    and unlinks until `total_bytes <= (max_bytes / 5) * 4` (80% low-water mark).
+pub fn prune_thin_link_summary_cache(
+    cache_dir: &Path,
+    max_bytes: u64,
+    stale_tmp_age: Duration,
+) -> ThinLinkCachePruneStats {
+    let mut stats = ThinLinkCachePruneStats::default();
+    if !std::fs::symlink_metadata(cache_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return stats;
+    }
+    let Ok(read_dir) = std::fs::read_dir(cache_dir) else {
+        return stats;
+    };
+
+    let now = SystemTime::now();
+    let mut entries: Vec<(SystemTime, String, PathBuf, u64)> = Vec::new();
+
+    for entry in read_dir {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let mtime = meta.modified().unwrap_or(now);
+
+        if name.starts_with('.') && name.contains(".tlcache.tmp.") {
+            if let Ok(age) = now.duration_since(mtime)
+                && age >= stale_tmp_age
+                && std::fs::remove_file(&path).is_ok()
+            {
+                stats.removed_stale_tmps += 1;
+            }
+        } else if !name.starts_with('.') && name.ends_with(".tlcache") {
+            let len = meta.len();
+            stats.total_bytes_before = stats.total_bytes_before.saturating_add(len);
+            entries.push((mtime, name.to_string(), path, len));
+        }
+    }
+
+    let mut current_bytes = stats.total_bytes_before;
+    if current_bytes > max_bytes {
+        let target_bytes = (max_bytes / 5) * 4;
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_mtime, _name, path, len) in entries {
+            if current_bytes <= target_bytes {
+                break;
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    current_bytes = current_bytes.saturating_sub(len);
+                    stats.removed_entries += 1;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    current_bytes = current_bytes.saturating_sub(len);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    stats.total_bytes_after = current_bytes;
+    stats
 }
 
 #[cfg(test)]
@@ -1688,6 +1798,7 @@ mod tests {
             manifest: &manifest,
             threads: 128,
             timeout: Duration::from_secs(THIN_LINK_TIMEOUT_SECS),
+            summary_cache_host_dir: None,
         };
 
         let args = build_thin_link_bwrap_args(&spec, &manifest_host).unwrap();
@@ -1827,6 +1938,7 @@ exit 2"
             manifest: &manifest,
             threads: 4,
             timeout: Duration::from_secs(10),
+            summary_cache_host_dir: None,
         };
         let out_2 = run_thin_link_in_bwrap(&spec_2);
         assert!(
@@ -1904,5 +2016,267 @@ exit 0"
             run_thin_link_in_bwrap(&bad_spec),
             ThinLinkOutcome::Failed(_)
         ));
+    }
+
+    #[test]
+    fn build_bwrap_args_mounts_summary_cache_rw_and_passes_flag_when_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (job_dir, rustc_sysroot) = setup_job_dirs(tmp.path());
+        let llvm_bin_dir = tmp.path().join("llvm/bin");
+        fs::create_dir_all(&llvm_bin_dir).unwrap();
+        let real_bin = llvm_bin_dir.join("shardc-thin-link-23");
+        fs::write(&real_bin, b"#!/bin/sh\n").unwrap();
+
+        let manifest_host = tmp.path().join("tl-manifest.json");
+        fs::write(&manifest_host, b"{}").unwrap();
+
+        let dtlto_dir = job_dir.join("dtlto");
+        let emit_dir = job_dir.join("emit");
+        let cache_dir = tmp.path().join("summary-cache/llvm-23");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let roots = test_roots(&job_dir, &rustc_sysroot);
+
+        let mut digests = HashMap::new();
+        digests.insert("a.bc".to_string(), ("f".repeat(64), 64));
+        let manifest = build_thin_link_manifest(
+            &["/__shardc__/dtlto/a.bc".to_string()],
+            "/__shardc__/ws",
+            "x86_64-unknown-linux-gnu",
+            THIN_LINK_EMIT_SUBDIR,
+            &roots,
+            &digests,
+        )
+        .unwrap();
+
+        let spec_some = ThinLinkBwrapSpec {
+            bwrap_bin: Path::new("/usr/bin/bwrap"),
+            thin_link_bin: &real_bin,
+            roots: &roots,
+            dtlto_host_dir: &dtlto_dir,
+            emit_host_dir: &emit_dir,
+            emit_subdir_name: THIN_LINK_EMIT_SUBDIR,
+            manifest: &manifest,
+            threads: 8,
+            timeout: Duration::from_secs(THIN_LINK_TIMEOUT_SECS),
+            summary_cache_host_dir: Some(&cache_dir),
+        };
+        let args_some = build_thin_link_bwrap_args(&spec_some, &manifest_host).unwrap();
+        let sep_some = args_some.iter().position(|a| a == "--").unwrap();
+        let cache_dir_str = cache_dir.to_str().unwrap();
+        assert!(
+            args_some[..sep_some]
+                .windows(3)
+                .any(|w| w == ["--bind", cache_dir_str, THIN_LINK_SUMMARY_CACHE_SANDBOX_DIR]),
+            "expected --bind <cache_dir> {THIN_LINK_SUMMARY_CACHE_SANDBOX_DIR} in {args_some:?}"
+        );
+        assert!(
+            args_some[sep_some + 1..]
+                .windows(2)
+                .any(|w| w == ["--summary-cache-dir", THIN_LINK_SUMMARY_CACHE_SANDBOX_DIR]),
+            "expected --summary-cache-dir {THIN_LINK_SUMMARY_CACHE_SANDBOX_DIR} in {args_some:?}"
+        );
+
+        let spec_none = ThinLinkBwrapSpec {
+            summary_cache_host_dir: None,
+            ..spec_some
+        };
+        let args_none = build_thin_link_bwrap_args(&spec_none, &manifest_host).unwrap();
+        let sep_none = args_none.iter().position(|a| a == "--").unwrap();
+        assert!(
+            !args_none[..sep_none]
+                .iter()
+                .any(|a| a == THIN_LINK_SUMMARY_CACHE_SANDBOX_DIR),
+            "unexpected cache mount when summary_cache_host_dir is None: {args_none:?}"
+        );
+        assert!(
+            !args_none[sep_none + 1..]
+                .iter()
+                .any(|a| a == "--summary-cache-dir" || a == THIN_LINK_SUMMARY_CACHE_SANDBOX_DIR),
+            "unexpected --summary-cache-dir when summary_cache_host_dir is None: {args_none:?}"
+        );
+    }
+
+    #[test]
+    fn prune_thin_link_summary_cache_evicts_oldest_entries_to_low_water_and_reaps_stale_tmps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let now = SystemTime::now();
+        let payload = vec![b'x'; 100];
+        let ages_secs = [500u64, 400, 300, 200, 100];
+        for (idx, age_secs) in ages_secs.iter().enumerate() {
+            let p = cache_dir.join(format!("entry_{idx}.tlcache"));
+            fs::write(&p, &payload).unwrap();
+            let f = fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(now - Duration::from_secs(*age_secs)).unwrap();
+        }
+
+        // Stale temp file (> 600s) -> removed.
+        let stale_tmp = cache_dir.join(".abc.tlcache.tmp.1.1");
+        fs::write(&stale_tmp, b"partial").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&stale_tmp)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(700))
+            .unwrap();
+
+        // Fresh temp file (< 600s) -> kept.
+        let fresh_tmp = cache_dir.join(".def.tlcache.tmp.1.2");
+        fs::write(&fresh_tmp, b"partial").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&fresh_tmp)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(10))
+            .unwrap();
+
+        // Symlink entry -> must be neither counted nor unlinked/followed.
+        let outside_file = tmp.path().join("outside.tlcache");
+        fs::write(&outside_file, vec![b'z'; 200]).unwrap();
+        let symlink_entry = cache_dir.join("link.tlcache");
+        symlink(&outside_file, &symlink_entry).unwrap();
+
+        let stats = prune_thin_link_summary_cache(&cache_dir, 350, Duration::from_secs(600));
+        assert_eq!(
+            stats,
+            ThinLinkCachePruneStats {
+                total_bytes_before: 500,
+                total_bytes_after: 200,
+                removed_entries: 3,
+                removed_stale_tmps: 1,
+            }
+        );
+
+        for idx in 0..3 {
+            assert!(
+                !cache_dir.join(format!("entry_{idx}.tlcache")).exists(),
+                "oldest entry_{idx}.tlcache should have been evicted"
+            );
+        }
+        for idx in 3..5 {
+            assert!(
+                cache_dir.join(format!("entry_{idx}.tlcache")).is_file(),
+                "newest entry_{idx}.tlcache should have been kept"
+            );
+        }
+        assert!(!stale_tmp.exists(), "stale tmp should have been removed");
+        assert!(fresh_tmp.is_file(), "fresh tmp should have been kept");
+        assert!(
+            fs::symlink_metadata(&symlink_entry)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false),
+            "symlink entry must not be unlinked"
+        );
+        assert_eq!(
+            fs::read(&outside_file).unwrap().len(),
+            200,
+            "outside symlink target must remain untouched"
+        );
+    }
+
+    #[test]
+    fn run_thin_link_falls_back_when_summary_cache_is_not_a_dir_and_prune_handles_edge_cases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (job_dir, rustc_sysroot) = setup_job_dirs(tmp.path());
+        let thin_link_bin = tmp.path().join("shardc-thin-link-23");
+        fs::write(&thin_link_bin, b"stub").unwrap();
+        let dtlto_dir = job_dir.join("dtlto");
+        let emit_dir = job_dir.join("emit");
+        let roots = test_roots(&job_dir, &rustc_sysroot);
+
+        let mut digests = HashMap::new();
+        digests.insert("a.bc".to_string(), ("a".repeat(64), 64));
+        let manifest = build_thin_link_manifest(
+            &["/__shardc__/dtlto/a.bc".to_string()],
+            "/__shardc__/ws",
+            "x86_64-unknown-linux-gnu",
+            THIN_LINK_EMIT_SUBDIR,
+            &roots,
+            &digests,
+        )
+        .unwrap();
+
+        let mock_bwrap = tmp.path().join("mock-bwrap-cache-fallback");
+        write_mock_bwrap_script(
+            &mock_bwrap,
+            r#"
+bind_host=""
+has_cache=0
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--bind" ]; then
+    if [ "$3" = "/__shardc__/tl-cache" ]; then
+      has_cache=1
+    else
+      bind_host="$2"
+    fi
+    shift 3
+    continue
+  fi
+  if [ "$1" = "--summary-cache-dir" ]; then
+    has_cache=1
+  fi
+  shift
+done
+if [ "$has_cache" -ne 0 ]; then
+  echo 'unexpected cache arg on fallback' >&2
+  exit 1
+fi
+echo '{}' > "$bind_host/dist-file.json"
+exit 0
+"#,
+        );
+
+        // Symlink to a real dir must be rejected and fall back to None.
+        let real_target = tmp.path().join("real-target-dir");
+        fs::create_dir_all(&real_target).unwrap();
+        let symlink_cache = tmp.path().join("symlink-cache");
+        symlink(&real_target, &symlink_cache).unwrap();
+
+        let spec = ThinLinkBwrapSpec {
+            bwrap_bin: &mock_bwrap,
+            thin_link_bin: &thin_link_bin,
+            roots: &roots,
+            dtlto_host_dir: &dtlto_dir,
+            emit_host_dir: &emit_dir,
+            emit_subdir_name: THIN_LINK_EMIT_SUBDIR,
+            manifest: &manifest,
+            threads: 4,
+            timeout: Duration::from_secs(10),
+            summary_cache_host_dir: Some(&symlink_cache),
+        };
+        assert!(matches!(
+            run_thin_link_in_bwrap(&spec),
+            ThinLinkOutcome::Success { .. }
+        ));
+
+        // prune_thin_link_summary_cache on symlink dir returns default stats and doesn't touch target.
+        fs::write(real_target.join("keep.tlcache"), vec![b'k'; 50]).unwrap();
+        assert_eq!(
+            prune_thin_link_summary_cache(&symlink_cache, 10, Duration::from_secs(0)),
+            ThinLinkCachePruneStats::default()
+        );
+        assert!(real_target.join("keep.tlcache").is_file());
+
+        // When under max_bytes, total_bytes_after == total_bytes_before and future tmp is kept.
+        let future_tmp = real_target.join(".future.tlcache.tmp.1.1");
+        fs::write(&future_tmp, b"future").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&future_tmp)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(300))
+            .unwrap();
+        assert_eq!(
+            prune_thin_link_summary_cache(&real_target, 100, Duration::from_secs(0)),
+            ThinLinkCachePruneStats {
+                total_bytes_before: 50,
+                total_bytes_after: 50,
+                removed_entries: 0,
+                removed_stale_tmps: 0,
+            }
+        );
+        assert!(future_tmp.is_file());
     }
 }
