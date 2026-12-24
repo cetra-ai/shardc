@@ -87,7 +87,8 @@ bool extract_cached_summary_module(const llvm::ModuleSummaryIndex &single_idx,
 // cannot be located in this module.
 bool apply_cached_summary_module(const CachedSummaryModule &cached,
                                  const std::string &canonical_path,
-                                 llvm::ModuleSummaryIndex &combined_index);
+                                 llvm::ModuleSummaryIndex &combined_index,
+                                 llvm::GVSummaryMapTy *out_defined_summaries = nullptr);
 
 // Returns true iff digest is exactly 64 lowercase ASCII hex characters [0-9a-f].
 bool is_valid_blake3_hex(const std::string &digest);

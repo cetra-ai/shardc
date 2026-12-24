@@ -1,5 +1,6 @@
 #include "summary_cache.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -13,6 +14,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/xxhash.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstring>
@@ -401,18 +403,28 @@ bool extract_cached_summary_module(const llvm::ModuleSummaryIndex &single_idx,
 
 bool apply_cached_summary_module(const CachedSummaryModule &cached,
                                  const std::string &canonical_path,
-                                 llvm::ModuleSummaryIndex &combined_index) {
-  llvm::DenseSet<llvm::GlobalValue::GUID> non_alias_guids;
+                                 llvm::ModuleSummaryIndex &combined_index,
+                                 llvm::GVSummaryMapTy *out_defined_summaries) {
+  bool has_alias = false;
   for (const CachedSummaryEntry &entry : cached.entries) {
-    if (entry.kind == kSummaryKindFunction ||
-        entry.kind == kSummaryKindGlobalVar) {
-      non_alias_guids.insert(entry.guid);
+    if (entry.kind == kSummaryKindAlias) {
+      has_alias = true;
+      break;
     }
   }
-  for (const CachedSummaryEntry &entry : cached.entries) {
-    if (entry.kind == kSummaryKindAlias &&
-        !non_alias_guids.count(entry.aliasee_guid)) {
-      return false;
+  if (has_alias) {
+    llvm::DenseSet<llvm::GlobalValue::GUID> non_alias_guids;
+    for (const CachedSummaryEntry &entry : cached.entries) {
+      if (entry.kind == kSummaryKindFunction ||
+          entry.kind == kSummaryKindGlobalVar) {
+        non_alias_guids.insert(entry.guid);
+      }
+    }
+    for (const CachedSummaryEntry &entry : cached.entries) {
+      if (entry.kind == kSummaryKindAlias &&
+          !non_alias_guids.count(entry.aliasee_guid)) {
+        return false;
+      }
     }
   }
 
@@ -420,12 +432,26 @@ bool apply_cached_summary_module(const CachedSummaryModule &cached,
   mod_info->second = cached.module_hash;
   combined_index.setFlags(cached.index_flags);
   llvm::StringRef mod_path = mod_info->first();
+  if (out_defined_summaries) {
+    out_defined_summaries->reserve(cached.entries.size());
+  }
+
+  llvm::DenseMap<llvm::GlobalValue::GUID, llvm::ValueInfo> vi_memo;
+  vi_memo.reserve(
+      std::min<size_t>(cached.entries.size() * 2 + 16, size_t{1} << 20));
+  auto get_or_insert_vi = [&](llvm::GlobalValue::GUID g) -> llvm::ValueInfo {
+    auto [it, inserted] = vi_memo.try_emplace(g);
+    if (inserted) {
+      it->second = combined_index.getOrInsertValueInfo(g);
+    }
+    return it->second;
+  };
 
   auto build_refs = [&](const std::vector<CachedRefEdge> &cached_refs) {
     llvm::SmallVector<llvm::ValueInfo, 0> refs;
     refs.reserve(cached_refs.size());
     for (const CachedRefEdge &re : cached_refs) {
-      llvm::ValueInfo rvi = combined_index.getOrInsertValueInfo(re.guid);
+      llvm::ValueInfo rvi = get_or_insert_vi(re.guid);
       if (re.access_specifier == 1) {
         rvi.setReadOnly();
       } else if (re.access_specifier == 2) {
@@ -440,7 +466,7 @@ bool apply_cached_summary_module(const CachedSummaryModule &cached,
     if (entry.kind == kSummaryKindAlias) {
       continue;
     }
-    llvm::ValueInfo vi = combined_index.getOrInsertValueInfo(entry.guid);
+    llvm::ValueInfo vi = get_or_insert_vi(entry.guid);
     llvm::GlobalValueSummary::GVFlags gv_flags = make_gv_flags(entry);
 
     std::unique_ptr<llvm::GlobalValueSummary> summary;
@@ -449,8 +475,7 @@ bool apply_cached_summary_module(const CachedSummaryModule &cached,
       llvm::SmallVector<llvm::FunctionSummary::EdgeTy, 0> edges;
       edges.reserve(entry.calls.size());
       for (const CachedCallEdge &ce : entry.calls) {
-        llvm::ValueInfo cvi =
-            combined_index.getOrInsertValueInfo(ce.callee_guid);
+        llvm::ValueInfo cvi = get_or_insert_vi(ce.callee_guid);
         llvm::CalleeInfo ci(
             static_cast<llvm::CalleeInfo::HotnessType>(ce.hotness),
             ce.has_tail_call);
@@ -482,30 +507,46 @@ bool apply_cached_summary_module(const CachedSummaryModule &cached,
     if (summary) {
       summary->setModulePath(mod_path);
       summary->setOriginalName(entry.original_name);
+      llvm::GlobalValueSummary *raw_ptr = summary.get();
       combined_index.addGlobalValueSummary(vi, std::move(summary));
+      if (out_defined_summaries) {
+        (*out_defined_summaries)[entry.guid] = raw_ptr;
+      }
     }
   }
 
-  for (const CachedSummaryEntry &entry : cached.entries) {
-    if (entry.kind != kSummaryKindAlias) {
-      continue;
+  if (has_alias) {
+    for (const CachedSummaryEntry &entry : cached.entries) {
+      if (entry.kind != kSummaryKindAlias) {
+        continue;
+      }
+      llvm::ValueInfo aliasee_vi =
+          combined_index.getValueInfo(entry.aliasee_guid);
+      if (!aliasee_vi) {
+        if (out_defined_summaries) {
+          out_defined_summaries->clear();
+        }
+        return false;
+      }
+      llvm::GlobalValueSummary *aliasee_ptr =
+          combined_index.findSummaryInModule(aliasee_vi, mod_path);
+      if (!aliasee_ptr) {
+        if (out_defined_summaries) {
+          out_defined_summaries->clear();
+        }
+        return false;
+      }
+      llvm::ValueInfo vi = get_or_insert_vi(entry.guid);
+      auto as = std::make_unique<llvm::AliasSummary>(make_gv_flags(entry));
+      as->setAliasee(aliasee_vi, aliasee_ptr);
+      as->setModulePath(mod_path);
+      as->setOriginalName(entry.original_name);
+      llvm::GlobalValueSummary *raw_ptr = as.get();
+      combined_index.addGlobalValueSummary(vi, std::move(as));
+      if (out_defined_summaries) {
+        (*out_defined_summaries)[entry.guid] = raw_ptr;
+      }
     }
-    llvm::ValueInfo aliasee_vi =
-        combined_index.getValueInfo(entry.aliasee_guid);
-    if (!aliasee_vi) {
-      return false;
-    }
-    llvm::GlobalValueSummary *aliasee_ptr =
-        combined_index.findSummaryInModule(aliasee_vi, mod_path);
-    if (!aliasee_ptr) {
-      return false;
-    }
-    llvm::ValueInfo vi = combined_index.getOrInsertValueInfo(entry.guid);
-    auto as = std::make_unique<llvm::AliasSummary>(make_gv_flags(entry));
-    as->setAliasee(aliasee_vi, aliasee_ptr);
-    as->setModulePath(mod_path);
-    as->setOriginalName(entry.original_name);
-    combined_index.addGlobalValueSummary(vi, std::move(as));
   }
 
   return true;

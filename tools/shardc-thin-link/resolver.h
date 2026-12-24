@@ -3,8 +3,8 @@
 #include "manifest.h"
 #include "summary_cache.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
-#include "llvm/ADT/StringMap.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/LTO/LTO.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace shardc {
@@ -37,7 +38,8 @@ struct ResolvedBitcodeModule {
   std::unique_ptr<llvm::MemoryBuffer> buffer;
   // Lossless cached module summary (buffer is null on cache hit).
   std::optional<CachedSummaryModule> cached_summary;
-  // Per-symbol resolution parallel to llvm::lto::InputFile::symbols()
+  // Actionable defined symbols with guid != 0 and
+  // (res.VisibleToRegularObj || res.FinalDefinitionInLinkageUnit)
   std::vector<ResolvedBitcodeSymbol> symbols;
 };
 
@@ -50,8 +52,10 @@ struct ResolutionResult {
   // union of preserved_guids AND any GUID referenced/defined in >1 participating ThinLTO module
   // (mirrors llvm::lto::LTO::addModuleToGlobalRes Partition == GlobalResolution::External).
   llvm::DenseSet<llvm::GlobalValue::GUID> exported_guids;
-  // Maps module canonical_path -> set of prevailing GUIDs defined in that module
-  llvm::StringMap<llvm::DenseSet<llvm::GlobalValue::GUID>> prevailing_guids_by_module;
+  // Maps prevailing GUID -> index into bitcode_modules (fast O(1) path).
+  llvm::DenseMap<llvm::GlobalValue::GUID, size_t> prevailing_module_by_guid{};
+  // Overflow list populated only if two distinct symbol names collide to the same GUID.
+  std::vector<std::pair<llvm::GlobalValue::GUID, size_t>> prevailing_guid_collisions;
   // Global set of prevailing GUIDs (any bitcode module is prevailing)
   llvm::DenseSet<llvm::GlobalValue::GUID> all_prevailing_bitcode_guids;
   // All non-zero global GUIDs seen in IRSymtab across participating bitcode modules

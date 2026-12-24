@@ -1502,16 +1502,31 @@ void merge_visibility(SymState &st, uint8_t vis) {
   }
 }
 
+unsigned compute_symtab_init_size(const std::vector<ScannedInput> &scanned) {
+  size_t est = 0;
+  for (const ScannedInput &inp : scanned) {
+    for (const ScannedFile &f : inp.files) {
+      est += f.bc_syms.size() + f.elf_syms.size();
+    }
+  }
+  est = std::min<size_t>(est, 1u << 22);
+  return static_cast<unsigned>(est);
+}
+
 class SymbolResolver {
 public:
   SymbolResolver(const ThinLinkManifest &manifest,
                  const VersionScriptInfo &version_script,
-                 std::vector<ScannedInput> &scanned)
+                 std::vector<ScannedInput> &scanned,
+                 unsigned num_threads)
       : manifest_(manifest),
         version_script_(version_script),
         scanned_(scanned),
+        num_threads_(num_threads),
         participating_bitcode_(manifest.inputs.size(), false),
-        extracted_start_lib_(manifest.inputs.size(), false) {}
+        extracted_start_lib_(manifest.inputs.size(), false),
+        bc_sym_states_(manifest.inputs.size()),
+        symtab_(compute_symtab_init_size(scanned)) {}
 
   int run(ResolutionResult &out, std::string &err) {
     seed_undefined_roots();
@@ -1655,14 +1670,13 @@ private:
     }
   }
 
-  void apply_definition(llvm::StringRef name,
+  void apply_definition(SymState &st,
                         OwnerKind new_kind,
                         size_t new_input_idx,
                         size_t new_sym_idx,
                         SymStrength new_strength,
                         uint64_t new_common_size,
                         bool new_is_absolute) {
-    SymState &st = symtab_[name];
     auto set_owner = [&]() {
       st.owner_kind = new_kind;
       st.owner_input_idx = new_input_idx;
@@ -1715,7 +1729,22 @@ private:
 
   void include_bitcode_module(size_t input_idx, const ScannedFile &f) {
     participating_bitcode_[input_idx] = true;
+    bc_sym_states_[input_idx].assign(f.bc_syms.size(), nullptr);
     const std::vector<bool> kept_comdat = compute_kept_comdats(f.comdat_groups);
+
+    auto record_bc_sym = [&](size_t sym_idx, const ScannedBitcodeSym &sym,
+                             SymState &st) {
+      bc_sym_states_[input_idx][sym_idx] = &st;
+      if (sym.is_used || sym.is_libcall || sym.ir_name_empty) {
+        st.visible_outside_summary = true;
+        st.bc_partition = kPartitionExternal;
+      }
+      if (st.bc_partition == kNoIndex) {
+        st.bc_partition = input_idx;
+      } else if (st.bc_partition != input_idx) {
+        st.bc_partition = kPartitionExternal;
+      }
+    };
 
     // Pass 1: all defined symbols.
     for (size_t i = 0; i < f.bc_syms.size(); ++i) {
@@ -1724,6 +1753,7 @@ private:
         continue;
       }
       SymState &st = symtab_[sym.name];
+      record_bc_sym(i, sym, st);
       if (sym.ir_name_empty || sym.is_used) {
         st.referenced_by_native = true;
       }
@@ -1733,7 +1763,7 @@ private:
           !kept_comdat[sym.comdat_idx]) {
         continue;
       }
-      apply_definition(sym.name, OwnerKind::Bitcode, input_idx, i,
+      apply_definition(st, OwnerKind::Bitcode, input_idx, i,
                        sym.strength, sym.common_size,
                        /*new_is_absolute=*/false);
     }
@@ -1745,6 +1775,7 @@ private:
         continue;
       }
       SymState &st = symtab_[sym.name];
+      record_bc_sym(i, sym, st);
       if (sym.ir_name_empty) {
         st.referenced_by_native = true;
       }
@@ -1776,7 +1807,7 @@ private:
           !kept_comdat[sym.comdat_group_idx]) {
         continue;
       }
-      apply_definition(sym.name, OwnerKind::NativeObj, input_idx, i,
+      apply_definition(st, OwnerKind::NativeObj, input_idx, i,
                        sym.strength, sym.common_size, sym.is_absolute);
     }
 
@@ -1947,139 +1978,185 @@ private:
       }
     }
 
-    // Pre-pass over all participating bitcode modules and all their bc_syms
-    // (regardless of COMDAT discard) to compute bc_partition matching
-    // LTO::addModuleToGlobalRes.
+    std::vector<size_t> part_indices;
     for (size_t idx = 0; idx < manifest_.inputs.size(); ++idx) {
       if (!participating_bitcode_[idx]) {
         continue;
       }
-      const ScannedFile &f = scanned_[idx].files[0];
-      for (const ScannedBitcodeSym &sym : f.bc_syms) {
-        if (sym.name.empty()) {
-          continue;
-        }
-        SymState &st = symtab_[sym.name];
-        if (sym.is_used || sym.is_libcall || sym.ir_name_empty) {
-          st.visible_outside_summary = true;
-          st.bc_partition = kPartitionExternal;
-        }
-        if (st.bc_partition == kNoIndex) {
-          st.bc_partition = idx;
-        } else if (st.bc_partition != idx) {
-          st.bc_partition = kPartitionExternal;
-        }
-      }
-    }
-
-    for (size_t idx = 0; idx < manifest_.inputs.size(); ++idx) {
-      if (!participating_bitcode_[idx]) {
-        continue;
-      }
-
       const InputEntry &entry = manifest_.inputs[idx];
-      ScannedFile &f = scanned_[idx].files[0];
       if (!seen_canonical_paths.insert(entry.canonical_path).second) {
         err = "duplicate participating bitcode canonical_path '" +
               entry.canonical_path + "'";
         return kExitUnsupported;
       }
+      part_indices.push_back(idx);
+    }
 
-      ResolvedBitcodeModule mod;
-      mod.input_index = idx;
-      mod.path = entry.path;
-      mod.canonical_path = entry.canonical_path;
-      mod.buffer = std::move(f.bc_buffer);
-      mod.cached_summary = std::move(f.cached_summary);
-      mod.symbols.resize(f.bc_syms.size());
+    struct PerModGuids {
+      std::vector<llvm::GlobalValue::GUID> seen;
+      std::vector<llvm::GlobalValue::GUID> prevailing;
+      std::vector<llvm::GlobalValue::GUID> preserved;
+      std::vector<llvm::GlobalValue::GUID> exported;
+    };
 
-      llvm::DenseSet<llvm::GlobalValue::GUID> &mod_prevailing =
-          out.prevailing_guids_by_module[mod.canonical_path];
+    out.bitcode_modules.resize(part_indices.size());
+    std::vector<PerModGuids> per_mod_guids(part_indices.size());
 
-      for (size_t sym_idx = 0; sym_idx < f.bc_syms.size(); ++sym_idx) {
-        const ScannedBitcodeSym &sym = f.bc_syms[sym_idx];
-        ResolvedBitcodeSymbol &out_sym = mod.symbols[sym_idx];
-        out_sym.guid = sym.guid;
+    if (!part_indices.empty()) {
+      unsigned workers = std::min<unsigned>(
+          std::max(1u, num_threads_),
+          static_cast<unsigned>(part_indices.size()));
+      std::atomic<size_t> next_work{0};
 
-        if (sym.guid != 0) {
-          out.all_seen_bitcode_guids.insert(sym.guid);
-        }
-
-        if (sym.name.empty()) {
-          continue;
-        }
-
-        const SymState *st = nullptr;
-        if (auto it = symtab_.find(sym.name); it != symtab_.end()) {
-          st = &it->second;
-        }
-
-        bool prevailing =
-            (st != nullptr && st->owner_kind == OwnerKind::Bitcode &&
-             st->owner_input_idx == idx && st->owner_sym_idx == sym_idx);
-
-        uint8_t merged_vis =
-            st ? st->merged_visibility
-               : static_cast<uint8_t>(llvm::ELF::STV_DEFAULT);
-        bool is_hidden = (merged_vis == llvm::ELF::STV_HIDDEN ||
-                          merged_vis == llvm::ELF::STV_INTERNAL);
-        bool is_hidden_or_protected =
-            is_hidden || (merged_vis == llvm::ELF::STV_PROTECTED);
-
-        bool version_local = version_script_.has_script &&
-                             version_script_.has_local_star &&
-                             !version_script_.export_all &&
-                             !version_script_.globals.count(sym.name);
-
-        bool exported_to_dso = st ? st->exported_to_dso : false;
-        bool is_exported_dyn =
-            !is_hidden && !version_local &&
-            (manifest_.is_shared || manifest_.export_dynamic ||
-             (version_script_.has_script &&
-              (version_script_.export_all ||
-               version_script_.globals.count(sym.name))) ||
-             exported_to_dso);
-
-        bool referenced_by_native = st ? st->referenced_by_native : false;
-        bool visible_outside_summary = st ? st->visible_outside_summary : false;
-        bool in_undefined_roots = st ? st->is_undefined_root : false;
-
-        bool visible_to_regular_obj =
-            referenced_by_native || visible_outside_summary || is_exported_dyn ||
-            sym.is_used || sym.is_libcall ||
-            (!sym.section_name.empty() &&
-             used_start_stop.count(sym.section_name)) ||
-            (!manifest_.entry_symbol.empty() &&
-             sym.name == manifest_.entry_symbol) ||
-            in_undefined_roots;
-
-        bool final_in_linkage_unit =
-            st != nullptr &&
-            (st->owner_kind == OwnerKind::Bitcode ||
-             st->owner_kind == OwnerKind::NativeObj) &&
-            !st->owner_is_absolute &&
-            (!manifest_.is_shared || is_hidden_or_protected);
-
-        out_sym.res.Prevailing = prevailing;
-        out_sym.res.VisibleToRegularObj = visible_to_regular_obj;
-        out_sym.res.FinalDefinitionInLinkageUnit = final_in_linkage_unit;
-        out_sym.res.ExportDynamic = is_exported_dyn;
-        out_sym.res.LinkerRedefined = false;
-
-        if (prevailing && sym.guid != 0) {
-          mod_prevailing.insert(sym.guid);
-          out.all_prevailing_bitcode_guids.insert(sym.guid);
-          if (visible_to_regular_obj) {
-            out.preserved_guids.insert(sym.guid);
+      auto worker_fn = [&]() {
+        while (true) {
+          size_t pos = next_work.fetch_add(1, std::memory_order_relaxed);
+          if (pos >= part_indices.size()) {
+            break;
           }
-          if (visible_to_regular_obj ||
-              (st != nullptr && st->bc_partition == kPartitionExternal)) {
-            out.exported_guids.insert(sym.guid);
+          size_t idx = part_indices[pos];
+          const InputEntry &entry = manifest_.inputs[idx];
+          ScannedFile &f = scanned_[idx].files[0];
+
+          ResolvedBitcodeModule &mod = out.bitcode_modules[pos];
+          mod.input_index = idx;
+          mod.path = entry.path;
+          mod.canonical_path = entry.canonical_path;
+          mod.buffer = std::move(f.bc_buffer);
+          mod.cached_summary = std::move(f.cached_summary);
+
+          PerModGuids &guids = per_mod_guids[pos];
+          const std::vector<SymState *> &sym_states = bc_sym_states_[idx];
+
+          for (size_t sym_idx = 0; sym_idx < f.bc_syms.size(); ++sym_idx) {
+            const ScannedBitcodeSym &sym = f.bc_syms[sym_idx];
+
+            if (sym.guid != 0) {
+              guids.seen.push_back(sym.guid);
+            }
+
+            if (sym.name.empty()) {
+              continue;
+            }
+
+            const SymState *st = sym_states[sym_idx];
+
+            bool prevailing =
+                (st != nullptr && st->owner_kind == OwnerKind::Bitcode &&
+                 st->owner_input_idx == idx && st->owner_sym_idx == sym_idx);
+
+            uint8_t merged_vis =
+                st ? st->merged_visibility
+                   : static_cast<uint8_t>(llvm::ELF::STV_DEFAULT);
+            bool is_hidden = (merged_vis == llvm::ELF::STV_HIDDEN ||
+                              merged_vis == llvm::ELF::STV_INTERNAL);
+            bool is_hidden_or_protected =
+                is_hidden || (merged_vis == llvm::ELF::STV_PROTECTED);
+
+            bool version_local = version_script_.has_script &&
+                                 version_script_.has_local_star &&
+                                 !version_script_.export_all &&
+                                 !version_script_.globals.count(sym.name);
+
+            bool exported_to_dso = st ? st->exported_to_dso : false;
+            bool is_exported_dyn =
+                !is_hidden && !version_local &&
+                (manifest_.is_shared || manifest_.export_dynamic ||
+                 (version_script_.has_script &&
+                  (version_script_.export_all ||
+                   version_script_.globals.count(sym.name))) ||
+                 exported_to_dso);
+
+            bool referenced_by_native = st ? st->referenced_by_native : false;
+            bool visible_outside_summary =
+                st ? st->visible_outside_summary : false;
+            bool in_undefined_roots = st ? st->is_undefined_root : false;
+
+            bool visible_to_regular_obj =
+                referenced_by_native || visible_outside_summary ||
+                is_exported_dyn || sym.is_used || sym.is_libcall ||
+                (!sym.section_name.empty() &&
+                 used_start_stop.count(sym.section_name)) ||
+                (!manifest_.entry_symbol.empty() &&
+                 sym.name == manifest_.entry_symbol) ||
+                in_undefined_roots;
+
+            bool final_in_linkage_unit =
+                st != nullptr &&
+                (st->owner_kind == OwnerKind::Bitcode ||
+                 st->owner_kind == OwnerKind::NativeObj) &&
+                !st->owner_is_absolute &&
+                (!manifest_.is_shared || is_hidden_or_protected);
+
+            if (!sym.is_undefined && sym.guid != 0 &&
+                (visible_to_regular_obj || final_in_linkage_unit)) {
+              llvm::lto::SymbolResolution res;
+              res.Prevailing = prevailing;
+              res.VisibleToRegularObj = visible_to_regular_obj;
+              res.FinalDefinitionInLinkageUnit = final_in_linkage_unit;
+              res.ExportDynamic = is_exported_dyn;
+              res.LinkerRedefined = false;
+              mod.symbols.push_back(ResolvedBitcodeSymbol{sym.guid, res});
+            }
+
+            if (prevailing && sym.guid != 0) {
+              guids.prevailing.push_back(sym.guid);
+              if (visible_to_regular_obj) {
+                guids.preserved.push_back(sym.guid);
+              }
+              if (visible_to_regular_obj ||
+                  (st != nullptr && st->bc_partition == kPartitionExternal)) {
+                guids.exported.push_back(sym.guid);
+              }
+            }
           }
+        }
+      };
+
+      if (workers <= 1) {
+        worker_fn();
+      } else {
+        std::vector<std::thread> threads;
+        threads.reserve(workers);
+        for (unsigned t = 0; t < workers; ++t) {
+          threads.emplace_back(worker_fn);
+        }
+        for (std::thread &th : threads) {
+          th.join();
         }
       }
+    }
 
-      out.bitcode_modules.push_back(std::move(mod));
+    size_t total_seen = 0;
+    size_t total_prevailing = 0;
+    size_t total_preserved = 0;
+    size_t total_exported = 0;
+    for (const PerModGuids &g : per_mod_guids) {
+      total_seen += g.seen.size();
+      total_prevailing += g.prevailing.size();
+      total_preserved += g.preserved.size();
+      total_exported += g.exported.size();
+    }
+    out.all_seen_bitcode_guids.reserve(total_seen);
+    out.all_prevailing_bitcode_guids.reserve(total_prevailing);
+    out.preserved_guids.reserve(total_preserved);
+    out.exported_guids.reserve(total_exported);
+    out.prevailing_module_by_guid.reserve(total_prevailing);
+
+    for (size_t pos = 0; pos < part_indices.size(); ++pos) {
+      const PerModGuids &g = per_mod_guids[pos];
+      out.all_seen_bitcode_guids.insert(g.seen.begin(), g.seen.end());
+      out.all_prevailing_bitcode_guids.insert(g.prevailing.begin(),
+                                              g.prevailing.end());
+      out.preserved_guids.insert(g.preserved.begin(), g.preserved.end());
+      out.exported_guids.insert(g.exported.begin(), g.exported.end());
+
+      for (llvm::GlobalValue::GUID guid : g.prevailing) {
+        auto [it, inserted] = out.prevailing_module_by_guid.try_emplace(guid, pos);
+        if (!inserted && it->second != pos) {
+          out.prevailing_guid_collisions.emplace_back(guid, pos);
+        }
+      }
     }
 
     return kExitOk;
@@ -2088,8 +2165,10 @@ private:
   const ThinLinkManifest &manifest_;
   const VersionScriptInfo &version_script_;
   std::vector<ScannedInput> &scanned_;
+  unsigned num_threads_ = 1;
   std::vector<bool> participating_bitcode_;
   std::vector<bool> extracted_start_lib_;
+  std::vector<std::vector<SymState *>> bc_sym_states_;
   llvm::DenseSet<ArchiveCacheKey, ArchiveCacheKeyInfo> extracted_archive_members_;
   llvm::StringSet<> seen_comdats_;
   llvm::StringMap<SymState> symtab_;
@@ -2180,8 +2259,34 @@ int resolve_link_inputs(const ThinLinkManifest &manifest,
     }
   }
 
-  SymbolResolver resolver(manifest, version_script, scanned);
+  SymbolResolver resolver(manifest, version_script, scanned, num_threads);
   int resolve_rc = resolver.run(out, err);
+
+  if (!file_indices.empty()) {
+    unsigned free_workers = std::min<unsigned>(
+        std::max(1u, num_threads), static_cast<unsigned>(file_indices.size()));
+    if (free_workers > 1) {
+      std::atomic<size_t> next_free{0};
+      auto free_fn = [&]() {
+        while (true) {
+          size_t pos = next_free.fetch_add(1, std::memory_order_relaxed);
+          if (pos >= file_indices.size()) {
+            break;
+          }
+          scanned[file_indices[pos]].files.clear();
+        }
+      };
+      std::vector<std::thread> threads;
+      threads.reserve(free_workers);
+      for (unsigned t = 0; t < free_workers; ++t) {
+        threads.emplace_back(free_fn);
+      }
+      for (std::thread &th : threads) {
+        th.join();
+      }
+    }
+  }
+
   if (resolve_rc == kExitOk) {
     out.summary_cache_hits = cache_hits.load(std::memory_order_relaxed);
     out.summary_cache_misses = cache_misses.load(std::memory_order_relaxed);

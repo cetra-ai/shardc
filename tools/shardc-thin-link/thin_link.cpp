@@ -2,6 +2,7 @@
 #include "thin_link.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Analysis/StackSafetyAnalysis.h"
 #include "llvm/Bitcode/BitcodeReader.h"
@@ -61,15 +62,35 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
     return kExitUnsupported;
   }
 
+  const size_t num_modules = resolved.bitcode_modules.size();
+  const unsigned workers = std::min<unsigned>(
+      std::max(1u, num_threads), static_cast<unsigned>(num_modules));
+
   // Stage 1: Sequential summary loading into ModuleSummaryIndex.
   // MemoryBuffers were already read in parallel in Stage 1 of resolve_link_inputs.
   const Clock::time_point t_summary_start = Clock::now();
   llvm::ModuleSummaryIndex CombinedIndex(/*HaveGVs=*/false);
+  llvm::DenseMap<llvm::StringRef, llvm::GVSummaryMapTy>
+      ModuleToDefinedGVSummaries;
+  ModuleToDefinedGVSummaries.reserve(num_modules);
+  bool any_uncached_fallback = false;
+  std::vector<const char *> mod_interned_ptrs(num_modules, nullptr);
+  std::vector<llvm::StringRef> mod_interned_refs(num_modules);
 
-  for (ResolvedBitcodeModule &mod : resolved.bitcode_modules) {
+  for (size_t mod_idx = 0; mod_idx < num_modules; ++mod_idx) {
+    ResolvedBitcodeModule &mod = resolved.bitcode_modules[mod_idx];
     if (mod.cached_summary.has_value()) {
+      llvm::GVSummaryMapTy defined_map;
       if (apply_cached_summary_module(*mod.cached_summary, mod.canonical_path,
-                                      CombinedIndex)) {
+                                      CombinedIndex, &defined_map)) {
+        auto it = CombinedIndex.modulePaths().find(mod.canonical_path);
+        if (it != CombinedIndex.modulePaths().end()) {
+          mod_interned_refs[mod_idx] = it->first();
+          mod_interned_ptrs[mod_idx] = it->first().data();
+          ModuleToDefinedGVSummaries[it->first()] = std::move(defined_map);
+        } else {
+          mod_interned_refs[mod_idx] = mod.canonical_path;
+        }
         continue;
       }
       mod.cached_summary.reset();
@@ -112,11 +133,20 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
       return kExitUnsupported;
     }
 
+    any_uncached_fallback = true;
     if (llvm::Error ReadErr =
             ContentsOrErr->Mods[0].readSummary(CombinedIndex, mod.canonical_path)) {
       err = "failed reading ThinLTO summary for '" + mod.path +
             "': " + llvm::toString(std::move(ReadErr));
       return kExitError;
+    }
+    auto it = CombinedIndex.modulePaths().find(mod.canonical_path);
+    if (it != CombinedIndex.modulePaths().end()) {
+      mod_interned_refs[mod_idx] = it->first();
+      mod_interned_ptrs[mod_idx] = it->first().data();
+    } else {
+      mod_interned_refs[mod_idx] = mod.canonical_path;
+      mod_interned_ptrs[mod_idx] = nullptr;
     }
   }
   const Clock::time_point t_summary_end = Clock::now();
@@ -124,33 +154,76 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
   // Stage 2: Apply per-symbol resolutions and run LLVM ThinLTO global analysis.
   const Clock::time_point t_analyze_start = Clock::now();
 
-  for (const ResolvedBitcodeModule &mod : resolved.bitcode_modules) {
-    for (const ResolvedBitcodeSymbol &sym : mod.symbols) {
-      if (sym.guid == 0) {
-        continue;
-      }
-      llvm::ValueInfo VI = CombinedIndex.getValueInfo(sym.guid);
-      if (!VI) {
-        continue;
-      }
-      for (const auto &S : VI.getSummaryList()) {
-        if (S->modulePath() == mod.canonical_path) {
+  if (any_uncached_fallback) {
+    ModuleToDefinedGVSummaries.clear();
+    CombinedIndex.collectDefinedGVSummariesPerModule(
+        ModuleToDefinedGVSummaries);
+    for (size_t mod_idx = 0; mod_idx < num_modules; ++mod_idx) {
+      ModuleToDefinedGVSummaries.try_emplace(mod_interned_refs[mod_idx]);
+    }
+  }
+
+  {
+    const auto &defined_by_mod = ModuleToDefinedGVSummaries;
+    std::atomic<size_t> next_res_idx{0};
+    auto res_worker = [&]() {
+      while (true) {
+        const size_t mod_idx =
+            next_res_idx.fetch_add(1, std::memory_order_relaxed);
+        if (mod_idx >= num_modules) {
+          break;
+        }
+        const ResolvedBitcodeModule &mod = resolved.bitcode_modules[mod_idx];
+        if (mod.symbols.empty()) {
+          continue;
+        }
+        auto mod_it = defined_by_mod.find(mod_interned_refs[mod_idx]);
+        if (mod_it == defined_by_mod.end()) {
+          continue;
+        }
+        const llvm::GVSummaryMapTy &defined_map = mod_it->second;
+        for (const ResolvedBitcodeSymbol &sym : mod.symbols) {
+          auto sym_it = defined_map.find(sym.guid);
+          if (sym_it == defined_map.end()) {
+            continue;
+          }
           if (sym.res.VisibleToRegularObj) {
-            S->setCanAutoHide(false);
+            sym_it->second->setCanAutoHide(false);
           }
           if (sym.res.FinalDefinitionInLinkageUnit) {
-            S->setDSOLocal(true);
+            sym_it->second->setDSOLocal(true);
           }
         }
+      }
+    };
+
+    if (workers <= 1) {
+      res_worker();
+    } else {
+      std::vector<std::thread> threads;
+      threads.reserve(workers);
+      for (unsigned t = 0; t < workers; ++t) {
+        threads.emplace_back(res_worker);
+      }
+      for (std::thread &th : threads) {
+        th.join();
       }
     }
   }
 
-  llvm::DenseMap<llvm::StringRef, llvm::GVSummaryMapTy>
-      ModuleToDefinedGVSummaries;
-  CombinedIndex.collectDefinedGVSummariesPerModule(ModuleToDefinedGVSummaries);
-  for (const auto &mod : resolved.bitcode_modules) {
-    ModuleToDefinedGVSummaries.try_emplace(mod.canonical_path);
+  llvm::DenseMap<llvm::GlobalValue::GUID, const char *> prevailing_mod_ptr;
+  prevailing_mod_ptr.reserve(resolved.prevailing_module_by_guid.size());
+  for (const auto &[guid, mod_idx] : resolved.prevailing_module_by_guid) {
+    if (mod_interned_ptrs[mod_idx] != nullptr) {
+      prevailing_mod_ptr.try_emplace(guid, mod_interned_ptrs[mod_idx]);
+    }
+  }
+  llvm::DenseSet<std::pair<llvm::GlobalValue::GUID, const char *>>
+      prevailing_overflow;
+  for (const auto &[guid, mod_idx] : resolved.prevailing_guid_collisions) {
+    if (mod_interned_ptrs[mod_idx] != nullptr) {
+      prevailing_overflow.insert({guid, mod_interned_ptrs[mod_idx]});
+    }
   }
 
   auto isPrevailingSummary = [&](llvm::GlobalValue::GUID GUID,
@@ -158,9 +231,13 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
     if (llvm::GlobalValue::isLocalLinkage(S->linkage())) {
       return true;
     }
-    auto It = resolved.prevailing_guids_by_module.find(S->modulePath());
-    return It != resolved.prevailing_guids_by_module.end() &&
-           It->second.count(GUID) != 0;
+    const char *mod_ptr = S->modulePath().data();
+    auto It = prevailing_mod_ptr.find(GUID);
+    if (It != prevailing_mod_ptr.end() && It->second == mod_ptr) {
+      return true;
+    }
+    return !prevailing_overflow.empty() &&
+           prevailing_overflow.count({GUID, mod_ptr}) != 0;
   };
 
   auto isPrevailingType = [&](llvm::GlobalValue::GUID GUID) {
@@ -216,7 +293,6 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
     return kExitError;
   }
 
-  const size_t num_modules = resolved.bitcode_modules.size();
   std::vector<DistJob> jobs(num_modules);
 
   std::atomic<bool> has_error{false};
@@ -230,8 +306,6 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
     }
   };
 
-  const unsigned workers = std::min<unsigned>(
-      std::max(1u, num_threads), static_cast<unsigned>(num_modules));
   std::atomic<size_t> next_idx{0};
 
   auto emit_worker = [&]() {
