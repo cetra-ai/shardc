@@ -3774,6 +3774,14 @@ async fn handle_dtlto_ipc_connection(
             let (ctx, thin_link_bin, bwrap_bin) = match preflight {
                 Ok(ok) => ok,
                 Err(reason) => {
+                    {
+                        let mut tel = abort_state
+                            .telemetry
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let short: String = reason.chars().take(120).collect();
+                        tel.thin_link_backend = format!("fail_open:{short}");
+                    }
                     tracing::info!(
                         job_id = %job_id,
                         reason = %reason,
@@ -3914,6 +3922,14 @@ async fn handle_dtlto_ipc_connection(
                     }
                 }
                 crate::worker::thin_link::ThinLinkOutcome::Ineligible(reason) => {
+                    {
+                        let mut tel = abort_state
+                            .telemetry
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let short: String = reason.chars().take(120).collect();
+                        tel.thin_link_backend = format!("ineligible:{short}");
+                    }
                     tracing::info!(
                         job_id = %job_id,
                         reason = %reason,
@@ -3922,6 +3938,14 @@ async fn handle_dtlto_ipc_connection(
                     crate::worker::lld_driver::LldDtltoIpcResponse::err(false, reason)
                 }
                 crate::worker::thin_link::ThinLinkOutcome::Failed(reason) => {
+                    {
+                        let mut tel = abort_state
+                            .telemetry
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let short: String = reason.chars().take(120).collect();
+                        tel.thin_link_backend = format!("failed:{short}");
+                    }
                     tracing::warn!(
                         job_id = %job_id,
                         reason = %reason,
@@ -6743,7 +6767,15 @@ fn build_dtlto_job_telemetry(
             materialize_ms: phase.materialize_ms,
             final_link_ms,
             prelink_hit: phase.prelink_hit,
-            prelink_miss_reason: phase.prelink_miss_reason,
+            prelink_miss_reason: if !phase.prelink_hit && !phase.thin_link_backend.is_empty() {
+                if phase.prelink_miss_reason.is_empty() {
+                    phase.thin_link_backend
+                } else {
+                    format!("{}|{}", phase.prelink_miss_reason, phase.thin_link_backend)
+                }
+            } else {
+                phase.prelink_miss_reason
+            },
             used_mold: phase.used_mold,
             coord_head_ms: 0,
             fleet_compute_ms: 0,

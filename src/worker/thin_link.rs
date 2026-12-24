@@ -276,14 +276,261 @@ fn is_host_system_lib_dir(dir: &str) -> bool {
         || dir.starts_with("/lib64/")
 }
 
-fn resolve_library_flag(
+/// Expands small ASCII GNU `ld` library scripts (such as Ubuntu's `libgcc_s.so`
+/// `GROUP ( libgcc_s.so.1 -lgcc )` or `libc.so` `GROUP ( libc.so.6 libc_nonshared.a AS_NEEDED ( ... ) )`)
+/// into concrete `ThinLinkInputEntry` items using the linker's active search paths.
+/// Returns `Ok(Some(entries))` if `host_path` is a supported GNU ld script, `Ok(None)` if it is
+/// a normal ELF/archive/bitcode file, or `Err(reason)` if it is an unsupported script directive.
+fn try_expand_gnu_ld_lib_script(
+    sandbox_path: &str,
+    host_path: &Path,
+    static_mode: bool,
+    search_dirs: &[String],
+    target_triple: &str,
+    sandbox_cwd: &str,
+    roots: &HostStagePathRoots,
+    depth: usize,
+) -> Result<Option<Vec<ThinLinkInputEntry>>, String> {
+    if depth > 4 {
+        return Err(format!("linker script recursion too deep for {sandbox_path}"));
+    }
+    let meta = match std::fs::metadata(host_path) {
+        Ok(m) if m.is_file() && m.len() <= 8192 => m,
+        _ => return Ok(None),
+    };
+    if meta.len() == 0 {
+        return Ok(None);
+    }
+    let bytes = match std::fs::read(host_path) {
+        Ok(b) => b,
+        Err(_) => return Ok(None),
+    };
+    // Fast skip for ELF, GNU ar, LLVM bitcode, and binary files.
+    if bytes.starts_with(b"\x7fELF")
+        || bytes.starts_with(b"!<arch>\n")
+        || bytes.starts_with(b"!<thin>\n")
+        || bytes.starts_with(b"BC\xc0\xde")
+        || bytes.starts_with(b"\xde\xc0\x17\x0b")
+        || bytes.contains(&0)
+    {
+        return Ok(None);
+    }
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
+        return Ok(None);
+    };
+
+    // Strip /* ... */ block comments and # line comments.
+    let mut stripped = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            if i + 1 >= chars.len() {
+                return Err(format!("unclosed comment in linker script {sandbox_path}"));
+            }
+            i += 2;
+            stripped.push(' ');
+        } else if chars[i] == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else {
+            stripped.push(chars[i]);
+            i += 1;
+        }
+    }
+
+    // Tokenize into words, '(', ')'.
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in stripped.chars() {
+        if in_quotes {
+            if ch == '"' {
+                in_quotes = false;
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                in_quotes = true;
+            }
+            '(' | ')' => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                tokens.push(ch.to_string());
+            }
+            c if c.is_whitespace() || c == ',' => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    if !matches!(
+        tokens.first().map(String::as_str),
+        Some("GROUP" | "INPUT" | "OUTPUT_FORMAT")
+    ) {
+        return Ok(None);
+    }
+
+    let script_dir = Path::new(sandbox_path)
+        .parent()
+        .and_then(|p| p.to_str())
+        .unwrap_or("/");
+    let mut out = Vec::new();
+    let mut t = 0usize;
+    let mut saw_group = false;
+
+    while t < tokens.len() {
+        match tokens[t].as_str() {
+            "OUTPUT_FORMAT" => {
+                t += 1;
+                if t >= tokens.len() || tokens[t] != "(" {
+                    return Err(format!("malformed OUTPUT_FORMAT in {sandbox_path}"));
+                }
+                let mut parens = 0usize;
+                while t < tokens.len() {
+                    if tokens[t] == "(" {
+                        parens += 1;
+                    } else if tokens[t] == ")" {
+                        parens -= 1;
+                        if parens == 0 {
+                            t += 1;
+                            break;
+                        }
+                    }
+                    t += 1;
+                }
+            }
+            "GROUP" | "INPUT" => {
+                saw_group = true;
+                t += 1;
+                if t >= tokens.len() || tokens[t] != "(" {
+                    return Err(format!("malformed GROUP/INPUT in {sandbox_path}"));
+                }
+                t += 1;
+                let mut as_needed_depth = 0usize;
+                while t < tokens.len() {
+                    let tok = tokens[t].as_str();
+                    if tok == ")" {
+                        t += 1;
+                        if as_needed_depth > 0 {
+                            as_needed_depth -= 1;
+                            out.push(ThinLinkInputEntry::marker(ThinLinkInputKind::NoAsNeeded));
+                        } else {
+                            break;
+                        }
+                        continue;
+                    }
+                    if tok == "AS_NEEDED" {
+                        t += 1;
+                        if t >= tokens.len() || tokens[t] != "(" {
+                            return Err(format!("malformed AS_NEEDED in {sandbox_path}"));
+                        }
+                        t += 1;
+                        as_needed_depth += 1;
+                        out.push(ThinLinkInputEntry::marker(ThinLinkInputKind::AsNeeded));
+                        continue;
+                    }
+                    t += 1;
+                    if let Some(lib_name) = tok.strip_prefix("-l") {
+                        let resolved = resolve_library_flag_entries(
+                            lib_name,
+                            static_mode,
+                            search_dirs,
+                            target_triple,
+                            sandbox_cwd,
+                            roots,
+                            depth + 1,
+                        )?;
+                        out.extend(resolved);
+                    } else if tok.starts_with('/') {
+                        let norm = normalize_sandbox_path(tok, "/")?;
+                        let sub = if is_host_system_lib_dir(&norm) {
+                            try_expand_gnu_ld_lib_script(
+                                &norm,
+                                Path::new(&norm),
+                                static_mode,
+                                search_dirs,
+                                target_triple,
+                                sandbox_cwd,
+                                roots,
+                                depth + 1,
+                            )?
+                        } else {
+                            None
+                        };
+                        if let Some(expanded) = sub {
+                            out.extend(expanded);
+                        } else {
+                            out.push(ThinLinkInputEntry::file(norm, String::new()));
+                        }
+                    } else if !tok.contains('/') && !tok.contains('\\') && tok != "." && tok != ".." {
+                        // Relative filename (e.g. `libgcc_s.so.1` in Ubuntu's `libgcc_s.so`):
+                        // search script_dir first, then search_dirs + target default dirs.
+                        let mut dirs_with_script = Vec::with_capacity(search_dirs.len() + 1);
+                        dirs_with_script.push(script_dir.to_string());
+                        dirs_with_script.extend(search_dirs.iter().cloned());
+                        let lit = format!(":{tok}");
+                        let resolved = resolve_library_flag_entries(
+                            &lit,
+                            static_mode,
+                            &dirs_with_script,
+                            target_triple,
+                            sandbox_cwd,
+                            roots,
+                            depth + 1,
+                        )?;
+                        out.extend(resolved);
+                    } else {
+                        return Err(format!(
+                            "unsupported token {tok:?} inside linker script {sandbox_path}"
+                        ));
+                    }
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unsupported directive {other:?} in linker script {sandbox_path}"
+                ));
+            }
+        }
+    }
+
+    if saw_group {
+        Ok(Some(out))
+    } else {
+        Ok(None)
+    }
+}
+
+fn resolve_library_flag_entries(
     lib_spec: &str,
     static_mode: bool,
     search_dirs: &[String],
     target_triple: &str,
     sandbox_cwd: &str,
     roots: &HostStagePathRoots,
-) -> Result<String, String> {
+    depth: usize,
+) -> Result<Vec<ThinLinkInputEntry>, String> {
     if lib_spec.is_empty() || lib_spec.contains('\0') {
         return Err("empty or NUL-containing -l library name".to_string());
     }
@@ -315,18 +562,49 @@ fn resolve_library_flag(
                 format!("{dir}/{filename}")
             };
             if is_host_system_lib_dir(dir) {
-                if Path::new(&cand).is_file() {
-                    return Ok(cand);
+                let host_p = Path::new(&cand);
+                if host_p.is_file() {
+                    if let Some(expanded) = try_expand_gnu_ld_lib_script(
+                        &cand,
+                        host_p,
+                        static_mode,
+                        search_dirs,
+                        target_triple,
+                        sandbox_cwd,
+                        roots,
+                        depth,
+                    )? {
+                        return Ok(expanded);
+                    }
+                    return Ok(vec![ThinLinkInputEntry::file(cand, String::new())]);
                 }
             } else if let Ok(resolved) = resolve_sandbox_arg_to_host_file(&cand, sandbox_cwd, roots) {
-                let exists = match resolved {
-                    ResolvedSandboxFile::ReadOnly { host_path, .. } => host_path.is_file(),
+                let host_opt = match resolved {
+                    ResolvedSandboxFile::ReadOnly { host_path, .. } => {
+                        host_path.is_file().then_some(host_path)
+                    }
                     ResolvedSandboxFile::Writable { root_dir, rel_path } => {
-                        safe_fs::open_confined_regular_file(&root_dir, &rel_path).is_ok()
+                        if safe_fs::open_confined_regular_file(&root_dir, &rel_path).is_ok() {
+                            Some(root_dir.join(rel_path))
+                        } else {
+                            None
+                        }
                     }
                 };
-                if exists {
-                    return Ok(cand);
+                if let Some(host_p) = host_opt {
+                    if let Some(expanded) = try_expand_gnu_ld_lib_script(
+                        &cand,
+                        &host_p,
+                        static_mode,
+                        search_dirs,
+                        target_triple,
+                        sandbox_cwd,
+                        roots,
+                        depth,
+                    )? {
+                        return Ok(expanded);
+                    }
+                    return Ok(vec![ThinLinkInputEntry::file(cand, String::new())]);
                 }
             }
         }
@@ -738,15 +1016,16 @@ pub fn build_thin_link_manifest(
             &["--library=", "-library=", "-l"],
             &["-l", "--library", "-library"],
         )? {
-            let resolved_sandbox = resolve_library_flag(
+            let resolved_entries = resolve_library_flag_entries(
                 lib_spec,
                 static_mode,
                 &search_dirs,
                 target_triple,
                 sandbox_cwd,
                 roots,
+                0,
             )?;
-            inputs.push(ThinLinkInputEntry::file(resolved_sandbox, String::new()));
+            inputs.extend(resolved_entries);
             continue;
         }
 
@@ -2920,6 +3199,53 @@ mv -f "$tmp_dl" "$dest"
                 &digests,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn build_manifest_expands_libgcc_s_group_script_with_dash_l() {
+        let tmp = tempfile::tempdir().unwrap();
+        let job_dir = tmp.path().join("job");
+        let native_dir = job_dir.join("native");
+        fs::create_dir_all(&native_dir).unwrap();
+        fs::write(
+            native_dir.join("libgcc_s.so"),
+            "/* GNU ld script */\nGROUP ( libgcc_s.so.1 -lgcc )\n",
+        )
+        .unwrap();
+        fs::write(native_dir.join("libgcc_s.so.1"), b"\x7fELFdummyso").unwrap();
+        fs::write(native_dir.join("libgcc.a"), b"!<arch>\ndummyar").unwrap();
+
+        let roots = test_roots(&job_dir, tmp.path());
+        let digests = HashMap::new();
+        let lld_args: Vec<String> = [
+            "-L",
+            "/__shardc__/native",
+            "/__shardc__/dtlto/mod0.bc",
+            "-lgcc_s",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        let m = build_thin_link_manifest(
+            &lld_args,
+            "/__shardc__/ws",
+            "x86_64-unknown-linux-gnu",
+            THIN_LINK_EMIT_SUBDIR,
+            &roots,
+            &digests,
+        )
+        .expect("libgcc_s.so GROUP script should expand cleanly");
+
+        let paths: Vec<&str> = m.inputs.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/__shardc__/dtlto/mod0.bc",
+                "/__shardc__/native/libgcc_s.so.1",
+                "/__shardc__/native/libgcc.a",
+            ]
         );
     }
 }
