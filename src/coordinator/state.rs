@@ -697,6 +697,10 @@ pub struct DispatchAccess {
 
 const DTLTO_RECENT_CLUSTERS_CAP: usize = 64;
 const DTLTO_LOCALITY_MAX_LOAD_SKEW: usize = 2;
+/// Bitcode slices at or above this raw size (8 MiB) are spread across workers
+/// (ignoring cluster affinity) so multi-dozen-second stragglers do not pile
+/// onto a single worker's L3 cache and memory bandwidth.
+const DTLTO_GIANT_TASK_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 struct DtltoClusterRing {
@@ -740,6 +744,7 @@ struct WorkerSessionEntry {
     active_jobs: HashSet<String>,
     active_bitcode_tasks: HashSet<String>,
     active_dtlto_tasks: HashSet<String>,
+    active_giant_dtlto_tasks: HashSet<String>,
     parked_dtlto_leaders: HashSet<String>,
     reserved_extra_slots: HashMap<String, usize>,
     dtlto_recent_clusters: DtltoClusterRing,
@@ -3408,6 +3413,7 @@ impl CoordinatorState {
                 active_jobs: HashSet::new(),
                 active_bitcode_tasks: HashSet::new(),
                 active_dtlto_tasks: HashSet::new(),
+                active_giant_dtlto_tasks: HashSet::new(),
                 parked_dtlto_leaders: HashSet::new(),
                 reserved_extra_slots: HashMap::new(),
                 dtlto_recent_clusters: DtltoClusterRing::default(),
@@ -9104,6 +9110,7 @@ impl CoordinatorState {
                 && worker.session_id == session_id
             {
                 worker.active_dtlto_tasks.remove(&done.task_id);
+                worker.active_giant_dtlto_tasks.remove(&done.task_id);
                 worker.reserved_extra_slots.remove(&done.task_id);
                 refresh_worker_idle_locked(worker, now_secs);
                 worker.last_heartbeat = Instant::now();
@@ -10002,8 +10009,10 @@ impl CoordinatorState {
                         .min()
                         .unwrap_or(0);
                     let cluster = task.job_spec.cluster_affinity_digest.as_str();
+                    let is_giant = task.job_spec.primary_bc_raw_size >= DTLTO_GIANT_TASK_BYTES;
                     let is_locality_eligible = |w: &WorkerSessionEntry| -> bool {
-                        !cluster.is_empty()
+                        !is_giant
+                            && !cluster.is_empty()
                             && w.dtlto_recent_clusters.contains(cluster)
                             && worker_active_load(w)
                                 <= min_load.saturating_add(DTLTO_LOCALITY_MAX_LOAD_SKEW)
@@ -10030,6 +10039,15 @@ impl CoordinatorState {
                                 std::cmp::Ordering::Equal
                             };
                             mem_ord
+                                .then_with(|| {
+                                    if is_giant {
+                                        a.active_giant_dtlto_tasks
+                                            .len()
+                                            .cmp(&b.active_giant_dtlto_tasks.len())
+                                    } else {
+                                        std::cmp::Ordering::Equal
+                                    }
+                                })
                                 .then_with(|| is_locality_eligible(b).cmp(&is_locality_eligible(a)))
                                 .then_with(|| {
                                     cmp_shard_worker(a, b, 500.0, Some(batch.namespace.as_str()))
@@ -10267,6 +10285,9 @@ impl CoordinatorState {
                     .get_mut(&chosen_peer_id)
                     .expect("chosen peer exists");
                 peer.active_dtlto_tasks.insert(task_id.clone());
+                if task.job_spec.primary_bc_raw_size >= DTLTO_GIANT_TASK_BYTES {
+                    peer.active_giant_dtlto_tasks.insert(task_id.clone());
+                }
                 if extra_slots > 0 {
                     peer.reserved_extra_slots
                         .insert(task_id.clone(), extra_slots);
@@ -14445,6 +14466,7 @@ fn cancel_dtlto_batch_locked(
                 && peer.session_id == task.session_id
             {
                 peer.active_dtlto_tasks.remove(&task_id);
+                peer.active_giant_dtlto_tasks.remove(&task_id);
                 peer.reserved_extra_slots.remove(&task_id);
                 refresh_worker_idle_locked(peer, now_secs);
                 cleanup.cancel_peer_tasks.push((
@@ -17539,6 +17561,7 @@ mod tests {
                 active_jobs: HashSet::new(),
                 active_bitcode_tasks: HashSet::new(),
                 active_dtlto_tasks: HashSet::new(),
+                active_giant_dtlto_tasks: HashSet::new(),
                 parked_dtlto_leaders: HashSet::new(),
                 reserved_extra_slots: HashMap::new(),
                 dtlto_recent_clusters: DtltoClusterRing::default(),
@@ -39372,5 +39395,140 @@ mod tests {
             JobEvent::Failed("done".to_string()),
         );
         drop(tiny_waiter);
+    }
+
+    #[test]
+    fn dtlto_giant_tasks_spread_across_workers_ignoring_cluster_locality() {
+        use crate::proto::{DtltoClangBackend, ThinLtoBatchSubmit, ThinLtoJobSpec};
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                dtlto_transient_cas_max_bytes: 16 * 1024 * 1024,
+                dtlto_max_parked_leaders_per_worker: 4,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let reg_worker = |id: &str, has_clang: bool| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(64);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let backends = if has_clang {
+                vec![DtltoClangBackend {
+                    llvm_major: 23,
+                    supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut tc = sharding_toolchain(true);
+            tc.supports_bundled_rust_lld = true;
+            tc.supports_sysroot_lld_linking = true;
+            tc.supports_dtlto_leader = true;
+            state.register_worker(
+                sid,
+                WorkerRegister {
+                    worker_id: id.to_string(),
+                    sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    toolchains: vec![tc],
+                    dtlto_clang_backends: backends,
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            );
+            (sid, rx)
+        };
+
+        let (sid_l, _rx_l) = reg_worker("w-leader", false);
+        let mut req_job = sharding_request();
+        req_job.allow_cgu_sharding = false;
+        let leader_job = match state.try_assign_job_for_waiter(&req_job, None, None, false) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        state
+            .park_dtlto_leader_job("w-leader", sid_l, &leader_job.job_id)
+            .unwrap();
+
+        let (_sid_a, mut rx_a) = reg_worker("w-peer-a", true);
+        let (_sid_b, mut rx_b) = reg_worker("w-peer-b", true);
+
+        let shared_cluster = blake3::hash(b"same-giant-cluster").to_hex().to_string();
+        let bc0 = b"giant-bc-0";
+        let bc1 = b"giant-bc-1";
+        let idx0 = b"giant-idx-0";
+        let idx1 = b"giant-idx-1";
+        let d_bc0 = blake3::hash(bc0).to_hex().to_string();
+        let d_bc1 = blake3::hash(bc1).to_hex().to_string();
+        let d_idx0 = blake3::hash(idx0).to_hex().to_string();
+        let d_idx1 = blake3::hash(idx1).to_hex().to_string();
+
+        let mk_giant = |idx: u32, bc_d: &str, idx_d: &str| ThinLtoJobSpec {
+            job_index: idx,
+            primary_bc_name: format!("giant{idx}.bc"),
+            primary_bc_digest: bc_d.to_string(),
+            index_bc_name: format!("giant{idx}.thinlto.bc"),
+            index_bc_digest: idx_d.to_string(),
+            imports: Vec::new(),
+            primary_bc_raw_size: DTLTO_GIANT_TASK_BYTES,
+            cluster_affinity_digest: shared_cluster.clone(),
+            dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
+        };
+
+        let (req, hits) = state.submit_dtlto_batch(
+            "w-leader",
+            sid_l,
+            None,
+            ThinLtoBatchSubmit {
+                batch_id: "b-giant-spread".to_string(),
+                parent_job_id: leader_job.job_id.clone(),
+                llvm_major: 23,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O3".to_string()],
+                jobs: vec![mk_giant(0, &d_bc0, &d_idx0), mk_giant(1, &d_bc1, &d_idx1)],
+                input_sizes: Vec::new(),
+            },
+        );
+        assert!(req.rejected_reason.is_empty());
+        assert!(hits.is_empty());
+
+        for (d, payload) in [
+            (&d_bc0, bc0.as_slice()),
+            (&d_bc1, bc1.as_slice()),
+            (&d_idx0, idx0.as_slice()),
+            (&d_idx1, idx1.as_slice()),
+        ] {
+            let guard = state
+                .dtlto_transient
+                .reserve_upload_bytes(payload.len() as u64)
+                .unwrap();
+            let mut writer = state.dtlto_transient.begin_write(d).unwrap();
+            writer.write_chunk(payload).unwrap();
+            let pin = state
+                .dtlto_transient
+                .commit_and_pin(writer, guard, d, "", "")
+                .unwrap();
+            state
+                .record_dtlto_transient_blob_pinned("b-giant-spread", d, pin)
+                .unwrap();
+        }
+        state
+            .mark_dtlto_batch_inputs_ready("w-leader", sid_l, "b-giant-spread", &leader_job.job_id)
+            .unwrap();
+
+        // Both peer workers must receive exactly 1 giant task (not 2 on one worker via cluster_affinity).
+        let got_a = rx_a.try_recv().ok();
+        let got_b = rx_b.try_recv().ok();
+        assert!(got_a.is_some(), "expected w-peer-a to receive 1 giant task");
+        assert!(got_b.is_some(), "expected w-peer-b to receive 1 giant task");
+        assert!(rx_a.try_recv().is_err(), "w-peer-a must not receive 2 giant tasks");
+        assert!(rx_b.try_recv().is_err(), "w-peer-b must not receive 2 giant tasks");
     }
 }
