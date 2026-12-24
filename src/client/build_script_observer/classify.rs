@@ -312,6 +312,9 @@ pub(crate) struct ObserverState {
     out_dir_symlink_free: bool,
     private_tmp_dir_symlink_free: bool,
     manifest_dir_symlink_free: bool,
+    out_dir_fast_root_safe: bool,
+    private_tmp_dir_fast_root_safe: bool,
+    manifest_dir_fast_root_safe: bool,
 }
 
 impl ObserverState {
@@ -435,6 +438,11 @@ impl ObserverState {
             )
             .is_ok()
             && is_tree_symlink_and_git_free(&manifest_dir.lexical, MAX_MANIFEST_SCAN_ENTRIES);
+        let out_dir_fast_root_safe = is_fast_root_safe(&out_dir.lexical, &abs_outer_path_prefix);
+        let private_tmp_dir_fast_root_safe =
+            is_fast_root_safe(&private_tmp_pair.lexical, &abs_outer_path_prefix);
+        let manifest_dir_fast_root_safe =
+            is_fast_root_safe(&manifest_dir.lexical, &abs_outer_path_prefix);
 
         Self {
             allow_tier2: config.allow_tier2,
@@ -474,6 +482,9 @@ impl ObserverState {
             out_dir_symlink_free,
             private_tmp_dir_symlink_free,
             manifest_dir_symlink_free,
+            out_dir_fast_root_safe,
+            private_tmp_dir_fast_root_safe,
+            manifest_dir_fast_root_safe,
         }
     }
 
@@ -938,6 +949,28 @@ impl ObserverState {
                 || self.private_tmp_dir_fd.is_some()
                 || self.manifest_dir_symlink_free)
         {
+            if (self.out_dir_symlink_free
+                && self.out_dir_fast_root_safe
+                && path_is_strictly_beneath_clean(&self.out_dir.lexical, base_dir, raw_path))
+                || (self.private_tmp_dir_symlink_free
+                    && self.private_tmp_dir_fast_root_safe
+                    && path_is_strictly_beneath_clean(
+                        &self.private_tmp_dir.lexical,
+                        base_dir,
+                        raw_path,
+                    ))
+                || (self.manifest_dir_symlink_free
+                    && self.manifest_dir_fast_root_safe
+                    && path_is_strictly_beneath_clean(
+                        &self.manifest_dir.lexical,
+                        base_dir,
+                        raw_path,
+                    ))
+            {
+                self.notifications_handled.fetch_add(1, Ordering::Relaxed);
+                return Some(SyscallReply::Continue);
+            }
+
             let joined = join_raw(base_dir, raw_path);
             if !has_git_component(&joined) && !path_has_parent_dir(&joined) {
                 let lexical_abs = lexical_clean(&joined);
@@ -1071,6 +1104,28 @@ impl ObserverState {
             {
                 return SyscallReply::Continue;
             }
+        }
+
+        if !restricted_openat2_resolve
+            && !matches!(kind, AccessKind::Exec)
+            && ((self.out_dir_symlink_free
+                && self.out_dir_fast_root_safe
+                && path_is_strictly_beneath_clean(&self.out_dir.lexical, base_dir, raw_path))
+                || (self.private_tmp_dir_symlink_free
+                    && self.private_tmp_dir_fast_root_safe
+                    && path_is_strictly_beneath_clean(
+                        &self.private_tmp_dir.lexical,
+                        base_dir,
+                        raw_path,
+                    )))
+        {
+            // `invalidate_scratch_fds_for_path` is unnecessary here: `path_is_strictly_beneath_clean`
+            // proves the path is strictly beneath `out_dir`/`private_tmp_dir` (never the root or an
+            // ancestor), `is_dir_shallow_symlink_free` rejects pre-existing subdirs so neither scratch
+            // root can contain the other, and `manifest_dir_symlink_free` enforces `!roots_overlap`
+            // with both. `manifest_dir` is intentionally omitted here because mutations in
+            // `manifest_dir` must still disqualify in Rule C.
+            return SyscallReply::Continue;
         }
 
         let joined = join_raw(base_dir, raw_path);
@@ -2680,6 +2735,78 @@ fn is_tree_symlink_and_git_free(root: &Path, max_entries: usize) -> bool {
         }
     }
     true
+}
+
+/// Returns `true` iff `root` is an absolute non-root path (`root != "/"`) that does not
+/// overlap any entry in `abs_outer_path_prefix` (in either prefix direction) and cannot
+/// contain or equal `/dev/tty`, `/etc/ld.so.preload`, or `/etc/malloc.conf`.
+fn is_fast_root_safe(root: &Path, abs_outer_path_prefix: &[PathBuf]) -> bool {
+    if !root.is_absolute() || root == Path::new("/") || has_git_component(root) {
+        return false;
+    }
+    if abs_outer_path_prefix
+        .iter()
+        .any(|p| root.starts_with(p) || p.starts_with(root))
+    {
+        return false;
+    }
+    for special in [
+        Path::new("/dev/tty"),
+        Path::new("/etc/ld.so.preload"),
+        Path::new("/etc/malloc.conf"),
+    ] {
+        if special.starts_with(root) || root.starts_with(special) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Zero-allocation byte-slice check: returns `true` iff `join(base_dir, raw_path)` is
+/// guaranteed to have no `..` or `.git` components and to lie strictly beneath `root`
+/// (with at least one real path component below `root`). Returns `false` conservatively
+/// on any `..`, `.git`, empty `raw_path`, non-strict match (`root/.`), or non-prefix.
+fn path_is_strictly_beneath_clean(root: &Path, base_dir: &Path, raw_path: &Path) -> bool {
+    let mut root_bytes = root.as_os_str().as_bytes();
+    while root_bytes.len() > 1 && root_bytes.ends_with(b"/") {
+        root_bytes = &root_bytes[..root_bytes.len() - 1];
+    }
+    if !root_bytes.starts_with(b"/") || root_bytes == b"/" {
+        return false;
+    }
+    let raw_bytes = raw_path.as_os_str().as_bytes();
+    if raw_bytes.is_empty() {
+        return false;
+    }
+    let has_dotdot_or_git =
+        |b: &[u8]| b.split(|&c| c == b'/').any(|seg| seg == b".." || seg == b".git");
+    let has_real_component =
+        |b: &[u8]| b.split(|&c| c == b'/').any(|seg| !seg.is_empty() && seg != b".");
+    if has_dotdot_or_git(raw_bytes) {
+        return false;
+    }
+    if raw_bytes[0] == b'/' {
+        raw_bytes.starts_with(root_bytes)
+            && raw_bytes.get(root_bytes.len()) == Some(&b'/')
+            && has_real_component(&raw_bytes[root_bytes.len() + 1..])
+    } else {
+        let mut base_bytes = base_dir.as_os_str().as_bytes();
+        if has_dotdot_or_git(base_bytes) {
+            return false;
+        }
+        while base_bytes.len() > 1 && base_bytes.ends_with(b"/") {
+            base_bytes = &base_bytes[..base_bytes.len() - 1];
+        }
+        if base_bytes == root_bytes {
+            has_real_component(raw_bytes)
+        } else if base_bytes.starts_with(root_bytes)
+            && base_bytes.get(root_bytes.len()) == Some(&b'/')
+        {
+            has_real_component(&base_bytes[root_bytes.len() + 1..]) || has_real_component(raw_bytes)
+        } else {
+            false
+        }
+    }
 }
 
 /// Returns `true` iff the Linux kernel proves that `rel` stays strictly beneath `root_fd`
@@ -6012,5 +6139,148 @@ mod tests {
         fs::write(bound_dir.join("c"), b"3").unwrap();
         assert!(!is_tree_symlink_and_git_free(&bound_dir, 2));
         assert!(is_tree_symlink_and_git_free(&bound_dir, 3));
+    }
+
+    #[test]
+    fn path_is_strictly_beneath_clean_handles_edge_cases() {
+        let root = Path::new("/tmp/out");
+        assert!(path_is_strictly_beneath_clean(
+            root,
+            root,
+            Path::new("conftest.c")
+        ));
+        assert!(path_is_strictly_beneath_clean(
+            root,
+            Path::new("/tmp/out/sub"),
+            Path::new(".")
+        ));
+        assert!(path_is_strictly_beneath_clean(
+            root,
+            Path::new("/"),
+            Path::new("/tmp/out/a/b.o")
+        ));
+        assert!(path_is_strictly_beneath_clean(
+            root,
+            Path::new("/"),
+            Path::new("/tmp/out//a")
+        ));
+
+        assert!(!path_is_strictly_beneath_clean(root, root, Path::new("")));
+        assert!(!path_is_strictly_beneath_clean(root, root, Path::new(".")));
+        assert!(!path_is_strictly_beneath_clean(
+            root,
+            root,
+            Path::new("./.")
+        ));
+        assert!(!path_is_strictly_beneath_clean(
+            root,
+            Path::new("/tmp/out/."),
+            Path::new(".")
+        ));
+        assert!(!path_is_strictly_beneath_clean(
+            root,
+            Path::new("/"),
+            Path::new("/tmp/out")
+        ));
+        assert!(!path_is_strictly_beneath_clean(
+            root,
+            Path::new("/"),
+            Path::new("/tmp/out/")
+        ));
+        assert!(!path_is_strictly_beneath_clean(
+            root,
+            Path::new("/"),
+            Path::new("/tmp/out/.")
+        ));
+        assert!(!path_is_strictly_beneath_clean(
+            root,
+            Path::new("/"),
+            Path::new("/tmp/out2/foo")
+        ));
+        assert!(!path_is_strictly_beneath_clean(
+            root,
+            root,
+            Path::new("../escape")
+        ));
+        assert!(!path_is_strictly_beneath_clean(
+            root,
+            root,
+            Path::new("sub/.git/HEAD")
+        ));
+        assert!(!path_is_strictly_beneath_clean(
+            root,
+            Path::new("/tmp/out/.git"),
+            Path::new("HEAD")
+        ));
+        assert!(!path_is_strictly_beneath_clean(
+            Path::new("/"),
+            Path::new("/"),
+            Path::new("tmp/out/foo")
+        ));
+    }
+
+    #[test]
+    fn is_fast_root_safe_rejects_outer_path_and_special_overlaps() {
+        let outer = vec![PathBuf::from("/usr/bin")];
+        assert!(!is_fast_root_safe(Path::new("/"), &outer));
+        assert!(!is_fast_root_safe(Path::new("/dev"), &outer));
+        assert!(!is_fast_root_safe(Path::new("/etc"), &outer));
+        assert!(!is_fast_root_safe(Path::new("/usr/bin"), &outer));
+        assert!(!is_fast_root_safe(Path::new("/usr/bin/sub"), &outer));
+        assert!(!is_fast_root_safe(Path::new("/usr"), &outer));
+        assert!(is_fast_root_safe(Path::new("/tmp/out"), &outer));
+
+        // Verify `observe_path_op_with_tty_ctx` with `AccessKind::Mutation` strictly beneath
+        // `manifest_dir` still disqualifies, while the same under `out_dir` succeeds.
+        let td = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let root = fs::canonicalize(td.path()).unwrap();
+        let priv_tmp = root.join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+        let cfg = base_test_config(&root);
+        fs::create_dir_all(&cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&cfg.out_dir).unwrap();
+
+        let mut out_state = ObserverState::new(&cfg, priv_tmp.clone());
+        assert!(out_state.out_dir_symlink_free);
+        assert!(out_state.out_dir_fast_root_safe);
+        assert!(out_state.manifest_dir_symlink_free);
+        assert!(out_state.manifest_dir_fast_root_safe);
+        assert_eq!(
+            out_state.observe_path_op_with_tty_ctx(
+                1,
+                1,
+                &cfg.out_dir,
+                Path::new("generated.c"),
+                AccessKind::Mutation {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenWriteOrCreate,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert!(!out_state.is_disqualified());
+
+        let mut manifest_state = ObserverState::new(&cfg, priv_tmp);
+        assert!(manifest_state.manifest_dir_symlink_free);
+        assert!(manifest_state.manifest_dir_fast_root_safe);
+        assert_eq!(
+            manifest_state.observe_path_op_with_tty_ctx(
+                1,
+                1,
+                &cfg.manifest_dir,
+                Path::new("dirty.c"),
+                AccessKind::Mutation {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenWriteOrCreate,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert!(matches!(
+            manifest_state.disqualified,
+            Some(DisqualificationReason::SideEffectOutsideOutDir(_))
+        ));
     }
 }
