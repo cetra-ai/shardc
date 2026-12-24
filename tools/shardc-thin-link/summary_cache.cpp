@@ -25,7 +25,7 @@ namespace shardc {
 
 namespace {
 
-constexpr char kCacheMagic[8] = {'S', 'C', 'T', 'L', 'C', '2', '\0', '\0'};
+constexpr char kCacheMagic[8] = {'S', 'C', 'T', 'L', 'C', '3', '\0', '\0'};
 constexpr size_t kHeaderSize = 16; // 8-byte magic + 8-byte payload xxh3_64bits
 
 constexpr uint32_t kMaxComdatCount = 1000000;

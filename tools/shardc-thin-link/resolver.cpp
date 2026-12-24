@@ -1206,16 +1206,44 @@ int scan_file_recursive(const std::string &path,
     }
     file.bc_syms.reserve(input->symbols().size());
 
+    // Parse the per-module ThinLTO summary up front in parallel so we capture
+    // any explicit `!guid` overrides from the bitcode GUID table (matching
+    // `LTO::addThinLTO`'s `IRSpecifiedGUIDs` map) AND avoid sequential re-parsing
+    // in `thin_link.cpp`.
+    if (can_use_cache && cache_misses) {
+      cache_misses->fetch_add(1, std::memory_order_relaxed);
+    }
+    llvm::StringMap<llvm::GlobalValue::GUID> ir_specified_guids;
+    llvm::ModuleSummaryIndex single_idx(/*HaveGVs=*/false);
+    bool summary_read_ok = false;
+    if (llvm::Error read_err = contents_or_err->Mods[0].readSummary(
+            single_idx, canonical_path,
+            [](llvm::StringRef) { return true; },
+            [&](llvm::ValueInfo VI) {
+              ir_specified_guids[VI.name()] = VI.getGUID();
+            })) {
+      llvm::consumeError(std::move(read_err));
+    } else {
+      summary_read_ok = true;
+    }
+
     for (const llvm::lto::InputFile::Symbol &sym : input->symbols()) {
       ScannedBitcodeSym s;
       llvm::StringRef sym_name = sym.getName();
       s.name.assign(sym_name.data(), sym_name.size());
       llvm::StringRef ir_name = sym.getIRName();
       s.ir_name_empty = ir_name.empty();
-      s.guid = ir_name.empty()
-                   ? 0
-                   : llvm::GlobalValue::getGUIDAssumingExternalLinkage(
-                         llvm::GlobalValue::dropLLVMManglingEscape(ir_name));
+      if (ir_name.empty()) {
+        s.guid = 0;
+      } else {
+        auto guid_it = ir_specified_guids.find(ir_name);
+        if (guid_it != ir_specified_guids.end()) {
+          s.guid = guid_it->second;
+        } else {
+          s.guid = llvm::GlobalValue::getGUIDAssumingExternalLinkage(
+              llvm::GlobalValue::dropLLVMManglingEscape(ir_name));
+        }
+      }
       s.is_undefined = sym.isUndefined();
       if (sym.isCommon()) {
         s.strength = SymStrength::Common;
@@ -1234,14 +1262,7 @@ int scan_file_recursive(const std::string &path,
       file.bc_syms.push_back(std::move(s));
     }
 
-    if (can_use_cache && cache_misses) {
-      cache_misses->fetch_add(1, std::memory_order_relaxed);
-    }
-    llvm::ModuleSummaryIndex single_idx(/*HaveGVs=*/false);
-    if (llvm::Error read_err =
-            contents_or_err->Mods[0].readSummary(single_idx, canonical_path)) {
-      llvm::consumeError(std::move(read_err));
-    } else {
+    if (summary_read_ok) {
       CachedSummaryModule cached_summary;
       if (extract_cached_summary_module(single_idx, canonical_path,
                                         cached_summary)) {
