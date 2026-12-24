@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{ChildStderr, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
@@ -24,6 +24,8 @@ pub const THIN_LINK_TIMEOUT_SECS: u64 = 120;
 pub const THIN_LINK_SUMMARY_CACHE_SANDBOX_DIR: &str = "/__shardc__/tl-cache";
 pub const DEFAULT_THIN_LINK_SUMMARY_CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 pub const THIN_LINK_SUMMARY_CACHE_SUBDIR: &str = "thin_link_summary_cache";
+pub const ENV_SHARDC_THIN_LINK_BIN_S3_URI: &str = "SHARDC_THIN_LINK_BIN_S3_URI";
+pub const ENV_SHARDC_THIN_LINK_BIN_SHA256: &str = "SHARDC_THIN_LINK_BIN_SHA256";
 
 const MAX_THIN_LINK_STDERR_BYTES: usize = 256 * 1024;
 const BASE_SYSTEM_ENTRIES: &[&str] = &["/lib", "/lib64", "/bin", "/sbin"];
@@ -143,6 +145,9 @@ pub struct ThinLinkBwrapSpec<'a> {
     /// Optional host-owned summary cache directory mounted RW at `/__shardc__/tl-cache`
     /// ONLY inside `shardc-thin-link`'s dedicated bwrap (never into `bwrap_rustc`).
     pub summary_cache_host_dir: Option<&'a Path>,
+    /// Optional host directory containing `libLLVM.so.<major>*` mounted RO inside `bwrap`
+    /// when outside forbidden mount roots.
+    pub libllvm_dir: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1069,6 +1074,14 @@ pub fn build_thin_link_bwrap_args(
             }
         }
     }
+    if let Some(lib_dir) = spec.libllvm_dir
+        && !is_forbidden_mount_root(lib_dir)
+    {
+        let canon = std::fs::canonicalize(lib_dir).unwrap_or_else(|_| lib_dir.to_path_buf());
+        if !is_forbidden_mount_root(&canon) && canon.is_dir() {
+            maybe_mount_ro_dir(&mut args, &mut mounted_ro, &canon)?;
+        }
+    }
     args.push("--ro-bind".to_string());
     args.push(canon_thin_link_str.clone());
     args.push(canon_thin_link_str.clone());
@@ -1474,6 +1487,357 @@ pub fn prune_thin_link_summary_cache(
     stats
 }
 
+pub fn validate_thin_link_s3_uri(uri: &str) -> Result<(), String> {
+    let rest = uri
+        .strip_prefix("s3://")
+        .ok_or_else(|| "S3 URI must start with s3://".to_string())?;
+    let (bucket, key) = rest
+        .split_once('/')
+        .ok_or_else(|| "S3 URI must contain bucket and object key".to_string())?;
+
+    if !(3..=63).contains(&bucket.len()) {
+        return Err("S3 bucket length must be 3..=63".to_string());
+    }
+    let b_bytes = bucket.as_bytes();
+    let is_lower_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !is_lower_alnum(b_bytes[0]) || !is_lower_alnum(b_bytes[b_bytes.len() - 1]) {
+        return Err("S3 bucket must start and end with [a-z0-9]".to_string());
+    }
+    if !b_bytes
+        .iter()
+        .all(|&b| is_lower_alnum(b) || b == b'.' || b == b'-')
+    {
+        return Err("S3 bucket contains disallowed characters".to_string());
+    }
+    if bucket.contains("..") {
+        return Err("S3 bucket must not contain '..'".to_string());
+    }
+
+    let suffix = key
+        .strip_prefix("worker-releases/")
+        .ok_or_else(|| "S3 key must start with worker-releases/".to_string())?;
+    if suffix.is_empty() {
+        return Err("S3 key must have a non-empty suffix after worker-releases/".to_string());
+    }
+    if key.ends_with('/') {
+        return Err("S3 key must not end with '/'".to_string());
+    }
+    if key.contains("..") || key.contains("//") {
+        return Err("S3 key must not contain '..' or '//'".to_string());
+    }
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+    {
+        return Err("S3 key contains disallowed characters".to_string());
+    }
+
+    Ok(())
+}
+
+pub fn is_valid_sha256_hex(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn sha256_hex_reader<R: Read>(reader: &mut R) -> std::io::Result<String> {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn set_exec_mode_file(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut perms = file.metadata()?.permissions();
+    perms.set_mode(0o755);
+    file.set_permissions(perms)
+}
+
+fn set_exec_mode_path(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut perms = std::fs::metadata(path)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms)
+}
+
+fn bootstrap_thin_link_bin_from_s3_inner(
+    work_dir: &Path,
+    uri: &str,
+    expected_sha256: &str,
+    aws_bin: &Path,
+    register: bool,
+) -> Option<PathBuf> {
+    let bin_dir = work_dir.join("bin");
+    let dest = bin_dir.join("shardc-thin-link");
+
+    if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_file()) {
+        match std::fs::File::open(&dest).and_then(|mut f| sha256_hex_reader(&mut f)) {
+            Ok(actual) if actual == expected_sha256 => {
+                if let Err(err) = set_exec_mode_path(&dest) {
+                    tracing::warn!(
+                        path = %dest.display(),
+                        error = %err,
+                        "failed setting 0755 permissions on cached bootstrapped shardc-thin-link; re-downloading"
+                    );
+                } else {
+                    if register {
+                        crate::worker::clang::set_bootstrapped_thin_link_bin(dest.clone());
+                    }
+                    tracing::info!(
+                        path = %dest.display(),
+                        sha256 = %expected_sha256,
+                        "reused cached bootstrapped shardc-thin-link binary"
+                    );
+                    return Some(dest);
+                }
+            }
+            Ok(actual) => {
+                tracing::info!(
+                    path = %dest.display(),
+                    actual_sha256 = %actual,
+                    expected_sha256 = %expected_sha256,
+                    "cached bootstrapped shardc-thin-link SHA-256 mismatch; re-downloading"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %dest.display(),
+                    error = %err,
+                    "failed hashing cached bootstrapped shardc-thin-link; re-downloading"
+                );
+            }
+        }
+    }
+
+    if let Err(err) = std::fs::create_dir_all(&bin_dir) {
+        tracing::warn!(
+            bin_dir = %bin_dir.display(),
+            error = %err,
+            "failed creating thin-link bootstrap bin dir; falling back to rust-lld"
+        );
+        return None;
+    }
+
+    let tmp_zst = match tempfile::NamedTempFile::new_in(&bin_dir) {
+        Ok(f) => f,
+        Err(err) => {
+            tracing::warn!(
+                bin_dir = %bin_dir.display(),
+                error = %err,
+                "failed creating temp file for thin-link S3 download; falling back to rust-lld"
+            );
+            return None;
+        }
+    };
+
+    let output = match Command::new(aws_bin)
+        .args([
+            "s3",
+            "cp",
+            "--only-show-errors",
+            "--cli-connect-timeout",
+            "10",
+            "--cli-read-timeout",
+            "30",
+            uri,
+        ])
+        .arg(tmp_zst.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => {
+            tracing::warn!(
+                uri = %uri,
+                error = %err,
+                "failed executing aws s3 cp for thin-link bootstrap; falling back to rust-lld"
+            );
+            return None;
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        tracing::warn!(
+            uri = %uri,
+            status = %output.status,
+            stderr = %stderr.trim(),
+            "aws s3 cp failed for thin-link bootstrap; falling back to rust-lld"
+        );
+        return None;
+    }
+
+    let zst_file = match std::fs::File::open(tmp_zst.path()) {
+        Ok(f) => f,
+        Err(err) => {
+            tracing::warn!(
+                path = %tmp_zst.path().display(),
+                error = %err,
+                "failed opening downloaded zstd thin-link archive; falling back to rust-lld"
+            );
+            return None;
+        }
+    };
+
+    let mut tmp_bin = match tempfile::NamedTempFile::new_in(&bin_dir) {
+        Ok(f) => f,
+        Err(err) => {
+            tracing::warn!(
+                bin_dir = %bin_dir.display(),
+                error = %err,
+                "failed creating temp file for decompressed thin-link binary; falling back to rust-lld"
+            );
+            return None;
+        }
+    };
+
+    if let Err(err) = zstd::stream::copy_decode(zst_file, tmp_bin.as_file_mut())
+        .and_then(|()| tmp_bin.as_file_mut().flush())
+    {
+        tracing::warn!(
+            uri = %uri,
+            error = %err,
+            "failed decompressing thin-link zstd archive; falling back to rust-lld"
+        );
+        return None;
+    }
+
+    if let Err(err) = tmp_bin.as_file_mut().seek(SeekFrom::Start(0)) {
+        tracing::warn!(
+            error = %err,
+            "failed rewinding decompressed thin-link binary before SHA-256 check; falling back to rust-lld"
+        );
+        return None;
+    }
+
+    let actual_sha256 = match sha256_hex_reader(tmp_bin.as_file_mut()) {
+        Ok(h) => h,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed computing SHA-256 of decompressed thin-link binary; falling back to rust-lld"
+            );
+            return None;
+        }
+    };
+    if actual_sha256 != expected_sha256 {
+        tracing::warn!(
+            uri = %uri,
+            expected_sha256 = %expected_sha256,
+            actual_sha256 = %actual_sha256,
+            "thin-link binary SHA-256 mismatch (fail-closed); falling back to rust-lld"
+        );
+        return None;
+    }
+
+    if let Err(err) = set_exec_mode_file(tmp_bin.as_file()) {
+        tracing::warn!(
+            error = %err,
+            "failed chmod 0755 on bootstrapped thin-link binary; falling back to rust-lld"
+        );
+        return None;
+    }
+
+    if let Err(err) = tmp_bin.persist(&dest) {
+        tracing::warn!(
+            dest = %dest.display(),
+            error = %err.error,
+            "failed persisting bootstrapped thin-link binary; falling back to rust-lld"
+        );
+        return None;
+    }
+
+    if register {
+        crate::worker::clang::set_bootstrapped_thin_link_bin(dest.clone());
+    }
+    tracing::info!(
+        uri = %uri,
+        path = %dest.display(),
+        sha256 = %expected_sha256,
+        "bootstrapped shardc-thin-link binary from S3"
+    );
+    Some(dest)
+}
+
+/// Best-effort worker-startup bootstrap: if `SHARDC_THIN_LINK_BIN` is unset and
+/// both `SHARDC_THIN_LINK_BIN_S3_URI` and `SHARDC_THIN_LINK_BIN_SHA256` are set,
+/// downloads the zstd-compressed ELF64 binary via `aws s3 cp`, decompresses in-process via
+/// `zstd::stream::copy_decode` into a `NamedTempFile` in `<work_dir>/bin`, verifies
+/// SHA-256 == expected (fail-closed), chmods `0755`, atomically persists to
+/// `<work_dir>/bin/shardc-thin-link`, and registers it via `clang::set_bootstrapped_thin_link_bin`.
+/// Returns `Some(path)` on success, `None` on not-configured or error (fail-open).
+pub fn bootstrap_thin_link_bin_from_s3_if_configured(work_dir: &Path) -> Option<PathBuf> {
+    if std::env::var_os(crate::worker::clang::ENV_SHARDC_THIN_LINK_BIN)
+        .is_some_and(|v| !v.is_empty())
+    {
+        return None;
+    }
+
+    let uri_raw = std::env::var_os(ENV_SHARDC_THIN_LINK_BIN_S3_URI).filter(|v| !v.is_empty());
+    let sha_raw = std::env::var_os(ENV_SHARDC_THIN_LINK_BIN_SHA256).filter(|v| !v.is_empty());
+    let (uri, expected_sha256) = match (uri_raw, sha_raw) {
+        (None, None) => return None,
+        (Some(_), None) | (None, Some(_)) => {
+            tracing::warn!(
+                "thin-link S3 bootstrap requires both {} and {}; skipping",
+                ENV_SHARDC_THIN_LINK_BIN_S3_URI,
+                ENV_SHARDC_THIN_LINK_BIN_SHA256
+            );
+            return None;
+        }
+        (Some(u), Some(s)) => {
+            let Some(u_str) = u.to_str() else {
+                tracing::warn!(
+                    "{} is not valid UTF-8; skipping thin-link S3 bootstrap",
+                    ENV_SHARDC_THIN_LINK_BIN_S3_URI
+                );
+                return None;
+            };
+            let Some(s_str) = s.to_str() else {
+                tracing::warn!(
+                    "{} is not valid UTF-8; skipping thin-link S3 bootstrap",
+                    ENV_SHARDC_THIN_LINK_BIN_SHA256
+                );
+                return None;
+            };
+            (u_str.to_string(), s_str.to_string())
+        }
+    };
+
+    if let Err(err) = validate_thin_link_s3_uri(&uri) {
+        tracing::warn!(
+            uri = %uri,
+            error = %err,
+            "invalid thin-link S3 URI; skipping bootstrap"
+        );
+        return None;
+    }
+    if !is_valid_sha256_hex(&expected_sha256) {
+        tracing::warn!(
+            sha256 = %expected_sha256,
+            "invalid thin-link SHA-256 hex (expected 64 lowercase hex chars); skipping bootstrap"
+        );
+        return None;
+    }
+
+    bootstrap_thin_link_bin_from_s3_inner(work_dir, &uri, &expected_sha256, Path::new("aws"), true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1799,6 +2163,7 @@ mod tests {
             threads: 128,
             timeout: Duration::from_secs(THIN_LINK_TIMEOUT_SECS),
             summary_cache_host_dir: None,
+            libllvm_dir: None,
         };
 
         let args = build_thin_link_bwrap_args(&spec, &manifest_host).unwrap();
@@ -1939,6 +2304,7 @@ exit 2"
             threads: 4,
             timeout: Duration::from_secs(10),
             summary_cache_host_dir: None,
+            libllvm_dir: None,
         };
         let out_2 = run_thin_link_in_bwrap(&spec_2);
         assert!(
@@ -2059,6 +2425,7 @@ exit 0"
             threads: 8,
             timeout: Duration::from_secs(THIN_LINK_TIMEOUT_SECS),
             summary_cache_host_dir: Some(&cache_dir),
+            libllvm_dir: None,
         };
         let args_some = build_thin_link_bwrap_args(&spec_some, &manifest_host).unwrap();
         let sep_some = args_some.iter().position(|a| a == "--").unwrap();
@@ -2245,6 +2612,7 @@ exit 0
             threads: 4,
             timeout: Duration::from_secs(10),
             summary_cache_host_dir: Some(&symlink_cache),
+            libllvm_dir: None,
         };
         assert!(matches!(
             run_thin_link_in_bwrap(&spec),
@@ -2278,5 +2646,181 @@ exit 0
             }
         );
         assert!(future_tmp.is_file());
+    }
+
+    #[test]
+    fn build_bwrap_args_mounts_libllvm_dir_ro_when_outside_forbidden_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (job_dir, rustc_sysroot) = setup_job_dirs(tmp.path());
+        let llvm_bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&llvm_bin_dir).unwrap();
+        let real_bin = llvm_bin_dir.join("shardc-thin-link-23");
+        fs::write(&real_bin, b"#!/bin/sh\n").unwrap();
+
+        let temp_llvm_lib = tmp.path().join("custom-llvm-lib");
+        fs::create_dir_all(&temp_llvm_lib).unwrap();
+
+        let manifest_host = tmp.path().join("tl-manifest.json");
+        fs::write(&manifest_host, b"{}").unwrap();
+
+        let dtlto_dir = job_dir.join("dtlto");
+        let emit_dir = job_dir.join("emit");
+        let roots = test_roots(&job_dir, &rustc_sysroot);
+
+        let mut digests = HashMap::new();
+        digests.insert("a.bc".to_string(), ("a".repeat(64), 64));
+        let manifest = build_thin_link_manifest(
+            &["/__shardc__/dtlto/a.bc".to_string()],
+            "/__shardc__/ws",
+            "x86_64-unknown-linux-gnu",
+            THIN_LINK_EMIT_SUBDIR,
+            &roots,
+            &digests,
+        )
+        .unwrap();
+
+        let spec_custom = ThinLinkBwrapSpec {
+            bwrap_bin: Path::new("/usr/bin/bwrap"),
+            thin_link_bin: &real_bin,
+            roots: &roots,
+            dtlto_host_dir: &dtlto_dir,
+            emit_host_dir: &emit_dir,
+            emit_subdir_name: THIN_LINK_EMIT_SUBDIR,
+            manifest: &manifest,
+            threads: 4,
+            timeout: Duration::from_secs(THIN_LINK_TIMEOUT_SECS),
+            summary_cache_host_dir: None,
+            libllvm_dir: Some(&temp_llvm_lib),
+        };
+        let args_custom = build_thin_link_bwrap_args(&spec_custom, &manifest_host).unwrap();
+        let sep_custom = args_custom.iter().position(|a| a == "--").unwrap();
+        let canon_llvm_lib_str = fs::canonicalize(&temp_llvm_lib)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            args_custom[..sep_custom]
+                .windows(3)
+                .any(|w| w == ["--ro-bind", &canon_llvm_lib_str, &canon_llvm_lib_str]),
+            "expected --ro-bind for libllvm_dir {canon_llvm_lib_str} in {args_custom:?}"
+        );
+
+        let spec_forbidden = ThinLinkBwrapSpec {
+            libllvm_dir: Some(Path::new("/tmp")),
+            ..spec_custom
+        };
+        let args_forbidden = build_thin_link_bwrap_args(&spec_forbidden, &manifest_host).unwrap();
+        let sep_forbidden = args_forbidden.iter().position(|a| a == "--").unwrap();
+        assert!(
+            !args_forbidden[..sep_forbidden]
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/tmp", "/tmp"]),
+            "forbidden root /tmp must NOT be RO-bound: {args_forbidden:?}"
+        );
+    }
+
+    #[test]
+    fn validate_thin_link_s3_uri_and_sha256_enforce_strict_patterns() {
+        assert!(
+            validate_thin_link_s3_uri(
+                "s3://shardc-cas-us-east-1-123/worker-releases/shardc-thin-link-23-abc.zst"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_thin_link_s3_uri(
+                "s3://shardc-cas-us-east-1-123/worker-releases/subdir/tool_1.0.zst"
+            )
+            .is_ok()
+        );
+
+        // Rejects wrong scheme, missing bucket/key, `..`, `//`, wrong prefix, trailing slash, spaces.
+        for bad_uri in [
+            "https://shardc-cas/worker-releases/bin.zst",
+            "s3://ab/worker-releases/bin.zst",
+            "s3://shardc-cas/other-prefix/bin.zst",
+            "s3://shardc-cas/worker-releases/",
+            "s3://shardc-cas/worker-releases/foo/",
+            "s3://shardc-cas/worker-releases/../secret.zst",
+            "s3://shardc-cas/worker-releases//bin.zst",
+            "s3://shardc..cas/worker-releases/bin.zst",
+            "s3://-badbucket/worker-releases/bin.zst",
+            "s3://BadBucket/worker-releases/bin.zst",
+            "s3://shardc-cas/worker-releases/bin name.zst",
+        ] {
+            assert!(
+                validate_thin_link_s3_uri(bad_uri).is_err(),
+                "expected URI rejection for {bad_uri:?}"
+            );
+        }
+
+        // SHA-256 must be exactly 64 lowercase hex chars.
+        let valid_sha = "0123456789abcdef".repeat(4);
+        assert!(is_valid_sha256_hex(&valid_sha));
+        assert!(!is_valid_sha256_hex(&valid_sha.to_uppercase()));
+        assert!(!is_valid_sha256_hex(&valid_sha[..63]));
+        assert!(!is_valid_sha256_hex(&format!("{valid_sha}a")));
+        assert!(!is_valid_sha256_hex(&format!("{}g", &valid_sha[..63])));
+    }
+
+    #[test]
+    fn bootstrap_thin_link_bin_verifies_sha256_across_rename_and_reuses_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work_dir = tmp.path().join("work");
+        let payload = b"#!/bin/sh\necho shardc-thin-link LLVM version 23.1.8\n";
+        let zst_bytes = zstd::stream::encode_all(payload.as_slice(), 1).unwrap();
+        let staged_zst = tmp.path().join("payload.zst");
+        fs::write(&staged_zst, &zst_bytes).unwrap();
+
+        let expected_sha = sha256_hex_reader(&mut payload.as_slice()).unwrap();
+
+        // Mock `aws` CLI that simulates `aws s3 cp` replacing destination via rename!
+        let mock_aws = tmp.path().join("mock-aws");
+        write_mock_bwrap_script(
+            &mock_aws,
+            &format!(
+                r#"
+dest=""
+for arg in "$@"; do
+  dest="$arg"
+done
+tmp_dl="${{dest}}.download"
+cp {:?} "$tmp_dl"
+mv -f "$tmp_dl" "$dest"
+"#,
+                staged_zst
+            ),
+        );
+
+        let uri = "s3://shardc-cas-us-east-1-123/worker-releases/shardc-thin-link-23-test.zst";
+
+        // 1. Fail-closed on SHA-256 mismatch.
+        let wrong_sha = "f".repeat(64);
+        assert_eq!(
+            bootstrap_thin_link_bin_from_s3_inner(&work_dir, uri, &wrong_sha, &mock_aws, false),
+            None
+        );
+        assert!(!work_dir.join("bin/shardc-thin-link").exists());
+
+        // 2. Succeeds on valid SHA-256, sets 0755, and writes exact payload.
+        let bin_path =
+            bootstrap_thin_link_bin_from_s3_inner(&work_dir, uri, &expected_sha, &mock_aws, false)
+                .expect("bootstrap should succeed");
+        assert_eq!(bin_path, work_dir.join("bin/shardc-thin-link"));
+        assert_eq!(fs::read(&bin_path).unwrap(), payload);
+        let mode = fs::metadata(&bin_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+
+        // 3. Cached reuse succeeds without invoking aws (pass nonexistent aws path).
+        let cached = bootstrap_thin_link_bin_from_s3_inner(
+            &work_dir,
+            uri,
+            &expected_sha,
+            Path::new("/nonexistent/aws"),
+            false,
+        )
+        .expect("cached bootstrap should succeed");
+        assert_eq!(cached, bin_path);
     }
 }

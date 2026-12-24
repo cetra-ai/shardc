@@ -3853,6 +3853,11 @@ async fn handle_dtlto_ipc_connection(
                         threads,
                         timeout,
                         summary_cache_host_dir: summary_cache_dir.as_deref(),
+                        libllvm_dir: ctx
+                            .split_tools
+                            .as_ref()
+                            .and_then(|t| t.libllvm_path.as_deref())
+                            .and_then(Path::parent),
                     },
                 );
                 if let Some(ref cache_dir) = summary_cache_dir {
