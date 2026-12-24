@@ -8,6 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::bpf::OpenHow;
 
@@ -294,7 +295,7 @@ pub(crate) struct ObserverState {
     live_existing_and_symlink_count: usize,
     live_missing_count: usize,
     live_dir_listing_count: usize,
-    notifications_handled: u64,
+    notifications_handled: AtomicU64,
     immutable_meta_cache: HashMap<PathBuf, CachedMetaEntry>,
     immutable_read_fast_map: HashMap<OsString, u8>,
     out_dir_fd: Option<OwnedFd>,
@@ -425,7 +426,7 @@ impl ObserverState {
             live_existing_and_symlink_count: 0,
             live_missing_count: 0,
             live_dir_listing_count: 0,
-            notifications_handled: 0,
+            notifications_handled: AtomicU64::new(0),
             immutable_meta_cache: HashMap::new(),
             immutable_read_fast_map: HashMap::new(),
             out_dir_fd,
@@ -787,6 +788,84 @@ impl ObserverState {
         self.rustc_tgids.contains(&tgid)
     }
 
+    /// Lock-free (shared `&self`) fast-path check for hot path operations (`ReadOrStat` and
+    /// `DirListing`) that never mutate `ObserverState` (neither `immutable_read_fast_map` nor
+    /// scratch fd invalidation). Returns `Some(SyscallReply::Continue)` on hit, or `None`
+    /// when the caller must acquire a write lock and invoke `observe_path_op_with_tty_ctx`.
+    pub(crate) fn try_fast_observe_path_op(
+        &self,
+        tgid: u32,
+        base_dir: &Path,
+        raw_path: &Path,
+        kind: AccessKind,
+        restricted_openat2_resolve: bool,
+    ) -> Option<SyscallReply> {
+        if self.is_disqualified() {
+            return Some(SyscallReply::Continue);
+        }
+        if raw_path.as_os_str().is_empty() {
+            self.notifications_handled.fetch_add(1, Ordering::Relaxed);
+            return Some(SyscallReply::Continue);
+        }
+
+        if let AccessKind::ReadOrStat { follow_symlinks } = kind
+            && !restricted_openat2_resolve
+            && raw_path.is_absolute()
+            && !self.is_rustc_process(tgid)
+        {
+            let bit = if follow_symlinks {
+                FAST_READ_FOLLOW
+            } else {
+                FAST_READ_NOFOLLOW
+            };
+            if self
+                .immutable_read_fast_map
+                .get(raw_path.as_os_str())
+                .is_some_and(|&mask| (mask & bit) != 0)
+            {
+                self.notifications_handled.fetch_add(1, Ordering::Relaxed);
+                return Some(SyscallReply::Continue);
+            }
+        }
+
+        if !restricted_openat2_resolve
+            && matches!(kind, AccessKind::ReadOrStat { .. } | AccessKind::DirListing)
+            && (self.out_dir_fd.is_some() || self.private_tmp_dir_fd.is_some())
+        {
+            let joined = join_raw(base_dir, raw_path);
+            if !has_git_component(&joined) && !path_has_parent_dir(&joined) {
+                let lexical_abs = lexical_clean(&joined);
+                if lexical_abs != Path::new("/dev/tty")
+                    && lexical_abs != Path::new("/etc/ld.so.preload")
+                    && lexical_abs != Path::new("/etc/malloc.conf")
+                {
+                    let scratch_target = if let Some(ref fd) = self.out_dir_fd
+                        && let Ok(rel) = lexical_abs.strip_prefix(&self.out_dir.lexical)
+                        && !rel.as_os_str().is_empty()
+                    {
+                        Some((fd.as_raw_fd(), rel))
+                    } else if let Some(ref fd) = self.private_tmp_dir_fd
+                        && let Ok(rel) = lexical_abs.strip_prefix(&self.private_tmp_dir.lexical)
+                        && !rel.as_os_str().is_empty()
+                    {
+                        Some((fd.as_raw_fd(), rel))
+                    } else {
+                        None
+                    };
+                    if let Some((root_fd, rel)) = scratch_target
+                        && self.match_outer_path_indices(&lexical_abs).is_none()
+                        && verify_rel_beneath_no_symlinks(root_fd, rel)
+                    {
+                        self.notifications_handled.fetch_add(1, Ordering::Relaxed);
+                        return Some(SyscallReply::Continue);
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe_path_op_with_tty_ctx(
         &mut self,
@@ -801,7 +880,7 @@ impl ObserverState {
         if self.is_disqualified() {
             return SyscallReply::Continue;
         }
-        self.notifications_handled += 1;
+        self.notifications_handled.fetch_add(1, Ordering::Relaxed);
         let reply = self.observe_path_op_inner(
             tgid,
             tid,
@@ -1332,7 +1411,7 @@ impl ObserverState {
         if self.is_disqualified() {
             return;
         }
-        self.notifications_handled += 1;
+        self.notifications_handled.fetch_add(1, Ordering::Relaxed);
         self.observe_dual_path_mutation_inner(
             tgid,
             tid,
@@ -1445,7 +1524,7 @@ impl ObserverState {
         if self.is_disqualified() {
             return;
         }
-        self.notifications_handled += 1;
+        self.notifications_handled.fetch_add(1, Ordering::Relaxed);
 
         let path_modified = match child_path_env {
             Some(p) => p != self.raw_outer_path_joined,
@@ -1598,7 +1677,7 @@ impl ObserverState {
         if self.is_disqualified() {
             return;
         }
-        self.notifications_handled += 1;
+        self.notifications_handled.fetch_add(1, Ordering::Relaxed);
         self.observe_socket_op_inner(tgid, tid, op_name, is_bind, base_dir, endpoint);
         if is_bind && self.is_disqualified() {
             self.immutable_meta_cache.clear();
@@ -1792,7 +1871,7 @@ impl ObserverState {
 
     fn build_stats(&self) -> ObserverStats {
         let mut stats = ObserverStats {
-            notifications_handled: self.notifications_handled,
+            notifications_handled: self.notifications_handled.load(Ordering::Relaxed),
             ..ObserverStats::default()
         };
         for obs in &self.external_obs {
@@ -2404,6 +2483,7 @@ fn fstatat_is_enoent_nofollow(dirfd: RawFd, name: &OsStr) -> bool {
     let Ok(c_name) = CString::new(name.as_bytes()) else {
         return false;
     };
+    // SAFETY: libc::stat is a C POD struct where all-zero bytes are valid.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `c_name` is NUL-terminated and `st` is valid stack storage.
     let rc = unsafe { libc::fstatat(dirfd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
@@ -5034,5 +5114,209 @@ mod tests {
             git_state.disqualified,
             Some(DisqualificationReason::VcsOrNestedCargo(_))
         ));
+    }
+
+    #[test]
+    fn try_fast_observe_path_op_hits_immutable_map_and_readonly_scratch_and_skips_mutations() {
+        let td = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let root = fs::canonicalize(td.path()).unwrap();
+        let priv_tmp = root.join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+
+        let dep_root = root.join("dep_root");
+        fs::create_dir_all(&dep_root).unwrap();
+        let immut_cached = dep_root.join("cached.h");
+        let immut_uncached = dep_root.join("uncached.h");
+        fs::write(&immut_cached, b"// cached\n").unwrap();
+        fs::write(&immut_uncached, b"// uncached\n").unwrap();
+
+        let mut cfg = base_test_config(&root);
+        fs::create_dir_all(&cfg.manifest_dir).unwrap();
+        let out_sub = cfg.out_dir.join("sub");
+        fs::create_dir_all(&out_sub).unwrap();
+        let out_file = out_sub.join("out.h");
+        fs::write(&out_file, b"// out\n").unwrap();
+        let out_sym = out_sub.join("sym");
+        symlink("/etc/passwd", &out_sym).unwrap();
+        cfg.relocatable_dep_roots = vec![("DEP_TEST_ROOT".to_string(), dep_root)];
+
+        let mut state = ObserverState::new(&cfg, priv_tmp);
+        assert!(state.out_dir_fd.is_some());
+
+        // Populate `immutable_read_fast_map` for `immut_cached`.
+        assert_eq!(
+            state.observe_path_op_with_tty_ctx(
+                1,
+                1,
+                Path::new("/"),
+                &immut_cached,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenReadOnly,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 1);
+
+        // Cached immutable read hits and increments `notifications_handled`.
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &immut_cached,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            Some(SyscallReply::Continue)
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 2);
+
+        // Uncached immutable read misses without incrementing `notifications_handled`.
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &immut_uncached,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            None
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 2);
+
+        // Clean `ReadOrStat` and `DirListing` under `out_dir` hit and increment `notifications_handled`.
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &out_file,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            Some(SyscallReply::Continue)
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 3);
+
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &out_sub,
+                AccessKind::DirListing,
+                false,
+            ),
+            Some(SyscallReply::Continue)
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 4);
+
+        // `AccessKind::Mutation` under `out_dir` misses.
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &out_file,
+                AccessKind::Mutation {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            None
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 4);
+
+        // `AccessKind::Exec` under `out_dir` misses.
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &out_file,
+                AccessKind::Exec,
+                false,
+            ),
+            None
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 4);
+
+        // Symlink inside `out_dir` misses.
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &out_sym,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            None
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 4);
+
+        // `is_rustc_process(tgid) == true` misses on cached immutable read.
+        state.note_process_is_rustc(77, true);
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                77,
+                Path::new("/"),
+                &immut_cached,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            None
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 4);
+
+        // `restricted_openat2_resolve == true` misses.
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &immut_cached,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &out_file,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                true,
+            ),
+            None
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 4);
+
+        // Disqualified state returns `Some(Continue)` without incrementing `notifications_handled`.
+        state.disqualify(DisqualificationReason::NonZeroExit(1));
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &out_file,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            Some(SyscallReply::Continue)
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 4);
     }
 }

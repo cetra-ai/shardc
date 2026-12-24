@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -104,7 +104,7 @@ impl SharedSupervisorCache {
 }
 
 struct SharedObserverState {
-    state: Mutex<ObserverState>,
+    state: RwLock<ObserverState>,
     disqualified: AtomicBool,
 }
 
@@ -112,7 +112,7 @@ impl SharedObserverState {
     fn new(state: ObserverState) -> Self {
         let disqualified = AtomicBool::new(state.is_disqualified());
         Self {
-            state: Mutex::new(state),
+            state: RwLock::new(state),
             disqualified,
         }
     }
@@ -121,8 +121,13 @@ impl SharedObserverState {
         self.disqualified.load(Ordering::Acquire)
     }
 
+    fn with_read_lock<R>(&self, f: impl FnOnce(&ObserverState) -> R) -> R {
+        let guard = self.state.read().expect("observer state rwlock");
+        f(&guard)
+    }
+
     fn with_lock<R>(&self, f: impl FnOnce(&mut ObserverState) -> R) -> R {
-        let mut guard = self.state.lock().expect("observer state mutex");
+        let mut guard = self.state.write().expect("observer state rwlock");
         let res = f(&mut guard);
         if guard.is_disqualified() {
             self.disqualified.store(true, Ordering::Release);
@@ -135,7 +140,7 @@ impl SharedObserverState {
     }
 
     fn into_inner(self) -> ObserverState {
-        self.state.into_inner().expect("observer state mutex")
+        self.state.into_inner().expect("observer state rwlock")
     }
 }
 
@@ -205,6 +210,27 @@ static PROBE_RESULT: OnceLock<ObserverSupportStatus> = OnceLock::new();
 /// read + `SECCOMP_USER_NOTIF_FLAG_CONTINUE`.
 pub(crate) fn probe_observer_support() -> ObserverSupportStatus {
     PROBE_RESULT.get_or_init(run_startup_self_probe).clone()
+}
+
+fn process_single_notif(
+    listener_raw: RawFd,
+    notif: &libc::seccomp_notif,
+    state: &SharedObserverState,
+    sup_cache: &SharedSupervisorCache,
+) {
+    let reply = if !state.is_disqualified() {
+        handle_notification(listener_raw, notif, state, sup_cache)
+    } else {
+        SyscallReply::Continue
+    };
+    match reply {
+        SyscallReply::Continue => {
+            let _ = notif_continue(listener_raw, notif.id);
+        }
+        SyscallReply::ReplyErrno(errno) => {
+            let _ = notif_reply_errno(listener_raw, notif.id, errno);
+        }
+    }
 }
 
 /// Executes `cmd` under the `SECCOMP_RET_USER_NOTIF` observer.
@@ -330,19 +356,7 @@ pub(crate) fn run_observed(
                 .name(format!("shardc-seccomp-w{idx}"))
                 .spawn(move || {
                     while let Some(notif) = queue.pop() {
-                        let reply = if !state.is_disqualified() {
-                            handle_notification(listener_raw, &notif, &state, &sup_cache)
-                        } else {
-                            SyscallReply::Continue
-                        };
-                        match reply {
-                            SyscallReply::Continue => {
-                                let _ = notif_continue(listener_raw, notif.id);
-                            }
-                            SyscallReply::ReplyErrno(errno) => {
-                                let _ = notif_reply_errno(listener_raw, notif.id, errno);
-                            }
-                        }
+                        process_single_notif(listener_raw, &notif, &state, &sup_cache);
                     }
                 })
                 .with_context(|| format!("spawn seccomp worker thread {idx}"))?;
@@ -369,7 +383,15 @@ pub(crate) fn run_observed(
                 if let Some(fd) = stderr_r.as_ref() {
                     let _ = drain_nonblocking(fd.as_raw_fd(), &mut stderr_buf);
                 }
-                shared_state.disqualify(DisqualificationReason::BackgroundProcessLeaked);
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    shared_state.disqualify(DisqualificationReason::BackgroundProcessLeaked);
+                }))
+                .is_err()
+                {
+                    return Err(anyhow::anyhow!(
+                        "seccomp observer state poisoned during grace-window disqualification"
+                    ));
+                }
                 break;
             }
 
@@ -550,7 +572,25 @@ pub(crate) fn run_observed(
                                     }
                                 }
                             }
-                            notif_queue.push_batch(&mut notif_batch);
+                            if notif_batch.len() == 1 {
+                                let notif = notif_batch.pop().expect("len == 1");
+                                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    process_single_notif(
+                                        pfd.fd,
+                                        &notif,
+                                        &shared_state,
+                                        &shared_sup_cache,
+                                    );
+                                }))
+                                .is_err()
+                                {
+                                    return Err(anyhow::anyhow!(
+                                        "seccomp observer inline notification handler panicked"
+                                    ));
+                                }
+                            } else {
+                                notif_queue.push_batch(&mut notif_batch);
+                            }
                         }
                         if (revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
                             && (revents & libc::POLLIN) == 0
@@ -601,8 +641,11 @@ pub(crate) fn run_observed(
     // 1. Close notification queue and join all worker threads BEFORE dropping listener_fd
     //    so no worker ever references a closed listener fd.
     notif_queue.close();
+    let mut worker_panicked = false;
     for handle in worker_handles {
-        let _ = handle.join();
+        if handle.join().is_err() {
+            worker_panicked = true;
+        }
     }
     // 2. Drop listener_fd so any blocked syscall in T_spawn/child returns ENOSYS.
     drop(listener_fd);
@@ -632,6 +675,10 @@ pub(crate) fn run_observed(
     }
 
     loop_res?;
+
+    if worker_panicked {
+        anyhow::bail!("seccomp observer worker thread panicked");
+    }
 
     let state = Arc::try_unwrap(shared_state)
         .ok()
@@ -2055,17 +2102,33 @@ fn dispatch_single_path(
         Ok(ResolvedTraceePath::NullEfaultNoOp | ResolvedTraceePath::NonFilesystemPseudo) => {
             SyscallReply::Continue
         }
-        Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => state.with_lock(|s| {
-            s.observe_path_op_with_tty_ctx(
-                tgid,
-                tid,
-                &base_dir,
-                &raw_path,
-                kind,
-                tty_ctx,
-                restricted_openat2_resolve,
-            )
-        }),
+        Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => {
+            if !restricted_openat2_resolve
+                && matches!(kind, AccessKind::ReadOrStat { .. } | AccessKind::DirListing)
+                && let Some(reply) = state.with_read_lock(|s| {
+                    s.try_fast_observe_path_op(
+                        tgid,
+                        &base_dir,
+                        &raw_path,
+                        kind,
+                        restricted_openat2_resolve,
+                    )
+                })
+            {
+                return reply;
+            }
+            state.with_lock(|s| {
+                s.observe_path_op_with_tty_ctx(
+                    tgid,
+                    tid,
+                    &base_dir,
+                    &raw_path,
+                    kind,
+                    tty_ctx,
+                    restricted_openat2_resolve,
+                )
+            })
+        }
         Err(msg) => {
             state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg));
             SyscallReply::Continue
@@ -2166,17 +2229,33 @@ fn dispatch_at_path_maybe_empty(
             base_dir,
             raw_path,
             kind,
-        }) => state.with_lock(|s| {
-            s.observe_path_op_with_tty_ctx(
-                tgid,
-                tid,
-                &base_dir,
-                &raw_path,
-                kind,
-                tty_ctx,
-                restricted_resolve,
-            )
-        }),
+        }) => {
+            if !restricted_resolve
+                && matches!(kind, AccessKind::ReadOrStat { .. } | AccessKind::DirListing)
+                && let Some(reply) = state.with_read_lock(|s| {
+                    s.try_fast_observe_path_op(
+                        tgid,
+                        &base_dir,
+                        &raw_path,
+                        kind,
+                        restricted_resolve,
+                    )
+                })
+            {
+                return reply;
+            }
+            state.with_lock(|s| {
+                s.observe_path_op_with_tty_ctx(
+                    tgid,
+                    tid,
+                    &base_dir,
+                    &raw_path,
+                    kind,
+                    tty_ctx,
+                    restricted_resolve,
+                )
+            })
+        }
         Err(msg) => {
             state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg));
             SyscallReply::Continue
@@ -2206,6 +2285,15 @@ fn dispatch_fd_only(
     match target {
         Some(FdTargetKind::NonFilesystemPseudo) => {}
         Some(FdTargetKind::FilesystemPath(p)) => {
+            if matches!(kind, AccessKind::DirListing)
+                && state
+                    .with_read_lock(|s| {
+                        s.try_fast_observe_path_op(tgid, Path::new("/"), &p, kind, false)
+                    })
+                    .is_some()
+            {
+                return;
+            }
             state.with_lock(|s| {
                 s.observe_path_op(tgid, tid, Path::new("/"), &p, kind, false, false);
             });
