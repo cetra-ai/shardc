@@ -10,7 +10,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <thread>
 
 namespace {
@@ -32,12 +34,20 @@ struct CliOptions {
   bool dry_run_resolve = false;
   bool stats = false;
   std::string manifest_path;
+  std::string summary_cache_dir;
   unsigned num_threads = default_num_threads();
 };
+
+void strip_trailing_slashes(std::string &dir) {
+  while (dir.size() > 1 && dir.back() == '/') {
+    dir.pop_back();
+  }
+}
 
 void print_usage() {
   llvm::errs()
       << "Usage: shardc-thin-link --manifest <path> [-j <N>] "
+         "[--summary-cache-dir <dir>] "
          "[--dry-run-manifest] [--dry-run-resolve] [--stats]\n"
          "       shardc-thin-link --version\n";
 }
@@ -91,6 +101,29 @@ int parse_args(int argc, char **argv, CliOptions &opts) {
         llvm::errs() << "shardc-thin-link: invalid -j '" << val << "'\n";
         return shardc::kExitError;
       }
+    } else if (arg == "--summary-cache-dir") {
+      if (i + 1 >= argc) {
+        llvm::errs()
+            << "shardc-thin-link: missing value for --summary-cache-dir\n";
+        return shardc::kExitError;
+      }
+      llvm::StringRef val(argv[++i]);
+      if (val.empty()) {
+        llvm::errs()
+            << "shardc-thin-link: --summary-cache-dir must not be empty\n";
+        return shardc::kExitError;
+      }
+      opts.summary_cache_dir = val.str();
+      strip_trailing_slashes(opts.summary_cache_dir);
+    } else if (arg.starts_with("--summary-cache-dir=")) {
+      llvm::StringRef val = arg.drop_front(sizeof("--summary-cache-dir=") - 1);
+      if (val.empty()) {
+        llvm::errs()
+            << "shardc-thin-link: --summary-cache-dir must not be empty\n";
+        return shardc::kExitError;
+      }
+      opts.summary_cache_dir = val.str();
+      strip_trailing_slashes(opts.summary_cache_dir);
     } else if (arg == "--dry-run-manifest") {
       opts.dry_run_manifest = true;
     } else if (arg == "--dry-run-resolve") {
@@ -137,10 +170,17 @@ int main(int argc, char **argv) {
     return shardc::kExitOk;
   }
 
+  if (!opts.summary_cache_dir.empty()) {
+    std::error_code dir_ec;
+    std::filesystem::create_directories(opts.summary_cache_dir, dir_ec);
+    (void)dir_ec;
+  }
+
   using Clock = std::chrono::steady_clock;
   const Clock::time_point t_resolve_start = Clock::now();
   shardc::ResolutionResult resolved;
-  rc = shardc::resolve_link_inputs(manifest, opts.num_threads, resolved, err);
+  rc = shardc::resolve_link_inputs(manifest, opts.num_threads, resolved, err,
+                                   opts.summary_cache_dir);
   const Clock::time_point t_resolve_end = Clock::now();
   if (rc != shardc::kExitOk) {
     llvm::errs() << "shardc-thin-link: " << err << "\n";
@@ -176,6 +216,8 @@ int main(int argc, char **argv) {
                  << " summary_ms=" << llvm::format("%.2f", tl_stats.summary_ms)
                  << " analyze_ms=" << llvm::format("%.2f", tl_stats.analyze_ms)
                  << " emit_ms=" << llvm::format("%.2f", tl_stats.emit_ms)
+                 << " cache_hits=" << resolved.summary_cache_hits
+                 << " cache_misses=" << resolved.summary_cache_misses
                  << "\n";
   }
 

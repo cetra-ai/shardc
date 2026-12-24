@@ -254,7 +254,7 @@ cat >"$WORKDIR/simple.ver" <<'EOF'
 };
 EOF
 
-echo "[1/6] Compiling ThinLTO bitcode + native objects + static archive..."
+echo "[1/7] Compiling ThinLTO bitcode + native objects + static archive..."
 "$CLANG" -O2 -fPIC -flto=thin -c "$WORKDIR/src/hot_math.c" -o "$WORKDIR/bc/hot_math.bc"
 "$CXX" -O2 -fPIC -flto=thin -c "$WORKDIR/src/cpp_mod.cpp" -o "$WORKDIR/bc/cpp_mod.bc"
 "$CLANG" -O2 -fPIC -flto=thin -c "$WORKDIR/src/lib_used.c" -o "$WORKDIR/bc/lib_used.bc"
@@ -289,7 +289,7 @@ fi
 LLD_BIN="$(command -v "$LLD")"
 MOLD_BIN="$(command -v "$MOLD" || true)"
 
-echo "[2/6] Running stock $LLD ThinLTO baseline..."
+echo "[2/7] Running stock $LLD ThinLTO baseline..."
 "$LLD_BIN" \
   -pie \
   --thinlto-index-only="$WORKDIR/lld/objs.rsp" \
@@ -329,7 +329,7 @@ done < <(python3 -c 'import shlex, sys; print("\n".join(shlex.split(open(sys.arg
   "$WORKDIR/native/libnative.a" \
   -o "$WORKDIR/out_lld"
 
-echo "[3/6] Running shardc-thin-link -j 4 --stats and validating dist-file.json..."
+echo "[3/7] Running shardc-thin-link -j 4 --stats and validating dist-file.json..."
 TARGET_TRIPLE="$("$CLANG" -dumpmachine)"
 
 python3 - "$WORKDIR" "$TARGET_TRIPLE" <<'PYEOF'
@@ -432,7 +432,7 @@ if command -v "$LLVM_BCANALYZER" >/dev/null 2>&1; then
   done
 fi
 
-echo "[4/6] Compiling dist-file.json backend jobs and comparing ld.lld-23 & mold outputs..."
+echo "[4/7] Compiling dist-file.json backend jobs and comparing ld.lld-23 & mold outputs..."
 SHARDC_OBJS=()
 while IFS= read -r line; do
   IFS=$'\t' read -r -a parts <<<"$line"
@@ -493,7 +493,7 @@ if [[ -n "$MOLD_BIN" ]]; then
   fi
 fi
 
-echo "[5/6] Running E1 (-shared + version script local: *;) differential test..."
+echo "[5/7] Running E1 (-shared + version script local: *;) differential test..."
 cat >"$WORKDIR/e1/src/e1_helper.c" <<'EOF'
 __attribute__((noinline)) int e1_cross_helper(int x) {
   return x * 3 + 5;
@@ -645,7 +645,7 @@ if [[ -n "$MOLD_BIN" ]]; then
   check_e1_so "shardc_mold" "$WORKDIR/e1/lib_e1_shardc_mold.so"
 fi
 
-echo "[6/6] Running negative fail-open tests (expect exit code 2)..."
+echo "[6/7] Running negative fail-open tests (expect exit code 2)..."
 expect_exit_2() {
   local label="$1"
   local manifest_path="$2"
@@ -700,4 +700,185 @@ expect_exit_2 "fat_lto_object" "$WORKDIR/neg/fat_lto.json"
 expect_exit_2 "complex_version_script" "$WORKDIR/neg/complex_vs.json"
 expect_exit_2 "no_participating_bitcode" "$WORKDIR/neg/empty_bc.json"
 
-echo "ALL M1b-2 DIFFERENTIAL & NEGATIVE TESTS PASSED!"
+echo "[7/7] Running M3a summary cache differential tests (cold, warm 1-edit, corrupt)..."
+mkdir -p "$WORKDIR/cache_test/cache" \
+         "$WORKDIR/cache_test/emit_cold" \
+         "$WORKDIR/cache_test/emit_warm" \
+         "$WORKDIR/cache_test/emit_corrupt"
+
+write_cache_manifest() {
+  local emit_sub="$1"
+  local manifest_out="$2"
+  python3 - "$WORKDIR" "$TARGET_TRIPLE" "$emit_sub" "$manifest_out" <<'PYEOF'
+import hashlib
+import json
+import os
+import sys
+
+workdir, triple, emit_sub, manifest_out = sys.argv[1:5]
+emit_dir = os.path.join(workdir, "cache_test", emit_sub)
+
+def bc_entry(name):
+    p = os.path.join(workdir, "bc", name)
+    with open(p, "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    return {"kind": "file", "path": p, "blake3_digest": digest}
+
+manifest = {
+    "target_triple": triple,
+    "is_shared": False,
+    "is_pie": True,
+    "export_dynamic": True,
+    "gc_sections": True,
+    "entry_symbol": "_start",
+    "version_script_path": os.path.join(workdir, "simple.ver"),
+    "undefined_symbols": ["main"],
+    "common_args": ["/__shardc__/dtlto-clang", "-c", "-O2", "-fPIC"],
+    "emit_dir": emit_dir,
+    "emit_canonical_dir": emit_dir,
+    "dist_file_path": os.path.join(emit_dir, "dist-file.json"),
+    "inputs": [
+        bc_entry("main.bc"),
+        bc_entry("hot_math.bc"),
+        bc_entry("cpp_mod.bc"),
+        {"kind": "start_lib"},
+        bc_entry("lib_used.bc"),
+        bc_entry("lib_unused.bc"),
+        bc_entry("lib_rt.bc"),
+        {"kind": "end_lib"},
+        {"kind": "file", "path": os.path.join(workdir, "native", "native_obj.o")},
+        {"kind": "file", "path": os.path.join(workdir, "native", "native_unique.o")},
+        {"kind": "file", "path": os.path.join(workdir, "native", "libnative.a")},
+    ],
+}
+with open(manifest_out, "w", encoding="utf-8") as f:
+    json.dump(manifest, f, indent=2)
+PYEOF
+}
+
+compile_and_link_cache_dist() {
+  local dist_json="$1"
+  local out_lld_bin="$2"
+  local out_mold_bin="$3"
+  local objs=()
+  while IFS= read -r line; do
+    IFS=$'\t' read -r -a parts <<<"$line"
+    "$CLANG" -c -O2 -fPIC "${parts[@]}"
+    objs+=("${parts[3]}")
+  done < <(python3 - "$dist_json" <<'PYEOF'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    dist = json.load(f)
+for job in dist["jobs"]:
+    print("\t".join(job["args"]))
+PYEOF
+  )
+
+  "$CXX" -fuse-ld="$LLD_BIN" \
+    -Wl,--version-script="$WORKDIR/simple.ver" \
+    -Wl,--export-dynamic \
+    "${objs[@]}" \
+    "$WORKDIR/native/native_obj.o" \
+    "$WORKDIR/native/native_unique.o" \
+    "$WORKDIR/native/libnative.a" \
+    -o "$out_lld_bin"
+
+  local got_lld
+  got_lld="$("$out_lld_bin")"
+  if [[ "$got_lld" != "$OUT_LLD" ]]; then
+    echo "error: cache test lld stdout mismatch: expected '$OUT_LLD', got '$got_lld'" >&2
+    exit 1
+  fi
+
+  if [[ -n "$out_mold_bin" && -n "$MOLD_BIN" ]]; then
+    "$CXX" -fuse-ld="$MOLD_BIN" \
+      -Wl,--version-script="$WORKDIR/simple.ver" \
+      -Wl,--export-dynamic \
+      "${objs[@]}" \
+      "$WORKDIR/native/native_obj.o" \
+      "$WORKDIR/native/native_unique.o" \
+      "$WORKDIR/native/libnative.a" \
+      -o "$out_mold_bin"
+    local got_mold
+    got_mold="$("$out_mold_bin")"
+    if [[ "$got_mold" != "$OUT_LLD" ]]; then
+      echo "error: cache test mold stdout mismatch: expected '$OUT_LLD', got '$got_mold'" >&2
+      exit 1
+    fi
+  fi
+}
+
+# 7a: Cold run
+write_cache_manifest "emit_cold" "$WORKDIR/cache_test/manifest_cold.json"
+"$SHARDC_THIN_LINK" -j 4 --stats \
+  --summary-cache-dir "$WORKDIR/cache_test/cache" \
+  --manifest "$WORKDIR/cache_test/manifest_cold.json" \
+  2>"$WORKDIR/cache_test/cold.stderr"
+cat "$WORKDIR/cache_test/cold.stderr"
+
+if ! grep -q "cache_hits=0 cache_misses=6" "$WORKDIR/cache_test/cold.stderr"; then
+  echo "error: cold run expected cache_hits=0 cache_misses=6" >&2
+  exit 1
+fi
+CACHE_FILE_COUNT="$(find "$WORKDIR/cache_test/cache" -maxdepth 1 -name '*.tlcache' | wc -l)"
+if [[ "$CACHE_FILE_COUNT" -ne 6 ]]; then
+  echo "error: cold run expected 6 .tlcache files, found $CACHE_FILE_COUNT" >&2
+  exit 1
+fi
+echo "  PASS (7a cold): cache_hits=0 cache_misses=6, 6 .tlcache files created"
+
+# 7b: Warm 1-module edit run
+cat >>"$WORKDIR/src/hot_math.c" <<'EOF'
+
+int hot_unused_cache_probe(int z) {
+  return z * 13 + 7;
+}
+EOF
+"$CLANG" -O2 -fPIC -flto=thin -c "$WORKDIR/src/hot_math.c" -o "$WORKDIR/bc/hot_math.bc"
+
+write_cache_manifest "emit_warm" "$WORKDIR/cache_test/manifest_warm.json"
+"$SHARDC_THIN_LINK" -j 4 --stats \
+  --summary-cache-dir "$WORKDIR/cache_test/cache" \
+  --manifest "$WORKDIR/cache_test/manifest_warm.json" \
+  2>"$WORKDIR/cache_test/warm.stderr"
+cat "$WORKDIR/cache_test/warm.stderr"
+
+if ! grep -q "cache_hits=5 cache_misses=1" "$WORKDIR/cache_test/warm.stderr"; then
+  echo "error: warm 1-edit run expected cache_hits=5 cache_misses=1" >&2
+  exit 1
+fi
+compile_and_link_cache_dist \
+  "$WORKDIR/cache_test/emit_warm/dist-file.json" \
+  "$WORKDIR/cache_test/out_warm_lld" \
+  "$WORKDIR/cache_test/out_warm_mold"
+echo "  PASS (7b warm 1-edit): cache_hits=5 cache_misses=1, lld & mold outputs match baseline"
+
+# 7c: Corrupt cache fail-open test
+MAIN_DIGEST="$(sha256sum "$WORKDIR/bc/main.bc" | awk '{print $1}')"
+CORRUPT_TARGET="$WORKDIR/cache_test/cache/${MAIN_DIGEST}.tlcache"
+if [[ ! -f "$CORRUPT_TARGET" ]]; then
+  echo "error: expected cache entry '$CORRUPT_TARGET' not found to corrupt" >&2
+  exit 1
+fi
+printf 'CORRUPT_GARBAGE_BYTES_1234567890' >"$CORRUPT_TARGET"
+
+write_cache_manifest "emit_corrupt" "$WORKDIR/cache_test/manifest_corrupt.json"
+"$SHARDC_THIN_LINK" -j 4 --stats \
+  --summary-cache-dir "$WORKDIR/cache_test/cache" \
+  --manifest "$WORKDIR/cache_test/manifest_corrupt.json" \
+  2>"$WORKDIR/cache_test/corrupt.stderr"
+cat "$WORKDIR/cache_test/corrupt.stderr"
+
+if ! grep -q "cache_hits=5 cache_misses=1" "$WORKDIR/cache_test/corrupt.stderr"; then
+  echo "error: corrupt cache run expected cache_hits=5 cache_misses=1" >&2
+  exit 1
+fi
+compile_and_link_cache_dist \
+  "$WORKDIR/cache_test/emit_corrupt/dist-file.json" \
+  "$WORKDIR/cache_test/out_corrupt_lld" \
+  "$WORKDIR/cache_test/out_corrupt_mold"
+echo "  PASS (7c corrupt fail-open): cache_hits=5 cache_misses=1, repopulated & output matches baseline"
+
+echo "ALL M3a DIFFERENTIAL & CACHE TESTS PASSED!"
