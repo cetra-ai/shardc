@@ -1234,18 +1234,18 @@ int scan_file_recursive(const std::string &path,
       file.bc_syms.push_back(std::move(s));
     }
 
-    if (can_use_cache) {
-      if (cache_misses) {
-        cache_misses->fetch_add(1, std::memory_order_relaxed);
-      }
-      llvm::ModuleSummaryIndex single_idx(/*HaveGVs=*/false);
-      if (llvm::Error read_err =
-              contents_or_err->Mods[0].readSummary(single_idx, canonical_path)) {
-        llvm::consumeError(std::move(read_err));
-      } else {
-        CachedSummaryModule cached_summary;
-        if (extract_cached_summary_module(single_idx, canonical_path,
-                                          cached_summary)) {
+    if (can_use_cache && cache_misses) {
+      cache_misses->fetch_add(1, std::memory_order_relaxed);
+    }
+    llvm::ModuleSummaryIndex single_idx(/*HaveGVs=*/false);
+    if (llvm::Error read_err =
+            contents_or_err->Mods[0].readSummary(single_idx, canonical_path)) {
+      llvm::consumeError(std::move(read_err));
+    } else {
+      CachedSummaryModule cached_summary;
+      if (extract_cached_summary_module(single_idx, canonical_path,
+                                        cached_summary)) {
+        if (can_use_cache) {
           const std::string effective_triple =
               manifest_triple.empty() ? file.bc_target_triple : manifest_triple;
           CachedBitcodeData cached_data;
@@ -1275,7 +1275,11 @@ int scan_file_recursive(const std::string &path,
           (void)write_summary_cache_entry_atomic(
               summary_cache_dir, blake3_digest, canonical_path,
               effective_triple, cached_data);
+          cached_summary = std::move(cached_data.summary);
         }
+        file.cached_summary = std::move(cached_summary);
+        input.reset();
+        file.bc_buffer.reset();
       }
     }
 
