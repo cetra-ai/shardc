@@ -1,14 +1,17 @@
-use std::collections::HashSet;
-use std::io::ErrorKind;
+use std::collections::{HashMap, HashSet};
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
 use crate::coordinator::validate::{
-    SUPPORTED_REMOTE_C_LANGUAGES, SUPPORTED_REMOTE_C_TARGETS, clang_cpp_output_language,
-    supported_remote_c_languages_for_target, validate_c_msvc_compat_version,
+    MAX_REMOTE_C_PREPROCESSED_BYTES, SUPPORTED_REMOTE_C_LANGUAGES, SUPPORTED_REMOTE_C_TARGETS,
+    clang_cpp_output_language, find_trusted_x86_intrin_splice_directive,
+    supported_remote_c_languages_for_target, validate_c_compile_flags,
+    validate_c_msvc_compat_version,
 };
 use crate::path_leak::{PathLeakNeedles, scan_bytes_for_canonical_path_leaks};
 use crate::proto::{
@@ -1054,6 +1057,237 @@ pub fn build_remote_clang_args(
     Ok(args)
 }
 
+/// Discovers and caches `<clang_bin> -print-resource-dir` + `/include` (canonicalized,
+/// verified to contain `emmintrin.h`). Safe with bare `PATH`-resolved `clang_bin` names;
+/// never holds the cache mutex across subprocess execution.
+pub fn discover_clang_resource_include_dir(clang_bin: &Path) -> anyhow::Result<PathBuf> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = std::fs::canonicalize(clang_bin).unwrap_or_else(|_| clang_bin.to_path_buf());
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.get(&key)
+            && cached.join("emmintrin.h").is_file()
+        {
+            return Ok(cached.clone());
+        }
+    }
+    let out = std::process::Command::new(clang_bin)
+        .arg("-print-resource-dir")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .with_context(|| {
+            format!(
+                "failed executing {} -print-resource-dir",
+                clang_bin.display()
+            )
+        })?;
+    anyhow::ensure!(
+        out.status.success(),
+        "{} -print-resource-dir failed with status {}",
+        clang_bin.display(),
+        out.status
+    );
+    let raw = String::from_utf8(out.stdout)
+        .context("clang -print-resource-dir emitted non-UTF-8 output")?;
+    let trimmed = raw.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty(),
+        "clang -print-resource-dir returned empty output"
+    );
+    let inc = PathBuf::from(trimmed).join("include");
+    let canon_inc = std::fs::canonicalize(&inc).with_context(|| {
+        format!(
+            "clang resource include dir {} does not exist",
+            inc.display()
+        )
+    })?;
+    anyhow::ensure!(
+        canon_inc.join("emmintrin.h").is_file(),
+        "clang resource include dir {} is missing emmintrin.h",
+        canon_inc.display()
+    );
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(key, canon_inc.clone());
+    Ok(canon_inc)
+}
+
+/// Filters `compile_flags` down to the safe dialect & x86 ISA subset that affects Clang's
+/// builtin SIMD headers, gated defense-in-depth by `validate_c_compile_flags` (rejecting
+/// `-march=native`, path characters, `@response`, control/whitespace, and non-allowlisted flags).
+pub fn extract_trusted_header_preprocess_flags(compile_flags: &[String]) -> Vec<String> {
+    compile_flags
+        .iter()
+        .filter(|flag| {
+            validate_c_compile_flags(std::slice::from_ref(*flag)).is_ok()
+                && (flag.as_str() == "-ansi"
+                    || flag.as_str() == "-m64"
+                    || flag.starts_with("-std=")
+                    || flag.starts_with("-march=")
+                    || flag.starts_with("-mtune=")
+                    || flag.starts_with("-mcpu=")
+                    || flag.starts_with("-msse")
+                    || flag.starts_with("-mavx")
+                    || flag.starts_with("-mfma")
+                    || flag.starts_with("-mbmi")
+                    || flag.starts_with("-maes")
+                    || flag.starts_with("-mpclmul")
+                    || flag.starts_with("-msha")
+                    || flag.starts_with("-mf16c")
+                    || flag.starts_with("-madx")
+                    || flag.starts_with("-mrdrnd")
+                    || flag.starts_with("-mrdseed")
+                    || flag.starts_with("-mcrc32")
+                    || flag.starts_with("-mmovbe")
+                    || flag.starts_with("-mxsave")
+                    || flag.starts_with("-mpopcnt")
+                    || flag.starts_with("-mlzcnt")
+                    || flag.starts_with("-mno-"))
+        })
+        .cloned()
+        .collect()
+}
+
+const TRUSTED_INTRIN_CACHE_MAX_ENTRIES: usize = 32;
+const TRUSTED_INTRIN_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+type TrustedIntrinCacheKey = (PathBuf, String, Vec<String>, Vec<&'static str>);
+
+struct TrustedIntrinCache {
+    entries: HashMap<TrustedIntrinCacheKey, Arc<Vec<u8>>>,
+    total_bytes: usize,
+}
+
+/// If `preprocessed_bytes` contains a validated `/* shardc:splice-x86-intrin:v1 ... */` line,
+/// expands ONLY a worker-constructed trusted snippet (`#define __MM_MALLOC_H 1` + allowlisted
+/// `#include <<h>>` lines) via `clang_bin -x <lang> -E -P -nostdinc -isystem <inc_dir>`
+/// (cached in-memory per `(canon_clang, lang, flags, headers)`), splices the expanded text
+/// in place of the directive line, and returns the resulting pure `-x cpp-output` bytes.
+///
+/// Returns `Ok(None)` when no splice directive is present (zero overhead fast path).
+pub fn maybe_splice_trusted_clang_x86_intrinsics(
+    clang_bin: &Path,
+    req: &ExecuteCRequest,
+    preprocessed_bytes: &[u8],
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let Some(splice) = find_trusted_x86_intrin_splice_directive(
+        &req.target_triple,
+        &req.language,
+        preprocessed_bytes,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?
+    else {
+        return Ok(None);
+    };
+
+    static CACHE: OnceLock<Mutex<TrustedIntrinCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new(TrustedIntrinCache {
+            entries: HashMap::new(),
+            total_bytes: 0,
+        })
+    });
+
+    let pp_flags = extract_trusted_header_preprocess_flags(&req.compile_flags);
+    let clang_key = std::fs::canonicalize(clang_bin).unwrap_or_else(|_| clang_bin.to_path_buf());
+    let cache_key: TrustedIntrinCacheKey = (
+        clang_key,
+        req.language.clone(),
+        pp_flags.clone(),
+        splice.headers.clone(),
+    );
+
+    let expanded = {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entries.get(&cache_key).cloned()
+    };
+
+    let expanded = match expanded {
+        Some(hit) => hit,
+        None => {
+            // Mutex is dropped before discovering resource dir or spawning `clang -E`.
+            let inc_dir = discover_clang_resource_include_dir(clang_bin)?;
+            let mut trusted_src = String::from("#define __MM_MALLOC_H 1\n");
+            for h in &splice.headers {
+                trusted_src.push_str("#include <");
+                trusted_src.push_str(h);
+                trusted_src.push_str(">\n");
+            }
+            let mut cmd = std::process::Command::new(clang_bin);
+            cmd.arg("-x")
+                .arg(&req.language)
+                .arg("-E")
+                .arg("-P")
+                .arg("-nostdinc")
+                .arg("-isystem")
+                .arg(&inc_dir)
+                .arg(format!("--target={}", req.target_triple))
+                .args(&pp_flags)
+                .arg("-")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn().with_context(|| {
+                format!(
+                    "failed spawning {} -E for trusted x86 intrinsic headers",
+                    clang_bin.display()
+                )
+            })?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(trusted_src.as_bytes())
+                    .context("failed writing trusted x86 intrinsic snippet to clang stdin")?;
+            }
+            let out = child
+                .wait_with_output()
+                .context("failed waiting for trusted x86 intrinsic header expansion")?;
+            anyhow::ensure!(
+                out.status.success() && !out.stdout.is_empty(),
+                "trusted x86 intrinsic header expansion failed (status={}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let arc = Arc::new(out.stdout);
+            if arc.len() <= TRUSTED_INTRIN_CACHE_MAX_BYTES {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.entries.len() >= TRUSTED_INTRIN_CACHE_MAX_ENTRIES
+                    || guard.total_bytes.saturating_add(arc.len()) > TRUSTED_INTRIN_CACHE_MAX_BYTES
+                {
+                    guard.entries.clear();
+                    guard.total_bytes = 0;
+                }
+                if !guard.entries.contains_key(&cache_key) {
+                    guard.total_bytes += arc.len();
+                    guard.entries.insert(cache_key, Arc::clone(&arc));
+                }
+            }
+            arc
+        }
+    };
+
+    let base_len = preprocessed_bytes
+        .len()
+        .saturating_sub(splice.byte_end - splice.byte_start);
+    let final_len = base_len
+        .checked_add(expanded.len())
+        .ok_or_else(|| anyhow::anyhow!("spliced C input size overflow"))?;
+    anyhow::ensure!(
+        final_len <= MAX_REMOTE_C_PREPROCESSED_BYTES as usize,
+        "spliced C input size ({final_len}) exceeds MAX_REMOTE_C_PREPROCESSED_BYTES ({MAX_REMOTE_C_PREPROCESSED_BYTES})"
+    );
+    let mut out = Vec::with_capacity(final_len);
+    out.extend_from_slice(&preprocessed_bytes[..splice.byte_start]);
+    out.extend_from_slice(&expanded);
+    out.extend_from_slice(&preprocessed_bytes[splice.byte_end..]);
+    Ok(Some(out))
+}
+
 async fn recv_cancel(rx: &mut Option<tokio::sync::oneshot::Receiver<()>>) {
     let Some(inner) = rx.as_mut() else {
         std::future::pending::<()>().await;
@@ -1225,6 +1459,8 @@ pub async fn run_direct_clang_compile(
     let (_cpp_lang, input_filename) = clang_cpp_output_language(&req.language)
         .ok_or_else(|| anyhow::anyhow!("unsupported remote C language: {:?}", req.language))?;
 
+    let clang_bin_owned = clang_bin.to_path_buf();
+    let req_for_splice = req.clone();
     let bytes_owned = preprocessed_bytes.to_vec();
     let input_filename_owned = input_filename.to_string();
     let (dir_guard, root_dir, in_path, out_dir, out_path) =
@@ -1247,7 +1483,15 @@ pub async fn run_direct_clang_compile(
             std::fs::create_dir_all(&out_dir)
                 .with_context(|| format!("failed creating {}", out_dir.display()))?;
             let in_path = in_dir.join(&input_filename_owned);
-            std::fs::write(&in_path, &bytes_owned)
+            let effective_bytes = match maybe_splice_trusted_clang_x86_intrinsics(
+                &clang_bin_owned,
+                &req_for_splice,
+                &bytes_owned,
+            )? {
+                Some(spliced) => spliced,
+                None => bytes_owned,
+            };
+            std::fs::write(&in_path, &effective_bytes)
                 .with_context(|| format!("failed writing {}", in_path.display()))?;
             let out_path = out_dir.join("output.o");
             Ok((guard, root, in_path, out_dir, out_path))
@@ -2538,5 +2782,150 @@ exit 0
             Path::new("/opt/shardc-llvm-23/bin"),
             23
         ));
+    }
+
+    #[test]
+    fn extract_trusted_header_preprocess_flags_filters_to_safe_dialect_and_isa_flags() {
+        let input: Vec<String> = [
+            "-std=gnu23",
+            "-msse4.2",
+            "-mavx2",
+            "-march=x86-64-v3",
+            "-m64",
+            "-ansi",
+            "-O3",
+            "-g",
+            "-fPIC",
+            "-march=native",
+            "-Werror=implicit-function-declaration",
+            "-I/etc",
+            "-include",
+            "@resp",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let filtered = extract_trusted_header_preprocess_flags(&input);
+        assert_eq!(
+            filtered,
+            vec!["-std=gnu23", "-msse4.2", "-mavx2", "-march=x86-64-v3", "-m64", "-ansi"]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_direct_clang_compile_splices_trusted_emmintrin_under_pure_cpp_output() {
+        let Some(clang) = discover_clang(None) else {
+            eprintln!("skipping: host clang 19+ not installed");
+            return;
+        };
+        let inc_dir = discover_clang_resource_include_dir(&clang.clang_bin)
+            .expect("host clang resource include dir must exist");
+        let inc_dir_bytes = inc_dir.to_string_lossy().as_bytes().to_vec();
+
+        // 1. Valid splice compiles with -g and leaks zero worker inc_dir paths.
+        let src = b"# 1 \"src/simd.c\"\n/* shardc:splice-x86-intrin:v1 emmintrin.h */\n__m128i test_vec(void) { return _mm_set1_epi32(42); }\n";
+        let req = ExecuteCRequest {
+            protocol_version: PROTOCOL_VERSION,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            deployment_target: String::new(),
+            language: "c".to_string(),
+            compile_flags: vec!["-g".to_string(), "-O2".to_string()],
+            preprocessed_digest: blake3::hash(src).to_hex().to_string(),
+            preprocessed_size_bytes: src.len() as u64,
+            inline_preprocessed: None,
+            output_rel_path: "simd.o".to_string(),
+            no_cache: false,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
+        };
+        let (_tx1, rx1) = tokio::sync::oneshot::channel();
+        let outcome = run_direct_clang_compile(
+            &clang.clang_bin,
+            &req,
+            src,
+            Duration::from_secs(30),
+            MAX_REMOTE_C_OBJECT_BYTES,
+            rx1,
+        )
+        .await
+        .expect("direct clang compile with trusted emmintrin splice should succeed");
+        assert_eq!(
+            outcome.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&outcome.stderr)
+        );
+        assert!(!outcome.embeds_canonical_path);
+        let obj = outcome.object_bytes.expect("object bytes");
+        assert!(is_valid_object_for_target(&obj, "x86_64-unknown-linux-gnu"));
+        assert!(
+            !obj.windows(inc_dir_bytes.len()).any(|w| w == inc_dir_bytes.as_slice()),
+            "worker clang resource include path {} leaked into object bytes",
+            inc_dir.display()
+        );
+
+        // 2. Disallowed splice header returns Err before spawning Clang.
+        let bad_splice = b"/* shardc:splice-x86-intrin:v1 stdlib.h */\nint f(void) { return 0; }\n";
+        let bad_req = ExecuteCRequest {
+            preprocessed_digest: blake3::hash(bad_splice).to_hex().to_string(),
+            preprocessed_size_bytes: bad_splice.len() as u64,
+            ..req.clone()
+        };
+        let (_tx2, rx2) = tokio::sync::oneshot::channel();
+        assert!(
+            run_direct_clang_compile(
+                &clang.clang_bin,
+                &bad_req,
+                bad_splice,
+                Duration::from_secs(30),
+                MAX_REMOTE_C_OBJECT_BYTES,
+                rx2,
+            )
+            .await
+            .is_err()
+        );
+
+        // 3. Alongside a valid splice directive:
+        //    (a) user #define is NOT preprocessed (-x cpp-output rejects it / leaves SHARDC_NO_PP undefined).
+        let macro_src = b"# 1 \"src/no_pp.c\"\n/* shardc:splice-x86-intrin:v1 emmintrin.h */\n#define SHARDC_NO_PP 42\nint f(void) { return SHARDC_NO_PP; }\n";
+        let macro_req = ExecuteCRequest {
+            preprocessed_digest: blake3::hash(macro_src).to_hex().to_string(),
+            preprocessed_size_bytes: macro_src.len() as u64,
+            ..req.clone()
+        };
+        let (_tx3, rx3) = tokio::sync::oneshot::channel();
+        let macro_out = run_direct_clang_compile(
+            &clang.clang_bin,
+            &macro_req,
+            macro_src,
+            Duration::from_secs(30),
+            MAX_REMOTE_C_OBJECT_BYTES,
+            rx3,
+        )
+        .await
+        .expect("clang compile error should return Ok(outcome)");
+        assert_ne!(macro_out.exit_code, 0);
+
+        //    (b) user #include <stdlib.h> fails (zero -isystem/system include search paths).
+        let inc_src = b"# 1 \"src/no_inc.c\"\n/* shardc:splice-x86-intrin:v1 emmintrin.h */\n#include <stdlib.h>\nint f(void) { return 0; }\n";
+        let inc_req = ExecuteCRequest {
+            preprocessed_digest: blake3::hash(inc_src).to_hex().to_string(),
+            preprocessed_size_bytes: inc_src.len() as u64,
+            ..req
+        };
+        let (_tx4, rx4) = tokio::sync::oneshot::channel();
+        let inc_out = run_direct_clang_compile(
+            &clang.clang_bin,
+            &inc_req,
+            inc_src,
+            Duration::from_secs(30),
+            MAX_REMOTE_C_OBJECT_BYTES,
+            rx4,
+        )
+        .await
+        .expect("clang compile error should return Ok(outcome)");
+        assert_ne!(inc_out.exit_code, 0);
     }
 }
