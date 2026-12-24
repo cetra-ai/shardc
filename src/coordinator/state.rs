@@ -34401,8 +34401,8 @@ mod tests {
                 sid_1,
                 WorkerRegister {
                     worker_id: "w-1".to_string(),
-                    cpu_cores: 4,
-                    max_concurrent_jobs: 4,
+                    cpu_cores: 64,
+                    max_concurrent_jobs: 64,
                     toolchains: vec![binary_delta_test_toolchain()],
                     tenant_pool: "default".to_string(),
                     sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
