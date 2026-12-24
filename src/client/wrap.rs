@@ -817,10 +817,17 @@ fn is_codegen_units_opt(opt: &str) -> bool {
 /// required before a scope-stripped third-party `cgu=1` crate is bumped to multi-CGU.
 const STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES: u64 = 768 * 1024; // 768 KiB
 
-/// Maximum CGU count assigned to a scope-stripped third-party crate under
-/// `ThinLtoCodegenUnits::Auto` (limits Split DWARF `.rcgu.dwo` fanout while still
-/// unlocking 16-way parallel codegen for giant registry crates like `aws_sdk_glue`).
+/// Maximum CGU count assigned to a scope-stripped third-party crate (`768 KiB..2 MiB` `.rs`
+/// source, non-`opt-level=3`) under `ThinLtoCodegenUnits::Auto` (limits Split DWARF `.rcgu.dwo`
+/// fanout while still unlocking 16-way parallel codegen).
 const STRIPPED_SCOPE_AUTO_MAX_CGU: u32 = 16;
+
+/// Maximum CGU count assigned to a giant (`>= 2 MiB` `.rs` source) scope-stripped
+/// third-party crate under `ThinLtoCodegenUnits::Auto` (unlocks 32-way parallel
+/// codegen for massive crates like `tantivy`, `opendal`, and `aws_sdk_glue`, including
+/// `opt-level=3` giant crates, while leaving `< 2 MiB` `opt-level=3` hot-kernel crates
+/// untouched at `cgu=1`).
+const GIANT_STRIPPED_SCOPE_AUTO_MAX_CGU: u32 = 32;
 
 /// Minimum total `.rs` source bytes required for a ThinLTO crate under
 /// `ThinLtoCodegenUnits::Auto` to escalate from `DEFAULT_AUTO_THINLTO_CODEGEN_UNITS` (32)
@@ -901,17 +908,21 @@ fn crate_rs_source_bytes_reaches(
 
 /// Rewrites `-C codegen-units=<N>` on Cargo-invoked optimized `lib`/`rlib` crates that either
 /// still emit ThinLTO bitcode or had ThinLTO stripped by `rewrite_thinlto_scope_args` (when
-/// `scope_stripped_thinlto` is `true`, effective `opt-level` is optimized and not `3`, explicit
+/// `scope_stripped_thinlto` is `true`, effective `opt-level` is optimized, explicit
 /// `-C codegen-units=1` is present, and `.rs` source bytes across `manifest_dir/src` and optional
-/// `out_dir` reach `STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES` = 768 KiB):
+/// `out_dir` reach either `GIANT_THINLTO_CGU_MIN_SOURCE_BYTES` = 2 MiB for any optimized
+/// `opt-level` including `3`, or `STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES` = 768 KiB for
+/// non-`opt-level=3`):
 /// - `ThinLtoCodegenUnits::Auto`: lifts explicit `-C codegen-units=<C>` with `C < 32` to `32`
 ///   (or `C < 64` to `64` for giant ThinLTO crates reaching `GIANT_THINLTO_CGU_MIN_SOURCE_BYTES`
 ///   = 2 MiB `.rs` source); for eligible `scope_stripped_thinlto` crates without bitcode/LTO,
-///   lifts explicit `cgu=1` (non-`opt-level=3`) to `16` (`STRIPPED_SCOPE_AUTO_MAX_CGU`).
+///   lifts explicit `cgu=1` to `32` (`GIANT_STRIPPED_SCOPE_AUTO_MAX_CGU`) when `>= 2 MiB`
+///   across all optimized `opt-level`s (including `opt-level=3`), or to `16`
+///   (`STRIPPED_SCOPE_AUTO_MAX_CGU`) when `768 KiB..2 MiB` and non-`opt-level=3`.
 /// - `ThinLtoCodegenUnits::Off`: never rewrites.
 /// - `ThinLtoCodegenUnits::Fixed(N)`: lifts absent or `< N` to `N` (for `scope_stripped_thinlto`
-///   crates without bitcode/LTO, only when explicit `-C codegen-units=1` is present,
-///   non-`opt-level=3`, `N > 1`, and `.rs` source reaches 768 KiB).
+///   crates without bitcode/LTO, only when explicit `-C codegen-units=1` is present, `N > 1`,
+///   and `.rs` source reaches 2 MiB for `opt-level=3` or 768 KiB for non-`opt-level=3`).
 pub(crate) fn rewrite_thinlto_codegen_units_args(
     args: &[String],
     config: &ClientConfig,
@@ -1148,25 +1159,47 @@ pub(crate) fn rewrite_thinlto_codegen_units_args(
             target_cgu
         }
     } else {
-        let stripped_target = if is_auto {
-            target_cgu.min(STRIPPED_SCOPE_AUTO_MAX_CGU)
-        } else {
-            target_cgu
-        };
-        let stripped_cgu1_candidate = scope_stripped_thinlto
-            && opt_level == OptLevelKind::OptimizedNon3
+        if !(scope_stripped_thinlto
+            && is_optimized_opt_level
             && existing_cgu == Some(1)
-            && stripped_target > 1;
-        if !stripped_cgu1_candidate
-            || !crate_rs_source_bytes_reaches(
-                manifest_dir,
-                out_dir,
-                STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES,
-            )
+            && target_cgu > 1)
         {
             return None;
         }
-        stripped_target
+        let is_giant_stripped = if opt_level == OptLevelKind::Level3 {
+            if !crate_rs_source_bytes_reaches(
+                manifest_dir,
+                out_dir,
+                GIANT_THINLTO_CGU_MIN_SOURCE_BYTES,
+            ) {
+                return None;
+            }
+            true
+        } else {
+            if !crate_rs_source_bytes_reaches(
+                manifest_dir,
+                out_dir,
+                STRIPPED_SCOPE_CGU_MIN_SOURCE_BYTES,
+            ) {
+                return None;
+            }
+            is_auto
+                && crate_rs_source_bytes_reaches(
+                    manifest_dir,
+                    out_dir,
+                    GIANT_THINLTO_CGU_MIN_SOURCE_BYTES,
+                )
+        };
+        if is_auto {
+            let cap = if is_giant_stripped {
+                GIANT_STRIPPED_SCOPE_AUTO_MAX_CGU
+            } else {
+                STRIPPED_SCOPE_AUTO_MAX_CGU
+            };
+            target_cgu.min(cap)
+        } else {
+            target_cgu
+        }
     };
     if let Some(c) = existing_cgu
         && c >= effective_target_cgu
@@ -24728,6 +24761,292 @@ exit 0
             ),
             Some(expected_cgu("codegen-units=64"))
         );
+    }
+
+    #[test]
+    fn rewrite_thinlto_codegen_units_escalates_giant_scope_stripped_crates_to_32_including_level3()
+    {
+        let tmp = TempDir::new().unwrap();
+        let reg_manifest = tmp.path().join("cargo-home/registry/src/giant-dep-1.0.0");
+        let out_dir = tmp.path().join("target/release/build/giant-dep/out");
+        fs::create_dir_all(reg_manifest.join("src")).unwrap();
+        let lib_rs = reg_manifest.join("src/lib.rs");
+
+        let auto_wsl_cfg = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Auto,
+            ..ClientConfig::default()
+        };
+        let fixed64_cfg = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(64),
+            ..ClientConfig::default()
+        };
+        let fixed1_cfg = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(1),
+            ..ClientConfig::default()
+        };
+        let off_cfg = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Off,
+            ..ClientConfig::default()
+        };
+
+        let make_args = |crate_name: &str, opt_level: &str, cgu: Option<&str>| {
+            let mut raw = vec![
+                "--crate-name",
+                crate_name,
+                "--crate-type",
+                "rlib",
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                opt_level,
+            ];
+            if let Some(c) = cgu {
+                raw.push("-C");
+                raw.push(c);
+            }
+            raw.push("src/lib.rs");
+            vec_args(&raw)
+        };
+        let expected_args = |crate_name: &str, opt_level: &str, cgu: &str| {
+            vec_args(&[
+                "--crate-name",
+                crate_name,
+                "--crate-type",
+                "rlib",
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                opt_level,
+                "src/lib.rs",
+                "-C",
+                cgu,
+            ])
+        };
+
+        let tantivy_cgu1 = make_args("tantivy", "opt-level=3", Some("codegen-units=1"));
+        let opendal_cgu1 = make_args("opendal", "opt-level=s", Some("codegen-units=1"));
+
+        // 1. Below 2 MiB (2 MiB - 1): opt-level=3 returns None under Auto & Fixed(64);
+        //    opt-level=s returns 16 under Auto and 64 under Fixed(64).
+        fs::write(
+            &lib_rs,
+            vec![b'a'; GIANT_THINLTO_CGU_MIN_SOURCE_BYTES as usize - 1],
+        )
+        .unwrap();
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &tantivy_cgu1,
+                &auto_wsl_cfg,
+                Some(&reg_manifest),
+                None,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &tantivy_cgu1,
+                &fixed64_cfg,
+                Some(&reg_manifest),
+                None,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &opendal_cgu1,
+                &auto_wsl_cfg,
+                Some(&reg_manifest),
+                None,
+                true
+            ),
+            Some(expected_args("opendal", "opt-level=s", "codegen-units=16"))
+        );
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &opendal_cgu1,
+                &fixed64_cfg,
+                Some(&reg_manifest),
+                None,
+                true
+            ),
+            Some(expected_args("opendal", "opt-level=s", "codegen-units=64"))
+        );
+
+        // 2. Exact 2 MiB in src/lib.rs: opt-level=3 and opt-level=s both lift to 32 under Auto
+        //    and 64 under Fixed(64); Off and Fixed(1) return None.
+        fs::write(
+            &lib_rs,
+            vec![b'a'; GIANT_THINLTO_CGU_MIN_SOURCE_BYTES as usize],
+        )
+        .unwrap();
+        for (crate_name, opt_level, args) in [
+            ("tantivy", "opt-level=3", &tantivy_cgu1),
+            ("opendal", "opt-level=s", &opendal_cgu1),
+        ] {
+            assert_eq!(
+                rewrite_thinlto_codegen_units_args(
+                    args,
+                    &auto_wsl_cfg,
+                    Some(&reg_manifest),
+                    None,
+                    true
+                ),
+                Some(expected_args(crate_name, opt_level, "codegen-units=32"))
+            );
+            assert_eq!(
+                rewrite_thinlto_codegen_units_args(
+                    args,
+                    &fixed64_cfg,
+                    Some(&reg_manifest),
+                    None,
+                    true
+                ),
+                Some(expected_args(crate_name, opt_level, "codegen-units=64"))
+            );
+            assert_eq!(
+                rewrite_thinlto_codegen_units_args(
+                    args,
+                    &off_cfg,
+                    Some(&reg_manifest),
+                    None,
+                    true
+                ),
+                None
+            );
+            assert_eq!(
+                rewrite_thinlto_codegen_units_args(
+                    args,
+                    &fixed1_cfg,
+                    Some(&reg_manifest),
+                    None,
+                    true
+                ),
+                None
+            );
+        }
+
+        // Exclusions at >= 2 MiB: missing cgu (under Auto & Fixed(64)), cgu=4,
+        // scope_stripped_thinlto=false, and opt-level=0 with cgu=1.
+        let tantivy_no_cgu = make_args("tantivy", "opt-level=3", None);
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &tantivy_no_cgu,
+                &auto_wsl_cfg,
+                Some(&reg_manifest),
+                None,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &tantivy_no_cgu,
+                &fixed64_cfg,
+                Some(&reg_manifest),
+                None,
+                true
+            ),
+            None
+        );
+        let tantivy_cgu4 = make_args("tantivy", "opt-level=3", Some("codegen-units=4"));
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &tantivy_cgu4,
+                &auto_wsl_cfg,
+                Some(&reg_manifest),
+                None,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &tantivy_cgu1,
+                &auto_wsl_cfg,
+                Some(&reg_manifest),
+                None,
+                false
+            ),
+            None
+        );
+        let opt0_cgu1 = make_args("tantivy", "opt-level=0", Some("codegen-units=1"));
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &opt0_cgu1,
+                &auto_wsl_cfg,
+                Some(&reg_manifest),
+                None,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &opt0_cgu1,
+                &fixed64_cfg,
+                Some(&reg_manifest),
+                None,
+                true
+            ),
+            None
+        );
+
+        // 3. Split 1 MiB in src/lib.rs + 1 MiB in out_dir/generated.rs (>= 2 MiB combined).
+        let one_mib = 1024 * 1024;
+        fs::write(&lib_rs, vec![b'a'; one_mib]).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(out_dir.join("generated.rs"), vec![b'b'; one_mib]).unwrap();
+        for (crate_name, opt_level, args) in [
+            ("tantivy", "opt-level=3", &tantivy_cgu1),
+            ("opendal", "opt-level=s", &opendal_cgu1),
+        ] {
+            assert_eq!(
+                rewrite_thinlto_codegen_units_args(
+                    args,
+                    &auto_wsl_cfg,
+                    Some(&reg_manifest),
+                    Some(&out_dir),
+                    true
+                ),
+                Some(expected_args(crate_name, opt_level, "codegen-units=32"))
+            );
+            assert_eq!(
+                rewrite_thinlto_codegen_units_args(
+                    args,
+                    &fixed64_cfg,
+                    Some(&reg_manifest),
+                    Some(&out_dir),
+                    true
+                ),
+                Some(expected_args(crate_name, opt_level, "codegen-units=64"))
+            );
+            assert_eq!(
+                rewrite_thinlto_codegen_units_args(
+                    args,
+                    &off_cfg,
+                    Some(&reg_manifest),
+                    Some(&out_dir),
+                    true
+                ),
+                None
+            );
+            assert_eq!(
+                rewrite_thinlto_codegen_units_args(
+                    args,
+                    &fixed1_cfg,
+                    Some(&reg_manifest),
+                    Some(&out_dir),
+                    true
+                ),
+                None
+            );
+        }
     }
 
     #[test]
