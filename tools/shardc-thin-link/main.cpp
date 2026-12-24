@@ -1,12 +1,15 @@
 #include "manifest.h"
 #include "resolver.h"
+#include "thin_link.h"
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Config/llvm-config.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <chrono>
 #include <string>
 #include <thread>
 
@@ -27,6 +30,7 @@ struct CliOptions {
   bool show_version = false;
   bool dry_run_manifest = false;
   bool dry_run_resolve = false;
+  bool stats = false;
   std::string manifest_path;
   unsigned num_threads = default_num_threads();
 };
@@ -34,7 +38,7 @@ struct CliOptions {
 void print_usage() {
   llvm::errs()
       << "Usage: shardc-thin-link --manifest <path> [-j <N>] "
-         "[--dry-run-manifest] [--dry-run-resolve]\n"
+         "[--dry-run-manifest] [--dry-run-resolve] [--stats]\n"
          "       shardc-thin-link --version\n";
 }
 
@@ -91,6 +95,8 @@ int parse_args(int argc, char **argv, CliOptions &opts) {
       opts.dry_run_manifest = true;
     } else if (arg == "--dry-run-resolve") {
       opts.dry_run_resolve = true;
+    } else if (arg == "--stats") {
+      opts.stats = true;
     } else {
       llvm::errs() << "shardc-thin-link: unknown argument '" << arg << "'\n";
       return shardc::kExitUnsupported;
@@ -131,8 +137,11 @@ int main(int argc, char **argv) {
     return shardc::kExitOk;
   }
 
+  using Clock = std::chrono::steady_clock;
+  const Clock::time_point t_resolve_start = Clock::now();
   shardc::ResolutionResult resolved;
   rc = shardc::resolve_link_inputs(manifest, opts.num_threads, resolved, err);
+  const Clock::time_point t_resolve_end = Clock::now();
   if (rc != shardc::kExitOk) {
     llvm::errs() << "shardc-thin-link: " << err << "\n";
     return rc;
@@ -145,7 +154,30 @@ int main(int argc, char **argv) {
     return shardc::kExitOk;
   }
 
-  llvm::errs() << "shardc-thin-link: thin-link execution requires M1-3 "
-                  "(pass --dry-run-manifest or --dry-run-resolve)\n";
-  return shardc::kExitUnsupported;
+  shardc::ThinLinkStats tl_stats;
+  rc = shardc::run_thin_link_and_emit(manifest, resolved, opts.num_threads, err,
+                                      opts.stats ? &tl_stats : nullptr);
+  if (rc != shardc::kExitOk) {
+    llvm::errs() << "shardc-thin-link: " << err << "\n";
+    return rc;
+  }
+
+  if (opts.stats) {
+    // resolve_link_inputs combines Stage 1 scan and Stage 2 symbol resolution;
+    // report combined scan+resolve time under resolve_ms with scan_ms=0.00.
+    const double resolve_ms =
+        std::chrono::duration<double, std::milli>(t_resolve_end -
+                                                  t_resolve_start)
+            .count();
+    llvm::errs() << "shardc-thin-link: stats modules="
+                 << resolved.bitcode_modules.size()
+                 << " scan_ms=0.00"
+                 << " resolve_ms=" << llvm::format("%.2f", resolve_ms)
+                 << " summary_ms=" << llvm::format("%.2f", tl_stats.summary_ms)
+                 << " analyze_ms=" << llvm::format("%.2f", tl_stats.analyze_ms)
+                 << " emit_ms=" << llvm::format("%.2f", tl_stats.emit_ms)
+                 << "\n";
+  }
+
+  return shardc::kExitOk;
 }
