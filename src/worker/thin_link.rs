@@ -1,0 +1,1859 @@
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{ChildStderr, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::coordinator::validate::{
+    validate_canonical_ws_manifest_dir, validate_real_manifest_dir_mount_path,
+};
+use crate::dtlto_validate::{
+    DTLTO_CANONICAL_DIR, SUPPORTED_DTLTO_TARGETS, validate_dtlto_common_backend_args,
+};
+use crate::proto::CANONICAL_PREFIX;
+use crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER;
+use crate::worker::rlib_unpack::{
+    HostStagePathRoots, ResolvedSandboxFile, resolve_sandbox_arg_to_host_file,
+};
+use crate::worker::safe_fs;
+
+pub const THIN_LINK_EMIT_SUBDIR: &str = "tl";
+pub const THIN_LINK_DIST_FILE_NAME: &str = "dist-file.json";
+pub const THIN_LINK_MANIFEST_SANDBOX_PATH: &str = "/__shardc__/tl-manifest.json";
+pub const THIN_LINK_TIMEOUT_SECS: u64 = 120;
+
+const MAX_THIN_LINK_STDERR_BYTES: usize = 256 * 1024;
+const BASE_SYSTEM_ENTRIES: &[&str] = &["/lib", "/lib64", "/bin", "/sbin"];
+const BASE_ETC_TRY_MOUNTS: &[&str] = &[
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/alternatives",
+];
+const X86_64_DEFAULT_LIB_DIRS: &[&str] = &[
+    "/usr/lib/x86_64-linux-gnu",
+    "/lib/x86_64-linux-gnu",
+    "/usr/lib64",
+    "/lib64",
+    "/usr/lib",
+    "/lib",
+];
+const AARCH64_DEFAULT_LIB_DIRS: &[&str] = &[
+    "/usr/lib/aarch64-linux-gnu",
+    "/lib/aarch64-linux-gnu",
+    "/usr/lib64",
+    "/lib64",
+    "/usr/lib",
+    "/lib",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinLinkInputKind {
+    File,
+    StartLib,
+    EndLib,
+    StartGroup,
+    EndGroup,
+    WholeArchive,
+    NoWholeArchive,
+    AsNeeded,
+    NoAsNeeded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ThinLinkInputEntry {
+    pub kind: ThinLinkInputKind,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub canonical_path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub blake3_digest: String,
+}
+
+impl ThinLinkInputEntry {
+    fn marker(kind: ThinLinkInputKind) -> Self {
+        Self {
+            kind,
+            path: String::new(),
+            canonical_path: String::new(),
+            blake3_digest: String::new(),
+        }
+    }
+
+    fn file(path: String, blake3_digest: String) -> Self {
+        Self {
+            kind: ThinLinkInputKind::File,
+            canonical_path: path.clone(),
+            path,
+            blake3_digest,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ThinLinkManifestJson {
+    pub target_triple: String,
+    pub is_shared: bool,
+    pub is_pie: bool,
+    pub export_dynamic: bool,
+    pub gc_sections: bool,
+    pub entry_symbol: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub version_script_path: String,
+    pub undefined_symbols: Vec<String>,
+    pub common_args: Vec<String>,
+    pub emit_dir: String,
+    pub emit_canonical_dir: String,
+    pub dist_file_path: String,
+    pub inputs: Vec<ThinLinkInputEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThinLinkOutcome {
+    Success {
+        /// Canonical in-sandbox path (`/__shardc__/emit/<subdir>/dist-file.json`)
+        dist_file_canonical: String,
+        /// Duration of the `shardc-thin-link` invocation in milliseconds.
+        duration_ms: u64,
+        /// Optional `--stats` line from stderr for telemetry logging.
+        stats_line: Option<String>,
+    },
+    /// Exit code 2 or pre-flight flag/input ineligibility — caller must fail open to `rust-lld`.
+    Ineligible(String),
+    /// Unexpected I/O, bwrap, timeout, or non-0/non-2 exit — caller must fail open to `rust-lld`.
+    Failed(String),
+}
+
+pub struct ThinLinkBwrapSpec<'a> {
+    pub bwrap_bin: &'a Path,
+    pub thin_link_bin: &'a Path,
+    pub roots: &'a HostStagePathRoots,
+    pub dtlto_host_dir: &'a Path,
+    pub emit_host_dir: &'a Path,
+    pub emit_subdir_name: &'a str,
+    pub manifest: &'a ThinLinkManifestJson,
+    pub threads: u32,
+    pub timeout: Duration,
+}
+
+fn validate_emit_subdir_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("thin-link emit_subdir_name must not be empty".to_string());
+    }
+    if name == "." || name == ".." {
+        return Err(format!("thin-link emit_subdir_name {name:?} is not allowed"));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "thin-link emit_subdir_name {name:?} contains disallowed characters"
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_sandbox_path(raw_arg: &str, sandbox_cwd: &str) -> Result<String, String> {
+    if raw_arg.is_empty() || raw_arg.contains('\0') || sandbox_cwd.contains('\0') {
+        return Err("empty or NUL-containing sandbox path in thin-link args".to_string());
+    }
+    if !sandbox_cwd.starts_with('/') {
+        return Err(format!(
+            "sandbox_cwd must be absolute, got {sandbox_cwd:?}"
+        ));
+    }
+    let joined = if raw_arg.starts_with('/') {
+        PathBuf::from(raw_arg)
+    } else {
+        Path::new(sandbox_cwd).join(raw_arg)
+    };
+    let mut stack: Vec<String> = Vec::new();
+    for comp in joined.components() {
+        match comp {
+            Component::RootDir => stack.clear(),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return Err(format!(
+                        "sandbox path {raw_arg:?} traverses above root"
+                    ));
+                }
+            }
+            Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    format!("non-UTF-8 path segment in sandbox path {raw_arg:?}")
+                })?;
+                stack.push(s.to_string());
+            }
+            Component::Prefix(_) => {
+                return Err(format!("unsupported path prefix in {raw_arg:?}"));
+            }
+        }
+    }
+    if stack.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(format!("/{}", stack.join("/")))
+    }
+}
+
+fn take_next_value<'a>(
+    lld_args: &'a [String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<&'a str, String> {
+    let val = lld_args
+        .get(*idx + 1)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing argument for {flag}"))?;
+    if val.is_empty() {
+        return Err(format!("empty argument for {flag}"));
+    }
+    *idx += 2;
+    Ok(val)
+}
+
+fn consume_flag_value<'a>(
+    lld_args: &'a [String],
+    idx: &mut usize,
+    arg: &'a str,
+    eq_prefixes: &[&str],
+    two_token_flags: &[&str],
+) -> Result<Option<&'a str>, String> {
+    if two_token_flags.contains(&arg) {
+        let val = take_next_value(lld_args, idx, arg)?;
+        return Ok(Some(val));
+    }
+    for prefix in eq_prefixes {
+        if let Some(val) = arg.strip_prefix(prefix) {
+            if val.is_empty() {
+                return Err(format!("empty argument for {arg:?}"));
+            }
+            *idx += 1;
+            return Ok(Some(val));
+        }
+    }
+    Ok(None)
+}
+
+fn target_default_lib_dirs(target_triple: &str) -> Result<&'static [&'static str], String> {
+    match target_triple {
+        "x86_64-unknown-linux-gnu" => Ok(X86_64_DEFAULT_LIB_DIRS),
+        "aarch64-unknown-linux-gnu" => Ok(AARCH64_DEFAULT_LIB_DIRS),
+        _ => Err(format!("unsupported thin-link target triple {target_triple:?}")),
+    }
+}
+
+fn is_host_system_lib_dir(dir: &str) -> bool {
+    dir == "/usr"
+        || dir.starts_with("/usr/")
+        || dir == "/lib"
+        || dir.starts_with("/lib/")
+        || dir == "/lib64"
+        || dir.starts_with("/lib64/")
+}
+
+fn resolve_library_flag(
+    lib_spec: &str,
+    static_mode: bool,
+    search_dirs: &[String],
+    target_triple: &str,
+    sandbox_cwd: &str,
+    roots: &HostStagePathRoots,
+) -> Result<String, String> {
+    if lib_spec.is_empty() || lib_spec.contains('\0') {
+        return Err("empty or NUL-containing -l library name".to_string());
+    }
+    let candidate_names: Vec<String> = if let Some(literal) = lib_spec.strip_prefix(':') {
+        if literal.is_empty()
+            || literal.contains('/')
+            || literal.contains('\\')
+            || literal == "."
+            || literal == ".."
+        {
+            return Err(format!("invalid literal -l:{literal} specification"));
+        }
+        vec![literal.to_string()]
+    } else if static_mode {
+        vec![format!("lib{lib_spec}.a")]
+    } else {
+        vec![format!("lib{lib_spec}.so"), format!("lib{lib_spec}.a")]
+    };
+
+    let default_dirs = target_default_lib_dirs(target_triple)?;
+    let all_dirs = search_dirs
+        .iter()
+        .map(String::as_str)
+        .chain(default_dirs.iter().copied());
+
+    for dir in all_dirs {
+        for filename in &candidate_names {
+            let cand = if dir == "/" {
+                format!("/{filename}")
+            } else {
+                format!("{dir}/{filename}")
+            };
+            if is_host_system_lib_dir(dir) {
+                if Path::new(&cand).is_file() {
+                    return Ok(cand);
+                }
+            } else if let Ok(resolved) = resolve_sandbox_arg_to_host_file(&cand, sandbox_cwd, roots) {
+                let exists = match resolved {
+                    ResolvedSandboxFile::ReadOnly { host_path, .. } => host_path.is_file(),
+                    ResolvedSandboxFile::Writable { root_dir, rel_path } => {
+                        root_dir.join(rel_path).is_file()
+                    }
+                };
+                if exists {
+                    return Ok(cand);
+                }
+            }
+        }
+    }
+
+    Err(format!("could not resolve -l{lib_spec} in thin-link search paths"))
+}
+
+fn handle_plugin_opt(
+    val: &str,
+    opt_level: &mut String,
+    mcpu: &mut Option<String>,
+    mattr: &mut Option<String>,
+) -> Result<(), String> {
+    match val {
+        "O0" | "O1" | "O2" | "O3" => {
+            *opt_level = format!("-{val}");
+            Ok(())
+        }
+        _ => {
+            if let Some(cpu) = val.strip_prefix("mcpu=") {
+                if cpu.is_empty() {
+                    return Err("empty plugin-opt mcpu value".to_string());
+                }
+                *mcpu = Some(cpu.to_string());
+                Ok(())
+            } else if let Some(attr) = val.strip_prefix("mattr=") {
+                if attr.is_empty() {
+                    return Err("empty plugin-opt mattr value".to_string());
+                }
+                *mattr = Some(attr.to_string());
+                Ok(())
+            } else if val.starts_with("thinlto")
+                || val.starts_with("jobs=")
+                || val.starts_with("cache-dir=")
+                || val.starts_with("cache-policy=")
+            {
+                Ok(())
+            } else {
+                // Reject sample-profile, cs-profile, and any unknown plugin-opt cleanly.
+                Err(format!("unsupported plugin-opt value {val:?}"))
+            }
+        }
+    }
+}
+
+fn is_valid_emulation_for_target(emul: &str, target_triple: &str) -> bool {
+    matches!(
+        (target_triple, emul),
+        ("x86_64-unknown-linux-gnu", "elf_x86_64")
+            | ("aarch64-unknown-linux-gnu", "elf_aarch64")
+    )
+}
+
+/// Parses Linux ELF `lld` arguments into a validated `ThinLinkManifestJson` matching
+/// `tools/shardc-thin-link/manifest.cpp` and `validate_dtlto_common_backend_args`.
+pub fn build_thin_link_manifest(
+    lld_args: &[String],
+    sandbox_cwd: &str,
+    target_triple: &str,
+    emit_subdir_name: &str,
+    roots: &HostStagePathRoots,
+    staged_bc_digests: &HashMap<String, (String, u64)>,
+) -> Result<ThinLinkManifestJson, String> {
+    validate_emit_subdir_name(emit_subdir_name)?;
+    if !SUPPORTED_DTLTO_TARGETS.contains(&target_triple) {
+        return Err(format!("unsupported thin-link target triple {target_triple:?}"));
+    }
+    if sandbox_cwd.contains('\0') || !sandbox_cwd.starts_with('/') {
+        return Err(format!(
+            "sandbox_cwd must be absolute and NUL-free, got {sandbox_cwd:?}"
+        ));
+    }
+
+    let mut is_shared = false;
+    let mut is_pie = false;
+    let mut explicit_no_pie = false;
+    let mut export_dynamic = false;
+    let mut gc_sections = false;
+    let mut entry_symbol = "_start".to_string();
+    let mut version_script_path = String::new();
+    let mut undefined_symbols: Vec<String> = Vec::new();
+    let mut search_dirs: Vec<String> = Vec::new();
+    let mut static_mode = false;
+    let mut as_needed = false;
+    let mut state_stack: Vec<(bool, bool)> = Vec::new();
+    let mut opt_level = "-O2".to_string();
+    let mut mcpu: Option<String> = None;
+    let mut mattr: Option<String> = None;
+    let mut has_bitcode_input = false;
+    let mut inputs: Vec<ThinLinkInputEntry> = Vec::new();
+
+    let dtlto_dir_prefix = format!("{DTLTO_CANONICAL_DIR}/");
+
+    let mut idx = 0usize;
+    while idx < lld_args.len() {
+        let arg = lld_args[idx].as_str();
+        if arg.starts_with('@') {
+            return Err(format!("unexpanded response file in lld_args: {arg:?}"));
+        }
+
+        // Grouping / archive / DSO state flags.
+        match arg {
+            "--start-lib" | "-start-lib" => {
+                inputs.push(ThinLinkInputEntry::marker(ThinLinkInputKind::StartLib));
+                idx += 1;
+                continue;
+            }
+            "--end-lib" | "-end-lib" => {
+                inputs.push(ThinLinkInputEntry::marker(ThinLinkInputKind::EndLib));
+                idx += 1;
+                continue;
+            }
+            "--start-group" | "-start-group" | "-(" => {
+                inputs.push(ThinLinkInputEntry::marker(ThinLinkInputKind::StartGroup));
+                idx += 1;
+                continue;
+            }
+            "--end-group" | "-end-group" | "-)" => {
+                inputs.push(ThinLinkInputEntry::marker(ThinLinkInputKind::EndGroup));
+                idx += 1;
+                continue;
+            }
+            "--whole-archive" | "-whole-archive" => {
+                inputs.push(ThinLinkInputEntry::marker(ThinLinkInputKind::WholeArchive));
+                idx += 1;
+                continue;
+            }
+            "--no-whole-archive" | "-no-whole-archive" => {
+                inputs.push(ThinLinkInputEntry::marker(ThinLinkInputKind::NoWholeArchive));
+                idx += 1;
+                continue;
+            }
+            "--as-needed" | "-as-needed" => {
+                as_needed = true;
+                inputs.push(ThinLinkInputEntry::marker(ThinLinkInputKind::AsNeeded));
+                idx += 1;
+                continue;
+            }
+            "--no-as-needed" | "-no-as-needed" => {
+                as_needed = false;
+                inputs.push(ThinLinkInputEntry::marker(ThinLinkInputKind::NoAsNeeded));
+                idx += 1;
+                continue;
+            }
+            "-Bstatic" | "-static" | "-dn" | "-non_shared" => {
+                static_mode = true;
+                idx += 1;
+                continue;
+            }
+            "-Bdynamic" | "-dy" | "-call_shared" => {
+                static_mode = false;
+                idx += 1;
+                continue;
+            }
+            "--push-state" | "-push-state" => {
+                state_stack.push((as_needed, static_mode));
+                idx += 1;
+                continue;
+            }
+            "--pop-state" | "-pop-state" => {
+                let Some((prev_as_needed, prev_static_mode)) = state_stack.pop() else {
+                    return Err("unbalanced --pop-state in lld_args".to_string());
+                };
+                if prev_as_needed != as_needed {
+                    as_needed = prev_as_needed;
+                    let kind = if as_needed {
+                        ThinLinkInputKind::AsNeeded
+                    } else {
+                        ThinLinkInputKind::NoAsNeeded
+                    };
+                    inputs.push(ThinLinkInputEntry::marker(kind));
+                }
+                static_mode = prev_static_mode;
+                idx += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        // Mode & symbol flags.
+        match arg {
+            "-pie" | "--pie" => {
+                is_pie = true;
+                explicit_no_pie = false;
+                idx += 1;
+                continue;
+            }
+            "-no-pie" | "--no-pie" => {
+                is_pie = false;
+                explicit_no_pie = true;
+                idx += 1;
+                continue;
+            }
+            "-shared" | "--shared" | "-Bshareable" => {
+                is_shared = true;
+                idx += 1;
+                continue;
+            }
+            "--export-dynamic" | "-export-dynamic" | "-E" => {
+                export_dynamic = true;
+                idx += 1;
+                continue;
+            }
+            "--gc-sections" | "-gc-sections" => {
+                gc_sections = true;
+                idx += 1;
+                continue;
+            }
+            "--no-gc-sections" | "-no-gc-sections" => {
+                gc_sections = false;
+                idx += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        if let Some(sym) = consume_flag_value(
+            lld_args,
+            &mut idx,
+            arg,
+            &["--entry=", "-entry="],
+            &["-e", "--entry"],
+        )? {
+            entry_symbol = sym.to_string();
+            continue;
+        }
+        if let Some(sym) = consume_flag_value(
+            lld_args,
+            &mut idx,
+            arg,
+            &["--undefined=", "-undefined="],
+            &["-u", "--undefined"],
+        )? {
+            undefined_symbols.push(sym.to_string());
+            continue;
+        }
+        if let Some(raw_path) = consume_flag_value(
+            lld_args,
+            &mut idx,
+            arg,
+            &["--version-script=", "-version-script="],
+            &["--version-script", "-version-script"],
+        )? {
+            if !version_script_path.is_empty() {
+                return Err("multiple --version-script flags are not supported".to_string());
+            }
+            let norm = normalize_sandbox_path(raw_path, sandbox_cwd)?;
+            if norm == "/" {
+                return Err("invalid root path for --version-script".to_string());
+            }
+            version_script_path = norm;
+            continue;
+        }
+
+        // LTO / codegen flags (checked before -l so -lto-* never collides with -l<name>).
+        match arg {
+            "-lto-O0" | "--lto-O0" => {
+                opt_level = "-O0".to_string();
+                idx += 1;
+                continue;
+            }
+            "-lto-O1" | "--lto-O1" => {
+                opt_level = "-O1".to_string();
+                idx += 1;
+                continue;
+            }
+            "-lto-O2" | "--lto-O2" => {
+                opt_level = "-O2".to_string();
+                idx += 1;
+                continue;
+            }
+            "-lto-O3" | "--lto-O3" => {
+                opt_level = "-O3".to_string();
+                idx += 1;
+                continue;
+            }
+            "-lto-emit-asm" | "--lto-emit-asm" | "-whole-program-visibility"
+            | "--whole-program-visibility" => {
+                return Err(format!("unsupported LTO flag {arg:?}"));
+            }
+            "-mllvm" | "--mllvm" => {
+                let next = take_next_value(lld_args, &mut idx, arg)?;
+                if next == "-no-pgo-warn-mismatch" {
+                    // Accepted; synthesized into common_args unconditionally.
+                } else if let Some(cpu) = next.strip_prefix("-mcpu=") {
+                    if cpu.is_empty() {
+                        return Err("empty -mllvm -mcpu= value".to_string());
+                    }
+                    mcpu = Some(cpu.to_string());
+                } else if let Some(attr) = next.strip_prefix("-mattr=") {
+                    if attr.is_empty() {
+                        return Err("empty -mllvm -mattr= value".to_string());
+                    }
+                    mattr = Some(attr.to_string());
+                } else {
+                    return Err(format!("unsupported -mllvm argument {next:?}"));
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        if let Some(plugin_val) = consume_flag_value(
+            lld_args,
+            &mut idx,
+            arg,
+            &["--plugin-opt=", "-plugin-opt="],
+            &["--plugin-opt", "-plugin-opt"],
+        )? {
+            handle_plugin_opt(plugin_val, &mut opt_level, &mut mcpu, &mut mattr)?;
+            continue;
+        }
+
+        if matches!(
+            arg,
+            "--thinlto-jobs"
+                | "-thinlto-jobs"
+                | "--thinlto-cache-dir"
+                | "-thinlto-cache-dir"
+                | "--thinlto-cache-policy"
+                | "-thinlto-cache-policy"
+        ) {
+            let _ = take_next_value(lld_args, &mut idx, arg)?;
+            continue;
+        }
+        if arg.starts_with("--thinlto-")
+            || arg.starts_with("-thinlto-")
+            || arg.starts_with("--lto-partitions=")
+            || arg.starts_with("-lto-partitions=")
+            || arg.starts_with("--lto-CGO")
+            || arg.starts_with("-lto-CGO")
+        {
+            idx += 1;
+            continue;
+        }
+        if arg.starts_with("--lto-") || arg.starts_with("-lto-") {
+            return Err(format!("unsupported LTO flag {arg:?}"));
+        }
+
+        // Library search flags.
+        if let Some(raw_dir) = consume_flag_value(
+            lld_args,
+            &mut idx,
+            arg,
+            &["--library-path=", "-library-path=", "-L"],
+            &["-L", "--library-path", "-library-path"],
+        )? {
+            let norm_dir = normalize_sandbox_path(raw_dir, sandbox_cwd)?;
+            search_dirs.push(norm_dir);
+            continue;
+        }
+        if let Some(lib_spec) = consume_flag_value(
+            lld_args,
+            &mut idx,
+            arg,
+            &["--library=", "-library=", "-l"],
+            &["-l", "--library", "-library"],
+        )? {
+            let resolved_sandbox = resolve_library_flag(
+                lib_spec,
+                static_mode,
+                &search_dirs,
+                target_triple,
+                sandbox_cwd,
+                roots,
+            )?;
+            inputs.push(ThinLinkInputEntry::file(resolved_sandbox, String::new()));
+            continue;
+        }
+
+        // Benign ELF link-only flags (ignored).
+        if matches!(
+            arg,
+            "-O0"
+                | "-O1"
+                | "-O2"
+                | "-O3"
+                | "-m64"
+                | "--eh-frame-hdr"
+                | "--build-id"
+                | "--no-undefined"
+                | "--allow-shlib-undefined"
+                | "--no-allow-shlib-undefined"
+                | "--fatal-warnings"
+                | "--no-fatal-warnings"
+                | "--color-diagnostics"
+                | "-s"
+                | "--strip-all"
+                | "-S"
+                | "--strip-debug"
+                | "--gdb-index"
+                | "--rosegment"
+                | "--no-rosegment"
+                | "--fix-cortex-a53-843419"
+                | "--disable-new-dtags"
+                | "--enable-new-dtags"
+                | "--discard-all"
+                | "--discard-locals"
+                | "-x"
+                | "-X"
+                | "--no-ld-generated-unwind-info"
+                | "--relax"
+                | "--no-relax"
+                | "-v"
+                | "--version"
+        ) {
+            idx += 1;
+            continue;
+        }
+
+        if arg.starts_with("--build-id=")
+            || arg.starts_with("--hash-style=")
+            || arg.starts_with("--pack-dyn-relocs=")
+            || arg.starts_with("--icf=")
+            || arg.starts_with("--threads=")
+            || arg.starts_with("--dependency-file=")
+            || arg.starts_with("--sysroot=")
+            || arg.starts_with("--compress-debug-sections=")
+        {
+            idx += 1;
+            continue;
+        }
+
+        if let Some(emul) = consume_flag_value(lld_args, &mut idx, arg, &["-m"], &["-m"])? {
+            if !is_valid_emulation_for_target(emul, target_triple) {
+                return Err(format!(
+                    "unsupported ELF emulation {emul:?} for target {target_triple}"
+                ));
+            }
+            continue;
+        }
+
+        if consume_flag_value(
+            lld_args,
+            &mut idx,
+            arg,
+            &["--output=", "-output=", "-o"],
+            &["-o", "--output"],
+        )?
+        .is_some()
+        {
+            continue;
+        }
+        if consume_flag_value(lld_args, &mut idx, arg, &["-z"], &["-z"])?.is_some() {
+            continue;
+        }
+        if consume_flag_value(
+            lld_args,
+            &mut idx,
+            arg,
+            &["--rpath=", "-rpath="],
+            &["-rpath", "--rpath"],
+        )?
+        .is_some()
+        {
+            continue;
+        }
+        if consume_flag_value(
+            lld_args,
+            &mut idx,
+            arg,
+            &["--soname=", "-soname="],
+            &["-soname", "--soname", "-h"],
+        )?
+        .is_some()
+        {
+            continue;
+        }
+        if consume_flag_value(
+            lld_args,
+            &mut idx,
+            arg,
+            &["--dynamic-linker=", "-dynamic-linker="],
+            &["--dynamic-linker", "-dynamic-linker", "-I"],
+        )?
+        .is_some()
+        {
+            continue;
+        }
+        if consume_flag_value(
+            lld_args,
+            &mut idx,
+            arg,
+            &[],
+            &["--threads", "-threads", "--dependency-file", "-dependency-file", "--sysroot"],
+        )?
+        .is_some()
+        {
+            continue;
+        }
+
+        if arg.starts_with('-') {
+            return Err(format!("unsupported linker flag in lld_args: {arg:?}"));
+        }
+
+        // Positional file path.
+        let norm = normalize_sandbox_path(arg, sandbox_cwd)?;
+        if norm == "/" {
+            return Err("invalid root path as linker input".to_string());
+        }
+        let blake3_digest = if let Some(rel) = norm.strip_prefix(&dtlto_dir_prefix) {
+            if rel.is_empty() || rel.contains('/') {
+                return Err(format!("invalid staged DTLTO input path {norm:?}"));
+            }
+            if rel.ends_with(".bc") {
+                has_bitcode_input = true;
+                staged_bc_digests
+                    .get(rel)
+                    .map(|(digest, _)| digest.clone())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        inputs.push(ThinLinkInputEntry::file(norm, blake3_digest));
+        idx += 1;
+    }
+
+    if !has_bitcode_input {
+        return Err("no staged bitcode inputs in lld_args".to_string());
+    }
+    if is_shared {
+        is_pie = false;
+    }
+
+    let mut common_args = vec![
+        DTLTO_REMOTE_COMPILER_MARKER.to_string(),
+        "-c".to_string(),
+        format!("--target={target_triple}"),
+        opt_level,
+    ];
+    if is_shared {
+        common_args.push("-fPIC".to_string());
+    } else if is_pie || !explicit_no_pie {
+        common_args.push("-fPIE".to_string());
+    }
+    if let Some(cpu) = mcpu {
+        common_args.push(format!("-mcpu={cpu}"));
+    }
+    if let Some(attr) = mattr {
+        common_args.push(format!("-mattr={attr}"));
+    }
+    common_args.push("-mllvm".to_string());
+    common_args.push("-no-pgo-warn-mismatch".to_string());
+
+    validate_dtlto_common_backend_args(&common_args[2..], target_triple)?;
+
+    let emit_dir = format!("{CANONICAL_PREFIX}/emit/{emit_subdir_name}");
+    let emit_canonical_dir = emit_dir.clone();
+    let dist_file_path = format!("{emit_dir}/{THIN_LINK_DIST_FILE_NAME}");
+
+    Ok(ThinLinkManifestJson {
+        target_triple: target_triple.to_string(),
+        is_shared,
+        is_pie,
+        export_dynamic,
+        gc_sections,
+        entry_symbol,
+        version_script_path,
+        undefined_symbols,
+        common_args,
+        emit_dir,
+        emit_canonical_dir,
+        dist_file_path,
+        inputs,
+    })
+}
+
+fn path_to_utf8_string(path: &Path, label: &str) -> Result<String, String> {
+    path.to_str()
+        .map(str::to_string)
+        .ok_or_else(|| format!("{label} contains non-UTF-8 path: {}", path.display()))
+}
+
+fn is_forbidden_mount_root(path: &Path) -> bool {
+    matches!(
+        path.to_str(),
+        Some("/" | "/tmp" | "/var" | "/home" | "/opt" | "/usr" | "/etc" | "/run")
+    ) || path.as_os_str().is_empty()
+}
+
+fn path_overlaps_any<'a>(candidate: &Path, existing: &'a [PathBuf]) -> Option<&'a Path> {
+    existing
+        .iter()
+        .find(|root| candidate.starts_with(root) || root.starts_with(candidate))
+        .map(PathBuf::as_path)
+}
+
+fn maybe_mount_ro_dir(
+    args: &mut Vec<String>,
+    mounted_ro: &mut Vec<PathBuf>,
+    dir: &Path,
+) -> Result<(), String> {
+    if dir == Path::new("/") || dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if mounted_ro.iter().any(|root| dir.starts_with(root)) {
+        return Ok(());
+    }
+    if !dir.is_dir() {
+        return Err(format!(
+            "expected directory for RO bwrap mount: {}",
+            dir.display()
+        ));
+    }
+    let dir_str = path_to_utf8_string(dir, "RO mount dir")?;
+    args.push("--ro-bind".to_string());
+    args.push(dir_str.clone());
+    args.push(dir_str);
+    mounted_ro.push(dir.to_path_buf());
+    Ok(())
+}
+
+fn append_base_system_ro_mounts(args: &mut Vec<String>) -> Result<Vec<PathBuf>, String> {
+    args.push("--ro-bind".to_string());
+    args.push("/usr".to_string());
+    args.push("/usr".to_string());
+
+    let mut mounted = vec![PathBuf::from("/usr")];
+    for path_str in BASE_SYSTEM_ENTRIES {
+        let p = Path::new(path_str);
+        match std::fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let target = std::fs::read_link(p)
+                        .map_err(|e| format!("failed reading symlink target for {path_str}: {e}"))?;
+                    let target_str = path_to_utf8_string(&target, path_str)?;
+                    args.push("--symlink".to_string());
+                    args.push(target_str);
+                    args.push((*path_str).to_string());
+                    mounted.push(p.to_path_buf());
+                } else if meta.is_dir() {
+                    args.push("--ro-bind".to_string());
+                    args.push((*path_str).to_string());
+                    args.push((*path_str).to_string());
+                    mounted.push(p.to_path_buf());
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("failed inspecting {path_str}: {e}")),
+        }
+    }
+
+    for path_str in BASE_ETC_TRY_MOUNTS {
+        args.push("--ro-bind-try".to_string());
+        args.push((*path_str).to_string());
+        args.push((*path_str).to_string());
+    }
+
+    Ok(mounted)
+}
+
+/// Builds the dedicated isolated `bwrap` argv for `shardc-thin-link`, mounting all
+/// link-input roots read-only and mounting ONLY `/__shardc__/emit/<subdir>` read-write.
+pub fn build_thin_link_bwrap_args(
+    spec: &ThinLinkBwrapSpec<'_>,
+    manifest_host_path: &Path,
+) -> Result<Vec<String>, String> {
+    validate_emit_subdir_name(spec.emit_subdir_name)?;
+
+    let canon_thin_link = std::fs::canonicalize(spec.thin_link_bin).map_err(|e| {
+        format!(
+            "failed to canonicalize thin_link_bin {}: {e}",
+            spec.thin_link_bin.display()
+        )
+    })?;
+    if !canon_thin_link.is_file() {
+        return Err(format!(
+            "thin_link_bin {} is not a regular file",
+            canon_thin_link.display()
+        ));
+    }
+    let canon_thin_link_str = path_to_utf8_string(&canon_thin_link, "thin_link_bin")?;
+
+    let mut args = vec![
+        "--unshare-all".to_string(),
+        "--die-with-parent".to_string(),
+        "--new-session".to_string(),
+        "--clearenv".to_string(),
+        "--cap-drop".to_string(),
+        "ALL".to_string(),
+        "--hostname".to_string(),
+        "shardc".to_string(),
+        "--proc".to_string(),
+        "/proc".to_string(),
+        "--dev".to_string(),
+        "/dev".to_string(),
+        "--tmpfs".to_string(),
+        "/tmp".to_string(),
+    ];
+
+    let mut mounted_ro = append_base_system_ro_mounts(&mut args)?;
+
+    args.push("--dir".to_string());
+    args.push(CANONICAL_PREFIX.to_string());
+
+    maybe_mount_ro_dir(&mut args, &mut mounted_ro, &spec.roots.rustc_sysroot)?;
+
+    // Mount parent dir and sibling ../lib / ../lib64 RO when outside forbidden roots
+    // so $ORIGIN/../lib RPATH resolves libLLVM cleanly, then RO-bind canonicalized binary itself.
+    if let Some(parent) = canon_thin_link.parent()
+        && !is_forbidden_mount_root(parent)
+    {
+        maybe_mount_ro_dir(&mut args, &mut mounted_ro, parent)?;
+        if let Some(prefix) = parent.parent()
+            && !is_forbidden_mount_root(prefix)
+        {
+            for lib_sub in ["lib", "lib64"] {
+                let lib_dir = prefix.join(lib_sub);
+                if lib_dir.is_dir() {
+                    maybe_mount_ro_dir(&mut args, &mut mounted_ro, &lib_dir)?;
+                }
+            }
+        }
+    }
+    args.push("--ro-bind".to_string());
+    args.push(canon_thin_link_str.clone());
+    args.push(canon_thin_link_str.clone());
+
+    for sub in ["sysroot", "deps", "native", "src", "out", "tmp"] {
+        let host_sub = spec.roots.job_dir.join(sub);
+        if host_sub.is_dir() {
+            args.push("--ro-bind".to_string());
+            args.push(path_to_utf8_string(&host_sub, sub)?);
+            args.push(format!("{CANONICAL_PREFIX}/{sub}"));
+        }
+    }
+
+    if spec.roots.real_manifest_dir_mount.is_some() && spec.roots.canonical_ws_rel_dir.is_some() {
+        return Err(
+            "real_manifest_dir_mount and canonical_ws_rel_dir cannot both be set".to_string(),
+        );
+    }
+
+    if let Some(ws_rel) = spec.roots.canonical_ws_rel_dir.as_deref() {
+        let ws_dest = if ws_rel.is_empty() {
+            format!("{CANONICAL_PREFIX}/ws")
+        } else {
+            format!("{CANONICAL_PREFIX}/ws/{ws_rel}")
+        };
+        validate_canonical_ws_manifest_dir(&ws_dest)
+            .map_err(|e| format!("invalid canonical_ws_rel_dir: {e}"))?;
+        let host_src = spec.roots.job_dir.join("src");
+        if host_src.is_dir() {
+            if !ws_rel.is_empty() {
+                args.push("--dir".to_string());
+                args.push(format!("{CANONICAL_PREFIX}/ws"));
+            }
+            args.push("--ro-bind".to_string());
+            args.push(path_to_utf8_string(&host_src, "ws src")?);
+            args.push(ws_dest);
+        }
+    }
+
+    if let Some(mount_path_str) = spec.roots.real_manifest_dir_mount.as_deref() {
+        validate_real_manifest_dir_mount_path(mount_path_str)
+            .map_err(|e| format!("invalid real_manifest_dir_mount: {e}"))?;
+        let mount_path = Path::new(mount_path_str);
+        if let Some(conflict) = path_overlaps_any(mount_path, &mounted_ro) {
+            return Err(format!(
+                "real manifest dir mount {} overlaps RO mount {}",
+                mount_path.display(),
+                conflict.display()
+            ));
+        }
+        let host_src = spec.roots.job_dir.join("src");
+        if host_src.is_dir() {
+            args.push("--ro-bind".to_string());
+            args.push(path_to_utf8_string(&host_src, "real_manifest_dir_mount")?);
+            args.push(mount_path_str.to_string());
+            mounted_ro.push(mount_path.to_path_buf());
+        }
+    }
+
+    if let Some(out_mount_str) = spec.roots.real_out_dir_mount.as_deref() {
+        validate_real_manifest_dir_mount_path(out_mount_str)
+            .map_err(|e| format!("invalid real_out_dir_mount: {e}"))?;
+        let out_mount_path = Path::new(out_mount_str);
+        if let Some(conflict) = path_overlaps_any(out_mount_path, &mounted_ro) {
+            return Err(format!(
+                "real out dir mount {} overlaps RO mount {}",
+                out_mount_path.display(),
+                conflict.display()
+            ));
+        }
+        let host_out = spec.roots.job_dir.join("out");
+        if host_out.is_dir() {
+            args.push("--ro-bind".to_string());
+            args.push(path_to_utf8_string(&host_out, "real_out_dir_mount")?);
+            args.push(out_mount_str.to_string());
+            mounted_ro.push(out_mount_path.to_path_buf());
+        }
+    }
+
+    args.push("--ro-bind".to_string());
+    args.push(path_to_utf8_string(spec.dtlto_host_dir, "dtlto_host_dir")?);
+    args.push(DTLTO_CANONICAL_DIR.to_string());
+
+    args.push("--ro-bind".to_string());
+    args.push(path_to_utf8_string(manifest_host_path, "manifest_host_path")?);
+    args.push(THIN_LINK_MANIFEST_SANDBOX_PATH.to_string());
+
+    // Mount /__shardc__/emit RO so native inputs/version scripts inside emit remain readable,
+    // and overmount ONLY /__shardc__/emit/<subdir> RW for thin-link output emission.
+    let emit_subdir_host = spec.emit_host_dir.join(spec.emit_subdir_name);
+    args.push("--ro-bind".to_string());
+    args.push(path_to_utf8_string(spec.emit_host_dir, "emit_host_dir")?);
+    args.push(format!("{CANONICAL_PREFIX}/emit"));
+
+    args.push("--bind".to_string());
+    args.push(path_to_utf8_string(&emit_subdir_host, "emit_subdir_host")?);
+    args.push(format!("{CANONICAL_PREFIX}/emit/{}", spec.emit_subdir_name));
+
+    args.push("--".to_string());
+    args.push(canon_thin_link_str);
+    args.push("-j".to_string());
+    args.push(spec.threads.clamp(1, 64).to_string());
+    args.push("--stats".to_string());
+    args.push("--manifest".to_string());
+    args.push(THIN_LINK_MANIFEST_SANDBOX_PATH.to_string());
+
+    Ok(args)
+}
+
+fn spawn_bounded_stderr_reader(
+    stderr: Option<ChildStderr>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    let mut stderr = stderr?;
+    Some(std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stderr.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if buf.len() < MAX_THIN_LINK_STDERR_BYTES {
+                        let remain = MAX_THIN_LINK_STDERR_BYTES - buf.len();
+                        buf.extend_from_slice(&chunk[..n.min(remain)]);
+                    }
+                }
+            }
+        }
+        buf
+    }))
+}
+
+fn cleanup_emit_subdir(emit_host_dir: &Path, emit_subdir_name: &str) {
+    let _ = safe_fs::remove_dir_all_confined(emit_host_dir, Path::new(emit_subdir_name));
+}
+
+fn extract_stats_line(stderr_text: &str) -> Option<String> {
+    stderr_text
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("shardc-thin-link: stats "))
+        .map(str::to_string)
+}
+
+/// Executes `shardc-thin-link` inside an isolated `bwrap` sandbox and deletes
+/// `<emit_host_dir>/<emit_subdir_name>` on any failure or exit code `2` so partial
+/// files never leak.
+pub fn run_thin_link_in_bwrap(spec: &ThinLinkBwrapSpec<'_>) -> ThinLinkOutcome {
+    if let Err(err) = validate_emit_subdir_name(spec.emit_subdir_name) {
+        return ThinLinkOutcome::Failed(err);
+    }
+
+    if let Err(err) = std::fs::create_dir_all(spec.emit_host_dir) {
+        return ThinLinkOutcome::Failed(format!(
+            "failed to create emit_host_dir {}: {err}",
+            spec.emit_host_dir.display()
+        ));
+    }
+    let rel_subdir = Path::new(spec.emit_subdir_name);
+    if let Err(err) = safe_fs::remove_dir_all_confined(spec.emit_host_dir, rel_subdir) {
+        return ThinLinkOutcome::Failed(format!(
+            "failed cleaning stale emit subdir {}: {err}",
+            spec.emit_subdir_name
+        ));
+    }
+    if let Err(err) = safe_fs::ensure_confined_dir_all(spec.emit_host_dir, rel_subdir) {
+        return ThinLinkOutcome::Failed(format!(
+            "failed creating emit subdir {}: {err}",
+            spec.emit_subdir_name
+        ));
+    }
+
+    let manifest_bytes = match serde_json::to_vec(spec.manifest) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            cleanup_emit_subdir(spec.emit_host_dir, spec.emit_subdir_name);
+            return ThinLinkOutcome::Failed(format!(
+                "failed serializing thin-link manifest: {err}"
+            ));
+        }
+    };
+    let mut manifest_tmp = match tempfile::NamedTempFile::new() {
+        Ok(f) => f,
+        Err(err) => {
+            cleanup_emit_subdir(spec.emit_host_dir, spec.emit_subdir_name);
+            return ThinLinkOutcome::Failed(format!(
+                "failed creating temp file for thin-link manifest: {err}"
+            ));
+        }
+    };
+    if let Err(err) = manifest_tmp
+        .write_all(&manifest_bytes)
+        .and_then(|()| manifest_tmp.flush())
+    {
+        cleanup_emit_subdir(spec.emit_host_dir, spec.emit_subdir_name);
+        return ThinLinkOutcome::Failed(format!(
+            "failed writing temp thin-link manifest: {err}"
+        ));
+    }
+
+    let bwrap_args = match build_thin_link_bwrap_args(spec, manifest_tmp.path()) {
+        Ok(args) => args,
+        Err(err) => {
+            cleanup_emit_subdir(spec.emit_host_dir, spec.emit_subdir_name);
+            return ThinLinkOutcome::Failed(err);
+        }
+    };
+
+    let started = Instant::now();
+    let mut child = match Command::new(spec.bwrap_bin)
+        .args(&bwrap_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            cleanup_emit_subdir(spec.emit_host_dir, spec.emit_subdir_name);
+            return ThinLinkOutcome::Failed(format!(
+                "failed spawning bwrap thin-link via {}: {err}",
+                spec.bwrap_bin.display()
+            ));
+        }
+    };
+
+    let stderr_handle = spawn_bounded_stderr_reader(child.stderr.take());
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let elapsed = started.elapsed();
+                if elapsed >= spec.timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(handle) = stderr_handle {
+                        let _ = handle.join();
+                    }
+                    cleanup_emit_subdir(spec.emit_host_dir, spec.emit_subdir_name);
+                    return ThinLinkOutcome::Failed(format!(
+                        "shardc-thin-link timed out after {:?}",
+                        spec.timeout
+                    ));
+                }
+                let remaining = spec.timeout.saturating_sub(elapsed);
+                std::thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(handle) = stderr_handle {
+                    let _ = handle.join();
+                }
+                cleanup_emit_subdir(spec.emit_host_dir, spec.emit_subdir_name);
+                return ThinLinkOutcome::Failed(format!(
+                    "failed waiting for bwrap thin-link: {err}"
+                ));
+            }
+        }
+    };
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+
+    match status.code() {
+        Some(0) => {
+            let emit_subdir_host = spec.emit_host_dir.join(spec.emit_subdir_name);
+            if let Err(err) = safe_fs::open_confined_regular_file(
+                &emit_subdir_host,
+                Path::new(THIN_LINK_DIST_FILE_NAME),
+            ) {
+                cleanup_emit_subdir(spec.emit_host_dir, spec.emit_subdir_name);
+                return ThinLinkOutcome::Failed(format!(
+                    "shardc-thin-link exited 0 but {THIN_LINK_DIST_FILE_NAME} is missing or invalid: {err}"
+                ));
+            }
+            let stats_line = extract_stats_line(&stderr_text);
+            ThinLinkOutcome::Success {
+                dist_file_canonical: format!(
+                    "{CANONICAL_PREFIX}/emit/{}/{THIN_LINK_DIST_FILE_NAME}",
+                    spec.emit_subdir_name
+                ),
+                duration_ms,
+                stats_line,
+            }
+        }
+        Some(2) => {
+            cleanup_emit_subdir(spec.emit_host_dir, spec.emit_subdir_name);
+            ThinLinkOutcome::Ineligible(stderr_text)
+        }
+        other => {
+            cleanup_emit_subdir(spec.emit_host_dir, spec.emit_subdir_name);
+            let detail = match other {
+                Some(code) => format!("exit code {code}"),
+                None => format!("status {status}"),
+            };
+            let msg = if stderr_text.is_empty() {
+                format!("shardc-thin-link failed ({detail})")
+            } else {
+                format!("shardc-thin-link failed ({detail}): {stderr_text}")
+            };
+            ThinLinkOutcome::Failed(msg)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn test_roots(job_dir: &Path, rustc_sysroot: &Path) -> HostStagePathRoots {
+        HostStagePathRoots {
+            job_dir: job_dir.to_path_buf(),
+            rustc_sysroot: rustc_sysroot.to_path_buf(),
+            canonical_ws_rel_dir: None,
+            real_manifest_dir_mount: None,
+            real_out_dir_mount: None,
+        }
+    }
+
+    fn setup_job_dirs(root: &Path) -> (PathBuf, PathBuf) {
+        let job_dir = root.join("job");
+        for sub in ["sysroot", "deps", "native", "src", "out", "tmp", "dtlto", "emit"] {
+            fs::create_dir_all(job_dir.join(sub)).unwrap();
+        }
+        let rustc_sysroot = root.join("rustc_sysroot");
+        fs::create_dir_all(&rustc_sysroot).unwrap();
+        (job_dir, rustc_sysroot)
+    }
+
+    #[test]
+    fn build_manifest_accepts_databend_like_args_and_validates_common_args() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (job_dir, rustc_sysroot) = setup_job_dirs(tmp.path());
+        fs::write(job_dir.join("native/libfoo.so"), b"elf").unwrap();
+        let roots = test_roots(&job_dir, &rustc_sysroot);
+
+        let mut digests = HashMap::new();
+        let digest_a = "a".repeat(64);
+        digests.insert("a.bc".to_string(), (digest_a.clone(), 4096));
+
+        let lld_args: Vec<String> = [
+            "-m64",
+            "-m",
+            "elf_x86_64",
+            "-pie",
+            "--gc-sections",
+            "--eh-frame-hdr",
+            "-z",
+            "relro",
+            "-z",
+            "now",
+            "-O1",
+            "-lto-O3",
+            "-plugin-opt=mcpu=x86-64-v3",
+            "-plugin-opt=mattr=+avx2",
+            "-plugin-opt=thinlto-emit-imports-files",
+            "-plugin-opt=jobs=32",
+            "-mllvm",
+            "-no-pgo-warn-mismatch",
+            "--as-needed",
+            "-L",
+            "/__shardc__/native",
+            "-l",
+            "foo",
+            "--start-lib",
+            "/__shardc__/dtlto/a.bc",
+            "--end-lib",
+            "--version-script=/__shardc__/emit/ver.txt",
+            "-u",
+            "rust_eh_personality",
+            "-e",
+            "custom_start",
+            "-o",
+            "/__shardc__/emit/databend",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        let manifest = build_thin_link_manifest(
+            &lld_args,
+            "/__shardc__/ws",
+            "x86_64-unknown-linux-gnu",
+            THIN_LINK_EMIT_SUBDIR,
+            &roots,
+            &digests,
+        )
+        .expect("databend-like args must succeed");
+
+        assert!(manifest.is_pie);
+        assert!(!manifest.is_shared);
+        assert!(manifest.gc_sections);
+        assert_eq!(manifest.entry_symbol, "custom_start");
+        assert_eq!(manifest.version_script_path, "/__shardc__/emit/ver.txt");
+        assert_eq!(manifest.undefined_symbols, vec!["rust_eh_personality"]);
+        assert_eq!(manifest.emit_dir, "/__shardc__/emit/tl");
+        assert_eq!(manifest.emit_canonical_dir, "/__shardc__/emit/tl");
+        assert_eq!(manifest.dist_file_path, "/__shardc__/emit/tl/dist-file.json");
+        assert_eq!(
+            manifest.common_args,
+            vec![
+                "/__shardc__/dtlto-clang",
+                "-c",
+                "--target=x86_64-unknown-linux-gnu",
+                "-O3",
+                "-fPIE",
+                "-mcpu=x86-64-v3",
+                "-mattr=+avx2",
+                "-mllvm",
+                "-no-pgo-warn-mismatch",
+            ]
+        );
+        validate_dtlto_common_backend_args(&manifest.common_args[2..], "x86_64-unknown-linux-gnu")
+            .expect("common_args[2..] must pass validate_dtlto_common_backend_args");
+
+        let json_val = serde_json::to_value(&manifest).unwrap();
+        let inputs = json_val["inputs"].as_array().unwrap();
+        assert_eq!(inputs.len(), 5);
+        assert_eq!(inputs[0]["kind"], "as_needed");
+        assert_eq!(inputs[1]["kind"], "file");
+        assert_eq!(inputs[1]["path"], "/__shardc__/native/libfoo.so");
+        assert_eq!(inputs[2]["kind"], "start_lib");
+        assert_eq!(inputs[3]["kind"], "file");
+        assert_eq!(inputs[3]["path"], "/__shardc__/dtlto/a.bc");
+        assert_eq!(inputs[3]["blake3_digest"], digest_a);
+        assert_eq!(inputs[4]["kind"], "end_lib");
+    }
+
+    #[test]
+    fn build_manifest_resolves_static_and_dynamic_libs_and_push_pop_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (job_dir, rustc_sysroot) = setup_job_dirs(tmp.path());
+        fs::write(job_dir.join("native/libfoo.so"), b"so").unwrap();
+        fs::write(job_dir.join("native/libfoo.a"), b"ar").unwrap();
+        fs::write(job_dir.join("native/libbar.so"), b"so").unwrap();
+        fs::write(job_dir.join("native/libbar.a"), b"ar").unwrap();
+        fs::write(job_dir.join("native/libbaz.a"), b"ar").unwrap();
+        let roots = test_roots(&job_dir, &rustc_sysroot);
+
+        let mut digests = HashMap::new();
+        digests.insert("a.bc".to_string(), ("b".repeat(64), 512));
+
+        let lld_args: Vec<String> = [
+            "-L/__shardc__/native",
+            "-Bstatic",
+            "-lfoo",
+            "-Bdynamic",
+            "-lbar",
+            "--push-state",
+            "--as-needed",
+            "-Bstatic",
+            "-l:libbaz.a",
+            "--pop-state",
+            "-lbar",
+            "--start-lib",
+            "/__shardc__/dtlto/a.bc",
+            "--end-lib",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        let manifest = build_thin_link_manifest(
+            &lld_args,
+            "/__shardc__/ws",
+            "x86_64-unknown-linux-gnu",
+            THIN_LINK_EMIT_SUBDIR,
+            &roots,
+            &digests,
+        )
+        .unwrap();
+
+        let expected = vec![
+            ThinLinkInputEntry::file("/__shardc__/native/libfoo.a".to_string(), String::new()),
+            ThinLinkInputEntry::file("/__shardc__/native/libbar.so".to_string(), String::new()),
+            ThinLinkInputEntry::marker(ThinLinkInputKind::AsNeeded),
+            ThinLinkInputEntry::file("/__shardc__/native/libbaz.a".to_string(), String::new()),
+            ThinLinkInputEntry::marker(ThinLinkInputKind::NoAsNeeded),
+            ThinLinkInputEntry::file("/__shardc__/native/libbar.so".to_string(), String::new()),
+            ThinLinkInputEntry::marker(ThinLinkInputKind::StartLib),
+            ThinLinkInputEntry::file("/__shardc__/dtlto/a.bc".to_string(), "b".repeat(64)),
+            ThinLinkInputEntry::marker(ThinLinkInputKind::EndLib),
+        ];
+        assert_eq!(manifest.inputs, expected);
+
+        let unbalanced: Vec<String> = ["--pop-state", "/__shardc__/dtlto/a.bc"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(
+            build_thin_link_manifest(
+                &unbalanced,
+                "/__shardc__/ws",
+                "x86_64-unknown-linux-gnu",
+                THIN_LINK_EMIT_SUBDIR,
+                &roots,
+                &digests,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn build_manifest_rejects_unsupported_flags_and_missing_libs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (job_dir, rustc_sysroot) = setup_job_dirs(tmp.path());
+        let roots = test_roots(&job_dir, &rustc_sysroot);
+
+        let mut digests = HashMap::new();
+        digests.insert("a.bc".to_string(), ("c".repeat(64), 100));
+
+        let bad_cases: &[&[&str]] = &[
+            &["-T", "foo.ld", "/__shardc__/dtlto/a.bc"],
+            &["--wrap=malloc", "/__shardc__/dtlto/a.bc"],
+            &["--defsym=a=1", "/__shardc__/dtlto/a.bc"],
+            &["--unknown-flag", "/__shardc__/dtlto/a.bc"],
+            &["@rsp", "/__shardc__/dtlto/a.bc"],
+            &["-lmissing", "/__shardc__/dtlto/a.bc"],
+            &["-plugin-opt=sample-profile=/tmp/p.afdo", "/__shardc__/dtlto/a.bc"],
+            &["--plugin-opt=cs-profile-generate", "/__shardc__/dtlto/a.bc"],
+            &["-plugin-opt", "unknown-opt", "/__shardc__/dtlto/a.bc"],
+            &["--lto-emit-asm", "/__shardc__/dtlto/a.bc"],
+            &["--whole-program-visibility", "/__shardc__/dtlto/a.bc"],
+            &["-mllvm", "-bad-arg", "/__shardc__/dtlto/a.bc"],
+            &["-m", "elf_i386", "/__shardc__/dtlto/a.bc"],
+            &["/__shardc__/native/only_native.o"],
+        ];
+
+        for case in bad_cases {
+            let args: Vec<String> = case.iter().map(|s| (*s).to_string()).collect();
+            let res = build_thin_link_manifest(
+                &args,
+                "/__shardc__/ws",
+                "x86_64-unknown-linux-gnu",
+                THIN_LINK_EMIT_SUBDIR,
+                &roots,
+                &digests,
+            );
+            assert!(res.is_err(), "expected Err for {case:?}, got {res:?}");
+        }
+
+        let valid_args = vec!["/__shardc__/dtlto/a.bc".to_string()];
+        for bad_subdir in ["", ".", "..", "a/b", "a\\b", "tl\0"] {
+            assert!(
+                build_thin_link_manifest(
+                    &valid_args,
+                    "/__shardc__/ws",
+                    "x86_64-unknown-linux-gnu",
+                    bad_subdir,
+                    &roots,
+                    &digests,
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            build_thin_link_manifest(
+                &valid_args,
+                "/__shardc__/ws",
+                "aarch64-apple-darwin",
+                THIN_LINK_EMIT_SUBDIR,
+                &roots,
+                &digests,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn build_bwrap_args_mounts_inputs_ro_and_only_emit_subdir_rw() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (job_dir, rustc_sysroot) = setup_job_dirs(tmp.path());
+        let llvm_bin_dir = tmp.path().join("llvm/bin");
+        let llvm_lib_dir = tmp.path().join("llvm/lib");
+        fs::create_dir_all(&llvm_bin_dir).unwrap();
+        fs::create_dir_all(&llvm_lib_dir).unwrap();
+        let real_bin = llvm_bin_dir.join("shardc-thin-link-23");
+        fs::write(&real_bin, b"#!/bin/sh\n").unwrap();
+        let symlink_bin = llvm_bin_dir.join("shardc-thin-link-link");
+        symlink(&real_bin, &symlink_bin).unwrap();
+
+        let manifest_host = tmp.path().join("tl-manifest.json");
+        fs::write(&manifest_host, b"{}").unwrap();
+
+        let dtlto_dir = job_dir.join("dtlto");
+        let emit_dir = job_dir.join("emit");
+        let roots = test_roots(&job_dir, &rustc_sysroot);
+
+        let mut digests = HashMap::new();
+        digests.insert("a.bc".to_string(), ("d".repeat(64), 64));
+        let manifest = build_thin_link_manifest(
+            &["/__shardc__/dtlto/a.bc".to_string()],
+            "/__shardc__/ws",
+            "x86_64-unknown-linux-gnu",
+            THIN_LINK_EMIT_SUBDIR,
+            &roots,
+            &digests,
+        )
+        .unwrap();
+
+        let spec = ThinLinkBwrapSpec {
+            bwrap_bin: Path::new("/usr/bin/bwrap"),
+            thin_link_bin: &symlink_bin,
+            roots: &roots,
+            dtlto_host_dir: &dtlto_dir,
+            emit_host_dir: &emit_dir,
+            emit_subdir_name: THIN_LINK_EMIT_SUBDIR,
+            manifest: &manifest,
+            threads: 128,
+            timeout: Duration::from_secs(THIN_LINK_TIMEOUT_SECS),
+        };
+
+        let args = build_thin_link_bwrap_args(&spec, &manifest_host).unwrap();
+        let canon_real_bin = fs::canonicalize(&real_bin).unwrap();
+        let canon_real_bin_str = canon_real_bin.to_str().unwrap();
+        let canon_llvm_lib_str = fs::canonicalize(&llvm_lib_dir)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let mut rw_binds: Vec<(String, String)> = Vec::new();
+        let mut ro_binds: Vec<(String, String)> = Vec::new();
+        let mut i = 0;
+        let mut sep_idx = None;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--" => {
+                    sep_idx = Some(i);
+                    break;
+                }
+                "--bind" => {
+                    rw_binds.push((args[i + 1].clone(), args[i + 2].clone()));
+                    i += 3;
+                }
+                "--ro-bind" => {
+                    ro_binds.push((args[i + 1].clone(), args[i + 2].clone()));
+                    i += 3;
+                }
+                _ => i += 1,
+            }
+        }
+
+        assert_eq!(
+            rw_binds,
+            vec![(
+                emit_dir.join("tl").to_str().unwrap().to_string(),
+                "/__shardc__/emit/tl".to_string()
+            )]
+        );
+        assert!(ro_binds.contains(&(
+            dtlto_dir.to_str().unwrap().to_string(),
+            "/__shardc__/dtlto".to_string()
+        )));
+        assert!(ro_binds.contains(&(
+            emit_dir.to_str().unwrap().to_string(),
+            "/__shardc__/emit".to_string()
+        )));
+        assert!(ro_binds.contains(&(
+            manifest_host.to_str().unwrap().to_string(),
+            "/__shardc__/tl-manifest.json".to_string()
+        )));
+        assert!(ro_binds.contains(&(
+            canon_real_bin_str.to_string(),
+            canon_real_bin_str.to_string()
+        )));
+        assert!(ro_binds.contains(&(canon_llvm_lib_str.clone(), canon_llvm_lib_str)));
+
+        let sep = sep_idx.expect("-- separator must exist");
+        assert_eq!(
+            &args[sep + 1..],
+            &[
+                canon_real_bin_str.to_string(),
+                "-j".to_string(),
+                "64".to_string(),
+                "--stats".to_string(),
+                "--manifest".to_string(),
+                "/__shardc__/tl-manifest.json".to_string(),
+            ]
+        );
+    }
+
+    fn write_mock_bwrap_script(path: &Path, body: &str) {
+        fs::write(path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn run_thin_link_cleans_emit_subdir_on_exit_2_and_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (job_dir, rustc_sysroot) = setup_job_dirs(tmp.path());
+        let thin_link_bin = tmp.path().join("shardc-thin-link-23");
+        fs::write(&thin_link_bin, b"stub").unwrap();
+
+        let dtlto_dir = job_dir.join("dtlto");
+        let emit_dir = job_dir.join("emit");
+        let roots = test_roots(&job_dir, &rustc_sysroot);
+
+        let mut digests = HashMap::new();
+        digests.insert("a.bc".to_string(), ("e".repeat(64), 64));
+        let manifest = build_thin_link_manifest(
+            &["/__shardc__/dtlto/a.bc".to_string()],
+            "/__shardc__/ws",
+            "x86_64-unknown-linux-gnu",
+            THIN_LINK_EMIT_SUBDIR,
+            &roots,
+            &digests,
+        )
+        .unwrap();
+
+        let find_bind_body = r#"
+bind_host=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--bind" ]; then
+    bind_host="$2"
+    shift 3
+    continue
+  fi
+  shift
+done
+"#;
+
+        // 1. Exit 2 -> Ineligible + partial file deleted.
+        let mock_exit_2 = tmp.path().join("mock-bwrap-2");
+        write_mock_bwrap_script(
+            &mock_exit_2,
+            &format!(
+                "{find_bind_body}
+touch \"$bind_host/partial.thinlto.bc\"
+echo 'shardc-thin-link: unsupported linker script' >&2
+exit 2"
+            ),
+        );
+        let spec_2 = ThinLinkBwrapSpec {
+            bwrap_bin: &mock_exit_2,
+            thin_link_bin: &thin_link_bin,
+            roots: &roots,
+            dtlto_host_dir: &dtlto_dir,
+            emit_host_dir: &emit_dir,
+            emit_subdir_name: THIN_LINK_EMIT_SUBDIR,
+            manifest: &manifest,
+            threads: 4,
+            timeout: Duration::from_secs(10),
+        };
+        let out_2 = run_thin_link_in_bwrap(&spec_2);
+        assert!(
+            matches!(out_2, ThinLinkOutcome::Ineligible(ref msg) if msg.contains("unsupported linker script")),
+            "expected Ineligible, got {out_2:?}"
+        );
+        assert!(
+            !emit_dir.join(THIN_LINK_EMIT_SUBDIR).exists(),
+            "emit subdir must be deleted on exit 2"
+        );
+
+        // 2. Exit 1 -> Failed + partial file deleted.
+        let mock_exit_1 = tmp.path().join("mock-bwrap-1");
+        write_mock_bwrap_script(
+            &mock_exit_1,
+            &format!(
+                "{find_bind_body}
+touch \"$bind_host/partial.thinlto.bc\"
+echo 'fatal error' >&2
+exit 1"
+            ),
+        );
+        let spec_1 = ThinLinkBwrapSpec {
+            bwrap_bin: &mock_exit_1,
+            ..spec_2
+        };
+        let out_1 = run_thin_link_in_bwrap(&spec_1);
+        assert!(
+            matches!(out_1, ThinLinkOutcome::Failed(ref msg) if msg.contains("exit code 1") && msg.contains("fatal error")),
+            "expected Failed, got {out_1:?}"
+        );
+        assert!(
+            !emit_dir.join(THIN_LINK_EMIT_SUBDIR).exists(),
+            "emit subdir must be deleted on exit 1"
+        );
+
+        // 3. Exit 0 with dist-file.json and stats -> Success.
+        let mock_exit_0 = tmp.path().join("mock-bwrap-0");
+        write_mock_bwrap_script(
+            &mock_exit_0,
+            &format!(
+                "{find_bind_body}
+echo '{{}}' > \"$bind_host/dist-file.json\"
+echo 'shardc-thin-link: stats modules=1 scan_ms=0.00 resolve_ms=1.00 summary_ms=2.00 analyze_ms=3.00 emit_ms=4.00' >&2
+exit 0"
+            ),
+        );
+        let spec_0 = ThinLinkBwrapSpec {
+            bwrap_bin: &mock_exit_0,
+            ..spec_1
+        };
+        let out_0 = run_thin_link_in_bwrap(&spec_0);
+        assert_eq!(
+            out_0,
+            ThinLinkOutcome::Success {
+                dist_file_canonical: "/__shardc__/emit/tl/dist-file.json".to_string(),
+                duration_ms: match out_0 {
+                    ThinLinkOutcome::Success { duration_ms, .. } => duration_ms,
+                    _ => 0,
+                },
+                stats_line: Some(
+                    "shardc-thin-link: stats modules=1 scan_ms=0.00 resolve_ms=1.00 summary_ms=2.00 analyze_ms=3.00 emit_ms=4.00"
+                        .to_string()
+                ),
+            }
+        );
+        assert!(emit_dir.join("tl/dist-file.json").is_file());
+
+        // 4. Invalid emit_subdir_name fails immediately without touching filesystem.
+        let bad_spec = ThinLinkBwrapSpec {
+            emit_subdir_name: "../escape",
+            ..spec_0
+        };
+        assert!(matches!(
+            run_thin_link_in_bwrap(&bad_spec),
+            ThinLinkOutcome::Failed(_)
+        ));
+    }
+}
