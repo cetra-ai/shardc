@@ -483,6 +483,16 @@ main() {
         CXX="${PREFIX}/bin/clang++" \
         LLVM_CONFIG="${PREFIX}/bin/llvm-config"
 
+    info "Building and installing shardc-thin-link-${llvm_major} against ${PREFIX}"
+    run_cmd make -C "${REPO_ROOT}/tools/shardc-thin-link" clean all install \
+        CXX="${PREFIX}/bin/clang++" \
+        LLVM_CONFIG="${PREFIX}/bin/llvm-config" \
+        PREFIX="${PREFIX}" \
+        'RPATH_FLAGS=-Wl,-rpath,\$$ORIGIN/../lib'
+    run_cmd make -C "${REPO_ROOT}/tools/shardc-thin-link" clean \
+        CXX="${PREFIX}/bin/clang++" \
+        LLVM_CONFIG="${PREFIX}/bin/llvm-config"
+
     # ------------------------------------------------------------------
     # Stage 3: Optional BOLT Post-Link Optimization
     # ------------------------------------------------------------------
@@ -576,6 +586,7 @@ main() {
     run_cmd "${PREFIX}/bin/llvm-split-${llvm_major}" --version
     run_cmd "${PREFIX}/bin/ld.lld" --version
     run_cmd "${PREFIX}/bin/shardc-bc-split-${llvm_major}" --version
+    run_cmd "${PREFIX}/bin/shardc-thin-link-${llvm_major}" --version
 
     info "Done."
 }
