@@ -60,6 +60,7 @@ constexpr uint8_t kValidGvBoolFlagsMask =
 
 constexpr uint16_t kValidFuncFlagsMask = 0x3ffu;
 constexpr uint8_t kValidGVarFlagsMask = 0x1fu;
+constexpr uint64_t kMaxIndexFlags = 0x2ffu;
 
 constexpr uint8_t kSummaryKindAlias = 0;
 constexpr uint8_t kSummaryKindFunction = 1;
@@ -308,7 +309,11 @@ bool extract_cached_summary_module(const llvm::ModuleSummaryIndex &single_idx,
                                    const std::string &canonical_path,
                                    CachedSummaryModule &out) {
   if (!single_idx.cfiFunctionDefs().empty() ||
-      !single_idx.cfiFunctionDecls().empty()) {
+      !single_idx.cfiFunctionDecls().empty() ||
+      !single_idx.typeIds().empty() ||
+      !single_idx.typeIdCompatibleVtableMap().empty() ||
+      !single_idx.stackIds().empty() ||
+      single_idx.getBlockCount() != 0) {
     return false;
   }
 
@@ -645,7 +650,8 @@ bool try_load_summary_cache_entry(const std::string &cache_dir,
       return false;
     }
   }
-  if (!reader.read_u64(local.summary.index_flags)) {
+  if (!reader.read_u64(local.summary.index_flags) ||
+      local.summary.index_flags > kMaxIndexFlags) {
     return false;
   }
 
@@ -730,7 +736,8 @@ bool write_summary_cache_entry_atomic(const std::string &cache_dir,
   }
   if (data.comdat_groups.size() > kMaxComdatCount ||
       data.syms.size() > kMaxSymCount ||
-      data.summary.entries.size() > kMaxSummaryEntryCount) {
+      data.summary.entries.size() > kMaxSummaryEntryCount ||
+      data.summary.index_flags > kMaxIndexFlags) {
     return false;
   }
 

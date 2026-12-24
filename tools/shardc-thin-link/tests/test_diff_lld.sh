@@ -856,9 +856,10 @@ compile_and_link_cache_dist \
 echo "  PASS (7b warm 1-edit): cache_hits=5 cache_misses=1, lld & mold outputs match baseline"
 
 # 7c: Corrupt cache fail-open test
-CORRUPT_TARGET="$(find "$WORKDIR/cache_test/cache" -maxdepth 1 -name '*.tlcache' | sort | head -n 1)"
-if [[ -z "$CORRUPT_TARGET" ]]; then
-  echo "error: no .tlcache file found to corrupt" >&2
+MAIN_DIGEST="$(sha256sum "$WORKDIR/bc/main.bc" | awk '{print $1}')"
+CORRUPT_TARGET="$WORKDIR/cache_test/cache/${MAIN_DIGEST}.tlcache"
+if [[ ! -f "$CORRUPT_TARGET" ]]; then
+  echo "error: expected cache entry '$CORRUPT_TARGET' not found to corrupt" >&2
   exit 1
 fi
 printf 'CORRUPT_GARBAGE_BYTES_1234567890' >"$CORRUPT_TARGET"
