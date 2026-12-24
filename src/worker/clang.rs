@@ -548,6 +548,16 @@ pub fn discover_dtlto_clang_backends() -> Vec<DiscoveredDtltoClang> {
 pub const ENV_SHARDC_BC_SPLIT_BIN: &str = "SHARDC_BC_SPLIT_BIN";
 pub const ENV_SHARDC_THIN_LINK_BIN: &str = "SHARDC_THIN_LINK_BIN";
 
+static BOOTSTRAPPED_THIN_LINK_BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_bootstrapped_thin_link_bin(path: PathBuf) {
+    let _ = BOOTSTRAPPED_THIN_LINK_BIN.set(path);
+}
+
+pub fn bootstrapped_thin_link_bin() -> Option<&'static Path> {
+    BOOTSTRAPPED_THIN_LINK_BIN.get().map(PathBuf::as_path)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlvmSplitTools {
     pub llvm_major: u32,
@@ -1039,7 +1049,8 @@ pub fn discover_llvm_split_tools(
         .map(PathBuf::from);
     let thin_link_env_override = std::env::var_os(ENV_SHARDC_THIN_LINK_BIN)
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+        .map(PathBuf::from)
+        .or_else(|| bootstrapped_thin_link_bin().map(Path::to_path_buf));
     discover_llvm_split_tools_in_dirs_with_libs(
         llvm_major,
         clang_bin,

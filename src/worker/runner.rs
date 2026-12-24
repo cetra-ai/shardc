@@ -7351,6 +7351,14 @@ async fn run_worker_inner(
         config.worker.resolved_delta_base_cache_max_bytes(),
     )?);
 
+    let bootstrap_work_dir = sandbox_mgr.work_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::worker::thin_link::bootstrap_thin_link_bin_from_s3_if_configured(
+            &bootstrap_work_dir,
+        );
+    })
+    .await;
+
     let jobserver_budget = (max_concurrent_jobs.min(cpu_cores)).max(1) as usize;
     let jobserver_dir = config.resolved_data_dir().join("worker").join("jobserver");
     cleanup_stale_jobserver_fifos(&jobserver_dir);
