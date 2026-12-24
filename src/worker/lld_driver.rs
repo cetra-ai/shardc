@@ -2377,6 +2377,62 @@ fn write_mold_handoff_payload_atomic(
     Ok(())
 }
 
+fn send_dtlto_ipc_request(
+    sock_path: &Path,
+    req: &LldDtltoIpcRequest,
+    op_name: &str,
+    read_timeout: Option<Duration>,
+) -> Result<LldDtltoIpcResponse, String> {
+    let mut stream = UnixStream::connect(sock_path).map_err(|e| {
+        format!(
+            "failed connecting to DTLTO IPC socket {} for {op_name}: {e}",
+            sock_path.display()
+        )
+    })?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .map_err(|e| format!("failed setting DTLTO {op_name} write timeout: {e}"))?;
+    stream
+        .set_read_timeout(read_timeout)
+        .map_err(|e| format!("failed setting DTLTO {op_name} read timeout: {e}"))?;
+
+    let mut payload = serde_json::to_string(req)
+        .map_err(|e| format!("failed serializing DTLTO {op_name} request: {e}"))?;
+    payload.push('\n');
+    stream
+        .write_all(payload.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("failed sending DTLTO {op_name} request: {e}"))?;
+
+    let mut reader = BufReader::new(stream.take(MAX_DTLTO_IPC_RESPONSE_BYTES as u64 + 1));
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("failed reading DTLTO {op_name} response: {e}"))?;
+    if n == 0 {
+        return Err(format!("DTLTO IPC socket closed before {op_name} response"));
+    }
+    if line.len() > MAX_DTLTO_IPC_RESPONSE_BYTES {
+        return Err(format!(
+            "DTLTO {op_name} response exceeded {MAX_DTLTO_IPC_RESPONSE_BYTES} byte limit"
+        ));
+    }
+    serde_json::from_str::<LldDtltoIpcResponse>(line.trim_end_matches(['\r', '\n']))
+        .map_err(|e| format!("invalid DTLTO {op_name} response JSON: {e}"))
+}
+
+fn distribute_over_uds(
+    ipc_sock: &Path,
+    dist_file_path: String,
+) -> Result<LldDtltoIpcResponse, String> {
+    send_dtlto_ipc_request(
+        ipc_sock,
+        &LldDtltoIpcRequest::Distribute { dist_file_path },
+        "distribute",
+        None,
+    )
+}
+
 fn run_dtlto_distributor_inner(
     args: &[String],
     sock_path: Option<&Path>,
@@ -2419,45 +2475,7 @@ fn run_dtlto_distributor_inner(
         return 1;
     };
 
-    let ipc_res: Result<LldDtltoIpcResponse, String> = (|| {
-        let mut stream = UnixStream::connect(sock_path).map_err(|e| {
-            format!(
-                "failed connecting to DTLTO IPC socket {}: {e}",
-                sock_path.display()
-            )
-        })?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(30)))
-            .map_err(|e| format!("failed setting DTLTO IPC write timeout: {e}"))?;
-        stream
-            .set_read_timeout(None)
-            .map_err(|e| format!("failed clearing DTLTO IPC read timeout: {e}"))?;
-
-        let req = LldDtltoIpcRequest::Distribute { dist_file_path };
-        let mut payload = serde_json::to_string(&req)
-            .map_err(|e| format!("failed serializing DTLTO distribute request: {e}"))?;
-        payload.push('\n');
-        stream
-            .write_all(payload.as_bytes())
-            .and_then(|()| stream.flush())
-            .map_err(|e| format!("failed sending DTLTO distribute request: {e}"))?;
-
-        let mut reader = BufReader::new(stream.take(MAX_DTLTO_IPC_RESPONSE_BYTES as u64 + 1));
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("failed reading DTLTO distribute response: {e}"))?;
-        if n == 0 {
-            return Err("DTLTO IPC socket closed before response".to_string());
-        }
-        if line.len() > MAX_DTLTO_IPC_RESPONSE_BYTES {
-            return Err(format!(
-                "DTLTO distribute response exceeded {MAX_DTLTO_IPC_RESPONSE_BYTES} byte limit"
-            ));
-        }
-        serde_json::from_str::<LldDtltoIpcResponse>(line.trim_end_matches(['\r', '\n']))
-            .map_err(|e| format!("invalid DTLTO distribute response JSON: {e}"))
-    })();
+    let ipc_res = distribute_over_uds(sock_path, dist_file_path);
 
     match ipc_res {
         Ok(resp) => {
@@ -2596,57 +2614,14 @@ fn stage_inputs_over_uds(
 {
     use crate::worker::rlib_unpack::{UnpackRlibsError, UnpackRlibsOutcome};
 
-    let mut stream = UnixStream::connect(sock_path).map_err(|e| {
-        UnpackRlibsError::Fallback(format!(
-            "failed connecting to DTLTO IPC socket {} for StageInputs: {e}",
-            sock_path.display()
-        ))
-    })?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(30)))
-        .map_err(|e| {
-            UnpackRlibsError::Fallback(format!("failed setting DTLTO StageInputs write timeout: {e}"))
-        })?;
-    stream.set_read_timeout(None).map_err(|e| {
-        UnpackRlibsError::Fallback(format!("failed clearing DTLTO StageInputs read timeout: {e}"))
-    })?;
-
     let req = LldDtltoIpcRequest::StageInputs {
         lld_args: lld_args.to_vec(),
         cwd: cwd.to_string_lossy().into_owned(),
         extract_embedded_llvmbc,
         mold_handoff_capable,
     };
-    let mut payload = serde_json::to_string(&req).map_err(|e| {
-        UnpackRlibsError::Fallback(format!("failed serializing DTLTO StageInputs request: {e}"))
-    })?;
-    payload.push('\n');
-    stream
-        .write_all(payload.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|e| {
-            UnpackRlibsError::Fallback(format!("failed sending DTLTO StageInputs request: {e}"))
-        })?;
-
-    let mut reader = BufReader::new(stream.take(MAX_DTLTO_IPC_RESPONSE_BYTES as u64 + 1));
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).map_err(|e| {
-        UnpackRlibsError::Fallback(format!("failed reading DTLTO StageInputs response: {e}"))
-    })?;
-    if n == 0 {
-        return Err(UnpackRlibsError::Fallback(
-            "DTLTO IPC socket closed before StageInputs response".to_string(),
-        ));
-    }
-    if line.len() > MAX_DTLTO_IPC_RESPONSE_BYTES {
-        return Err(UnpackRlibsError::Fallback(format!(
-            "DTLTO StageInputs response exceeded {MAX_DTLTO_IPC_RESPONSE_BYTES} byte limit"
-        )));
-    }
-    let resp: LldDtltoIpcResponse = serde_json::from_str(line.trim_end_matches(['\r', '\n']))
-        .map_err(|e| {
-            UnpackRlibsError::Fallback(format!("invalid DTLTO StageInputs response JSON: {e}"))
-        })?;
+    let resp = send_dtlto_ipc_request(sock_path, &req, "StageInputs", None)
+        .map_err(UnpackRlibsError::Fallback)?;
     if !resp.ok {
         let msg = if resp.error.is_empty() {
             "DTLTO host staging failed".to_string()
@@ -2664,6 +2639,181 @@ fn stage_inputs_over_uds(
         },
         resp.prelink_cache_hit,
     ))
+}
+
+fn request_thin_link_over_uds(
+    ipc_sock: &Path,
+    lld_args: &[String],
+    cwd: &Path,
+) -> Result<String, String> {
+    let req = LldDtltoIpcRequest::ThinLink {
+        lld_args: lld_args.to_vec(),
+        cwd: cwd.to_string_lossy().into_owned(),
+    };
+    let resp = send_dtlto_ipc_request(ipc_sock, &req, "ThinLink", None)?;
+    if resp.ok && !resp.dist_file_path.is_empty() {
+        Ok(resp.dist_file_path)
+    } else if resp.error.is_empty() {
+        Err("DTLTO host ThinLink failed".to_string())
+    } else {
+        Err(resp.error)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct MaterializedDistFileJson {
+    #[serde(default)]
+    jobs: Vec<MaterializedDistFileJob>,
+}
+
+#[derive(serde::Deserialize)]
+struct MaterializedDistFileJob {
+    #[serde(default)]
+    inputs: Vec<String>,
+    #[serde(default)]
+    outputs: Vec<String>,
+}
+
+fn is_lto_only_two_token_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-plugin-opt"
+            | "--plugin-opt"
+            | "-thinlto-jobs"
+            | "--thinlto-jobs"
+            | "-thinlto-cache-dir"
+            | "--thinlto-cache-dir"
+            | "-thinlto-cache-policy"
+            | "--thinlto-cache-policy"
+            | "-thinlto-prefix-replace"
+            | "--thinlto-prefix-replace"
+            | "-thinlto-object-suffix-replace"
+            | "--thinlto-object-suffix-replace"
+            | "-thinlto-distributor"
+            | "--thinlto-distributor"
+            | "-thinlto-distributor-arg"
+            | "--thinlto-distributor-arg"
+            | "-thinlto-remote-compiler"
+            | "--thinlto-remote-compiler"
+            | "-mllvm"
+            | "--mllvm"
+    )
+}
+
+fn is_lto_only_single_token_flag(arg: &str) -> bool {
+    arg.starts_with("--thinlto-")
+        || arg.starts_with("-thinlto-")
+        || arg.starts_with("--lto-")
+        || arg.starts_with("-lto-")
+        || arg.starts_with("--plugin-opt=")
+        || arg.starts_with("-plugin-opt=")
+        || arg.starts_with("-mllvm=")
+        || arg.starts_with("--mllvm=")
+        || arg.starts_with("-flto")
+}
+
+fn is_staged_bitcode_arg(arg: &str, bc_prefix: &str) -> bool {
+    arg.strip_prefix(bc_prefix)
+        .is_some_and(|rest| rest.ends_with(".bc") && !rest.contains('/'))
+}
+
+fn rewrite_args_for_materialized_thin_link(
+    staged_args: &[String],
+    dist_file_path: &Path,
+) -> Result<Vec<String>, String> {
+    let bytes = std::fs::read(dist_file_path).map_err(|e| {
+        format!(
+            "failed reading dist-file.json {}: {e}",
+            dist_file_path.display()
+        )
+    })?;
+    let dist: MaterializedDistFileJson = serde_json::from_slice(&bytes).map_err(|e| {
+        format!(
+            "failed parsing dist-file.json {}: {e}",
+            dist_file_path.display()
+        )
+    })?;
+
+    let mut bc_to_obj: HashMap<String, String> = HashMap::with_capacity(dist.jobs.len());
+    for (idx, job) in dist.jobs.iter().enumerate() {
+        let primary_bc = job
+            .inputs
+            .first()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("dist-file.json job {idx} missing primary input"))?;
+        let output_o = job
+            .outputs
+            .first()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("dist-file.json job {idx} missing output"))?;
+        bc_to_obj.insert(primary_bc.clone(), output_o.clone());
+    }
+
+    let mut stripped = Vec::with_capacity(staged_args.len());
+    let mut i = 0usize;
+    while i < staged_args.len() {
+        let arg = &staged_args[i];
+        if is_lto_only_two_token_flag(arg) {
+            i += if i + 1 < staged_args.len() { 2 } else { 1 };
+            continue;
+        }
+        if is_lto_only_single_token_flag(arg) {
+            i += 1;
+            continue;
+        }
+        stripped.push(arg.clone());
+        i += 1;
+    }
+
+    let bc_prefix = format!(
+        "{}/",
+        crate::dtlto_validate::DTLTO_CANONICAL_DIR.trim_end_matches('/')
+    );
+    let mut out = Vec::with_capacity(stripped.len());
+    let mut j = 0usize;
+    while j < stripped.len() {
+        if matches!(stripped[j].as_str(), "--start-lib" | "-start-lib")
+            && let Some(end_rel) = stripped[j + 1..]
+                .iter()
+                .position(|a| matches!(a.as_str(), "--end-lib" | "-end-lib"))
+        {
+            let end_idx = j + 1 + end_rel;
+            let group = &stripped[j + 1..end_idx];
+            let mut compiled_objs = Vec::new();
+            let mut remaining_lazy = Vec::new();
+            for member in group {
+                if is_staged_bitcode_arg(member, &bc_prefix) {
+                    if let Some(obj_o) = bc_to_obj.get(member) {
+                        compiled_objs.push(obj_o.clone());
+                    }
+                } else {
+                    remaining_lazy.push(member.clone());
+                }
+            }
+            out.extend(compiled_objs);
+            if !remaining_lazy.is_empty() {
+                out.push("--start-lib".to_string());
+                out.extend(remaining_lazy);
+                out.push("--end-lib".to_string());
+            }
+            j = end_idx + 1;
+            continue;
+        }
+
+        let arg = &stripped[j];
+        if is_staged_bitcode_arg(arg, &bc_prefix) {
+            let Some(obj_o) = bc_to_obj.get(arg) else {
+                return Err(format!(
+                    "dist-file.json missing output mapping for non-lazy bitcode input {arg:?}"
+                ));
+            };
+            out.push(obj_o.clone());
+        } else {
+            out.push(arg.clone());
+        }
+        j += 1;
+    }
+    Ok(out)
 }
 
 fn prepare_mold_args_for_native_link(args: &[String], max_threads: Option<usize>) -> Option<Vec<String>> {
@@ -3000,6 +3150,55 @@ fn apply_lld_thread_limit(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_dtlto_whole_link_fallback(
+    dtlto_cfg: DtltoDriverConfig<'_>,
+    reason: &str,
+    lld_boost_sock: Option<&Path>,
+    initial_max_threads: Option<usize>,
+    original_lld_args: &mut Vec<String>,
+    lld_bin: &Path,
+    prefix_args: &[String],
+    tmp_dir: &Path,
+    flavor: crate::client::sysroot::SysrootFlavor,
+    fallback_ref: Option<&Path>,
+) -> i32 {
+    if dtlto_cfg.transparent_dtlto {
+        eprintln!(
+            "{LLD_DRIVER_BIN_NAME} (dtlto): transparent whole-link fallback requested: {reason}"
+        );
+        send_cleanup_for_fallback_and_wait(dtlto_cfg.ipc_sock, reason);
+        write_fallback_sentinel(dtlto_cfg.fallback_sentinel, reason);
+        return 1;
+    }
+    if let Some(sentinel) = dtlto_cfg.fallback_sentinel {
+        let _ = std::fs::remove_file(sentinel);
+    }
+    eprintln!(
+        "{LLD_DRIVER_BIN_NAME} (dtlto): falling back to single-worker rust-lld: {reason}"
+    );
+    send_cleanup_for_fallback_and_wait(dtlto_cfg.ipc_sock, reason);
+    let fallback_threads = lld_boost_sock
+        .and_then(|boost_sock| {
+            request_link_boost_over_uds(boost_sock, DEFAULT_LINK_BOOST_SLOTS)
+                .ok()
+                .filter(|&t| t >= 1)
+                .map(|t| t as usize)
+        })
+        .or(initial_max_threads);
+    if let Some(threads) = fallback_threads {
+        apply_lld_thread_limit(original_lld_args, threads, flavor);
+    }
+    spawn_lld_with_optional_rsp(
+        lld_bin,
+        prefix_args,
+        original_lld_args,
+        tmp_dir,
+        flavor,
+        fallback_ref,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_lld_driver_inner(
     args: &[String],
     lld_bin: &Path,
@@ -3169,6 +3368,130 @@ fn run_lld_driver_inner(
                 );
             }
             Ok((outcome, false)) if outcome.staged_bitcode_count > 0 => {
+                if dtlto_cfg.host_stage
+                    && let Ok(dist_file_path) = request_thin_link_over_uds(
+                        dtlto_cfg.ipc_sock,
+                        &outcome.rewritten_args,
+                        &orig_cwd,
+                    )
+                {
+                    if let Some(sentinel) = dtlto_cfg.fallback_sentinel {
+                        let _ = std::fs::remove_file(sentinel);
+                    }
+                    match distribute_over_uds(dtlto_cfg.ipc_sock, dist_file_path.clone()) {
+                        Ok(resp) if resp.ok => {
+                            let native_threads = if resp.resumed_threads > 0 {
+                                Some(resp.resumed_threads as usize)
+                            } else {
+                                max_threads
+                            };
+                            let native_args_res = if resp.handoff_to_mold {
+                                Ok(resp.rewritten_args)
+                            } else {
+                                rewrite_args_for_materialized_thin_link(
+                                    &outcome.rewritten_args,
+                                    Path::new(&dist_file_path),
+                                )
+                            };
+                            match native_args_res {
+                                Ok(mut native_args) => {
+                                    if let Some(mold_bin) = dtlto_cfg.mold_bin
+                                        && let Some(mold_args) = prepare_mold_args_for_native_link(
+                                            &native_args,
+                                            native_threads,
+                                        )
+                                    {
+                                        let mold_code = spawn_lld_with_optional_rsp(
+                                            mold_bin,
+                                            &[],
+                                            &mold_args,
+                                            &tmp_dir,
+                                            meta.flavor,
+                                            None,
+                                        );
+                                        if mold_code == 0 {
+                                            return 0;
+                                        }
+                                        eprintln!(
+                                            "{LLD_DRIVER_BIN_NAME} (dtlto-mold): mold exited {mold_code}; falling back to rust-lld"
+                                        );
+                                    }
+                                    if let Some(threads) = native_threads {
+                                        apply_lld_thread_limit(
+                                            &mut native_args,
+                                            threads,
+                                            meta.flavor,
+                                        );
+                                    }
+                                    return spawn_lld_with_optional_rsp(
+                                        lld_bin,
+                                        &prefix_args,
+                                        &native_args,
+                                        &tmp_dir,
+                                        meta.flavor,
+                                        fallback_ref,
+                                    );
+                                }
+                                Err(err) => {
+                                    return run_dtlto_whole_link_fallback(
+                                        dtlto_cfg,
+                                        &err,
+                                        lld_boost_sock,
+                                        initial_max_threads,
+                                        &mut original_lld_args,
+                                        lld_bin,
+                                        &prefix_args,
+                                        &tmp_dir,
+                                        meta.flavor,
+                                        fallback_ref,
+                                    );
+                                }
+                            }
+                        }
+                        Ok(resp) if !resp.fallback_whole_link => {
+                            let msg = if resp.error.is_empty() {
+                                "DTLTO distribute failed without whole-link fallback"
+                            } else {
+                                &resp.error
+                            };
+                            eprintln!("{LLD_DRIVER_BIN_NAME} (dtlto): {msg}");
+                            return 1;
+                        }
+                        Ok(resp) => {
+                            let reason = if resp.error.is_empty() {
+                                "DTLTO distribute requested whole-link fallback".to_string()
+                            } else {
+                                resp.error
+                            };
+                            return run_dtlto_whole_link_fallback(
+                                dtlto_cfg,
+                                &reason,
+                                lld_boost_sock,
+                                initial_max_threads,
+                                &mut original_lld_args,
+                                lld_bin,
+                                &prefix_args,
+                                &tmp_dir,
+                                meta.flavor,
+                                fallback_ref,
+                            );
+                        }
+                        Err(err) => {
+                            return run_dtlto_whole_link_fallback(
+                                dtlto_cfg,
+                                &err,
+                                lld_boost_sock,
+                                initial_max_threads,
+                                &mut original_lld_args,
+                                lld_bin,
+                                &prefix_args,
+                                &tmp_dir,
+                                meta.flavor,
+                                fallback_ref,
+                            );
+                        }
+                    }
+                }
                 let mut dtlto_args = outcome.rewritten_args;
                 dtlto_args.push(format!(
                     "--thinlto-distributor={}",
@@ -3290,33 +3613,14 @@ fn run_lld_driver_inner(
                 let Some(reason) = fallback_reason else {
                     return code;
                 };
-                if dtlto_cfg.transparent_dtlto {
-                    eprintln!(
-                        "{LLD_DRIVER_BIN_NAME} (dtlto): transparent whole-link fallback requested: {reason}"
-                    );
-                    send_cleanup_for_fallback_and_wait(dtlto_cfg.ipc_sock, &reason);
-                    write_fallback_sentinel(dtlto_cfg.fallback_sentinel, &reason);
-                    return 1;
-                }
-                eprintln!(
-                    "{LLD_DRIVER_BIN_NAME} (dtlto): falling back to single-worker rust-lld: {reason}"
-                );
-                send_cleanup_for_fallback_and_wait(dtlto_cfg.ipc_sock, &reason);
-                let fallback_threads = lld_boost_sock
-                    .and_then(|boost_sock| {
-                        request_link_boost_over_uds(boost_sock, DEFAULT_LINK_BOOST_SLOTS)
-                            .ok()
-                            .filter(|&t| t >= 1)
-                            .map(|t| t as usize)
-                    })
-                    .or(initial_max_threads);
-                if let Some(threads) = fallback_threads {
-                    apply_lld_thread_limit(&mut original_lld_args, threads, meta.flavor);
-                }
-                return spawn_lld_with_optional_rsp(
+                return run_dtlto_whole_link_fallback(
+                    dtlto_cfg,
+                    &reason,
+                    lld_boost_sock,
+                    initial_max_threads,
+                    &mut original_lld_args,
                     lld_bin,
                     &prefix_args,
-                    &original_lld_args,
                     &tmp_dir,
                     meta.flavor,
                     fallback_ref,
@@ -6264,7 +6568,24 @@ exit 0
             stream.write_all(payload.as_bytes()).unwrap();
             stream.flush().unwrap();
 
-            // 2. Distribute
+            // 2. ThinLink (ineligible -> fall back to rust-lld)
+            let (mut stream_tl, _) = listener.accept().unwrap();
+            let mut reader_tl = BufReader::new(&mut stream_tl);
+            let mut line_tl = String::new();
+            reader_tl.read_line(&mut line_tl).unwrap();
+            let req_tl: LldDtltoIpcRequest = serde_json::from_str(line_tl.trim()).unwrap();
+            assert!(
+                matches!(req_tl, LldDtltoIpcRequest::ThinLink { .. }),
+                "expected ThinLink, got {req_tl:?}"
+            );
+            let mut payload_tl =
+                serde_json::to_string(&LldDtltoIpcResponse::err(false, "thin-link disabled in test"))
+                    .unwrap();
+            payload_tl.push('\n');
+            stream_tl.write_all(payload_tl.as_bytes()).unwrap();
+            stream_tl.flush().unwrap();
+
+            // 3. Distribute
             let (mut stream2, _) = listener.accept().unwrap();
             let mut reader2 = BufReader::new(&mut stream2);
             let mut line2 = String::new();
@@ -6817,6 +7138,22 @@ exit 1
             s1.write_all(p1.as_bytes()).unwrap();
             s1.flush().unwrap();
 
+            let (mut s_tl, _) = listener.accept().unwrap();
+            let mut r_tl = BufReader::new(&mut s_tl);
+            let mut l_tl = String::new();
+            r_tl.read_line(&mut l_tl).unwrap();
+            let req_tl: LldDtltoIpcRequest = serde_json::from_str(l_tl.trim()).unwrap();
+            assert!(
+                matches!(req_tl, LldDtltoIpcRequest::ThinLink { .. }),
+                "expected ThinLink, got {req_tl:?}"
+            );
+            let mut p_tl =
+                serde_json::to_string(&LldDtltoIpcResponse::err(false, "thin-link disabled in test"))
+                    .unwrap();
+            p_tl.push('\n');
+            s_tl.write_all(p_tl.as_bytes()).unwrap();
+            s_tl.flush().unwrap();
+
             let (mut s2, _) = listener.accept().unwrap();
             let mut r2 = BufReader::new(&mut s2);
             let mut l2 = String::new();
@@ -7048,6 +7385,22 @@ exit 0
             s1.write_all(p1.as_bytes()).unwrap();
             s1.flush().unwrap();
 
+            let (mut s_tl, _) = listener.accept().unwrap();
+            let mut r_tl = BufReader::new(&mut s_tl);
+            let mut l_tl = String::new();
+            r_tl.read_line(&mut l_tl).unwrap();
+            let req_tl: LldDtltoIpcRequest = serde_json::from_str(l_tl.trim()).unwrap();
+            assert!(
+                matches!(req_tl, LldDtltoIpcRequest::ThinLink { .. }),
+                "expected ThinLink, got {req_tl:?}"
+            );
+            let mut p_tl =
+                serde_json::to_string(&LldDtltoIpcResponse::err(false, "thin-link disabled in test"))
+                    .unwrap();
+            p_tl.push('\n');
+            s_tl.write_all(p_tl.as_bytes()).unwrap();
+            s_tl.flush().unwrap();
+
             let (mut s2, _) = listener.accept().unwrap();
             let mut r2 = BufReader::new(&mut s2);
             let mut l2 = String::new();
@@ -7129,5 +7482,661 @@ exit 0
         assert!(native_args.contains(&"/__shardc__/dtlto/prelink/00000_obj.o".to_string()));
         assert!(native_args.contains(&"--threads=8".to_string()));
         assert!(!native_args.iter().any(|a| a.starts_with("--thinlto-distributor")));
+    }
+
+    #[test]
+    fn rewrite_args_for_materialized_thin_link_substitutes_participating_drops_unused_and_unwraps_start_lib() {
+        let dir = tempfile::tempdir().unwrap();
+        let dist_file = dir.path().join("dist-file.json");
+        let dist_json = serde_json::json!({
+            "common": { "args": ["/__shardc__/dtlto-clang", "-c"], "inputs": [] },
+            "jobs": [
+                {
+                    "args": [],
+                    "inputs": ["/__shardc__/dtlto/main.bc", "/__shardc__/emit/tl/main.thinlto.bc"],
+                    "outputs": ["/__shardc__/emit/tl/0.o"]
+                },
+                {
+                    "args": [],
+                    "inputs": ["/__shardc__/dtlto/used_lib.bc", "/__shardc__/emit/tl/used_lib.thinlto.bc"],
+                    "outputs": ["/__shardc__/emit/tl/1.o"]
+                }
+            ]
+        });
+        std::fs::write(&dist_file, serde_json::to_vec(&dist_json).unwrap()).unwrap();
+
+        let staged_args: Vec<String> = vec![
+            "-pie",
+            "/__shardc__/dtlto/main.bc",
+            "--start-lib",
+            "/__shardc__/dtlto/used_lib.bc",
+            "/__shardc__/dtlto/unused_lib.bc",
+            "/tmp/native_lazy.o",
+            "--end-lib",
+            "--start-lib",
+            "/__shardc__/dtlto/only_unused.bc",
+            "--end-lib",
+            "-plugin-opt",
+            "O2",
+            "--plugin-opt=mcpu=native",
+            "-thinlto-jobs",
+            "8",
+            "--thinlto-jobs=4",
+            "-lto-O2",
+            "--lto-emit-asm",
+            "-flto=thin",
+            "-mllvm",
+            "-inline-threshold=100",
+            "--mllvm",
+            "-unroll-threshold=50",
+            "-mllvm=-foo",
+            "--mllvm=-bar",
+            "-o",
+            "app",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let rewritten = rewrite_args_for_materialized_thin_link(&staged_args, &dist_file).unwrap();
+        assert_eq!(
+            rewritten,
+            vec![
+                "-pie",
+                "/__shardc__/emit/tl/0.o",
+                "/__shardc__/emit/tl/1.o",
+                "--start-lib",
+                "/tmp/native_lazy.o",
+                "--end-lib",
+                "-o",
+                "app",
+            ]
+        );
+
+        let missing_args = vec![
+            "/__shardc__/dtlto/missing_non_lazy.bc".to_string(),
+            "-o".to_string(),
+            "app".to_string(),
+        ];
+        let err = rewrite_args_for_materialized_thin_link(&missing_args, &dist_file).unwrap_err();
+        assert!(err.contains("missing_non_lazy.bc"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn dtlto_driver_uses_thin_link_ipc_and_skips_rust_lld_on_mold_handoff() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sysroot_dir = dir.path().join("sysroot");
+        let rustc_sysroot = dir.path().join("rustc_sysroot");
+        let dtlto_dir = dir.path().join("dtlto");
+        std::fs::create_dir_all(sysroot_dir.join("crt")).unwrap();
+        for crt in ["Scrt1.o", "crti.o", "crtbeginS.o", "crtendS.o", "crtn.o"] {
+            std::fs::write(sysroot_dir.join("crt").join(crt), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        }
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+        let meta = sample_meta(true);
+        std::fs::write(
+            sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let main_o = dir.path().join("main.o");
+        let dep_rlib = dir.path().join("libdep.rlib");
+        std::fs::write(&main_o, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        std::fs::write(&dep_rlib, b"rlib").unwrap();
+
+        let ipc_sock = std::env::temp_dir().join(format!(
+            "mr-test-thinlink-mold-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let _ = std::fs::remove_file(&ipc_sock);
+        let listener = UnixListener::bind(&ipc_sock).unwrap();
+
+        let lld_called_marker = dir.path().join("lld_was_called");
+        let mold_args_out = dir.path().join("mold_args.txt");
+        let fake_rust_lld = dir.path().join("rust-lld");
+        let fake_mold = dir.path().join("mold");
+        let fake_helper = dir.path().join("shardc-helper");
+        std::fs::write(&fake_helper, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        std::fs::write(
+            &fake_rust_lld,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nexit 99\n",
+                lld_called_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rust_lld, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::write(
+            &fake_mold,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+                mold_args_out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_mold, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dep_rlib_str = dep_rlib.to_string_lossy().into_owned();
+        let main_o_str = main_o.to_string_lossy().into_owned();
+        let server = std::thread::spawn(move || {
+            // 1. StageInputs
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut r1 = BufReader::new(&mut s1);
+            let mut l1 = String::new();
+            r1.read_line(&mut l1).unwrap();
+            let req1: LldDtltoIpcRequest = serde_json::from_str(l1.trim()).unwrap();
+            let rewritten = match req1 {
+                LldDtltoIpcRequest::StageInputs {
+                    lld_args,
+                    mold_handoff_capable,
+                    ..
+                } => {
+                    assert!(mold_handoff_capable);
+                    lld_args
+                        .into_iter()
+                        .map(|a| {
+                            if a == dep_rlib_str {
+                                "/__shardc__/dtlto/deadbeef.bc".to_string()
+                            } else {
+                                a
+                            }
+                        })
+                        .collect()
+                }
+                other => panic!("expected StageInputs, got {other:?}"),
+            };
+            let resp1 = LldDtltoIpcResponse {
+                ok: true,
+                fallback_whole_link: false,
+                error: String::new(),
+                rewritten_args: rewritten,
+                staged_bitcode_count: 1,
+                staged_native_count: 0,
+                staged_total_bytes: 64,
+                prelink_cache_hit: false,
+                handoff_to_mold: false,
+                resumed_threads: 0,
+                dist_file_path: String::new(),
+            };
+            let mut p1 = serde_json::to_string(&resp1).unwrap();
+            p1.push('\n');
+            s1.write_all(p1.as_bytes()).unwrap();
+            s1.flush().unwrap();
+
+            // 2. ThinLink
+            let (mut s_tl, _) = listener.accept().unwrap();
+            let mut r_tl = BufReader::new(&mut s_tl);
+            let mut l_tl = String::new();
+            r_tl.read_line(&mut l_tl).unwrap();
+            let req_tl: LldDtltoIpcRequest = serde_json::from_str(l_tl.trim()).unwrap();
+            assert!(
+                matches!(req_tl, LldDtltoIpcRequest::ThinLink { .. }),
+                "expected ThinLink, got {req_tl:?}"
+            );
+            let resp_tl = LldDtltoIpcResponse {
+                dist_file_path: "/__shardc__/emit/tl/dist-file.json".to_string(),
+                ..LldDtltoIpcResponse::ok_empty()
+            };
+            let mut p_tl = serde_json::to_string(&resp_tl).unwrap();
+            p_tl.push('\n');
+            s_tl.write_all(p_tl.as_bytes()).unwrap();
+            s_tl.flush().unwrap();
+
+            // 3. Distribute
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut r2 = BufReader::new(&mut s2);
+            let mut l2 = String::new();
+            r2.read_line(&mut l2).unwrap();
+            let req2: LldDtltoIpcRequest = serde_json::from_str(l2.trim()).unwrap();
+            assert!(
+                matches!(req2, LldDtltoIpcRequest::Distribute { ref dist_file_path } if dist_file_path == "/__shardc__/emit/tl/dist-file.json"),
+                "expected Distribute for tl/dist-file.json, got {req2:?}"
+            );
+            let resp2 = LldDtltoIpcResponse {
+                ok: true,
+                fallback_whole_link: false,
+                error: String::new(),
+                rewritten_args: vec![
+                    "-pie".to_string(),
+                    main_o_str,
+                    "/__shardc__/dtlto/prelink/00000_obj.o".to_string(),
+                    "-o".to_string(),
+                    "app".to_string(),
+                ],
+                staged_bitcode_count: 0,
+                staged_native_count: 0,
+                staged_total_bytes: 0,
+                prelink_cache_hit: false,
+                handoff_to_mold: true,
+                resumed_threads: 10,
+                dist_file_path: String::new(),
+            };
+            let mut p2 = serde_json::to_string(&resp2).unwrap();
+            p2.push('\n');
+            s2.write_all(p2.as_bytes()).unwrap();
+            s2.flush().unwrap();
+        });
+
+        let sentinel = dir.path().join("dtlto_fallback");
+        std::fs::write(&sentinel, b"stale").unwrap();
+        let fallback_file = dir.path().join("lld_fallback.txt");
+        let code = run_lld_driver_inner(
+            &[
+                "-pie".to_string(),
+                main_o.to_string_lossy().into_owned(),
+                dep_rlib.to_string_lossy().into_owned(),
+                "-o".to_string(),
+                "app".to_string(),
+            ],
+            &fake_rust_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            None,
+            None,
+            Some(2),
+            None,
+            Some(DtltoDriverConfig {
+                ipc_sock: &ipc_sock,
+                dtlto_dir: &dtlto_dir,
+                helper: &fake_helper,
+                fallback_sentinel: Some(&sentinel),
+                transparent_dtlto: true,
+                extract_embedded_llvmbc: true,
+                host_stage: true,
+                mold_bin: Some(&fake_mold),
+            }),
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&ipc_sock);
+
+        assert_eq!(code, 0);
+        assert!(!lld_called_marker.exists(), "rust-lld must NOT be invoked");
+        assert!(!sentinel.exists(), "stale sentinel must be cleared");
+        assert!(!fallback_file.exists());
+        let mold_args: Vec<String> = std::fs::read_to_string(&mold_args_out)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(mold_args.contains(&"/__shardc__/dtlto/prelink/00000_obj.o".to_string()));
+        assert!(mold_args.contains(&"--no-fork".to_string()));
+        assert!(mold_args.contains(&"--threads=10".to_string()));
+    }
+
+    #[test]
+    fn dtlto_driver_falls_back_to_rust_lld_when_thin_link_returns_ineligible() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sysroot_dir = dir.path().join("sysroot");
+        let rustc_sysroot = dir.path().join("rustc_sysroot");
+        let dtlto_dir = dir.path().join("dtlto");
+        std::fs::create_dir_all(sysroot_dir.join("crt")).unwrap();
+        for crt in ["Scrt1.o", "crti.o", "crtbeginS.o", "crtendS.o", "crtn.o"] {
+            std::fs::write(sysroot_dir.join("crt").join(crt), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        }
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+        let meta = sample_meta(true);
+        std::fs::write(
+            sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let main_o = dir.path().join("main.o");
+        let dep_rlib = dir.path().join("libdep.rlib");
+        std::fs::write(&main_o, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        std::fs::write(&dep_rlib, b"rlib").unwrap();
+
+        let ipc_sock = std::env::temp_dir().join(format!(
+            "mr-test-thinlink-inelig-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let _ = std::fs::remove_file(&ipc_sock);
+        let listener = UnixListener::bind(&ipc_sock).unwrap();
+
+        let lld_args_out = dir.path().join("lld_args.txt");
+        let fake_rust_lld = dir.path().join("rust-lld");
+        let fake_helper = dir.path().join("shardc-helper");
+        std::fs::write(&fake_helper, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(
+            &fake_rust_lld,
+            format!(
+                r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > '{out}'
+/usr/bin/python3 -c '
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+s.sendall((json.dumps({{"kind": "distribute", "dist_file_path": "/__shardc__/emit/out.dist-file.json"}}) + "\n").encode())
+resp = json.loads(s.recv(4096).decode().strip())
+assert resp["ok"], resp
+' '{sock}'
+exit 0
+"#,
+                out = lld_args_out.display(),
+                sock = ipc_sock.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rust_lld, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dep_rlib_str = dep_rlib.to_string_lossy().into_owned();
+        let server = std::thread::spawn(move || {
+            // 1. StageInputs
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut r1 = BufReader::new(&mut s1);
+            let mut l1 = String::new();
+            r1.read_line(&mut l1).unwrap();
+            let req1: LldDtltoIpcRequest = serde_json::from_str(l1.trim()).unwrap();
+            let rewritten = match req1 {
+                LldDtltoIpcRequest::StageInputs { lld_args, .. } => lld_args
+                    .into_iter()
+                    .map(|a| {
+                        if a == dep_rlib_str {
+                            "/__shardc__/dtlto/deadbeef.bc".to_string()
+                        } else {
+                            a
+                        }
+                    })
+                    .collect(),
+                other => panic!("expected StageInputs, got {other:?}"),
+            };
+            let resp1 = LldDtltoIpcResponse {
+                ok: true,
+                fallback_whole_link: false,
+                error: String::new(),
+                rewritten_args: rewritten,
+                staged_bitcode_count: 1,
+                staged_native_count: 0,
+                staged_total_bytes: 64,
+                prelink_cache_hit: false,
+                handoff_to_mold: false,
+                resumed_threads: 0,
+                dist_file_path: String::new(),
+            };
+            let mut p1 = serde_json::to_string(&resp1).unwrap();
+            p1.push('\n');
+            s1.write_all(p1.as_bytes()).unwrap();
+            s1.flush().unwrap();
+
+            // 2. ThinLink -> ineligible (ok=false, fallback_whole_link=false)
+            let (mut s_tl, _) = listener.accept().unwrap();
+            let mut r_tl = BufReader::new(&mut s_tl);
+            let mut l_tl = String::new();
+            r_tl.read_line(&mut l_tl).unwrap();
+            let req_tl: LldDtltoIpcRequest = serde_json::from_str(l_tl.trim()).unwrap();
+            assert!(matches!(req_tl, LldDtltoIpcRequest::ThinLink { .. }));
+            let mut p_tl = serde_json::to_string(&LldDtltoIpcResponse::err(
+                false,
+                "unsupported flag -T script.ld",
+            ))
+            .unwrap();
+            p_tl.push('\n');
+            s_tl.write_all(p_tl.as_bytes()).unwrap();
+            s_tl.flush().unwrap();
+
+            // 3. Distribute via rust-lld distributor
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut r2 = BufReader::new(&mut s2);
+            let mut l2 = String::new();
+            r2.read_line(&mut l2).unwrap();
+            let req2: LldDtltoIpcRequest = serde_json::from_str(l2.trim()).unwrap();
+            assert!(matches!(req2, LldDtltoIpcRequest::Distribute { .. }));
+            let mut p2 = serde_json::to_string(&LldDtltoIpcResponse::ok_empty()).unwrap();
+            p2.push('\n');
+            s2.write_all(p2.as_bytes()).unwrap();
+            s2.flush().unwrap();
+        });
+
+        let sentinel = dir.path().join("dtlto_fallback");
+        let code = run_lld_driver_inner(
+            &[
+                "-pie".to_string(),
+                main_o.to_string_lossy().into_owned(),
+                dep_rlib.to_string_lossy().into_owned(),
+            ],
+            &fake_rust_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(DtltoDriverConfig {
+                ipc_sock: &ipc_sock,
+                dtlto_dir: &dtlto_dir,
+                helper: &fake_helper,
+                fallback_sentinel: Some(&sentinel),
+                transparent_dtlto: true,
+                extract_embedded_llvmbc: true,
+                host_stage: true,
+                mold_bin: None,
+            }),
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&ipc_sock);
+
+        assert_eq!(code, 0);
+        assert!(!sentinel.exists());
+        let lld_args: Vec<String> = std::fs::read_to_string(&lld_args_out)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(lld_args.iter().any(|a| a.starts_with("--thinlto-distributor=")));
+        assert!(lld_args.contains(&"/__shardc__/dtlto/deadbeef.bc".to_string()));
+    }
+
+    #[test]
+    fn dtlto_driver_handles_thin_link_with_handoff_to_mold_false() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sysroot_dir = dir.path().join("sysroot");
+        let rustc_sysroot = dir.path().join("rustc_sysroot");
+        let dtlto_dir = dir.path().join("dtlto");
+        std::fs::create_dir_all(sysroot_dir.join("crt")).unwrap();
+        for crt in ["Scrt1.o", "crti.o", "crtbeginS.o", "crtendS.o", "crtn.o"] {
+            std::fs::write(sysroot_dir.join("crt").join(crt), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        }
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+        let meta = sample_meta(true);
+        std::fs::write(
+            sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let main_o = dir.path().join("main.o");
+        let used_rlib = dir.path().join("libused.rlib");
+        let unused_rlib = dir.path().join("libunused.rlib");
+        std::fs::write(&main_o, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        std::fs::write(&used_rlib, b"used-rlib").unwrap();
+        std::fs::write(&unused_rlib, b"unused-rlib").unwrap();
+
+        let dist_file_on_disk = dir.path().join("dist-file.json");
+        std::fs::write(
+            &dist_file_on_disk,
+            serde_json::to_vec(&serde_json::json!({
+                "common": { "args": ["/__shardc__/dtlto-clang", "-c"], "inputs": [] },
+                "jobs": [
+                    {
+                        "args": [],
+                        "inputs": ["/__shardc__/dtlto/used.bc", "/__shardc__/emit/tl/used.thinlto.bc"],
+                        "outputs": ["/__shardc__/emit/tl/0.o"]
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let dist_file_str = dist_file_on_disk.to_string_lossy().into_owned();
+
+        let ipc_sock = std::env::temp_dir().join(format!(
+            "mr-test-thinlink-nomold-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let _ = std::fs::remove_file(&ipc_sock);
+        let listener = UnixListener::bind(&ipc_sock).unwrap();
+
+        let lld_args_out = dir.path().join("lld_args.txt");
+        let fake_rust_lld = dir.path().join("rust-lld");
+        let fake_helper = dir.path().join("shardc-helper");
+        std::fs::write(&fake_helper, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(
+            &fake_rust_lld,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+                lld_args_out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rust_lld, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let used_rlib_str = used_rlib.to_string_lossy().into_owned();
+        let unused_rlib_str = unused_rlib.to_string_lossy().into_owned();
+        let dist_file_srv = dist_file_str.clone();
+        let server = std::thread::spawn(move || {
+            // 1. StageInputs
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut r1 = BufReader::new(&mut s1);
+            let mut l1 = String::new();
+            r1.read_line(&mut l1).unwrap();
+            let req1: LldDtltoIpcRequest = serde_json::from_str(l1.trim()).unwrap();
+            let rewritten = match req1 {
+                LldDtltoIpcRequest::StageInputs { lld_args, .. } => lld_args
+                    .into_iter()
+                    .map(|a| {
+                        if a == used_rlib_str {
+                            "/__shardc__/dtlto/used.bc".to_string()
+                        } else if a == unused_rlib_str {
+                            "/__shardc__/dtlto/unused.bc".to_string()
+                        } else {
+                            a
+                        }
+                    })
+                    .collect(),
+                other => panic!("expected StageInputs, got {other:?}"),
+            };
+            let resp1 = LldDtltoIpcResponse {
+                ok: true,
+                fallback_whole_link: false,
+                error: String::new(),
+                rewritten_args: rewritten,
+                staged_bitcode_count: 2,
+                staged_native_count: 0,
+                staged_total_bytes: 128,
+                prelink_cache_hit: false,
+                handoff_to_mold: false,
+                resumed_threads: 0,
+                dist_file_path: String::new(),
+            };
+            let mut p1 = serde_json::to_string(&resp1).unwrap();
+            p1.push('\n');
+            s1.write_all(p1.as_bytes()).unwrap();
+            s1.flush().unwrap();
+
+            // 2. ThinLink
+            let (mut s_tl, _) = listener.accept().unwrap();
+            let mut r_tl = BufReader::new(&mut s_tl);
+            let mut l_tl = String::new();
+            r_tl.read_line(&mut l_tl).unwrap();
+            let req_tl: LldDtltoIpcRequest = serde_json::from_str(l_tl.trim()).unwrap();
+            assert!(matches!(req_tl, LldDtltoIpcRequest::ThinLink { .. }));
+            let resp_tl = LldDtltoIpcResponse {
+                dist_file_path: dist_file_srv.clone(),
+                ..LldDtltoIpcResponse::ok_empty()
+            };
+            let mut p_tl = serde_json::to_string(&resp_tl).unwrap();
+            p_tl.push('\n');
+            s_tl.write_all(p_tl.as_bytes()).unwrap();
+            s_tl.flush().unwrap();
+
+            // 3. Distribute -> handoff_to_mold=false
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut r2 = BufReader::new(&mut s2);
+            let mut l2 = String::new();
+            r2.read_line(&mut l2).unwrap();
+            let req2: LldDtltoIpcRequest = serde_json::from_str(l2.trim()).unwrap();
+            assert!(
+                matches!(req2, LldDtltoIpcRequest::Distribute { ref dist_file_path } if dist_file_path == &dist_file_srv),
+                "expected Distribute, got {req2:?}"
+            );
+            let resp2 = LldDtltoIpcResponse {
+                resumed_threads: 6,
+                ..LldDtltoIpcResponse::ok_empty()
+            };
+            let mut p2 = serde_json::to_string(&resp2).unwrap();
+            p2.push('\n');
+            s2.write_all(p2.as_bytes()).unwrap();
+            s2.flush().unwrap();
+        });
+
+        let sentinel = dir.path().join("dtlto_fallback");
+        let code = run_lld_driver_inner(
+            &[
+                "-pie".to_string(),
+                main_o.to_string_lossy().into_owned(),
+                "-Wl,--start-lib".to_string(),
+                used_rlib.to_string_lossy().into_owned(),
+                unused_rlib.to_string_lossy().into_owned(),
+                "-Wl,--end-lib".to_string(),
+                "-Wl,-plugin-opt=O2".to_string(),
+                "-o".to_string(),
+                "app".to_string(),
+            ],
+            &fake_rust_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            None,
+            None,
+            None,
+            Some(2),
+            None,
+            Some(DtltoDriverConfig {
+                ipc_sock: &ipc_sock,
+                dtlto_dir: &dtlto_dir,
+                helper: &fake_helper,
+                fallback_sentinel: Some(&sentinel),
+                transparent_dtlto: true,
+                extract_embedded_llvmbc: true,
+                host_stage: true,
+                mold_bin: None,
+            }),
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&ipc_sock);
+
+        assert_eq!(code, 0);
+        assert!(!sentinel.exists());
+        let lld_args: Vec<String> = std::fs::read_to_string(&lld_args_out)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(lld_args.contains(&"/__shardc__/emit/tl/0.o".to_string()));
+        assert!(!lld_args.contains(&"/__shardc__/dtlto/used.bc".to_string()));
+        assert!(!lld_args.contains(&"/__shardc__/dtlto/unused.bc".to_string()));
+        assert!(!lld_args.iter().any(|a| a.starts_with("--thinlto-distributor")));
+        assert!(!lld_args.iter().any(|a| a.contains("plugin-opt")));
+        assert!(lld_args.contains(&"--threads=6".to_string()));
     }
 }
