@@ -2132,6 +2132,7 @@ struct DtltoPhaseTelemetry {
     stage_ms: u64,
     thin_link_ms: u64,
     thin_link_backend: String,
+    thin_link_stats_tag: String,
     parse_dist_ms: u64,
     s3_upload_ms: u64,
     materialize_ms: u64,
@@ -3203,6 +3204,7 @@ async fn handle_dtlto_ipc_connection(
                     .unwrap_or_else(|e| e.into_inner());
                 let short: String = trimmed.chars().take(200).collect();
                 tel.thin_link_backend = format!("fail_open:{short}");
+                tel.thin_link_stats_tag.clear();
             }
             return DtltoConnOutcome::Done {
                 resumed_slots: None,
@@ -3257,6 +3259,7 @@ async fn handle_dtlto_ipc_connection(
                     .unwrap_or_else(|e| e.into_inner());
                 let short: String = trimmed.chars().take(120).collect();
                 tel.thin_link_backend = format!("tl_err:{short}");
+                tel.thin_link_stats_tag.clear();
                 tel.used_mold = false;
             }
             *abort_state
@@ -4049,6 +4052,10 @@ async fn handle_dtlto_ipc_connection(
                             .unwrap_or_else(|e| e.into_inner());
                         tel.thin_link_ms = duration_ms;
                         tel.thin_link_backend = "shardc-thin-link".to_string();
+                        tel.thin_link_stats_tag = stats_line
+                            .as_deref()
+                            .and_then(crate::worker::thin_link::format_compact_thin_link_stats)
+                            .unwrap_or_default();
                     }
                     tracing::info!(
                         job_id = %job_id,
@@ -6934,10 +6941,17 @@ fn build_dtlto_job_telemetry(
             final_link_ms,
             prelink_hit: phase.prelink_hit,
             prelink_miss_reason: if !phase.prelink_hit && !phase.thin_link_backend.is_empty() {
-                if phase.prelink_miss_reason.is_empty() {
-                    phase.thin_link_backend
+                let backend_tag = if phase.thin_link_backend == "shardc-thin-link"
+                    && !phase.thin_link_stats_tag.is_empty()
+                {
+                    format!("{}|{}", phase.thin_link_backend, phase.thin_link_stats_tag)
                 } else {
-                    format!("{}|{}", phase.prelink_miss_reason, phase.thin_link_backend)
+                    phase.thin_link_backend
+                };
+                if phase.prelink_miss_reason.is_empty() {
+                    backend_tag
+                } else {
+                    format!("{}|{}", phase.prelink_miss_reason, backend_tag)
                 }
             } else {
                 phase.prelink_miss_reason
@@ -24138,6 +24152,7 @@ exit 0
         {
             let mut tel = abort_state.telemetry.lock().unwrap();
             tel.thin_link_backend = "shardc-thin-link".to_string();
+            tel.thin_link_stats_tag = "r144,s88,a246,e40,h1630,m0".to_string();
             tel.used_mold = true;
         }
 
@@ -24243,6 +24258,7 @@ exit 0
                 tel.thin_link_backend,
                 "tl_err:undefined hidden symbol: foo_bar_baz"
             );
+            assert!(tel.thin_link_stats_tag.is_empty());
             assert!(!tel.used_mold);
         }
 
@@ -24326,5 +24342,59 @@ exit 0
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn build_dtlto_job_telemetry_appends_compact_thin_link_stats_tag() {
+        let abort_with_reason = DtltoAbortState::default();
+        {
+            let mut tel = abort_with_reason.telemetry.lock().unwrap();
+            tel.thin_link_ms = 519;
+            tel.thin_link_backend = "shardc-thin-link".to_string();
+            tel.thin_link_stats_tag = "r144,s88,a246,e40,h1630,m0".to_string();
+            tel.prelink_miss_reason = "miss_interface_changed".to_string();
+        }
+        let t1 = build_dtlto_job_telemetry(0, 0, None, 0, 0, &abort_with_reason).unwrap();
+        assert_eq!(
+            t1.prelink_miss_reason,
+            "miss_interface_changed|shardc-thin-link|r144,s88,a246,e40,h1630,m0"
+        );
+
+        let abort_empty_reason = DtltoAbortState::default();
+        {
+            let mut tel = abort_empty_reason.telemetry.lock().unwrap();
+            tel.thin_link_ms = 519;
+            tel.thin_link_backend = "shardc-thin-link".to_string();
+            tel.thin_link_stats_tag = "r144,s88,a246,e40,h1630,m0".to_string();
+        }
+        let t2 = build_dtlto_job_telemetry(0, 0, None, 0, 0, &abort_empty_reason).unwrap();
+        assert_eq!(
+            t2.prelink_miss_reason,
+            "shardc-thin-link|r144,s88,a246,e40,h1630,m0"
+        );
+
+        let abort_empty_tag = DtltoAbortState::default();
+        {
+            let mut tel = abort_empty_tag.telemetry.lock().unwrap();
+            tel.thin_link_ms = 519;
+            tel.thin_link_backend = "shardc-thin-link".to_string();
+            tel.prelink_miss_reason = "miss_interface_changed".to_string();
+        }
+        let t3 = build_dtlto_job_telemetry(0, 0, None, 0, 0, &abort_empty_tag).unwrap();
+        assert_eq!(
+            t3.prelink_miss_reason,
+            "miss_interface_changed|shardc-thin-link"
+        );
+
+        let abort_other_backend = DtltoAbortState::default();
+        {
+            let mut tel = abort_other_backend.telemetry.lock().unwrap();
+            tel.thin_link_ms = 519;
+            tel.thin_link_backend = "tl_err:boom".to_string();
+            tel.thin_link_stats_tag = "r144,s88,a246,e40,h1630,m0".to_string();
+            tel.prelink_miss_reason = "miss_interface_changed".to_string();
+        }
+        let t4 = build_dtlto_job_telemetry(0, 0, None, 519, 0, &abort_other_backend).unwrap();
+        assert_eq!(t4.prelink_miss_reason, "miss_interface_changed|tl_err:boom");
     }
 }
