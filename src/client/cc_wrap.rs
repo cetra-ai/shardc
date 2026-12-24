@@ -1275,8 +1275,17 @@ async fn run_preprocess(
     cwd: &Path,
     supports_macro_prefix_map: bool,
     roots: &[(String, Cow<'static, str>)],
+    prepend_flags: &[&str],
 ) -> PreprocessOutcome {
-    let pp_args = build_preprocess_args(args, inv, supports_macro_prefix_map, roots);
+    let base_pp_args = build_preprocess_args(args, inv, supports_macro_prefix_map, roots);
+    let pp_args: Vec<String> = if prepend_flags.is_empty() {
+        base_pp_args
+    } else {
+        let mut combined = Vec::with_capacity(prepend_flags.len() + base_pp_args.len());
+        combined.extend(prepend_flags.iter().map(|s| (*s).to_string()));
+        combined.extend(base_pp_args);
+        combined
+    };
     let mut cmd = tokio::process::Command::new(real_compiler);
     cmd.args(&pp_args)
         .current_dir(cwd)
@@ -1723,6 +1732,77 @@ fn args_explicitly_configure_fortify_source(args: &[String]) -> bool {
     false
 }
 
+fn args_have_explicit_std_flag(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if SEPARATE_VALUE_FLAGS.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if arg == "-ansi"
+            || arg == "--std"
+            || arg.starts_with("-std=")
+            || arg.starts_with("--std=")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` iff the effective `-O*` flag in `args` enables optimization (non-zero),
+/// following GCC's last-flag-wins rule (treating `-O0`, `-O00`, etc. as unoptimized).
+fn args_enable_optimization(args: &[String]) -> bool {
+    let mut enabled = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if SEPARATE_VALUE_FLAGS.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if arg == "-O" || matches!(arg, "-Os" | "-Oz" | "-Ofast" | "-Og") {
+            enabled = true;
+        } else if let Some(rest) = arg.strip_prefix("-O")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            enabled = rest.bytes().any(|b| b != b'0');
+        }
+        i += 1;
+    }
+    enabled
+}
+
+/// Returns `true` iff `args` requests `-MD` (which records system headers like `<bits/stdio2.h>`
+/// in the depfile; `-MMD` excludes system headers and is safe with preflight `_FORTIFY_SOURCE=0`).
+fn args_request_system_header_depfile(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if SEPARATE_VALUE_FLAGS.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if arg == "-MD" {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn build_repreprocess_args_without_depfiles(
     args: &[String],
     inv: &CcInvocation,
@@ -1864,21 +1944,47 @@ fn is_linux_x86_64_gcc_remote_candidate(inv: &CcInvocation, identity: &CompilerI
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GccRemoteClangFixes {
+    needs_intrin: bool,
+    needs_fortify: bool,
+    needs_c17: bool,
+}
+
+impl GccRemoteClangFixes {
+    const NONE: Self = Self {
+        needs_intrin: false,
+        needs_fortify: false,
+        needs_c17: false,
+    };
+
+    fn any(self) -> bool {
+        self.needs_intrin || self.needs_fortify || self.needs_c17
+    }
+}
+
 fn gcc_has_fixable_remote_clang_builtins(
     args: &[String],
+    language_mode: &str,
     normalized_pp: &[u8],
-) -> (bool, bool) {
-    if contains_non_define_subslice(normalized_pp, b"__builtin_c23_")
-        || contains_non_define_subslice(normalized_pp, b"__builtin_aarch64_")
-    {
-        return (false, false);
+) -> GccRemoteClangFixes {
+    if contains_non_define_subslice(normalized_pp, b"__builtin_aarch64_") {
+        return GccRemoteClangFixes::NONE;
+    }
+    let has_c23 = contains_non_define_subslice(normalized_pp, b"__builtin_c23_");
+    if has_c23 && (language_mode != "c" || args_have_explicit_std_flag(args)) {
+        return GccRemoteClangFixes::NONE;
     }
     let has_va_arg_pack = contains_non_define_subslice(normalized_pp, b"__builtin_va_arg_pack");
     if has_va_arg_pack && args_explicitly_configure_fortify_source(args) {
-        return (false, false);
+        return GccRemoteClangFixes::NONE;
     }
     let needs_intrin = contains_non_define_subslice(normalized_pp, b"__builtin_ia32_");
-    (needs_intrin, has_va_arg_pack)
+    GccRemoteClangFixes {
+        needs_intrin,
+        needs_fortify: has_va_arg_pack,
+        needs_c17: has_c23,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1889,19 +1995,21 @@ async fn try_repreprocess_gcc_for_remote_clang(
     identity: &CompilerIdentity,
     cwd: &Path,
     roots: &[(String, Cow<'static, str>)],
-    needs_intrin: bool,
-    needs_fortify: bool,
+    fixes: GccRemoteClangFixes,
 ) -> Option<Vec<u8>> {
     let mut prepend_flags = Vec::new();
-    if needs_fortify {
+    if fixes.needs_fortify {
         prepend_flags.push("-U_FORTIFY_SOURCE".to_string());
         prepend_flags.push("-D_FORTIFY_SOURCE=0".to_string());
+    }
+    if fixes.needs_c17 {
+        prepend_flags.push("-std=gnu17".to_string());
     }
     let mut append_flags = Vec::new();
     let mut _shim_guard: Option<tempfile::TempDir> = None;
     let mut re_roots_owned: Option<Vec<(String, Cow<'static, str>)>> = None;
 
-    if needs_intrin {
+    if fixes.needs_intrin {
         let td = tempfile::Builder::new()
             .prefix("shardc-intrin-shim-")
             .tempdir()
@@ -1970,7 +2078,7 @@ async fn try_repreprocess_gcc_for_remote_clang(
     }
 
     let re_norm = normalize_preprocessed_lines(&out.stdout, re_roots_slice);
-    let rewritten = if needs_intrin {
+    let rewritten = if fixes.needs_intrin {
         let (coalesced, _found) = coalesce_deferred_x86_intrin_markers(&re_norm);
         coalesced
     } else {
@@ -2088,6 +2196,73 @@ fn scrub_gcc_dealloc_malloc_attrs<'a>(input: &'a [u8]) -> Cow<'a, [u8]> {
     }
 }
 
+fn has_forbidden_apple_deployment_env(env: &HashMap<String, String>) -> bool {
+    [
+        "IPHONEOS_DEPLOYMENT_TARGET",
+        "TVOS_DEPLOYMENT_TARGET",
+        "WATCHOS_DEPLOYMENT_TARGET",
+    ]
+    .iter()
+    .any(|var| env.get(*var).is_some_and(|v| !v.trim().is_empty()))
+}
+
+fn extract_remote_c_compile_flags(
+    args: &[String],
+    inv: &CcInvocation,
+    roots: &[(String, Cow<'static, str>)],
+) -> Vec<String> {
+    let (normalized_flags, _) = normalize_compile_flags_and_placeholders(args, inv, roots);
+    let mut remote_compile_flags = Vec::with_capacity(normalized_flags.len());
+    let mut idx = 0;
+    while idx < normalized_flags.len() {
+        let flag = normalized_flags[idx].as_str();
+        if matches!(flag, "-arch" | "-target" | "--target" | "-x") {
+            idx += 2;
+            continue;
+        }
+        if flag == "-c"
+            || flag.starts_with("--target=")
+            || extract_macos_deployment_flag(flag).is_some()
+            || flag.starts_with("-x")
+            || flag.starts_with("-fdebug-prefix-map=")
+            || flag.starts_with("-ffile-prefix-map=")
+            || matches!(flag, "-nostdinc" | "-nostdinc++" | "-nobuiltininc")
+        {
+            idx += 1;
+            continue;
+        }
+        remote_compile_flags.push(normalized_flags[idx].clone());
+        idx += 1;
+    }
+    remote_compile_flags
+}
+
+fn can_preflight_disable_fortify_for_remote_clang(
+    args: &[String],
+    inv: &CcInvocation,
+    identity: &CompilerIdentity,
+    roots: &[(String, Cow<'static, str>)],
+    env: &HashMap<String, String>,
+) -> bool {
+    if !is_linux_x86_64_gcc_remote_candidate(inv, identity)
+        || has_forbidden_apple_deployment_env(env)
+        || args.iter().any(|a| is_darwin_deployment_cli_flag(a))
+        || args_explicitly_configure_fortify_source(args)
+        || !args_enable_optimization(args)
+        || args_request_system_header_depfile(args)
+    {
+        return false;
+    }
+    let remote_flags = extract_remote_c_compile_flags(args, inv, roots);
+    // Worst-case flags added for GCC->remote-Clang:
+    // C: -std=gnu17/-std=gnu23 (1) + -Werror=implicit-function-declaration (1) + 5 -Wno-* (5) = 7
+    // C++: 5 -Wno-* = 5
+    let gcc_extra_flag_headroom = if inv.language_mode == "c" { 7 } else { 5 };
+    remote_flags.len() + gcc_extra_flag_headroom
+        <= crate::coordinator::validate::MAX_REMOTE_C_COMPILE_FLAGS
+        && crate::coordinator::validate::validate_c_compile_flags(&remote_flags).is_ok()
+}
+
 /// Builds a pre-validated remote `ExecuteCRequest` when the invocation targets an
 /// allowlisted Darwin or Linux target with remote-safe flags, or returns `None`
 /// to stay on the local compiler.
@@ -2102,14 +2277,8 @@ pub fn build_remote_c_request<'a>(
     output_rel_path: &str,
     no_cache: bool,
 ) -> Option<(crate::proto::ExecuteCRequest, Cow<'a, [u8]>)> {
-    for var in [
-        "IPHONEOS_DEPLOYMENT_TARGET",
-        "TVOS_DEPLOYMENT_TARGET",
-        "WATCHOS_DEPLOYMENT_TARGET",
-    ] {
-        if env.get(var).is_some_and(|v| !v.trim().is_empty()) {
-            return None;
-        }
+    if has_forbidden_apple_deployment_env(env) {
+        return None;
     }
 
     let has_darwin_cli_deploy_flag = args.iter().any(|a| is_darwin_deployment_cli_flag(a));
@@ -2165,29 +2334,7 @@ pub fn build_remote_c_request<'a>(
         return None;
     };
 
-    let (normalized_flags, _) = normalize_compile_flags_and_placeholders(args, inv, roots);
-    let mut remote_compile_flags = Vec::with_capacity(normalized_flags.len());
-    let mut idx = 0;
-    while idx < normalized_flags.len() {
-        let flag = normalized_flags[idx].as_str();
-        if matches!(flag, "-arch" | "-target" | "--target" | "-x") {
-            idx += 2;
-            continue;
-        }
-        if flag == "-c"
-            || flag.starts_with("--target=")
-            || extract_macos_deployment_flag(flag).is_some()
-            || flag.starts_with("-x")
-            || flag.starts_with("-fdebug-prefix-map=")
-            || flag.starts_with("-ffile-prefix-map=")
-            || matches!(flag, "-nostdinc" | "-nostdinc++" | "-nobuiltininc")
-        {
-            idx += 1;
-            continue;
-        }
-        remote_compile_flags.push(normalized_flags[idx].clone());
-        idx += 1;
-    }
+    let mut remote_compile_flags = extract_remote_c_compile_flags(args, inv, roots);
 
     let remote_preprocessed: Cow<'a, [u8]> = if is_gcc_compiler_banner(&identity.version_banner)
         && matches!(inv.language_mode.as_str(), "c" | "c++")
@@ -2611,25 +2758,38 @@ async fn execute_cc_with_daemon_client(
     rel_path: &str,
     start_unix_ms: u64,
     start_instant: std::time::Instant,
+    preflight_has_clang_worker: Option<bool>,
+    preflight_disabled_fortify: bool,
 ) -> anyhow::Result<i32> {
     let mut remote_target: Option<String> = None;
-    let mut cached_has_clang_worker: Option<bool> = None;
-    let (needs_intrin, needs_fortify) =
-        gcc_has_fixable_remote_clang_builtins(args, normalized_pp);
-    let repreprocessed_for_remote = if allow_remote_c
+    let mut cached_has_clang_worker = preflight_has_clang_worker;
+    let fixes = gcc_has_fixable_remote_clang_builtins(args, &inv.language_mode, normalized_pp);
+    let repreprocessed_for_remote = if preflight_disabled_fortify && fixes.needs_fortify {
+        None
+    } else if allow_remote_c
         && is_linux_x86_64_gcc_remote_candidate(inv, identity)
-        && (needs_intrin || needs_fortify)
+        && fixes.any()
     {
-        let has_worker = dc
-            .has_clang_worker(
-                &config.client.coordinator_url,
-                "x86_64-unknown-linux-gnu",
-                &inv.language_mode,
-            )
-            .await
-            .unwrap_or(false);
-        cached_has_clang_worker = Some(has_worker);
+        let has_worker = match cached_has_clang_worker {
+            Some(cached) => cached,
+            None => {
+                let avail = dc
+                    .has_clang_worker(
+                        &config.client.coordinator_url,
+                        "x86_64-unknown-linux-gnu",
+                        &inv.language_mode,
+                    )
+                    .await
+                    .unwrap_or(false);
+                cached_has_clang_worker = Some(avail);
+                avail
+            }
+        };
         if has_worker {
+            let pass2_fixes = GccRemoteClangFixes {
+                needs_fortify: fixes.needs_fortify || preflight_disabled_fortify,
+                ..fixes
+            };
             try_repreprocess_gcc_for_remote_clang(
                 real_compiler,
                 args,
@@ -2637,8 +2797,7 @@ async fn execute_cc_with_daemon_client(
                 identity,
                 cwd,
                 roots,
-                needs_intrin,
-                needs_fortify,
+                pass2_fixes,
             )
             .await
         } else {
@@ -2650,11 +2809,20 @@ async fn execute_cc_with_daemon_client(
     let remote_pp_input = repreprocessed_for_remote
         .as_deref()
         .unwrap_or(normalized_pp);
+    let used_c17_repreprocess = repreprocessed_for_remote.is_some() && fixes.needs_c17;
+    let remote_args: Cow<'_, [String]> = if used_c17_repreprocess {
+        let mut owned = Vec::with_capacity(args.len() + 1);
+        owned.push("-std=gnu17".to_string());
+        owned.extend(args.iter().cloned());
+        Cow::Owned(owned)
+    } else {
+        Cow::Borrowed(args)
+    };
 
     let c_fallback_reason: Option<String> = if !allow_remote_c {
         Some("remote_c_disabled".to_string())
     } else if let Some((remote_req, remote_pp)) = build_remote_c_request(
-        args,
+        remote_args.as_ref(),
         inv,
         identity,
         roots,
@@ -3022,28 +3190,6 @@ pub async fn run_cc_wrapper_with_mode(
     }
 
     let roots = build_normalization_roots(cwd, &env);
-    let raw_preprocessed = match run_preprocess(
-        &real_compiler,
-        args,
-        &inv,
-        cwd,
-        identity.supports_macro_prefix_map,
-        &roots,
-    )
-    .await
-    {
-        PreprocessOutcome::Ready(bytes) => bytes,
-        PreprocessOutcome::Bypass(reason) => {
-            tracing::debug!(reason, "bypassing C/C++ cache after preprocessing");
-            return exec_local_passthrough(&real_compiler, args, cwd).await;
-        }
-    };
-
-    let normalized_pp = normalize_preprocessed_lines(&raw_preprocessed, &roots);
-    let cache_key = allow_local_c_cache.then(|| {
-        compute_cc_cache_key(args, &inv, &identity, &roots, &env, &normalized_pp)
-    });
-
     let abs_obj_path = lexical_normalize(&cwd.join(&inv.output_path));
     let staging_dir = abs_obj_path.parent().unwrap_or(cwd);
     let Some(rel_path) = abs_obj_path.file_name().and_then(|n| n.to_str()) else {
@@ -3077,6 +3223,53 @@ pub async fn run_cc_wrapper_with_mode(
         }
     };
 
+    let can_preflight_disable_fortify = allow_remote_c
+        && can_preflight_disable_fortify_for_remote_clang(
+            args, &inv, &identity, &roots, &env,
+        );
+    let preflight_has_clang_worker = if can_preflight_disable_fortify {
+        Some(
+            dc.has_clang_worker(
+                &config.client.coordinator_url,
+                "x86_64-unknown-linux-gnu",
+                &inv.language_mode,
+            )
+            .await
+            .unwrap_or(false),
+        )
+    } else {
+        None
+    };
+    let preflight_disabled_fortify = preflight_has_clang_worker == Some(true);
+    let preflight_prepend_flags: &[&str] = if preflight_disabled_fortify {
+        &["-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0"]
+    } else {
+        &[]
+    };
+
+    let raw_preprocessed = match run_preprocess(
+        &real_compiler,
+        args,
+        &inv,
+        cwd,
+        identity.supports_macro_prefix_map,
+        &roots,
+        preflight_prepend_flags,
+    )
+    .await
+    {
+        PreprocessOutcome::Ready(bytes) => bytes,
+        PreprocessOutcome::Bypass(reason) => {
+            tracing::debug!(reason, "bypassing C/C++ cache after preprocessing");
+            return exec_local_passthrough(&real_compiler, args, cwd).await;
+        }
+    };
+
+    let normalized_pp = normalize_preprocessed_lines(&raw_preprocessed, &roots);
+    let cache_key = (allow_local_c_cache && !preflight_disabled_fortify).then(|| {
+        compute_cc_cache_key(args, &inv, &identity, &roots, &env, &normalized_pp)
+    });
+
     execute_cc_with_daemon_client(
         config,
         &dc,
@@ -3095,6 +3288,8 @@ pub async fn run_cc_wrapper_with_mode(
         rel_path,
         start_unix_ms,
         start_instant,
+        preflight_has_clang_worker,
+        preflight_disabled_fortify,
     )
     .await
 }
@@ -4807,7 +5002,7 @@ mod tests {
             CcClassification::Eligible(inv) => inv,
             other => panic!("expected Eligible, got {other:?}"),
         };
-        match run_preprocess(&real_cc, &clean_args, &clean_inv, cwd, false, &[]).await {
+        match run_preprocess(&real_cc, &clean_args, &clean_inv, cwd, false, &[], &[]).await {
             PreprocessOutcome::Ready(bytes) => {
                 let text = String::from_utf8_lossy(&bytes);
                 assert!(text.contains("return 7;"), "unexpected preprocessed output: {text}");
@@ -4842,7 +5037,7 @@ mod tests {
             CcClassification::Eligible(inv) => inv,
             other => panic!("expected Eligible, got {other:?}"),
         };
-        match run_preprocess(&real_cc, &dt_args, &dt_inv, cwd, false, &[]).await {
+        match run_preprocess(&real_cc, &dt_args, &dt_inv, cwd, false, &[], &[]).await {
             PreprocessOutcome::Bypass(_) => {}
             PreprocessOutcome::Ready(_) => {
                 panic!("expected __DATE__ with -w -Wno-date-time to be detected and bypassed");
@@ -6420,6 +6615,8 @@ mod tests {
             "foo.o",
             1_700_000_000_000,
             std::time::Instant::now(),
+            None,
+            false,
         )
         .await
         .unwrap();
@@ -6452,6 +6649,8 @@ mod tests {
             "foo.o",
             1_700_000_000_000,
             std::time::Instant::now(),
+            None,
+            false,
         )
         .await
         .unwrap();
@@ -6591,16 +6790,34 @@ mod tests {
         assert_eq!(
             gcc_has_fixable_remote_clang_builtins(
                 &no_fortify_args,
+                "c",
                 b"__builtin_ia32_paddb128 __builtin_va_arg_pack()",
             ),
-            (true, true)
+            GccRemoteClangFixes {
+                needs_intrin: true,
+                needs_fortify: true,
+                needs_c17: false,
+            }
         );
         assert_eq!(
             gcc_has_fixable_remote_clang_builtins(
                 &no_fortify_args,
+                "c",
                 b"__builtin_c23_va_start __builtin_ia32_paddb128 __builtin_va_arg_pack()",
             ),
-            (false, false)
+            GccRemoteClangFixes {
+                needs_intrin: true,
+                needs_fortify: true,
+                needs_c17: true,
+            }
+        );
+        assert_eq!(
+            gcc_has_fixable_remote_clang_builtins(
+                &no_fortify_args,
+                "c",
+                b"__builtin_aarch64_ __builtin_ia32_paddb128 __builtin_va_arg_pack()",
+            ),
+            GccRemoteClangFixes::NONE
         );
 
         assert!(args_explicitly_configure_fortify_source(&sargs(&[
@@ -6745,8 +6962,8 @@ mod tests {
             g3_define_only
         ));
         assert_eq!(
-            gcc_has_fixable_remote_clang_builtins(&[], g3_define_only),
-            (false, false)
+            gcc_has_fixable_remote_clang_builtins(&[], "c", g3_define_only),
+            GccRemoteClangFixes::NONE
         );
 
         let multiline_define = b"#define FOO(x) \\\n\
@@ -6762,21 +6979,454 @@ mod tests {
             define_plus_call
         ));
         assert_eq!(
-            gcc_has_fixable_remote_clang_builtins(&[], define_plus_call),
-            (false, true)
+            gcc_has_fixable_remote_clang_builtins(&[], "c", define_plus_call),
+            GccRemoteClangFixes {
+                needs_intrin: false,
+                needs_fortify: true,
+                needs_c17: false,
+            }
         );
 
         let explicit_fortify = sargs(&["-D_FORTIFY_SOURCE=2"]);
         let intrin_plus_va_arg =
             b"int f(void) { __builtin_ia32_foo(); return __builtin_va_arg_pack(); }\n";
         assert_eq!(
-            gcc_has_fixable_remote_clang_builtins(&explicit_fortify, intrin_plus_va_arg),
-            (false, false)
+            gcc_has_fixable_remote_clang_builtins(&explicit_fortify, "c", intrin_plus_va_arg),
+            GccRemoteClangFixes::NONE
         );
 
         let not_a_define = b"#define_not_a_directive __builtin_ia32_foo()\n";
         assert!(has_gcc_only_remote_clang_incompatible_builtins(
             not_a_define
         ));
+    }
+
+    #[test]
+    fn args_enable_optimization_follows_last_flag_wins_and_skips_values() {
+        assert!(args_enable_optimization(&sargs(&["-O2"])));
+        assert!(!args_enable_optimization(&sargs(&["-O3", "-O0"])));
+        assert!(!args_enable_optimization(&sargs(&["-O2", "-O00"])));
+        assert!(args_enable_optimization(&sargs(&["-O0", "-Os"])));
+        assert!(!args_enable_optimization(&sargs(&["-D", "-O2"])));
+        assert!(!args_enable_optimization(&sargs(&["-c", "foo.c"])));
+        assert!(args_enable_optimization(&sargs(&["-O2", "--", "-O0"])));
+    }
+
+    #[test]
+    fn args_request_system_header_depfile_distinguishes_md_and_mmd() {
+        assert!(args_request_system_header_depfile(&sargs(&[
+            "-MD", "-MF", "a.d"
+        ])));
+        assert!(!args_request_system_header_depfile(&sargs(&[
+            "-MMD", "-MF", "a.d"
+        ])));
+        assert!(!args_request_system_header_depfile(&sargs(&["-D", "-MD"])));
+    }
+
+    #[test]
+    fn args_have_explicit_std_flag_detects_std_and_skips_flag_values() {
+        assert!(args_have_explicit_std_flag(&sargs(&["-std=gnu11"])));
+        assert!(args_have_explicit_std_flag(&sargs(&["--std=c23"])));
+        assert!(args_have_explicit_std_flag(&sargs(&["--std", "c17"])));
+        assert!(args_have_explicit_std_flag(&sargs(&["-ansi"])));
+        assert!(!args_have_explicit_std_flag(&sargs(&["-D", "-std=c99"])));
+        assert!(!args_have_explicit_std_flag(&sargs(&["-O3", "-c", "a.c"])));
+    }
+
+    #[test]
+    fn can_preflight_disable_fortify_rejects_remote_ineligible_flags_and_env() {
+        let env = HashMap::new();
+        let identity = CompilerIdentity {
+            version_banner: "gcc (Ubuntu 15.1.0) 15.1.0".to_string(),
+            target_triple: "x86_64-linux-gnu".to_string(),
+            default_defines_digest: "0".repeat(64),
+            supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
+        };
+        let roots = vec![("/ws".to_string(), Cow::Borrowed("/__mr_cwd__"))];
+
+        let eligible_args = sargs(&["-O3", "-fPIC", "-c", "a.c", "-o", "a.o"]);
+        let eligible_inv = match classify_cc_args(&eligible_args, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        assert!(can_preflight_disable_fortify_for_remote_clang(
+            &eligible_args,
+            &eligible_inv,
+            &identity,
+            &roots,
+            &env,
+        ));
+
+        for bad_flag in ["-march=native", "-flto", "-fopenmp"] {
+            let bad_args = sargs(&["-O3", bad_flag, "-c", "a.c", "-o", "a.o"]);
+            let bad_inv = match classify_cc_args(&bad_args, false, &env) {
+                CcClassification::Eligible(inv) => inv,
+                other => panic!("expected Eligible, got {other:?}"),
+            };
+            assert!(
+                !can_preflight_disable_fortify_for_remote_clang(
+                    &bad_args,
+                    &bad_inv,
+                    &identity,
+                    &roots,
+                    &env,
+                ),
+                "{bad_flag} must reject preflight fortify disable"
+            );
+        }
+
+        let mut apple_env = HashMap::new();
+        apple_env.insert("IPHONEOS_DEPLOYMENT_TARGET".to_string(), "17.0".to_string());
+        assert!(!can_preflight_disable_fortify_for_remote_clang(
+            &eligible_args,
+            &eligible_inv,
+            &identity,
+            &roots,
+            &apple_env,
+        ));
+
+        for disallowed_args in [
+            sargs(&["-O3", "-D_FORTIFY_SOURCE=2", "-c", "a.c", "-o", "a.o"]),
+            sargs(&["-O3", "-MD", "-MF", "a.d", "-c", "a.c", "-o", "a.o"]),
+            sargs(&["-O3", "-O0", "-c", "a.c", "-o", "a.o"]),
+        ] {
+            let inv_disallowed = match classify_cc_args(&disallowed_args, false, &env) {
+                CcClassification::Eligible(inv) => inv,
+                other => panic!("expected Eligible, got {other:?}"),
+            };
+            assert!(
+                !can_preflight_disable_fortify_for_remote_clang(
+                    &disallowed_args,
+                    &inv_disallowed,
+                    &identity,
+                    &roots,
+                    &env,
+                ),
+                "{disallowed_args:?} must reject preflight fortify disable"
+            );
+        }
+    }
+
+    #[test]
+    fn gcc_has_fixable_remote_clang_builtins_handles_c23_va_start_gating() {
+        let plain_args = sargs(&["-O2", "-c", "a.c", "-o", "a.o"]);
+        let c23_pp = b"void f(int x, ...) { __builtin_c23_va_start(ap); }\n";
+        assert_eq!(
+            gcc_has_fixable_remote_clang_builtins(&plain_args, "c", c23_pp),
+            GccRemoteClangFixes {
+                needs_intrin: false,
+                needs_fortify: false,
+                needs_c17: true,
+            }
+        );
+
+        let explicit_std_args = sargs(&["-O2", "-std=gnu23", "-c", "a.c", "-o", "a.o"]);
+        assert_eq!(
+            gcc_has_fixable_remote_clang_builtins(&explicit_std_args, "c", c23_pp),
+            GccRemoteClangFixes::NONE
+        );
+
+        assert_eq!(
+            gcc_has_fixable_remote_clang_builtins(&plain_args, "c++", c23_pp),
+            GccRemoteClangFixes::NONE
+        );
+
+        let both_pp =
+            b"void f(int x, ...) { __builtin_c23_va_start(ap); __builtin_va_arg_pack(); }\n";
+        assert_eq!(
+            gcc_has_fixable_remote_clang_builtins(&plain_args, "c", both_pp),
+            GccRemoteClangFixes {
+                needs_intrin: false,
+                needs_fortify: true,
+                needs_c17: true,
+            }
+        );
+
+        let g3_c23_define = b"#define va_start(ap, ...) __builtin_c23_va_start(ap)\nint ok(void) { return 0; }\n";
+        assert_eq!(
+            gcc_has_fixable_remote_clang_builtins(&plain_args, "c", g3_c23_define),
+            GccRemoteClangFixes::NONE
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_cc_with_daemon_client_reuses_preflight_clang_worker_and_preserves_fortify_on_pass2()
+     {
+        use crate::client::daemon::{DaemonRequest, DaemonResponse};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let staging_dir = dir.path().join("staging");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+
+        let remote_obj_bytes = b"remote-clang-elf-object".to_vec();
+        let remote_staged = staging_dir.join("remote_staged.o");
+        std::fs::write(&remote_staged, &remote_obj_bytes).unwrap();
+        let remote_digest = blake3::hash(&remote_obj_bytes).to_hex().to_string();
+        let remote_size_srv = remote_obj_bytes.len() as u64;
+
+        let sock_path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let recorded_compile_flags =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+
+        let recorded_srv = std::sync::Arc::clone(&recorded);
+        let flags_srv = std::sync::Arc::clone(&recorded_compile_flags);
+        let remote_staged_srv = remote_staged.clone();
+        let remote_digest_srv = remote_digest.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded_conn = std::sync::Arc::clone(&recorded_srv);
+                let flags_conn = std::sync::Arc::clone(&flags_srv);
+                let remote_staged_conn = remote_staged_srv.clone();
+                let remote_digest_conn = remote_digest_srv.clone();
+                let remote_size = remote_size_srv;
+                tokio::spawn(async move {
+                    let mut len_buf = [0u8; 4];
+                    if stream.read_exact(&mut len_buf).await.is_err() {
+                        return;
+                    }
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    let mut payload = vec![0u8; len];
+                    if stream.read_exact(&mut payload).await.is_err() {
+                        return;
+                    }
+                    let req: DaemonRequest = serde_json::from_slice(&payload).unwrap();
+                    let resp = match req {
+                        DaemonRequest::HasClangWorker { .. } => {
+                            recorded_conn.lock().unwrap().push("HasClangWorker");
+                            DaemonResponse::ClangWorkerAvailable { available: true }
+                        }
+                        DaemonRequest::ExecuteCRemote { request, .. } => {
+                            recorded_conn.lock().unwrap().push("ExecuteCRemote");
+                            flags_conn
+                                .lock()
+                                .unwrap()
+                                .push(request.compile_flags);
+                            std::fs::write(&remote_staged_conn, b"remote-clang-elf-object").unwrap();
+                            DaemonResponse::ExecuteCRemoteResult {
+                                cache_hit: false,
+                                exit_code: 0,
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                staged_path: Some(remote_staged_conn),
+                                digest: Some(remote_digest_conn),
+                                size_bytes: remote_size,
+                                fallback_reason: None,
+                                user_notice: None,
+                            }
+                        }
+                        other => panic!("unexpected DaemonRequest: {other:?}"),
+                    };
+                    let encoded = serde_json::to_vec(&resp).unwrap();
+                    let _ = stream
+                        .write_all(&(encoded.len() as u32).to_be_bytes())
+                        .await;
+                    let _ = stream.write_all(&encoded).await;
+                });
+            }
+        });
+
+        let dc = DaemonClient::for_socket(&sock_path);
+        let mut cfg = Config::default();
+        cfg.client.coordinator_url = "https://coord.example:9876".to_string();
+        cfg.client.upload_build_telemetry = false;
+        cfg.client.disable = false;
+
+        let args = sargs(&["-O2", "-c", "foo.c", "-o", "foo.o"]);
+        let env = HashMap::new();
+        let inv = match classify_cc_args(&args, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        let identity = CompilerIdentity {
+            version_banner: "gcc (Ubuntu 15.1.0) 15.1.0".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            default_defines_digest: "0".repeat(64),
+            supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
+        };
+        let roots = vec![(
+            dir.path().to_string_lossy().to_string(),
+            Cow::Borrowed("/__mr_cwd__"),
+        )];
+        let non_existent_compiler = dir.path().join("nonexistent-gcc");
+
+        // Subcase 1: preflight_has_clang_worker = Some(true) sends ExecuteCRemote with zero HasClangWorker RPCs.
+        let clean_pp = b"# 1 \"/__mr_cwd__/foo.c\"\nint foo(void) { return 1; }\n";
+        let abs_obj_1 = dir.path().join("out1/foo.o");
+        let code1 = execute_cc_with_daemon_client(
+            &cfg,
+            &dc,
+            &non_existent_compiler,
+            &args,
+            dir.path(),
+            &env,
+            &inv,
+            &identity,
+            &roots,
+            clean_pp,
+            None,
+            true,
+            &abs_obj_1,
+            &staging_dir,
+            "foo.o",
+            1_700_000_000_000,
+            std::time::Instant::now(),
+            Some(true),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code1, 0);
+        assert_eq!(std::fs::read(&abs_obj_1).unwrap(), remote_obj_bytes);
+        assert_eq!(*recorded.lock().unwrap(), vec!["ExecuteCRemote"]);
+
+        #[cfg(unix)]
+        {
+            let log_path = dir.path().join("fake_gcc_calls.log");
+            let fake_gcc = dir.path().join("fake-gcc");
+            let fake_script = format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> \"{}\"\n\
+                 is_pp=0\n\
+                 out=\"\"\n\
+                 prev=\"\"\n\
+                 for a in \"$@\"; do\n\
+                   if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n\
+                   if [ \"$a\" = \"-E\" ]; then is_pp=1; fi\n\
+                   prev=\"$a\"\n\
+                 done\n\
+                 if [ \"$is_pp\" = \"1\" ]; then\n\
+                   printf '# 1 \"foo.c\"\\nint foo(void) {{ return 1; }}\\n'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ -n \"$out\" ]; then\n\
+                   mkdir -p \"$(dirname \"$out\")\"\n\
+                   printf 'local-gcc-obj' > \"$out\"\n\
+                 fi\n\
+                 exit 0\n",
+                log_path.display()
+            );
+            make_executable(&fake_gcc, &fake_script);
+
+            // Subcase 2: preflight_disabled_fortify = true + __builtin_c23_va_start -> Pass 2
+            // prepends -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 AND -std=gnu17, and remote request
+            // compile_flags contains -std=gnu17 (and NOT -std=gnu23).
+            recorded.lock().unwrap().clear();
+            recorded_compile_flags.lock().unwrap().clear();
+            let c23_pp = b"# 1 \"/__mr_cwd__/foo.c\"\nvoid f(int x, ...) { __builtin_c23_va_start(ap); }\n";
+            let abs_obj_2 = dir.path().join("out2/foo.o");
+            let code2 = execute_cc_with_daemon_client(
+                &cfg,
+                &dc,
+                &fake_gcc,
+                &args,
+                dir.path(),
+                &env,
+                &inv,
+                &identity,
+                &roots,
+                c23_pp,
+                None,
+                true,
+                &abs_obj_2,
+                &staging_dir,
+                "foo.o",
+                1_700_000_000_000,
+                std::time::Instant::now(),
+                Some(true),
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(code2, 0);
+            assert_eq!(std::fs::read(&abs_obj_2).unwrap(), remote_obj_bytes);
+            assert_eq!(*recorded.lock().unwrap(), vec!["ExecuteCRemote"]);
+            let sent_flags = recorded_compile_flags.lock().unwrap();
+            assert_eq!(sent_flags.len(), 1);
+            assert!(
+                sent_flags[0].iter().any(|f| f == "-std=gnu17"),
+                "expected -std=gnu17 in remote compile_flags, got {:?}",
+                sent_flags[0]
+            );
+            assert!(
+                !sent_flags[0].iter().any(|f| f == "-std=gnu23"),
+                "unexpected -std=gnu23 in remote compile_flags: {:?}",
+                sent_flags[0]
+            );
+            drop(sent_flags);
+
+            let log_pass2 = std::fs::read_to_string(&log_path).unwrap();
+            let lines: Vec<&str> = log_pass2.lines().collect();
+            assert_eq!(lines.len(), 1, "expected 1 Pass 2 -E invocation: {log_pass2}");
+            assert!(lines[0].contains("-E"));
+            assert!(lines[0].contains("-U_FORTIFY_SOURCE"));
+            assert!(lines[0].contains("-D_FORTIFY_SOURCE=0"));
+            assert!(lines[0].contains("-std=gnu17"));
+
+            // Subcase 3: preflight_disabled_fortify = true and Pass 1 output STILL contains
+            // __builtin_va_arg_pack -> skips Pass 2 (no -E invocation) and falls back locally.
+            let _ = std::fs::remove_file(&log_path);
+            recorded.lock().unwrap().clear();
+            let va_arg_pp = b"# 1 \"/__mr_cwd__/foo.c\"\nint f(void) { return __builtin_va_arg_pack(); }\n";
+            let abs_obj_3 = dir.path().join("out3/foo.o");
+            std::fs::create_dir_all(abs_obj_3.parent().unwrap()).unwrap();
+            let local_args = sargs(&["-O2", "-c", "foo.c", "-o", abs_obj_3.to_str().unwrap()]);
+            let local_inv = match classify_cc_args(&local_args, false, &env) {
+                CcClassification::Eligible(inv) => inv,
+                other => panic!("expected Eligible, got {other:?}"),
+            };
+            let code3 = execute_cc_with_daemon_client(
+                &cfg,
+                &dc,
+                &fake_gcc,
+                &local_args,
+                dir.path(),
+                &env,
+                &local_inv,
+                &identity,
+                &roots,
+                va_arg_pp,
+                None,
+                true,
+                &abs_obj_3,
+                &staging_dir,
+                "foo.o",
+                1_700_000_000_000,
+                std::time::Instant::now(),
+                Some(true),
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(code3, 0);
+            assert_eq!(std::fs::read(&abs_obj_3).unwrap(), b"local-gcc-obj");
+            assert!(
+                recorded.lock().unwrap().is_empty(),
+                "expected no remote or cache RPCs on local fallback, got {:?}",
+                *recorded.lock().unwrap()
+            );
+            let log_local = std::fs::read_to_string(&log_path).unwrap();
+            let local_lines: Vec<&str> = log_local.lines().collect();
+            assert_eq!(
+                local_lines.len(),
+                1,
+                "expected only 1 local compile invocation (no Pass 2 -E): {log_local}"
+            );
+            assert!(
+                !local_lines[0].split_whitespace().any(|t| t == "-E"),
+                "Pass 2 -E must be skipped when preflight fortify still left __builtin_va_arg_pack: {log_local}"
+            );
+        }
+
+        srv.abort();
     }
 }
