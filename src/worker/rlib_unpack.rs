@@ -46,20 +46,20 @@ pub const MEGA_BITCODE_SPLIT_WAYS: usize = crate::dtlto_validate::RLIB_SPLIT_WAY
 /// A 1.5 GiB `codegen-units=1` member (e.g. `libdatabend_common_functions`) takes ~183s idle
 /// and ~260–350s under concurrent build contention, so 600s avoids spurious unsplit fallback.
 const GIANT_BITCODE_SPLIT_TIMEOUT_SECS: u64 = 600;
-const MAX_CONCURRENT_GIANT_SPLITS: usize = 32;
-const MAX_PARALLEL_STAGE_RLIB_WORKERS: usize = 32;
+const MAX_CONCURRENT_GIANT_SPLITS: usize = 48;
+const MAX_PARALLEL_STAGE_RLIB_WORKERS: usize = 48;
 const MAX_CONCURRENT_MEMBER_EXTRACTS: usize = 16;
 const SINGLEFLIGHT_WAIT_POLL_MS: u64 = 50;
 pub const PROACTIVE_RLIB_PREWARM_MIN_BYTES: u64 =
     crate::dtlto_validate::RLIB_SPLIT_MIN_MEMBER_BYTES;
 const PROACTIVE_PREWARM_MAX_WORKERS: usize = 16;
-const PROACTIVE_PREWARM_MAX_QUEUE: usize = 64;
+const PROACTIVE_PREWARM_MAX_QUEUE: usize = 256;
 pub const INTERNAL_UNIQUIFY_BC_SUBCOMMAND: &str = "__internal-uniquify-bc";
 
 /// Selects the `llvm-split` partition count for an eligible giant bitcode member:
 /// `32` slices for monoliths `>= 384 MiB` (e.g. `databend_common_functions` 587 MiB cgu.00),
-/// `16` slices for `160..384 MiB`, `8` slices for `80..160 MiB`, `4` slices for `36..80 MiB`,
-/// and `2` slices for `20..36 MiB`.
+/// `16` slices for `160..384 MiB`, `8` slices for `48..160 MiB`, `4` slices for `20..48 MiB`,
+/// and `2` slices for `10..20 MiB`.
 pub(crate) fn giant_bitcode_split_ways(member_bytes: u64) -> usize {
     crate::dtlto_validate::rlib_split_expected_ways(member_bytes)
 }
@@ -1234,7 +1234,7 @@ pub enum CachedRlibMember {
 }
 
 pub const CACHED_RLIB_MANIFEST_VERSION_UNSPLIT: u32 = 4;
-pub const CACHED_RLIB_MANIFEST_VERSION_SPLIT: u32 = 6;
+pub const CACHED_RLIB_MANIFEST_VERSION_SPLIT: u32 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CachedRlibSplitSlice {
@@ -1252,9 +1252,9 @@ pub struct CachedRlibSplitMember {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CachedRlibManifest {
-    /// `4` for unsplit entries (`split_llvm_major == 0`), `6` for split entries
+    /// `4` for unsplit entries (`split_llvm_major == 0`), `7` for split entries
     /// (uniquified + `has_embedded_llvmbc` + adaptive 2/4/8/16/32-way split schema with `.dwo`
-    /// members skipped, invalidating pre-existing v1–v5 manifests).
+    /// members skipped, invalidating pre-existing v1–v6 manifests).
     pub version: u32,
     pub pure_native: bool,
     #[serde(default)]
@@ -2725,7 +2725,7 @@ impl RlibUnpackCache {
         let opt_limit = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(4, 32);
+            .clamp(4, 48);
         Ok(Arc::new(Self {
             inner: Mutex::new(index),
             in_flight: Mutex::new(HashMap::new()),
@@ -4475,6 +4475,19 @@ impl ProactiveRlibPrewarmer {
             let cancel = Arc::clone(&self.cancel);
             let name = format!("shardc-rlib-prewarm-{worker_idx}");
             match std::thread::Builder::new().name(name).spawn(move || {
+                #[cfg(target_os = "linux")]
+                {
+                    // On Linux NPTL, setpriority(PRIO_PROCESS, 0, 10) lowers only this background
+                    // prewarm thread's nice value (and any shardc-bc-split / llvm-split / opt
+                    // children it spawns), yielding to foreground 48-slot rustc jobs (~9:1 CFS
+                    // weight ratio) while avoiding extreme starvation if a foreground StageInputs
+                    // link leader coalesces onto an in-flight prewarm singleflight leader.
+                    // SAFETY: setpriority with PRIO_PROCESS and pid 0 is a safe Linux syscall
+                    // with no pointer arguments; failure is non-fatal (best-effort deprioritization).
+                    unsafe {
+                        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                    }
+                }
                 loop {
                     let job = {
                         let mut q = state.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -8909,6 +8922,11 @@ cat "$in" > "$out"
         stale_v5_split.version = 5;
         let dir_v5 = copy_entry("stale_v5", &stale_v5_split);
         assert!(RlibUnpackCache::load_and_validate_manifest(&dir_v5, true).is_none());
+
+        let mut stale_v6_split = manifest.clone();
+        stale_v6_split.version = 6;
+        let dir_v6 = copy_entry("stale_v6", &stale_v6_split);
+        assert!(RlibUnpackCache::load_and_validate_manifest(&dir_v6, true).is_none());
     }
 
     #[test]
@@ -10468,5 +10486,130 @@ cat "$in" > "$out"
             }
         });
         assert_eq!(fs::read_dir(&cache_concurrent.tmp_dir).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proactive_prewarm_worker_runs_at_nice_10_without_lowering_caller_thread() {
+        use std::sync::atomic::AtomicI32;
+
+        #[derive(Debug)]
+        struct NiceRecordingPublisher {
+            worker_nice: Arc<AtomicI32>,
+            done: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        }
+
+        impl RlibSplitPublisher for NiceRecordingPublisher {
+            fn publish_split(
+                &self,
+                _key: RlibUnpackCacheKey,
+                _entry_dir: PathBuf,
+                _manifest: CachedRlibManifest,
+                _pin: RlibUnpackPinGuard,
+            ) {
+                let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+                self.worker_nice.store(nice, Ordering::Release);
+                let (lock, cvar) = &*self.done;
+                let mut finished = lock.lock().unwrap();
+                *finished = true;
+                cvar.notify_all();
+            }
+        }
+
+        let caller_nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cas_dir = tmp.path().join("cas");
+        let cas = CasStore::open(
+            cas_dir.clone(),
+            crate::cas::CasKeyMode::DigestOnly,
+            256 * 1024 * 1024,
+        )
+        .unwrap();
+        let cache = RlibUnpackCache::open(&cas_dir, 256 * 1024 * 1024).unwrap();
+
+        let tools_dir = tmp.path().join("tools");
+        fs::create_dir_all(&tools_dir).unwrap();
+        let fake_split = tools_dir.join("llvm-split-23");
+        write_exec_script_for_test(
+            &fake_split,
+            r#"#!/bin/sh
+j=0; prefix=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in -j=*) j="${1#-j=}" ;; -o) shift; prefix="$1" ;; esac
+  shift
+done
+i=0
+while [ "$i" -lt "$j" ]; do
+  printf 'BC\300\336nice-part-%s' "$i" > "${prefix}${i}"
+  i=$((i + 1))
+done
+"#,
+        );
+        let fake_opt = tools_dir.join("opt-23");
+        write_exec_script_for_test(
+            &fake_opt,
+            r#"#!/bin/sh
+out=""; in=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in --thinlto-bc|-passes=*) ;; -o) shift; out="$1" ;; *) in="$1" ;; esac
+  shift
+done
+cat "$in" > "$out"
+"#,
+        );
+        let tools = crate::worker::clang::LlvmSplitTools {
+            llvm_major: 23,
+            llvm_split_bin: fake_split,
+            opt_bin: fake_opt,
+            libllvm_path: None,
+            fused_split_bin: None,
+        };
+
+        let giant_src = tmp.path().join("libgiant_nice.rlib");
+        let giant_digest = write_sparse_128mib_rlib(&giant_src, None, None);
+        let (giant_cas_pin, giant_cas_path, _) = cas
+            .put_verified_file_and_pin(&giant_digest, false, &giant_src, Duration::ZERO)
+            .unwrap();
+        let key = RlibUnpackCacheKey {
+            rlib_digest: giant_digest,
+            extract_embedded_llvmbc: false,
+            split_llvm_major: 23,
+            split_uniquified: false,
+        };
+
+        let worker_nice = Arc::new(AtomicI32::new(i32::MIN));
+        let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let publisher = Arc::new(NiceRecordingPublisher {
+            worker_nice: Arc::clone(&worker_nice),
+            done: Arc::clone(&done),
+        });
+
+        let prewarmer = ProactiveRlibPrewarmer::new_with_workers(Arc::clone(&cache), 1);
+        assert!(prewarmer.try_enqueue(ProactiveRlibUnpackJob {
+            rlib_path: giant_cas_path,
+            key,
+            max_rlib_extract_bytes: DEFAULT_MAX_DTLTO_STAGED_BYTES,
+            split_tools: Some(tools),
+            split_publisher: Some(publisher as Arc<dyn RlibSplitPublisher>),
+            _cas_pin: giant_cas_pin,
+        }));
+
+        let (lock, cvar) = &*done;
+        let finished = cvar
+            .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(10), |done| !*done)
+            .unwrap();
+        assert!(*finished.0, "prewarm publisher must complete within 10s");
+
+        let recorded_worker_nice = worker_nice.load(Ordering::Acquire);
+        if caller_nice <= 10 {
+            assert_eq!(recorded_worker_nice, 10);
+        } else {
+            assert!(recorded_worker_nice >= 10);
+        }
+        let caller_nice_after = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        assert_eq!(caller_nice_after, caller_nice);
+
+        prewarmer.shutdown();
     }
 }
