@@ -285,7 +285,9 @@ fn try_expand_gnu_ld_lib_script(
     sandbox_path: &str,
     host_path: &Path,
     static_mode: bool,
+    parent_as_needed: bool,
     search_dirs: &[String],
+    sysroot: Option<&str>,
     target_triple: &str,
     sandbox_cwd: &str,
     roots: &HostStagePathRoots,
@@ -373,7 +375,7 @@ fn try_expand_gnu_ld_lib_script(
                 }
                 tokens.push(ch.to_string());
             }
-            c if c.is_whitespace() || c == ',' => {
+            c if c.is_whitespace() || c == ',' || c == ';' => {
                 if !cur.is_empty() {
                     tokens.push(std::mem::take(&mut cur));
                 }
@@ -386,7 +388,7 @@ fn try_expand_gnu_ld_lib_script(
     }
     if !matches!(
         tokens.first().map(String::as_str),
-        Some("GROUP" | "INPUT" | "OUTPUT_FORMAT")
+        Some("GROUP" | "INPUT" | "OUTPUT_FORMAT" | "OUTPUT_ARCH")
     ) {
         return Ok(None);
     }
@@ -401,10 +403,10 @@ fn try_expand_gnu_ld_lib_script(
 
     while t < tokens.len() {
         match tokens[t].as_str() {
-            "OUTPUT_FORMAT" => {
+            "OUTPUT_FORMAT" | "OUTPUT_ARCH" => {
                 t += 1;
                 if t >= tokens.len() || tokens[t] != "(" {
-                    return Err(format!("malformed OUTPUT_FORMAT in {sandbox_path}"));
+                    return Err(format!("malformed OUTPUT_FORMAT/OUTPUT_ARCH in {sandbox_path}"));
                 }
                 let mut parens = 0usize;
                 while t < tokens.len() {
@@ -427,14 +429,22 @@ fn try_expand_gnu_ld_lib_script(
                     return Err(format!("malformed GROUP/INPUT in {sandbox_path}"));
                 }
                 t += 1;
-                let mut as_needed_depth = 0usize;
+                let mut as_needed_stack: Vec<bool> = Vec::new();
+                let mut cur_as_needed = parent_as_needed;
                 while t < tokens.len() {
                     let tok = tokens[t].as_str();
                     if tok == ")" {
                         t += 1;
-                        if as_needed_depth > 0 {
-                            as_needed_depth -= 1;
-                            out.push(ThinLinkInputEntry::marker(ThinLinkInputKind::NoAsNeeded));
+                        if let Some(prev) = as_needed_stack.pop() {
+                            if prev != cur_as_needed {
+                                cur_as_needed = prev;
+                                let kind = if cur_as_needed {
+                                    ThinLinkInputKind::AsNeeded
+                                } else {
+                                    ThinLinkInputKind::NoAsNeeded
+                                };
+                                out.push(ThinLinkInputEntry::marker(kind));
+                            }
                         } else {
                             break;
                         }
@@ -446,8 +456,11 @@ fn try_expand_gnu_ld_lib_script(
                             return Err(format!("malformed AS_NEEDED in {sandbox_path}"));
                         }
                         t += 1;
-                        as_needed_depth += 1;
-                        out.push(ThinLinkInputEntry::marker(ThinLinkInputKind::AsNeeded));
+                        as_needed_stack.push(cur_as_needed);
+                        if !cur_as_needed {
+                            cur_as_needed = true;
+                            out.push(ThinLinkInputEntry::marker(ThinLinkInputKind::AsNeeded));
+                        }
                         continue;
                     }
                     t += 1;
@@ -455,29 +468,72 @@ fn try_expand_gnu_ld_lib_script(
                         let resolved = resolve_library_flag_entries(
                             lib_name,
                             static_mode,
+                            cur_as_needed,
                             search_dirs,
+                            sysroot,
                             target_triple,
                             sandbox_cwd,
                             roots,
                             depth + 1,
                         )?;
                         out.extend(resolved);
-                    } else if tok.starts_with('/') {
-                        let norm = normalize_sandbox_path(tok, "/")?;
-                        let sub = if is_host_system_lib_dir(&norm) {
-                            try_expand_gnu_ld_lib_script(
-                                &norm,
-                                Path::new(&norm),
-                                static_mode,
-                                search_dirs,
-                                target_triple,
-                                sandbox_cwd,
-                                roots,
-                                depth + 1,
-                            )?
-                        } else {
-                            None
+                    } else if let Some(sysroot_rel) = tok
+                        .strip_prefix('=')
+                        .or_else(|| tok.strip_prefix("$SYSROOT"))
+                    {
+                        let joined = match sysroot {
+                            Some(sr) if !sr.is_empty() && sr != "/" => {
+                                format!("{}/{}", sr.trim_end_matches('/'), sysroot_rel.trim_start_matches('/'))
+                            }
+                            _ => {
+                                if sysroot_rel.starts_with('/') {
+                                    sysroot_rel.to_string()
+                                } else {
+                                    format!("/{sysroot_rel}")
+                                }
+                            }
                         };
+                        let norm = normalize_sandbox_path(&joined, "/")?;
+                        let sub = expand_script_if_present(
+                            &norm,
+                            static_mode,
+                            cur_as_needed,
+                            search_dirs,
+                            sysroot,
+                            target_triple,
+                            sandbox_cwd,
+                            roots,
+                            depth + 1,
+                        )?;
+                        if let Some(expanded) = sub {
+                            out.extend(expanded);
+                        } else {
+                            out.push(ThinLinkInputEntry::file(norm, String::new()));
+                        }
+                    } else if tok.starts_with('/') {
+                        let joined = match sysroot {
+                            Some(sr)
+                                if !sr.is_empty()
+                                    && sr != "/"
+                                    && (sandbox_path == sr
+                                        || sandbox_path.starts_with(&format!("{sr}/"))) =>
+                            {
+                                format!("{}/{}", sr.trim_end_matches('/'), tok.trim_start_matches('/'))
+                            }
+                            _ => tok.to_string(),
+                        };
+                        let norm = normalize_sandbox_path(&joined, "/")?;
+                        let sub = expand_script_if_present(
+                            &norm,
+                            static_mode,
+                            cur_as_needed,
+                            search_dirs,
+                            sysroot,
+                            target_triple,
+                            sandbox_cwd,
+                            roots,
+                            depth + 1,
+                        )?;
                         if let Some(expanded) = sub {
                             out.extend(expanded);
                         } else {
@@ -493,7 +549,9 @@ fn try_expand_gnu_ld_lib_script(
                         let resolved = resolve_library_flag_entries(
                             &lit,
                             static_mode,
+                            cur_as_needed,
                             &dirs_with_script,
+                            sysroot,
                             target_triple,
                             sandbox_cwd,
                             roots,
@@ -522,10 +580,72 @@ fn try_expand_gnu_ld_lib_script(
     }
 }
 
+fn expand_script_if_present(
+    sandbox_path: &str,
+    static_mode: bool,
+    parent_as_needed: bool,
+    search_dirs: &[String],
+    sysroot: Option<&str>,
+    target_triple: &str,
+    sandbox_cwd: &str,
+    roots: &HostStagePathRoots,
+    depth: usize,
+) -> Result<Option<Vec<ThinLinkInputEntry>>, String> {
+    if is_host_system_lib_dir(sandbox_path) {
+        let host_p = Path::new(sandbox_path);
+        if host_p.is_file() {
+            return try_expand_gnu_ld_lib_script(
+                sandbox_path,
+                host_p,
+                static_mode,
+                parent_as_needed,
+                search_dirs,
+                sysroot,
+                target_triple,
+                sandbox_cwd,
+                roots,
+                depth,
+            );
+        }
+        return Ok(None);
+    }
+    if let Ok(resolved) = resolve_sandbox_arg_to_host_file(sandbox_path, sandbox_cwd, roots) {
+        let host_opt = match resolved {
+            ResolvedSandboxFile::ReadOnly { host_path, .. } => {
+                host_path.is_file().then_some(host_path)
+            }
+            ResolvedSandboxFile::Writable { root_dir, rel_path } => {
+                if safe_fs::open_confined_regular_file(&root_dir, &rel_path).is_ok() {
+                    Some(root_dir.join(rel_path))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(host_p) = host_opt {
+            return try_expand_gnu_ld_lib_script(
+                sandbox_path,
+                &host_p,
+                static_mode,
+                parent_as_needed,
+                search_dirs,
+                sysroot,
+                target_triple,
+                sandbox_cwd,
+                roots,
+                depth,
+            );
+        }
+    }
+    Ok(None)
+}
+
 fn resolve_library_flag_entries(
     lib_spec: &str,
     static_mode: bool,
+    parent_as_needed: bool,
     search_dirs: &[String],
+    sysroot: Option<&str>,
     target_triple: &str,
     sandbox_cwd: &str,
     roots: &HostStagePathRoots,
@@ -568,7 +688,9 @@ fn resolve_library_flag_entries(
                         &cand,
                         host_p,
                         static_mode,
+                        parent_as_needed,
                         search_dirs,
+                        sysroot,
                         target_triple,
                         sandbox_cwd,
                         roots,
@@ -596,7 +718,9 @@ fn resolve_library_flag_entries(
                         &cand,
                         &host_p,
                         static_mode,
+                        parent_as_needed,
                         search_dirs,
+                        sysroot,
                         target_triple,
                         sandbox_cwd,
                         roots,
@@ -610,7 +734,9 @@ fn resolve_library_flag_entries(
         }
     }
 
-    Err(format!("could not resolve -l{lib_spec} in thin-link search paths"))
+    Err(format!(
+        "could not resolve -l{lib_spec} in thin-link search paths (static_mode={static_mode}, search_dirs={search_dirs:?})"
+    ))
 }
 
 fn handle_plugin_opt(
@@ -631,14 +757,15 @@ fn handle_plugin_opt(
                 }
                 *mcpu = Some(cpu.to_string());
                 Ok(())
-            } else if let Some(attr) = val.strip_prefix("mattr=") {
+            } else if let Some(attr) = val.strip_prefix("-mattr=") {
                 if attr.is_empty() {
-                    return Err("empty plugin-opt mattr value".to_string());
+                    return Err("empty plugin-opt -mattr value".to_string());
                 }
                 *mattr = Some(attr.to_string());
                 Ok(())
             } else if val.starts_with("thinlto")
                 || val.starts_with("jobs=")
+                || val.starts_with("lto-partitions=")
                 || val.starts_with("cache-dir=")
                 || val.starts_with("cache-policy=")
                 || val.starts_with("dwo_dir=")
@@ -693,6 +820,7 @@ pub fn build_thin_link_manifest(
     let mut version_script_path = String::new();
     let mut undefined_symbols: Vec<String> = Vec::new();
     let mut search_dirs: Vec<String> = Vec::new();
+    let mut sysroot: Option<String> = None;
     let mut static_mode = false;
     let mut as_needed = false;
     let mut whole_archive = false;
@@ -704,6 +832,54 @@ pub fn build_thin_link_manifest(
     let mut inputs: Vec<ThinLinkInputEntry> = Vec::new();
 
     let dtlto_dir_prefix = format!("{DTLTO_CANONICAL_DIR}/");
+
+    // Pre-collect --sysroot first, then all -L / --library-path flags (expanding -L=<dir>
+    // against sysroot), matching GNU ld and lld/ELF global search-path semantics.
+    {
+        let mut p = 0usize;
+        while p < lld_args.len() {
+            let a = lld_args[p].as_str();
+            if let Some(raw_sr) = consume_flag_value(
+                lld_args,
+                &mut p,
+                a,
+                &["--sysroot="],
+                &["--sysroot"],
+            )? {
+                sysroot = Some(normalize_sandbox_path(raw_sr, sandbox_cwd)?);
+                continue;
+            }
+            p += 1;
+        }
+        let mut p = 0usize;
+        while p < lld_args.len() {
+            let a = lld_args[p].as_str();
+            if let Some(raw_dir) = consume_flag_value(
+                lld_args,
+                &mut p,
+                a,
+                &["--library-path=", "-library-path=", "-L"],
+                &["-L", "--library-path", "-library-path"],
+            )? {
+                let expanded_dir = if let Some(sr_rel) = raw_dir.strip_prefix('=') {
+                    match sysroot.as_deref() {
+                        Some(sr) if !sr.is_empty() && sr != "/" => {
+                            format!("{}/{}", sr.trim_end_matches('/'), sr_rel.trim_start_matches('/'))
+                        }
+                        _ => sr_rel.to_string(),
+                    }
+                } else {
+                    raw_dir.to_string()
+                };
+                let norm_dir = normalize_sandbox_path(&expanded_dir, sandbox_cwd)?;
+                if !search_dirs.contains(&norm_dir) {
+                    search_dirs.push(norm_dir);
+                }
+                continue;
+            }
+            p += 1;
+        }
+    }
 
     let mut idx = 0usize;
     while idx < lld_args.len() {
@@ -828,6 +1004,11 @@ pub fn build_thin_link_manifest(
                 idx += 1;
                 continue;
             }
+            "--no-export-dynamic" | "-no-export-dynamic" => {
+                export_dynamic = false;
+                idx += 1;
+                continue;
+            }
             "--gc-sections" | "-gc-sections" => {
                 gc_sections = true;
                 idx += 1;
@@ -845,8 +1026,8 @@ pub fn build_thin_link_manifest(
             lld_args,
             &mut idx,
             arg,
-            &["--entry=", "-entry="],
-            &["-e", "--entry"],
+            &["--entry=", "-entry=", "-e"],
+            &["-e", "--entry", "-entry"],
         )? {
             entry_symbol = sym.to_string();
             continue;
@@ -855,8 +1036,8 @@ pub fn build_thin_link_manifest(
             lld_args,
             &mut idx,
             arg,
-            &["--undefined=", "-undefined="],
-            &["-u", "--undefined"],
+            &["--undefined=", "-undefined=", "-u"],
+            &["-u", "--undefined", "-undefined"],
         )? {
             undefined_symbols.push(sym.to_string());
             continue;
@@ -905,26 +1086,31 @@ pub fn build_thin_link_manifest(
             | "--whole-program-visibility" => {
                 return Err(format!("unsupported LTO flag {arg:?}"));
             }
-            "-mllvm" | "--mllvm" => {
-                let next = take_next_value(lld_args, &mut idx, arg)?;
-                if next == "-no-pgo-warn-mismatch" {
-                    // Accepted; synthesized into common_args unconditionally.
-                } else if let Some(cpu) = next.strip_prefix("-mcpu=") {
-                    if cpu.is_empty() {
-                        return Err("empty -mllvm -mcpu= value".to_string());
-                    }
-                    mcpu = Some(cpu.to_string());
-                } else if let Some(attr) = next.strip_prefix("-mattr=") {
-                    if attr.is_empty() {
-                        return Err("empty -mllvm -mattr= value".to_string());
-                    }
-                    mattr = Some(attr.to_string());
-                } else {
-                    return Err(format!("unsupported -mllvm argument {next:?}"));
-                }
-                continue;
-            }
             _ => {}
+        }
+        if let Some(next) = consume_flag_value(
+            lld_args,
+            &mut idx,
+            arg,
+            &["--mllvm=", "-mllvm="],
+            &["-mllvm", "--mllvm"],
+        )? {
+            if next == "-no-pgo-warn-mismatch" {
+                // Accepted; synthesized into common_args unconditionally.
+            } else if let Some(cpu) = next.strip_prefix("-mcpu=") {
+                if cpu.is_empty() {
+                    return Err("empty -mllvm -mcpu= value".to_string());
+                }
+                mcpu = Some(cpu.to_string());
+            } else if let Some(attr) = next.strip_prefix("-mattr=") {
+                if attr.is_empty() {
+                    return Err("empty -mllvm -mattr= value".to_string());
+                }
+                mattr = Some(attr.to_string());
+            } else {
+                return Err(format!("unsupported -mllvm argument {next:?}"));
+            }
+            continue;
         }
 
         if let Some(plugin_path) = consume_flag_value(
@@ -983,8 +1169,6 @@ pub fn build_thin_link_manifest(
                 )))
             || arg.starts_with("--lto-partitions=")
             || arg.starts_with("-lto-partitions=")
-            || arg.starts_with("--lto-CGO")
-            || arg.starts_with("-lto-CGO")
         {
             idx += 1;
             continue;
@@ -997,16 +1181,16 @@ pub fn build_thin_link_manifest(
             return Err(format!("unsupported LTO flag {arg:?}"));
         }
 
-        // Library search flags.
-        if let Some(raw_dir) = consume_flag_value(
+        // Library search flags (already pre-collected into search_dirs above).
+        if consume_flag_value(
             lld_args,
             &mut idx,
             arg,
             &["--library-path=", "-library-path=", "-L"],
             &["-L", "--library-path", "-library-path"],
-        )? {
-            let norm_dir = normalize_sandbox_path(raw_dir, sandbox_cwd)?;
-            search_dirs.push(norm_dir);
+        )?
+        .is_some()
+        {
             continue;
         }
         if let Some(lib_spec) = consume_flag_value(
@@ -1019,7 +1203,9 @@ pub fn build_thin_link_manifest(
             let resolved_entries = resolve_library_flag_entries(
                 lib_spec,
                 static_mode,
+                as_needed,
                 &search_dirs,
+                sysroot.as_deref(),
                 target_triple,
                 sandbox_cwd,
                 roots,
@@ -1038,10 +1224,23 @@ pub fn build_thin_link_manifest(
                 | "-O3"
                 | "-m64"
                 | "--eh-frame-hdr"
+                | "-eh-frame-hdr"
+                | "--no-eh-frame-hdr"
+                | "-no-eh-frame-hdr"
                 | "--build-id"
+                | "-build-id"
                 | "--no-undefined"
                 | "--allow-shlib-undefined"
                 | "--no-allow-shlib-undefined"
+                | "--undefined-version"
+                | "-undefined-version"
+                | "--no-undefined-version"
+                | "-no-undefined-version"
+                | "--no-add-needed"
+                | "--no-copy-dt-needed-entries"
+                | "--sort-common"
+                | "--demangle"
+                | "--no-demangle"
                 | "--fatal-warnings"
                 | "--no-fatal-warnings"
                 | "--color-diagnostics"
@@ -1072,7 +1271,10 @@ pub fn build_thin_link_manifest(
         }
 
         if arg.starts_with("--build-id=")
+            || arg.starts_with("-build-id=")
             || arg.starts_with("--hash-style=")
+            || arg.starts_with("-hash-style=")
+            || arg.starts_with("--color-diagnostics=")
             || arg.starts_with("--pack-dyn-relocs=")
             || arg.starts_with("--icf=")
             || arg.starts_with("--threads=")
@@ -1107,15 +1309,18 @@ pub fn build_thin_link_manifest(
         {
             continue;
         }
-        if consume_flag_value(lld_args, &mut idx, arg, &["-z"], &["-z"])?.is_some() {
+        if let Some(z_val) = consume_flag_value(lld_args, &mut idx, arg, &["-z"], &["-z"])? {
+            if matches!(z_val, "muldefs" | "nostart-stop-gc") {
+                return Err(format!("unsupported -z {z_val} flag"));
+            }
             continue;
         }
         if consume_flag_value(
             lld_args,
             &mut idx,
             arg,
-            &["--rpath=", "-rpath="],
-            &["-rpath", "--rpath"],
+            &["--rpath=", "-rpath=", "--rpath-link=", "-rpath-link=", "-R"],
+            &["-rpath", "--rpath", "-rpath-link", "--rpath-link", "-R"],
         )?
         .is_some()
         {
@@ -1156,6 +1361,9 @@ pub fn build_thin_link_manifest(
                 "--dependency-file",
                 "-dependency-file",
                 "--sysroot",
+                "--hash-style",
+                "-hash-style",
+                "--compress-debug-sections",
             ],
         )?
         .is_some()
@@ -1188,7 +1396,21 @@ pub fn build_thin_link_manifest(
         } else {
             String::new()
         };
-        inputs.push(ThinLinkInputEntry::file(norm, blake3_digest));
+        if let Some(expanded) = expand_script_if_present(
+            &norm,
+            static_mode,
+            as_needed,
+            &search_dirs,
+            sysroot.as_deref(),
+            target_triple,
+            sandbox_cwd,
+            roots,
+            0,
+        )? {
+            inputs.extend(expanded);
+        } else {
+            inputs.push(ThinLinkInputEntry::file(norm, blake3_digest));
+        }
         idx += 1;
     }
 
@@ -1207,14 +1429,21 @@ pub fn build_thin_link_manifest(
     ];
     if is_shared {
         common_args.push("-fPIC".to_string());
-    } else if is_pie || !explicit_no_pie {
+    } else if is_pie {
         common_args.push("-fPIE".to_string());
     }
+    let _ = explicit_no_pie;
     if let Some(cpu) = mcpu {
-        common_args.push(format!("-mcpu={cpu}"));
+        if target_triple.starts_with("x86_64-") {
+            common_args.push(format!("-march={cpu}"));
+        } else {
+            common_args.push(format!("-mcpu={cpu}"));
+        }
     }
     if let Some(attr) = mattr {
-        common_args.push(format!("-mattr={attr}"));
+        return Err(format!(
+            "unsupported -mattr={attr} for clang DTLTO backend; failing open to rust-lld"
+        ));
     }
     common_args.push("-mllvm".to_string());
     common_args.push("-no-pgo-warn-mismatch".to_string());
@@ -1891,6 +2120,184 @@ fn set_exec_mode_path(path: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, perms)
 }
 
+fn curl_imds_get(url: &str, token: &str) -> Result<String, String> {
+    let out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "2",
+            "--max-time",
+            "5",
+            "-H",
+            &format!("X-aws-ec2-metadata-token: {token}"),
+            url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed executing curl for IMDSv2: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "IMDSv2 GET {url} failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn download_s3_via_imdsv2_curl(uri: &str, dest: &Path) -> Result<(), String> {
+    let rest = uri
+        .strip_prefix("s3://")
+        .ok_or_else(|| "invalid s3:// URI".to_string())?;
+    let (bucket, key) = rest
+        .split_once('/')
+        .ok_or_else(|| "invalid s3:// URI (missing key)".to_string())?;
+
+    let token_out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "2",
+            "--max-time",
+            "5",
+            "-X",
+            "PUT",
+            "-H",
+            "X-aws-ec2-metadata-token-ttl-seconds: 60",
+            "http://169.254.169.254/latest/api/token",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed executing curl for IMDSv2 token: {e}"))?;
+    if !token_out.status.success() {
+        return Err(format!(
+            "IMDSv2 token request failed ({}): {}",
+            token_out.status,
+            String::from_utf8_lossy(&token_out.stderr).trim()
+        ));
+    }
+    let token = String::from_utf8_lossy(&token_out.stdout)
+        .trim()
+        .to_string();
+    if token.is_empty() {
+        return Err("IMDSv2 token was empty".to_string());
+    }
+
+    let region = curl_imds_get(
+        "http://169.254.169.254/latest/meta-data/placement/region",
+        &token,
+    )?;
+    let role = curl_imds_get(
+        "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+        &token,
+    )?
+    .lines()
+    .next()
+    .unwrap_or("")
+    .trim()
+    .to_string();
+    if region.is_empty() || role.is_empty() {
+        return Err("IMDSv2 region or IAM role was empty".to_string());
+    }
+    let creds_raw = curl_imds_get(
+        &format!("http://169.254.169.254/latest/meta-data/iam/security-credentials/{role}"),
+        &token,
+    )?;
+    let creds: serde_json::Value = serde_json::from_str(&creds_raw)
+        .map_err(|e| format!("failed parsing IMDSv2 IAM credentials JSON: {e}"))?;
+    let ak = creds
+        .get("AccessKeyId")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let sk = creds
+        .get("SecretAccessKey")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let sec_token = creds
+        .get("Token")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if ak.is_empty() || sk.is_empty() || sec_token.is_empty() {
+        return Err("IMDSv2 IAM credentials missing required fields".to_string());
+    }
+
+    let s3_url = format!("https://{bucket}.s3.{region}.amazonaws.com/{key}");
+    let mut child = Command::new("curl")
+        .args([
+            "-fsS",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "60",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "1",
+            "--aws-sigv4",
+            &format!("aws:amz:{region}:s3"),
+            "-K",
+            "-",
+            &s3_url,
+            "-o",
+        ])
+        .arg(dest)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed spawning curl --aws-sigv4: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let cfg = format!("user = \"{ak}:{sk}\"\nheader = \"x-amz-security-token: {sec_token}\"\n");
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting on curl --aws-sigv4: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "curl --aws-sigv4 failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn download_s3_object_to_path(uri: &str, dest: &Path, aws_bin: &Path) -> Result<(), String> {
+    match Command::new(aws_bin)
+        .args([
+            "s3",
+            "cp",
+            "--only-show-errors",
+            "--cli-connect-timeout",
+            "10",
+            "--cli-read-timeout",
+            "30",
+            uri,
+        ])
+        .arg(dest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(format!(
+            "aws s3 cp failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            download_s3_via_imdsv2_curl(uri, dest)
+        }
+        Err(err) => Err(format!("failed executing aws s3 cp: {err}")),
+    }
+}
+
 fn bootstrap_thin_link_bin_from_s3_inner(
     work_dir: &Path,
     uri: &str,
@@ -1898,6 +2305,11 @@ fn bootstrap_thin_link_bin_from_s3_inner(
     aws_bin: &Path,
     register: bool,
 ) -> Option<PathBuf> {
+    let record_err = |msg: String| {
+        if register {
+            crate::worker::clang::set_bootstrapped_thin_link_error(msg);
+        }
+    };
     let bin_dir = work_dir.join("bin");
     let dest = bin_dir.join("shardc-thin-link");
 
@@ -1946,6 +2358,7 @@ fn bootstrap_thin_link_bin_from_s3_inner(
             error = %err,
             "failed creating thin-link bootstrap bin dir; falling back to rust-lld"
         );
+        record_err(format!("create_dir_all failed: {err}"));
         return None;
     }
 
@@ -1957,45 +2370,18 @@ fn bootstrap_thin_link_bin_from_s3_inner(
                 error = %err,
                 "failed creating temp file for thin-link S3 download; falling back to rust-lld"
             );
+            record_err(format!("temp download file failed: {err}"));
             return None;
         }
     };
 
-    let output = match Command::new(aws_bin)
-        .args([
-            "s3",
-            "cp",
-            "--only-show-errors",
-            "--cli-connect-timeout",
-            "10",
-            "--cli-read-timeout",
-            "30",
-            uri,
-        ])
-        .arg(tmp_zst.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    {
-        Ok(out) => out,
-        Err(err) => {
-            tracing::warn!(
-                uri = %uri,
-                error = %err,
-                "failed executing aws s3 cp for thin-link bootstrap; falling back to rust-lld"
-            );
-            return None;
-        }
-    };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if let Err(err) = download_s3_object_to_path(uri, tmp_zst.path(), aws_bin) {
         tracing::warn!(
             uri = %uri,
-            status = %output.status,
-            stderr = %stderr.trim(),
-            "aws s3 cp failed for thin-link bootstrap; falling back to rust-lld"
+            error = %err,
+            "S3 download failed for thin-link bootstrap; falling back to rust-lld"
         );
+        record_err(err);
         return None;
     }
 
@@ -2206,7 +2592,6 @@ mod tests {
             "-O1",
             "-lto-O3",
             "-plugin-opt=mcpu=x86-64-v3",
-            "-plugin-opt=mattr=+avx2",
             "-plugin-opt=thinlto-emit-imports-files",
             "-plugin-opt=jobs=32",
             "-mllvm",
@@ -2258,8 +2643,7 @@ mod tests {
                 "--target=x86_64-unknown-linux-gnu",
                 "-O3",
                 "-fPIE",
-                "-mcpu=x86-64-v3",
-                "-mattr=+avx2",
+                "-march=x86-64-v3",
                 "-mllvm",
                 "-no-pgo-warn-mismatch",
             ]

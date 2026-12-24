@@ -549,6 +549,7 @@ pub const ENV_SHARDC_BC_SPLIT_BIN: &str = "SHARDC_BC_SPLIT_BIN";
 pub const ENV_SHARDC_THIN_LINK_BIN: &str = "SHARDC_THIN_LINK_BIN";
 
 static BOOTSTRAPPED_THIN_LINK_BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static BOOTSTRAPPED_THIN_LINK_ERROR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 pub fn set_bootstrapped_thin_link_bin(path: PathBuf) {
     let _ = BOOTSTRAPPED_THIN_LINK_BIN.set(path);
@@ -556,6 +557,14 @@ pub fn set_bootstrapped_thin_link_bin(path: PathBuf) {
 
 pub fn bootstrapped_thin_link_bin() -> Option<&'static Path> {
     BOOTSTRAPPED_THIN_LINK_BIN.get().map(PathBuf::as_path)
+}
+
+pub fn set_bootstrapped_thin_link_error(err: String) {
+    let _ = BOOTSTRAPPED_THIN_LINK_ERROR.set(err);
+}
+
+pub fn bootstrapped_thin_link_error() -> Option<&'static str> {
+    BOOTSTRAPPED_THIN_LINK_ERROR.get().map(String::as_str)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

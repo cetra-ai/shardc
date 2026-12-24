@@ -783,20 +783,10 @@ int parse_elf_relocatable_mem(llvm::MemoryBufferRef mb,
     return kExitError;
   }
 
-  for (const llvm::object::SectionRef &sec : elf_obj->sections()) {
-    llvm::Expected<llvm::StringRef> sec_name = sec.getName();
-    if (!sec_name) {
-      err = "failed reading ELF section name in '" + path +
-            "': " + llvm::toString(sec_name.takeError());
-      return kExitError;
-    }
-    if (*sec_name == ".llvmbc" || *sec_name == ".llvm.lto") {
-      err = "fat-LTO ELF object '" + path + "' (section '" + sec_name->str() +
-            "') is unsupported";
-      return kExitUnsupported;
-    }
-  }
-
+  // Note: Without --fat-lto-objects (which shardc's manifest builder rejects),
+  // lld/ELF ignores embedded .llvmbc / .llvm.lto sections in ELF objects (e.g.,
+  // Rust sysroot libstd/libcompiler_builtins .rlib members) and links them as
+  // normal native ELF relocatable objects.
   return dispatch_elf_object(elf_obj, path, err, [&](const auto &typed_elf) {
     return extract_elf_relocatable_impl(typed_elf, path, out_syms,
                                         out_comdat_groups, err);

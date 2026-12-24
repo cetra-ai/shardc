@@ -3764,7 +3764,18 @@ async fn handle_dtlto_ipc_connection(
                     .split_tools
                     .as_ref()
                     .and_then(|t| t.thin_link_bin.clone())
-                    .ok_or_else(|| "shardc-thin-link binary unavailable".to_string())?;
+                    .ok_or_else(|| {
+                        if let Some(err) = crate::worker::clang::bootstrapped_thin_link_error() {
+                            format!("shardc-thin-link binary unavailable ({err})")
+                        } else if let Some(p) = crate::worker::clang::bootstrapped_thin_link_bin() {
+                            format!(
+                                "shardc-thin-link binary unavailable (bootstrapped at {} failed probe)",
+                                p.display()
+                            )
+                        } else {
+                            "shardc-thin-link binary unavailable".to_string()
+                        }
+                    })?;
                 let WorkerSandboxMode::LinuxNs { bwrap_bin, .. } = sandbox_mode else {
                     return Err("ThinLink requires LinuxNs sandbox mode".to_string());
                 };
@@ -5312,6 +5323,11 @@ async fn handle_dtlto_ipc_connection(
             (local_fallback_jobs, None)
         }
         Err(err) => {
+            tracing::warn!(
+                job_id = %job_id,
+                error = %err,
+                "dtlto Distribute failed; returning whole-link fallback"
+            );
             let _ = cleanup_dtlto_intermediates_async(
                 &dtlto_dir,
                 &emit_dir,
