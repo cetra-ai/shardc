@@ -1,4 +1,5 @@
 #include "manifest.h"
+#include "resolver.h"
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
@@ -25,6 +26,7 @@ unsigned default_num_threads() {
 struct CliOptions {
   bool show_version = false;
   bool dry_run_manifest = false;
+  bool dry_run_resolve = false;
   std::string manifest_path;
   unsigned num_threads = default_num_threads();
 };
@@ -32,7 +34,7 @@ struct CliOptions {
 void print_usage() {
   llvm::errs()
       << "Usage: shardc-thin-link --manifest <path> [-j <N>] "
-         "[--dry-run-manifest]\n"
+         "[--dry-run-manifest] [--dry-run-resolve]\n"
          "       shardc-thin-link --version\n";
 }
 
@@ -87,6 +89,8 @@ int parse_args(int argc, char **argv, CliOptions &opts) {
       }
     } else if (arg == "--dry-run-manifest") {
       opts.dry_run_manifest = true;
+    } else if (arg == "--dry-run-resolve") {
+      opts.dry_run_resolve = true;
     } else {
       llvm::errs() << "shardc-thin-link: unknown argument '" << arg << "'\n";
       return shardc::kExitUnsupported;
@@ -127,7 +131,21 @@ int main(int argc, char **argv) {
     return shardc::kExitOk;
   }
 
-  llvm::errs() << "shardc-thin-link: thin-link execution requires M1-2/M1-3 "
-                  "(pass --dry-run-manifest)\n";
+  shardc::ResolutionResult resolved;
+  rc = shardc::resolve_link_inputs(manifest, opts.num_threads, resolved, err);
+  if (rc != shardc::kExitOk) {
+    llvm::errs() << "shardc-thin-link: " << err << "\n";
+    return rc;
+  }
+
+  if (opts.dry_run_resolve) {
+    llvm::outs() << "bitcode_modules=" << resolved.bitcode_modules.size()
+                 << " preserved_guids=" << resolved.preserved_guids.size()
+                 << "\n";
+    return shardc::kExitOk;
+  }
+
+  llvm::errs() << "shardc-thin-link: thin-link execution requires M1-3 "
+                  "(pass --dry-run-manifest or --dry-run-resolve)\n";
   return shardc::kExitUnsupported;
 }

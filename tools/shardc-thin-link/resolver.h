@@ -1,0 +1,59 @@
+#pragma once
+
+#include "manifest.h"
+
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/IR/GlobalValue.h"
+#include "llvm/LTO/LTO.h"
+#include "llvm/Support/MemoryBuffer.h"
+
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace shardc {
+
+enum class ScannedFileKind {
+  ElfObject,       // native ELF .o (no .llvmbc / .llvm.lto section)
+  ElfShared,       // ELF .so (ET_DYN)
+  Bitcode,         // LLVM IR bitcode (.bc)
+  Archive,         // GNU ar archive (.a / .rlib)
+};
+
+struct ResolvedBitcodeSymbol {
+  llvm::GlobalValue::GUID guid = 0;  // 0 if sym.getIRName().empty() (inline asm)
+  llvm::lto::SymbolResolution res;
+};
+
+struct ResolvedBitcodeModule {
+  size_t input_index = 0;            // index into manifest.inputs
+  std::string path;
+  std::string canonical_path;
+  // Owned buffer kept alive for M1-3 BitcodeModule::readSummary without re-reading disk!
+  std::unique_ptr<llvm::MemoryBuffer> buffer;
+  // Per-symbol resolution parallel to llvm::lto::InputFile::symbols()
+  std::vector<ResolvedBitcodeSymbol> symbols;
+};
+
+struct ResolutionResult {
+  std::vector<ResolvedBitcodeModule> bitcode_modules;
+  llvm::DenseSet<llvm::GlobalValue::GUID> preserved_guids;
+  // Maps module canonical_path -> set of prevailing GUIDs defined in that module
+  llvm::StringMap<llvm::DenseSet<llvm::GlobalValue::GUID>> prevailing_guids_by_module;
+  // Global set of prevailing GUIDs (any bitcode module is prevailing)
+  llvm::DenseSet<llvm::GlobalValue::GUID> all_prevailing_bitcode_guids;
+  // All non-zero global GUIDs seen in IRSymtab across participating bitcode modules
+  // (distinguishes non-prevailing global symbols from internal/local symbols in PrevailingType)
+  llvm::DenseSet<llvm::GlobalValue::GUID> all_seen_bitcode_guids;
+};
+
+// Returns kExitOk, kExitUnsupported (2) on fat-LTO .o / bitcode-in-archive / complex version script,
+// or kExitError (1) on I/O or corrupt ELF/bitcode error.
+int resolve_link_inputs(const ThinLinkManifest &manifest,
+                        unsigned num_threads,
+                        ResolutionResult &out,
+                        std::string &err);
+
+} // namespace shardc
