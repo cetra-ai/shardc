@@ -25,7 +25,7 @@ pub const ENV_LLD_DTLTO_EXTRACT_EMBEDDED: &str = "SHARDC_LLD_DTLTO_EXTRACT_EMBED
 pub const ENV_LLD_DTLTO_HOST_STAGE: &str = "SHARDC_LLD_DTLTO_HOST_STAGE";
 pub const ENV_LLD_MOLD_BIN: &str = "SHARDC_LLD_MOLD_BIN";
 pub const DTLTO_REMOTE_COMPILER_MARKER: &str = "/__shardc__/dtlto-clang";
-pub const DEFAULT_LINK_BOOST_SLOTS: u32 = 32;
+pub const DEFAULT_LINK_BOOST_SLOTS: u32 = 48;
 pub const LLD_DRIVER_BIN_NAME: &str = "shardc-lld-driver";
 
 const MAX_RSP_DEPTH: usize = 8;
