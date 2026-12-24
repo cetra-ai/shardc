@@ -25,7 +25,7 @@ pub const DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES: u64 = 512 * 1024;
 pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 16;
-pub const DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS: u32 = 8;
+pub const DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS: u32 = 16;
 pub const DEFAULT_TENANT_POOL: &str = "default";
 pub const DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const SANDBOX_MODE_NONE: &str = "none";
@@ -70,7 +70,7 @@ pub const DEFAULT_JOB_PIDS_PER_SLOT: u32 = 16;
 pub const DEFAULT_MAX_JOB_PIDS: u32 = 512;
 pub const DEFAULT_BITCODE_JOB_PIDS: u32 = 64;
 pub const MIN_JOB_PIDS: u32 = 8;
-pub const DEFAULT_MAX_CPU_SLOTS_PER_JOB: u32 = 32;
+pub const DEFAULT_MAX_CPU_SLOTS_PER_JOB: u32 = 48;
 pub const MAX_ALLOWED_CPU_SLOTS_PER_JOB: u32 = 64;
 pub const CGROUP_CPU_MODE_AUTO: &str = "auto";
 pub const CGROUP_CPU_MODE_REQUIRED: &str = "required";
@@ -2864,6 +2864,7 @@ mod tests {
             524_288
         );
         assert_eq!(cfg.coordinator.parallel_frontend_threads, 0);
+        assert_eq!(DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS, 16);
         assert_eq!(
             cfg.client.parallel_frontend_threads,
             DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS
@@ -5192,7 +5193,7 @@ async_c_cache_puts = false
 
     #[test]
     fn cpu_slots_and_cgroup_config_defaults_env_and_validation() {
-        assert_eq!(DEFAULT_MAX_CPU_SLOTS_PER_JOB, 32);
+        assert_eq!(DEFAULT_MAX_CPU_SLOTS_PER_JOB, 48);
         let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
         assert_eq!(
             default_cfg.coordinator.max_cpu_slots_per_job,
