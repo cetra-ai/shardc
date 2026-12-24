@@ -2821,6 +2821,106 @@ pub fn validate_execute_c_request(req: &crate::proto::ExecuteCRequest) -> Result
     Ok(())
 }
 
+/// Prefix of the single-line marker emitted by the client requesting trusted worker-side
+/// pre-expansion and splicing of allowlisted Clang x86 SIMD intrinsic headers into a
+/// pure `-x cpp-output` / `-x c++-cpp-output` translation unit.
+pub const X86_INTRIN_SPLICE_PREFIX: &[u8] = b"/* shardc:splice-x86-intrin:v1 ";
+pub const X86_INTRIN_SPLICE_SUFFIX: &[u8] = b" */";
+
+/// Strictly allowlisted x86 SIMD intrinsic headers that the worker may pre-expand from
+/// its own Clang resource include directory (`-nostdinc -isystem <resource_dir>/include`).
+pub const ALLOWED_DEFERRED_X86_INTRIN_HEADERS: &[&str] = &[
+    "mmintrin.h",
+    "xmmintrin.h",
+    "emmintrin.h",
+    "pmmintrin.h",
+    "tmmintrin.h",
+    "smmintrin.h",
+    "nmmintrin.h",
+    "immintrin.h",
+    "x86intrin.h",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedX86IntrinSplice {
+    /// Byte range `[byte_start..byte_end)` of the exact directive line (excluding trailing `\n`).
+    pub byte_start: usize,
+    pub byte_end: usize,
+    /// Deduplicated, allowlisted header names in request order (1..=9).
+    pub headers: Vec<&'static str>,
+}
+
+/// Scans `preprocessed_bytes` line-by-line for `/* shardc:splice-x86-intrin:v1 <h1[,h2,...]> */`.
+///
+/// - Returns `Ok(None)` if no line starts with `X86_INTRIN_SPLICE_PREFIX` (fast path).
+/// - Returns `Ok(Some(splice))` iff `target_triple == "x86_64-unknown-linux-gnu"`, `language` is
+///   `"c"` or `"c++"`, exactly ONE directive line exists, and every comma-separated header name
+///   is in `ALLOWED_DEFERRED_X86_INTRIN_HEADERS` (no duplicates, non-empty).
+/// - Returns `Err(...)` on malformed directive, disallowed header, duplicate directive, or
+///   unsupported target/language.
+pub fn find_trusted_x86_intrin_splice_directive(
+    target_triple: &str,
+    language: &str,
+    preprocessed_bytes: &[u8],
+) -> Result<Option<TrustedX86IntrinSplice>, String> {
+    let mut found: Option<TrustedX86IntrinSplice> = None;
+    let mut offset = 0usize;
+    while offset < preprocessed_bytes.len() {
+        let line_start = offset;
+        let line_end = preprocessed_bytes[offset..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|rel| offset + rel)
+            .unwrap_or(preprocessed_bytes.len());
+        offset = (line_end + 1).min(preprocessed_bytes.len());
+        let raw_line = &preprocessed_bytes[line_start..line_end];
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if !line.starts_with(X86_INTRIN_SPLICE_PREFIX) {
+            continue;
+        }
+        if target_triple != "x86_64-unknown-linux-gnu" || !matches!(language, "c" | "c++") {
+            return Err(format!(
+                "x86 intrinsic splice directive is only supported for x86_64-unknown-linux-gnu c/c++ (got target={target_triple:?} lang={language:?})"
+            ));
+        }
+        if found.is_some() {
+            return Err("duplicate x86 intrinsic splice directive".to_string());
+        }
+        let body = line
+            .strip_prefix(X86_INTRIN_SPLICE_PREFIX)
+            .and_then(|s| s.strip_suffix(X86_INTRIN_SPLICE_SUFFIX))
+            .ok_or_else(|| "malformed x86 intrinsic splice directive".to_string())?;
+        let body_str = std::str::from_utf8(body)
+            .map_err(|_| "non-UTF-8 x86 intrinsic splice directive".to_string())?;
+        if body_str.is_empty() {
+            return Err("empty header list in x86 intrinsic splice directive".to_string());
+        }
+        let mut headers: Vec<&'static str> = Vec::new();
+        for part in body_str.split(',') {
+            let Some(&canon) = ALLOWED_DEFERRED_X86_INTRIN_HEADERS
+                .iter()
+                .find(|&&h| h == part)
+            else {
+                return Err(format!(
+                    "disallowed header {part:?} in x86 intrinsic splice directive"
+                ));
+            };
+            if headers.contains(&canon) {
+                return Err(format!(
+                    "duplicate header {canon:?} in x86 intrinsic splice directive"
+                ));
+            }
+            headers.push(canon);
+        }
+        found = Some(TrustedX86IntrinSplice {
+            byte_start: line_start,
+            byte_end: line_end,
+            headers,
+        });
+    }
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5554,5 +5654,70 @@ mod tests {
         let mut unknown_mode_req = base_valid_request();
         unknown_mode_req.thinlto_mode = 99;
         assert!(validate_execute_request_args_and_env(&unknown_mode_req).is_err());
+    }
+
+    #[test]
+    fn find_trusted_x86_intrin_splice_directive_validates_single_allowlisted_line() {
+        // (a) No directive -> Ok(None)
+        let plain = b"# 1 \"src/foo.c\"\nint main(void) { return 0; }\n";
+        assert_eq!(
+            find_trusted_x86_intrin_splice_directive("x86_64-unknown-linux-gnu", "c", plain),
+            Ok(None)
+        );
+
+        // (b) Single valid directive for x86_64 C and C++ -> Ok(Some(...)) with exact byte range
+        let prefix = b"# 1 \"src/simd.c\"\n";
+        let dir_line = b"/* shardc:splice-x86-intrin:v1 emmintrin.h,immintrin.h */";
+        let suffix = b"\nint f(void) { return 0; }\n";
+        let mut valid = Vec::new();
+        valid.extend_from_slice(prefix);
+        valid.extend_from_slice(dir_line);
+        valid.extend_from_slice(suffix);
+
+        for lang in ["c", "c++"] {
+            let parsed = find_trusted_x86_intrin_splice_directive(
+                "x86_64-unknown-linux-gnu",
+                lang,
+                &valid,
+            )
+            .expect("valid directive must parse")
+            .expect("directive must be detected");
+            assert_eq!(parsed.byte_start, prefix.len());
+            assert_eq!(parsed.byte_end, prefix.len() + dir_line.len());
+            assert_eq!(&valid[parsed.byte_start..parsed.byte_end], dir_line);
+            assert_eq!(parsed.headers, vec!["emmintrin.h", "immintrin.h"]);
+        }
+
+        // (c) Wrong target or language -> Err
+        for (target, lang) in [
+            ("aarch64-unknown-linux-gnu", "c"),
+            ("aarch64-apple-darwin", "c"),
+            ("x86_64-unknown-linux-gnu", "objective-c"),
+            ("x86_64-unknown-linux-gnu", "objective-c++"),
+        ] {
+            assert!(
+                find_trusted_x86_intrin_splice_directive(target, lang, &valid).is_err(),
+                "expected Err for target={target} lang={lang}"
+            );
+        }
+
+        // (d) Disallowed header, path traversal, empty list, duplicate header, duplicate directive, trailing tokens -> Err
+        let bad_inputs: &[&[u8]] = &[
+            b"/* shardc:splice-x86-intrin:v1 stdlib.h */\n",
+            b"/* shardc:splice-x86-intrin:v1 /etc/passwd */\n",
+            b"/* shardc:splice-x86-intrin:v1 */\n",
+            b"/* shardc:splice-x86-intrin:v1 emmintrin.h,emmintrin.h */\n",
+            b"/* shardc:splice-x86-intrin:v1 emmintrin.h */\nint x;\n/* shardc:splice-x86-intrin:v1 smmintrin.h */\n",
+            b"/* shardc:splice-x86-intrin:v1 emmintrin.h */ extra\n",
+            b"/* shardc:splice-x86-intrin:v1 emmintrin.h\n",
+        ];
+        for bad in bad_inputs {
+            assert!(
+                find_trusted_x86_intrin_splice_directive("x86_64-unknown-linux-gnu", "c", bad)
+                    .is_err(),
+                "expected Err for {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
     }
 }

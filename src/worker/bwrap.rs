@@ -104,7 +104,7 @@ mod imp {
     use crate::worker::cgroup::{CgroupCpuController, JobCgroupGuard};
     use crate::worker::clang::{
         MAX_C_OBJECT_STDIO_BYTES, build_remote_clang_args, is_valid_object_for_target,
-        spawn_bounded_pipe_reader,
+        maybe_splice_trusted_clang_x86_intrinsics, spawn_bounded_pipe_reader,
     };
     use crate::worker::safe_fs;
     use crate::worker::seccomp::{SeccompFdGuard, SeccompMode};
@@ -853,6 +853,7 @@ mod imp {
             .ok_or_else(|| anyhow::anyhow!("unsupported remote C language: {:?}", req.language))?;
 
         let clang_bin_owned = clang_bin.to_path_buf();
+        let req_for_splice = req.clone();
         let bytes_owned = preprocessed_bytes.to_vec();
         let input_filename_owned = input_filename.to_string();
 
@@ -904,14 +905,21 @@ mod imp {
                 std::fs::create_dir_all(&out_dir).with_context(|| {
                     format!("failed creating bwrap clang out dir {}", out_dir.display())
                 })?;
-                std::fs::write(in_dir.join(&input_filename_owned), &bytes_owned).with_context(
-                    || {
-                        format!(
-                            "failed writing bwrap clang input {}",
-                            in_dir.join(&input_filename_owned).display()
-                        )
-                    },
-                )?;
+                let in_path = in_dir.join(&input_filename_owned);
+                let effective_bytes = match maybe_splice_trusted_clang_x86_intrinsics(
+                    &resolved_clang,
+                    &req_for_splice,
+                    &bytes_owned,
+                )? {
+                    Some(spliced) => spliced,
+                    None => bytes_owned,
+                };
+                std::fs::write(&in_path, &effective_bytes).with_context(|| {
+                    format!(
+                        "failed writing bwrap clang input {}",
+                        in_path.display()
+                    )
+                })?;
                 Ok((guard, in_dir, out_dir, resolved_clang, canon_clang))
             })
             .await
@@ -3619,6 +3627,125 @@ fn main() {
         assert_ne!(err_out.exit_code, 0);
         assert!(err_out.object_bytes.is_none());
         assert!(!err_out.stderr.is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_bwrap_clang_compile_splices_trusted_emmintrin_under_pure_cpp_output() {
+        let Ok(bwrap_bin) = probe_bwrap_sandbox(None) else {
+            eprintln!("skipping: bwrap sandbox unavailable");
+            return;
+        };
+        let Some(clang) = crate::worker::clang::discover_clang(None) else {
+            eprintln!("skipping: host clang 19+ not installed");
+            return;
+        };
+        let inc_dir = crate::worker::clang::discover_clang_resource_include_dir(&clang.clang_bin)
+            .expect("host clang resource include dir must exist");
+        let inc_dir_bytes = inc_dir.to_string_lossy().as_bytes().to_vec();
+
+        // 1. Valid splice compiles with -g inside bwrap and leaks zero worker inc_dir paths.
+        let src = b"# 1 \"src/simd.c\"\n/* shardc:splice-x86-intrin:v1 emmintrin.h */\n__m128i test_vec(void) { return _mm_set1_epi32(42); }\n";
+        let req = crate::proto::ExecuteCRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            deployment_target: String::new(),
+            language: "c".to_string(),
+            compile_flags: vec!["-g".to_string(), "-O2".to_string()],
+            preprocessed_digest: blake3::hash(src).to_hex().to_string(),
+            preprocessed_size_bytes: src.len() as u64,
+            inline_preprocessed: None,
+            output_rel_path: "simd.o".to_string(),
+            no_cache: false,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
+        };
+        let (_tx1, rx1) = tokio::sync::oneshot::channel();
+        let outcome = run_bwrap_clang_compile_with_cgroup(
+            &bwrap_bin,
+            &clang.clang_bin,
+            &req,
+            src,
+            Duration::from_secs(30),
+            crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
+            &CgroupCpuController::Disabled,
+            crate::worker::seccomp::SeccompMode::Enforce,
+            rx1,
+        )
+        .await
+        .expect("bwrap clang compile with trusted emmintrin splice must succeed");
+        assert_eq!(
+            outcome.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&outcome.stderr)
+        );
+        assert!(!outcome.embeds_canonical_path);
+        let obj = outcome.object_bytes.expect("object bytes");
+        assert!(crate::worker::clang::is_valid_object_for_target(
+            &obj,
+            "x86_64-unknown-linux-gnu"
+        ));
+        assert!(
+            !obj.windows(inc_dir_bytes.len()).any(|w| w == inc_dir_bytes.as_slice()),
+            "worker clang resource include path {} leaked into object bytes",
+            inc_dir.display()
+        );
+
+        // 2. Disallowed splice header returns Err before spawning bwrap.
+        let bad_splice = b"/* shardc:splice-x86-intrin:v1 stdlib.h */\nint f(void) { return 0; }\n";
+        let bad_req = crate::proto::ExecuteCRequest {
+            preprocessed_digest: blake3::hash(bad_splice).to_hex().to_string(),
+            preprocessed_size_bytes: bad_splice.len() as u64,
+            ..req.clone()
+        };
+        let (_tx2, rx2) = tokio::sync::oneshot::channel();
+        assert!(
+            run_bwrap_clang_compile_with_cgroup(
+                &bwrap_bin,
+                &clang.clang_bin,
+                &bad_req,
+                bad_splice,
+                Duration::from_secs(30),
+                crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+                crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
+                &CgroupCpuController::Disabled,
+                crate::worker::seccomp::SeccompMode::Enforce,
+                rx2,
+            )
+            .await
+            .is_err()
+        );
+
+        // 3. #include "/etc/passwd" alongside a valid splice directive fails and does not leak host /etc/passwd.
+        let passwd_src = b"# 1 \"src/escape.c\"\n/* shardc:splice-x86-intrin:v1 emmintrin.h */\n#include \"/etc/passwd\"\nint f(void) { return 0; }\n";
+        let passwd_req = crate::proto::ExecuteCRequest {
+            preprocessed_digest: blake3::hash(passwd_src).to_hex().to_string(),
+            preprocessed_size_bytes: passwd_src.len() as u64,
+            ..req
+        };
+        let (_tx3, rx3) = tokio::sync::oneshot::channel();
+        let passwd_out = run_bwrap_clang_compile_with_cgroup(
+            &bwrap_bin,
+            &clang.clang_bin,
+            &passwd_req,
+            passwd_src,
+            Duration::from_secs(30),
+            crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            crate::coordinator::validate::MAX_REMOTE_C_OBJECT_BYTES,
+            &CgroupCpuController::Disabled,
+            crate::worker::seccomp::SeccompMode::Enforce,
+            rx3,
+        )
+        .await
+        .expect("bwrap compile error should return Ok(ClangCompileOutcome)");
+        assert_ne!(passwd_out.exit_code, 0);
+        assert!(
+            !String::from_utf8_lossy(&passwd_out.stderr).contains("root:"),
+            "stderr leaked /etc/passwd content"
+        );
     }
 
     #[test]

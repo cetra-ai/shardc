@@ -1617,13 +1617,308 @@ fn has_explicit_std_flag(flags: &[String]) -> bool {
 
 /// Returns `true` when GCC-preprocessed input references GCC-private header builtins that
 /// remote Clang either rejects (`__builtin_ia32_*`, `__builtin_aarch64_*` from GCC's private
-/// SIMD intrinsic headers) or would silently lower to an undefined external call in C
-/// (`__builtin_c23_va_start` from GCC 15's `<stdarg.h>`). Bailing out upfront avoids both
-/// wasted remote round-trips and silent miscompilation.
+/// SIMD intrinsic headers, `__builtin_va_arg_pack` from glibc `_FORTIFY_SOURCE` headers) or
+/// would silently lower to an undefined external call in C (`__builtin_c23_va_start` from
+/// GCC 15's `<stdarg.h>`). Bailing out upfront avoids both wasted remote round-trips and
+/// silent miscompilation.
 fn has_gcc_only_remote_clang_incompatible_builtins(input: &[u8]) -> bool {
     contains_subslice(input, b"__builtin_c23_")
         || contains_subslice(input, b"__builtin_ia32_")
         || contains_subslice(input, b"__builtin_aarch64_")
+        || contains_subslice(input, b"__builtin_va_arg_pack")
+}
+
+fn args_explicitly_configure_fortify_source(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-D" {
+            if args
+                .get(i + 1)
+                .is_some_and(|v| v == "_FORTIFY_SOURCE" || v.starts_with("_FORTIFY_SOURCE="))
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if arg == "-U" {
+            if args.get(i + 1).is_some_and(|v| v == "_FORTIFY_SOURCE") {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if SEPARATE_VALUE_FLAGS.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if arg == "-D_FORTIFY_SOURCE"
+            || arg.starts_with("-D_FORTIFY_SOURCE=")
+            || arg == "-U_FORTIFY_SOURCE"
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn build_repreprocess_args_without_depfiles(
+    args: &[String],
+    inv: &CcInvocation,
+    supports_macro_prefix_map: bool,
+    roots: &[(String, Cow<'static, str>)],
+    prepend_flags: &[String],
+    append_flags: &[String],
+) -> Vec<String> {
+    let pp_args = build_preprocess_args(args, inv, supports_macro_prefix_map, roots);
+    let mut out = Vec::with_capacity(prepend_flags.len() + pp_args.len() + append_flags.len());
+    out.extend(prepend_flags.iter().cloned());
+    let mut i = 0;
+    while i < pp_args.len() {
+        let arg = pp_args[i].as_str();
+        if matches!(arg, "-MD" | "-MMD" | "-MP" | "-MG" | "-MV") {
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "-MF" | "-MT" | "-MQ") {
+            i += 2;
+            continue;
+        }
+        if (arg.starts_with("-MF") || arg.starts_with("-MT") || arg.starts_with("-MQ"))
+            && arg.len() > 3
+        {
+            i += 1;
+            continue;
+        }
+        if SEPARATE_VALUE_FLAGS.contains(&arg) {
+            out.push(pp_args[i].clone());
+            if let Some(val) = pp_args.get(i + 1) {
+                out.push(val.clone());
+            }
+            i += 2;
+            continue;
+        }
+        out.push(pp_args[i].clone());
+        i += 1;
+    }
+    out.extend(append_flags.iter().cloned());
+    out
+}
+
+fn build_repreprocess_roots_with_shim(
+    roots: &[(String, Cow<'static, str>)],
+    shim_dir: &Path,
+) -> Vec<(String, Cow<'static, str>)> {
+    let mut out = roots.to_vec();
+    let ph = Cow::Borrowed("/__mr_intrin_shim__");
+    let mut push_shim_root = |p: &Path| {
+        let raw = p.to_string_lossy();
+        let trimmed = raw.trim_end_matches(['/', '\\']);
+        if !trimmed.is_empty() && !out.iter().any(|(existing, _)| existing == trimmed) {
+            out.push((trimmed.to_string(), ph.clone()));
+        }
+    };
+    let norm = lexical_normalize(shim_dir);
+    push_shim_root(&norm);
+    if let Ok(canon) = crate::platform::canonicalize_clean(&norm)
+        && canon != norm
+    {
+        push_shim_root(&canon);
+    }
+    out.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+fn coalesce_deferred_x86_intrin_markers(normalized_pp: &[u8]) -> (Vec<u8>, bool) {
+    const DEFERRED_INTRIN_SHIM_MARKER: &[u8] = b"__SHARDC_DEFER_X86_INTRIN__ ";
+
+    let mut headers: Vec<&'static str> = Vec::new();
+    let mut first_marker_line: Option<usize> = None;
+    for (idx, line_with_nl) in normalized_pp.split_inclusive(|&b| b == b'\n').enumerate() {
+        let without_nl = line_with_nl.strip_suffix(b"\n").unwrap_or(line_with_nl);
+        let line = without_nl.strip_suffix(b"\r").unwrap_or(without_nl);
+        if let Some(rest) = line.strip_prefix(DEFERRED_INTRIN_SHIM_MARKER)
+            && let Ok(name) = std::str::from_utf8(rest)
+        {
+            let name = name.trim();
+            if let Some(&canon) = crate::coordinator::validate::ALLOWED_DEFERRED_X86_INTRIN_HEADERS
+                .iter()
+                .find(|&&h| h == name)
+            {
+                if first_marker_line.is_none() {
+                    first_marker_line = Some(idx);
+                }
+                if !headers.contains(&canon) {
+                    headers.push(canon);
+                }
+            }
+        }
+    }
+    let Some(first_idx) = first_marker_line else {
+        return (normalized_pp.to_vec(), false);
+    };
+
+    let mut out = Vec::with_capacity(normalized_pp.len());
+    for (idx, line_with_nl) in normalized_pp.split_inclusive(|&b| b == b'\n').enumerate() {
+        let has_nl = line_with_nl.ends_with(b"\n");
+        let without_nl = line_with_nl.strip_suffix(b"\n").unwrap_or(line_with_nl);
+        let line = without_nl.strip_suffix(b"\r").unwrap_or(without_nl);
+        if idx == first_idx {
+            out.extend_from_slice(crate::coordinator::validate::X86_INTRIN_SPLICE_PREFIX);
+            out.extend_from_slice(headers.join(",").as_bytes());
+            out.extend_from_slice(crate::coordinator::validate::X86_INTRIN_SPLICE_SUFFIX);
+            if has_nl {
+                out.push(b'\n');
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(DEFERRED_INTRIN_SHIM_MARKER)
+            && let Ok(name) = std::str::from_utf8(rest)
+            && crate::coordinator::validate::ALLOWED_DEFERRED_X86_INTRIN_HEADERS
+                .iter()
+                .any(|&h| h == name.trim())
+        {
+            if has_nl {
+                out.push(b'\n');
+            }
+            continue;
+        }
+        out.extend_from_slice(line_with_nl);
+    }
+    (out, true)
+}
+
+fn is_linux_x86_64_gcc_remote_candidate(inv: &CcInvocation, identity: &CompilerIdentity) -> bool {
+    if !is_gcc_compiler_banner(&identity.version_banner)
+        || !matches!(inv.language_mode.as_str(), "c" | "c++")
+        || inv.explicit_arch.is_some()
+    {
+        return false;
+    }
+    match inv.explicit_target.as_deref() {
+        Some(t) => t == "x86_64-unknown-linux-gnu",
+        None => {
+            normalize_linux_host_triple(&identity.target_triple) == Some("x86_64-unknown-linux-gnu")
+        }
+    }
+}
+
+fn gcc_has_fixable_remote_clang_builtins(
+    args: &[String],
+    normalized_pp: &[u8],
+) -> (bool, bool) {
+    if contains_subslice(normalized_pp, b"__builtin_c23_")
+        || contains_subslice(normalized_pp, b"__builtin_aarch64_")
+    {
+        return (false, false);
+    }
+    let needs_intrin = contains_subslice(normalized_pp, b"__builtin_ia32_");
+    let needs_fortify = contains_subslice(normalized_pp, b"__builtin_va_arg_pack")
+        && !args_explicitly_configure_fortify_source(args);
+    (needs_intrin, needs_fortify)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_repreprocess_gcc_for_remote_clang(
+    real_compiler: &Path,
+    args: &[String],
+    inv: &CcInvocation,
+    identity: &CompilerIdentity,
+    cwd: &Path,
+    roots: &[(String, Cow<'static, str>)],
+    needs_intrin: bool,
+    needs_fortify: bool,
+) -> Option<Vec<u8>> {
+    let mut prepend_flags = Vec::new();
+    if needs_fortify {
+        prepend_flags.push("-U_FORTIFY_SOURCE".to_string());
+        prepend_flags.push("-D_FORTIFY_SOURCE=0".to_string());
+    }
+    let mut append_flags = Vec::new();
+    let mut _shim_guard: Option<tempfile::TempDir> = None;
+    let mut re_roots_owned: Option<Vec<(String, Cow<'static, str>)>> = None;
+
+    if needs_intrin {
+        let td = tempfile::Builder::new()
+            .prefix("shardc-intrin-shim-")
+            .tempdir()
+            .ok()?;
+        for &h in crate::coordinator::validate::ALLOWED_DEFERRED_X86_INTRIN_HEADERS {
+            let content = if h == "mmintrin.h" {
+                "#ifndef __SHARDC_SHIM_MMINTRIN_H__\n\
+                 #define __SHARDC_SHIM_MMINTRIN_H__\n\
+                 __SHARDC_DEFER_X86_INTRIN__ mmintrin.h\n\
+                 #endif\n"
+                    .to_string()
+            } else {
+                let guard = h.to_ascii_uppercase().replace('.', "_");
+                format!(
+                    "#ifndef __SHARDC_SHIM_{guard}__\n\
+                     #define __SHARDC_SHIM_{guard}__\n\
+                     #include <mm_malloc.h>\n\
+                     #ifndef _MM_HINT_T0\n\
+                     #define _MM_HINT_T0 3\n\
+                     #define _MM_HINT_T1 2\n\
+                     #define _MM_HINT_T2 1\n\
+                     #define _MM_HINT_NTA 0\n\
+                     #define _MM_HINT_ET0 7\n\
+                     #define _MM_HINT_ET1 6\n\
+                     #endif\n\
+                     #ifndef _MM_SHUFFLE\n\
+                     #define _MM_SHUFFLE(fp3,fp2,fp1,fp0) (((fp3) << 6) | ((fp2) << 4) | ((fp1) << 2) | (fp0))\n\
+                     #endif\n\
+                     #ifndef _mm_prefetch\n\
+                     #define _mm_prefetch(P, I) (__builtin_prefetch((const void *)(P), ((I) >> 2) & 1, (I) & 0x3))\n\
+                     #endif\n\
+                     __SHARDC_DEFER_X86_INTRIN__ {h}\n\
+                     #endif\n"
+                )
+            };
+            std::fs::write(td.path().join(h), content).ok()?;
+        }
+        append_flags.push("-isystem".to_string());
+        append_flags.push(td.path().to_string_lossy().into_owned());
+        re_roots_owned = Some(build_repreprocess_roots_with_shim(roots, td.path()));
+        _shim_guard = Some(td);
+    }
+
+    let re_roots_slice = re_roots_owned.as_deref().unwrap_or(roots);
+    let pp_args = build_repreprocess_args_without_depfiles(
+        args,
+        inv,
+        identity.supports_macro_prefix_map,
+        re_roots_slice,
+        &prepend_flags,
+        &append_flags,
+    );
+    let mut cmd = tokio::process::Command::new(real_compiler);
+    cmd.args(&pp_args)
+        .current_dir(cwd)
+        .env_remove("SHARDC_AUTH_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let out = cmd.output().await;
+    drop(_shim_guard);
+    let out = out.ok()?;
+    if !out.status.success() || stderr_mentions_date_time(&out.stderr) {
+        return None;
+    }
+
+    let re_norm = normalize_preprocessed_lines(&out.stdout, re_roots_slice);
+    let rewritten = if needs_intrin {
+        let (coalesced, _found) = coalesce_deferred_x86_intrin_markers(&re_norm);
+        coalesced
+    } else {
+        re_norm
+    };
+    if has_gcc_only_remote_clang_incompatible_builtins(&rewritten) {
+        return None;
+    }
+    Some(rewritten)
 }
 
 /// Strips GCC 11+ glibc `__attr_dealloc` expansions (`__attribute__ ((__malloc__ (dealloc, N)))`)
@@ -1889,6 +2184,16 @@ pub fn build_remote_c_request<'a>(
     } else {
         Cow::Borrowed(normalized_preprocessed)
     };
+
+    if crate::coordinator::validate::find_trusted_x86_intrin_splice_directive(
+        &target_triple,
+        &inv.language_mode,
+        remote_preprocessed.as_ref(),
+    )
+    .is_err()
+    {
+        return None;
+    }
 
     let preprocessed_digest = blake3::hash(remote_preprocessed.as_ref())
         .to_hex()
@@ -2247,6 +2552,44 @@ async fn execute_cc_with_daemon_client(
     start_instant: std::time::Instant,
 ) -> anyhow::Result<i32> {
     let mut remote_target: Option<String> = None;
+    let mut cached_has_clang_worker: Option<bool> = None;
+    let (needs_intrin, needs_fortify) =
+        gcc_has_fixable_remote_clang_builtins(args, normalized_pp);
+    let repreprocessed_for_remote = if allow_remote_c
+        && is_linux_x86_64_gcc_remote_candidate(inv, identity)
+        && (needs_intrin || needs_fortify)
+    {
+        let has_worker = dc
+            .has_clang_worker(
+                &config.client.coordinator_url,
+                "x86_64-unknown-linux-gnu",
+                &inv.language_mode,
+            )
+            .await
+            .unwrap_or(false);
+        cached_has_clang_worker = Some(has_worker);
+        if has_worker {
+            try_repreprocess_gcc_for_remote_clang(
+                real_compiler,
+                args,
+                inv,
+                identity,
+                cwd,
+                roots,
+                needs_intrin,
+                needs_fortify,
+            )
+            .await
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let remote_pp_input = repreprocessed_for_remote
+        .as_deref()
+        .unwrap_or(normalized_pp);
+
     let c_fallback_reason: Option<String> = if !allow_remote_c {
         Some("remote_c_disabled".to_string())
     } else if let Some((remote_req, remote_pp)) = build_remote_c_request(
@@ -2255,20 +2598,25 @@ async fn execute_cc_with_daemon_client(
         identity,
         roots,
         env,
-        normalized_pp,
+        remote_pp_input,
         rel_path,
         config.client.no_cache,
     ) {
         remote_target = Some(remote_req.target_triple.clone());
-        if dc
-            .has_clang_worker(
-                &config.client.coordinator_url,
-                &remote_req.target_triple,
-                &remote_req.language,
-            )
-            .await
-            .unwrap_or(false)
+        let has_worker = match cached_has_clang_worker
+            .filter(|_| remote_req.target_triple == "x86_64-unknown-linux-gnu")
         {
+            Some(cached) => cached,
+            None => dc
+                .has_clang_worker(
+                    &config.client.coordinator_url,
+                    &remote_req.target_triple,
+                    &remote_req.language,
+                )
+                .await
+                .unwrap_or(false),
+        };
+        if has_worker {
             match dc
                 .execute_c_remote(
                     &config.client.coordinator_url,
@@ -6054,5 +6402,276 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn coalesce_deferred_x86_intrin_markers_normalizes_shim_and_builds_remote_c_request() {
+        let shim_dir = PathBuf::from("/tmp/shardc-intrin-shim-xyz");
+        let base_roots = vec![(
+            "/workspace/project".to_string(),
+            Cow::Borrowed("/__mr_cwd__"),
+        )];
+        let re_roots = build_repreprocess_roots_with_shim(&base_roots, &shim_dir);
+        let raw = format!(
+            "# 1 \"/workspace/project/src/simd.c\"\n\
+             # 1 \"{}/emmintrin.h\" 1 3 4\n\
+             __SHARDC_DEFER_X86_INTRIN__ emmintrin.h\n\
+             # 2 \"/workspace/project/src/simd.c\" 2\n\
+             # 1 \"{}/smmintrin.h\" 1 3 4\n\
+             __SHARDC_DEFER_X86_INTRIN__ smmintrin.h\n\
+             # 1 \"{}/emmintrin.h\" 1 3 4\n\
+             __SHARDC_DEFER_X86_INTRIN__ emmintrin.h\n\
+             int simd_ok(void) {{ return 0; }}\n",
+            shim_dir.display(),
+            shim_dir.display(),
+            shim_dir.display(),
+        );
+        let norm = normalize_preprocessed_lines(raw.as_bytes(), &re_roots);
+        let norm_str = String::from_utf8(norm.clone()).unwrap();
+        assert!(norm_str.contains("# 1 \"/__mr_intrin_shim__/emmintrin.h\" 1 3 4"));
+        assert!(norm_str.contains("# 1 \"/__mr_intrin_shim__/smmintrin.h\" 1 3 4"));
+        assert!(!norm_str.contains("/tmp/shardc-intrin-shim-xyz"));
+
+        let (coalesced, found) = coalesce_deferred_x86_intrin_markers(&norm);
+        assert!(found);
+        let coalesced_str = String::from_utf8(coalesced.clone()).unwrap();
+        assert_eq!(
+            coalesced_str.matches('\n').count(),
+            norm_str.matches('\n').count(),
+            "coalescing must preserve line count"
+        );
+        assert_eq!(
+            coalesced_str
+                .matches("/* shardc:splice-x86-intrin:v1 emmintrin.h,smmintrin.h */")
+                .count(),
+            1
+        );
+        assert!(!coalesced_str.contains("__SHARDC_DEFER_X86_INTRIN__"));
+
+        // Accepted by build_remote_c_request for x86_64 C and C++
+        let env = HashMap::new();
+        let gcc_c_identity = CompilerIdentity {
+            version_banner: "gcc (Ubuntu 15.1.0) 15.1.0".to_string(),
+            target_triple: "x86_64-linux-gnu".to_string(),
+            default_defines_digest: "0".repeat(64),
+            supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
+        };
+        let args_c = sargs(&["-O3", "-c", "simd.c", "-o", "simd.o"]);
+        let inv_c = match classify_cc_args(&args_c, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        let (req_c, out_c) = build_remote_c_request(
+            &args_c,
+            &inv_c,
+            &gcc_c_identity,
+            &base_roots,
+            &env,
+            &coalesced,
+            "simd.o",
+            false,
+        )
+        .expect("x86_64 C with valid splice directive must build ExecuteCRequest");
+        assert_eq!(req_c.target_triple, "x86_64-unknown-linux-gnu");
+        assert!(String::from_utf8_lossy(&out_c).contains("/* shardc:splice-x86-intrin:v1 emmintrin.h,smmintrin.h */"));
+
+        let args_cpp = sargs(&["-O3", "-c", "simd.cc", "-o", "simd.o"]);
+        let inv_cpp = match classify_cc_args(&args_cpp, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        assert!(
+            build_remote_c_request(
+                &args_cpp,
+                &inv_cpp,
+                &gcc_c_identity,
+                &base_roots,
+                &env,
+                &coalesced,
+                "simd.o",
+                false,
+            )
+            .is_some(),
+            "x86_64 C++ with valid splice directive must build ExecuteCRequest"
+        );
+
+        // Rejected by build_remote_c_request for Darwin
+        let darwin_identity = CompilerIdentity {
+            version_banner: "Apple clang version 16.0.0".to_string(),
+            target_triple: "arm64-apple-darwin24.0.0".to_string(),
+            default_defines_digest: "a".repeat(64),
+            supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
+        };
+        assert!(
+            build_remote_c_request(
+                &args_c,
+                &inv_c,
+                &darwin_identity,
+                &base_roots,
+                &env,
+                &coalesced,
+                "simd.o",
+                false,
+            )
+            .is_none(),
+            "Darwin must reject x86 intrinsic splice directives"
+        );
+    }
+
+    #[test]
+    fn has_gcc_only_builtins_fortify_flag_and_depfile_stripping() {
+        assert!(has_gcc_only_remote_clang_incompatible_builtins(
+            b"extern __inline void f() { __builtin_va_arg_pack(); }"
+        ));
+
+        let no_fortify_args = sargs(&["-O3", "-c", "dict.c", "-o", "dict.o"]);
+        assert_eq!(
+            gcc_has_fixable_remote_clang_builtins(
+                &no_fortify_args,
+                b"__builtin_ia32_paddb128 __builtin_va_arg_pack()",
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            gcc_has_fixable_remote_clang_builtins(
+                &no_fortify_args,
+                b"__builtin_c23_va_start __builtin_ia32_paddb128 __builtin_va_arg_pack()",
+            ),
+            (false, false)
+        );
+
+        assert!(args_explicitly_configure_fortify_source(&sargs(&[
+            "-D_FORTIFY_SOURCE=2",
+            "-c",
+            "a.c"
+        ])));
+        assert!(args_explicitly_configure_fortify_source(&sargs(&[
+            "-D",
+            "_FORTIFY_SOURCE",
+            "-c",
+            "a.c"
+        ])));
+        assert!(args_explicitly_configure_fortify_source(&sargs(&[
+            "-U",
+            "_FORTIFY_SOURCE",
+            "-c",
+            "a.c"
+        ])));
+        assert!(!args_explicitly_configure_fortify_source(&sargs(&[
+            "-U",
+            "_FORTIFY_SOURCE_CUSTOM",
+            "-o",
+            "-D_FORTIFY_SOURCE",
+            "-c",
+            "a.c"
+        ])));
+
+        let env = HashMap::new();
+        let gcc_arm_identity = CompilerIdentity {
+            version_banner: "gcc (Ubuntu 15.1.0) 15.1.0".to_string(),
+            target_triple: "aarch64-linux-gnu".to_string(),
+            default_defines_digest: "0".repeat(64),
+            supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
+        };
+        let gcc_x86_identity = CompilerIdentity {
+            target_triple: "x86_64-linux-gnu".to_string(),
+            ..gcc_arm_identity.clone()
+        };
+        let inv_no_target = match classify_cc_args(&no_fortify_args, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        assert!(is_linux_x86_64_gcc_remote_candidate(
+            &inv_no_target,
+            &gcc_x86_identity
+        ));
+        assert!(!is_linux_x86_64_gcc_remote_candidate(
+            &inv_no_target,
+            &gcc_arm_identity
+        ));
+        let args_explicit_x86 = sargs(&[
+            "--target=x86_64-unknown-linux-gnu",
+            "-c",
+            "dict.c",
+            "-o",
+            "dict.o",
+        ]);
+        let inv_explicit_x86 = match classify_cc_args(&args_explicit_x86, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        assert!(is_linux_x86_64_gcc_remote_candidate(
+            &inv_explicit_x86,
+            &gcc_arm_identity
+        ));
+        let args_explicit_arm = sargs(&[
+            "--target=aarch64-unknown-linux-gnu",
+            "-c",
+            "dict.c",
+            "-o",
+            "dict.o",
+        ]);
+        let inv_explicit_arm = match classify_cc_args(&args_explicit_arm, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        assert!(!is_linux_x86_64_gcc_remote_candidate(
+            &inv_explicit_arm,
+            &gcc_x86_identity
+        ));
+
+        let dep_args = sargs(&[
+            "-O3",
+            "-MD",
+            "-MMD",
+            "-MP",
+            "-MF",
+            "dict.d",
+            "-MT",
+            "dict.o",
+            "-MQ",
+            "dict.o",
+            "-MFattached.d",
+            "-include",
+            "config.h",
+            "-I",
+            "/inc",
+            "-c",
+            "dict.c",
+            "-o",
+            "dict.o",
+        ]);
+        let dep_inv = match classify_cc_args(&dep_args, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        let re_args = build_repreprocess_args_without_depfiles(
+            &dep_args,
+            &dep_inv,
+            false,
+            &[],
+            &sargs(&["-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0"]),
+            &sargs(&["-isystem", "/tmp/shim"]),
+        );
+        assert_eq!(
+            re_args,
+            vec![
+                "-U_FORTIFY_SOURCE",
+                "-D_FORTIFY_SOURCE=0",
+                "-O3",
+                "-include",
+                "config.h",
+                "-I",
+                "/inc",
+                "-E",
+                "dict.c",
+                "-Wdate-time",
+                "-isystem",
+                "/tmp/shim",
+            ]
+        );
     }
 }
