@@ -50,14 +50,92 @@ const TMP_PLACEHOLDER: &str = "/__shardc__/tmp";
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn private_build_script_jobserver_tokens(remote_c_compiles: bool) -> usize {
-    let local_cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
     if remote_c_compiles {
-        local_cores.clamp(32, 64)
+        64
     } else {
-        local_cores.clamp(1, 64)
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 64)
     }
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const MIN_OBSERVER_TMPFS_FREE_BYTES: u128 = 256 * 1024 * 1024;
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn path_is_usable_exec_tmpfs(dir: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is valid writable memory.
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return false;
+    }
+    // Cast both sides to `u64` for cross-libc compatibility (`f_type` is `i64` on glibc, `u64` on musl).
+    if (stat.f_type as u64) != (libc::TMPFS_MAGIC as u64) {
+        return false;
+    }
+    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated path and `vfs` is valid writable memory.
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut vfs) } != 0 {
+        return false;
+    }
+    if (vfs.f_flag & (libc::ST_NOEXEC | libc::ST_RDONLY)) != 0 {
+        return false;
+    }
+    let free_bytes = u128::from(vfs.f_bavail).saturating_mul(u128::from(vfs.f_frsize));
+    free_bytes >= MIN_OBSERVER_TMPFS_FREE_BYTES
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn try_prepare_secure_dir_in(base: &Path, uid: u32) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let candidate = base.join(format!("shardc-bs-tmp-{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    let meta = std::fs::symlink_metadata(&candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+        return None;
+    }
+    if (meta.permissions().mode() & 0o777) != 0o700 {
+        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700)).ok()?;
+        let recheck = std::fs::symlink_metadata(&candidate).ok()?;
+        if recheck.file_type().is_symlink()
+            || !recheck.is_dir()
+            || recheck.uid() != uid
+            || (recheck.permissions().mode() & 0o777) != 0o700
+        {
+            return None;
+        }
+    }
+    Some(candidate)
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn try_prepare_secure_tmpfs_parent(base: &Path, uid: u32) -> Option<PathBuf> {
+    if !path_is_usable_exec_tmpfs(base) {
+        return None;
+    }
+    try_prepare_secure_dir_in(base, uid)
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn resolve_observer_private_tmp_parent(data_dir: &Path) -> PathBuf {
+    // SAFETY: `geteuid` is always safe to call and has no failure modes.
+    let uid = unsafe { libc::geteuid() };
+    for base in [Path::new("/tmp"), Path::new("/dev/shm")] {
+        if let Some(dir) = try_prepare_secure_tmpfs_parent(base, uid) {
+            return dir;
+        }
+    }
+    data_dir.join("client").join("tmp")
 }
 
 /// Encodes `variant` as prost bytes and zstd-compresses at level 3 (matching
@@ -5506,7 +5584,7 @@ where
         let observer_cfg = crate::client::build_script_observer::ObserverConfig {
             manifest_dir: manifest_dir.clone(),
             out_dir: out_dir.clone(),
-            private_tmp_parent: data_dir.join("client").join("tmp"),
+            private_tmp_parent: resolve_observer_private_tmp_parent(&data_dir),
             real_binary_path: real_binary_path.clone(),
             rustc_sysroot: meta.rustc_sysroot.as_deref().map(PathBuf::from),
             cargo_host_target_lib_dirs: cargo_host_target_lib_dirs.clone(),
@@ -11495,5 +11573,67 @@ fn main() {
             .unwrap(),
             CaptureBuildScriptOutcome::Disqualified("out_dir_path_leak")
         ));
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn private_build_script_jobserver_tokens_and_secure_tmpfs_parent() {
+        assert_eq!(private_build_script_jobserver_tokens(true), 64);
+        assert!(private_build_script_jobserver_tokens(false) >= 1);
+
+        // SAFETY: `geteuid` is always safe to call and has no failure modes.
+        let uid = unsafe { libc::geteuid() };
+
+        // 1. Fresh creation produces existing dir with 0o700, and loosened permissions are repaired.
+        let tmp = TempDir::new().unwrap();
+        let base_ok = tmp.path().join("ok");
+        fs::create_dir_all(&base_ok).unwrap();
+        let created = try_prepare_secure_dir_in(&base_ok, uid).expect("fresh secure dir");
+        let meta = fs::symlink_metadata(&created).unwrap();
+        assert!(!meta.file_type().is_symlink() && meta.is_dir());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+
+        for loose_mode in [0o755, 0o500] {
+            fs::set_permissions(&created, fs::Permissions::from_mode(loose_mode)).unwrap();
+            let repaired =
+                try_prepare_secure_dir_in(&base_ok, uid).expect("repaired secure dir");
+            assert_eq!(repaired, created);
+            let recheck = fs::symlink_metadata(&repaired).unwrap();
+            assert_eq!(recheck.permissions().mode() & 0o777, 0o700);
+        }
+
+        // 2. Pre-placed symlink returns None.
+        let base_symlink = tmp.path().join("symlink_case");
+        fs::create_dir_all(&base_symlink).unwrap();
+        let symlink_target = tmp.path().join("target_dir");
+        fs::create_dir_all(&symlink_target).unwrap();
+        std::os::unix::fs::symlink(
+            &symlink_target,
+            base_symlink.join(format!("shardc-bs-tmp-{uid}")),
+        )
+        .unwrap();
+        assert_eq!(try_prepare_secure_dir_in(&base_symlink, uid), None);
+
+        // 3. Pre-placed regular file returns None.
+        let base_file = tmp.path().join("file_case");
+        fs::create_dir_all(&base_file).unwrap();
+        fs::write(base_file.join(format!("shardc-bs-tmp-{uid}")), b"not-a-dir").unwrap();
+        assert_eq!(try_prepare_secure_dir_in(&base_file, uid), None);
+
+        // 4. resolve_observer_private_tmp_parent returns either data_dir/client/tmp or a
+        //    non-symlink 0o700 directory under /tmp or /dev/shm.
+        let tmp_data_dir = tmp.path().join("data");
+        let resolved = resolve_observer_private_tmp_parent(&tmp_data_dir);
+        let fallback = tmp_data_dir.join("client").join("tmp");
+        if resolved != fallback {
+            assert!(
+                resolved.starts_with("/tmp") || resolved.starts_with("/dev/shm"),
+                "expected tmpfs parent under /tmp or /dev/shm, got {}",
+                resolved.display()
+            );
+            let rmeta = fs::symlink_metadata(&resolved).unwrap();
+            assert!(!rmeta.file_type().is_symlink() && rmeta.is_dir());
+            assert_eq!(rmeta.permissions().mode() & 0o777, 0o700);
+        }
     }
 }
