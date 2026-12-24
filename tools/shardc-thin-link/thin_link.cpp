@@ -1,3 +1,4 @@
+#include "summary_cache.h"
 #include "thin_link.h"
 
 #include "llvm/ADT/DenseMap.h"
@@ -11,6 +12,7 @@
 #include "llvm/LTO/LTO.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/IPO/FunctionAttrs.h"
 #include "llvm/Transforms/IPO/FunctionImport.h"
@@ -65,6 +67,21 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
   llvm::ModuleSummaryIndex CombinedIndex(/*HaveGVs=*/false);
 
   for (ResolvedBitcodeModule &mod : resolved.bitcode_modules) {
+    if (mod.cached_summary.has_value()) {
+      if (apply_cached_summary_module(*mod.cached_summary, mod.canonical_path,
+                                      CombinedIndex)) {
+        continue;
+      }
+      mod.cached_summary.reset();
+      auto buf_or_err = llvm::MemoryBuffer::getFile(mod.path);
+      if (std::error_code buf_ec = buf_or_err.getError()) {
+        err = "failed to read bitcode '" + mod.path +
+              "' during cache fallback: " + buf_ec.message();
+        return kExitError;
+      }
+      mod.buffer = std::move(*buf_or_err);
+    }
+
     if (!mod.buffer) {
       err = "missing bitcode buffer for '" + mod.path + "'";
       return kExitError;

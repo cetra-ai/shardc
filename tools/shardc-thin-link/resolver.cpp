@@ -1,6 +1,8 @@
 #include "resolver.h"
+#include "summary_cache.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
@@ -9,6 +11,7 @@
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/IR/Comdat.h"
 #include "llvm/IR/GlobalValue.h"
+#include "llvm/IR/ModuleSummaryIndex.h"
 #include "llvm/IR/RuntimeLibcalls.h"
 #include "llvm/LTO/LTO.h"
 #include "llvm/Object/Archive.h"
@@ -24,6 +27,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -111,6 +115,7 @@ struct ScannedFile {
 
   // Used for Bitcode.
   std::unique_ptr<llvm::MemoryBuffer> bc_buffer;
+  std::optional<CachedSummaryModule> cached_summary;
   std::string bc_target_triple;
   std::vector<ScannedBitcodeSym> bc_syms;
 
@@ -852,11 +857,16 @@ int parse_archive_member(const llvm::object::Archive::Child &child,
 }
 
 int scan_file_recursive(const std::string &path,
+                        const std::string &canonical_path,
+                        const std::string &blake3_digest,
                         const std::string &manifest_triple,
+                        const std::string &summary_cache_dir,
                         bool whole_archive,
                         bool allow_bitcode,
                         int script_depth,
                         std::vector<ScannedFile> &out_files,
+                        std::atomic<size_t> *cache_hits,
+                        std::atomic<size_t> *cache_misses,
                         std::string &err);
 
 struct ScriptToken {
@@ -971,9 +981,11 @@ int parse_script_group_items(const std::vector<ScriptToken> &tokens,
       target_path = (script_dir / target_path).lexically_normal();
     }
 
-    int rc = scan_file_recursive(target_path.string(), manifest_triple,
-                                 whole_archive, /*allow_bitcode=*/false,
-                                 script_depth + 1, out_files, err);
+    int rc = scan_file_recursive(
+        target_path.string(), /*canonical_path=*/"", /*blake3_digest=*/"",
+        manifest_triple, /*summary_cache_dir=*/"", whole_archive,
+        /*allow_bitcode=*/false, script_depth + 1, out_files,
+        /*cache_hits=*/nullptr, /*cache_misses=*/nullptr, err);
     if (rc != kExitOk) {
       return rc;
     }
@@ -1080,12 +1092,60 @@ int scan_linker_script(llvm::StringRef raw,
 }
 
 int scan_file_recursive(const std::string &path,
+                        const std::string &canonical_path,
+                        const std::string &blake3_digest,
                         const std::string &manifest_triple,
+                        const std::string &summary_cache_dir,
                         bool whole_archive,
                         bool allow_bitcode,
                         int script_depth,
                         std::vector<ScannedFile> &out_files,
+                        std::atomic<size_t> *cache_hits,
+                        std::atomic<size_t> *cache_misses,
                         std::string &err) {
+  const bool can_use_cache = allow_bitcode && script_depth == 0 &&
+                             !summary_cache_dir.empty() &&
+                             is_valid_blake3_hex(blake3_digest);
+  if (can_use_cache) {
+    CachedBitcodeData cached;
+    if (try_load_summary_cache_entry(summary_cache_dir, blake3_digest,
+                                     canonical_path, manifest_triple,
+                                     cached)) {
+      ScannedFile file;
+      file.kind = ScannedFileKind::Bitcode;
+      file.path = path;
+      file.bc_target_triple = std::move(cached.target_triple);
+      file.comdat_groups.reserve(cached.comdat_groups.size());
+      for (CachedComdatGroup &grp : cached.comdat_groups) {
+        file.comdat_groups.push_back(
+            ComdatGroup{std::move(grp.name), grp.no_deduplicate});
+      }
+      file.bc_syms.reserve(cached.syms.size());
+      for (CachedBitcodeSym &cs : cached.syms) {
+        ScannedBitcodeSym s;
+        s.name = std::move(cs.name);
+        s.guid = cs.guid;
+        s.ir_name_empty = cs.ir_name_empty;
+        s.is_undefined = cs.is_undefined;
+        s.strength = static_cast<SymStrength>(cs.strength);
+        s.is_used = cs.is_used;
+        s.is_libcall = cs.is_libcall;
+        s.visibility =
+            static_cast<llvm::GlobalValue::VisibilityTypes>(cs.visibility);
+        s.section_name = std::move(cs.section_name);
+        s.comdat_idx = cs.comdat_idx;
+        s.common_size = cs.common_size;
+        file.bc_syms.push_back(std::move(s));
+      }
+      file.cached_summary = std::move(cached.summary);
+      out_files.push_back(std::move(file));
+      if (cache_hits) {
+        cache_hits->fetch_add(1, std::memory_order_relaxed);
+      }
+      return kExitOk;
+    }
+  }
+
   auto buf_or_err = llvm::MemoryBuffer::getFile(path);
   if (std::error_code ec = buf_or_err.getError()) {
     err = "failed to read input file '" + path + "': " + ec.message();
@@ -1182,6 +1242,51 @@ int scan_file_recursive(const std::string &path,
       s.section_name.assign(sec_name.data(), sec_name.size());
       s.comdat_idx = sym.getComdatIndex();
       file.bc_syms.push_back(std::move(s));
+    }
+
+    if (can_use_cache) {
+      if (cache_misses) {
+        cache_misses->fetch_add(1, std::memory_order_relaxed);
+      }
+      llvm::ModuleSummaryIndex single_idx(/*HaveGVs=*/false);
+      if (llvm::Error read_err =
+              contents_or_err->Mods[0].readSummary(single_idx, canonical_path)) {
+        llvm::consumeError(std::move(read_err));
+      } else {
+        CachedSummaryModule cached_summary;
+        if (extract_cached_summary_module(single_idx, canonical_path,
+                                          cached_summary)) {
+          const std::string effective_triple =
+              manifest_triple.empty() ? file.bc_target_triple : manifest_triple;
+          CachedBitcodeData cached_data;
+          cached_data.target_triple = file.bc_target_triple;
+          cached_data.comdat_groups.reserve(file.comdat_groups.size());
+          for (const ComdatGroup &grp : file.comdat_groups) {
+            cached_data.comdat_groups.push_back(
+                CachedComdatGroup{grp.name, grp.no_deduplicate});
+          }
+          cached_data.syms.reserve(file.bc_syms.size());
+          for (const ScannedBitcodeSym &s : file.bc_syms) {
+            CachedBitcodeSym cs;
+            cs.name = s.name;
+            cs.guid = s.guid;
+            cs.ir_name_empty = s.ir_name_empty;
+            cs.is_undefined = s.is_undefined;
+            cs.strength = static_cast<uint8_t>(s.strength);
+            cs.is_used = s.is_used;
+            cs.is_libcall = s.is_libcall;
+            cs.visibility = static_cast<uint8_t>(s.visibility);
+            cs.section_name = s.section_name;
+            cs.comdat_idx = s.comdat_idx;
+            cs.common_size = s.common_size;
+            cached_data.syms.push_back(std::move(cs));
+          }
+          cached_data.summary = std::move(cached_summary);
+          (void)write_summary_cache_entry_atomic(
+              summary_cache_dir, blake3_digest, canonical_path,
+              effective_triple, cached_data);
+        }
+      }
     }
 
     out_files.push_back(std::move(file));
@@ -1865,6 +1970,7 @@ private:
       mod.path = entry.path;
       mod.canonical_path = entry.canonical_path;
       mod.buffer = std::move(f.bc_buffer);
+      mod.cached_summary = std::move(f.cached_summary);
       mod.symbols.resize(f.bc_syms.size());
 
       llvm::DenseSet<llvm::GlobalValue::GUID> &mod_prevailing =
@@ -1975,7 +2081,8 @@ private:
 int resolve_link_inputs(const ThinLinkManifest &manifest,
                         unsigned num_threads,
                         ResolutionResult &out,
-                        std::string &err) {
+                        std::string &err,
+                        const std::string &summary_cache_dir) {
   out = ResolutionResult{};
   err.clear();
 
@@ -2007,6 +2114,8 @@ int resolve_link_inputs(const ThinLinkManifest &manifest,
   }
 
   std::vector<ScannedInput> scanned(manifest.inputs.size());
+  std::atomic<size_t> cache_hits{0};
+  std::atomic<size_t> cache_misses{0};
   if (!file_indices.empty()) {
     unsigned workers = std::min<unsigned>(
         std::max(1u, num_threads), static_cast<unsigned>(file_indices.size()));
@@ -2021,9 +2130,11 @@ int resolve_link_inputs(const ThinLinkManifest &manifest,
         size_t idx = file_indices[pos];
         ScannedInput &slot = scanned[idx];
         slot.status = scan_file_recursive(
-            manifest.inputs[idx].path, manifest.target_triple,
-            entry_whole_archive[idx], /*allow_bitcode=*/true,
-            /*script_depth=*/0, slot.files, slot.err);
+            manifest.inputs[idx].path, manifest.inputs[idx].canonical_path,
+            manifest.inputs[idx].blake3_digest, manifest.target_triple,
+            summary_cache_dir, entry_whole_archive[idx], /*allow_bitcode=*/true,
+            /*script_depth=*/0, slot.files, &cache_hits, &cache_misses,
+            slot.err);
       }
     };
 
@@ -2049,7 +2160,12 @@ int resolve_link_inputs(const ThinLinkManifest &manifest,
   }
 
   SymbolResolver resolver(manifest, version_script, scanned);
-  return resolver.run(out, err);
+  int resolve_rc = resolver.run(out, err);
+  if (resolve_rc == kExitOk) {
+    out.summary_cache_hits = cache_hits.load(std::memory_order_relaxed);
+    out.summary_cache_misses = cache_misses.load(std::memory_order_relaxed);
+  }
+  return resolve_rc;
 }
 
 } // namespace shardc

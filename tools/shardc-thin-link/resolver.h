@@ -1,6 +1,7 @@
 #pragma once
 
 #include "manifest.h"
+#include "summary_cache.h"
 
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringMap.h"
@@ -10,6 +11,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -33,6 +35,8 @@ struct ResolvedBitcodeModule {
   std::string canonical_path;
   // Owned buffer kept alive for M1-3 BitcodeModule::readSummary without re-reading disk!
   std::unique_ptr<llvm::MemoryBuffer> buffer;
+  // Lossless cached module summary (buffer is null on cache hit).
+  std::optional<CachedSummaryModule> cached_summary;
   // Per-symbol resolution parallel to llvm::lto::InputFile::symbols()
   std::vector<ResolvedBitcodeSymbol> symbols;
 };
@@ -53,6 +57,8 @@ struct ResolutionResult {
   // All non-zero global GUIDs seen in IRSymtab across participating bitcode modules
   // (distinguishes non-prevailing global symbols from internal/local symbols in PrevailingType)
   llvm::DenseSet<llvm::GlobalValue::GUID> all_seen_bitcode_guids;
+  size_t summary_cache_hits = 0;
+  size_t summary_cache_misses = 0;
 };
 
 // Returns kExitOk, kExitUnsupported (2) on fat-LTO .o / bitcode-in-archive / complex version script,
@@ -60,6 +66,7 @@ struct ResolutionResult {
 int resolve_link_inputs(const ThinLinkManifest &manifest,
                         unsigned num_threads,
                         ResolutionResult &out,
-                        std::string &err);
+                        std::string &err,
+                        const std::string &summary_cache_dir = "");
 
 } // namespace shardc
