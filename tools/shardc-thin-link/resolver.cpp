@@ -7,6 +7,7 @@
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/BinaryFormat/Magic.h"
 #include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/IR/Comdat.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/RuntimeLibcalls.h"
 #include "llvm/LTO/LTO.h"
@@ -35,6 +36,7 @@ namespace {
 
 constexpr int kMaxLinkerScriptDepth = 8;
 constexpr size_t kNoIndex = std::numeric_limits<size_t>::max();
+constexpr size_t kPartitionExternal = kNoIndex - 1;
 
 enum class OwnerKind {
   None,
@@ -53,15 +55,23 @@ enum class SymStrength : int {
 struct VersionScriptInfo {
   bool has_script = false;
   bool export_all = false;
+  bool has_local_star = false;
   llvm::StringSet<> globals;
+};
+
+struct ComdatGroup {
+  std::string name;
+  bool no_deduplicate = false;
 };
 
 struct ScannedElfSym {
   std::string name;
   bool is_undefined = false;
   SymStrength strength = SymStrength::Strong;
-  bool hidden_or_protected = false;
-  bool is_hidden = false;
+  uint64_t common_size = 0;
+  bool is_absolute = false;
+  int32_t comdat_group_idx = -1;
+  uint8_t visibility = llvm::ELF::STV_DEFAULT;
 };
 
 struct ScannedBitcodeSym {
@@ -74,6 +84,9 @@ struct ScannedBitcodeSym {
   bool is_libcall = false;
   llvm::GlobalValue::VisibilityTypes visibility =
       llvm::GlobalValue::DefaultVisibility;
+  std::string section_name;
+  int32_t comdat_idx = -1;
+  uint64_t common_size = 0;
 };
 
 struct ArchiveSymEntry {
@@ -83,18 +96,22 @@ struct ArchiveSymEntry {
 
 struct ScannedArchiveMember {
   std::vector<ScannedElfSym> syms;
+  std::vector<ComdatGroup> comdat_groups;
 };
 
 struct ScannedFile {
   ScannedFileKind kind = ScannedFileKind::ElfObject;
   std::string path;
-  bool force_as_needed = false;
 
   // Used for ElfObject and ElfShared.
   std::vector<ScannedElfSym> elf_syms;
 
+  // Used for ElfObject and Bitcode.
+  std::vector<ComdatGroup> comdat_groups;
+
   // Used for Bitcode.
   std::unique_ptr<llvm::MemoryBuffer> bc_buffer;
+  std::string bc_target_triple;
   std::vector<ScannedBitcodeSym> bc_syms;
 
   // Used for Archive.
@@ -354,29 +371,163 @@ int parse_version_script(const std::string &path,
   }
 
   out.has_script = true;
+  out.has_local_star = saw_local_star;
   return kExitOk;
 }
 
-int extract_elf_symbols(const llvm::object::ELFObjectFileBase *elf_obj,
-                        bool dynamic,
+template <class Fn>
+int dispatch_elf_object(const llvm::object::ELFObjectFileBase *elf_obj,
                         const std::string &path,
-                        std::vector<ScannedElfSym> &out_syms,
-                        std::string &err) {
-  auto range =
-      dynamic ? elf_obj->getDynamicSymbolIterators() : elf_obj->symbols();
-  for (const llvm::object::ELFSymbolRef &sym : range) {
-    llvm::Expected<uint32_t> flags_or_err = sym.getFlags();
-    if (!flags_or_err) {
-      err = "failed reading ELF symbol flags in '" + path +
-            "': " + llvm::toString(flags_or_err.takeError());
+                        std::string &err,
+                        Fn &&fn) {
+  if (const auto *e =
+          llvm::dyn_cast<llvm::object::ELF64LEObjectFile>(elf_obj)) {
+    return fn(*e);
+  }
+  if (const auto *e =
+          llvm::dyn_cast<llvm::object::ELF32LEObjectFile>(elf_obj)) {
+    return fn(*e);
+  }
+  if (const auto *e =
+          llvm::dyn_cast<llvm::object::ELF64BEObjectFile>(elf_obj)) {
+    return fn(*e);
+  }
+  if (const auto *e =
+          llvm::dyn_cast<llvm::object::ELF32BEObjectFile>(elf_obj)) {
+    return fn(*e);
+  }
+  err = "unsupported ELF class/endianness in '" + path + "'";
+  return kExitUnsupported;
+}
+
+template <class ELFT>
+int extract_elf_relocatable_impl(
+    const llvm::object::ELFObjectFile<ELFT> &elf_obj,
+    const std::string &path,
+    std::vector<ScannedElfSym> &out_syms,
+    std::vector<ComdatGroup> &out_comdat_groups,
+    std::string &err) {
+  const llvm::object::ELFFile<ELFT> &ElfFile = elf_obj.getELFFile();
+  auto secs_or_err = ElfFile.sections();
+  if (!secs_or_err) {
+    err = "failed reading ELF sections in '" + path +
+          "': " + llvm::toString(secs_or_err.takeError());
+    return kExitError;
+  }
+  const auto &secs = *secs_or_err;
+
+  const typename ELFT::Shdr *symtab_sec = nullptr;
+  const typename ELFT::Shdr *shndx_sec = nullptr;
+  for (const auto &sec : secs) {
+    if (sec.sh_type == llvm::ELF::SHT_SYMTAB && !symtab_sec) {
+      symtab_sec = &sec;
+    } else if (sec.sh_type == llvm::ELF::SHT_SYMTAB_SHNDX && !shndx_sec) {
+      shndx_sec = &sec;
+    }
+  }
+  if (!symtab_sec) {
+    return kExitOk;
+  }
+
+  auto syms_or_err = ElfFile.symbols(symtab_sec);
+  if (!syms_or_err) {
+    err = "failed reading ELF symbol table in '" + path +
+          "': " + llvm::toString(syms_or_err.takeError());
+    return kExitError;
+  }
+  const auto syms = *syms_or_err;
+
+  auto strtab_or_err = ElfFile.getStringTableForSymtab(*symtab_sec, secs);
+  if (!strtab_or_err) {
+    err = "failed reading ELF string table in '" + path +
+          "': " + llvm::toString(strtab_or_err.takeError());
+    return kExitError;
+  }
+  llvm::StringRef strtab = *strtab_or_err;
+
+  llvm::ArrayRef<typename ELFT::Word> shndx_arr;
+  if (shndx_sec) {
+    auto shndx_or_err = ElfFile.getSHNDXTable(*shndx_sec, secs);
+    if (!shndx_or_err) {
+      err = "failed reading SHT_SYMTAB_SHNDX in '" + path +
+            "': " + llvm::toString(shndx_or_err.takeError());
       return kExitError;
     }
-    uint32_t flags = *flags_or_err;
-    if (!(flags & llvm::object::SymbolRef::SF_Global)) {
+    shndx_arr = *shndx_or_err;
+  }
+  llvm::object::DataRegion<typename ELFT::Word> shndx_table(shndx_arr);
+
+  llvm::DenseMap<uint32_t, int32_t> sec_to_comdat;
+  for (const auto &sec : secs) {
+    if (sec.sh_type != llvm::ELF::SHT_GROUP) {
+      continue;
+    }
+    auto entries_or_err =
+        ElfFile.template getSectionContentsAsArray<typename ELFT::Word>(sec);
+    if (!entries_or_err) {
+      err = "failed reading SHT_GROUP in '" + path +
+            "': " + llvm::toString(entries_or_err.takeError());
+      return kExitError;
+    }
+    llvm::ArrayRef<typename ELFT::Word> entries = *entries_or_err;
+    if (entries.empty()) {
+      continue;
+    }
+    if ((entries[0] & llvm::ELF::GRP_COMDAT) == 0) {
       continue;
     }
 
-    llvm::Expected<llvm::StringRef> name_or_err = sym.getName();
+    if (sec.sh_link >= secs.size()) {
+      err = "invalid SHT_GROUP sh_link in '" + path + "'";
+      return kExitError;
+    }
+    const auto &group_symtab_sec = secs[sec.sh_link];
+    typename ELFT::SymRange group_syms = syms;
+    llvm::StringRef group_strtab = strtab;
+    if (&group_symtab_sec != symtab_sec) {
+      auto gsyms_or_err = ElfFile.symbols(&group_symtab_sec);
+      if (!gsyms_or_err) {
+        err = "failed reading SHT_GROUP symbol table in '" + path +
+              "': " + llvm::toString(gsyms_or_err.takeError());
+        return kExitError;
+      }
+      group_syms = *gsyms_or_err;
+      auto gstr_or_err =
+          ElfFile.getStringTableForSymtab(group_symtab_sec, secs);
+      if (!gstr_or_err) {
+        err = "failed reading SHT_GROUP string table in '" + path +
+              "': " + llvm::toString(gstr_or_err.takeError());
+        return kExitError;
+      }
+      group_strtab = *gstr_or_err;
+    }
+
+    if (sec.sh_info >= group_syms.size()) {
+      err = "invalid SHT_GROUP sh_info symbol index in '" + path + "'";
+      return kExitError;
+    }
+    auto sig_or_err = group_syms[sec.sh_info].getName(group_strtab);
+    if (!sig_or_err) {
+      err = "failed reading SHT_GROUP signature symbol name in '" + path +
+            "': " + llvm::toString(sig_or_err.takeError());
+      return kExitError;
+    }
+
+    int32_t group_idx = static_cast<int32_t>(out_comdat_groups.size());
+    out_comdat_groups.push_back(
+        ComdatGroup{sig_or_err->str(), /*no_deduplicate=*/false});
+    for (size_t k = 1; k < entries.size(); ++k) {
+      sec_to_comdat.try_emplace(static_cast<uint32_t>(entries[k]), group_idx);
+    }
+  }
+
+  for (size_t i = 1; i < syms.size(); ++i) {
+    const typename ELFT::Sym &sym = syms[i];
+    if (sym.getBinding() == llvm::ELF::STB_LOCAL) {
+      continue;
+    }
+
+    auto name_or_err = sym.getName(strtab);
     if (!name_or_err) {
       err = "failed reading ELF symbol name in '" + path +
             "': " + llvm::toString(name_or_err.takeError());
@@ -388,23 +539,221 @@ int extract_elf_symbols(const llvm::object::ELFObjectFileBase *elf_obj,
 
     ScannedElfSym entry;
     entry.name.assign(name_or_err->data(), name_or_err->size());
-    entry.is_undefined = (flags & llvm::object::SymbolRef::SF_Undefined) != 0;
-    if (flags & llvm::object::SymbolRef::SF_Common) {
+    entry.is_undefined = sym.isUndefined();
+    const bool is_common = sym.isCommon();
+    entry.is_absolute = sym.isAbsolute();
+    if (is_common) {
       entry.strength = SymStrength::Common;
-    } else if ((flags & llvm::object::SymbolRef::SF_Weak) ||
-               sym.getBinding() == llvm::ELF::STB_WEAK) {
+      entry.common_size = static_cast<uint64_t>(sym.st_size);
+    } else if (sym.getBinding() == llvm::ELF::STB_WEAK ||
+               sym.getBinding() == llvm::ELF::STB_GNU_UNIQUE) {
       entry.strength = SymStrength::Weak;
     } else {
       entry.strength = SymStrength::Strong;
     }
+    entry.visibility = sym.getVisibility();
 
-    uint8_t vis = sym.getOther() & 0x3;
-    entry.is_hidden =
-        (vis == llvm::ELF::STV_HIDDEN || vis == llvm::ELF::STV_INTERNAL);
-    entry.hidden_or_protected =
-        entry.is_hidden || (vis == llvm::ELF::STV_PROTECTED);
+    if (!entry.is_undefined && !is_common && !entry.is_absolute &&
+        !sec_to_comdat.empty()) {
+      auto sec_idx_or_err = ElfFile.getSectionIndex(sym, syms, shndx_table);
+      if (!sec_idx_or_err) {
+        err = "failed reading ELF symbol section index in '" + path +
+              "': " + llvm::toString(sec_idx_or_err.takeError());
+        return kExitError;
+      }
+      if (auto it = sec_to_comdat.find(*sec_idx_or_err);
+          it != sec_to_comdat.end()) {
+        entry.comdat_group_idx = it->second;
+      }
+    }
 
     out_syms.push_back(std::move(entry));
+  }
+  return kExitOk;
+}
+
+template <class ELFT>
+int extract_elf_shared_impl(const llvm::object::ELFObjectFile<ELFT> &elf_obj,
+                            const std::string &path,
+                            std::vector<ScannedElfSym> &out_syms,
+                            std::string &err) {
+  const llvm::object::ELFFile<ELFT> &ElfFile = elf_obj.getELFFile();
+  auto secs_or_err = ElfFile.sections();
+  if (!secs_or_err) {
+    err = "failed reading ELF sections in '" + path +
+          "': " + llvm::toString(secs_or_err.takeError());
+    return kExitError;
+  }
+  const auto &secs = *secs_or_err;
+
+  const typename ELFT::Shdr *dynsym_sec = nullptr;
+  const typename ELFT::Shdr *versym_sec = nullptr;
+  const typename ELFT::Shdr *verdef_sec = nullptr;
+  const typename ELFT::Shdr *verneed_sec = nullptr;
+  for (const auto &sec : secs) {
+    switch (sec.sh_type) {
+    case llvm::ELF::SHT_DYNSYM:
+      if (!dynsym_sec) {
+        dynsym_sec = &sec;
+      }
+      break;
+    case llvm::ELF::SHT_GNU_versym:
+      if (!versym_sec) {
+        versym_sec = &sec;
+      }
+      break;
+    case llvm::ELF::SHT_GNU_verdef:
+      if (!verdef_sec) {
+        verdef_sec = &sec;
+      }
+      break;
+    case llvm::ELF::SHT_GNU_verneed:
+      if (!verneed_sec) {
+        verneed_sec = &sec;
+      }
+      break;
+    default:
+      break;
+    }
+  }
+
+  if (!dynsym_sec) {
+    return kExitOk;
+  }
+
+  auto syms_or_err = ElfFile.symbols(dynsym_sec);
+  if (!syms_or_err) {
+    err = "failed reading SHT_DYNSYM in '" + path +
+          "': " + llvm::toString(syms_or_err.takeError());
+    return kExitError;
+  }
+  const auto syms = *syms_or_err;
+  if (syms.size() <= 1) {
+    return kExitOk;
+  }
+
+  auto strtab_or_err = ElfFile.getStringTableForSymtab(*dynsym_sec, secs);
+  if (!strtab_or_err) {
+    err = "failed reading dynamic string table in '" + path +
+          "': " + llvm::toString(strtab_or_err.takeError());
+    return kExitError;
+  }
+  llvm::StringRef strtab = *strtab_or_err;
+
+  llvm::ArrayRef<typename ELFT::Versym> versym;
+  llvm::SmallVector<std::optional<llvm::object::VersionEntry>, 0> version_map;
+  if (versym_sec) {
+    auto versym_or_err =
+        ElfFile.template getSectionContentsAsArray<typename ELFT::Versym>(
+            *versym_sec);
+    if (!versym_or_err) {
+      err = "failed reading SHT_GNU_versym in '" + path +
+            "': " + llvm::toString(versym_or_err.takeError());
+      return kExitError;
+    }
+    versym = *versym_or_err;
+    if (versym.size() != syms.size()) {
+      err = "SHT_GNU_versym size mismatch with SHT_DYNSYM in '" + path + "'";
+      return kExitError;
+    }
+    auto vmap_or_err = ElfFile.loadVersionMap(verneed_sec, verdef_sec);
+    if (!vmap_or_err) {
+      err = "failed loading ELF version map in '" + path +
+            "': " + llvm::toString(vmap_or_err.takeError());
+      return kExitError;
+    }
+    version_map = std::move(*vmap_or_err);
+  }
+
+  for (size_t i = 1; i < syms.size(); ++i) {
+    const typename ELFT::Sym &sym = syms[i];
+    if (sym.getBinding() == llvm::ELF::STB_LOCAL) {
+      continue;
+    }
+
+    auto name_or_err = sym.getName(strtab);
+    if (!name_or_err) {
+      err = "failed reading dynamic symbol name in '" + path +
+            "': " + llvm::toString(name_or_err.takeError());
+      return kExitError;
+    }
+    if (name_or_err->empty()) {
+      continue;
+    }
+
+    ScannedElfSym base;
+    base.is_undefined = sym.isUndefined();
+    if (sym.isCommon()) {
+      base.strength = SymStrength::Common;
+    } else if (sym.getBinding() == llvm::ELF::STB_WEAK ||
+               sym.getBinding() == llvm::ELF::STB_GNU_UNIQUE) {
+      base.strength = SymStrength::Weak;
+    } else {
+      base.strength = SymStrength::Strong;
+    }
+    base.visibility = sym.getVisibility();
+
+    const bool has_versym = !versym.empty();
+    const uint16_t ver =
+        has_versym ? static_cast<uint16_t>(versym[i].vs_index)
+                   : static_cast<uint16_t>(llvm::ELF::VER_NDX_GLOBAL);
+
+    if (base.is_undefined) {
+      if (!has_versym || ver == llvm::ELF::VER_NDX_LOCAL ||
+          ver == llvm::ELF::VER_NDX_GLOBAL) {
+        base.name.assign(name_or_err->data(), name_or_err->size());
+        out_syms.push_back(std::move(base));
+      } else {
+        bool is_default = false;
+        auto ver_or_err = ElfFile.getSymbolVersionByIndex(ver, is_default,
+                                                          version_map, std::nullopt);
+        if (!ver_or_err) {
+          err = "failed resolving dynamic symbol version for '" +
+                name_or_err->str() + "' in '" + path +
+                "': " + llvm::toString(ver_or_err.takeError());
+          return kExitError;
+        }
+        if (!ver_or_err->empty()) {
+          base.name = (llvm::Twine(*name_or_err) + "@" + *ver_or_err).str();
+        } else {
+          base.name.assign(name_or_err->data(), name_or_err->size());
+        }
+        out_syms.push_back(std::move(base));
+      }
+      continue;
+    }
+
+    // Defined symbol in SHT_DYNSYM.
+    if (has_versym && ver == llvm::ELF::VER_NDX_LOCAL) {
+      continue;
+    }
+    if (!has_versym || ver == llvm::ELF::VER_NDX_GLOBAL) {
+      base.name.assign(name_or_err->data(), name_or_err->size());
+      out_syms.push_back(std::move(base));
+      continue;
+    }
+
+    bool is_default = false;
+    auto ver_or_err = ElfFile.getSymbolVersionByIndex(ver, is_default,
+                                                      version_map, std::nullopt);
+    if (!ver_or_err) {
+      err = "failed resolving dynamic symbol version for '" +
+            name_or_err->str() + "' in '" + path +
+            "': " + llvm::toString(ver_or_err.takeError());
+      return kExitError;
+    }
+    if (!ver_or_err->empty()) {
+      ScannedElfSym versioned = base;
+      versioned.name = (llvm::Twine(*name_or_err) + "@" + *ver_or_err).str();
+      out_syms.push_back(std::move(versioned));
+      if (is_default) {
+        base.name.assign(name_or_err->data(), name_or_err->size());
+        out_syms.push_back(std::move(base));
+      }
+    } else {
+      base.name.assign(name_or_err->data(), name_or_err->size());
+      out_syms.push_back(std::move(base));
+    }
   }
   return kExitOk;
 }
@@ -412,6 +761,7 @@ int extract_elf_symbols(const llvm::object::ELFObjectFileBase *elf_obj,
 int parse_elf_relocatable_mem(llvm::MemoryBufferRef mb,
                               const std::string &path,
                               std::vector<ScannedElfSym> &out_syms,
+                              std::vector<ComdatGroup> &out_comdat_groups,
                               std::string &err) {
   llvm::Expected<std::unique_ptr<llvm::object::ObjectFile>> obj_or_err =
       llvm::object::ObjectFile::createELFObjectFile(mb);
@@ -442,7 +792,10 @@ int parse_elf_relocatable_mem(llvm::MemoryBufferRef mb,
     }
   }
 
-  return extract_elf_symbols(elf_obj, /*dynamic=*/false, path, out_syms, err);
+  return dispatch_elf_object(elf_obj, path, err, [&](const auto &typed_elf) {
+    return extract_elf_relocatable_impl(typed_elf, path, out_syms,
+                                        out_comdat_groups, err);
+  });
 }
 
 int parse_elf_shared_mem(llvm::MemoryBufferRef mb,
@@ -464,12 +817,15 @@ int parse_elf_shared_mem(llvm::MemoryBufferRef mb,
     return kExitError;
   }
 
-  return extract_elf_symbols(elf_obj, /*dynamic=*/true, path, out_syms, err);
+  return dispatch_elf_object(elf_obj, path, err, [&](const auto &typed_elf) {
+    return extract_elf_shared_impl(typed_elf, path, out_syms, err);
+  });
 }
 
 int parse_archive_member(const llvm::object::Archive::Child &child,
                          const std::string &archive_path,
                          std::vector<ScannedElfSym> &out_syms,
+                         std::vector<ComdatGroup> &out_comdat_groups,
                          std::string &err) {
   llvm::Expected<llvm::MemoryBufferRef> mb_or_err = child.getMemoryBufferRef();
   if (!mb_or_err) {
@@ -491,13 +847,13 @@ int parse_archive_member(const llvm::object::Archive::Child &child,
     return kExitUnsupported;
   }
 
-  return parse_elf_relocatable_mem(*mb_or_err, member_label, out_syms, err);
+  return parse_elf_relocatable_mem(*mb_or_err, member_label, out_syms,
+                                   out_comdat_groups, err);
 }
 
 int scan_file_recursive(const std::string &path,
                         const std::string &manifest_triple,
                         bool whole_archive,
-                        bool force_as_needed,
                         bool allow_bitcode,
                         int script_depth,
                         std::vector<ScannedFile> &out_files,
@@ -563,10 +919,15 @@ int parse_script_group_items(const std::vector<ScriptToken> &tokens,
                              const std::string &script_path,
                              const std::string &manifest_triple,
                              bool whole_archive,
-                             bool force_as_needed,
                              int script_depth,
+                             int nested_depth,
                              std::vector<ScannedFile> &out_files,
                              std::string &err) {
+  if (nested_depth > kMaxLinkerScriptDepth) {
+    err = "linker script AS_NEEDED nesting depth exceeded in '" + script_path +
+          "'";
+    return kExitUnsupported;
+  }
   if (pos >= tokens.size() || tokens[pos].quoted || tokens[pos].text != "(") {
     err = "expected '(' in linker script '" + script_path + "'";
     return kExitUnsupported;
@@ -587,7 +948,7 @@ int parse_script_group_items(const std::vector<ScriptToken> &tokens,
       ++pos;
       int rc = parse_script_group_items(
           tokens, pos, script_dir, script_path, manifest_triple, whole_archive,
-          /*force_as_needed=*/true, script_depth, out_files, err);
+          script_depth, nested_depth + 1, out_files, err);
       if (rc != kExitOk) {
         return rc;
       }
@@ -611,9 +972,8 @@ int parse_script_group_items(const std::vector<ScriptToken> &tokens,
     }
 
     int rc = scan_file_recursive(target_path.string(), manifest_triple,
-                                 whole_archive, force_as_needed,
-                                 /*allow_bitcode=*/false, script_depth + 1,
-                                 out_files, err);
+                                 whole_archive, /*allow_bitcode=*/false,
+                                 script_depth + 1, out_files, err);
     if (rc != kExitOk) {
       return rc;
     }
@@ -628,7 +988,6 @@ int scan_linker_script(llvm::StringRef raw,
                        const std::string &path,
                        const std::string &manifest_triple,
                        bool whole_archive,
-                       bool force_as_needed,
                        int script_depth,
                        std::vector<ScannedFile> &out_files,
                        std::string &err) {
@@ -700,8 +1059,8 @@ int scan_linker_script(llvm::StringRef raw,
       ++pos;
       rc = parse_script_group_items(tokens, pos, script_dir, path,
                                     manifest_triple, whole_archive,
-                                    force_as_needed, script_depth, out_files,
-                                    err);
+                                    script_depth, /*nested_depth=*/0,
+                                    out_files, err);
       if (rc != kExitOk) {
         return rc;
       }
@@ -723,7 +1082,6 @@ int scan_linker_script(llvm::StringRef raw,
 int scan_file_recursive(const std::string &path,
                         const std::string &manifest_triple,
                         bool whole_archive,
-                        bool force_as_needed,
                         bool allow_bitcode,
                         int script_depth,
                         std::vector<ScannedFile> &out_files,
@@ -731,6 +1089,9 @@ int scan_file_recursive(const std::string &path,
   auto buf_or_err = llvm::MemoryBuffer::getFile(path);
   if (std::error_code ec = buf_or_err.getError()) {
     err = "failed to read input file '" + path + "': " + ec.message();
+    if (script_depth > 0 && ec == std::errc::no_such_file_or_directory) {
+      return kExitUnsupported;
+    }
     return kExitError;
   }
   std::unique_ptr<llvm::MemoryBuffer> buf = std::move(*buf_or_err);
@@ -786,8 +1147,13 @@ int scan_file_recursive(const std::string &path,
     ScannedFile file;
     file.kind = ScannedFileKind::Bitcode;
     file.path = path;
-    file.force_as_needed = force_as_needed;
     file.bc_buffer = std::move(buf);
+    file.bc_target_triple = input->getTargetTriple().str();
+    for (const auto &entry : input->getComdatTable()) {
+      file.comdat_groups.push_back(
+          ComdatGroup{entry.first.str(),
+                      entry.second == llvm::Comdat::NoDeduplicate});
+    }
     file.bc_syms.reserve(input->symbols().size());
 
     for (const llvm::lto::InputFile::Symbol &sym : input->symbols()) {
@@ -803,6 +1169,7 @@ int scan_file_recursive(const std::string &path,
       s.is_undefined = sym.isUndefined();
       if (sym.isCommon()) {
         s.strength = SymStrength::Common;
+        s.common_size = sym.getCommonSize();
       } else if (sym.isWeak()) {
         s.strength = SymStrength::Weak;
       } else {
@@ -811,6 +1178,9 @@ int scan_file_recursive(const std::string &path,
       s.is_used = sym.isUsed();
       s.is_libcall = sym.isLibcall(tli, libcalls);
       s.visibility = sym.getVisibility();
+      llvm::StringRef sec_name = sym.getSectionName();
+      s.section_name.assign(sec_name.data(), sec_name.size());
+      s.comdat_idx = sym.getComdatIndex();
       file.bc_syms.push_back(std::move(s));
     }
 
@@ -822,9 +1192,8 @@ int scan_file_recursive(const std::string &path,
     ScannedFile file;
     file.kind = ScannedFileKind::ElfObject;
     file.path = path;
-    file.force_as_needed = force_as_needed;
     int rc = parse_elf_relocatable_mem(buf->getMemBufferRef(), path,
-                                       file.elf_syms, err);
+                                       file.elf_syms, file.comdat_groups, err);
     if (rc != kExitOk) {
       return rc;
     }
@@ -836,7 +1205,6 @@ int scan_file_recursive(const std::string &path,
     ScannedFile file;
     file.kind = ScannedFileKind::ElfShared;
     file.path = path;
-    file.force_as_needed = force_as_needed;
     int rc =
         parse_elf_shared_mem(buf->getMemBufferRef(), path, file.elf_syms, err);
     if (rc != kExitOk) {
@@ -863,7 +1231,6 @@ int scan_file_recursive(const std::string &path,
     ScannedFile file;
     file.kind = ScannedFileKind::Archive;
     file.path = path;
-    file.force_as_needed = force_as_needed;
     file.ar_buffer = std::move(buf);
     file.archive = std::move(arch);
 
@@ -872,7 +1239,8 @@ int scan_file_recursive(const std::string &path,
       for (const llvm::object::Archive::Child &child :
            file.archive->children(child_err)) {
         ScannedArchiveMember member;
-        int rc = parse_archive_member(child, path, member.syms, err);
+        int rc = parse_archive_member(child, path, member.syms,
+                                      member.comdat_groups, err);
         if (rc != kExitOk) {
           if (child_err) {
             llvm::consumeError(std::move(child_err));
@@ -922,21 +1290,22 @@ int scan_file_recursive(const std::string &path,
   }
 
   return scan_linker_script(buf->getBuffer(), path, manifest_triple,
-                            whole_archive, force_as_needed, script_depth,
-                            out_files, err);
+                            whole_archive, script_depth, out_files, err);
 }
 
 struct SymState {
   OwnerKind owner_kind = OwnerKind::None;
   size_t owner_input_idx = kNoIndex;
   size_t owner_sym_idx = kNoIndex;
-  bool owner_hidden_or_protected = false;
   SymStrength strength = SymStrength::None;
+  uint8_t merged_visibility = llvm::ELF::STV_DEFAULT;
+  uint64_t owner_common_size = 0;
+  bool owner_is_absolute = false;
+  size_t bc_partition = kNoIndex;
 
   bool has_strong_undef = false;
   bool referenced_by_native = false;
   bool exported_to_dso = false;
-  bool defined_in_needed_dso = false;
   bool is_undefined_root = false;
 };
 
@@ -945,6 +1314,12 @@ struct LazyProvider {
   size_t input_idx = 0;
   size_t file_idx = 0;
   size_t member_idx = 0;
+};
+
+struct WorklistItem {
+  std::string triggering_sym;
+  LazyProvider provider;
+  bool force = false;
 };
 
 struct ArchiveCacheKey {
@@ -973,11 +1348,38 @@ struct ArchiveCacheKeyInfo {
   }
 };
 
-struct AsNeededDsoRef {
-  size_t input_idx = 0;
-  size_t file_idx = 0;
-  bool needed = false;
-};
+int visibility_rank(uint8_t vis) {
+  switch (vis) {
+  case llvm::ELF::STV_DEFAULT:
+    return 3;
+  case llvm::ELF::STV_PROTECTED:
+    return 2;
+  case llvm::ELF::STV_HIDDEN:
+    return 1;
+  case llvm::ELF::STV_INTERNAL:
+    return 0;
+  default:
+    return 3;
+  }
+}
+
+uint8_t bc_visibility_to_elf(llvm::GlobalValue::VisibilityTypes vis) {
+  switch (vis) {
+  case llvm::GlobalValue::HiddenVisibility:
+    return llvm::ELF::STV_HIDDEN;
+  case llvm::GlobalValue::ProtectedVisibility:
+    return llvm::ELF::STV_PROTECTED;
+  case llvm::GlobalValue::DefaultVisibility:
+  default:
+    return llvm::ELF::STV_DEFAULT;
+  }
+}
+
+void merge_visibility(SymState &st, uint8_t vis) {
+  if (visibility_rank(vis) < visibility_rank(st.merged_visibility)) {
+    st.merged_visibility = vis;
+  }
+}
 
 class SymbolResolver {
 public:
@@ -991,11 +1393,10 @@ public:
         extracted_start_lib_(manifest.inputs.size(), false) {}
 
   int run(ResolutionResult &out, std::string &err) {
-    seed_roots();
+    seed_undefined_roots();
 
     bool in_start_lib = false;
     bool in_whole_archive = false;
-    bool in_as_needed = false;
 
     for (size_t idx = 0; idx < manifest_.inputs.size(); ++idx) {
       const InputEntry &entry = manifest_.inputs[idx];
@@ -1013,14 +1414,9 @@ public:
         in_whole_archive = false;
         break;
       case InputEntryKind::AsNeeded:
-        in_as_needed = true;
-        break;
       case InputEntryKind::NoAsNeeded:
-        in_as_needed = false;
-        break;
       case InputEntryKind::StartGroup:
       case InputEntryKind::EndGroup:
-        // Persistent lazy resolution already resolves backward references.
         break;
       case InputEntryKind::File: {
         std::vector<ScannedFile> &files = scanned_[idx].files;
@@ -1049,16 +1445,14 @@ public:
               include_bitcode_module(idx, f);
               break;
             case ScannedFileKind::ElfObject:
-              include_elf_symbols(f.elf_syms, /*input_idx=*/idx);
+              include_elf_symbols(f.elf_syms, f.comdat_groups, /*input_idx=*/idx);
               break;
             case ScannedFileKind::Archive:
               process_archive(idx, f_idx, f, in_whole_archive);
               break;
-            case ScannedFileKind::ElfShared: {
-              bool effective_as_needed = in_as_needed || f.force_as_needed;
-              process_shared_lib(idx, f_idx, f, effective_as_needed);
+            case ScannedFileKind::ElfShared:
+              apply_shared_object(f);
               break;
-            }
             }
           }
         }
@@ -1072,20 +1466,52 @@ public:
       }
     }
 
-    // Re-check previously-unneeded --as-needed .so files in a fixed-point
-    // loop until no new .so becomes needed and no new lazy member is extracted.
-    bool progress = true;
-    while (progress) {
-      progress = false;
-      for (AsNeededDsoRef &dso : unneeded_as_needed_dsos_) {
-        if (dso.needed) {
+    // Seed entry_symbol after all inputs so it only extracts lazy members if
+    // not already defined (lld/ELF/Driver.cpp:3273).
+    if (!manifest_.entry_symbol.empty()) {
+      SymState &st = symtab_[manifest_.entry_symbol];
+      st.has_strong_undef = true;
+      st.is_undefined_root = true;
+      if (st.owner_kind == OwnerKind::None) {
+        enqueue_if_lazy(manifest_.entry_symbol);
+      }
+      int rc = drain_worklist(err);
+      if (rc != kExitOk) {
+        return rc;
+      }
+    }
+
+    // Extract lazy bitcode modules providing runtime libcalls that LTO codegen
+    // may generate (lld/ELF/Driver.cpp:2518, 3313-3317). Never extract lazy
+    // native ELF objects here.
+    std::string first_bc_triple;
+    bool has_participating_bitcode = false;
+    for (size_t idx = 0; idx < manifest_.inputs.size(); ++idx) {
+      if (participating_bitcode_[idx]) {
+        has_participating_bitcode = true;
+        first_bc_triple = scanned_[idx].files[0].bc_target_triple;
+        break;
+      }
+    }
+    if (has_participating_bitcode) {
+      llvm::Triple tt(manifest_.target_triple.empty()
+                          ? first_bc_triple
+                          : manifest_.target_triple);
+      for (const char *sym_name :
+           llvm::lto::LTO::getRuntimeLibcallSymbols(tt)) {
+        auto lp_it = lazy_providers_.find(sym_name);
+        if (lp_it == lazy_providers_.end() ||
+            lp_it->second.is_archive_member) {
           continue;
         }
-        const ScannedFile &f = scanned_[dso.input_idx].files[dso.file_idx];
-        if (dso_satisfies_strong_undef(f)) {
-          dso.needed = true;
-          apply_needed_dso(f);
-          progress = true;
+        if (scanned_[lp_it->second.input_idx].files[0].kind !=
+            ScannedFileKind::Bitcode) {
+          continue;
+        }
+        auto st_it = symtab_.find(sym_name);
+        if (st_it == symtab_.end() ||
+            st_it->second.owner_kind == OwnerKind::None) {
+          worklist_.push_back({sym_name, lp_it->second, /*force=*/true});
           int rc = drain_worklist(err);
           if (rc != kExitOk) {
             return rc;
@@ -1098,12 +1524,7 @@ public:
   }
 
 private:
-  void seed_roots() {
-    if (!manifest_.entry_symbol.empty()) {
-      SymState &st = symtab_[manifest_.entry_symbol];
-      st.has_strong_undef = true;
-      st.is_undefined_root = true;
-    }
+  void seed_undefined_roots() {
     for (const std::string &u : manifest_.undefined_symbols) {
       if (!u.empty()) {
         SymState &st = symtab_[u];
@@ -1118,56 +1539,36 @@ private:
                         size_t new_input_idx,
                         size_t new_sym_idx,
                         SymStrength new_strength,
-                        bool new_hidden_or_protected) {
+                        uint64_t new_common_size,
+                        bool new_is_absolute) {
     SymState &st = symtab_[name];
-    if (new_kind == OwnerKind::SharedLib) {
-      st.defined_in_needed_dso = true;
-      if (st.owner_kind == OwnerKind::NativeObj ||
-          st.owner_kind == OwnerKind::Bitcode) {
-        st.exported_to_dso = true;
-        return;
-      }
-      if (st.owner_kind == OwnerKind::SharedLib) {
-        if (static_cast<int>(new_strength) > static_cast<int>(st.strength)) {
-          st.owner_input_idx = new_input_idx;
-          st.owner_sym_idx = new_sym_idx;
-          st.owner_hidden_or_protected = new_hidden_or_protected;
-          st.strength = new_strength;
-        }
-        st.has_strong_undef = false;
-        return;
-      }
-      st.owner_kind = OwnerKind::SharedLib;
+    auto set_owner = [&]() {
+      st.owner_kind = new_kind;
       st.owner_input_idx = new_input_idx;
       st.owner_sym_idx = new_sym_idx;
-      st.owner_hidden_or_protected = new_hidden_or_protected;
       st.strength = new_strength;
-      st.has_strong_undef = false;
-      return;
-    }
+      st.owner_common_size =
+          (new_strength == SymStrength::Common) ? new_common_size : 0;
+      st.owner_is_absolute = new_is_absolute;
+    };
 
-    // Non-DSO definition (NativeObj or Bitcode).
     if (st.owner_kind == OwnerKind::None ||
         st.owner_kind == OwnerKind::SharedLib) {
-      if (st.owner_kind == OwnerKind::SharedLib || st.defined_in_needed_dso) {
+      if (st.owner_kind == OwnerKind::SharedLib) {
         st.exported_to_dso = true;
       }
-      st.owner_kind = new_kind;
-      st.owner_input_idx = new_input_idx;
-      st.owner_sym_idx = new_sym_idx;
-      st.owner_hidden_or_protected = new_hidden_or_protected;
-      st.strength = new_strength;
+      set_owner();
       st.has_strong_undef = false;
       return;
     }
 
-    // Both are non-DSO: Strong > Common > Weak; ties keep first-seen.
-    if (static_cast<int>(new_strength) > static_cast<int>(st.strength)) {
-      st.owner_kind = new_kind;
-      st.owner_input_idx = new_input_idx;
-      st.owner_sym_idx = new_sym_idx;
-      st.owner_hidden_or_protected = new_hidden_or_protected;
-      st.strength = new_strength;
+    // Both are non-DSO: Strong > Common > Weak; Common vs Common keeps largest
+    // size; other ties keep first-seen.
+    if (static_cast<int>(new_strength) > static_cast<int>(st.strength) ||
+        (new_strength == SymStrength::Common &&
+         st.strength == SymStrength::Common &&
+         new_common_size > st.owner_common_size)) {
+      set_owner();
     }
     st.has_strong_undef = false;
   }
@@ -1175,62 +1576,108 @@ private:
   void enqueue_if_lazy(llvm::StringRef name) {
     auto it = lazy_providers_.find(name);
     if (it != lazy_providers_.end()) {
-      worklist_.push_back(it->second);
+      worklist_.push_back({name.str(), it->second, /*force=*/false});
     }
+  }
+
+  std::vector<bool> compute_kept_comdats(
+      const std::vector<ComdatGroup> &comdat_groups) {
+    std::vector<bool> kept(comdat_groups.size(), true);
+    for (size_t i = 0; i < comdat_groups.size(); ++i) {
+      const ComdatGroup &g = comdat_groups[i];
+      if (!g.no_deduplicate) {
+        kept[i] = seen_comdats_.insert(g.name).second;
+      }
+    }
+    return kept;
   }
 
   void include_bitcode_module(size_t input_idx, const ScannedFile &f) {
     participating_bitcode_[input_idx] = true;
+    const std::vector<bool> kept_comdat = compute_kept_comdats(f.comdat_groups);
+
+    // Pass 1: all defined symbols.
     for (size_t i = 0; i < f.bc_syms.size(); ++i) {
       const ScannedBitcodeSym &sym = f.bc_syms[i];
-      if (sym.name.empty()) {
+      if (sym.name.empty() || sym.is_undefined) {
         continue;
       }
-      if (sym.ir_name_empty) {
-        symtab_[sym.name].referenced_by_native = true;
+      SymState &st = symtab_[sym.name];
+      if (sym.ir_name_empty || sym.is_used) {
+        st.referenced_by_native = true;
       }
-      if (!sym.is_undefined) {
-        bool hidden_or_prot =
-            (sym.visibility == llvm::GlobalValue::HiddenVisibility ||
-             sym.visibility == llvm::GlobalValue::ProtectedVisibility);
-        apply_definition(sym.name, OwnerKind::Bitcode, input_idx, i,
-                         sym.strength, hidden_or_prot);
-      } else if (sym.strength != SymStrength::Weak) {
-        SymState &st = symtab_[sym.name];
-        if (st.owner_kind == OwnerKind::None) {
-          st.has_strong_undef = true;
-          enqueue_if_lazy(sym.name);
-        }
+      merge_visibility(st, bc_visibility_to_elf(sym.visibility));
+      if (sym.comdat_idx >= 0 &&
+          static_cast<size_t>(sym.comdat_idx) < kept_comdat.size() &&
+          !kept_comdat[sym.comdat_idx]) {
+        continue;
+      }
+      apply_definition(sym.name, OwnerKind::Bitcode, input_idx, i,
+                       sym.strength, sym.common_size,
+                       /*new_is_absolute=*/false);
+    }
+
+    // Pass 2: all undefined symbols.
+    for (size_t i = 0; i < f.bc_syms.size(); ++i) {
+      const ScannedBitcodeSym &sym = f.bc_syms[i];
+      if (sym.name.empty() || !sym.is_undefined) {
+        continue;
+      }
+      SymState &st = symtab_[sym.name];
+      if (sym.ir_name_empty) {
+        st.referenced_by_native = true;
+      }
+      merge_visibility(st, bc_visibility_to_elf(sym.visibility));
+      if (sym.strength != SymStrength::Weak &&
+          st.owner_kind == OwnerKind::None) {
+        st.has_strong_undef = true;
+        enqueue_if_lazy(sym.name);
       }
     }
   }
 
   void include_elf_symbols(const std::vector<ScannedElfSym> &syms,
+                           const std::vector<ComdatGroup> &comdat_groups,
                            size_t input_idx) {
+    const std::vector<bool> kept_comdat = compute_kept_comdats(comdat_groups);
+
+    // Pass 1: all defined symbols.
     for (size_t i = 0; i < syms.size(); ++i) {
       const ScannedElfSym &sym = syms[i];
-      if (sym.name.empty()) {
+      if (sym.name.empty() || sym.is_undefined) {
         continue;
       }
-      if (!sym.is_undefined) {
-        symtab_[sym.name].referenced_by_native = true;
-        apply_definition(sym.name, OwnerKind::NativeObj, input_idx, i,
-                         sym.strength, sym.hidden_or_protected);
-      } else {
-        SymState &st = symtab_[sym.name];
-        st.referenced_by_native = true;
-        if (sym.strength != SymStrength::Weak &&
-            st.owner_kind == OwnerKind::None) {
-          st.has_strong_undef = true;
-          enqueue_if_lazy(sym.name);
-        }
+      SymState &st = symtab_[sym.name];
+      st.referenced_by_native = true;
+      merge_visibility(st, sym.visibility);
+      if (sym.comdat_group_idx >= 0 &&
+          static_cast<size_t>(sym.comdat_group_idx) < kept_comdat.size() &&
+          !kept_comdat[sym.comdat_group_idx]) {
+        continue;
+      }
+      apply_definition(sym.name, OwnerKind::NativeObj, input_idx, i,
+                       sym.strength, sym.common_size, sym.is_absolute);
+    }
+
+    // Pass 2: all undefined symbols.
+    for (size_t i = 0; i < syms.size(); ++i) {
+      const ScannedElfSym &sym = syms[i];
+      if (sym.name.empty() || !sym.is_undefined) {
+        continue;
+      }
+      SymState &st = symtab_[sym.name];
+      st.referenced_by_native = true;
+      merge_visibility(st, sym.visibility);
+      if (sym.strength != SymStrength::Weak &&
+          st.owner_kind == OwnerKind::None) {
+        st.has_strong_undef = true;
+        enqueue_if_lazy(sym.name);
       }
     }
   }
 
   void register_start_lib_member(size_t input_idx, const ScannedFile &f) {
     LazyProvider provider{false, input_idx, 0, 0};
-    bool should_enqueue = false;
     if (f.kind == ScannedFileKind::Bitcode) {
       for (const ScannedBitcodeSym &sym : f.bc_syms) {
         if (sym.is_undefined || sym.name.empty()) {
@@ -1240,7 +1687,7 @@ private:
         auto it = symtab_.find(sym.name);
         if (it != symtab_.end() && it->second.has_strong_undef &&
             it->second.owner_kind == OwnerKind::None) {
-          should_enqueue = true;
+          worklist_.push_back({sym.name, provider, /*force=*/false});
         }
       }
     } else if (f.kind == ScannedFileKind::ElfObject) {
@@ -1252,12 +1699,9 @@ private:
         auto it = symtab_.find(sym.name);
         if (it != symtab_.end() && it->second.has_strong_undef &&
             it->second.owner_kind == OwnerKind::None) {
-          should_enqueue = true;
+          worklist_.push_back({sym.name, provider, /*force=*/false});
         }
       }
-    }
-    if (should_enqueue) {
-      worklist_.push_back(provider);
     }
   }
 
@@ -1267,7 +1711,7 @@ private:
                        bool whole_archive) {
     if (whole_archive) {
       for (const ScannedArchiveMember &member : f.whole_archive_members) {
-        include_elf_symbols(member.syms, input_idx);
+        include_elf_symbols(member.syms, member.comdat_groups, input_idx);
       }
       return;
     }
@@ -1281,90 +1725,79 @@ private:
       auto it = symtab_.find(entry.name);
       if (it != symtab_.end() && it->second.has_strong_undef &&
           it->second.owner_kind == OwnerKind::None) {
-        worklist_.push_back(provider);
+        worklist_.push_back({entry.name, provider, /*force=*/false});
       }
     }
   }
 
-  bool dso_satisfies_strong_undef(const ScannedFile &f) const {
-    for (const ScannedElfSym &sym : f.elf_syms) {
-      if (sym.is_undefined || sym.is_hidden || sym.name.empty()) {
-        continue;
-      }
-      auto it = symtab_.find(sym.name);
-      if (it != symtab_.end() && it->second.has_strong_undef &&
-          it->second.owner_kind != OwnerKind::NativeObj &&
-          it->second.owner_kind != OwnerKind::Bitcode) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  void apply_needed_dso(const ScannedFile &f) {
+  void apply_shared_object(const ScannedFile &f) {
     for (size_t i = 0; i < f.elf_syms.size(); ++i) {
       const ScannedElfSym &sym = f.elf_syms[i];
       if (sym.name.empty()) {
         continue;
       }
+      SymState &st = symtab_[sym.name];
       if (!sym.is_undefined) {
-        if (sym.is_hidden) {
-          continue;
-        }
-        apply_definition(sym.name, OwnerKind::SharedLib, kNoIndex, i,
-                         sym.strength, sym.hidden_or_protected);
-      } else {
-        SymState &st = symtab_[sym.name];
-        st.referenced_by_native = true;
         st.exported_to_dso = true;
-        if (sym.strength != SymStrength::Weak &&
-            st.owner_kind == OwnerKind::None) {
-          st.has_strong_undef = true;
-          enqueue_if_lazy(sym.name);
+        if (st.merged_visibility == llvm::ELF::STV_DEFAULT) {
+          lazy_providers_.erase(sym.name);
+          if (st.owner_kind == OwnerKind::None) {
+            st.owner_kind = OwnerKind::SharedLib;
+            st.owner_input_idx = kNoIndex;
+            st.owner_sym_idx = i;
+            st.strength = sym.strength;
+            st.owner_common_size = 0;
+            st.owner_is_absolute = false;
+            st.has_strong_undef = false;
+          }
         }
+      } else {
+        // DSO undefined symbols mark matching definitions exported without
+        // setting referenced_by_native, has_strong_undef, or extracting lazy
+        // archives.
+        st.exported_to_dso = true;
       }
-    }
-  }
-
-  void process_shared_lib(size_t input_idx,
-                          size_t file_idx,
-                          const ScannedFile &f,
-                          bool effective_as_needed) {
-    if (!effective_as_needed || dso_satisfies_strong_undef(f)) {
-      apply_needed_dso(f);
-    } else {
-      unneeded_as_needed_dsos_.push_back({input_idx, file_idx, false});
     }
   }
 
   int drain_worklist(std::string &err) {
     while (!worklist_.empty()) {
-      LazyProvider item = worklist_.back();
+      WorklistItem item = std::move(worklist_.back());
       worklist_.pop_back();
 
-      if (item.is_archive_member) {
-        ArchiveCacheKey key{item.input_idx, item.file_idx, item.member_idx};
+      if (!item.force) {
+        auto it = symtab_.find(item.triggering_sym);
+        if (it == symtab_.end() || it->second.owner_kind != OwnerKind::None) {
+          continue;
+        }
+      }
+
+      const LazyProvider &prov = item.provider;
+      if (prov.is_archive_member) {
+        ArchiveCacheKey key{prov.input_idx, prov.file_idx, prov.member_idx};
         if (!extracted_archive_members_.insert(key).second) {
           continue;
         }
-        const ScannedFile &ar = scanned_[item.input_idx].files[item.file_idx];
+        const ScannedFile &ar = scanned_[prov.input_idx].files[prov.file_idx];
         std::vector<ScannedElfSym> member_syms;
-        int rc = parse_archive_member(ar.ar_unique_members[item.member_idx],
-                                      ar.path, member_syms, err);
+        std::vector<ComdatGroup> member_comdat_groups;
+        int rc = parse_archive_member(ar.ar_unique_members[prov.member_idx],
+                                      ar.path, member_syms,
+                                      member_comdat_groups, err);
         if (rc != kExitOk) {
           return rc;
         }
-        include_elf_symbols(member_syms, item.input_idx);
+        include_elf_symbols(member_syms, member_comdat_groups, prov.input_idx);
       } else {
-        if (extracted_start_lib_[item.input_idx]) {
+        if (extracted_start_lib_[prov.input_idx]) {
           continue;
         }
-        extracted_start_lib_[item.input_idx] = true;
-        const ScannedFile &f = scanned_[item.input_idx].files[0];
+        extracted_start_lib_[prov.input_idx] = true;
+        const ScannedFile &f = scanned_[prov.input_idx].files[0];
         if (f.kind == ScannedFileKind::Bitcode) {
-          include_bitcode_module(item.input_idx, f);
+          include_bitcode_module(prov.input_idx, f);
         } else if (f.kind == ScannedFileKind::ElfObject) {
-          include_elf_symbols(f.elf_syms, item.input_idx);
+          include_elf_symbols(f.elf_syms, f.comdat_groups, prov.input_idx);
         }
       }
     }
@@ -1374,6 +1807,45 @@ private:
   int build_result(ResolutionResult &out, std::string &err) {
     out = ResolutionResult{};
     llvm::StringSet<> seen_canonical_paths;
+
+    // Collect __start_<sec> / __stop_<sec> section names referenced/defined in
+    // symtab_ so symbols in matching custom sections are preserved.
+    llvm::StringSet<> used_start_stop;
+    for (const auto &kv : symtab_) {
+      llvm::StringRef name = kv.getKey();
+      if (name.starts_with("__start_")) {
+        llvm::StringRef sec = name.drop_front(sizeof("__start_") - 1);
+        if (!sec.empty()) {
+          used_start_stop.insert(sec);
+        }
+      } else if (name.starts_with("__stop_")) {
+        llvm::StringRef sec = name.drop_front(sizeof("__stop_") - 1);
+        if (!sec.empty()) {
+          used_start_stop.insert(sec);
+        }
+      }
+    }
+
+    // Pre-pass over all participating bitcode modules and all their bc_syms
+    // (regardless of COMDAT discard) to compute bc_partition matching
+    // LTO::addModuleToGlobalRes.
+    for (size_t idx = 0; idx < manifest_.inputs.size(); ++idx) {
+      if (!participating_bitcode_[idx]) {
+        continue;
+      }
+      const ScannedFile &f = scanned_[idx].files[0];
+      for (const ScannedBitcodeSym &sym : f.bc_syms) {
+        if (sym.name.empty()) {
+          continue;
+        }
+        SymState &st = symtab_[sym.name];
+        if (st.bc_partition == kNoIndex) {
+          st.bc_partition = idx;
+        } else if (st.bc_partition != idx) {
+          st.bc_partition = kPartitionExternal;
+        }
+      }
+    }
 
     for (size_t idx = 0; idx < manifest_.inputs.size(); ++idx) {
       if (!participating_bitcode_[idx]) {
@@ -1420,21 +1892,36 @@ private:
             (st != nullptr && st->owner_kind == OwnerKind::Bitcode &&
              st->owner_input_idx == idx && st->owner_sym_idx == sym_idx);
 
-        bool hidden_vis =
-            (sym.visibility == llvm::GlobalValue::HiddenVisibility);
-        bool in_version_script_global =
-            version_script_.has_script &&
-            ((version_script_.export_all && !hidden_vis) ||
-             version_script_.globals.count(sym.name) != 0);
+        uint8_t merged_vis =
+            st ? st->merged_visibility
+               : static_cast<uint8_t>(llvm::ELF::STV_DEFAULT);
+        bool is_hidden = (merged_vis == llvm::ELF::STV_HIDDEN ||
+                          merged_vis == llvm::ELF::STV_INTERNAL);
+        bool is_hidden_or_protected =
+            is_hidden || (merged_vis == llvm::ELF::STV_PROTECTED);
+
+        bool version_local = version_script_.has_script &&
+                             version_script_.has_local_star &&
+                             !version_script_.export_all &&
+                             !version_script_.globals.count(sym.name);
+
+        bool exported_to_dso = st ? st->exported_to_dso : false;
+        bool is_exported_dyn =
+            !is_hidden && !version_local &&
+            (manifest_.is_shared || manifest_.export_dynamic ||
+             (version_script_.has_script &&
+              (version_script_.export_all ||
+               version_script_.globals.count(sym.name))) ||
+             exported_to_dso);
 
         bool referenced_by_native = st ? st->referenced_by_native : false;
-        bool exported_to_dso = st ? st->exported_to_dso : false;
         bool in_undefined_roots = st ? st->is_undefined_root : false;
 
         bool visible_to_regular_obj =
-            referenced_by_native || exported_to_dso || manifest_.is_shared ||
-            (manifest_.export_dynamic && !hidden_vis) ||
-            in_version_script_global || sym.is_used || sym.is_libcall ||
+            referenced_by_native || is_exported_dyn || sym.is_used ||
+            sym.is_libcall ||
+            (!sym.section_name.empty() &&
+             used_start_stop.count(sym.section_name)) ||
             (!manifest_.entry_symbol.empty() &&
              sym.name == manifest_.entry_symbol) ||
             in_undefined_roots;
@@ -1443,11 +1930,13 @@ private:
             st != nullptr &&
             (st->owner_kind == OwnerKind::Bitcode ||
              st->owner_kind == OwnerKind::NativeObj) &&
-            (!manifest_.is_shared || st->owner_hidden_or_protected);
+            !st->owner_is_absolute &&
+            (!manifest_.is_shared || is_hidden_or_protected);
 
         out_sym.res.Prevailing = prevailing;
         out_sym.res.VisibleToRegularObj = visible_to_regular_obj;
         out_sym.res.FinalDefinitionInLinkageUnit = final_in_linkage_unit;
+        out_sym.res.ExportDynamic = is_exported_dyn;
         out_sym.res.LinkerRedefined = false;
 
         if (prevailing && sym.guid != 0) {
@@ -1455,6 +1944,10 @@ private:
           out.all_prevailing_bitcode_guids.insert(sym.guid);
           if (visible_to_regular_obj) {
             out.preserved_guids.insert(sym.guid);
+          }
+          if (visible_to_regular_obj ||
+              (st != nullptr && st->bc_partition == kPartitionExternal)) {
+            out.exported_guids.insert(sym.guid);
           }
         }
       }
@@ -1471,10 +1964,10 @@ private:
   std::vector<bool> participating_bitcode_;
   std::vector<bool> extracted_start_lib_;
   llvm::DenseSet<ArchiveCacheKey, ArchiveCacheKeyInfo> extracted_archive_members_;
+  llvm::StringSet<> seen_comdats_;
   llvm::StringMap<SymState> symtab_;
   llvm::StringMap<LazyProvider> lazy_providers_;
-  std::vector<LazyProvider> worklist_;
-  std::vector<AsNeededDsoRef> unneeded_as_needed_dsos_;
+  std::vector<WorklistItem> worklist_;
 };
 
 } // namespace
@@ -1529,8 +2022,8 @@ int resolve_link_inputs(const ThinLinkManifest &manifest,
         ScannedInput &slot = scanned[idx];
         slot.status = scan_file_recursive(
             manifest.inputs[idx].path, manifest.target_triple,
-            entry_whole_archive[idx], /*force_as_needed=*/false,
-            /*allow_bitcode=*/true, /*script_depth=*/0, slot.files, slot.err);
+            entry_whole_archive[idx], /*allow_bitcode=*/true,
+            /*script_depth=*/0, slot.files, slot.err);
       }
     };
 

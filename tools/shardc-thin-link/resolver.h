@@ -39,7 +39,13 @@ struct ResolvedBitcodeModule {
 
 struct ResolutionResult {
   std::vector<ResolvedBitcodeModule> bitcode_modules;
+  // Prevailing bitcode GUIDs visible outside ThinLTO (native, DSO, used, libcall,
+  // __start_/__stop_, entry, -u, version script). Passed to computeDeadSymbolsWithConstProp.
   llvm::DenseSet<llvm::GlobalValue::GUID> preserved_guids;
+  // All bitcode GUIDs that must remain externally visible after internalization/promotion:
+  // union of preserved_guids AND any GUID referenced/defined in >1 participating ThinLTO module
+  // (mirrors llvm::lto::LTO::addModuleToGlobalRes Partition == GlobalResolution::External).
+  llvm::DenseSet<llvm::GlobalValue::GUID> exported_guids;
   // Maps module canonical_path -> set of prevailing GUIDs defined in that module
   llvm::StringMap<llvm::DenseSet<llvm::GlobalValue::GUID>> prevailing_guids_by_module;
   // Global set of prevailing GUIDs (any bitcode module is prevailing)
