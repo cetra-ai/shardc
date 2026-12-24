@@ -379,6 +379,9 @@ for key in scan_ms= resolve_ms= summary_ms= analyze_ms= emit_ms=; do
   fi
 done
 
+"$SHARDC_THIN_LINK" -j 4 --verify-parallel-import --manifest "$WORKDIR/manifest.json"
+echo "  PASS: --verify-parallel-import (-j 4)"
+
 python3 - "$WORKDIR" <<'PYEOF'
 import json
 import os

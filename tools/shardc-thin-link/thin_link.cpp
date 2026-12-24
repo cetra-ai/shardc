@@ -22,12 +22,15 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <mutex>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace shardc {
@@ -52,7 +55,8 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
                            ResolutionResult &resolved,
                            unsigned num_threads,
                            std::string &err,
-                           ThinLinkStats *stats) {
+                           ThinLinkStats *stats,
+                           bool verify_parallel_import) {
   err.clear();
   if (stats) {
     *stats = ThinLinkStats{};
@@ -274,6 +278,73 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
                                        ModuleToDefinedGVSummaries,
                                        isPrevailingSummary, workers,
                                        ImportLists, ExportLists);
+  if (verify_parallel_import) {
+    llvm::FunctionImporter::ImportListsTy RefImportLists(num_modules);
+    llvm::DenseMap<llvm::StringRef, llvm::FunctionImporter::ExportSetTy>
+        RefExportLists;
+    llvm::ComputeCrossModuleImport(CombinedIndex, ModuleToDefinedGVSummaries,
+                                   isPrevailingSummary, RefImportLists,
+                                   RefExportLists);
+
+    using ImportTuple = std::tuple<std::string, uint64_t, uint8_t>;
+    auto collect_imports = [](const llvm::FunctionImporter::ImportMapTy &map) {
+      std::vector<ImportTuple> out;
+      for (const auto &entry : map) {
+        out.emplace_back(std::get<0>(entry).str(),
+                         static_cast<uint64_t>(std::get<1>(entry)),
+                         static_cast<uint8_t>(std::get<2>(entry)));
+      }
+      std::sort(out.begin(), out.end());
+      return out;
+    };
+
+    for (const ResolvedBitcodeModule &mod : resolved.bitcode_modules) {
+      auto par_imports = collect_imports(ImportLists.lookup(mod.canonical_path));
+      auto ref_imports =
+          collect_imports(RefImportLists.lookup(mod.canonical_path));
+      if (par_imports != ref_imports) {
+        err = "parallel import verification mismatch: import list differs for '" +
+              mod.canonical_path + "' (parallel=" +
+              std::to_string(par_imports.size()) +
+              ", reference=" + std::to_string(ref_imports.size()) + ")";
+        return kExitError;
+      }
+    }
+
+    using ExportEntry = std::pair<std::string, std::vector<uint64_t>>;
+    auto collect_exports =
+        [](const llvm::DenseMap<llvm::StringRef,
+                                llvm::FunctionImporter::ExportSetTy> &exports) {
+          std::vector<ExportEntry> out;
+          for (const auto &kv : exports) {
+            if (kv.second.empty()) {
+              continue;
+            }
+            std::vector<uint64_t> guids;
+            guids.reserve(kv.second.size());
+            for (const llvm::ValueInfo &vi : kv.second) {
+              guids.push_back(static_cast<uint64_t>(vi.getGUID()));
+            }
+            std::sort(guids.begin(), guids.end());
+            out.emplace_back(kv.first.str(), std::move(guids));
+          }
+          std::sort(out.begin(), out.end(),
+                    [](const ExportEntry &a, const ExportEntry &b) {
+                      return a.first < b.first;
+                    });
+          return out;
+        };
+
+    auto par_exports = collect_exports(ExportLists);
+    auto ref_exports = collect_exports(RefExportLists);
+    if (par_exports != ref_exports) {
+      err = "parallel import verification mismatch: export lists differ "
+            "(parallel_modules=" +
+            std::to_string(par_exports.size()) +
+            ", reference_modules=" + std::to_string(ref_exports.size()) + ")";
+      return kExitError;
+    }
+  }
   llvm::thinLTOInternalizeAndPromoteInIndex(CombinedIndex, isExported,
                                             isPrevailingSummary);
   llvm::thinLTOResolvePrevailingInIndex(LtoCfg, CombinedIndex,

@@ -23,6 +23,7 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
                            ResolutionResult &resolved,
                            unsigned num_threads,
                            std::string &err,
-                           ThinLinkStats *stats = nullptr);
+                           ThinLinkStats *stats = nullptr,
+                           bool verify_parallel_import = false);
 
 } // namespace shardc

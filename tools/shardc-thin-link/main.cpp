@@ -33,6 +33,7 @@ struct CliOptions {
   bool dry_run_manifest = false;
   bool dry_run_resolve = false;
   bool stats = false;
+  bool verify_parallel_import = false;
   std::string manifest_path;
   std::string summary_cache_dir;
   unsigned num_threads = default_num_threads();
@@ -48,7 +49,8 @@ void print_usage() {
   llvm::errs()
       << "Usage: shardc-thin-link --manifest <path> [-j <N>] "
          "[--summary-cache-dir <dir>] "
-         "[--dry-run-manifest] [--dry-run-resolve] [--stats]\n"
+         "[--dry-run-manifest] [--dry-run-resolve] [--stats] "
+         "[--verify-parallel-import]\n"
          "       shardc-thin-link --version\n";
 }
 
@@ -130,6 +132,8 @@ int parse_args(int argc, char **argv, CliOptions &opts) {
       opts.dry_run_resolve = true;
     } else if (arg == "--stats") {
       opts.stats = true;
+    } else if (arg == "--verify-parallel-import") {
+      opts.verify_parallel_import = true;
     } else {
       llvm::errs() << "shardc-thin-link: unknown argument '" << arg << "'\n";
       return shardc::kExitUnsupported;
@@ -196,7 +200,8 @@ int main(int argc, char **argv) {
 
   shardc::ThinLinkStats tl_stats;
   rc = shardc::run_thin_link_and_emit(manifest, resolved, opts.num_threads, err,
-                                      opts.stats ? &tl_stats : nullptr);
+                                      opts.stats ? &tl_stats : nullptr,
+                                      opts.verify_parallel_import);
   if (rc != shardc::kExitOk) {
     llvm::errs() << "shardc-thin-link: " << err << "\n";
     return rc;
