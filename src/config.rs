@@ -24,8 +24,8 @@ pub const MAX_C_OBJECT_STDIO_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES: u64 = 512 * 1024;
-pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 32;
-pub const DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS: u32 = 32;
+pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 16;
+pub const DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS: u32 = 16;
 pub const DEFAULT_TENANT_POOL: &str = "default";
 pub const DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const SANDBOX_MODE_NONE: &str = "none";
@@ -2864,7 +2864,7 @@ mod tests {
             524_288
         );
         assert_eq!(cfg.coordinator.parallel_frontend_threads, 0);
-        assert_eq!(DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS, 32);
+        assert_eq!(DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS, 16);
         assert_eq!(
             cfg.client.parallel_frontend_threads,
             DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS
@@ -4044,7 +4044,7 @@ max_cached_binaries_per_target = 5
 
     #[test]
     fn m8d_config_env_overrides_and_validation() {
-        for valid in ["0", "2", "8", "16", "32"] {
+        for valid in ["0", "2", "8", "16"] {
             let cfg = Config::load_with_env(None, &|k| match k {
                 "SHARDC_CLIENT_PARALLEL_FRONTEND_THREADS" => Some(valid.to_string()),
                 "SHARDC_COORDINATOR_PARALLEL_FRONTEND_THREADS" => Some(valid.to_string()),
