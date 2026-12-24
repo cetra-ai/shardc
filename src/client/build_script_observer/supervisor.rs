@@ -1,6 +1,6 @@
 #![cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, DirBuilder, File};
 use std::io;
@@ -8,7 +8,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,15 @@ const GRACE_WINDOW_MS: u64 = 50;
 const MAX_NOTIFS_PER_POLL: usize = 64;
 const MAX_TID_TGID_CACHE_ENTRIES: usize = 4_096;
 const ENVP_PTR_CHUNK_ENTRIES: usize = 64;
+const MIN_OBSERVER_WORKERS: usize = 2;
+const MAX_OBSERVER_WORKERS: usize = 6;
+
+fn observer_worker_count() -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(MIN_OBSERVER_WORKERS)
+        .clamp(MIN_OBSERVER_WORKERS, MAX_OBSERVER_WORKERS)
+}
 
 #[derive(Default)]
 struct SupervisorCache {
@@ -45,22 +55,6 @@ struct SupervisorCache {
 }
 
 impl SupervisorCache {
-    /// Looks up `tid`'s `tgid` from cache or `/proc/{tid}/status` WITHOUT committing a
-    /// freshly read entry yet. Returns `(tgid, pending_commit)` where `pending_commit` is
-    /// `Some((tid, tgid))` iff `/proc/{tid}/status` was just read and should be committed
-    /// ONLY after `validate_notif_or_discard` succeeds.
-    fn lookup_tgid(&self, tid: u32, force_refresh: bool) -> (u32, Option<(u32, u32)>) {
-        if !force_refresh
-            && let Some(&tgid) = self.tid_to_tgid.get(&tid)
-        {
-            return (tgid, None);
-        }
-        match read_tracee_tgid(tid) {
-            Some(tgid) => (tgid, Some((tid, tgid))),
-            None => (tid, None),
-        }
-    }
-
     fn commit_tgid(&mut self, pending: Option<(u32, u32)>) {
         if let Some((tid, tgid)) = pending {
             if self.tid_to_tgid.len() >= MAX_TID_TGID_CACHE_ENTRIES
@@ -70,6 +64,137 @@ impl SupervisorCache {
             }
             self.tid_to_tgid.insert(tid, tgid);
         }
+    }
+}
+
+struct SharedSupervisorCache {
+    inner: Mutex<SupervisorCache>,
+}
+
+impl SharedSupervisorCache {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(SupervisorCache::default()),
+        }
+    }
+
+    /// Looks up `tid`'s `tgid` from cache or `/proc/{tid}/status` outside the mutex.
+    /// Returns `(tgid, pending_commit)` where `pending_commit` is `Some((tid, tgid))`
+    /// iff `/proc/{tid}/status` was just read and should be committed ONLY after
+    /// `validate_notif_or_discard` succeeds.
+    fn lookup_tgid(&self, tid: u32, force_refresh: bool) -> (u32, Option<(u32, u32)>) {
+        if !force_refresh {
+            let guard = self.inner.lock().expect("supervisor cache mutex");
+            if let Some(&tgid) = guard.tid_to_tgid.get(&tid) {
+                return (tgid, None);
+            }
+        }
+        match read_tracee_tgid(tid) {
+            Some(tgid) => (tgid, Some((tid, tgid))),
+            None => (tid, None),
+        }
+    }
+
+    fn commit_tgid(&self, pending: Option<(u32, u32)>) {
+        if pending.is_some() {
+            let mut guard = self.inner.lock().expect("supervisor cache mutex");
+            guard.commit_tgid(pending);
+        }
+    }
+}
+
+struct SharedObserverState {
+    state: Mutex<ObserverState>,
+    disqualified: AtomicBool,
+}
+
+impl SharedObserverState {
+    fn new(state: ObserverState) -> Self {
+        let disqualified = AtomicBool::new(state.is_disqualified());
+        Self {
+            state: Mutex::new(state),
+            disqualified,
+        }
+    }
+
+    fn is_disqualified(&self) -> bool {
+        self.disqualified.load(Ordering::Acquire)
+    }
+
+    fn with_lock<R>(&self, f: impl FnOnce(&mut ObserverState) -> R) -> R {
+        let mut guard = self.state.lock().expect("observer state mutex");
+        let res = f(&mut guard);
+        if guard.is_disqualified() {
+            self.disqualified.store(true, Ordering::Release);
+        }
+        res
+    }
+
+    fn disqualify(&self, reason: DisqualificationReason) {
+        self.with_lock(|s| s.disqualify(reason));
+    }
+
+    fn into_inner(self) -> ObserverState {
+        self.state.into_inner().expect("observer state mutex")
+    }
+}
+
+struct NotifQueue {
+    items: VecDeque<libc::seccomp_notif>,
+    closed: bool,
+}
+
+struct NotifDispatchQueue {
+    lock: Mutex<NotifQueue>,
+    cvar: Condvar,
+}
+
+impl NotifDispatchQueue {
+    fn new() -> Self {
+        Self {
+            lock: Mutex::new(NotifQueue {
+                items: VecDeque::with_capacity(MAX_NOTIFS_PER_POLL * 2),
+                closed: false,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn push_batch(&self, batch: &mut Vec<libc::seccomp_notif>) {
+        if batch.is_empty() {
+            return;
+        }
+        let count = batch.len();
+        {
+            let mut q = self.lock.lock().expect("notif queue mutex");
+            q.items.extend(batch.drain(..));
+        }
+        if count == 1 {
+            self.cvar.notify_one();
+        } else {
+            self.cvar.notify_all();
+        }
+    }
+
+    fn pop(&self) -> Option<libc::seccomp_notif> {
+        let mut q = self.lock.lock().expect("notif queue mutex");
+        loop {
+            if let Some(notif) = q.items.pop_front() {
+                return Some(notif);
+            }
+            if q.closed {
+                return None;
+            }
+            q = self.cvar.wait(q).expect("notif queue mutex");
+        }
+    }
+
+    fn close(&self) {
+        {
+            let mut q = self.lock.lock().expect("notif queue mutex");
+            q.closed = true;
+        }
+        self.cvar.notify_all();
     }
 }
 
@@ -125,7 +250,7 @@ pub(crate) fn run_observed(
     // Set O_NONBLOCK on wake_pipe_w as well (matching pipe2(O_CLOEXEC | O_NONBLOCK)).
     set_nonblocking(wake_pipe_w.as_raw_fd())?;
 
-    let mut state = ObserverState::new(config, private_tmp_dir.clone());
+    let state = ObserverState::new(config, private_tmp_dir.clone());
     let private_tmp_dir_canonical = state.private_tmp_dir_canonical().map(Path::to_path_buf);
 
     let bootstrap = std::sync::Arc::new(BootstrapSync::new());
@@ -168,7 +293,8 @@ pub(crate) fn run_observed(
     };
 
     // SAFETY: `listener_raw` is a newly created seccomp user-notif fd owned by `T_main`.
-    let mut listener_fd: Option<OwnedFd> = Some(unsafe { OwnedFd::from_raw_fd(listener_raw) });
+    let listener_fd = unsafe { OwnedFd::from_raw_fd(listener_raw) };
+    let mut listener_active = true;
     bootstrap.mark_poll_active();
 
     let mut child_pid: Option<libc::pid_t> = None;
@@ -189,12 +315,44 @@ pub(crate) fn run_observed(
         Stderr,
     }
 
-    let mut sup_cache = SupervisorCache::default();
+    let shared_state = Arc::new(SharedObserverState::new(state));
+    let shared_sup_cache = Arc::new(SharedSupervisorCache::new());
+    let notif_queue = Arc::new(NotifDispatchQueue::new());
+    let worker_count = observer_worker_count();
+    let mut worker_handles: Vec<thread::JoinHandle<()>> = Vec::with_capacity(worker_count);
 
     let loop_res: anyhow::Result<()> = (|| {
+        for idx in 0..worker_count {
+            let queue = Arc::clone(&notif_queue);
+            let state = Arc::clone(&shared_state);
+            let sup_cache = Arc::clone(&shared_sup_cache);
+            let handle = thread::Builder::new()
+                .name(format!("shardc-seccomp-w{idx}"))
+                .spawn(move || {
+                    while let Some(notif) = queue.pop() {
+                        let reply = if !state.is_disqualified() {
+                            handle_notification(listener_raw, &notif, &state, &sup_cache)
+                        } else {
+                            SyscallReply::Continue
+                        };
+                        match reply {
+                            SyscallReply::Continue => {
+                                let _ = notif_continue(listener_raw, notif.id);
+                            }
+                            SyscallReply::ReplyErrno(errno) => {
+                                let _ = notif_reply_errno(listener_raw, notif.id, errno);
+                            }
+                        }
+                    }
+                })
+                .with_context(|| format!("spawn seccomp worker thread {idx}"))?;
+            worker_handles.push(handle);
+        }
+        let mut notif_batch: Vec<libc::seccomp_notif> = Vec::with_capacity(MAX_NOTIFS_PER_POLL);
+
         loop {
             if direct_child_exited
-                && listener_fd.is_none()
+                && !listener_active
                 && stdout_r.is_none()
                 && stderr_r.is_none()
             {
@@ -202,7 +360,7 @@ pub(crate) fn run_observed(
             }
 
             if direct_child_exited
-                && listener_fd.is_some()
+                && listener_active
                 && grace_deadline.is_some_and(|dl| Instant::now() >= dl)
             {
                 if let Some(fd) = stdout_r.as_ref() {
@@ -211,7 +369,7 @@ pub(crate) fn run_observed(
                 if let Some(fd) = stderr_r.as_ref() {
                     let _ = drain_nonblocking(fd.as_raw_fd(), &mut stderr_buf);
                 }
-                state.disqualify(DisqualificationReason::BackgroundProcessLeaked);
+                shared_state.disqualify(DisqualificationReason::BackgroundProcessLeaked);
                 break;
             }
 
@@ -223,9 +381,9 @@ pub(crate) fn run_observed(
             let mut tags = [PollTag::Listener; 5];
             let mut nfds: usize = 0;
 
-            if let Some(ref fd) = listener_fd {
+            if listener_active {
                 pollfds[nfds] = libc::pollfd {
-                    fd: fd.as_raw_fd(),
+                    fd: listener_fd.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 };
@@ -378,25 +536,12 @@ pub(crate) fn run_observed(
                                 match recv_retry(pfd.fd) {
                                     Ok(Some(notif)) => {
                                         notifications_handled += 1;
-                                        let reply = if notif.pid != spawner_tid
-                                            && !state.is_disqualified()
+                                        if notif.pid == spawner_tid
+                                            || shared_state.is_disqualified()
                                         {
-                                            handle_notification(
-                                                pfd.fd,
-                                                &notif,
-                                                &mut state,
-                                                &mut sup_cache,
-                                            )
+                                            let _ = notif_continue(pfd.fd, notif.id);
                                         } else {
-                                            SyscallReply::Continue
-                                        };
-                                        match reply {
-                                            SyscallReply::Continue => {
-                                                let _ = notif_continue(pfd.fd, notif.id);
-                                            }
-                                            SyscallReply::ReplyErrno(errno) => {
-                                                let _ = notif_reply_errno(pfd.fd, notif.id, errno);
-                                            }
+                                            notif_batch.push(notif);
                                         }
                                     }
                                     Ok(None) => break,
@@ -405,13 +550,12 @@ pub(crate) fn run_observed(
                                     }
                                 }
                             }
+                            notif_queue.push_batch(&mut notif_batch);
                         }
-                        if (revents & libc::POLLHUP) != 0 && (revents & libc::POLLIN) == 0 {
-                            listener_fd = None;
-                        } else if (revents & (libc::POLLERR | libc::POLLNVAL)) != 0
+                        if (revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
                             && (revents & libc::POLLIN) == 0
                         {
-                            listener_fd = None;
+                            listener_active = false;
                         }
                     }
                     PollTag::Pidfd => {
@@ -454,19 +598,25 @@ pub(crate) fn run_observed(
         Ok(())
     })();
 
-    // 1. Drop listener_fd first so any blocked syscall in T_spawn/child returns ENOSYS.
+    // 1. Close notification queue and join all worker threads BEFORE dropping listener_fd
+    //    so no worker ever references a closed listener fd.
+    notif_queue.close();
+    for handle in worker_handles {
+        let _ = handle.join();
+    }
+    // 2. Drop listener_fd so any blocked syscall in T_spawn/child returns ENOSYS.
     drop(listener_fd);
-    // 2. Join T_spawn BEFORE dropping shared pipe fds to prevent concurrent fd reuse races.
+    // 3. Join T_spawn BEFORE dropping shared pipe fds to prevent concurrent fd reuse races.
     if let Some(h) = t_spawn.take() {
         let _ = h.join();
     }
-    // 3. Recover child_pid if T_spawn forked before WakePipe was drained.
+    // 4. Recover child_pid if T_spawn forked before WakePipe was drained.
     if child_pid.is_none()
         && let Some(Ok(pid)) = bootstrap.take_fork_result()
     {
         child_pid = Some(pid);
     }
-    // 4. Drop remaining supervisor-held descriptors and reap direct child if still alive.
+    // 5. Drop remaining supervisor-held descriptors and reap direct child if still alive.
     drop(pidfd);
     drop(stdout_r);
     drop(stderr_r);
@@ -483,6 +633,10 @@ pub(crate) fn run_observed(
 
     loop_res?;
 
+    let state = Arc::try_unwrap(shared_state)
+        .ok()
+        .expect("all seccomp worker threads joined before unwrapping ObserverState")
+        .into_inner();
     let (outcome, mut stats) = state.finish(exit_code);
     stats.notifications_handled = notifications_handled;
 
@@ -1770,7 +1924,7 @@ fn read_tracee_path_env(tid: u32, envp_ptr: u64) -> Option<String> {
 fn validate_notif_or_discard(
     listener_fd: RawFd,
     notif_id: u64,
-    state: &mut ObserverState,
+    state: &SharedObserverState,
 ) -> bool {
     match notif_id_valid(listener_fd, notif_id) {
         Ok(true) => true,
@@ -1880,8 +2034,8 @@ fn dispatch_single_path(
     listener_fd: RawFd,
     notif_id: u64,
     tid: u32,
-    state: &mut ObserverState,
-    sup_cache: &mut SupervisorCache,
+    state: &SharedObserverState,
+    sup_cache: &SharedSupervisorCache,
     base_kind: PathBaseKind,
     path_ptr: u64,
     null_means_empty: bool,
@@ -1901,15 +2055,17 @@ fn dispatch_single_path(
         Ok(ResolvedTraceePath::NullEfaultNoOp | ResolvedTraceePath::NonFilesystemPseudo) => {
             SyscallReply::Continue
         }
-        Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => state.observe_path_op_with_tty_ctx(
-            tgid,
-            tid,
-            &base_dir,
-            &raw_path,
-            kind,
-            tty_ctx,
-            restricted_openat2_resolve,
-        ),
+        Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => state.with_lock(|s| {
+            s.observe_path_op_with_tty_ctx(
+                tgid,
+                tid,
+                &base_dir,
+                &raw_path,
+                kind,
+                tty_ctx,
+                restricted_openat2_resolve,
+            )
+        }),
         Err(msg) => {
             state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg));
             SyscallReply::Continue
@@ -1922,8 +2078,8 @@ fn dispatch_at_path_maybe_empty(
     listener_fd: RawFd,
     notif_id: u64,
     tid: u32,
-    state: &mut ObserverState,
-    sup_cache: &mut SupervisorCache,
+    state: &SharedObserverState,
+    sup_cache: &SharedSupervisorCache,
     dirfd: i32,
     path_ptr: u64,
     null_means_empty: bool,
@@ -2010,15 +2166,17 @@ fn dispatch_at_path_maybe_empty(
             base_dir,
             raw_path,
             kind,
-        }) => state.observe_path_op_with_tty_ctx(
-            tgid,
-            tid,
-            &base_dir,
-            &raw_path,
-            kind,
-            tty_ctx,
-            restricted_resolve,
-        ),
+        }) => state.with_lock(|s| {
+            s.observe_path_op_with_tty_ctx(
+                tgid,
+                tid,
+                &base_dir,
+                &raw_path,
+                kind,
+                tty_ctx,
+                restricted_resolve,
+            )
+        }),
         Err(msg) => {
             state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg));
             SyscallReply::Continue
@@ -2030,8 +2188,8 @@ fn dispatch_fd_only(
     listener_fd: RawFd,
     notif_id: u64,
     tid: u32,
-    state: &mut ObserverState,
-    sup_cache: &mut SupervisorCache,
+    state: &SharedObserverState,
+    sup_cache: &SharedSupervisorCache,
     fd: i32,
     kind: AccessKind,
 ) {
@@ -2048,7 +2206,9 @@ fn dispatch_fd_only(
     match target {
         Some(FdTargetKind::NonFilesystemPseudo) => {}
         Some(FdTargetKind::FilesystemPath(p)) => {
-            state.observe_path_op(tgid, tid, Path::new("/"), &p, kind, false, false);
+            state.with_lock(|s| {
+                s.observe_path_op(tgid, tid, Path::new("/"), &p, kind, false, false);
+            });
         }
         None => {
             state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(format!(
@@ -2063,8 +2223,8 @@ fn dispatch_dual_path(
     listener_fd: RawFd,
     notif_id: u64,
     tid: u32,
-    state: &mut ObserverState,
-    sup_cache: &mut SupervisorCache,
+    state: &SharedObserverState,
+    sup_cache: &SharedSupervisorCache,
     old_base_kind: PathBaseKind,
     old_ptr: u64,
     old_follow_symlinks: bool,
@@ -2111,16 +2271,18 @@ fn dispatch_dual_path(
         }
     };
 
-    state.observe_dual_path_mutation(
-        tgid,
-        tid,
-        &old_base,
-        &old_raw,
-        old_follow_symlinks,
-        &new_base,
-        &new_raw,
-        is_rename,
-    );
+    state.with_lock(|s| {
+        s.observe_dual_path_mutation(
+            tgid,
+            tid,
+            &old_base,
+            &old_raw,
+            old_follow_symlinks,
+            &new_base,
+            &new_raw,
+            is_rename,
+        );
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2128,8 +2290,8 @@ fn dispatch_socket_addr(
     listener_fd: RawFd,
     notif_id: u64,
     tid: u32,
-    state: &mut ObserverState,
-    sup_cache: &mut SupervisorCache,
+    state: &SharedObserverState,
+    sup_cache: &SharedSupervisorCache,
     op_name: &'static str,
     is_bind: bool,
     addr_ptr: u64,
@@ -2159,7 +2321,9 @@ fn dispatch_socket_addr(
         )));
         return;
     };
-    state.observe_socket_op(tgid, tid, op_name, is_bind, &base_dir, endpoint);
+    state.with_lock(|s| {
+        s.observe_socket_op(tgid, tid, op_name, is_bind, &base_dir, endpoint);
+    });
 }
 
 fn open_flags_to_access(flags: libc::c_int, no_symlinks: bool) -> (AccessKind, TtyPathContext) {
@@ -2183,8 +2347,8 @@ fn open_flags_to_access(flags: libc::c_int, no_symlinks: bool) -> (AccessKind, T
 fn handle_notification(
     listener_fd: RawFd,
     notif: &libc::seccomp_notif,
-    state: &mut ObserverState,
-    sup_cache: &mut SupervisorCache,
+    state: &SharedObserverState,
+    sup_cache: &SharedSupervisorCache,
 ) -> SyscallReply {
     if notif.data.arch != AUDIT_ARCH_NATIVE {
         state.disqualify(DisqualificationReason::UnsupportedCompatSyscall(format!(
@@ -2223,14 +2387,16 @@ fn handle_notification(
                 return SyscallReply::Continue;
             }
             sup_cache.commit_tgid(pending_tgid);
-            state.observe_socket_op(
-                tgid,
-                tid,
-                "socket",
-                false,
-                Path::new("/"),
-                SocketEndpoint::OtherDomain(args[0] as i32),
-            );
+            state.with_lock(|s| {
+                s.observe_socket_op(
+                    tgid,
+                    tid,
+                    "socket",
+                    false,
+                    Path::new("/"),
+                    SocketEndpoint::OtherDomain(args[0] as i32),
+                );
+            });
             SyscallReply::Continue
         }
         libc::SYS_connect => {
@@ -2305,7 +2471,9 @@ fn handle_notification(
                 )));
                 return SyscallReply::Continue;
             };
-            state.observe_socket_op(tgid, tid, "sendmsg", false, &base_dir, endpoint);
+            state.with_lock(|s| {
+                s.observe_socket_op(tgid, tid, "sendmsg", false, &base_dir, endpoint);
+            });
             SyscallReply::Continue
         }
         libc::SYS_sendmmsg => {
@@ -2322,14 +2490,16 @@ fn handle_notification(
             if vlen == 0 {
                 if validate_notif_or_discard(listener_fd, notif.id, state) {
                     sup_cache.commit_tgid(pending_tgid);
-                    state.observe_socket_op(
-                        tgid,
-                        tid,
-                        "sendmmsg",
-                        false,
-                        Path::new("/"),
-                        SocketEndpoint::UnnamedUnix,
-                    );
+                    state.with_lock(|s| {
+                        s.observe_socket_op(
+                            tgid,
+                            tid,
+                            "sendmmsg",
+                            false,
+                            Path::new("/"),
+                            SocketEndpoint::UnnamedUnix,
+                        );
+                    });
                 }
                 return SyscallReply::Continue;
             }
@@ -2383,12 +2553,14 @@ fn handle_notification(
                 )));
                 return SyscallReply::Continue;
             };
-            for ep in endpoints {
-                state.observe_socket_op(tgid, tid, "sendmmsg", false, &base_dir, ep);
-                if state.is_disqualified() {
-                    break;
+            state.with_lock(|s| {
+                for ep in endpoints {
+                    s.observe_socket_op(tgid, tid, "sendmmsg", false, &base_dir, ep);
+                    if s.is_disqualified() {
+                        break;
+                    }
                 }
-            }
+            });
             SyscallReply::Continue
         }
 
@@ -2866,16 +3038,18 @@ fn handle_notification(
                     return SyscallReply::Continue;
                 }
             };
-            state.observe_dual_path_mutation(
-                tgid,
-                tid,
-                &old_base,
-                &old_raw,
-                effective_old_follow,
-                &new_base,
-                &new_raw,
-                false,
-            );
+            state.with_lock(|s| {
+                s.observe_dual_path_mutation(
+                    tgid,
+                    tid,
+                    &old_base,
+                    &old_raw,
+                    effective_old_follow,
+                    &new_base,
+                    &new_raw,
+                    false,
+                );
+            });
             SyscallReply::Continue
         }
         nr if nr == SYS_RENAMEAT_NR || nr == libc::SYS_renameat2 => {
@@ -2917,14 +3091,16 @@ fn handle_notification(
             match path_res {
                 Ok(ResolvedTraceePath::NullEfaultNoOp) => {}
                 Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => {
-                    state.observe_exec(
-                        tgid,
-                        tid,
-                        &base_dir,
-                        &raw_path,
-                        tracee_cwd.as_deref(),
-                        child_path_env.as_deref(),
-                    );
+                    state.with_lock(|s| {
+                        s.observe_exec(
+                            tgid,
+                            tid,
+                            &base_dir,
+                            &raw_path,
+                            tracee_cwd.as_deref(),
+                            child_path_env.as_deref(),
+                        );
+                    });
                 }
                 Ok(ResolvedTraceePath::NonFilesystemPseudo) => {
                     state.disqualify(DisqualificationReason::UnsupportedSandboxOrAsyncIo(
@@ -2960,14 +3136,16 @@ fn handle_notification(
             match path_res {
                 Ok(ResolvedTraceePath::NullEfaultNoOp) => {}
                 Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => {
-                    state.observe_exec(
-                        tgid,
-                        tid,
-                        &base_dir,
-                        &raw_path,
-                        tracee_cwd.as_deref(),
-                        child_path_env.as_deref(),
-                    );
+                    state.with_lock(|s| {
+                        s.observe_exec(
+                            tgid,
+                            tid,
+                            &base_dir,
+                            &raw_path,
+                            tracee_cwd.as_deref(),
+                            child_path_env.as_deref(),
+                        );
+                    });
                 }
                 Ok(ResolvedTraceePath::NonFilesystemPseudo) => {
                     state.disqualify(DisqualificationReason::UnsupportedSandboxOrAsyncIo(
@@ -3349,18 +3527,21 @@ mod tests {
         let cur_tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
         let pid = std::process::id();
 
-        let mut cache = SupervisorCache::default();
+        let cache = SharedSupervisorCache::new();
 
         let (tgid, pending) = cache.lookup_tgid(cur_tid, false);
         assert_eq!(tgid, pid);
         assert_eq!(pending, Some((cur_tid, pid)));
         assert!(
-            cache.tid_to_tgid.is_empty(),
+            cache.inner.lock().unwrap().tid_to_tgid.is_empty(),
             "lookup_tgid must not insert before commit_tgid"
         );
 
         cache.commit_tgid(pending);
-        assert_eq!(cache.tid_to_tgid.get(&cur_tid), Some(&pid));
+        assert_eq!(
+            cache.inner.lock().unwrap().tid_to_tgid.get(&cur_tid),
+            Some(&pid)
+        );
 
         let (tgid_hit, pending_hit) = cache.lookup_tgid(cur_tid, false);
         assert_eq!(tgid_hit, pid);
@@ -3370,20 +3551,74 @@ mod tests {
         assert_eq!(tgid_refresh, pid);
         assert_eq!(pending_refresh, Some((cur_tid, pid)));
 
-        let mut cap_cache = SupervisorCache::default();
+        let cap_cache = SharedSupervisorCache::new();
         for i in 0..MAX_TID_TGID_CACHE_ENTRIES as u32 {
             cap_cache.commit_tgid(Some((1_000_000 + i, 2_000_000 + i)));
         }
-        assert_eq!(cap_cache.tid_to_tgid.len(), MAX_TID_TGID_CACHE_ENTRIES);
+        assert_eq!(
+            cap_cache.inner.lock().unwrap().tid_to_tgid.len(),
+            MAX_TID_TGID_CACHE_ENTRIES
+        );
 
         // Updating an already-cached key at capacity does not trigger a clear.
         cap_cache.commit_tgid(Some((1_000_000, 9_999_999)));
-        assert_eq!(cap_cache.tid_to_tgid.len(), MAX_TID_TGID_CACHE_ENTRIES);
+        assert_eq!(
+            cap_cache.inner.lock().unwrap().tid_to_tgid.len(),
+            MAX_TID_TGID_CACHE_ENTRIES
+        );
 
         // Inserting a new key at capacity clears the map before inserting.
         cap_cache.commit_tgid(Some((3_000_000, 42)));
-        assert_eq!(cap_cache.tid_to_tgid.len(), 1);
-        assert_eq!(cap_cache.tid_to_tgid.get(&3_000_000), Some(&42));
+        let cap_guard = cap_cache.inner.lock().unwrap();
+        assert_eq!(cap_guard.tid_to_tgid.len(), 1);
+        assert_eq!(cap_guard.tid_to_tgid.get(&3_000_000), Some(&42));
+    }
+
+    #[test]
+    fn notif_dispatch_queue_drains_all_batches_across_workers_before_close() {
+        let queue = Arc::new(NotifDispatchQueue::new());
+        let seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+        let make_notif = |id: u64| -> libc::seccomp_notif {
+            // SAFETY: `libc::seccomp_notif` is a plain C struct whose all-zeros pattern is valid.
+            let mut notif: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+            notif.id = id;
+            notif
+        };
+
+        let mut workers = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let q = Arc::clone(&queue);
+            let out = Arc::clone(&seen);
+            workers.push(thread::spawn(move || {
+                while let Some(notif) = q.pop() {
+                    out.lock().unwrap().push(notif.id);
+                }
+            }));
+        }
+
+        let mut expected = Vec::new();
+        let mut next_id = 1u64;
+        let batch_sizes = [1usize, 5, 1, 17, 64, 3, 1, 32];
+        for size in batch_sizes {
+            let mut batch = Vec::with_capacity(size);
+            for _ in 0..size {
+                expected.push(next_id);
+                batch.push(make_notif(next_id));
+                next_id += 1;
+            }
+            queue.push_batch(&mut batch);
+            assert!(batch.is_empty(), "push_batch must drain caller Vec");
+        }
+
+        queue.close();
+        for handle in workers {
+            handle.join().expect("worker thread panicked");
+        }
+
+        let mut actual = seen.lock().unwrap().clone();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
     }
 
     #[test]
