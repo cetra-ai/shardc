@@ -2130,6 +2130,8 @@ struct DtltoHostStageContext {
 #[derive(Debug, Clone, Default)]
 struct DtltoPhaseTelemetry {
     stage_ms: u64,
+    thin_link_ms: u64,
+    thin_link_backend: String,
     parse_dist_ms: u64,
     s3_upload_ms: u64,
     materialize_ms: u64,
@@ -2891,6 +2893,12 @@ fn cleanup_dtlto_emit_intermediates(
         }
     }
 
+    safe_fs::remove_dir_all_confined(
+        emit_dir,
+        Path::new(crate::worker::thin_link::THIN_LINK_EMIT_SUBDIR),
+    )
+    .map_err(|e| format!("failed removing thin-link emit subdir: {e}"))?;
+
     Ok(())
 }
 
@@ -3587,6 +3595,7 @@ async fn handle_dtlto_ipc_connection(
                                         prelink_cache_hit,
                                         handoff_to_mold: false,
                                         resumed_threads: 0,
+                                        dist_file_path: String::new(),
                                     };
                                     match serde_json::to_string(&resp) {
                                         Ok(mut serialized)
@@ -3736,6 +3745,161 @@ async fn handle_dtlto_ipc_connection(
                     };
                 }
             }
+        }
+        crate::worker::lld_driver::LldDtltoIpcRequest::ThinLink { lld_args, cwd } => {
+            let preflight = (|| -> Result<(DtltoHostStageContext, PathBuf, PathBuf), String> {
+                if std::env::var("SHARDC_DISABLE_THIN_LINK").ok().as_deref() == Some("1") {
+                    return Err("SHARDC_DISABLE_THIN_LINK=1".to_string());
+                }
+                if !stage_already_handled || distribute_already_handled {
+                    return Err(if !stage_already_handled {
+                        "ThinLink requires prior StageInputs".to_string()
+                    } else {
+                        "ThinLink request after distribute".to_string()
+                    });
+                }
+                let ctx = host_stage_ctx
+                    .ok_or_else(|| "ThinLink requires host_stage context".to_string())?;
+                let thin_link_bin = ctx
+                    .split_tools
+                    .as_ref()
+                    .and_then(|t| t.thin_link_bin.clone())
+                    .ok_or_else(|| "shardc-thin-link binary unavailable".to_string())?;
+                let WorkerSandboxMode::LinuxNs { bwrap_bin, .. } = sandbox_mode else {
+                    return Err("ThinLink requires LinuxNs sandbox mode".to_string());
+                };
+                Ok((ctx, thin_link_bin, bwrap_bin))
+            })();
+
+            let (ctx, thin_link_bin, bwrap_bin) = match preflight {
+                Ok(ok) => ok,
+                Err(reason) => {
+                    tracing::info!(
+                        job_id = %job_id,
+                        reason = %reason,
+                        "dtlto host ThinLink unavailable; failing open to rust-lld"
+                    );
+                    send_dtlto_ipc_response(
+                        &mut stream,
+                        &crate::worker::lld_driver::LldDtltoIpcResponse::err(false, reason),
+                    )
+                    .await;
+                    return DtltoConnOutcome::Done {
+                        resumed_slots: None,
+                        stage_handled: stage_already_handled,
+                        distribute_handled: distribute_already_handled,
+                        wall_ms: 0,
+                        local_fallback_jobs: 0,
+                        fallback_reason: None,
+                        acquired_rlib_pins: Vec::new(),
+                    };
+                }
+            };
+
+            let staged_bc_digests = abort_state
+                .staged_bc_digests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let target_triple_c = dtlto_cfg.target_triple.clone();
+            let dtlto_dir_c = dtlto_dir.clone();
+            let emit_dir_c = emit_dir.clone();
+            let outcome = match tokio::task::spawn_blocking(move || {
+                let manifest = match crate::worker::thin_link::build_thin_link_manifest(
+                    &lld_args,
+                    &cwd,
+                    &target_triple_c,
+                    crate::worker::thin_link::THIN_LINK_EMIT_SUBDIR,
+                    &ctx.roots,
+                    &staged_bc_digests,
+                ) {
+                    Ok(m) => m,
+                    Err(reason) => {
+                        return crate::worker::thin_link::ThinLinkOutcome::Ineligible(reason);
+                    }
+                };
+                let threads = std::thread::available_parallelism()
+                    .map(|n| n.get() as u32)
+                    .unwrap_or(4)
+                    .clamp(1, 64);
+                let timeout = remaining_timeout.min(Duration::from_secs(
+                    crate::worker::thin_link::THIN_LINK_TIMEOUT_SECS,
+                ));
+                crate::worker::thin_link::run_thin_link_in_bwrap(
+                    &crate::worker::thin_link::ThinLinkBwrapSpec {
+                        bwrap_bin: &bwrap_bin,
+                        thin_link_bin: &thin_link_bin,
+                        roots: &ctx.roots,
+                        dtlto_host_dir: &dtlto_dir_c,
+                        emit_host_dir: &emit_dir_c,
+                        emit_subdir_name: crate::worker::thin_link::THIN_LINK_EMIT_SUBDIR,
+                        manifest: &manifest,
+                        threads,
+                        timeout,
+                    },
+                )
+            })
+            .await
+            {
+                Ok(out) => out,
+                Err(join_err) => crate::worker::thin_link::ThinLinkOutcome::Failed(format!(
+                    "host ThinLink task panicked: {join_err}"
+                )),
+            };
+
+            let resp = match outcome {
+                crate::worker::thin_link::ThinLinkOutcome::Success {
+                    dist_file_canonical,
+                    duration_ms,
+                    stats_line,
+                } => {
+                    {
+                        let mut tel = abort_state
+                            .telemetry
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        tel.thin_link_ms = duration_ms;
+                        tel.thin_link_backend = "shardc-thin-link".to_string();
+                    }
+                    tracing::info!(
+                        job_id = %job_id,
+                        thin_link_backend = "shardc-thin-link",
+                        duration_ms,
+                        stats = stats_line.as_deref().unwrap_or(""),
+                        "dtlto host ThinLink completed"
+                    );
+                    crate::worker::lld_driver::LldDtltoIpcResponse {
+                        dist_file_path: dist_file_canonical,
+                        ..crate::worker::lld_driver::LldDtltoIpcResponse::ok_empty()
+                    }
+                }
+                crate::worker::thin_link::ThinLinkOutcome::Ineligible(reason) => {
+                    tracing::info!(
+                        job_id = %job_id,
+                        reason = %reason,
+                        "dtlto host ThinLink ineligible; failing open to rust-lld"
+                    );
+                    crate::worker::lld_driver::LldDtltoIpcResponse::err(false, reason)
+                }
+                crate::worker::thin_link::ThinLinkOutcome::Failed(reason) => {
+                    tracing::warn!(
+                        job_id = %job_id,
+                        reason = %reason,
+                        "dtlto host ThinLink failed; failing open to rust-lld"
+                    );
+                    crate::worker::lld_driver::LldDtltoIpcResponse::err(false, reason)
+                }
+            };
+            send_dtlto_ipc_response(&mut stream, &resp).await;
+            return DtltoConnOutcome::Done {
+                resumed_slots: None,
+                stage_handled: stage_already_handled,
+                distribute_handled: distribute_already_handled,
+                wall_ms: 0,
+                local_fallback_jobs: 0,
+                fallback_reason: None,
+                acquired_rlib_pins: Vec::new(),
+            };
         }
         crate::worker::lld_driver::LldDtltoIpcRequest::Distribute { dist_file_path } => {
             dist_file_path
@@ -4748,6 +4912,7 @@ async fn handle_dtlto_ipc_connection(
                                     prelink_cache_hit: false,
                                     handoff_to_mold: true,
                                     resumed_threads: granted_slots,
+                                    dist_file_path: String::new(),
                                 };
                                 match serde_json::to_string(&resp) {
                                     Ok(s)
@@ -6503,11 +6668,17 @@ fn build_dtlto_job_telemetry(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    let effective_thin_link_ms =
+        if phase.thin_link_backend == "shardc-thin-link" && phase.thin_link_ms > 0 {
+            phase.thin_link_ms
+        } else {
+            thin_link_ms
+        };
     if wall_ms == 0
         && local_fallback_jobs == 0
         && fallback_reason.is_none()
         && phase.stage_ms == 0
-        && thin_link_ms == 0
+        && effective_thin_link_ms == 0
         && phase.parse_dist_ms == 0
         && phase.s3_upload_ms == 0
         && phase.materialize_ms == 0
@@ -6526,7 +6697,7 @@ fn build_dtlto_job_telemetry(
             local_fallback_jobs,
             fallback_reason: fallback_reason.unwrap_or_default().to_string(),
             stage_ms: phase.stage_ms,
-            thin_link_ms,
+            thin_link_ms: effective_thin_link_ms,
             parse_dist_ms: phase.parse_dist_ms,
             s3_upload_ms: phase.s3_upload_ms,
             materialize_ms: phase.materialize_ms,
@@ -23042,6 +23213,395 @@ with open(os.path.join(emit_dir, "app"), "wb") as f:
         assert!(
             resp2.prelink_cache_hit,
             "follow-up StageInputs must hit prelink_cache after post_link_work runs"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    struct NoopThinLinkBridge;
+
+    #[cfg(target_os = "linux")]
+    #[async_trait::async_trait]
+    impl DtltoHostBridge for NoopThinLinkBridge {
+        async fn submit_and_upload_missing(
+            &self,
+            _submit: crate::proto::ThinLtoBatchSubmit,
+            _digest_to_host_file: HashMap<String, ConfinedHostFile>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn run_batch_and_collect_results(
+            &self,
+            _batch_id: &str,
+            _parent_job_id: &str,
+            _job_count: usize,
+        ) -> Result<DtltoBatchExecutionOutcome, String> {
+            Ok(DtltoBatchExecutionOutcome {
+                results: Vec::new(),
+            })
+        }
+
+        async fn download_output_object(
+            &self,
+            _digest: &str,
+            _expected_raw_size: u64,
+        ) -> Result<Vec<u8>, String> {
+            Err("unexpected download".to_string())
+        }
+
+        async fn cancel_batch(&self, _batch_id: &str, _parent_job_id: &str, _reason: &str) {}
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn send_thin_link_test_ipc(
+        mut client_stream: tokio::net::UnixStream,
+        req: crate::worker::lld_driver::LldDtltoIpcRequest,
+    ) -> crate::worker::lld_driver::LldDtltoIpcResponse {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as TokioBufReader};
+        let json = serde_json::to_string(&req).unwrap();
+        client_stream
+            .write_all(format!("{json}\n").as_bytes())
+            .await
+            .unwrap();
+        client_stream.flush().await.unwrap();
+        let mut reader = TokioBufReader::new(client_stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        serde_json::from_str::<crate::worker::lld_driver::LldDtltoIpcResponse>(line.trim()).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn make_thin_link_test_contexts(
+        root: &Path,
+        thin_link_bin: Option<PathBuf>,
+    ) -> (DtltoLinkLeaderConfig, DtltoHostStageContext) {
+        let job_dir = root.join("job");
+        for sub in ["src", "deps", "emit", "tmp", "dtlto", "sysroot"] {
+            std::fs::create_dir_all(job_dir.join(sub)).unwrap();
+        }
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let rlib_cache_dir = root.join("rlib_cache");
+        let rlib_cache =
+            crate::worker::rlib_unpack::RlibUnpackCache::open(&rlib_cache_dir, 64 * 1024 * 1024)
+                .unwrap();
+        let digests = Arc::new(HashMap::new());
+        let split_tools = thin_link_bin.map(|tl_bin| crate::worker::clang::LlvmSplitTools {
+            llvm_major: 22,
+            llvm_split_bin: root.join("llvm-split-22"),
+            opt_bin: root.join("opt-22"),
+            libllvm_path: None,
+            fused_split_bin: None,
+            thin_link_bin: Some(tl_bin),
+        });
+        let cfg = DtltoLinkLeaderConfig {
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            tenant_id: String::new(),
+            bridge: Arc::new(NoopThinLinkBridge),
+            local_clang_bin: None,
+            work_dir,
+            transparent_dtlto: false,
+            scoped_rlib_dtlto: false,
+            rlib_unpack_cache: Some(Arc::clone(&rlib_cache)),
+            prelink_cache: None,
+            cas: None,
+            mold_bin: None,
+            input_rlib_digests: Arc::clone(&digests),
+            split_dwarf: None,
+            rlib_split_fetcher: None,
+            rlib_split_publisher: None,
+        };
+        let host_ctx = DtltoHostStageContext {
+            roots: crate::worker::rlib_unpack::HostStagePathRoots {
+                job_dir: job_dir.clone(),
+                rustc_sysroot: job_dir.join("sysroot"),
+                canonical_ws_rel_dir: None,
+                real_manifest_dir_mount: None,
+                real_out_dir_mount: None,
+            },
+            tenant_id: String::new(),
+            input_rlib_digests: digests,
+            cache: rlib_cache,
+            split_tools,
+            lld_bin: PathBuf::new(),
+            prelink_cache: None,
+            cas: None,
+            rlib_split_fetcher: None,
+            rlib_split_publisher: None,
+            force_extract_embedded_llvmbc: false,
+        };
+        (cfg, host_ctx)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn handle_dtlto_ipc_thin_link_fails_open_when_unavailable_or_ineligible() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bwrap = dir.path().join("fake_bwrap.sh");
+        std::fs::write(&fake_bwrap, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sandbox_mode = WorkerSandboxMode::LinuxNs {
+            bwrap_bin: fake_bwrap,
+            max_job_fsize_bytes: 0,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        };
+
+        // 1. thin_link_bin == None -> ok: false, fallback_whole_link: false.
+        let root_a = dir.path().join("case_none");
+        let (cfg_a, host_ctx_a) = make_thin_link_test_contexts(&root_a, None);
+        let job_a = root_a.join("job");
+        let abort_a = Arc::new(DtltoAbortState::default());
+        let (cli_a, srv_a) = tokio::net::UnixStream::pair().unwrap();
+        let (out_a, resp_a) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv_a,
+                "job-tl-none".to_string(),
+                job_a.join("emit"),
+                job_a.join("dtlto"),
+                cfg_a,
+                sandbox_mode.clone(),
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::new(std::sync::Mutex::new(HashSet::new())),
+                Arc::clone(&abort_a),
+                Some(host_ctx_a),
+                true,
+                false,
+            ),
+            send_thin_link_test_ipc(
+                cli_a,
+                crate::worker::lld_driver::LldDtltoIpcRequest::ThinLink {
+                    lld_args: vec![format!("{}/a.bc", crate::dtlto_validate::DTLTO_CANONICAL_DIR)],
+                    cwd: format!("{CANONICAL_PREFIX}/src"),
+                },
+            ),
+        );
+        assert!(!resp_a.ok);
+        assert!(!resp_a.fallback_whole_link);
+        assert!(resp_a.dist_file_path.is_empty());
+        assert!(matches!(
+            out_a,
+            DtltoConnOutcome::Done {
+                stage_handled: true,
+                distribute_handled: false,
+                fallback_reason: None,
+                ..
+            }
+        ));
+
+        // 2. Linker script `-T script.ld` -> build_thin_link_manifest rejects -> fail-open.
+        let root_b = dir.path().join("case_script");
+        let tl_bin = dir.path().join("shardc-thin-link-22");
+        std::fs::write(&tl_bin, b"stub").unwrap();
+        let (cfg_b, host_ctx_b) = make_thin_link_test_contexts(&root_b, Some(tl_bin));
+        let job_b = root_b.join("job");
+        let abort_b = Arc::new(DtltoAbortState::default());
+        let (cli_b, srv_b) = tokio::net::UnixStream::pair().unwrap();
+        let (out_b, resp_b) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv_b,
+                "job-tl-script".to_string(),
+                job_b.join("emit"),
+                job_b.join("dtlto"),
+                cfg_b,
+                sandbox_mode,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::new(std::sync::Mutex::new(HashSet::new())),
+                Arc::clone(&abort_b),
+                Some(host_ctx_b),
+                true,
+                false,
+            ),
+            send_thin_link_test_ipc(
+                cli_b,
+                crate::worker::lld_driver::LldDtltoIpcRequest::ThinLink {
+                    lld_args: vec![
+                        "-T".to_string(),
+                        "script.ld".to_string(),
+                        format!("{}/a.bc", crate::dtlto_validate::DTLTO_CANONICAL_DIR),
+                    ],
+                    cwd: format!("{CANONICAL_PREFIX}/src"),
+                },
+            ),
+        );
+        assert!(!resp_b.ok);
+        assert!(!resp_b.fallback_whole_link);
+        assert!(resp_b.dist_file_path.is_empty());
+        assert!(
+            resp_b.error.contains("unsupported linker flag") && resp_b.error.contains("-T"),
+            "unexpected error: {}",
+            resp_b.error
+        );
+        assert!(matches!(
+            out_b,
+            DtltoConnOutcome::Done {
+                stage_handled: true,
+                distribute_handled: false,
+                fallback_reason: None,
+                ..
+            }
+        ));
+        assert!(build_dtlto_job_telemetry(0, 0, None, 0, 0, &abort_b).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn handle_dtlto_ipc_thin_link_succeeds_with_mock_bwrap_and_cleans_tl_on_cleanup() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_bwrap = dir.path().join("mock_bwrap_tl.sh");
+        std::fs::write(
+            &mock_bwrap,
+            r#"#!/bin/sh
+set -eu
+bind_host=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--bind" ]; then
+    bind_host="$2"
+    shift 3
+    continue
+  fi
+  shift
+done
+sleep 0.01
+echo '{"common":{"args":[],"inputs":[]},"jobs":[]}' > "$bind_host/dist-file.json"
+echo 'bc-idx' > "$bind_host/0.thinlto.bc"
+echo 'shardc-thin-link: stats modules=1 scan_ms=0.10' >&2
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tl_bin = dir.path().join("shardc-thin-link-22");
+        std::fs::write(&tl_bin, b"stub").unwrap();
+
+        let root = dir.path().join("case_ok");
+        let (cfg, host_ctx) = make_thin_link_test_contexts(&root, Some(tl_bin));
+        let job_dir = root.join("job");
+        let emit_dir = job_dir.join("emit");
+        let dtlto_dir = job_dir.join("dtlto");
+        let tracked = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let abort_state = Arc::new(DtltoAbortState::default());
+        abort_state
+            .staged_bc_digests
+            .lock()
+            .unwrap()
+            .insert("deadbeef.bc".to_string(), ("e".repeat(64), 64));
+
+        let sandbox_mode = WorkerSandboxMode::LinuxNs {
+            bwrap_bin: mock_bwrap,
+            max_job_fsize_bytes: 0,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        };
+
+        let (cli, srv) = tokio::net::UnixStream::pair().unwrap();
+        let (out, resp) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv,
+                "job-tl-ok".to_string(),
+                emit_dir.clone(),
+                dtlto_dir.clone(),
+                cfg.clone(),
+                sandbox_mode.clone(),
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::clone(&tracked),
+                Arc::clone(&abort_state),
+                Some(host_ctx),
+                true,
+                false,
+            ),
+            send_thin_link_test_ipc(
+                cli,
+                crate::worker::lld_driver::LldDtltoIpcRequest::ThinLink {
+                    lld_args: vec![
+                        "-pie".to_string(),
+                        format!(
+                            "{}/deadbeef.bc",
+                            crate::dtlto_validate::DTLTO_CANONICAL_DIR
+                        ),
+                        "-o".to_string(),
+                        format!("{CANONICAL_PREFIX}/emit/app"),
+                    ],
+                    cwd: format!("{CANONICAL_PREFIX}/src"),
+                },
+            ),
+        );
+        assert!(resp.ok, "ThinLink failed: {}", resp.error);
+        assert!(!resp.fallback_whole_link);
+        assert_eq!(
+            resp.dist_file_path,
+            format!(
+                "{CANONICAL_PREFIX}/emit/{}/{}",
+                crate::worker::thin_link::THIN_LINK_EMIT_SUBDIR,
+                crate::worker::thin_link::THIN_LINK_DIST_FILE_NAME
+            )
+        );
+        assert!(matches!(
+            out,
+            DtltoConnOutcome::Done {
+                stage_handled: true,
+                distribute_handled: false,
+                fallback_reason: None,
+                ..
+            }
+        ));
+        assert!(emit_dir.join("tl/dist-file.json").is_file());
+
+        let tel_phase = abort_state.telemetry.lock().unwrap().clone();
+        assert_eq!(tel_phase.thin_link_backend, "shardc-thin-link");
+        assert!(tel_phase.thin_link_ms > 0);
+        let built_tel = build_dtlto_job_telemetry(0, 0, None, 999, 0, &abort_state).unwrap();
+        assert_eq!(built_tel.thin_link_ms, tel_phase.thin_link_ms);
+
+        // CleanupForFallback must remove <emit_dir>/tl cleanly.
+        let (cli_clean, srv_clean) = tokio::net::UnixStream::pair().unwrap();
+        let (_, resp_clean) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv_clean,
+                "job-tl-ok".to_string(),
+                emit_dir.clone(),
+                dtlto_dir,
+                cfg,
+                sandbox_mode,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                tracked,
+                abort_state,
+                None,
+                true,
+                false,
+            ),
+            send_thin_link_test_ipc(
+                cli_clean,
+                crate::worker::lld_driver::LldDtltoIpcRequest::CleanupForFallback {
+                    reason: "test cleanup".to_string(),
+                },
+            ),
+        );
+        assert!(resp_clean.ok, "CleanupForFallback failed: {}", resp_clean.error);
+        assert!(
+            !emit_dir.join("tl").exists(),
+            "CleanupForFallback must remove <emit_dir>/tl"
         );
     }
 }

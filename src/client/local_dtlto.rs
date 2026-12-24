@@ -1286,6 +1286,7 @@ async fn handle_bridge_ipc_connection(
                             prelink_cache_hit: false,
                             handoff_to_mold: false,
                             resumed_threads: 0,
+                            dist_file_path: String::new(),
                         },
                         staged_bc_digests,
                     ))
@@ -1316,6 +1317,13 @@ async fn handle_bridge_ipc_connection(
                 }
             };
             send_async_ipc_response(&mut stream, &resp).await;
+        }
+        LldDtltoIpcRequest::ThinLink { .. } => {
+            send_async_ipc_response(
+                &mut stream,
+                &LldDtltoIpcResponse::err(false, "thin-link requires host_stage"),
+            )
+            .await;
         }
         LldDtltoIpcRequest::Distribute { dist_file_path } => {
             if let Err(msg) = try_claim_distribute(&shared) {

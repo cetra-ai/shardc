@@ -55,6 +55,10 @@ pub enum LldDtltoIpcRequest {
         #[serde(default)]
         mold_handoff_capable: bool,
     },
+    ThinLink {
+        lld_args: Vec<String>,
+        cwd: String,
+    },
     Distribute { dist_file_path: String },
     CleanupForFallback { reason: String },
 }
@@ -80,6 +84,8 @@ pub struct LldDtltoIpcResponse {
     pub handoff_to_mold: bool,
     #[serde(default)]
     pub resumed_threads: u32,
+    #[serde(default)]
+    pub dist_file_path: String,
 }
 
 impl LldDtltoIpcResponse {
@@ -95,6 +101,7 @@ impl LldDtltoIpcResponse {
             prelink_cache_hit: false,
             handoff_to_mold: false,
             resumed_threads: 0,
+            dist_file_path: String::new(),
         }
     }
 
@@ -110,6 +117,7 @@ impl LldDtltoIpcResponse {
             prelink_cache_hit: false,
             handoff_to_mold: false,
             resumed_threads: 0,
+            dist_file_path: String::new(),
         }
     }
 }
@@ -6246,6 +6254,7 @@ exit 0
                         prelink_cache_hit: false,
                         handoff_to_mold: false,
                         resumed_threads: 0,
+                        dist_file_path: String::new(),
                     }
                 }
                 other => panic!("expected StageInputs, got {other:?}"),
@@ -6650,6 +6659,7 @@ exit 0
                 prelink_cache_hit: false,
                 handoff_to_mold: true,
                 resumed_threads: 16,
+                dist_file_path: String::new(),
             };
             let mut payload = serde_json::to_string(&resp).unwrap();
             payload.push('\n');
@@ -6800,6 +6810,7 @@ exit 1
                 prelink_cache_hit: false,
                 handoff_to_mold: false,
                 resumed_threads: 0,
+                dist_file_path: String::new(),
             };
             let mut p1 = serde_json::to_string(&resp1).unwrap();
             p1.push('\n');
@@ -6830,6 +6841,7 @@ exit 1
                 prelink_cache_hit: false,
                 handoff_to_mold: true,
                 resumed_threads: 12,
+                dist_file_path: String::new(),
             };
             let mut p2 = serde_json::to_string(&resp2).unwrap();
             p2.push('\n');
@@ -7029,6 +7041,7 @@ exit 0
                 prelink_cache_hit: false,
                 handoff_to_mold: false,
                 resumed_threads: 0,
+                dist_file_path: String::new(),
             };
             let mut p1 = serde_json::to_string(&resp1).unwrap();
             p1.push('\n');
@@ -7057,6 +7070,7 @@ exit 0
                 prelink_cache_hit: false,
                 handoff_to_mold: true,
                 resumed_threads: 8,
+                dist_file_path: String::new(),
             };
             let mut p2 = serde_json::to_string(&resp2).unwrap();
             p2.push('\n');
