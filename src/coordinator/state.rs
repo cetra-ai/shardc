@@ -4546,7 +4546,7 @@ impl CoordinatorState {
         };
 
         let unit_work_ms = request_unit_work_ms(clamped_est_ms, &free_candidates);
-        let preferred_worker_id = resolve_preferred_link_worker(
+        let preferred_worker = resolve_preferred_link_worker(
             &access.namespace,
             delta_base_digest.as_deref(),
             sticky_link_key.as_ref(),
@@ -4583,7 +4583,25 @@ impl CoordinatorState {
                             &w.worker_id,
                         ))
                 };
-                let mem_ord = if min_job_memory_bytes > 0 || prefer_high_memory {
+                let hard_mem_ord = if min_job_memory_bytes > 0 {
+                    b.max_job_memory_bytes.cmp(&a.max_job_memory_bytes)
+                } else {
+                    std::cmp::Ordering::Equal
+                };
+                let warm_sticky_ord = {
+                    let a_sticky = worker_has_non_overloaded_warm_sticky_affinity(
+                        a,
+                        free_for(a),
+                        preferred_worker,
+                    );
+                    let b_sticky = worker_has_non_overloaded_warm_sticky_affinity(
+                        b,
+                        free_for(b),
+                        preferred_worker,
+                    );
+                    b_sticky.cmp(&a_sticky)
+                };
+                let soft_mem_ord = if prefer_high_memory {
                     b.max_job_memory_bytes.cmp(&a.max_job_memory_bytes)
                 } else {
                     std::cmp::Ordering::Equal
@@ -4597,7 +4615,9 @@ impl CoordinatorState {
                 } else {
                     std::cmp::Ordering::Equal
                 };
-                mem_ord
+                hard_mem_ord
+                    .then_with(|| warm_sticky_ord)
+                    .then_with(|| soft_mem_ord)
                     .then_with(|| pf_floor_ord)
                     .then_with(|| {
                         cmp_single_job_worker(
@@ -4607,7 +4627,7 @@ impl CoordinatorState {
                             free_for(b),
                             unit_work_ms,
                             Some(access.namespace.as_str()),
-                            preferred_worker_id,
+                            preferred_worker,
                         )
                     })
             })
@@ -5459,7 +5479,7 @@ impl CoordinatorState {
         }
 
         let unit_work_ms = request_unit_work_ms(clamped_est_ms, &candidates);
-        let preferred_worker_id = resolve_preferred_link_worker(
+        let preferred_worker = resolve_preferred_link_worker(
             &access.namespace,
             delta_base_digest.as_deref(),
             sticky_link_key.as_ref(),
@@ -5485,8 +5505,28 @@ impl CoordinatorState {
                         &inner.dtlto_resume_waiters,
                         &b.worker_id,
                     ));
-                b.max_job_memory_bytes
-                    .cmp(&a.max_job_memory_bytes)
+                let hard_mem_ord = if min_job_memory_bytes > 0 {
+                    b.max_job_memory_bytes.cmp(&a.max_job_memory_bytes)
+                } else {
+                    std::cmp::Ordering::Equal
+                };
+                let warm_sticky_ord = {
+                    let a_sticky = worker_has_non_overloaded_warm_sticky_affinity(
+                        a,
+                        a_free,
+                        preferred_worker,
+                    );
+                    let b_sticky = worker_has_non_overloaded_warm_sticky_affinity(
+                        b,
+                        b_free,
+                        preferred_worker,
+                    );
+                    b_sticky.cmp(&a_sticky)
+                };
+                let soft_mem_ord = b.max_job_memory_bytes.cmp(&a.max_job_memory_bytes);
+                hard_mem_ord
+                    .then_with(|| warm_sticky_ord)
+                    .then_with(|| soft_mem_ord)
                     .then_with(|| {
                         cmp_single_job_worker(
                             a,
@@ -5495,7 +5535,7 @@ impl CoordinatorState {
                             b_free,
                             unit_work_ms,
                             Some(access.namespace.as_str()),
-                            preferred_worker_id,
+                            preferred_worker,
                         )
                     })
             })
@@ -13591,6 +13631,33 @@ fn request_unit_work_ms(estimated_duration_ms: u64, candidates: &[&WorkerSession
     wall_ms * max_speed
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreferredLinkWorker<'a> {
+    /// Tier 1 (`binary_delta_bases`) or Tier 2 (`sticky_link_leaders`): worker already linked
+    /// this binary and holds warm `prelink_v6` / binary-delta state.
+    WarmSticky(&'a str),
+    /// Tier 3 (`prewarmed_rlibs`): worker compiled heavy upstream `.rlib`s for a cold DTLTO link
+    /// but has not yet linked this binary.
+    ColdPrewarmedRlib(&'a str),
+}
+
+fn worker_has_non_overloaded_warm_sticky_affinity(
+    w: &WorkerSessionEntry,
+    free_slots: usize,
+    preferred: Option<PreferredLinkWorker<'_>>,
+) -> bool {
+    let Some(PreferredLinkWorker::WarmSticky(pref)) = preferred else {
+        return false;
+    };
+    if pref != w.worker_id {
+        return false;
+    }
+    let slot_cap = w.max_concurrent_jobs.max(1) as usize;
+    let active_jobs = slot_cap.saturating_sub(free_slots);
+    let utilization = ((active_jobs as f64) / (slot_cap as f64)).clamp(0.0, 1.0);
+    utilization <= STICKY_LINK_LEADER_MAX_UTILIZATION
+}
+
 /// Predicted completion time in milliseconds (lower is better).
 /// When `tenant_ns` is non-empty and the worker does NOT have that tenant warm,
 /// adds `WARM_VM_AFFINITY_BONUS_MS` (50 ms cold-restore credit) so warm workers
@@ -13602,7 +13669,7 @@ fn predicted_worker_completion_ms(
     active_jobs: usize,
     slot_cap: usize,
     tenant_ns: Option<&str>,
-    preferred_worker_id: Option<&str>,
+    preferred_worker: Option<PreferredLinkWorker<'_>>,
 ) -> f64 {
     let cap = slot_cap.max(1) as f64;
     let utilization = ((active_jobs as f64) / cap).clamp(0.0, 1.0);
@@ -13619,10 +13686,16 @@ fn predicted_worker_completion_ms(
     } else {
         0.0
     };
-    let sticky_bonus = if preferred_worker_id.is_some_and(|pref| pref == w.worker_id)
-        && utilization <= STICKY_LINK_LEADER_MAX_UTILIZATION
-    {
-        STICKY_LINK_LEADER_BONUS_MS
+    let sticky_bonus = if utilization <= STICKY_LINK_LEADER_MAX_UTILIZATION {
+        match preferred_worker {
+            Some(PreferredLinkWorker::WarmSticky(pref)) if pref == w.worker_id => {
+                STICKY_LINK_LEADER_BONUS_MS.max(base_ms * 0.75)
+            }
+            Some(PreferredLinkWorker::ColdPrewarmedRlib(pref)) if pref == w.worker_id => {
+                STICKY_LINK_LEADER_BONUS_MS
+            }
+            _ => 0.0,
+        }
     } else {
         0.0
     };
@@ -13638,7 +13711,7 @@ fn cmp_single_job_worker(
     b_free: usize,
     unit_work_ms: f64,
     tenant_ns: Option<&str>,
-    preferred_worker_id: Option<&str>,
+    preferred_worker: Option<PreferredLinkWorker<'_>>,
 ) -> std::cmp::Ordering {
     let a_cap = a.max_concurrent_jobs.max(1) as usize;
     let b_cap = b.max_concurrent_jobs.max(1) as usize;
@@ -13650,7 +13723,7 @@ fn cmp_single_job_worker(
         a_active,
         a_cap,
         tenant_ns,
-        preferred_worker_id,
+        preferred_worker,
     );
     let pb = predicted_worker_completion_ms(
         b,
@@ -13658,7 +13731,7 @@ fn cmp_single_job_worker(
         b_active,
         b_cap,
         tenant_ns,
-        preferred_worker_id,
+        preferred_worker,
     );
     pa.total_cmp(&pb)
         .then_with(|| b_free.cmp(&a_free))
@@ -13749,22 +13822,24 @@ fn resolve_preferred_link_worker<'a>(
     sticky_link_leaders: &'a StickyLinkLeaderLru,
     prewarmed_rlibs: &'a PrewarmedRlibAffinityLru,
     candidates: &[&WorkerSessionEntry],
-) -> Option<&'a str> {
+) -> Option<PreferredLinkWorker<'a>> {
     if let Some(digest) = delta_base_digest
         && let Some(wid) = binary_delta_bases.get(namespace, digest)
         && candidates
             .iter()
             .any(|w| w.worker_id == wid && w.supports_binary_delta)
     {
-        return Some(wid);
+        return Some(PreferredLinkWorker::WarmSticky(wid));
     }
     if let Some(key) = sticky_link_key
         && let Some(wid) = sticky_link_leaders.get(key)
         && candidates.iter().any(|w| w.worker_id == wid)
     {
-        return Some(wid);
+        return Some(PreferredLinkWorker::WarmSticky(wid));
     }
-    prewarmed_rlibs.best_candidate_worker(namespace, dtlto_input_rlib_digests, candidates)
+    prewarmed_rlibs
+        .best_candidate_worker(namespace, dtlto_input_rlib_digests, candidates)
+        .map(PreferredLinkWorker::ColdPrewarmedRlib)
 }
 
 fn reserve_waiter_slot(
@@ -13787,11 +13862,15 @@ fn reserve_waiter_slot(
         return None;
     }
     let unit_work_ms = request_unit_work_ms(est_ms, &matching);
-    let prefer_larger_memory = matches!(
+    let hard_prefer_larger_memory = matches!(
         &waiter.kind,
-        WaiterKind::Rust(spec) if spec.min_job_memory_bytes > 0 || spec.prefer_high_memory
+        WaiterKind::Rust(spec) if spec.min_job_memory_bytes > 0
     );
-    let preferred_worker_id = match &waiter.kind {
+    let soft_prefer_larger_memory = matches!(
+        &waiter.kind,
+        WaiterKind::Rust(spec) if spec.prefer_high_memory
+    );
+    let preferred_worker = match &waiter.kind {
         WaiterKind::Rust(spec) => resolve_preferred_link_worker(
             &waiter.access.namespace,
             spec.delta_base_digest.as_deref(),
@@ -13808,22 +13887,45 @@ fn reserve_waiter_slot(
         .iter()
         .copied()
         .min_by(|a, b| {
-            let mem_ord = if prefer_larger_memory {
+            let a_free = free_counts[&a.worker_id];
+            let b_free = free_counts[&b.worker_id];
+            let hard_mem_ord = if hard_prefer_larger_memory {
                 b.max_job_memory_bytes.cmp(&a.max_job_memory_bytes)
             } else {
                 std::cmp::Ordering::Equal
             };
-            mem_ord.then_with(|| {
-                cmp_single_job_worker(
+            let warm_sticky_ord = {
+                let a_sticky = worker_has_non_overloaded_warm_sticky_affinity(
                     a,
-                    free_counts[&a.worker_id],
+                    a_free,
+                    preferred_worker,
+                );
+                let b_sticky = worker_has_non_overloaded_warm_sticky_affinity(
                     b,
-                    free_counts[&b.worker_id],
-                    unit_work_ms,
-                    Some(waiter.access.namespace.as_str()),
-                    preferred_worker_id,
-                )
-            })
+                    b_free,
+                    preferred_worker,
+                );
+                b_sticky.cmp(&a_sticky)
+            };
+            let soft_mem_ord = if soft_prefer_larger_memory {
+                b.max_job_memory_bytes.cmp(&a.max_job_memory_bytes)
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            hard_mem_ord
+                .then_with(|| warm_sticky_ord)
+                .then_with(|| soft_mem_ord)
+                .then_with(|| {
+                    cmp_single_job_worker(
+                        a,
+                        a_free,
+                        b,
+                        b_free,
+                        unit_work_ms,
+                        Some(waiter.access.namespace.as_str()),
+                        preferred_worker,
+                    )
+                })
         })
         .map(|w| w.worker_id.clone())?;
     if let Some(free) = free_counts.get_mut(&chosen_id) {
@@ -31863,6 +31965,368 @@ mod tests {
             &drained_fallback.job_id,
             JobEvent::Failed("cleanup".to_string()),
         );
+    }
+
+    #[test]
+    fn sticky_link_leader_beats_speed_variance_soft_memory_and_pf_floor_but_yields_to_hard_oom_and_overload() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let access = state.legacy_dispatch_access();
+
+        let base_toolchain = || ToolchainInfo {
+            rustc_release: "1.99.0".to_string(),
+            commit_hash: "abc1234".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            llvm_version: "23.0".to_string(),
+            supports_sysroot_lld_linking: true,
+            supports_bundled_rust_lld: true,
+            supports_dtlto_leader: true,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["x86_64".to_string()],
+            ..Default::default()
+        };
+        let mut tc_sticky = base_toolchain();
+        tc_sticky.parallel_frontend_supported = false;
+        let mut tc_faster = base_toolchain();
+        tc_faster.parallel_frontend_supported = true;
+
+        let reg_worker = |id: &str, speed_score: f64, max_job_memory_bytes: u64, tc: ToolchainInfo| {
+            let (tx, _rx) = mpsc::channel(64);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let sid = state.alloc_session_id();
+            state.register_worker(
+                sid,
+                WorkerRegister {
+                    worker_id: id.to_string(),
+                    cpu_cores: 48,
+                    max_concurrent_jobs: 48,
+                    toolchains: vec![tc],
+                    speed_score,
+                    max_job_memory_bytes,
+                    sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                    tenant_pool: crate::config::DEFAULT_TENANT_POOL.to_string(),
+                    supports_tree_bundles: true,
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            );
+            sid
+        };
+
+        let sid_sticky = reg_worker("w-sticky", 10.0, 32 * GIB, tc_sticky);
+        let sid_faster = reg_worker("w-faster", 15.0, 64 * GIB, tc_faster);
+
+        let link_req = ExecuteRequest {
+            protocol_version: PROTOCOL_VERSION,
+            driver_kind: crate::proto::DriverKind::Rustc as i32,
+            rustc_release: "1.99.0".to_string(),
+            rustc_commit_hash: "abc1234".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "23.0".to_string(),
+            link_mode: crate::proto::LinkMode::ClientVirtualSysroot as i32,
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "databend_query".to_string(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "-C".to_string(),
+                "opt-level=s".to_string(),
+                "-C".to_string(),
+                "codegen-units=1".to_string(),
+                "src/main.rs".to_string(),
+            ],
+            is_workspace_crate: true,
+            estimated_duration_ms: 100_000,
+            parallel_frontend_threads: 16,
+            ..Default::default()
+        };
+        assert!(is_heavy_compile_crate(&link_req));
+        assert!(crate::action_key::request_indicates_high_memory_compile(
+            &link_req
+        ));
+        assert_eq!(
+            effective_requested_parallel_frontend_threads(&cfg.coordinator, &link_req),
+            16
+        );
+
+        let assign_waiter =
+            |req: &ExecuteRequest, exclude: Option<&str>, min_mem: u64, prefer_high_mem: bool| {
+                match state.try_assign_job_for_waiter_with_memory_policy(
+                    req,
+                    exclude,
+                    min_mem,
+                    prefer_high_mem,
+                    None,
+                    true,
+                    &access,
+                ) {
+                    AssignDecision::Assigned(j) => j,
+                    other => panic!("expected Assigned, got {other:?}"),
+                }
+            };
+
+        // Subcase A: Tier 3 ColdPrewarmedRlib safety + direct scaled-bonus comparison.
+        let rlib_digest = blake3::hash(b"cold-prewarmed-rlib").to_hex().to_string();
+        state.record_prewarmed_rlib(&access.namespace, &rlib_digest, 128 * 1024 * 1024, "w-sticky");
+        let mut cold_link_req = link_req.clone();
+        cold_link_req.normalized_args = vec![
+            "--crate-name".to_string(),
+            "cold_bin".to_string(),
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "-C".to_string(),
+            "opt-level=s".to_string(),
+            "-C".to_string(),
+            "codegen-units=1".to_string(),
+            "src/main.rs".to_string(),
+        ];
+        cold_link_req.thinlto_mode = crate::proto::ThinLtoMode::ScopedRlibDtlto as i32;
+        cold_link_req.input_manifest = vec![crate::proto::InputFile {
+            canonical_path: "deps/libheavy.rlib".to_string(),
+            digest: rlib_digest,
+            kind: crate::proto::InputKind::Regular as i32,
+            ..Default::default()
+        }];
+        let cold_rlibs = extract_dtlto_input_rlib_digests(&cold_link_req);
+        assert!(!cold_rlibs.is_empty());
+        {
+            let inner = state.inner.lock().unwrap();
+            let w_sticky = &inner.workers["w-sticky"];
+            let w_faster = &inner.workers["w-faster"];
+            let cands = vec![w_sticky, w_faster];
+            let cold_key = extract_sticky_link_leader_key(&access.namespace, &cold_link_req);
+            assert_eq!(
+                resolve_preferred_link_worker(
+                    &access.namespace,
+                    None,
+                    cold_key.as_ref(),
+                    &cold_rlibs,
+                    &inner.binary_delta_bases,
+                    &inner.sticky_link_leaders,
+                    &inner.prewarmed_rlibs,
+                    &cands,
+                ),
+                Some(PreferredLinkWorker::ColdPrewarmedRlib("w-sticky"))
+            );
+            let unit_work_ms = 100_000.0 * 15.0;
+            assert_eq!(
+                cmp_single_job_worker(
+                    w_sticky,
+                    48,
+                    w_faster,
+                    48,
+                    unit_work_ms,
+                    Some(access.namespace.as_str()),
+                    Some(PreferredLinkWorker::WarmSticky("w-sticky")),
+                ),
+                std::cmp::Ordering::Less
+            );
+            assert_eq!(
+                cmp_single_job_worker(
+                    w_sticky,
+                    48,
+                    w_faster,
+                    48,
+                    unit_work_ms,
+                    Some(access.namespace.as_str()),
+                    Some(PreferredLinkWorker::ColdPrewarmedRlib("w-sticky")),
+                ),
+                std::cmp::Ordering::Greater
+            );
+        }
+        let cold_assigned = assign_waiter(&cold_link_req, None, 0, true);
+        assert_eq!(cold_assigned.worker_id, "w-faster");
+        state.finish_job(
+            sid_faster,
+            &cold_assigned.job_id,
+            JobEvent::Failed("cleanup".to_string()),
+        );
+
+        // Subcase B: Seed Tier 2 WarmSticky on w-sticky.
+        let seed = assign_waiter(&link_req, Some("w-faster"), 0, true);
+        assert_eq!(seed.worker_id, "w-sticky");
+        state.finish_job(
+            sid_sticky,
+            &seed.job_id,
+            JobEvent::Completed {
+                result: ActionResult {
+                    exit_code: 0,
+                    ..Default::default()
+                },
+                inline_outputs: Vec::new(),
+                duration_ms: 100,
+                dtlto_fallback: false,
+                dtlto_telemetry: None,
+                binary_delta: None,
+                dwo_output_lease: JobDwoOutputLease::default(),
+            },
+        );
+
+        // Subcase C: Warm repeat beats +50% speed, 2x soft RAM, and pf_floor_ord (Site 1 & Site 2).
+        let warm_s1 = assign_waiter(&link_req, None, 0, true);
+        assert_eq!(warm_s1.worker_id, "w-sticky");
+        state.finish_job(
+            sid_sticky,
+            &warm_s1.job_id,
+            JobEvent::Failed("cleanup".to_string()),
+        );
+
+        let warm_s2 = state
+            .try_assign_bitcode_shard0_with_memory_policy(&link_req, &access, None, 0)
+            .expect("expected bitcode shard0 assigned");
+        assert_eq!(warm_s2.worker_id, "w-sticky");
+        state.finish_job(
+            sid_sticky,
+            &warm_s2.job_id,
+            JobEvent::Failed("cleanup".to_string()),
+        );
+
+        // Subcase D: Hard OOM retry beats WarmSticky (Site 1 & Site 2).
+        let oom_s1 = assign_waiter(&link_req, None, 32 * GIB, true);
+        assert_eq!(oom_s1.worker_id, "w-faster");
+        state.finish_job(
+            sid_faster,
+            &oom_s1.job_id,
+            JobEvent::Failed("cleanup".to_string()),
+        );
+
+        let oom_s2 = state
+            .try_assign_bitcode_shard0_with_memory_policy(&link_req, &access, None, 32 * GIB)
+            .expect("expected bitcode shard0 assigned on OOM retry");
+        assert_eq!(oom_s2.worker_id, "w-faster");
+        state.finish_job(
+            sid_faster,
+            &oom_s2.job_id,
+            JobEvent::Failed("cleanup".to_string()),
+        );
+
+        // Subcase E: reserve_waiter_slot parity (Site 3).
+        {
+            let g1 = state
+                .try_register_queue_waiter_with_memory_policy(&link_req, None, 0, true, access.clone())
+                .expect("waiter 1 queued");
+            let g2 = state
+                .try_register_queue_waiter_with_memory_policy(
+                    &link_req,
+                    None,
+                    32 * GIB,
+                    true,
+                    access.clone(),
+                )
+                .expect("waiter 2 queued");
+            {
+                let inner = state.inner.lock().unwrap();
+                let mut waiters = inner.wait_queue.values();
+                let w1 = waiters.next().expect("w1");
+                let w2 = waiters.next().expect("w2");
+
+                let mut free_both_48 = HashMap::from([
+                    ("w-sticky".to_string(), 48usize),
+                    ("w-faster".to_string(), 48usize),
+                ]);
+                assert_eq!(
+                    reserve_waiter_slot(
+                        &inner.workers,
+                        &mut free_both_48,
+                        w1.clamped_est_ms,
+                        w1,
+                        &inner.sticky_link_leaders,
+                        &inner.binary_delta_bases,
+                        &inner.prewarmed_rlibs,
+                    )
+                    .as_deref(),
+                    Some("w-sticky")
+                );
+
+                let mut free_both_48_oom = HashMap::from([
+                    ("w-sticky".to_string(), 48usize),
+                    ("w-faster".to_string(), 48usize),
+                ]);
+                assert_eq!(
+                    reserve_waiter_slot(
+                        &inner.workers,
+                        &mut free_both_48_oom,
+                        w2.clamped_est_ms,
+                        w2,
+                        &inner.sticky_link_leaders,
+                        &inner.binary_delta_bases,
+                        &inner.prewarmed_rlibs,
+                    )
+                    .as_deref(),
+                    Some("w-faster")
+                );
+
+                let mut free_overloaded = HashMap::from([
+                    ("w-sticky".to_string(), 8usize),
+                    ("w-faster".to_string(), 48usize),
+                ]);
+                assert_eq!(
+                    reserve_waiter_slot(
+                        &inner.workers,
+                        &mut free_overloaded,
+                        w1.clamped_est_ms,
+                        w1,
+                        &inner.sticky_link_leaders,
+                        &inner.binary_delta_bases,
+                        &inner.prewarmed_rlibs,
+                    )
+                    .as_deref(),
+                    Some("w-faster")
+                );
+            }
+            drop(g2);
+            drop(g1);
+        }
+
+        // Subcase F: Overload cutoff > 75% overflows to w-faster.
+        let mut blocker_req = link_req.clone();
+        blocker_req.link_mode = crate::proto::LinkMode::None as i32;
+        blocker_req.normalized_args = vec![
+            "--crate-name".to_string(),
+            "dep_rlib".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--emit=metadata".to_string(),
+            "src/lib.rs".to_string(),
+        ];
+        blocker_req.estimated_duration_ms = 500;
+        blocker_req.is_workspace_crate = false;
+        blocker_req.source_bytes = 4 * 1024;
+        blocker_req.parallel_frontend_threads = 0;
+
+        let mut blockers = Vec::with_capacity(40);
+        for _ in 0..40 {
+            let b = assign_waiter(&blocker_req, Some("w-faster"), 0, false);
+            assert_eq!(b.worker_id, "w-sticky");
+            blockers.push(b);
+        }
+        assert_eq!(
+            worker_active_load(&state.inner.lock().unwrap().workers["w-sticky"]),
+            40
+        );
+
+        let overflow = assign_waiter(&link_req, None, 0, true);
+        assert_eq!(overflow.worker_id, "w-faster");
+        state.finish_job(
+            sid_faster,
+            &overflow.job_id,
+            JobEvent::Failed("cleanup".to_string()),
+        );
+        for b in blockers {
+            state.finish_job(
+                sid_sticky,
+                &b.job_id,
+                JobEvent::Failed("cleanup".to_string()),
+            );
+        }
     }
 
     #[test]
