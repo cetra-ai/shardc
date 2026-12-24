@@ -267,13 +267,11 @@ fn resolve_library_flag(
     if lib_spec.is_empty() || lib_spec.contains('\0') {
         return Err("empty or NUL-containing -l library name".to_string());
     }
+    if lib_spec.contains('/') || lib_spec.contains('\\') || lib_spec == "." || lib_spec == ".." {
+        return Err(format!("invalid -l{lib_spec} library specification"));
+    }
     let candidate_names: Vec<String> = if let Some(literal) = lib_spec.strip_prefix(':') {
-        if literal.is_empty()
-            || literal.contains('/')
-            || literal.contains('\\')
-            || literal == "."
-            || literal == ".."
-        {
+        if literal.is_empty() || literal == "." || literal == ".." {
             return Err(format!("invalid literal -l:{literal} specification"));
         }
         vec![literal.to_string()]
@@ -304,7 +302,7 @@ fn resolve_library_flag(
                 let exists = match resolved {
                     ResolvedSandboxFile::ReadOnly { host_path, .. } => host_path.is_file(),
                     ResolvedSandboxFile::Writable { root_dir, rel_path } => {
-                        root_dir.join(rel_path).is_file()
+                        safe_fs::open_confined_regular_file(&root_dir, &rel_path).is_ok()
                     }
                 };
                 if exists {
@@ -394,7 +392,8 @@ pub fn build_thin_link_manifest(
     let mut search_dirs: Vec<String> = Vec::new();
     let mut static_mode = false;
     let mut as_needed = false;
-    let mut state_stack: Vec<(bool, bool)> = Vec::new();
+    let mut whole_archive = false;
+    let mut state_stack: Vec<(bool, bool, bool)> = Vec::new();
     let mut opt_level = "-O2".to_string();
     let mut mcpu: Option<String> = None;
     let mut mattr: Option<String> = None;
@@ -433,11 +432,13 @@ pub fn build_thin_link_manifest(
                 continue;
             }
             "--whole-archive" | "-whole-archive" => {
+                whole_archive = true;
                 inputs.push(ThinLinkInputEntry::marker(ThinLinkInputKind::WholeArchive));
                 idx += 1;
                 continue;
             }
             "--no-whole-archive" | "-no-whole-archive" => {
+                whole_archive = false;
                 inputs.push(ThinLinkInputEntry::marker(ThinLinkInputKind::NoWholeArchive));
                 idx += 1;
                 continue;
@@ -465,12 +466,14 @@ pub fn build_thin_link_manifest(
                 continue;
             }
             "--push-state" | "-push-state" => {
-                state_stack.push((as_needed, static_mode));
+                state_stack.push((as_needed, static_mode, whole_archive));
                 idx += 1;
                 continue;
             }
             "--pop-state" | "-pop-state" => {
-                let Some((prev_as_needed, prev_static_mode)) = state_stack.pop() else {
+                let Some((prev_as_needed, prev_static_mode, prev_whole_archive)) =
+                    state_stack.pop()
+                else {
                     return Err("unbalanced --pop-state in lld_args".to_string());
                 };
                 if prev_as_needed != as_needed {
@@ -479,6 +482,15 @@ pub fn build_thin_link_manifest(
                         ThinLinkInputKind::AsNeeded
                     } else {
                         ThinLinkInputKind::NoAsNeeded
+                    };
+                    inputs.push(ThinLinkInputEntry::marker(kind));
+                }
+                if prev_whole_archive != whole_archive {
+                    whole_archive = prev_whole_archive;
+                    let kind = if whole_archive {
+                        ThinLinkInputKind::WholeArchive
+                    } else {
+                        ThinLinkInputKind::NoWholeArchive
                     };
                     inputs.push(ThinLinkInputEntry::marker(kind));
                 }
@@ -635,8 +647,17 @@ pub fn build_thin_link_manifest(
             let _ = take_next_value(lld_args, &mut idx, arg)?;
             continue;
         }
-        if arg.starts_with("--thinlto-")
-            || arg.starts_with("-thinlto-")
+        if ((arg.starts_with("--thinlto-") || arg.starts_with("-thinlto-"))
+            && (arg.contains('=')
+                || matches!(
+                    arg,
+                    "--thinlto-index-only"
+                        | "-thinlto-index-only"
+                        | "--thinlto-emit-imports-files"
+                        | "-thinlto-emit-imports-files"
+                        | "--thinlto-emit-index-files"
+                        | "-thinlto-emit-index-files"
+                )))
             || arg.starts_with("--lto-partitions=")
             || arg.starts_with("-lto-partitions=")
             || arg.starts_with("--lto-CGO")
@@ -645,7 +666,11 @@ pub fn build_thin_link_manifest(
             idx += 1;
             continue;
         }
-        if arg.starts_with("--lto-") || arg.starts_with("-lto-") {
+        if arg.starts_with("--thinlto-")
+            || arg.starts_with("-thinlto-")
+            || arg.starts_with("--lto-")
+            || arg.starts_with("-lto-")
+        {
             return Err(format!("unsupported LTO flag {arg:?}"));
         }
 
@@ -999,6 +1024,8 @@ pub fn build_thin_link_bwrap_args(
         "/proc".to_string(),
         "--dev".to_string(),
         "/dev".to_string(),
+        "--size".to_string(),
+        "67108864".to_string(),
         "--tmpfs".to_string(),
         "/tmp".to_string(),
     ];
@@ -1145,7 +1172,9 @@ fn spawn_bounded_stderr_reader(
         let mut chunk = [0u8; 8192];
         loop {
             match stderr.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
                 Ok(n) => {
                     if buf.len() < MAX_THIN_LINK_STDERR_BYTES {
                         let remain = MAX_THIN_LINK_STDERR_BYTES - buf.len();
@@ -1296,10 +1325,9 @@ pub fn run_thin_link_in_bwrap(spec: &ThinLinkBwrapSpec<'_>) -> ThinLinkOutcome {
 
     match status.code() {
         Some(0) => {
-            let emit_subdir_host = spec.emit_host_dir.join(spec.emit_subdir_name);
             if let Err(err) = safe_fs::open_confined_regular_file(
-                &emit_subdir_host,
-                Path::new(THIN_LINK_DIST_FILE_NAME),
+                spec.emit_host_dir,
+                &Path::new(spec.emit_subdir_name).join(THIN_LINK_DIST_FILE_NAME),
             ) {
                 cleanup_emit_subdir(spec.emit_host_dir, spec.emit_subdir_name);
                 return ThinLinkOutcome::Failed(format!(
@@ -1483,10 +1511,15 @@ mod tests {
             "-lbar",
             "--push-state",
             "--as-needed",
+            "--whole-archive",
             "-Bstatic",
             "-l:libbaz.a",
             "--pop-state",
             "-lbar",
+            "--whole-archive",
+            "--push-state",
+            "--no-whole-archive",
+            "--pop-state",
             "--start-lib",
             "/__shardc__/dtlto/a.bc",
             "--end-lib",
@@ -1509,9 +1542,14 @@ mod tests {
             ThinLinkInputEntry::file("/__shardc__/native/libfoo.a".to_string(), String::new()),
             ThinLinkInputEntry::file("/__shardc__/native/libbar.so".to_string(), String::new()),
             ThinLinkInputEntry::marker(ThinLinkInputKind::AsNeeded),
+            ThinLinkInputEntry::marker(ThinLinkInputKind::WholeArchive),
             ThinLinkInputEntry::file("/__shardc__/native/libbaz.a".to_string(), String::new()),
             ThinLinkInputEntry::marker(ThinLinkInputKind::NoAsNeeded),
+            ThinLinkInputEntry::marker(ThinLinkInputKind::NoWholeArchive),
             ThinLinkInputEntry::file("/__shardc__/native/libbar.so".to_string(), String::new()),
+            ThinLinkInputEntry::marker(ThinLinkInputKind::WholeArchive),
+            ThinLinkInputEntry::marker(ThinLinkInputKind::NoWholeArchive),
+            ThinLinkInputEntry::marker(ThinLinkInputKind::WholeArchive),
             ThinLinkInputEntry::marker(ThinLinkInputKind::StartLib),
             ThinLinkInputEntry::file("/__shardc__/dtlto/a.bc".to_string(), "b".repeat(64)),
             ThinLinkInputEntry::marker(ThinLinkInputKind::EndLib),
@@ -1551,6 +1589,13 @@ mod tests {
             &["--unknown-flag", "/__shardc__/dtlto/a.bc"],
             &["@rsp", "/__shardc__/dtlto/a.bc"],
             &["-lmissing", "/__shardc__/dtlto/a.bc"],
+            &["-lfoo/../bar", "/__shardc__/dtlto/a.bc"],
+            &["-l../foo", "/__shardc__/dtlto/a.bc"],
+            &["-l.", "/__shardc__/dtlto/a.bc"],
+            &["-l..", "/__shardc__/dtlto/a.bc"],
+            &["-l:foo/bar", "/__shardc__/dtlto/a.bc"],
+            &["--thinlto-unknown", "/__shardc__/dtlto/a.bc"],
+            &["-thinlto-unknown", "/__shardc__/dtlto/a.bc"],
             &["-plugin-opt=sample-profile=/tmp/p.afdo", "/__shardc__/dtlto/a.bc"],
             &["--plugin-opt=cs-profile-generate", "/__shardc__/dtlto/a.bc"],
             &["-plugin-opt", "unknown-opt", "/__shardc__/dtlto/a.bc"],
@@ -1702,6 +1747,10 @@ mod tests {
         assert!(ro_binds.contains(&(canon_llvm_lib_str.clone(), canon_llvm_lib_str)));
 
         let sep = sep_idx.expect("-- separator must exist");
+        assert!(
+            args.windows(4).any(|w| w == ["--size", "67108864", "--tmpfs", "/tmp"]),
+            "expected bounded /tmp size in bwrap args: {args:?}"
+        );
         assert_eq!(
             &args[sep + 1..],
             &[
