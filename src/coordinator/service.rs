@@ -38553,9 +38553,10 @@ mod tests {
         seed: u8,
         slice_size: u64,
     ) -> (crate::proto::RlibSplitManifestProto, Vec<(String, Vec<u8>)>) {
-        let mut slices = Vec::with_capacity(8);
-        let mut blobs = Vec::with_capacity(8);
-        for p in 0..8usize {
+        let ways = crate::dtlto_validate::RLIB_SPLIT_WAYS_DEFAULT;
+        let mut slices = Vec::with_capacity(ways);
+        let mut blobs = Vec::with_capacity(ways);
+        for p in 0..ways {
             let mut data = vec![seed.wrapping_add(p as u8); slice_size as usize];
             let tag = format!("slice-{seed}-{p}");
             let copy_len = tag.len().min(data.len());
@@ -38571,7 +38572,7 @@ mod tests {
         let manifest = crate::proto::RlibSplitManifestProto {
             members: vec![crate::proto::RlibSplitMemberSpec {
                 member_idx: 0,
-                orig_bitcode_size: 128 * 1024 * 1024,
+                orig_bitcode_size: crate::dtlto_validate::RLIB_SPLIT_LARGE_MEMBER_BYTES,
                 slices,
             }],
         };
