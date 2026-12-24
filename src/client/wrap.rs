@@ -811,20 +811,32 @@ fn is_codegen_units_opt(opt: &str) -> bool {
         == "codegen-units"
 }
 
-/// Rewrites `-C codegen-units=<N>` on Cargo-invoked optimized `lib`/`rlib` crates that still
-/// emit ThinLTO bitcode:
+/// Rewrites `-C codegen-units=<N>` on Cargo-invoked optimized `lib`/`rlib` crates that either
+/// still emit ThinLTO bitcode or had ThinLTO stripped by `rewrite_thinlto_scope_args` (when
+/// `scope_stripped_thinlto` is `true`, effective `opt-level` is optimized and not `3`, and
+/// explicit `-C codegen-units=1` is present):
 /// - `ThinLtoCodegenUnits::Auto`: rewrites only when an explicit `-C codegen-units=<C>` with
 ///   `C < 32` is present.
 /// - `ThinLtoCodegenUnits::Off`: never rewrites.
-/// - `ThinLtoCodegenUnits::Fixed(N)`: rewrites when the existing CGU count is absent or `< N`.
+/// - `ThinLtoCodegenUnits::Fixed(N)`: rewrites when the existing CGU count is absent or `< N`
+///   (for `scope_stripped_thinlto` crates without bitcode/LTO, only when explicit
+///   `-C codegen-units=1` is present and `N > 1`).
 pub(crate) fn rewrite_thinlto_codegen_units_args(
     args: &[String],
     config: &ClientConfig,
     manifest_dir: Option<&Path>,
+    scope_stripped_thinlto: bool,
 ) -> Option<Vec<String>> {
     let target_cgu = config.thinlto_codegen_units.target_cgu()?;
     let rewrite_when_absent = config.thinlto_codegen_units.rewrite_when_absent();
     manifest_dir?;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OptLevelKind {
+        Unoptimized,
+        OptimizedNon3,
+        Level3,
+    }
 
     let mut double_dash_idx: Option<usize> = None;
     let mut crate_name: Option<&str> = None;
@@ -834,7 +846,7 @@ pub(crate) fn rewrite_thinlto_codegen_units_args(
     let mut embed_bitcode = true;
     let mut has_linker_plugin_lto = false;
     let mut has_lto_thin = false;
-    let mut is_optimized_opt_level = false;
+    let mut opt_level = OptLevelKind::Unoptimized;
     let mut existing_cgu: Option<u32> = None;
 
     fn apply_codegen_opt(
@@ -843,7 +855,7 @@ pub(crate) fn rewrite_thinlto_codegen_units_args(
         embed_bitcode: &mut bool,
         has_linker_plugin_lto: &mut bool,
         has_lto_thin: &mut bool,
-        is_optimized_opt_level: &mut bool,
+        opt_level: &mut OptLevelKind,
         existing_cgu: &mut Option<u32>,
     ) -> bool {
         let (raw_key, rhs) = match opt.split_once('=') {
@@ -864,8 +876,11 @@ pub(crate) fn rewrite_thinlto_codegen_units_args(
                 *has_lto_thin = rhs.is_some_and(|v| v.eq_ignore_ascii_case("thin"));
             }
             "opt-level" => {
-                *is_optimized_opt_level =
-                    rhs.is_some_and(|v| matches!(v, "1" | "2" | "3" | "s" | "z"));
+                *opt_level = match rhs {
+                    Some("3") => OptLevelKind::Level3,
+                    Some("1" | "2" | "s" | "z") => OptLevelKind::OptimizedNon3,
+                    _ => OptLevelKind::Unoptimized,
+                };
             }
             "codegen-units" => {
                 match rhs.and_then(|v| v.parse::<u32>().ok()).filter(|&n| n >= 1) {
@@ -950,7 +965,7 @@ pub(crate) fn rewrite_thinlto_codegen_units_args(
             continue;
         }
         if arg == "-O" {
-            is_optimized_opt_level = true;
+            opt_level = OptLevelKind::OptimizedNon3;
             i += 1;
             continue;
         }
@@ -966,7 +981,7 @@ pub(crate) fn rewrite_thinlto_codegen_units_args(
                     &mut embed_bitcode,
                     &mut has_linker_plugin_lto,
                     &mut has_lto_thin,
-                    &mut is_optimized_opt_level,
+                    &mut opt_level,
                     &mut existing_cgu,
                 ) {
                     return None;
@@ -987,7 +1002,7 @@ pub(crate) fn rewrite_thinlto_codegen_units_args(
                 &mut embed_bitcode,
                 &mut has_linker_plugin_lto,
                 &mut has_lto_thin,
-                &mut is_optimized_opt_level,
+                &mut opt_level,
                 &mut existing_cgu,
             ) {
                 return None;
@@ -1018,7 +1033,10 @@ pub(crate) fn rewrite_thinlto_codegen_units_args(
     if !emit_kinds.is_empty() && emit_kinds.iter().all(|k| matches!(*k, "metadata" | "dep-info")) {
         return None;
     }
-    if !embed_bitcode && !has_linker_plugin_lto {
+    let is_optimized_opt_level = opt_level != OptLevelKind::Unoptimized;
+    let eligible_for_stripped_cgu1 =
+        scope_stripped_thinlto && opt_level == OptLevelKind::OptimizedNon3 && existing_cgu == Some(1);
+    if !embed_bitcode && !has_linker_plugin_lto && !eligible_for_stripped_cgu1 {
         return None;
     }
     if !(has_linker_plugin_lto || has_lto_thin || is_optimized_opt_level) {
@@ -2883,19 +2901,16 @@ async fn run_wrap_traced(
     let cargo_target_dir_env = cargo_target_dir_norm.as_deref();
 
     let original_had_linker_plugin_lto = crate::action_key::args_have_linker_plugin_lto(args);
-    let scoped_args: Cow<'_, [String]> = match rewrite_thinlto_scope_args(
-        args,
-        &config.client,
-        manifest_dir,
-        client_env,
-    ) {
-        Some(rewritten) => Cow::Owned(rewritten),
-        None => Cow::Borrowed(args),
-    };
+    let (scoped_args, scope_stripped_thinlto): (Cow<'_, [String]>, bool) =
+        match rewrite_thinlto_scope_args(args, &config.client, manifest_dir, client_env) {
+            Some(rewritten) => (Cow::Owned(rewritten), true),
+            None => (Cow::Borrowed(args), false),
+        };
     let cgu_args: Cow<'_, [String]> = match rewrite_thinlto_codegen_units_args(
         &scoped_args,
         &config.client,
         manifest_dir,
+        scope_stripped_thinlto,
     ) {
         Some(rewritten) => Cow::Owned(rewritten),
         None => scoped_args,
@@ -23291,7 +23306,7 @@ exit 0
             "src/lib.rs",
         ]);
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&args_16, &cfg, Some(&ws_manifest)),
+            rewrite_thinlto_codegen_units_args(&args_16, &cfg, Some(&ws_manifest), false),
             Some(vec_args(&[
                 "--crate-name",
                 "databend_common_functions",
@@ -23318,7 +23333,7 @@ exit 0
             "src/lib.rs",
         ]);
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&args_variants, &cfg, Some(&ws_manifest)),
+            rewrite_thinlto_codegen_units_args(&args_variants, &cfg, Some(&ws_manifest), false),
             Some(vec_args(&[
                 "--crate-name",
                 "my_rlib",
@@ -23341,7 +23356,7 @@ exit 0
             "src/lib.rs",
         ]);
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&args_omitted, &cfg, Some(&ws_manifest)),
+            rewrite_thinlto_codegen_units_args(&args_omitted, &cfg, Some(&ws_manifest), false),
             Some(vec_args(&[
                 "--crate-name",
                 "my_rlib",
@@ -23374,7 +23389,12 @@ exit 0
             "src/lib.rs",
         ]);
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&embed_no_with_lplto, &cfg, Some(&ws_manifest)),
+            rewrite_thinlto_codegen_units_args(
+                &embed_no_with_lplto,
+                &cfg,
+                Some(&ws_manifest),
+                false
+            ),
             Some(vec_args(&[
                 "--crate-name",
                 "my_rlib",
@@ -23404,7 +23424,12 @@ exit 0
             "src/lib.rs",
         ]);
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&embed_no_plain_opt, &cfg, Some(&ws_manifest)),
+            rewrite_thinlto_codegen_units_args(
+                &embed_no_plain_opt,
+                &cfg,
+                Some(&ws_manifest),
+                false
+            ),
             None
         );
 
@@ -23430,7 +23455,7 @@ exit 0
             rewrite_thinlto_scope_args(&third_party_rlib, &wsl_cfg, Some(&reg_manifest), &env)
                 .unwrap();
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&scoped, &wsl_cfg, Some(&reg_manifest)),
+            rewrite_thinlto_codegen_units_args(&scoped, &wsl_cfg, Some(&reg_manifest), true),
             None
         );
 
@@ -23448,7 +23473,7 @@ exit 0
                 "src/lib.rs",
             ]);
             assert_eq!(
-                rewrite_thinlto_codegen_units_args(&args_higher, &cfg, Some(&ws_manifest)),
+                rewrite_thinlto_codegen_units_args(&args_higher, &cfg, Some(&ws_manifest), false),
                 None,
                 "expected None when existing codegen-units={higher}"
             );
@@ -23587,14 +23612,14 @@ exit 0
             ]),
         ] {
             assert_eq!(
-                rewrite_thinlto_codegen_units_args(&skipped, &cfg, Some(&ws_manifest)),
+                rewrite_thinlto_codegen_units_args(&skipped, &cfg, Some(&ws_manifest), false),
                 None,
                 "expected None for {skipped:?}"
             );
         }
 
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&args_16, &cfg, None),
+            rewrite_thinlto_codegen_units_args(&args_16, &cfg, None, false),
             None
         );
     }
@@ -23617,7 +23642,7 @@ exit 0
             "src/lib.rs",
         ]);
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&args_cgu_1, &auto_cfg, Some(&ws_manifest)),
+            rewrite_thinlto_codegen_units_args(&args_cgu_1, &auto_cfg, Some(&ws_manifest), false),
             Some(vec_args(&[
                 "--crate-name",
                 "databend_common_functions",
@@ -23643,7 +23668,7 @@ exit 0
             "src/lib.rs",
         ]);
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&args_cgu_4, &auto_cfg, Some(&ws_manifest)),
+            rewrite_thinlto_codegen_units_args(&args_cgu_4, &auto_cfg, Some(&ws_manifest), false),
             Some(vec_args(&[
                 "--crate-name",
                 "my_rlib",
@@ -23669,7 +23694,7 @@ exit 0
             "src/lib.rs",
         ]);
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&args_cgu_16, &auto_cfg, Some(&ws_manifest)),
+            rewrite_thinlto_codegen_units_args(&args_cgu_16, &auto_cfg, Some(&ws_manifest), false),
             Some(vec_args(&[
                 "--crate-name",
                 "my_rlib",
@@ -23717,7 +23742,12 @@ exit 0
             ]),
         ] {
             assert_eq!(
-                rewrite_thinlto_codegen_units_args(&unchanged, &auto_cfg, Some(&ws_manifest)),
+                rewrite_thinlto_codegen_units_args(
+                    &unchanged,
+                    &auto_cfg,
+                    Some(&ws_manifest),
+                    false
+                ),
                 None,
                 "expected Auto to return None for {unchanged:?}"
             );
@@ -23729,7 +23759,7 @@ exit 0
         };
         for args in [&args_cgu_1, &args_cgu_4] {
             assert_eq!(
-                rewrite_thinlto_codegen_units_args(args, &off_cfg, Some(&ws_manifest)),
+                rewrite_thinlto_codegen_units_args(args, &off_cfg, Some(&ws_manifest), false),
                 None
             );
         }
@@ -23743,7 +23773,417 @@ exit 0
             "src/lib.rs",
         ]);
         assert_eq!(
-            rewrite_thinlto_codegen_units_args(&args_absent, &off_cfg, Some(&ws_manifest)),
+            rewrite_thinlto_codegen_units_args(&args_absent, &off_cfg, Some(&ws_manifest), false),
+            None
+        );
+    }
+
+    #[test]
+    fn rewrite_thinlto_codegen_units_bumps_scope_stripped_cgu1_non_opt3() {
+        let tmp = TempDir::new().unwrap();
+        let cargo_home = tmp.path().join("cargo-home");
+        let reg_manifest = cargo_home.join("registry/src/index.crates.io-123/aws-sdk-glue-1.0.0");
+        let mut env = HashMap::new();
+        env.insert(
+            "CARGO_HOME".to_string(),
+            cargo_home.to_string_lossy().into_owned(),
+        );
+
+        let auto_wsl_cfg = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Auto,
+            ..ClientConfig::default()
+        };
+
+        // 1. aws_sdk_glue shape: opt-level=s, codegen-units=1, implicit embed-bitcode=yes,
+        //    lto=thin + linker-plugin-lto stripped by rewrite_thinlto_scope_args -> bumped to 32.
+        let aws_glue_args = vec_args(&[
+            "--crate-name",
+            "aws_sdk_glue",
+            "--crate-type",
+            "lib",
+            "-C",
+            "opt-level=s",
+            "-C",
+            "lto=thin",
+            "-C",
+            "linker-plugin-lto",
+            "-C",
+            "codegen-units=1",
+            "--",
+            "src/lib.rs",
+        ]);
+        let scoped = rewrite_thinlto_scope_args(
+            &aws_glue_args,
+            &auto_wsl_cfg,
+            Some(&reg_manifest),
+            &env,
+        )
+        .expect("WorkspaceLibs should strip ThinLTO from third-party lib");
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(&scoped, &auto_wsl_cfg, Some(&reg_manifest), true),
+            Some(vec_args(&[
+                "--crate-name",
+                "aws_sdk_glue",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=s",
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "codegen-units=32",
+                "--",
+                "src/lib.rs",
+            ]))
+        );
+
+        // 2. Other non-3 optimized levels (opt-level=2, z, 1, and -O) with codegen-units=1
+        //    and scope_stripped_thinlto = true -> bumped to 32.
+        for opt_flags in [
+            vec!["-C", "opt-level=2"],
+            vec!["-C", "opt-level=z"],
+            vec!["-C", "opt-level=1"],
+            vec!["-O"],
+        ] {
+            let mut raw: Vec<&str> = vec![
+                "--crate-name",
+                "some_dep",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "embed-bitcode=no",
+            ];
+            raw.extend(opt_flags.iter().copied());
+            raw.extend(["-C", "codegen-units=1", "src/lib.rs"]);
+            let args = vec_args(&raw);
+
+            let mut expected_raw: Vec<&str> = vec![
+                "--crate-name",
+                "some_dep",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "embed-bitcode=no",
+            ];
+            expected_raw.extend(opt_flags.iter().copied());
+            expected_raw.extend(["src/lib.rs", "-C", "codegen-units=32"]);
+            assert_eq!(
+                rewrite_thinlto_codegen_units_args(
+                    &args,
+                    &auto_wsl_cfg,
+                    Some(&reg_manifest),
+                    true
+                ),
+                Some(vec_args(&expected_raw)),
+                "expected CGU bump for {opt_flags:?}"
+            );
+        }
+
+        // 3. ThinLtoCodegenUnits::Fixed(64) positive case.
+        let fixed64_cfg = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(64),
+            ..ClientConfig::default()
+        };
+        let s_cgu1 = vec_args(&[
+            "--crate-name",
+            "some_dep",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "embed-bitcode=no",
+            "-C",
+            "opt-level=s",
+            "-C",
+            "codegen-units=1",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(&s_cgu1, &fixed64_cfg, Some(&reg_manifest), true),
+            Some(vec_args(&[
+                "--crate-name",
+                "some_dep",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "opt-level=s",
+                "src/lib.rs",
+                "-C",
+                "codegen-units=64",
+            ]))
+        );
+
+        // 4. Last-flag-wins opt-level cases.
+        let opt3_then_s = vec_args(&[
+            "--crate-name",
+            "some_dep",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "opt-level=s",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "embed-bitcode=no",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &opt3_then_s,
+                &auto_wsl_cfg,
+                Some(&reg_manifest),
+                true
+            ),
+            Some(vec_args(&[
+                "--crate-name",
+                "some_dep",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "opt-level=3",
+                "-C",
+                "opt-level=s",
+                "-C",
+                "embed-bitcode=no",
+                "src/lib.rs",
+                "-C",
+                "codegen-units=32",
+            ]))
+        );
+
+        let opt3_then_o = vec_args(&[
+            "--crate-name",
+            "some_dep",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "opt-level=3",
+            "-O",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "embed-bitcode=no",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(
+                &opt3_then_o,
+                &auto_wsl_cfg,
+                Some(&reg_manifest),
+                true
+            ),
+            Some(vec_args(&[
+                "--crate-name",
+                "some_dep",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "opt-level=3",
+                "-O",
+                "-C",
+                "embed-bitcode=no",
+                "src/lib.rs",
+                "-C",
+                "codegen-units=32",
+            ]))
+        );
+
+        for skipped_last_flag in [
+            vec_args(&[
+                "--crate-name",
+                "some_dep",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "opt-level=s",
+                "-C",
+                "opt-level=3",
+                "-C",
+                "codegen-units=1",
+                "-C",
+                "embed-bitcode=no",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "some_dep",
+                "--crate-type",
+                "rlib",
+                "-O",
+                "-C",
+                "opt-level=3",
+                "-C",
+                "codegen-units=1",
+                "-C",
+                "embed-bitcode=no",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "some_dep",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "opt-level=3",
+                "-C",
+                "opt-level=0",
+                "-C",
+                "codegen-units=1",
+                "-C",
+                "embed-bitcode=no",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "some_dep",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "opt_level=3",
+                "-C",
+                "codegen-units=1",
+                "-C",
+                "embed-bitcode=no",
+                "src/lib.rs",
+            ]),
+        ] {
+            assert_eq!(
+                rewrite_thinlto_codegen_units_args(
+                    &skipped_last_flag,
+                    &auto_wsl_cfg,
+                    Some(&reg_manifest),
+                    true
+                ),
+                None,
+                "expected None for last-flag-wins opt-level case {skipped_last_flag:?}"
+            );
+        }
+
+        // 5. Exclusions: all MUST return None.
+        // 5a. Normal non-LTO build (scope_stripped_thinlto = false).
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(&s_cgu1, &auto_wsl_cfg, Some(&reg_manifest), false),
+            None
+        );
+
+        // 5b. Explicit opt-level=3 third-party crate, already multi-CGU, missing CGU, opt-level=0, bin.
+        for excluded_args in [
+            vec_args(&[
+                "--crate-name",
+                "tantivy",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "opt-level=3",
+                "-C",
+                "codegen-units=1",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "some_dep",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "opt-level=s",
+                "-C",
+                "codegen-units=4",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "some_dep",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "opt-level=s",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "some_dep",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "opt-level=0",
+                "-C",
+                "codegen-units=1",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "my_bin",
+                "--crate-type",
+                "bin",
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "opt-level=s",
+                "-C",
+                "codegen-units=1",
+                "src/main.rs",
+            ]),
+        ] {
+            assert_eq!(
+                rewrite_thinlto_codegen_units_args(
+                    &excluded_args,
+                    &auto_wsl_cfg,
+                    Some(&reg_manifest),
+                    true
+                ),
+                None,
+                "expected None for excluded case {excluded_args:?}"
+            );
+        }
+
+        // 5c. Missing explicit codegen-units=1 under Fixed(64) must also return None.
+        let s_no_cgu = vec_args(&[
+            "--crate-name",
+            "some_dep",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "embed-bitcode=no",
+            "-C",
+            "opt-level=s",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(&s_no_cgu, &fixed64_cfg, Some(&reg_manifest), true),
+            None
+        );
+
+        // 5d. ThinLtoCodegenUnits::Off and Fixed(1) (below MIN_THINLTO_CODEGEN_UNITS).
+        let off_cfg = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Off,
+            ..ClientConfig::default()
+        };
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(&s_cgu1, &off_cfg, Some(&reg_manifest), true),
+            None
+        );
+
+        let fixed1_cfg = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(1),
+            ..ClientConfig::default()
+        };
+        assert_eq!(
+            rewrite_thinlto_codegen_units_args(&s_cgu1, &fixed1_cfg, Some(&reg_manifest), true),
             None
         );
     }
