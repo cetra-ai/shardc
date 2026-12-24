@@ -302,6 +302,7 @@ impl CasVisibilityStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
+             PRAGMA wal_autocheckpoint = 0;
 
              CREATE TABLE IF NOT EXISTS cas_visibility (
                  namespace TEXT NOT NULL,
@@ -487,6 +488,14 @@ impl CasVisibilityStore {
 
     /// Returns `false` if `namespace.is_empty()`. Otherwise returns `true` iff
     /// `(namespace, digest)` OR `("public", digest)` is tracked.
+    pub fn checkpoint_passive(&self) -> anyhow::Result<()> {
+        let db = self.db.lock().unwrap_or_else(|p| p.into_inner());
+        db.conn
+            .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+            .context("cas visibility wal_checkpoint(PASSIVE) failed")?;
+        Ok(())
+    }
+
     pub fn is_visible(&self, namespace: &str, digest: &str) -> bool {
         if namespace.is_empty() {
             return false;
@@ -1723,5 +1732,22 @@ mod tests {
         let pruned = reopened.reconcile_with_cas(&HashSet::new()).unwrap();
         assert_eq!(pruned, 2); // d_pinned_both in both cas_visibility and dtlto_cas_visibility
         assert!(!reopened.is_referenced("d_pinned_both"));
+    }
+
+    #[test]
+    fn wal_autocheckpoint_disabled_and_checkpoint_passive_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cas-visibility.db");
+        let store = CasVisibilityStore::open(&db_path).unwrap();
+        {
+            let db = store.db.lock().unwrap();
+            let autocheckpoint: i64 = db
+                .conn
+                .query_row("PRAGMA wal_autocheckpoint;", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(autocheckpoint, 0);
+        }
+        store.record_blob("acme", "d_wal", 64).unwrap();
+        store.checkpoint_passive().unwrap();
     }
 }

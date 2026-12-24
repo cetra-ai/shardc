@@ -479,7 +479,12 @@ fn run() -> anyhow::Result<i32> {
             &config, is_cxx, is_msvc, &args, &cwd,
         ));
     }
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .max(4);
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
         .enable_all()
         .build()?;
 

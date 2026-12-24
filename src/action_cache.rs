@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use anyhow::Context;
 use prost::Message;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -203,7 +204,8 @@ impl ActionCache {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
-             PRAGMA busy_timeout=5000;",
+             PRAGMA busy_timeout=5000;
+             PRAGMA wal_autocheckpoint=0;",
         )?;
 
         migrate_table_v1_if_needed(&mut conn, ACTION_CACHE_TABLE)?;
@@ -383,6 +385,15 @@ impl ActionCache {
             max_bytes,
             max_private_entries_per_namespace: AtomicU64::new(0),
         })
+    }
+
+    pub fn checkpoint_passive(&self) -> anyhow::Result<()> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .conn
+            .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+            .context("action cache wal_checkpoint(PASSIVE) failed")?;
+        Ok(())
     }
 
     /// Sets an optional per-namespace entry limit for private tenant namespaces
@@ -3561,5 +3572,22 @@ mod tests {
             reopened.get_rlib_split_manifest("globex", "kg").unwrap(),
             Some(m4)
         );
+    }
+
+    #[test]
+    fn wal_autocheckpoint_disabled_and_checkpoint_passive_succeeds() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("action-cache.db");
+        let ac = ActionCache::open(&db_path, 16, 1024 * 1024).unwrap();
+        {
+            let inner = ac.inner.lock().unwrap();
+            let autocheckpoint: i64 = inner
+                .conn
+                .query_row("PRAGMA wal_autocheckpoint;", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(autocheckpoint, 0);
+        }
+        ac.put("k_wal", &sample_result("wal", 16)).unwrap();
+        ac.checkpoint_passive().unwrap();
     }
 }
