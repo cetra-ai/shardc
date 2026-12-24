@@ -1528,6 +1528,79 @@ fn read_tracee_dirfd(tid: u32, dirfd: i32) -> Option<FdTargetKind> {
     }
 }
 
+static SYSTEM_PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+
+fn system_page_size() -> usize {
+    *SYSTEM_PAGE_SIZE.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and takes a constant enum.
+        let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if sz > 0 && (sz as usize).is_power_of_two() {
+            sz as usize
+        } else {
+            4096
+        }
+    })
+}
+
+/// Result of a single page-clamped `process_vm_readv` attempt.
+enum VmReadOutcome {
+    Read(usize),
+    /// Kernel/sandbox rejected `process_vm_readv` (`ENOSYS`, `EPERM`, `EACCES`);
+    /// caller must fall back to `/proc/{tid}/mem`.
+    FallbackToProcMem,
+    /// Unrecoverable read error (`EFAULT`, `ESRCH`, overflow, etc.).
+    Failed,
+}
+
+fn process_vm_read_page_clamped(tid: u32, remote_addr: u64, dst: &mut [u8]) -> VmReadOutcome {
+    if dst.is_empty() {
+        return VmReadOutcome::Read(0);
+    }
+    let Ok(pid) = libc::pid_t::try_from(tid) else {
+        return VmReadOutcome::Failed;
+    };
+    if pid <= 0 {
+        return VmReadOutcome::Failed;
+    }
+    let Ok(remote_usize) = usize::try_from(remote_addr) else {
+        return VmReadOutcome::Failed;
+    };
+    let page_size = system_page_size();
+    let page_rem = page_size - (remote_usize & (page_size - 1));
+    let want = dst.len().min(page_rem);
+    let local = libc::iovec {
+        iov_base: dst.as_mut_ptr().cast::<libc::c_void>(),
+        iov_len: want,
+    };
+    let remote = libc::iovec {
+        iov_base: remote_usize as *mut libc::c_void,
+        iov_len: want,
+    };
+    loop {
+        // SAFETY: `local` points to valid writable `dst[..want]`, `remote` points to tracee
+        // virtual memory clamped to a single page, and `liovcnt == riovcnt == 1`.
+        let n = unsafe { libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) };
+        if n >= 0 {
+            let n = n as usize;
+            if n <= want {
+                return VmReadOutcome::Read(n);
+            }
+            return VmReadOutcome::Failed;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
+        ) {
+            return VmReadOutcome::FallbackToProcMem;
+        }
+        return VmReadOutcome::Failed;
+    }
+}
+
 fn read_tracee_cstr_from_file(mem_file: &File, ptr: u64, max_len: usize) -> Option<Vec<u8>> {
     if ptr == 0 {
         return None;
@@ -1561,8 +1634,33 @@ fn read_tracee_cstr(tid: u32, ptr: u64, max_len: usize) -> Option<Vec<u8>> {
         return None;
     }
     let _ = i64::try_from(ptr).ok()?;
-    let mem_file = File::open(format!("/proc/{tid}/mem")).ok()?;
-    read_tracee_cstr_from_file(&mem_file, ptr, max_len)
+
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    let mut chunk = [0u8; 256];
+
+    while offset < max_len {
+        let chunk_len = (max_len - offset).min(chunk.len());
+        let cur_addr = ptr.checked_add(offset as u64)?;
+        let _ = i64::try_from(cur_addr).ok()?;
+        match process_vm_read_page_clamped(tid, cur_addr, &mut chunk[..chunk_len]) {
+            VmReadOutcome::Read(0) => return None,
+            VmReadOutcome::Read(n) => {
+                if let Some(nul_pos) = chunk[..n].iter().position(|&b| b == 0) {
+                    out.extend_from_slice(&chunk[..nul_pos]);
+                    return Some(out);
+                }
+                out.extend_from_slice(&chunk[..n]);
+                offset += n;
+            }
+            VmReadOutcome::FallbackToProcMem => {
+                let mem_file = File::open(format!("/proc/{tid}/mem")).ok()?;
+                return read_tracee_cstr_from_file(&mem_file, ptr, max_len);
+            }
+            VmReadOutcome::Failed => return None,
+        }
+    }
+    None
 }
 
 fn read_tracee_bytes(tid: u32, ptr: u64, len: usize) -> Option<Vec<u8>> {
@@ -1570,14 +1668,26 @@ fn read_tracee_bytes(tid: u32, ptr: u64, len: usize) -> Option<Vec<u8>> {
         return None;
     }
     let _ = i64::try_from(ptr).ok()?;
-    if len > 0 {
-        let end = ptr.checked_add(len as u64)?;
-        let _ = i64::try_from(end).ok()?;
+    if len == 0 {
+        return Some(Vec::new());
     }
-    let mem_file = File::open(format!("/proc/{tid}/mem")).ok()?;
+    let end = ptr.checked_add(len as u64)?;
+    let _ = i64::try_from(end).ok()?;
+
     let mut buf = vec![0u8; len];
-    if len > 0 {
-        pread_exact_file(&mem_file, &mut buf, ptr)?;
+    let mut done = 0usize;
+    while done < len {
+        let cur_addr = ptr.checked_add(done as u64)?;
+        match process_vm_read_page_clamped(tid, cur_addr, &mut buf[done..]) {
+            VmReadOutcome::Read(0) => return None,
+            VmReadOutcome::Read(n) => done += n,
+            VmReadOutcome::FallbackToProcMem => {
+                let mem_file = File::open(format!("/proc/{tid}/mem")).ok()?;
+                pread_exact_file(&mem_file, &mut buf, ptr)?;
+                return Some(buf);
+            }
+            VmReadOutcome::Failed => return None,
+        }
     }
     Some(buf)
 }
@@ -3325,5 +3435,129 @@ mod tests {
             read_tracee_path_env(cur_tid, long_no_path_ptrs.as_ptr() as u64),
             None
         );
+    }
+
+    #[test]
+    fn process_vm_readv_reads_self_cstr_and_bytes_with_page_boundaries_and_errors() {
+        struct MmapRegion {
+            ptr: *mut libc::c_void,
+            len: usize,
+        }
+
+        impl MmapRegion {
+            fn new_rw(len: usize) -> Self {
+                // SAFETY: anonymous private mapping with a positive page-multiple length.
+                let ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+                assert_ne!(
+                    ptr,
+                    libc::MAP_FAILED,
+                    "mmap failed: {}",
+                    io::Error::last_os_error()
+                );
+                Self { ptr, len }
+            }
+
+            fn as_ptr(&self) -> *mut u8 {
+                self.ptr.cast::<u8>()
+            }
+        }
+
+        impl Drop for MmapRegion {
+            fn drop(&mut self) {
+                // SAFETY: `self.ptr` and `self.len` come from a successful `mmap`.
+                unsafe {
+                    libc::munmap(self.ptr, self.len);
+                }
+            }
+        }
+
+        // SAFETY: SYS_gettid takes no arguments.
+        let cur_tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+        let page_size = system_page_size();
+
+        // 1. Two contiguous readable pages: NUL-terminated string and raw bytes crossing boundary.
+        let region1 = MmapRegion::new_rw(page_size * 2);
+        let cstr_bytes = b"hello_across_page\0";
+        // SAFETY: `page_size - 8 + cstr_bytes.len() <= 2 * page_size`.
+        unsafe {
+            let cstr_start = region1.as_ptr().add(page_size - 8);
+            std::ptr::copy_nonoverlapping(cstr_bytes.as_ptr(), cstr_start, cstr_bytes.len());
+            assert_eq!(
+                read_tracee_cstr(cur_tid, cstr_start as u64, 64),
+                Some(b"hello_across_page".to_vec())
+            );
+
+            let raw_start = region1.as_ptr().add(page_size - 32);
+            let raw_pattern: Vec<u8> = (0u8..64).map(|i| i.wrapping_mul(3).wrapping_add(1)).collect();
+            std::ptr::copy_nonoverlapping(raw_pattern.as_ptr(), raw_start, raw_pattern.len());
+            assert_eq!(
+                read_tracee_bytes(cur_tid, raw_start as u64, raw_pattern.len()),
+                Some(raw_pattern)
+            );
+        }
+
+        // 2. Two pages with page 2 protected as PROT_NONE (guard page).
+        let region2 = MmapRegion::new_rw(page_size * 2);
+        // SAFETY: `region2` is `2 * page_size` bytes long; protecting the second page is valid.
+        let mprotect_rc = unsafe {
+            libc::mprotect(
+                region2.as_ptr().add(page_size).cast::<libc::c_void>(),
+                page_size,
+                libc::PROT_NONE,
+            )
+        };
+        assert_eq!(
+            mprotect_rc,
+            0,
+            "mprotect failed: {}",
+            io::Error::last_os_error()
+        );
+
+        // Short NUL-terminated string within 16 bytes of the guard page: an un-clamped
+        // 256-byte read would fault on page 2, whereas page clamping reads cleanly.
+        // SAFETY: `edge_start`..`edge_start + 5` lies within page 1 (`RW`).
+        unsafe {
+            let edge_bytes = b"edge\0";
+            let edge_start = region2.as_ptr().add(page_size - 10);
+            std::ptr::copy_nonoverlapping(edge_bytes.as_ptr(), edge_start, edge_bytes.len());
+            assert_eq!(
+                read_tracee_cstr(cur_tid, edge_start as u64, 256),
+                Some(b"edge".to_vec())
+            );
+
+            // Unterminated bytes running right up to the PROT_NONE guard page.
+            let unterm_start = region2.as_ptr().add(page_size - 12);
+            std::ptr::write_bytes(unterm_start, b'A', 12);
+            assert_eq!(read_tracee_cstr(cur_tid, unterm_start as u64, 256), None);
+
+            // String longer than `max_len`.
+            let long_bytes = b"toolong\0";
+            let long_start = region2.as_ptr();
+            std::ptr::copy_nonoverlapping(long_bytes.as_ptr(), long_start, long_bytes.len());
+            assert_eq!(read_tracee_cstr(cur_tid, long_start as u64, 4), None);
+
+            // `read_tracee_bytes` spanning into the PROT_NONE guard page.
+            let span_start = region2.as_ptr().add(page_size - 8);
+            assert_eq!(read_tracee_bytes(cur_tid, span_start as u64, 16), None);
+
+            // Zero-length read on valid non-null pointer vs null pointer.
+            assert_eq!(read_tracee_bytes(cur_tid, long_start as u64, 0), Some(Vec::new()));
+            assert_eq!(read_tracee_bytes(cur_tid, 0, 0), None);
+        }
+
+        // Error / boundary pointers.
+        assert_eq!(read_tracee_cstr(cur_tid, 0, 16), None);
+        assert_eq!(read_tracee_cstr(cur_tid, u64::MAX, 16), None);
+        assert_eq!(read_tracee_bytes(cur_tid, 0, 16), None);
+        assert_eq!(read_tracee_bytes(cur_tid, u64::MAX, 16), None);
     }
 }

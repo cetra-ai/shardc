@@ -397,7 +397,6 @@ impl ObserverState {
 
     fn is_cacheable_immutable_path(&self, path: &Path) -> bool {
         if self.out_dir.contains(path)
-            || self.manifest_dir.contains(path)
             || self.private_tmp_dir.contains(path)
             || self
                 .cargo_host_target_lib_dirs
@@ -406,6 +405,10 @@ impl ObserverState {
             || self.shardc_rw_dirs.iter().any(|r| r.contains(path))
             || self
                 .shardc_staging_dir
+                .as_ref()
+                .is_some_and(|r| r.contains(path))
+            || self
+                .daemon_socket_path
                 .as_ref()
                 .is_some_and(|r| r.contains(path))
             || path.starts_with("/proc")
@@ -424,12 +427,33 @@ impl ObserverState {
             || path.starts_with("/bin")
             || path.starts_with("/sbin")
             || path.starts_with("/etc")
+            || self.strict_exempt_ancestors.contains(path)
+            || self.manifest_dir.contains(path)
             || self.rustc_sysroot.as_ref().is_some_and(|r| r.contains(path))
             || self
                 .relocatable_dep_roots
                 .iter()
                 .any(|e| e.root.contains(path))
             || self.shardc_readonly_paths.iter().any(|r| r.contains(path))
+    }
+
+    fn is_in_unconditional_exempt_root(&self, path: &Path) -> bool {
+        self.manifest_dir.contains(path)
+            || self.out_dir.contains(path)
+            || self.private_tmp_dir.contains(path)
+            || self.real_binary_path.contains(path)
+            || self
+                .rustc_sysroot
+                .as_ref()
+                .is_some_and(|r| r.contains(path))
+            || self
+                .shardc_readonly_paths
+                .iter()
+                .any(|r| r.contains(path))
+            || self
+                .shardc_rw_dirs
+                .iter()
+                .any(|r| r.contains(path))
     }
 
     fn lookup_or_stat_immutable(&mut self, path: &Path) -> CachedMetaEntry {
@@ -662,7 +686,7 @@ impl ObserverState {
             restricted_openat2_resolve,
             true,
         );
-        if matches!(kind, AccessKind::Mutation { .. }) {
+        if matches!(kind, AccessKind::Mutation { .. }) && self.is_disqualified() {
             self.immutable_meta_cache.clear();
         }
         reply
@@ -884,6 +908,26 @@ impl ObserverState {
             return SyscallReply::Continue;
         }
 
+        let outer_matches = if allow_outer_path_probe
+            && matches!(
+                kind,
+                AccessKind::Exec | AccessKind::ReadOrStat { follow_symlinks: true }
+            )
+            && !self.modified_path_tgids.contains(&tgid)
+        {
+            self.match_outer_path_indices(&lexical_abs)
+        } else {
+            None
+        };
+
+        if outer_matches.is_none()
+            && resolved_path != Path::new("/etc/ld.so.preload")
+            && resolved_path != Path::new("/etc/malloc.conf")
+            && self.is_in_unconditional_exempt_root(&resolved_path)
+        {
+            return SyscallReply::Continue;
+        }
+
         // Query final metadata at `resolved_path`.
         let meta_opt = if missing_intermediate {
             None
@@ -905,17 +949,6 @@ impl ObserverState {
         }
 
         let is_rustc = self.is_rustc_process(tgid);
-        let outer_matches = if allow_outer_path_probe
-            && matches!(
-                kind,
-                AccessKind::Exec | AccessKind::ReadOrStat { follow_symlinks: true }
-            )
-            && !self.modified_path_tgids.contains(&tgid)
-        {
-            self.match_outer_path_indices(&lexical_abs)
-        } else {
-            None
-        };
 
         // Rule F: Exempted roots & empirical Linux ld.so/rustc exemptions.
         if self.is_exempt_by_rule_f(
@@ -1094,7 +1127,9 @@ impl ObserverState {
             new_raw,
             is_rename,
         );
-        self.immutable_meta_cache.clear();
+        if self.is_disqualified() {
+            self.immutable_meta_cache.clear();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1346,7 +1381,7 @@ impl ObserverState {
         }
         self.notifications_handled += 1;
         self.observe_socket_op_inner(tgid, tid, op_name, is_bind, base_dir, endpoint);
-        if is_bind {
+        if is_bind && self.is_disqualified() {
             self.immutable_meta_cache.clear();
         }
     }
@@ -1724,23 +1759,7 @@ impl ObserverState {
         is_rustc: bool,
     ) -> bool {
         // 1. Inside exempted roots (all access kinds including DirListing).
-        if self.manifest_dir.contains(resolved_path)
-            || self.out_dir.contains(resolved_path)
-            || self.private_tmp_dir.contains(resolved_path)
-            || self.real_binary_path.contains(resolved_path)
-            || self
-                .rustc_sysroot
-                .as_ref()
-                .is_some_and(|r| r.contains(resolved_path))
-            || self
-                .shardc_readonly_paths
-                .iter()
-                .any(|r| r.contains(resolved_path))
-            || self
-                .shardc_rw_dirs
-                .iter()
-                .any(|r| r.contains(resolved_path))
-        {
+        if self.is_in_unconditional_exempt_root(resolved_path) {
             return true;
         }
 
@@ -3819,17 +3838,20 @@ mod tests {
         assert!(state.is_cacheable_immutable_path(Path::new("/opt/test-sysroot/lib/libstd.so")));
         assert!(state.is_cacheable_immutable_path(Path::new("/opt/test-dep-root/include/foo.h")));
         assert!(state.is_cacheable_immutable_path(Path::new("/opt/test-ws/config/shardc.toml")));
+        assert!(state.is_cacheable_immutable_path(Path::new("/opt/test-ws/crate/build.rs")));
+        assert!(state.is_cacheable_immutable_path(Path::new("/opt/test-ws/target/release/build/foo")));
+        assert!(state.is_cacheable_immutable_path(Path::new("/opt/test-ws")));
 
         assert!(!state.is_cacheable_immutable_path(Path::new(
             "/opt/test-ws/target/release/build/foo/out/generated.rs"
         )));
-        assert!(!state.is_cacheable_immutable_path(Path::new("/opt/test-ws/crate/build.rs")));
         assert!(!state.is_cacheable_immutable_path(Path::new("/opt/test-ws/private_tmp/scratch")));
         assert!(!state.is_cacheable_immutable_path(Path::new(
             "/opt/test-ws/target/release/deps/libfoo.rlib"
         )));
         assert!(!state.is_cacheable_immutable_path(Path::new("/opt/test-ws/data/foo")));
         assert!(!state.is_cacheable_immutable_path(Path::new("/opt/test-ws/data/client/staging/x")));
+        assert!(!state.is_cacheable_immutable_path(Path::new("/opt/test-ws/runtime/daemon.sock")));
         assert!(!state.is_cacheable_immutable_path(Path::new("/proc/self/status")));
         assert!(!state.is_cacheable_immutable_path(Path::new("/sys/devices/system/cpu/online")));
         assert!(!state.is_cacheable_immutable_path(Path::new("/tmp/foo")));
@@ -3837,17 +3859,31 @@ mod tests {
         assert!(!state.is_cacheable_immutable_path(Path::new("/dev/null")));
         assert!(!state.is_cacheable_immutable_path(Path::new("/run/udev/data")));
 
-        // Nested overlap: mutable manifest_dir under `/usr` must still be denied.
+        // Nested overlap: mutable roots nested inside `manifest_dir`, `/usr`, `/etc`, or
+        // `shardc_rw_dirs` (including strict ancestors inside `shardc_rw_dirs`) must still
+        // return `false`, while sibling paths in `manifest_dir` return `true`.
         let mut nested_cfg = base_test_config(ws);
         nested_cfg.manifest_dir = PathBuf::from("/usr/local/src/crate");
-        let nested_state =
-            ObserverState::new(&nested_cfg, PathBuf::from("/opt/test-ws/private_tmp"));
+        nested_cfg.out_dir = PathBuf::from("/usr/local/src/crate/target/out");
+        nested_cfg.daemon_socket_path = Some(PathBuf::from("/etc/shardc/daemon.sock"));
+        nested_cfg.shardc_rw_dirs = vec![PathBuf::from("/opt/rw")];
+        let nested_state = ObserverState::new(
+            &nested_cfg,
+            PathBuf::from("/opt/rw/nested/private_tmp"),
+        );
         assert!(nested_state.is_cacheable_immutable_path(Path::new("/usr/include/stdio.h")));
-        assert!(!nested_state.is_cacheable_immutable_path(Path::new("/usr/local/src/crate/build.rs")));
+        assert!(nested_state.is_cacheable_immutable_path(Path::new(
+            "/usr/local/src/crate/src/lib.rs"
+        )));
+        assert!(!nested_state.is_cacheable_immutable_path(Path::new(
+            "/usr/local/src/crate/target/out/generated.rs"
+        )));
+        assert!(!nested_state.is_cacheable_immutable_path(Path::new("/etc/shardc/daemon.sock")));
+        assert!(!nested_state.is_cacheable_immutable_path(Path::new("/opt/rw/nested")));
     }
 
     #[test]
-    fn immutable_meta_cache_clears_on_mutation_and_preserves_symlink_staging() {
+    fn immutable_meta_cache_preserved_on_allowed_mutations_and_cleared_on_disqualification() {
         let td = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         assert!(
             !td.path().starts_with("/tmp"),
@@ -3903,8 +3939,53 @@ mod tests {
         assert_eq!(staged1, staged2);
         assert_eq!(missing1, missing2);
 
-        // 3. `observe_path_op_with_tty_ctx` with `AccessKind::Mutation` clears cache after resolution
-        //    even when the mutated path traverses a cacheable prefix.
+        // 3. Allowed single mutation, dual-path mutation, and Unix socket bind inside `out_dir`
+        //    must preserve `immutable_meta_cache` without disqualifying.
+        state.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            &cfg.out_dir.join("generated.rs"),
+            AccessKind::Mutation {
+                follow_symlinks: false,
+            },
+            TtyPathContext::Other,
+            false,
+        );
+        assert!(!state.is_disqualified());
+        assert!(state.immutable_meta_cache.contains_key(&dep_root));
+        assert!(state.immutable_meta_cache.contains_key(&link_dir));
+        assert!(state.immutable_meta_cache.contains_key(&target_file));
+
+        state.observe_dual_path_mutation(
+            1,
+            1,
+            Path::new("/"),
+            &cfg.out_dir.join("a"),
+            false,
+            Path::new("/"),
+            &cfg.out_dir.join("b"),
+            true,
+        );
+        assert!(!state.is_disqualified());
+        assert!(state.immutable_meta_cache.contains_key(&dep_root));
+        assert!(state.immutable_meta_cache.contains_key(&link_dir));
+        assert!(state.immutable_meta_cache.contains_key(&target_file));
+
+        state.observe_socket_op(
+            1,
+            1,
+            "bind",
+            true,
+            Path::new("/"),
+            SocketEndpoint::UnixPath(cfg.out_dir.join("test.sock")),
+        );
+        assert!(!state.is_disqualified());
+        assert!(state.immutable_meta_cache.contains_key(&dep_root));
+        assert!(state.immutable_meta_cache.contains_key(&link_dir));
+        assert!(state.immutable_meta_cache.contains_key(&target_file));
+
+        // 4. Disallowed single mutation disqualifies and clears `immutable_meta_cache`.
         state.observe_path_op_with_tty_ctx(
             1,
             1,
@@ -3916,13 +3997,13 @@ mod tests {
             TtyPathContext::Other,
             false,
         );
+        assert!(state.is_disqualified());
         assert!(
             state.immutable_meta_cache.is_empty(),
-            "immutable_meta_cache must be empty after AccessKind::Mutation"
+            "immutable_meta_cache must be empty after disqualifying AccessKind::Mutation"
         );
 
-        // 4. Fresh `ObserverState` for `observe_dual_path_mutation` so prior disqualification
-        //    does not short-circuit on `is_disqualified()`.
+        // 5. Fresh `ObserverState` for disqualifying `observe_dual_path_mutation`.
         let mut dual_state = ObserverState::new(&cfg, priv_tmp.clone());
         assert!(matches!(
             dual_state.resolve_path_components(1, 1, &query_path, true),
@@ -3939,13 +4020,14 @@ mod tests {
             &link_dir.join("renamed.h"),
             true,
         );
+        assert!(dual_state.is_disqualified());
         assert!(
             dual_state.immutable_meta_cache.is_empty(),
-            "immutable_meta_cache must be empty after observe_dual_path_mutation"
+            "immutable_meta_cache must be empty after disqualifying observe_dual_path_mutation"
         );
 
-        // 5. Fresh `ObserverState` for `observe_socket_op(..., is_bind = true, ...)`.
-        let mut sock_state = ObserverState::new(&cfg, priv_tmp);
+        // 6. Fresh `ObserverState` for disqualifying `observe_socket_op(..., is_bind = true, ...)`.
+        let mut sock_state = ObserverState::new(&cfg, priv_tmp.clone());
         assert!(matches!(
             sock_state.resolve_path_components(1, 1, &query_path, true),
             ResolveOutcome::Resolved { .. }
@@ -3959,9 +4041,79 @@ mod tests {
             Path::new("/"),
             SocketEndpoint::UnixPath(link_dir.join("test.sock")),
         );
+        assert!(sock_state.is_disqualified());
         assert!(
             sock_state.immutable_meta_cache.is_empty(),
-            "immutable_meta_cache must be empty after observe_socket_op(is_bind = true)"
+            "immutable_meta_cache must be empty after disqualifying observe_socket_op(is_bind = true)"
         );
+
+        // 7. `/etc/ld.so.preload` and `/etc/malloc.conf` still follow Rule E even if `/etc`
+        //    is configured inside an unconditional exempt root (`shardc_readonly_paths`).
+        let mut etc_cfg = base_test_config(root);
+        etc_cfg.shardc_readonly_paths.push(PathBuf::from("/etc"));
+        etc_cfg.outer_path_entries = vec![PathBuf::from("/etc")];
+        let mut etc_state = ObserverState::new(&etc_cfg, priv_tmp);
+        assert_eq!(
+            etc_state.observe_path_op(
+                1,
+                1,
+                Path::new("/"),
+                Path::new("/etc/ld.so.preload"),
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        if fs::metadata("/etc/ld.so.preload").is_ok() {
+            assert!(matches!(
+                etc_state.disqualified,
+                Some(DisqualificationReason::LdSoPreloadExists)
+            ));
+        } else {
+            assert!(!etc_state.is_disqualified());
+            assert!(
+                etc_state.path_probes.is_empty(),
+                "Rule E must return early for missing /etc/ld.so.preload before outer PATH probe recording"
+            );
+            if fs::metadata("/etc/malloc.conf").is_err() {
+                assert_eq!(
+                    etc_state.observe_path_op(
+                        1,
+                        1,
+                        Path::new("/"),
+                        Path::new("/etc/malloc.conf"),
+                        AccessKind::ReadOrStat {
+                            follow_symlinks: true,
+                        },
+                        false,
+                        false,
+                    ),
+                    SyscallReply::Continue
+                );
+                assert!(
+                    etc_state.path_probes.is_empty(),
+                    "Rule E must return early for missing /etc/malloc.conf before outer PATH probe recording"
+                );
+            }
+            // Control check: a different missing path under `/etc` skips Rule E and records the probe.
+            assert_eq!(
+                etc_state.observe_path_op(
+                    1,
+                    1,
+                    Path::new("/"),
+                    Path::new("/etc/shardc_nonexistent_rule_e_control"),
+                    AccessKind::ReadOrStat {
+                        follow_symlinks: true,
+                    },
+                    false,
+                    false,
+                ),
+                SyscallReply::Continue
+            );
+            assert!(!etc_state.path_probes.is_empty());
+        }
     }
 }
