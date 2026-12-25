@@ -3565,6 +3565,9 @@ async fn handle_dtlto_ipc_connection(
                 let mut prelink_miss_reason: Option<
                     crate::worker::thinlto_prelink_cache::PrelinkLookupMissReason,
                 > = None;
+                let mut prelink_miss_diag: Option<
+                    crate::worker::thinlto_prelink_cache::PrelinkMissDiag,
+                > = None;
                 let mut prelink_ineligible_reason: Option<&'static str> = None;
                 let prelink_enabled = ctx.prelink_cache.is_some() && ctx.cas.is_some();
                 if staged.outcome.staged_bitcode_count > 0
@@ -3587,9 +3590,12 @@ async fn handle_dtlto_ipc_connection(
                         split_dwarf_c.as_ref(),
                     ) {
                         Ok(cand) => {
-                            match prelink_cache.lookup_and_pin(&cand, cas) {
+                            match prelink_cache.lookup_and_pin_with_diag(&cand, cas) {
                                 Ok(hit) => hit_opt = Some(hit),
-                                Err(reason) => prelink_miss_reason = Some(reason),
+                                Err((reason, diag)) => {
+                                    prelink_miss_reason = Some(reason);
+                                    prelink_miss_diag = diag;
+                                }
                             }
                             cand_opt = Some(cand);
                         }
@@ -3603,6 +3609,7 @@ async fn handle_dtlto_ipc_connection(
                     cand_opt,
                     hit_opt,
                     prelink_miss_reason,
+                    prelink_miss_diag,
                     prelink_ineligible_reason,
                     prelink_enabled,
                 ))
@@ -3640,6 +3647,7 @@ async fn handle_dtlto_ipc_connection(
                                 cand_opt,
                                 hit_opt,
                                 prelink_miss_reason,
+                                prelink_miss_diag,
                                 prelink_ineligible_reason,
                                 prelink_enabled,
                             ))) => {
@@ -3806,14 +3814,26 @@ async fn handle_dtlto_ipc_connection(
                                     let mut mold_handoff_state: Option<DtltoMoldHandoffState> = None;
                                     if !prelink_cache_hit {
                                         if let Some(cand) = cand_opt {
-                                            tracing::debug!(
-                                                job_id = %job_id,
-                                                upstream_key = %cand.upstream_key,
-                                                miss_reason = prelink_miss_reason
-                                                    .map(|r| r.as_str())
-                                                    .unwrap_or("miss_fallback"),
-                                                "dtlto thinlto prelink cache MISS"
-                                            );
+                                            if let Some(ref diag) = prelink_miss_diag {
+                                                tracing::info!(
+                                                    job_id = %job_id,
+                                                    upstream_key = %cand.upstream_key,
+                                                    miss_reason = prelink_miss_reason
+                                                        .map(|r| r.as_str())
+                                                        .unwrap_or("miss_fallback"),
+                                                    miss_detail = %diag.detail,
+                                                    "dtlto thinlto prelink cache interface miss"
+                                                );
+                                            } else {
+                                                tracing::debug!(
+                                                    job_id = %job_id,
+                                                    upstream_key = %cand.upstream_key,
+                                                    miss_reason = prelink_miss_reason
+                                                        .map(|r| r.as_str())
+                                                        .unwrap_or("miss_fallback"),
+                                                    "dtlto thinlto prelink cache MISS"
+                                                );
+                                            }
                                             *abort_state
                                                 .pending_prelink
                                                 .lock()
@@ -3906,17 +3926,26 @@ async fn handle_dtlto_ipc_connection(
                                                     mold_handoff_state;
                                             }
                                             let miss_reason = if prelink_cache_hit {
-                                                "hit"
+                                                "hit".to_string()
                                             } else if !prelink_enabled {
-                                                "disabled"
+                                                "disabled".to_string()
                                             } else if let Some(reason) = prelink_ineligible_reason {
-                                                reason
+                                                reason.to_string()
                                             } else if !had_bitcode || !had_cand {
-                                                "ineligible"
+                                                "ineligible".to_string()
                                             } else if let Some(reason) = prelink_miss_reason {
-                                                reason.as_str()
+                                                match prelink_miss_diag {
+                                                    Some(ref d) if !d.wire_summary.is_empty() => {
+                                                        format!(
+                                                            "{}({})",
+                                                            reason.as_str(),
+                                                            d.wire_summary
+                                                        )
+                                                    }
+                                                    _ => reason.as_str().to_string(),
+                                                }
                                             } else {
-                                                "miss_fallback"
+                                                "miss_fallback".to_string()
                                             };
                                             let used_mold =
                                                 prelink_cache_hit && dtlto_cfg.mold_bin.is_some();
@@ -3926,7 +3955,7 @@ async fn handle_dtlto_ipc_connection(
                                                     .lock()
                                                     .unwrap_or_else(|e| e.into_inner());
                                                 tel.prelink_hit = prelink_cache_hit;
-                                                tel.prelink_miss_reason = miss_reason.to_string();
+                                                tel.prelink_miss_reason = miss_reason;
                                                 tel.used_mold = used_mold;
                                             }
                                             serialized.push('\n');

@@ -31,6 +31,8 @@ const MAX_BITCODE_ABBREV_OPS: usize = 65_536;
 const PRELINK_CAS_PIN_GRACE: Duration = Duration::from_secs(3600);
 const PRELINK_PARALLEL_THREADS: usize = 8;
 const MAX_AR_SYMTAB_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_PRELINK_MISS_WIRE_DIAG_BYTES: usize = 36;
+const MAX_PRELINK_MISS_DETAIL_DIAG_BYTES: usize = 256;
 
 const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
 const AR_MAGIC: [u8; 8] = *b"!<arch>\n";
@@ -85,6 +87,26 @@ impl PrelinkLookupMissReason {
             Self::ValidationFailed => "miss_validation_failed",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrelinkMissDiag {
+    /// Ultra-compact pure-ASCII summary (`<= 36` bytes) safe to embed in `prelink_miss_reason`
+    /// ahead of `|shardc-thin-link|<stats>` without exceeding `scrub_dtlto_ascii_128`.
+    pub wire_summary: String,
+    /// Detailed pure-ASCII summary (`<= 256` bytes) logged at `tracing::info!` on the worker.
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PrelinkInterfaceSnapshot {
+    /// Sorted, deduplicated `(name, tag_char)` for matched `undef_syms`, where `tag_char` is `'a'`
+    /// (`u_undef_always`), `'v'` (`vis != 0`), `'f'` (`fallback_guarded`), or `'s'` (`__start_`/`__stop_`).
+    undef_syms: Vec<(String, char)>,
+    /// Sorted, deduplicated matched `def_syms` names.
+    def_syms: Vec<String>,
+    /// Sorted, deduplicated matched `comdat_groups` names.
+    comdat_groups: Vec<String>,
 }
 
 fn decode_bitcode_char6(v: u64) -> Option<u8> {
@@ -1626,12 +1648,22 @@ fn build_role_split_universe(
     })
 }
 
+#[cfg(test)]
 fn compute_interface_digest(
     undef_syms: &[(String, u8, u8)],
     def_syms: &[(String, u8, u8, bool, u64)],
     comdat_groups: &[String],
     universe: &RoleSplitUniverse,
 ) -> String {
+    compute_interface_digest_and_snapshot(undef_syms, def_syms, comdat_groups, universe).0
+}
+
+fn compute_interface_digest_and_snapshot(
+    undef_syms: &[(String, u8, u8)],
+    def_syms: &[(String, u8, u8, bool, u64)],
+    comdat_groups: &[String],
+    universe: &RoleSplitUniverse,
+) -> (String, PrelinkInterfaceSnapshot, usize, usize) {
     let mut local_def_vec = Vec::with_capacity(def_syms.len() * 2);
     for (name, _, _, _, _) in def_syms {
         push_sym_and_base_hash(&mut local_def_vec, name);
@@ -1649,6 +1681,8 @@ fn compute_interface_digest(
             .any(|w| !local_def_hashes.contains(w));
         proven_extracted.push(parent_ok && witness_ok);
     }
+    let proven_guarded_count = proven_extracted.iter().filter(|&&ok| ok).count();
+    let total_guarded_count = universe.guarded_members.len();
     let fallback_guarded: Vec<&[[u8; 16]]> = universe
         .guarded_members
         .iter()
@@ -1659,17 +1693,25 @@ fn compute_interface_digest(
         })
         .collect();
 
+    let mut snapshot = PrelinkInterfaceSnapshot::default();
     let mut h = blake3::Hasher::new();
     feed_str(&mut h, "iface_schema", PRELINK_CACHE_SCHEMA_VERSION);
     for (name, binding, vis) in undef_syms {
-        if name.starts_with("__start_")
-            || name.starts_with("__stop_")
-            || (*vis != 0 && sym_in_universe(name, &universe.u_def))
-            || sym_in_universe(name, &universe.u_undef_always)
-            || fallback_guarded.iter().any(|s| sym_in_universe(name, s))
-        {
+        let tag = if name.starts_with("__start_") || name.starts_with("__stop_") {
+            Some('s')
+        } else if *vis != 0 && sym_in_universe(name, &universe.u_def) {
+            Some('v')
+        } else if sym_in_universe(name, &universe.u_undef_always) {
+            Some('a')
+        } else if fallback_guarded.iter().any(|s| sym_in_universe(name, s)) {
+            Some('f')
+        } else {
+            None
+        };
+        if let Some(tag) = tag {
             feed_str(&mut h, "iface_undef", name);
             h.update(&[*binding, *vis]);
+            snapshot.undef_syms.push((name.clone(), tag));
         }
     }
     for (name, binding, vis, is_common, common_size) in def_syms {
@@ -1680,15 +1722,192 @@ fn compute_interface_digest(
             feed_str(&mut h, "iface_def", name);
             h.update(&[*binding, *vis, u8::from(*is_common)]);
             h.update(&common_size.to_le_bytes());
+            snapshot.def_syms.push(name.clone());
         }
     }
     for name in comdat_groups {
         if sym_in_universe(name, &universe.u_comdat) {
             feed_str(&mut h, "iface_comdat", name);
+            snapshot.comdat_groups.push(name.clone());
         }
     }
+    snapshot.undef_syms.sort_unstable();
+    snapshot.undef_syms.dedup();
+    snapshot.def_syms.sort_unstable();
+    snapshot.def_syms.dedup();
+    snapshot.comdat_groups.sort_unstable();
+    snapshot.comdat_groups.dedup();
     feed_str(&mut h, "iface_end", "1");
-    h.finalize().to_hex().to_string()
+    (
+        h.finalize().to_hex().to_string(),
+        snapshot,
+        proven_guarded_count,
+        total_guarded_count,
+    )
+}
+
+fn sanitize_diag_sym(sym: &str, max_len: usize) -> String {
+    sym.chars()
+        .take(max_len)
+        .map(|c| {
+            if !c.is_ascii_graphic() || matches!(c, '|' | '(' | ')' | ',' | ':') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn format_interface_miss_diag(
+    proven: usize,
+    total: usize,
+    current: &PrelinkInterfaceSnapshot,
+    cached: Option<&PrelinkInterfaceSnapshot>,
+) -> PrelinkMissDiag {
+    let Some(prev) = cached else {
+        let mut s = format!(
+            "g{proven}/{total},u{},d{},c{}",
+            current.undef_syms.len(),
+            current.def_syms.len(),
+            current.comdat_groups.len(),
+        );
+        let mut wire_summary = s.clone();
+        wire_summary.truncate(MAX_PRELINK_MISS_WIRE_DIAG_BYTES);
+        s.truncate(MAX_PRELINK_MISS_DETAIL_DIAG_BYTES);
+        return PrelinkMissDiag {
+            wire_summary,
+            detail: s,
+        };
+    };
+
+    let added_undefs: Vec<(&str, char)> = current
+        .undef_syms
+        .iter()
+        .filter(|item| prev.undef_syms.binary_search(item).is_err())
+        .map(|(name, tag)| (name.as_str(), *tag))
+        .collect();
+    let ru = prev
+        .undef_syms
+        .iter()
+        .filter(|item| current.undef_syms.binary_search(item).is_err())
+        .count();
+
+    let added_defs: Vec<&str> = current
+        .def_syms
+        .iter()
+        .filter(|name| prev.def_syms.binary_search(name).is_err())
+        .map(String::as_str)
+        .collect();
+    let rd = prev
+        .def_syms
+        .iter()
+        .filter(|name| current.def_syms.binary_search(name).is_err())
+        .count();
+
+    let added_comdats: Vec<&str> = current
+        .comdat_groups
+        .iter()
+        .filter(|name| prev.comdat_groups.binary_search(name).is_err())
+        .map(String::as_str)
+        .collect();
+    let rc = prev
+        .comdat_groups
+        .iter()
+        .filter(|name| current.comdat_groups.binary_search(name).is_err())
+        .count();
+
+    let all_zero = added_undefs.is_empty()
+        && ru == 0
+        && added_defs.is_empty()
+        && rd == 0
+        && added_comdats.is_empty()
+        && rc == 0;
+
+    let mut wire_summary = format!("g{proven}/{total}");
+    if !added_undefs.is_empty() {
+        wire_summary.push_str(&format!(
+            ",+u{}{}:{}",
+            added_undefs.len(),
+            added_undefs[0].1,
+            sanitize_diag_sym(added_undefs[0].0, 14)
+        ));
+    }
+    if ru > 0 {
+        wire_summary.push_str(&format!(",-u{ru}"));
+    }
+    if !added_defs.is_empty() {
+        wire_summary.push_str(&format!(
+            ",+d{}:{}",
+            added_defs.len(),
+            sanitize_diag_sym(added_defs[0], 14)
+        ));
+    }
+    if rd > 0 {
+        wire_summary.push_str(&format!(",-d{rd}"));
+    }
+    if !added_comdats.is_empty() {
+        wire_summary.push_str(&format!(
+            ",+c{}:{}",
+            added_comdats.len(),
+            sanitize_diag_sym(added_comdats[0], 14)
+        ));
+    }
+    if rc > 0 {
+        wire_summary.push_str(&format!(",-c{rc}"));
+    }
+    if all_zero {
+        wire_summary.push_str(",meta");
+    }
+    wire_summary.truncate(MAX_PRELINK_MISS_WIRE_DIAG_BYTES);
+
+    let mut detail = format!("g{proven}/{total}");
+    if !added_undefs.is_empty() {
+        let samples: Vec<String> = added_undefs
+            .iter()
+            .take(2)
+            .map(|(s, _)| sanitize_diag_sym(s, 64))
+            .collect();
+        detail.push_str(&format!(
+            ",+u{}{}:{}",
+            added_undefs.len(),
+            added_undefs[0].1,
+            samples.join(";")
+        ));
+    }
+    if ru > 0 {
+        detail.push_str(&format!(",-u{ru}"));
+    }
+    if !added_defs.is_empty() {
+        let samples: Vec<String> = added_defs
+            .iter()
+            .take(2)
+            .map(|s| sanitize_diag_sym(s, 64))
+            .collect();
+        detail.push_str(&format!(",+d{}:{}", added_defs.len(), samples.join(";")));
+    }
+    if rd > 0 {
+        detail.push_str(&format!(",-d{rd}"));
+    }
+    if !added_comdats.is_empty() {
+        detail.push_str(&format!(
+            ",+c{}:{}",
+            added_comdats.len(),
+            sanitize_diag_sym(added_comdats[0], 64)
+        ));
+    }
+    if rc > 0 {
+        detail.push_str(&format!(",-c{rc}"));
+    }
+    if all_zero {
+        detail.push_str(",meta");
+    }
+    detail.truncate(MAX_PRELINK_MISS_DETAIL_DIAG_BYTES);
+
+    PrelinkMissDiag {
+        wire_summary,
+        detail,
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1697,6 +1916,9 @@ struct PrelinkCacheInner {
     lru: VecDeque<(String, String)>,
     universes: HashMap<String, Arc<RoleSplitUniverse>>,
     universe_lru: VecDeque<String>,
+    /// In-memory-only matched interface snapshots keyed by `upstream_key`, bounded alongside
+    /// `universes` (`MAX_CACHED_UPSTREAM_UNIVERSES`).
+    interface_snapshots: HashMap<String, PrelinkInterfaceSnapshot>,
     /// Stat-keyed digest cache for persistent immutable read-only files not in `input_rlib_digests`
     /// (e.g., rustc sysroot `.rlib`s, host system libs). Keyed by `(path, dev, ino, ctime, ctime_nsec, mtime, mtime_nsec, len)`.
     immutable_file_digests: HashMap<(PathBuf, u64, u64, i64, i64, i64, i64, u64), String>,
@@ -1894,6 +2116,7 @@ impl ThinLtoPrelinkCache {
         while guard.universe_lru.len() > MAX_CACHED_UPSTREAM_UNIVERSES {
             if let Some(evicted) = guard.universe_lru.pop_front() {
                 guard.universes.remove(&evicted);
+                guard.interface_snapshots.remove(&evicted);
                 let _ = fs::remove_file(self.universe_disk_path(&evicted));
             }
         }
@@ -1969,14 +2192,47 @@ impl ThinLtoPrelinkCache {
         candidate: &PrelinkCandidate,
         cas: &Arc<CasStore>,
     ) -> Result<PrelinkHit, PrelinkLookupMissReason> {
-        let universe = self.load_universe(&candidate.upstream_key)?;
-        let interface_digest = compute_interface_digest(
-            &candidate.local_undef_syms,
-            &candidate.local_defined_syms,
-            &candidate.local_comdat_groups,
-            &universe,
-        );
-        let entry = self.load_entry(&candidate.upstream_key, &interface_digest)?;
+        self.lookup_and_pin_with_diag(candidate, cas)
+            .map_err(|(r, _)| r)
+    }
+
+    /// Same as [`Self::lookup_and_pin`], returning compact interface-diff diagnostics on
+    /// [`PrelinkLookupMissReason::InterfaceChanged`].
+    pub fn lookup_and_pin_with_diag(
+        &self,
+        candidate: &PrelinkCandidate,
+        cas: &Arc<CasStore>,
+    ) -> Result<PrelinkHit, (PrelinkLookupMissReason, Option<PrelinkMissDiag>)> {
+        let universe = self
+            .load_universe(&candidate.upstream_key)
+            .map_err(|r| (r, None))?;
+        let (interface_digest, current_snapshot, proven, total) =
+            compute_interface_digest_and_snapshot(
+                &candidate.local_undef_syms,
+                &candidate.local_defined_syms,
+                &candidate.local_comdat_groups,
+                &universe,
+            );
+        let entry = match self.load_entry(&candidate.upstream_key, &interface_digest) {
+            Ok(entry) => entry,
+            Err(PrelinkLookupMissReason::InterfaceChanged) => {
+                let cached_snapshot = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .interface_snapshots
+                    .get(&candidate.upstream_key)
+                    .cloned();
+                let diag = format_interface_miss_diag(
+                    proven,
+                    total,
+                    &current_snapshot,
+                    cached_snapshot.as_ref(),
+                );
+                return Err((PrelinkLookupMissReason::InterfaceChanged, Some(diag)));
+            }
+            Err(reason) => return Err((reason, None)),
+        };
         if entry.schema != PRELINK_CACHE_SCHEMA_VERSION
             || entry.upstream_key != candidate.upstream_key
             || entry.interface_digest != interface_digest
@@ -1989,7 +2245,7 @@ impl ThinLtoPrelinkCache {
                 guard.lru.retain(|k| k != &cache_key);
             }
             let _ = fs::remove_file(self.entry_disk_path(&candidate.upstream_key, &interface_digest));
-            return Err(PrelinkLookupMissReason::ValidationFailed);
+            return Err((PrelinkLookupMissReason::ValidationFailed, None));
         }
 
         let mut cas_pins = Vec::with_capacity(entry.entries.len());
@@ -2001,7 +2257,7 @@ impl ThinLtoPrelinkCache {
             let key = CasBlobKey::new(&obj.obj_digest, false);
             match cas.pin(&key, PRELINK_CAS_PIN_GRACE) {
                 Ok(pin) => cas_pins.push(pin),
-                Err(_) => return Err(PrelinkLookupMissReason::CasObjectEvicted),
+                Err(_) => return Err((PrelinkLookupMissReason::CasObjectEvicted, None)),
             }
         }
 
@@ -2185,7 +2441,7 @@ impl ThinLtoPrelinkCache {
             return Ok(false);
         };
 
-        let interface_digest = compute_interface_digest(
+        let (interface_digest, snapshot, _, _) = compute_interface_digest_and_snapshot(
             &candidate.local_undef_syms,
             &candidate.local_defined_syms,
             &candidate.local_comdat_groups,
@@ -2220,6 +2476,9 @@ impl ThinLtoPrelinkCache {
         guard
             .universes
             .insert(candidate.upstream_key.clone(), universe_arc);
+        guard
+            .interface_snapshots
+            .insert(candidate.upstream_key.clone(), snapshot);
         if let Some(pos) = guard
             .universe_lru
             .iter()
@@ -2231,6 +2490,7 @@ impl ThinLtoPrelinkCache {
         while guard.universe_lru.len() > MAX_CACHED_UPSTREAM_UNIVERSES {
             if let Some(evicted) = guard.universe_lru.pop_front() {
                 guard.universes.remove(&evicted);
+                guard.interface_snapshots.remove(&evicted);
                 let _ = fs::remove_file(self.universe_disk_path(&evicted));
             }
         }
@@ -9749,5 +10009,137 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
         oom_members.extend_from_slice(&100_000u32.to_le_bytes());
         oom_members.extend_from_slice(&[0u8; 28]);
         assert!(RoleSplitUniverse::decode_v2(&oom_members).is_none());
+    }
+
+    #[test]
+    fn prelink_lookup_with_diag_reports_added_undef_def_comdat_and_respects_wire_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(
+            tmp.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let cache = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
+        let dtlto_dir = tmp.path().join("dtlto");
+        fs::create_dir_all(&dtlto_dir).unwrap();
+
+        let long_undef = "very_long_added_upstream_undef_symbol_name_45";
+        assert!(long_undef.len() > MAX_PRELINK_MISS_WIRE_DIAG_BYTES);
+        let bc_bytes = make_synthetic_bc_with_irsymtab(
+            true,
+            &["up_fn", long_undef, "up_def_sym"],
+            &["up_comdat"],
+        );
+        fs::write(dtlto_dir.join("up0.bc"), &bc_bytes).unwrap();
+
+        let obj_bytes = make_elf64_rel(&[(".text", 1, &[0xc3], 0, 0)], &[]);
+        let obj_path = tmp.path().join("up0.o");
+        fs::write(&obj_path, &obj_bytes).unwrap();
+        let obj_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+        cas.put_verified_file(&obj_digest, false, &obj_path, Duration::from_secs(3600))
+            .unwrap();
+
+        let base_cand = PrelinkCandidate {
+            upstream_key: "c".repeat(64),
+            local_undef_syms: vec![("up_fn".to_string(), STB_GLOBAL, 0)],
+            local_defined_syms: vec![("main".to_string(), STB_GLOBAL, 0, false, 0)],
+            local_comdat_groups: vec!["up_comdat".to_string()],
+            upstream_files: Vec::new(),
+            flag_sym_hashes: Vec::new(),
+            unconditional_bc_names: vec!["up0.bc".to_string()],
+            all_bc_names: vec!["up0.bc".to_string()],
+            local_obj_digests: Vec::new(),
+            ephemeral_empty_dirs: Vec::new(),
+            split_dwarf_scope_dir: None,
+            upstream_items: vec![PrelinkUpstreamItem {
+                kind: PrelinkUpstreamItemKind::Bc("up0.bc".to_string()),
+                in_start_lib: false,
+                whole_archive: false,
+                as_needed: false,
+            }],
+            strong_undef_root_hashes: Vec::new(),
+            is_shared: false,
+            export_dynamic: false,
+            has_symbol_rewriting_flags: false,
+        };
+        assert!(
+            cache
+                .insert_from_completed_in_cas(
+                    &base_cand,
+                    vec![PrelinkCachedObject {
+                        bc_name: "up0.bc".to_string(),
+                        obj_digest,
+                        obj_raw_size: obj_bytes.len() as u64,
+                        dwo: None,
+                    }],
+                    &dtlto_dir,
+                    &cas,
+                )
+                .unwrap()
+        );
+
+        // 1. Added `u_undef_always` undef reports `+u1a:` with full sample in `detail` and respects caps.
+        let mut cand_add_undef = base_cand.clone();
+        cand_add_undef
+            .local_undef_syms
+            .push((long_undef.to_string(), STB_GLOBAL, 0));
+        let (reason, diag) = cache
+            .lookup_and_pin_with_diag(&cand_add_undef, &cas)
+            .err()
+            .expect("added undef must miss");
+        assert_eq!(reason, PrelinkLookupMissReason::InterfaceChanged);
+        let diag = diag.expect("InterfaceChanged must produce diagnostics");
+        assert!(diag.wire_summary.len() <= MAX_PRELINK_MISS_WIRE_DIAG_BYTES);
+        assert!(diag.detail.len() <= MAX_PRELINK_MISS_DETAIL_DIAG_BYTES);
+        assert!(diag.wire_summary.is_ascii());
+        assert!(diag.detail.is_ascii());
+        assert!(diag.wire_summary.contains("+u1a:"), "{}", diag.wire_summary);
+        assert!(diag.detail.contains("+u1a:"), "{}", diag.detail);
+        assert!(diag.detail.contains(long_undef), "{}", diag.detail);
+
+        // 2. Added `u_def` local def reports `+d` in both `wire_summary` and `detail`.
+        let mut cand_add_def = base_cand.clone();
+        cand_add_def
+            .local_defined_syms
+            .push(("up_def_sym".to_string(), STB_GLOBAL, 0, false, 0));
+        let (reason, diag) = cache
+            .lookup_and_pin_with_diag(&cand_add_def, &cas)
+            .err()
+            .expect("added def must miss");
+        assert_eq!(reason, PrelinkLookupMissReason::InterfaceChanged);
+        let diag = diag.expect("InterfaceChanged must produce diagnostics");
+        assert!(diag.wire_summary.len() <= MAX_PRELINK_MISS_WIRE_DIAG_BYTES);
+        assert!(diag.detail.len() <= MAX_PRELINK_MISS_DETAIL_DIAG_BYTES);
+        assert!(diag.wire_summary.contains("+d1:"), "{}", diag.wire_summary);
+        assert!(diag.detail.contains("+d1:up_def_sym"), "{}", diag.detail);
+
+        // 3. Removed COMDAT group reports `-c` (non-zero).
+        let mut cand_rem_comdat = base_cand.clone();
+        cand_rem_comdat.local_comdat_groups.clear();
+        let (reason, diag) = cache
+            .lookup_and_pin_with_diag(&cand_rem_comdat, &cas)
+            .err()
+            .expect("removed comdat must miss");
+        assert_eq!(reason, PrelinkLookupMissReason::InterfaceChanged);
+        let diag = diag.expect("InterfaceChanged must produce diagnostics");
+        assert!(diag.wire_summary.len() <= MAX_PRELINK_MISS_WIRE_DIAG_BYTES);
+        assert!(diag.wire_summary.contains("-c1"), "{}", diag.wire_summary);
+        assert!(diag.detail.contains("-c1"), "{}", diag.detail);
+
+        // 4. Freshly opened cache (empty RAM `interface_snapshots`) still reports `g...` + counts.
+        let reopened = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
+        let (reason, diag) = reopened
+            .lookup_and_pin_with_diag(&cand_add_undef, &cas)
+            .err()
+            .expect("reopened cache must miss");
+        assert_eq!(reason, PrelinkLookupMissReason::InterfaceChanged);
+        let diag = diag.expect("freshly opened cache must still produce diagnostics");
+        assert!(diag.wire_summary.len() <= MAX_PRELINK_MISS_WIRE_DIAG_BYTES);
+        assert!(diag.wire_summary.starts_with('g'), "{}", diag.wire_summary);
+        assert!(diag.wire_summary.contains(",u"), "{}", diag.wire_summary);
+        assert!(diag.wire_summary.contains(",d"), "{}", diag.wire_summary);
+        assert!(diag.wire_summary.contains(",c"), "{}", diag.wire_summary);
+        assert!(diag.detail.starts_with('g'), "{}", diag.detail);
     }
 }
