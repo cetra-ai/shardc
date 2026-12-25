@@ -12,9 +12,12 @@ use crate::worker::rlib_unpack::{
 };
 use crate::worker::safe_fs;
 
-pub const PRELINK_CACHE_SCHEMA_VERSION: &str = "thinlto_prelink_v7";
+pub const PRELINK_CACHE_SCHEMA_VERSION: &str = "thinlto_prelink_v8";
 const PRELINK_CACHE_DIR_NAME: &str = "thinlto_prelink";
-const PRELINK_UNIVERSE_MAGIC: &[u8; 20] = b"SHARDC_PRELINK_U_V1\0";
+const PRELINK_UNIVERSE_MAGIC: &[u8; 20] = b"SHARDC_PRELINK_U_V2\0";
+const MAX_GUARD_WITNESSES: usize = 8;
+const MAX_GUARDED_MEMBERS: usize = 65_536;
+const MAX_UNIVERSE_HASH_COUNT: usize = 16_777_216;
 const MAX_PRELINK_CACHE_ENTRIES: usize = 32;
 const MAX_CACHED_UPSTREAM_UNIVERSES: usize = 64;
 const MAX_CACHED_DIGEST_SYM_HASHES: usize = 4_096;
@@ -1019,7 +1022,7 @@ pub struct PrelinkUpstreamItem {
 
 #[derive(Debug, Clone)]
 pub struct PrelinkCandidate {
-    /// Sound upstream key hashing schema v7, tenant_id, llvm_major, target, lld_id, split_dwarf,
+    /// Sound upstream key hashing schema v8, tenant_id, llvm_major, target, lld_id, split_dwarf,
     /// linker flags, all upstream `.bc`/`.rlib`/`.a`/`.so`/resolved `-l` digests, and the
     /// `"local_run_slot"` positional marker (without raw `local_undef`/`local_def` symbols).
     pub upstream_key: String,
@@ -1216,25 +1219,461 @@ fn sym_in_universe(name: &str, universe: &[[u8; 16]]) -> bool {
             .is_some_and(|(b, _)| universe.binary_search(&sym_name_hash128(b)).is_ok())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GuardedExtractedMember {
+    /// Topological parent index (`Some(p)` with `p < own_idx`) if extraction depends on another
+    /// guarded member, or `None` if directly triggered by unconditional upstream strong undefs.
+    pub parent_idx: Option<u32>,
+    /// 1..=`MAX_GUARD_WITNESSES` sorted, deduplicated unique-provider upstream witness hashes.
+    pub trigger_witnesses: Vec<[u8; 16]>,
+    /// Sorted, deduplicated defined symbol hashes of this native member (minus `u_undef_always`),
+    /// checked against `local_undef_syms` ONLY if this member's witness proof fails at lookup time.
+    pub guarded_undef_hashes: Vec<[u8; 16]>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RoleSplitUniverse {
+    /// Sorted, deduplicated hashes that always sensitize `STV_DEFAULT` `local_undef_syms`
+    /// (`.bc` defs, unextracted lazy native defs, `--as-needed` DSO defs, `flag_sym_hashes`).
+    pub u_undef_always: Vec<[u8; 16]>,
+    /// Proven upstream-extracted lazy native members in topological order (`parent_idx < idx`).
+    pub guarded_members: Vec<GuardedExtractedMember>,
+    /// Sorted, deduplicated full upstream symbol universe (checked for `local_defined_syms` and
+    /// any `local_undef_syms` with `vis != 0`).
+    pub u_def: Vec<[u8; 16]>,
+    /// Sorted, deduplicated upstream COMDAT signatures (`IRSymtab::Comdats` + `SHT_GROUP`).
+    pub u_comdat: Vec<[u8; 16]>,
+}
+
+impl RoleSplitUniverse {
+    pub(crate) fn encode_v2(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(PRELINK_UNIVERSE_MAGIC);
+        let write_hashes = |buf: &mut Vec<u8>, hashes: &[[u8; 16]]| {
+            let len = u32::try_from(hashes.len()).expect("hash count fits u32");
+            buf.extend_from_slice(&len.to_le_bytes());
+            for h in hashes {
+                buf.extend_from_slice(h);
+            }
+        };
+        write_hashes(&mut out, &self.u_undef_always);
+        write_hashes(&mut out, &self.u_def);
+        write_hashes(&mut out, &self.u_comdat);
+        let m = u32::try_from(self.guarded_members.len()).expect("guarded_members len fits u32");
+        out.extend_from_slice(&m.to_le_bytes());
+        for g in &self.guarded_members {
+            let parent_raw = g.parent_idx.unwrap_or(u32::MAX);
+            out.extend_from_slice(&parent_raw.to_le_bytes());
+            write_hashes(&mut out, &g.trigger_witnesses);
+            write_hashes(&mut out, &g.guarded_undef_hashes);
+        }
+        out
+    }
+
+    pub(crate) fn decode_v2(raw: &[u8]) -> Option<Self> {
+        if raw.len() < PRELINK_UNIVERSE_MAGIC.len()
+            || &raw[..PRELINK_UNIVERSE_MAGIC.len()] != PRELINK_UNIVERSE_MAGIC
+        {
+            return None;
+        }
+        let mut cursor = PRELINK_UNIVERSE_MAGIC.len();
+        let read_u32 = |cursor: &mut usize| -> Option<u32> {
+            let end = cursor.checked_add(4)?;
+            let slice = raw.get(*cursor..end)?;
+            *cursor = end;
+            Some(u32::from_le_bytes(slice.try_into().expect("4 bytes")))
+        };
+        let read_hashes =
+            |cursor: &mut usize, min_len: usize, max_len: usize| -> Option<Vec<[u8; 16]>> {
+                let len = usize::try_from(read_u32(cursor)?).ok()?;
+                if len < min_len || len > max_len {
+                    return None;
+                }
+                let bytes = len.checked_mul(16)?;
+                if bytes > raw.len().saturating_sub(*cursor) {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(len);
+                for _ in 0..len {
+                    let end = *cursor + 16;
+                    let arr: [u8; 16] = raw[*cursor..end].try_into().expect("16 bytes");
+                    *cursor = end;
+                    if let Some(prev) = out.last()
+                        && *prev >= arr
+                    {
+                        return None;
+                    }
+                    out.push(arr);
+                }
+                Some(out)
+            };
+
+        let u_undef_always = read_hashes(&mut cursor, 0, MAX_UNIVERSE_HASH_COUNT)?;
+        let u_def = read_hashes(&mut cursor, 0, MAX_UNIVERSE_HASH_COUNT)?;
+        let u_comdat = read_hashes(&mut cursor, 0, MAX_UNIVERSE_HASH_COUNT)?;
+        let m = usize::try_from(read_u32(&mut cursor)?).ok()?;
+        if m > MAX_GUARDED_MEMBERS {
+            return None;
+        }
+        if m.checked_mul(28)? > raw.len().saturating_sub(cursor) {
+            return None;
+        }
+        let mut guarded_members = Vec::with_capacity(m);
+        for idx in 0..m {
+            let parent_raw = read_u32(&mut cursor)?;
+            let parent_idx = if parent_raw == u32::MAX {
+                None
+            } else {
+                let idx_u32 = u32::try_from(idx).ok()?;
+                if parent_raw >= idx_u32 {
+                    return None;
+                }
+                Some(parent_raw)
+            };
+            let trigger_witnesses = read_hashes(&mut cursor, 1, MAX_GUARD_WITNESSES)?;
+            let guarded_undef_hashes = read_hashes(&mut cursor, 0, MAX_UNIVERSE_HASH_COUNT)?;
+            guarded_members.push(GuardedExtractedMember {
+                parent_idx,
+                trigger_witnesses,
+                guarded_undef_hashes,
+            });
+        }
+        if cursor != raw.len() {
+            return None;
+        }
+        Some(Self {
+            u_undef_always,
+            guarded_members,
+            u_def,
+            u_comdat,
+        })
+    }
+}
+
+fn build_role_split_universe(
+    candidate: &PrelinkCandidate,
+    bc_roles_by_name: &HashMap<String, BcSymRoles>,
+    file_syms_by_digest: &HashMap<String, Arc<UpstreamFileSyms>>,
+) -> Option<RoleSplitUniverse> {
+    let mut item_bc_names: HashSet<&str> = HashSet::new();
+    let mut item_file_digests: HashSet<&str> = HashSet::new();
+    for item in &candidate.upstream_items {
+        match &item.kind {
+            PrelinkUpstreamItemKind::Bc(name) => {
+                item_bc_names.insert(name.as_str());
+            }
+            PrelinkUpstreamItemKind::File { digest, .. } => {
+                item_file_digests.insert(digest.as_str());
+            }
+        }
+    }
+    for bc_name in &candidate.all_bc_names {
+        if !bc_roles_by_name.contains_key(bc_name) || !item_bc_names.contains(bc_name.as_str()) {
+            return None;
+        }
+    }
+    for (_, digest) in &candidate.upstream_files {
+        if !file_syms_by_digest.contains_key(digest)
+            || !item_file_digests.contains(digest.as_str())
+        {
+            return None;
+        }
+    }
+
+    struct LazyNativeCandidate<'a> {
+        trigger_syms: &'a [[u8; 16]],
+        def_hashes: &'a [[u8; 16]],
+        extra_symtab_hashes: &'a [[u8; 16]],
+        strong_undef_hashes: &'a [[u8; 16]],
+    }
+
+    let mut u_def = candidate.flag_sym_hashes.clone();
+    let mut u_undef_always = candidate.flag_sym_hashes.clone();
+    let mut u_comdat: Vec<[u8; 16]> = Vec::new();
+    let mut def_provider_count: HashMap<[u8; 16], u32> = HashMap::new();
+    let strong_root_set: HashSet<[u8; 16]> =
+        candidate.strong_undef_root_hashes.iter().copied().collect();
+    let non_root_flag_syms: HashSet<[u8; 16]> = candidate
+        .flag_sym_hashes
+        .iter()
+        .copied()
+        .filter(|h| !strong_root_set.contains(h))
+        .collect();
+    let mut active_strong_undefs: HashMap<[u8; 16], Option<u32>> = candidate
+        .strong_undef_root_hashes
+        .iter()
+        .map(|&h| (h, None))
+        .collect();
+    let mut lazy_candidates: Vec<LazyNativeCandidate<'_>> = Vec::new();
+
+    let mut count_provider = |defs: &[[u8; 16]], extra: &[[u8; 16]]| {
+        for &h in defs {
+            let c = def_provider_count.entry(h).or_insert(0);
+            *c = c.saturating_add(1);
+        }
+        for &h in extra {
+            if defs.binary_search(&h).is_err() {
+                let c = def_provider_count.entry(h).or_insert(0);
+                *c = c.saturating_add(1);
+            }
+        }
+    };
+
+    for item in &candidate.upstream_items {
+        match &item.kind {
+            PrelinkUpstreamItemKind::Bc(name) => {
+                let roles = bc_roles_by_name.get(name)?;
+                u_def.extend(roles.all_sym_hashes());
+                u_comdat.extend_from_slice(&roles.comdat_hashes);
+                u_undef_always.extend_from_slice(&roles.def_hashes);
+                count_provider(&roles.def_hashes, &[]);
+                if !item.in_start_lib {
+                    for &u in &roles.strong_undef_hashes {
+                        active_strong_undefs.insert(u, None);
+                    }
+                }
+            }
+            PrelinkUpstreamItemKind::File { digest, .. } => {
+                let file_syms = file_syms_by_digest.get(digest)?;
+                match file_syms.as_ref() {
+                    UpstreamFileSyms::NativeObj(obj) => {
+                        u_def.extend_from_slice(&obj.all_sym_hashes);
+                        u_comdat.extend_from_slice(&obj.comdat_hashes);
+                        count_provider(&obj.def_hashes, &[]);
+                        if !item.in_start_lib {
+                            for &u in &obj.strong_undef_hashes {
+                                active_strong_undefs.insert(u, None);
+                            }
+                        } else {
+                            lazy_candidates.push(LazyNativeCandidate {
+                                trigger_syms: &obj.exact_def_hashes,
+                                def_hashes: &obj.def_hashes,
+                                extra_symtab_hashes: &[],
+                                strong_undef_hashes: &obj.strong_undef_hashes,
+                            });
+                        }
+                    }
+                    UpstreamFileSyms::SharedObj {
+                        def_hashes,
+                        all_sym_hashes,
+                    } => {
+                        u_def.extend_from_slice(all_sym_hashes);
+                        count_provider(def_hashes, &[]);
+                        if item.as_needed {
+                            u_undef_always.extend_from_slice(def_hashes);
+                        }
+                    }
+                    UpstreamFileSyms::Bitcode(roles) => {
+                        u_def.extend(roles.all_sym_hashes());
+                        u_comdat.extend_from_slice(&roles.comdat_hashes);
+                        u_undef_always.extend_from_slice(&roles.def_hashes);
+                        count_provider(&roles.def_hashes, &[]);
+                        if !item.in_start_lib {
+                            for &u in &roles.strong_undef_hashes {
+                                active_strong_undefs.insert(u, None);
+                            }
+                        }
+                    }
+                    UpstreamFileSyms::Archive { members } => {
+                        for member in members {
+                            u_def.extend_from_slice(&member.symtab_hashes);
+                            match &member.kind {
+                                ArchiveMemberKind::Bitcode(roles) => {
+                                    u_def.extend(roles.all_sym_hashes());
+                                    u_comdat.extend_from_slice(&roles.comdat_hashes);
+                                    u_undef_always.extend_from_slice(&roles.def_hashes);
+                                    u_undef_always.extend_from_slice(&member.symtab_hashes);
+                                    count_provider(&roles.def_hashes, &member.symtab_hashes);
+                                    if item.whole_archive {
+                                        for &u in &roles.strong_undef_hashes {
+                                            active_strong_undefs.insert(u, None);
+                                        }
+                                    }
+                                }
+                                ArchiveMemberKind::Native(obj) => {
+                                    u_def.extend_from_slice(&obj.all_sym_hashes);
+                                    u_comdat.extend_from_slice(&obj.comdat_hashes);
+                                    count_provider(&obj.def_hashes, &member.symtab_hashes);
+                                    if item.whole_archive {
+                                        for &u in &obj.strong_undef_hashes {
+                                            active_strong_undefs.insert(u, None);
+                                        }
+                                    } else {
+                                        lazy_candidates.push(LazyNativeCandidate {
+                                            trigger_syms: &member.symtab_hashes,
+                                            def_hashes: &obj.def_hashes,
+                                            extra_symtab_hashes: &member.symtab_hashes,
+                                            strong_undef_hashes: &obj.strong_undef_hashes,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut extracted = vec![false; lazy_candidates.len()];
+    let mut guarded_members: Vec<GuardedExtractedMember> = Vec::new();
+    if !candidate.has_symbol_rewriting_flags {
+        loop {
+            if guarded_members.len() >= MAX_GUARDED_MEMBERS {
+                break;
+            }
+            let mut progress = false;
+            for (idx, c) in lazy_candidates.iter().enumerate() {
+                if extracted[idx] {
+                    continue;
+                }
+                if guarded_members.len() >= MAX_GUARDED_MEMBERS {
+                    break;
+                }
+                if c.def_hashes.is_empty() && c.extra_symtab_hashes.is_empty() {
+                    continue;
+                }
+                let mut direct: Vec<[u8; 16]> = Vec::new();
+                let mut dep: Vec<(u32, [u8; 16])> = Vec::new();
+                for &w in c.trigger_syms {
+                    if def_provider_count.get(&w) == Some(&1)
+                        && !non_root_flag_syms.contains(&w)
+                        && let Some(&parent_opt) = active_strong_undefs.get(&w)
+                    {
+                        match parent_opt {
+                            None => direct.push(w),
+                            Some(p) => dep.push((p, w)),
+                        }
+                    }
+                }
+                let (parent_idx, trigger_witnesses) = if !direct.is_empty() {
+                    direct.sort_unstable();
+                    direct.dedup();
+                    direct.truncate(MAX_GUARD_WITNESSES);
+                    (None, direct)
+                } else if !dep.is_empty() {
+                    let min_p = dep.iter().map(|&(p, _)| p).min().expect("non-empty dep");
+                    let mut witnesses: Vec<[u8; 16]> = dep
+                        .into_iter()
+                        .filter_map(|(p, w)| (p == min_p).then_some(w))
+                        .collect();
+                    witnesses.sort_unstable();
+                    witnesses.dedup();
+                    witnesses.truncate(MAX_GUARD_WITNESSES);
+                    (Some(min_p), witnesses)
+                } else {
+                    continue;
+                };
+                let g_idx = u32::try_from(guarded_members.len()).ok()?;
+                let mut guarded_undef_hashes =
+                    Vec::with_capacity(c.def_hashes.len() + c.extra_symtab_hashes.len());
+                guarded_undef_hashes.extend_from_slice(c.def_hashes);
+                guarded_undef_hashes.extend_from_slice(c.extra_symtab_hashes);
+                guarded_undef_hashes.sort_unstable();
+                guarded_undef_hashes.dedup();
+                guarded_members.push(GuardedExtractedMember {
+                    parent_idx,
+                    trigger_witnesses,
+                    guarded_undef_hashes,
+                });
+                extracted[idx] = true;
+                progress = true;
+                for &u in c.strong_undef_hashes {
+                    active_strong_undefs.entry(u).or_insert(Some(g_idx));
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
+    for (idx, c) in lazy_candidates.iter().enumerate() {
+        if !extracted[idx] {
+            u_undef_always.extend_from_slice(c.def_hashes);
+            u_undef_always.extend_from_slice(c.extra_symtab_hashes);
+        }
+    }
+
+    u_undef_always.sort_unstable();
+    u_undef_always.dedup();
+    u_def.sort_unstable();
+    u_def.dedup();
+    u_comdat.sort_unstable();
+    u_comdat.dedup();
+
+    for g in &mut guarded_members {
+        g.guarded_undef_hashes
+            .retain(|h| u_undef_always.binary_search(h).is_err());
+    }
+
+    if u_undef_always.len() > MAX_UNIVERSE_HASH_COUNT
+        || u_def.len() > MAX_UNIVERSE_HASH_COUNT
+        || u_comdat.len() > MAX_UNIVERSE_HASH_COUNT
+        || guarded_members.len() > MAX_GUARDED_MEMBERS
+        || guarded_members
+            .iter()
+            .any(|g| g.guarded_undef_hashes.len() > MAX_UNIVERSE_HASH_COUNT)
+    {
+        return None;
+    }
+
+    Some(RoleSplitUniverse {
+        u_undef_always,
+        guarded_members,
+        u_def,
+        u_comdat,
+    })
+}
+
 fn compute_interface_digest(
     undef_syms: &[(String, u8, u8)],
     def_syms: &[(String, u8, u8, bool, u64)],
     comdat_groups: &[String],
-    universe: &[[u8; 16]],
+    universe: &RoleSplitUniverse,
 ) -> String {
+    let mut local_def_vec = Vec::with_capacity(def_syms.len() * 2);
+    for (name, _, _, _, _) in def_syms {
+        push_sym_and_base_hash(&mut local_def_vec, name);
+    }
+    let local_def_hashes: HashSet<[u8; 16]> = local_def_vec.into_iter().collect();
+
+    let mut proven_extracted = Vec::with_capacity(universe.guarded_members.len());
+    for g in &universe.guarded_members {
+        let parent_ok = g
+            .parent_idx
+            .is_none_or(|p| proven_extracted.get(p as usize).copied().unwrap_or(false));
+        let witness_ok = g
+            .trigger_witnesses
+            .iter()
+            .any(|w| !local_def_hashes.contains(w));
+        proven_extracted.push(parent_ok && witness_ok);
+    }
+    let fallback_guarded: Vec<&[[u8; 16]]> = universe
+        .guarded_members
+        .iter()
+        .enumerate()
+        .filter_map(|(i, g)| {
+            (!proven_extracted[i] && !g.guarded_undef_hashes.is_empty())
+                .then_some(g.guarded_undef_hashes.as_slice())
+        })
+        .collect();
+
     let mut h = blake3::Hasher::new();
     feed_str(&mut h, "iface_schema", PRELINK_CACHE_SCHEMA_VERSION);
     for (name, binding, vis) in undef_syms {
-        if sym_in_universe(name, universe)
-            || name.starts_with("__start_")
+        if name.starts_with("__start_")
             || name.starts_with("__stop_")
+            || (*vis != 0 && sym_in_universe(name, &universe.u_def))
+            || sym_in_universe(name, &universe.u_undef_always)
+            || fallback_guarded.iter().any(|s| sym_in_universe(name, s))
         {
             feed_str(&mut h, "iface_undef", name);
             h.update(&[*binding, *vis]);
         }
     }
     for (name, binding, vis, is_common, common_size) in def_syms {
-        if sym_in_universe(name, universe)
+        if sym_in_universe(name, &universe.u_def)
             || name.starts_with("__start_")
             || name.starts_with("__stop_")
         {
@@ -1244,7 +1683,7 @@ fn compute_interface_digest(
         }
     }
     for name in comdat_groups {
-        if sym_in_universe(name, universe) {
+        if sym_in_universe(name, &universe.u_comdat) {
             feed_str(&mut h, "iface_comdat", name);
         }
     }
@@ -1256,7 +1695,7 @@ fn compute_interface_digest(
 struct PrelinkCacheInner {
     entries: HashMap<(String, String), Arc<PersistedPrelinkEntry>>,
     lru: VecDeque<(String, String)>,
-    universes: HashMap<String, Arc<Vec<[u8; 16]>>>,
+    universes: HashMap<String, Arc<RoleSplitUniverse>>,
     universe_lru: VecDeque<String>,
     /// Stat-keyed digest cache for persistent immutable read-only files not in `input_rlib_digests`
     /// (e.g., rustc sysroot `.rlib`s, host system libs). Keyed by `(path, dev, ino, ctime, ctime_nsec, mtime, mtime_nsec, len)`.
@@ -1412,7 +1851,7 @@ impl ThinLtoPrelinkCache {
             .join(format!("{upstream_key}.{interface_digest}.json.zst"))
     }
 
-    fn load_universe(&self, upstream_key: &str) -> Result<Arc<Vec<[u8; 16]>>, PrelinkLookupMissReason> {
+    fn load_universe(&self, upstream_key: &str) -> Result<Arc<RoleSplitUniverse>, PrelinkLookupMissReason> {
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(u) = guard.universes.get(upstream_key).cloned() {
@@ -1438,30 +1877,12 @@ impl ThinLtoPrelinkCache {
             let _ = fs::remove_file(&path);
             return Err(PrelinkLookupMissReason::UniverseCorruptOrMissing);
         };
-        if raw.len() < PRELINK_UNIVERSE_MAGIC.len()
-            || &raw[..PRELINK_UNIVERSE_MAGIC.len()] != PRELINK_UNIVERSE_MAGIC
-        {
+        let Some(universe) = RoleSplitUniverse::decode_v2(&raw) else {
             let _ = fs::remove_file(&path);
             return Err(PrelinkLookupMissReason::UniverseCorruptOrMissing);
-        }
-        let payload = &raw[PRELINK_UNIVERSE_MAGIC.len()..];
-        if !payload.len().is_multiple_of(16) {
-            let _ = fs::remove_file(&path);
-            return Err(PrelinkLookupMissReason::UniverseCorruptOrMissing);
-        }
-        let mut hashes = Vec::with_capacity(payload.len() / 16);
-        for chunk in payload.chunks_exact(16) {
-            let arr: [u8; 16] = chunk.try_into().expect("16-byte chunk");
-            if let Some(prev) = hashes.last()
-                && *prev >= arr
-            {
-                let _ = fs::remove_file(&path);
-                return Err(PrelinkLookupMissReason::UniverseCorruptOrMissing);
-            }
-            hashes.push(arr);
-        }
+        };
 
-        let arc = Arc::new(hashes);
+        let arc = Arc::new(universe);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .universes
@@ -1632,37 +2053,34 @@ impl ThinLtoPrelinkCache {
             }
         }
 
-        let mut universe_hashes: Vec<[u8; 16]> = Vec::new();
+        let mut bc_roles_by_name: HashMap<String, BcSymRoles> =
+            HashMap::with_capacity(candidate.all_bc_names.len());
 
         // Parallel 8-thread pass over staged `.bc` files verifying ThinLTO summary presence
-        // (and NO FullLTO/RegularLTO) while extracting `SYMTAB_BLOCK` (25) symbol hashes.
-        let all_bc_paths: Vec<PathBuf> = candidate
-            .all_bc_names
-            .iter()
-            .map(|name| dtlto_host_dir.join(name))
-            .collect();
-        if !all_bc_paths.is_empty() {
+        // (and NO FullLTO/RegularLTO) while extracting role-typed `IRSymtab` symbols.
+        if !candidate.all_bc_names.is_empty() {
             let num_threads = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1)
                 .min(PRELINK_PARALLEL_THREADS)
-                .min(all_bc_paths.len())
+                .min(candidate.all_bc_names.len())
                 .max(1);
-            let chunk_size = all_bc_paths.len().div_ceil(num_threads);
-            let bc_results: Vec<Option<Vec<[u8; 16]>>> = std::thread::scope(|scope| {
+            let chunk_size = candidate.all_bc_names.len().div_ceil(num_threads);
+            let bc_results: Vec<Option<Vec<(String, BcSymRoles)>>> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(num_threads);
-                for chunk in all_bc_paths.chunks(chunk_size) {
-                    handles.push(scope.spawn(move || -> Option<Vec<[u8; 16]>> {
-                        let mut local_hashes = Vec::new();
-                        for p in chunk {
-                            let res = scan_bc_file_summary_and_irsymtab(p);
+                for chunk in candidate.all_bc_names.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || -> Option<Vec<(String, BcSymRoles)>> {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for name in chunk {
+                            let p = dtlto_host_dir.join(name);
+                            let res = scan_bc_file_summary_and_irsymtab(&p);
                             if !res.has_thinlto_summary {
                                 return None;
                             }
-                            let syms = res.sym_hashes()?;
-                            local_hashes.extend(syms);
+                            let roles = res.sym_roles?;
+                            out.push((name.clone(), roles));
                         }
-                        Some(local_hashes)
+                        Some(out)
                     }));
                 }
                 handles
@@ -1671,25 +2089,29 @@ impl ThinLtoPrelinkCache {
                     .collect()
             });
             for part in bc_results {
-                let Some(syms) = part else {
+                let Some(items) = part else {
                     tracing::debug!(
                         "skipping prelink cache insert: staged .bc lacks ThinLTO summary, contains RegularLTO module, or lacks valid SYMTAB_BLOCK"
                     );
                     return Ok(false);
                 };
-                universe_hashes.extend(syms);
+                for (name, roles) in items {
+                    bc_roles_by_name.insert(name, roles);
+                }
             }
         }
 
         // Parallel 8-thread pass over deduplicated `candidate.upstream_files` (hitting
         // `digest_file_syms` RAM cache first, failing closed on any unrecognized/malformed file).
+        let mut file_syms_by_digest: HashMap<String, Arc<UpstreamFileSyms>> =
+            HashMap::with_capacity(candidate.upstream_files.len());
         if !candidate.upstream_files.is_empty() {
             let mut misses: Vec<(PathBuf, String)> = Vec::new();
             {
                 let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 for (path, digest) in &candidate.upstream_files {
                     if let Some(cached) = guard.digest_file_syms.get(digest) {
-                        universe_hashes.extend(cached.all_sym_hashes());
+                        file_syms_by_digest.insert(digest.clone(), Arc::clone(cached));
                     } else {
                         misses.push((path.clone(), digest.clone()));
                     }
@@ -1733,8 +2155,9 @@ impl ThinLtoPrelinkCache {
                         return Ok(false);
                     };
                     for (digest, syms) in items {
-                        universe_hashes.extend(syms.all_sym_hashes());
-                        newly_extracted.push((digest, Arc::new(syms)));
+                        let arc = Arc::new(syms);
+                        file_syms_by_digest.insert(digest.clone(), Arc::clone(&arc));
+                        newly_extracted.push((digest, arc));
                     }
                 }
                 let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1756,23 +2179,20 @@ impl ThinLtoPrelinkCache {
             }
         }
 
-        universe_hashes.extend_from_slice(&candidate.flag_sym_hashes);
-        universe_hashes.sort_unstable();
-        universe_hashes.dedup();
+        let Some(universe) =
+            build_role_split_universe(candidate, &bc_roles_by_name, &file_syms_by_digest)
+        else {
+            return Ok(false);
+        };
 
         let interface_digest = compute_interface_digest(
             &candidate.local_undef_syms,
             &candidate.local_defined_syms,
             &candidate.local_comdat_groups,
-            &universe_hashes,
+            &universe,
         );
 
-        let mut universe_raw =
-            Vec::with_capacity(PRELINK_UNIVERSE_MAGIC.len() + universe_hashes.len() * 16);
-        universe_raw.extend_from_slice(PRELINK_UNIVERSE_MAGIC);
-        for h in &universe_hashes {
-            universe_raw.extend_from_slice(h);
-        }
+        let universe_raw = universe.encode_v2();
         let universe_compressed = zstd::bulk::compress(&universe_raw, 1)?;
         let universe_path = self.universe_disk_path(&candidate.upstream_key);
         let mut tmp_u = tempfile::NamedTempFile::new_in(&self.dir)?;
@@ -1794,7 +2214,7 @@ impl ThinLtoPrelinkCache {
         tmp.flush()?;
         tmp.persist(&final_path).map_err(|e| e.error)?;
 
-        let universe_arc = Arc::new(universe_hashes);
+        let universe_arc = Arc::new(universe);
         let cache_key = (candidate.upstream_key.clone(), interface_digest);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -5210,7 +5630,20 @@ mod tests {
             local_obj_digests: Vec::new(),
             ephemeral_empty_dirs: Vec::new(),
             split_dwarf_scope_dir: None,
-            upstream_items: Vec::new(),
+            upstream_items: vec![
+                PrelinkUpstreamItem {
+                    kind: PrelinkUpstreamItemKind::Bc("aaa.bc".to_string()),
+                    in_start_lib: false,
+                    whole_archive: false,
+                    as_needed: false,
+                },
+                PrelinkUpstreamItem {
+                    kind: PrelinkUpstreamItemKind::Bc("regular_lto.bc".to_string()),
+                    in_start_lib: false,
+                    whole_archive: false,
+                    as_needed: false,
+                },
+            ],
             strong_undef_root_hashes: Vec::new(),
             is_shared: false,
             export_dynamic: false,
@@ -5270,7 +5703,12 @@ mod tests {
             local_obj_digests: Vec::new(),
             ephemeral_empty_dirs: Vec::new(),
             split_dwarf_scope_dir: None,
-            upstream_items: Vec::new(),
+            upstream_items: vec![PrelinkUpstreamItem {
+                kind: PrelinkUpstreamItemKind::Bc("aaa.bc".to_string()),
+                in_start_lib: false,
+                whole_archive: false,
+                as_needed: false,
+            }],
             strong_undef_root_hashes: Vec::new(),
             is_shared: false,
             export_dynamic: false,
@@ -5334,7 +5772,12 @@ mod tests {
             local_obj_digests: Vec::new(),
             ephemeral_empty_dirs: Vec::new(),
             split_dwarf_scope_dir: None,
-            upstream_items: Vec::new(),
+            upstream_items: vec![PrelinkUpstreamItem {
+                kind: PrelinkUpstreamItemKind::Bc("aaa.bc".to_string()),
+                in_start_lib: false,
+                whole_archive: false,
+                as_needed: false,
+            }],
             strong_undef_root_hashes: Vec::new(),
             is_shared: false,
             export_dynamic: false,
@@ -6241,8 +6684,8 @@ mod tests {
         ];
 
         for (label, cand, bad_entries) in bad_disk_cases {
-            let universe: Vec<[u8; 16]> = Vec::new();
-            let u_compressed = zstd::bulk::compress(PRELINK_UNIVERSE_MAGIC, 1).unwrap();
+            let universe = RoleSplitUniverse::default();
+            let u_compressed = zstd::bulk::compress(&universe.encode_v2(), 1).unwrap();
             fs::write(cache.universe_disk_path(&cand.upstream_key), &u_compressed).unwrap();
             let iface_digest = compute_interface_digest(
                 &cand.local_undef_syms,
@@ -6290,13 +6733,14 @@ mod tests {
 
         // 5. Legacy `thinlto_prelink_v4` file on disk is cleanly rejected and removed without panic,
         //    and `open()` deletes legacy single-key `*.json.zst` files.
-        let u_compressed = zstd::bulk::compress(PRELINK_UNIVERSE_MAGIC, 1).unwrap();
+        let empty_universe = RoleSplitUniverse::default();
+        let u_compressed = zstd::bulk::compress(&empty_universe.encode_v2(), 1).unwrap();
         fs::write(cache.universe_disk_path(&cand_sd3.upstream_key), &u_compressed).unwrap();
         let iface_sd3 = compute_interface_digest(
             &cand_sd3.local_undef_syms,
             &cand_sd3.local_defined_syms,
             &cand_sd3.local_comdat_groups,
-            &[],
+            &empty_universe,
         );
         let v4_path = cache.entry_disk_path(&cand_sd3.upstream_key, &iface_sd3);
         let v4_json = serde_json::json!({
@@ -6872,7 +7316,12 @@ mod tests {
             local_obj_digests: Vec::new(),
             ephemeral_empty_dirs: Vec::new(),
             split_dwarf_scope_dir: None,
-            upstream_items: Vec::new(),
+            upstream_items: vec![PrelinkUpstreamItem {
+                kind: PrelinkUpstreamItemKind::Bc("aaa.bc".to_string()),
+                in_start_lib: false,
+                whole_archive: false,
+                as_needed: false,
+            }],
             strong_undef_root_hashes: Vec::new(),
             is_shared: false,
             export_dynamic: false,
@@ -6909,10 +7358,14 @@ mod tests {
             "corrupt .universe.zst must be deleted from disk"
         );
 
-        // 2. Valid zstd + magic, but unsorted [u8; 16] hashes -> deleted and returns UniverseCorruptOrMissing.
+        // 2. Valid zstd + magic, but unsorted [u8; 16] hashes in V2 -> deleted and returns UniverseCorruptOrMissing.
         let mut unsorted_raw = PRELINK_UNIVERSE_MAGIC.to_vec();
+        unsorted_raw.extend_from_slice(&2u32.to_le_bytes()); // u_undef_always len = 2
         unsorted_raw.extend_from_slice(&[2u8; 16]);
         unsorted_raw.extend_from_slice(&[1u8; 16]);
+        unsorted_raw.extend_from_slice(&0u32.to_le_bytes()); // u_def len = 0
+        unsorted_raw.extend_from_slice(&0u32.to_le_bytes()); // u_comdat len = 0
+        unsorted_raw.extend_from_slice(&0u32.to_le_bytes()); // guarded_members len = 0
         let unsorted_zst = zstd::bulk::compress(&unsorted_raw, 1).unwrap();
         fs::write(&universe_path, &unsorted_zst).unwrap();
         let cache_reloaded2 = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
@@ -6923,6 +7376,41 @@ mod tests {
         assert!(
             !universe_path.exists(),
             "unsorted .universe.zst must be deleted from disk"
+        );
+
+        // 3. Stale V1 universe magic -> deleted and returns UniverseCorruptOrMissing.
+        let stale_v1_zst = zstd::bulk::compress(b"SHARDC_PRELINK_U_V1\0", 1).unwrap();
+        fs::write(&universe_path, &stale_v1_zst).unwrap();
+        let cache_reloaded3 = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
+        assert_eq!(
+            cache_reloaded3.lookup_and_pin(&cand, &cas).err(),
+            Some(PrelinkLookupMissReason::UniverseCorruptOrMissing)
+        );
+        assert!(
+            !universe_path.exists(),
+            "stale V1 .universe.zst must be deleted from disk"
+        );
+
+        // 4. Invalid parent_idx (>= own_idx) in guarded_members -> deleted and returns UniverseCorruptOrMissing.
+        let mut bad_parent_raw = PRELINK_UNIVERSE_MAGIC.to_vec();
+        bad_parent_raw.extend_from_slice(&0u32.to_le_bytes()); // u_undef_always len
+        bad_parent_raw.extend_from_slice(&0u32.to_le_bytes()); // u_def len
+        bad_parent_raw.extend_from_slice(&0u32.to_le_bytes()); // u_comdat len
+        bad_parent_raw.extend_from_slice(&1u32.to_le_bytes()); // guarded_members len = 1
+        bad_parent_raw.extend_from_slice(&0u32.to_le_bytes()); // parent_idx = Some(0) on idx 0
+        bad_parent_raw.extend_from_slice(&1u32.to_le_bytes()); // witness len = 1
+        bad_parent_raw.extend_from_slice(&[3u8; 16]);
+        bad_parent_raw.extend_from_slice(&0u32.to_le_bytes()); // guarded_undef_hashes len = 0
+        let bad_parent_zst = zstd::bulk::compress(&bad_parent_raw, 1).unwrap();
+        fs::write(&universe_path, &bad_parent_zst).unwrap();
+        let cache_reloaded4 = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
+        assert_eq!(
+            cache_reloaded4.lookup_and_pin(&cand, &cas).err(),
+            Some(PrelinkLookupMissReason::UniverseCorruptOrMissing)
+        );
+        assert!(
+            !universe_path.exists(),
+            "invalid parent_idx .universe.zst must be deleted from disk"
         );
     }
 
@@ -7664,7 +8152,11 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
                 .is_ok()
         );
 
-        let universe = vec![sym_name_hash128("comdat_sym")];
+        let universe = RoleSplitUniverse {
+            u_def: vec![sym_name_hash128("comdat_sym")],
+            u_comdat: vec![sym_name_hash128("comdat_sym")],
+            ..RoleSplitUniverse::default()
+        };
         let digest_non_comdat = compute_interface_digest(
             &syms_non_comdat.undef_syms,
             &syms_non_comdat.defined_syms,
@@ -7697,7 +8189,7 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
         fs::create_dir_all(&dtlto_dir).unwrap();
         fs::write(
             dtlto_dir.join("aaa.bc"),
-            make_synthetic_bc_with_irsymtab(true, &["comdat_sym"], &[]),
+            make_synthetic_bc_with_irsymtab(true, &["comdat_sym"], &["comdat_sym"]),
         )
         .unwrap();
         let obj_bytes = make_elf64_rel(&[(".text", 1, &[0xc3], 0, 0)], &[]);
@@ -7719,7 +8211,12 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
             local_obj_digests: Vec::new(),
             ephemeral_empty_dirs: Vec::new(),
             split_dwarf_scope_dir: None,
-            upstream_items: Vec::new(),
+            upstream_items: vec![PrelinkUpstreamItem {
+                kind: PrelinkUpstreamItemKind::Bc("aaa.bc".to_string()),
+                in_start_lib: false,
+                whole_archive: false,
+                as_needed: false,
+            }],
             strong_undef_root_hashes: Vec::new(),
             is_shared: false,
             export_dynamic: false,
@@ -7737,7 +8234,12 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
             local_obj_digests: Vec::new(),
             ephemeral_empty_dirs: Vec::new(),
             split_dwarf_scope_dir: None,
-            upstream_items: Vec::new(),
+            upstream_items: vec![PrelinkUpstreamItem {
+                kind: PrelinkUpstreamItemKind::Bc("aaa.bc".to_string()),
+                in_start_lib: false,
+                whole_archive: false,
+                as_needed: false,
+            }],
             strong_undef_root_hashes: Vec::new(),
             is_shared: false,
             export_dynamic: false,
@@ -7855,7 +8357,10 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
             ]
         );
 
-        let universe = vec![sym_name_hash128("common_buf")];
+        let universe = RoleSplitUniverse {
+            u_def: vec![sym_name_hash128("common_buf")],
+            ..RoleSplitUniverse::default()
+        };
         let d4 = compute_interface_digest(
             &[],
             &[("common_buf".to_string(), STB_GLOBAL, 0, true, 4)],
@@ -7873,18 +8378,19 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
             "SHN_COMMON st_size change must invalidate interface digest"
         );
 
-        let d_empty = compute_interface_digest(&[], &[], &[], &[]);
+        let empty_universe = RoleSplitUniverse::default();
+        let d_empty = compute_interface_digest(&[], &[], &[], &empty_universe);
         let d_start = compute_interface_digest(
             &[],
             &[("__start_custom".to_string(), STB_GLOBAL, 0, false, 0)],
             &[],
-            &[],
+            &empty_universe,
         );
         let d_stop = compute_interface_digest(
             &[],
             &[("__stop_custom".to_string(), STB_GLOBAL, 0, false, 0)],
             &[],
-            &[],
+            &empty_universe,
         );
         assert_ne!(d_empty, d_start);
         assert_ne!(d_empty, d_stop);
@@ -8465,5 +8971,783 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
                 "truncated {trunc_len}-byte symtab must fail closed"
             );
         }
+    }
+
+    fn make_ar_with_sysv32_symtab(members: &[(&str, &[u8], &[&str])]) -> Vec<u8> {
+        let push_ar_member = |ar: &mut Vec<u8>, raw_name: &str, data: &[u8]| -> u64 {
+            let hdr_off = ar.len() as u64;
+            let hdr = format!("{raw_name:<16}0           0     0     100644  {:<10}`\n", data.len());
+            assert_eq!(hdr.len(), 60);
+            ar.extend_from_slice(hdr.as_bytes());
+            ar.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                ar.push(b'\n');
+            }
+            hdr_off
+        };
+        let mut body_only = Vec::new();
+        let mut rel_offsets = Vec::with_capacity(members.len());
+        let mut entry_count = 0usize;
+        let mut str_bytes = 0usize;
+        for &(raw_name, data, sym_names) in members {
+            rel_offsets.push(push_ar_member(&mut body_only, raw_name, data));
+            for &sym in sym_names {
+                entry_count += 1;
+                str_bytes += sym.len() + 1;
+            }
+        }
+        let symtab_len = 4 + entry_count * 4 + str_bytes;
+        let symtab_padded = symtab_len + (symtab_len % 2);
+        let base = 8u64 + 60u64 + symtab_padded as u64;
+
+        let mut symtab_buf = Vec::with_capacity(symtab_len);
+        symtab_buf.extend_from_slice(&(entry_count as u32).to_be_bytes());
+        for (i, &(_, _, sym_names)) in members.iter().enumerate() {
+            let off = (base + rel_offsets[i]) as u32;
+            for _ in sym_names {
+                symtab_buf.extend_from_slice(&off.to_be_bytes());
+            }
+        }
+        for &(_, _, sym_names) in members {
+            for &sym in sym_names {
+                symtab_buf.extend_from_slice(sym.as_bytes());
+                symtab_buf.push(0);
+            }
+        }
+        assert_eq!(symtab_buf.len(), symtab_len);
+
+        let mut ar = b"!<arch>\n".to_vec();
+        push_ar_member(&mut ar, "/", &symtab_buf);
+        assert_eq!(ar.len() as u64, base);
+        for &(raw_name, data, _) in members {
+            push_ar_member(&mut ar, raw_name, data);
+        }
+        ar
+    }
+
+    fn make_elf64_dyn(syms: &[(&str, u8, u16)]) -> Vec<u8> {
+        let mut dynstr = vec![0u8];
+        let mut dynsym = vec![0u8; 24];
+        for &(name, bind, shndx) in syms {
+            let off = dynstr.len() as u32;
+            dynstr.extend_from_slice(name.as_bytes());
+            dynstr.push(0);
+            let mut ent = [0u8; 24];
+            ent[0..4].copy_from_slice(&off.to_le_bytes());
+            ent[4] = (bind << 4) | 2;
+            ent[6..8].copy_from_slice(&shndx.to_le_bytes());
+            dynsym.extend_from_slice(&ent);
+        }
+        let mut body = vec![0u8; 64];
+        let dynstr_off = body.len() as u64;
+        body.extend_from_slice(&dynstr);
+        let dynsym_off = body.len() as u64;
+        body.extend_from_slice(&dynsym);
+        let shoff = body.len() as u64;
+        let sh_null = [0u8; 64];
+        let mut sh_str = [0u8; 64];
+        sh_str[4..8].copy_from_slice(&3u32.to_le_bytes());
+        sh_str[24..32].copy_from_slice(&dynstr_off.to_le_bytes());
+        sh_str[32..40].copy_from_slice(&(dynstr.len() as u64).to_le_bytes());
+        let mut sh_sym = [0u8; 64];
+        sh_sym[4..8].copy_from_slice(&SHT_DYNSYM.to_le_bytes());
+        sh_sym[24..32].copy_from_slice(&dynsym_off.to_le_bytes());
+        sh_sym[32..40].copy_from_slice(&(dynsym.len() as u64).to_le_bytes());
+        sh_sym[40..44].copy_from_slice(&1u32.to_le_bytes());
+        sh_sym[56..64].copy_from_slice(&24u64.to_le_bytes());
+        body.extend_from_slice(&sh_null);
+        body.extend_from_slice(&sh_str);
+        body.extend_from_slice(&sh_sym);
+        body[0..4].copy_from_slice(&ELF_MAGIC);
+        body[4] = ELFCLASS64;
+        body[5] = ELFDATA2LSB;
+        body[6] = 1;
+        body[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        body[40..48].copy_from_slice(&shoff.to_le_bytes());
+        body[58..60].copy_from_slice(&64u16.to_le_bytes());
+        body[60..62].copy_from_slice(&3u16.to_le_bytes());
+        body[62..64].copy_from_slice(&0u16.to_le_bytes());
+        body
+    }
+
+    #[test]
+    fn prelink_v8_hits_when_local_bin_adds_undef_to_proven_extracted_native_archive_member() {
+        let tmp = tempfile::tempdir().unwrap();
+        let job_dir = tmp.path().join("job");
+        let emit_dir = job_dir.join("emit");
+        let deps_dir = job_dir.join("deps");
+        let dtlto_dir = job_dir.join("dtlto");
+        fs::create_dir_all(&emit_dir).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(&dtlto_dir).unwrap();
+
+        let cas = CasStore::open(
+            tmp.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let cache = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
+        let lld_bin = tmp.path().join("rust-lld");
+        fs::write(&lld_bin, b"lld").unwrap();
+
+        let bc_bytes = make_synthetic_bc_with_irsymtab_flags(
+            true,
+            &[
+                ("up_bc_def", 0),
+                ("up_bc_def2", 0),
+                ("std_witness_fn", IRSYMTAB_FB_UNDEFINED | IRSYMTAB_FB_GLOBAL),
+                (
+                    "DW.ref.rust_eh_personality",
+                    IRSYMTAB_FB_UNDEFINED | IRSYMTAB_FB_GLOBAL,
+                ),
+            ],
+            &[],
+        );
+        let bc_digest = blake3::hash(&bc_bytes).to_hex().to_string();
+        fs::write(dtlto_dir.join("up0.bc"), &bc_bytes).unwrap();
+        let mut staged_bc = HashMap::new();
+        staged_bc.insert("up0.bc".to_string(), (bc_digest, bc_bytes.len() as u64));
+
+        let emb_bc = make_synthetic_bc_with_irsymtab(false, &["emb_only_sym"], &[]);
+        let std_extracted_obj = make_elf64_rel(
+            &[
+                (".text", 1, &[0xc3], 0, 0),
+                (".llvmbc", 1, &emb_bc, 0, 0),
+            ],
+            &[
+                ("std_witness_fn", STB_GLOBAL, 0, 1),
+                ("std_env_args", STB_GLOBAL, 0, 1),
+                ("DW.ref.rust_eh_personality", STB_WEAK, 0, 1),
+            ],
+        );
+        let std_unused_obj = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[("unused_std_member_fn", STB_GLOBAL, 0, 1)],
+        );
+        let libstd_ar = make_ar_with_sysv32_symtab(&[
+            (
+                "std_extracted.o/",
+                &std_extracted_obj,
+                &["std_witness_fn", "std_env_args", "DW.ref.rust_eh_personality"],
+            ),
+            (
+                "std_unused.o/",
+                &std_unused_obj,
+                &["unused_std_member_fn"],
+            ),
+        ]);
+        fs::write(deps_dir.join("libstd_mock.rlib"), &libstd_ar).unwrap();
+
+        let unwind_obj = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[
+                ("DW.ref.rust_eh_personality", STB_WEAK, 0, 1),
+                ("unwind_only_fn", STB_GLOBAL, 0, 1),
+            ],
+        );
+        let libunwind_ar = make_ar_with_sysv32_symtab(&[(
+            "unwind.o/",
+            &unwind_obj,
+            &["DW.ref.rust_eh_personality", "unwind_only_fn"],
+        )]);
+        fs::write(deps_dir.join("libunwind_mock.rlib"), &libunwind_ar).unwrap();
+
+        let compiled_o = make_elf64_rel(
+            &[(".text", 1, &[0x90, 0xc3], 0, 0)],
+            &[("up_bc_def", STB_GLOBAL, 0, 1)],
+        );
+        let compiled_o_path = tmp.path().join("compiled.o");
+        fs::write(&compiled_o_path, &compiled_o).unwrap();
+        let compiled_o_digest = blake3::hash(&compiled_o).to_hex().to_string();
+        cas.put_verified_file(
+            &compiled_o_digest,
+            false,
+            &compiled_o_path,
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+
+        let roots = HostStagePathRoots {
+            job_dir: job_dir.clone(),
+            rustc_sysroot: tmp.path().join("rustc_sysroot"),
+            canonical_ws_rel_dir: None,
+            real_manifest_dir_mount: None,
+            real_out_dir_mount: None,
+        };
+        let args = vec![
+            "/__shardc__/emit/cgu0.rcgu.o".to_string(),
+            "/__shardc__/dtlto/up0.bc".to_string(),
+            "/__shardc__/deps/libstd_mock.rlib".to_string(),
+            "/__shardc__/deps/libunwind_mock.rlib".to_string(),
+        ];
+        let analyze = || {
+            analyze_prelink_candidate(
+                &args,
+                "/__shardc__/emit",
+                "/__shardc__/dtlto",
+                &dtlto_dir,
+                23,
+                "x86_64-unknown-linux-gnu",
+                "tenant-v8",
+                &lld_bin,
+                &roots,
+                &HashMap::new(),
+                &staged_bc,
+                &cache,
+                None,
+            )
+            .expect("candidate analysis must succeed")
+        };
+
+        // 1. Insert baseline with local `.o` #1.
+        let cgu_1 = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[
+                ("main", STB_GLOBAL, 0, 1),
+                ("up_bc_def", STB_GLOBAL, 0, SHN_UNDEF),
+            ],
+        );
+        fs::write(emit_dir.join("cgu0.rcgu.o"), &cgu_1).unwrap();
+        let cand_1 = analyze();
+        assert!(
+            cache
+                .insert_from_completed_in_cas(
+                    &cand_1,
+                    vec![PrelinkCachedObject {
+                        bc_name: "up0.bc".to_string(),
+                        obj_digest: compiled_o_digest.clone(),
+                        obj_raw_size: compiled_o.len() as u64,
+                        dwo: None,
+                    }],
+                    &dtlto_dir,
+                    &cas,
+                )
+                .unwrap()
+        );
+        let universe = cache.load_universe(&cand_1.upstream_key).unwrap();
+        assert_eq!(universe.guarded_members.len(), 1);
+        assert_eq!(
+            universe.guarded_members[0].trigger_witnesses,
+            vec![sym_name_hash128("std_witness_fn")],
+            "shared DW.ref.rust_eh_personality (def_provider_count == 2) must be excluded from witnesses"
+        );
+
+        // 2. Query #2: adds STV_DEFAULT undef to `std_env_args` + brand-new local def -> HIT!
+        let cgu_2 = make_elf64_rel(
+            &[(".text", 1, &[0x90; 8192], 0, 0)],
+            &[
+                ("main", STB_GLOBAL, 0, 1),
+                ("shardc_bench_shift_pad", STB_GLOBAL, 0, 1),
+                ("up_bc_def", STB_GLOBAL, 0, SHN_UNDEF),
+                ("std_env_args", STB_GLOBAL, 0, SHN_UNDEF),
+            ],
+        );
+        fs::write(emit_dir.join("cgu0.rcgu.o"), &cgu_2).unwrap();
+        let cand_2 = analyze();
+        assert!(cache.lookup_and_pin(&cand_2, &cas).is_ok());
+
+        // 3. Query #3: adds undef to unextracted lazy member `unused_std_member_fn` -> MISS (InterfaceChanged).
+        let cgu_3 = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[
+                ("main", STB_GLOBAL, 0, 1),
+                ("up_bc_def", STB_GLOBAL, 0, SHN_UNDEF),
+                ("unused_std_member_fn", STB_GLOBAL, 0, SHN_UNDEF),
+            ],
+        );
+        fs::write(emit_dir.join("cgu0.rcgu.o"), &cgu_3).unwrap();
+        let cand_3 = analyze();
+        assert_eq!(
+            cache.lookup_and_pin(&cand_3, &cas).err(),
+            Some(PrelinkLookupMissReason::InterfaceChanged)
+        );
+
+        // 4. Query #4: adds STV_HIDDEN (vis = 2) undef to `std_env_args` -> MISS (InterfaceChanged).
+        let cgu_4 = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[
+                ("main", STB_GLOBAL, 0, 1),
+                ("up_bc_def", STB_GLOBAL, 0, SHN_UNDEF),
+                ("std_env_args", STB_GLOBAL, 2, SHN_UNDEF),
+            ],
+        );
+        fs::write(emit_dir.join("cgu0.rcgu.o"), &cgu_4).unwrap();
+        let cand_4 = analyze();
+        assert_eq!(
+            cache.lookup_and_pin(&cand_4, &cas).err(),
+            Some(PrelinkLookupMissReason::InterfaceChanged)
+        );
+
+        // 5. True `fallback_guarded` test with identical `iface_def`:
+        //    #5a defines `std_witness_fn` (overriding sole witness, no `std_env_args` undef),
+        //    #5b still defines exact same `std_witness_fn` AND adds `std_env_args` undef -> MISS.
+        let cgu_5a = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[
+                ("main", STB_GLOBAL, 0, 1),
+                ("std_witness_fn", STB_GLOBAL, 0, 1),
+                ("up_bc_def", STB_GLOBAL, 0, SHN_UNDEF),
+            ],
+        );
+        fs::write(emit_dir.join("cgu0.rcgu.o"), &cgu_5a).unwrap();
+        let cand_5a = analyze();
+        assert!(
+            cache
+                .insert_from_completed_in_cas(
+                    &cand_5a,
+                    vec![PrelinkCachedObject {
+                        bc_name: "up0.bc".to_string(),
+                        obj_digest: compiled_o_digest,
+                        obj_raw_size: compiled_o.len() as u64,
+                        dwo: None,
+                    }],
+                    &dtlto_dir,
+                    &cas,
+                )
+                .unwrap()
+        );
+        let cgu_5b = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[
+                ("main", STB_GLOBAL, 0, 1),
+                ("std_witness_fn", STB_GLOBAL, 0, 1),
+                ("up_bc_def", STB_GLOBAL, 0, SHN_UNDEF),
+                ("std_env_args", STB_GLOBAL, 0, SHN_UNDEF),
+            ],
+        );
+        fs::write(emit_dir.join("cgu0.rcgu.o"), &cgu_5b).unwrap();
+        let cand_5b = analyze();
+        assert_eq!(
+            cache.lookup_and_pin(&cand_5b, &cas).err(),
+            Some(PrelinkLookupMissReason::InterfaceChanged)
+        );
+
+        // 6. Query #6: adds undef to `.bc`-defined symbol `up_bc_def2` -> MISS (InterfaceChanged).
+        let cgu_6 = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[
+                ("main", STB_GLOBAL, 0, 1),
+                ("up_bc_def", STB_GLOBAL, 0, SHN_UNDEF),
+                ("up_bc_def2", STB_GLOBAL, 0, SHN_UNDEF),
+            ],
+        );
+        fs::write(emit_dir.join("cgu0.rcgu.o"), &cgu_6).unwrap();
+        let cand_6 = analyze();
+        assert_eq!(
+            cache.lookup_and_pin(&cand_6, &cas).err(),
+            Some(PrelinkLookupMissReason::InterfaceChanged)
+        );
+    }
+
+    #[test]
+    fn prelink_v8_guards_transitive_chain_and_disables_guarding_for_as_needed_dso_and_wrap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let job_dir = tmp.path().join("job");
+        let emit_dir = job_dir.join("emit");
+        let deps_dir = job_dir.join("deps");
+        let dtlto_dir = job_dir.join("dtlto");
+        fs::create_dir_all(&emit_dir).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(&dtlto_dir).unwrap();
+
+        let cas = CasStore::open(
+            tmp.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let cache = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
+        let lld_bin = tmp.path().join("rust-lld");
+        fs::write(&lld_bin, b"lld").unwrap();
+
+        let bc_bytes = make_synthetic_bc_with_irsymtab_flags(
+            true,
+            &[
+                ("up_fn", 0),
+                ("a_witness", IRSYMTAB_FB_UNDEFINED | IRSYMTAB_FB_GLOBAL),
+            ],
+            &[],
+        );
+        let bc_digest = blake3::hash(&bc_bytes).to_hex().to_string();
+        fs::write(dtlto_dir.join("up0.bc"), &bc_bytes).unwrap();
+        let mut staged_bc = HashMap::new();
+        staged_bc.insert("up0.bc".to_string(), (bc_digest, bc_bytes.len() as u64));
+
+        let a_obj = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[
+                ("a_witness", STB_GLOBAL, 0, 1),
+                ("b_witness", STB_GLOBAL, 0, SHN_UNDEF),
+            ],
+        );
+        fs::write(
+            deps_dir.join("liba.a"),
+            make_ar_with_sysv32_symtab(&[("a.o/", &a_obj, &["a_witness"])]),
+        )
+        .unwrap();
+
+        let b_obj = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[
+                ("b_witness", STB_GLOBAL, 0, 1),
+                ("b_leaf_fn", STB_GLOBAL, 0, 1),
+            ],
+        );
+        fs::write(
+            deps_dir.join("libb.a"),
+            make_ar_with_sysv32_symtab(&[("b.o/", &b_obj, &["b_witness", "b_leaf_fn"])]),
+        )
+        .unwrap();
+
+        let dso_as_needed = make_elf64_dyn(&[("as_needed_sym", STB_GLOBAL, 1)]);
+        fs::write(deps_dir.join("libasneeded.so"), &dso_as_needed).unwrap();
+        let dso_uncond = make_elf64_dyn(&[("uncond_dso_sym", STB_GLOBAL, 1)]);
+        fs::write(deps_dir.join("libuncond.so"), &dso_uncond).unwrap();
+
+        let compiled_o = make_elf64_rel(
+            &[(".text", 1, &[0x90, 0xc3], 0, 0)],
+            &[("up_fn", STB_GLOBAL, 0, 1)],
+        );
+        let compiled_o_path = tmp.path().join("compiled.o");
+        fs::write(&compiled_o_path, &compiled_o).unwrap();
+        let compiled_o_digest = blake3::hash(&compiled_o).to_hex().to_string();
+        cas.put_verified_file(
+            &compiled_o_digest,
+            false,
+            &compiled_o_path,
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+
+        let roots = HostStagePathRoots {
+            job_dir: job_dir.clone(),
+            rustc_sysroot: tmp.path().join("rustc_sysroot"),
+            canonical_ws_rel_dir: None,
+            real_manifest_dir_mount: None,
+            real_out_dir_mount: None,
+        };
+        let base_args = vec![
+            "/__shardc__/emit/cgu0.rcgu.o".to_string(),
+            "/__shardc__/dtlto/up0.bc".to_string(),
+            "/__shardc__/deps/liba.a".to_string(),
+            "/__shardc__/deps/libb.a".to_string(),
+            "--as-needed".to_string(),
+            "/__shardc__/deps/libasneeded.so".to_string(),
+            "--no-as-needed".to_string(),
+            "/__shardc__/deps/libuncond.so".to_string(),
+        ];
+        let analyze_with = |args: &[String]| {
+            analyze_prelink_candidate(
+                args,
+                "/__shardc__/emit",
+                "/__shardc__/dtlto",
+                &dtlto_dir,
+                23,
+                "x86_64-unknown-linux-gnu",
+                "tenant-v8",
+                &lld_bin,
+                &roots,
+                &HashMap::new(),
+                &staged_bc,
+                &cache,
+                None,
+            )
+            .expect("candidate analysis must succeed")
+        };
+
+        // 1. Transitive chain + DSO as-needed vs uncond.
+        let cgu_base = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[
+                ("main", STB_GLOBAL, 0, 1),
+                ("up_fn", STB_GLOBAL, 0, SHN_UNDEF),
+            ],
+        );
+        fs::write(emit_dir.join("cgu0.rcgu.o"), &cgu_base).unwrap();
+        let cand_base = analyze_with(&base_args);
+        assert!(
+            cache
+                .insert_from_completed_in_cas(
+                    &cand_base,
+                    vec![PrelinkCachedObject {
+                        bc_name: "up0.bc".to_string(),
+                        obj_digest: compiled_o_digest.clone(),
+                        obj_raw_size: compiled_o.len() as u64,
+                        dwo: None,
+                    }],
+                    &dtlto_dir,
+                    &cas,
+                )
+                .unwrap()
+        );
+
+        let universe = cache.load_universe(&cand_base.upstream_key).unwrap();
+        assert_eq!(universe.guarded_members.len(), 2);
+        assert_eq!(universe.guarded_members[0].parent_idx, None);
+        assert_eq!(
+            universe.guarded_members[0].trigger_witnesses,
+            vec![sym_name_hash128("a_witness")]
+        );
+        assert_eq!(universe.guarded_members[1].parent_idx, Some(0));
+        assert_eq!(
+            universe.guarded_members[1].trigger_witnesses,
+            vec![sym_name_hash128("b_witness")]
+        );
+        assert!(
+            universe
+                .u_undef_always
+                .binary_search(&sym_name_hash128("as_needed_sym"))
+                .is_ok(),
+            "--as-needed DSO defs must be in u_undef_always"
+        );
+        assert!(
+            universe
+                .u_undef_always
+                .binary_search(&sym_name_hash128("uncond_dso_sym"))
+                .is_err(),
+            "unconditional DSO defs must NOT be in u_undef_always"
+        );
+
+        // Adding undef to transitive leaf `b_leaf_fn` or unconditional DSO `uncond_dso_sym` -> HIT!
+        let cgu_leaf_hit = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[
+                ("main", STB_GLOBAL, 0, 1),
+                ("up_fn", STB_GLOBAL, 0, SHN_UNDEF),
+                ("b_leaf_fn", STB_GLOBAL, 0, SHN_UNDEF),
+                ("uncond_dso_sym", STB_GLOBAL, 0, SHN_UNDEF),
+            ],
+        );
+        fs::write(emit_dir.join("cgu0.rcgu.o"), &cgu_leaf_hit).unwrap();
+        let cand_leaf_hit = analyze_with(&base_args);
+        assert!(cache.lookup_and_pin(&cand_leaf_hit, &cas).is_ok());
+
+        // Adding undef to `--as-needed` DSO `as_needed_sym` -> MISS (InterfaceChanged).
+        let cgu_as_needed_miss = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[
+                ("main", STB_GLOBAL, 0, 1),
+                ("up_fn", STB_GLOBAL, 0, SHN_UNDEF),
+                ("as_needed_sym", STB_GLOBAL, 0, SHN_UNDEF),
+            ],
+        );
+        fs::write(emit_dir.join("cgu0.rcgu.o"), &cgu_as_needed_miss).unwrap();
+        let cand_as_needed_miss = analyze_with(&base_args);
+        assert_eq!(
+            cache.lookup_and_pin(&cand_as_needed_miss, &cas).err(),
+            Some(PrelinkLookupMissReason::InterfaceChanged)
+        );
+
+        // True transitive `fallback_guarded` test with identical `iface_def`:
+        // Insert with local `.o` defining `a_witness` (without `b_leaf_fn` undef),
+        // then query with local `.o` still defining `a_witness` AND adding `b_leaf_fn` undef -> MISS.
+        let cgu_override_a = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[
+                ("main", STB_GLOBAL, 0, 1),
+                ("a_witness", STB_GLOBAL, 0, 1),
+                ("up_fn", STB_GLOBAL, 0, SHN_UNDEF),
+            ],
+        );
+        fs::write(emit_dir.join("cgu0.rcgu.o"), &cgu_override_a).unwrap();
+        let cand_override_a = analyze_with(&base_args);
+        assert!(
+            cache
+                .insert_from_completed_in_cas(
+                    &cand_override_a,
+                    vec![PrelinkCachedObject {
+                        bc_name: "up0.bc".to_string(),
+                        obj_digest: compiled_o_digest.clone(),
+                        obj_raw_size: compiled_o.len() as u64,
+                        dwo: None,
+                    }],
+                    &dtlto_dir,
+                    &cas,
+                )
+                .unwrap()
+        );
+        let cgu_override_a_plus_b_leaf = make_elf64_rel(
+            &[(".text", 1, &[0xc3], 0, 0)],
+            &[
+                ("main", STB_GLOBAL, 0, 1),
+                ("a_witness", STB_GLOBAL, 0, 1),
+                ("up_fn", STB_GLOBAL, 0, SHN_UNDEF),
+                ("b_leaf_fn", STB_GLOBAL, 0, SHN_UNDEF),
+            ],
+        );
+        fs::write(emit_dir.join("cgu0.rcgu.o"), &cgu_override_a_plus_b_leaf).unwrap();
+        let cand_override_a_plus_b_leaf = analyze_with(&base_args);
+        assert_eq!(
+            cache
+                .lookup_and_pin(&cand_override_a_plus_b_leaf, &cas)
+                .err(),
+            Some(PrelinkLookupMissReason::InterfaceChanged)
+        );
+
+        // 2. `has_symbol_rewriting_flags == true` (`--wrap`) disables guarding completely.
+        let mut wrap_args = base_args.clone();
+        wrap_args.push("--wrap=a_witness".to_string());
+        fs::write(emit_dir.join("cgu0.rcgu.o"), &cgu_base).unwrap();
+        let cand_wrap = analyze_with(&wrap_args);
+        assert!(cand_wrap.has_symbol_rewriting_flags);
+        assert!(
+            cache
+                .insert_from_completed_in_cas(
+                    &cand_wrap,
+                    vec![PrelinkCachedObject {
+                        bc_name: "up0.bc".to_string(),
+                        obj_digest: compiled_o_digest,
+                        obj_raw_size: compiled_o.len() as u64,
+                        dwo: None,
+                    }],
+                    &dtlto_dir,
+                    &cas,
+                )
+                .unwrap()
+        );
+        let wrap_universe = cache.load_universe(&cand_wrap.upstream_key).unwrap();
+        assert!(wrap_universe.guarded_members.is_empty());
+        for sym in ["a_witness", "b_witness", "b_leaf_fn"] {
+            assert!(
+                wrap_universe
+                    .u_undef_always
+                    .binary_search(&sym_name_hash128(sym))
+                    .is_ok(),
+                "--wrap must spill lazy native def {sym} into u_undef_always"
+            );
+        }
+        fs::write(emit_dir.join("cgu0.rcgu.o"), &cgu_leaf_hit).unwrap();
+        let cand_wrap_leaf = analyze_with(&wrap_args);
+        assert_eq!(
+            cache.lookup_and_pin(&cand_wrap_leaf, &cas).err(),
+            Some(PrelinkLookupMissReason::InterfaceChanged)
+        );
+    }
+
+    #[test]
+    fn role_split_universe_v2_codec_roundtrip_and_rejects_corrupt_inputs() {
+        let u = RoleSplitUniverse {
+            u_undef_always: vec![[1u8; 16], [3u8; 16]],
+            u_def: vec![[1u8; 16], [2u8; 16], [4u8; 16]],
+            u_comdat: vec![[5u8; 16]],
+            guarded_members: vec![
+                GuardedExtractedMember {
+                    parent_idx: None,
+                    trigger_witnesses: vec![[10u8; 16], [11u8; 16]],
+                    guarded_undef_hashes: vec![[20u8; 16], [21u8; 16]],
+                },
+                GuardedExtractedMember {
+                    parent_idx: Some(0),
+                    trigger_witnesses: vec![[12u8; 16]],
+                    guarded_undef_hashes: Vec::new(),
+                },
+            ],
+        };
+        let encoded = u.encode_v2();
+        assert_eq!(RoleSplitUniverse::decode_v2(&encoded), Some(u.clone()));
+
+        // Stale V1 magic rejected.
+        let mut stale_v1 = encoded.clone();
+        stale_v1[..PRELINK_UNIVERSE_MAGIC.len()].copy_from_slice(b"SHARDC_PRELINK_U_V1\0");
+        assert!(RoleSplitUniverse::decode_v2(&stale_v1).is_none());
+
+        // Trailing bytes rejected.
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(RoleSplitUniverse::decode_v2(&trailing).is_none());
+
+        // Unsorted hashes in u_undef_always / u_def / u_comdat / trigger_witnesses / guarded_undef_hashes rejected.
+        let unsorted_cases = [
+            RoleSplitUniverse {
+                u_undef_always: vec![[2u8; 16], [1u8; 16]],
+                ..RoleSplitUniverse::default()
+            },
+            RoleSplitUniverse {
+                u_def: vec![[2u8; 16], [1u8; 16]],
+                ..RoleSplitUniverse::default()
+            },
+            RoleSplitUniverse {
+                u_comdat: vec![[2u8; 16], [1u8; 16]],
+                ..RoleSplitUniverse::default()
+            },
+            RoleSplitUniverse {
+                guarded_members: vec![GuardedExtractedMember {
+                    parent_idx: None,
+                    trigger_witnesses: vec![[2u8; 16], [1u8; 16]],
+                    guarded_undef_hashes: Vec::new(),
+                }],
+                ..RoleSplitUniverse::default()
+            },
+            RoleSplitUniverse {
+                guarded_members: vec![GuardedExtractedMember {
+                    parent_idx: None,
+                    trigger_witnesses: vec![[1u8; 16]],
+                    guarded_undef_hashes: vec![[2u8; 16], [1u8; 16]],
+                }],
+                ..RoleSplitUniverse::default()
+            },
+        ];
+        for bad in &unsorted_cases {
+            assert!(RoleSplitUniverse::decode_v2(&bad.encode_v2()).is_none());
+        }
+
+        // parent_idx >= idx (cycle / forward ref) rejected.
+        let bad_parent_self = RoleSplitUniverse {
+            guarded_members: vec![GuardedExtractedMember {
+                parent_idx: Some(0),
+                trigger_witnesses: vec![[1u8; 16]],
+                guarded_undef_hashes: Vec::new(),
+            }],
+            ..RoleSplitUniverse::default()
+        };
+        assert!(RoleSplitUniverse::decode_v2(&bad_parent_self.encode_v2()).is_none());
+        let bad_parent_forward = RoleSplitUniverse {
+            guarded_members: vec![GuardedExtractedMember {
+                parent_idx: Some(1),
+                trigger_witnesses: vec![[1u8; 16]],
+                guarded_undef_hashes: Vec::new(),
+            }],
+            ..RoleSplitUniverse::default()
+        };
+        assert!(RoleSplitUniverse::decode_v2(&bad_parent_forward.encode_v2()).is_none());
+
+        // witness_count == 0 and witness_count > MAX_GUARD_WITNESSES rejected.
+        let bad_zero_witness = RoleSplitUniverse {
+            guarded_members: vec![GuardedExtractedMember {
+                parent_idx: None,
+                trigger_witnesses: Vec::new(),
+                guarded_undef_hashes: Vec::new(),
+            }],
+            ..RoleSplitUniverse::default()
+        };
+        assert!(RoleSplitUniverse::decode_v2(&bad_zero_witness.encode_v2()).is_none());
+
+        let too_many_witnesses: Vec<[u8; 16]> = (1u8..=(MAX_GUARD_WITNESSES as u8 + 1))
+            .map(|i| [i; 16])
+            .collect();
+        let bad_many_witness = RoleSplitUniverse {
+            guarded_members: vec![GuardedExtractedMember {
+                parent_idx: None,
+                trigger_witnesses: too_many_witnesses,
+                guarded_undef_hashes: Vec::new(),
+            }],
+            ..RoleSplitUniverse::default()
+        };
+        assert!(RoleSplitUniverse::decode_v2(&bad_many_witness.encode_v2()).is_none());
+
+        // Oversized len exceeding remaining bytes rejected without OOM.
+        let mut oom_hashes = PRELINK_UNIVERSE_MAGIC.to_vec();
+        oom_hashes.extend_from_slice(&1_000_000u32.to_le_bytes());
+        oom_hashes.extend_from_slice(&[1u8; 16]);
+        assert!(RoleSplitUniverse::decode_v2(&oom_hashes).is_none());
+
+        let mut oom_members = PRELINK_UNIVERSE_MAGIC.to_vec();
+        oom_members.extend_from_slice(&0u32.to_le_bytes());
+        oom_members.extend_from_slice(&0u32.to_le_bytes());
+        oom_members.extend_from_slice(&0u32.to_le_bytes());
+        oom_members.extend_from_slice(&100_000u32.to_le_bytes());
+        oom_members.extend_from_slice(&[0u8; 28]);
+        assert!(RoleSplitUniverse::decode_v2(&oom_members).is_none());
     }
 }
