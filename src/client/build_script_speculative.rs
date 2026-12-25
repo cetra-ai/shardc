@@ -28,6 +28,27 @@ pub const INTERNAL_RUN_OBSERVED_SUBCOMMAND: &str = "__internal-run-observed";
 
 static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Optional build-script cache publish context attached to [`InternalRunObservedRequest`]
+/// so `shardc __internal-run-observed` can publish on `exit_code == 0`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct InternalRunObservedPublishContext {
+    pub cache_epoch: String,
+    pub tier1_key: Option<String>,
+    pub tier2_key: Option<String>,
+    pub meta: crate::stub::BuildScriptStubMetadata,
+    pub self_exe: PathBuf,
+    pub data_dir: PathBuf,
+    pub coordinator_url: String,
+    pub staging_dir: PathBuf,
+    pub async_publish: bool,
+    #[serde(default = "default_true")]
+    pub local_ac_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Serialized request passed to `shardc __internal-run-observed <req_json_path> <resp_json_path>`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct InternalRunObservedRequest {
@@ -50,6 +71,8 @@ pub struct InternalRunObservedRequest {
     pub args: Vec<String>,
     pub current_dir: PathBuf,
     pub env: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish: Option<InternalRunObservedPublishContext>,
 }
 
 /// Serialized result produced atomically by `shardc __internal-run-observed`.
@@ -187,6 +210,57 @@ pub fn run_internal_run_observed_cli(raw_args: &[OsString]) -> anyhow::Result<i3
 
     let resp = match run_res {
         Ok(run) => {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            if run.exit_code == 0
+                && let Some(pub_ctx) = req.publish.as_ref()
+                && let Some(socket_path) = req.daemon_socket_path.as_deref()
+            {
+                let env_map: HashMap<String, String> = req.env.iter().cloned().collect();
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => {
+                        rt.block_on(async {
+                            let dc = crate::client::daemon::DaemonClient::for_socket(socket_path)
+                                .with_local_ac_enabled(pub_ctx.local_ac_enabled)
+                                .with_build_id(env_map.get("SHARDC_BUILD_ID").cloned());
+                            let backend =
+                                crate::client::build_script_cache::DaemonBuildScriptBackend::new(
+                                    &dc,
+                                    pub_ctx.coordinator_url.clone(),
+                                    pub_ctx.staging_dir.clone(),
+                                )
+                                .with_async_publish(pub_ctx.async_publish);
+                            crate::client::build_script_cache::publish_observed_build_script_run(
+                                &backend,
+                                &pub_ctx.cache_epoch,
+                                pub_ctx.tier1_key.as_deref(),
+                                pub_ctx.tier2_key.as_deref(),
+                                &req.out_dir,
+                                &req.manifest_dir,
+                                &run,
+                                &env_map,
+                                &cmd.env,
+                                &pub_ctx.meta,
+                                &pub_ctx.self_exe,
+                                &pub_ctx.data_dir,
+                                started,
+                            )
+                            .await;
+                        });
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            "failed to create tokio runtime for speculative build script publish"
+                        );
+                    }
+                }
+            }
             let has_rs_files_in_out_dir =
                 run.exit_code == 0 && out_dir_contains_rs_files(&req.out_dir);
             InternalRunObservedResponse {
@@ -781,6 +855,7 @@ mod tests {
             args: Vec::new(),
             current_dir: manifest_dir,
             env: Vec::new(),
+            publish: None,
         }
     }
 
@@ -1107,5 +1182,69 @@ mod tests {
         manager.cancel_build("b-mismatch-1");
         assert!(manager.take_mismatch_retry_needed("b-mismatch-1"));
         assert!(!manager.take_mismatch_retry_needed("b-mismatch-1"));
+    }
+
+    #[test]
+    fn internal_run_observed_request_publish_context_roundtrip_and_default_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = dummy_request(
+            dir.path().join("manifest"),
+            dir.path().join("out"),
+            dir.path().join("tmp"),
+        );
+        req.publish = Some(InternalRunObservedPublishContext {
+            cache_epoch: "epoch-42".to_string(),
+            tier1_key: Some("t1-key".to_string()),
+            tier2_key: Some("t2-key".to_string()),
+            meta: crate::stub::BuildScriptStubMetadata {
+                barrier_only: false,
+                real_sibling_filename: "build_script_build-abc.shardc-real".to_string(),
+                original_real_abs_path: "/tmp/build_script_build-abc.shardc-real".to_string(),
+                real_binary_digest: "11".repeat(32),
+                build_script_compile_digest: "22".repeat(32),
+                package_sha256: "33".repeat(32),
+                crate_name: "tikv-jemalloc-sys".to_string(),
+                crate_version: "0.6.0+5.3.0-patched".to_string(),
+                rustc_release: "1.86.0".to_string(),
+                rustc_commit_hash: "05f9846f893b09a1be1fc8560e33fc3c815cfecb".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                host_target_profile_dir: "/tmp/target/debug".to_string(),
+                rustc_sysroot: Some("/tmp/sysroot".to_string()),
+            },
+            self_exe: dir.path().join("shardc"),
+            data_dir: dir.path().join("data"),
+            coordinator_url: "https://coord.example.invalid".to_string(),
+            staging_dir: dir.path().join("staging"),
+            async_publish: true,
+            local_ac_enabled: false,
+        });
+
+        let encoded = serde_json::to_vec(&req).unwrap();
+        let decoded: InternalRunObservedRequest = serde_json::from_slice(&encoded).unwrap();
+        let pub_ctx = decoded.publish.expect("publish context should roundtrip");
+        assert_eq!(pub_ctx.cache_epoch, "epoch-42");
+        assert_eq!(pub_ctx.tier1_key.as_deref(), Some("t1-key"));
+        assert_eq!(pub_ctx.tier2_key.as_deref(), Some("t2-key"));
+        assert_eq!(pub_ctx.meta.crate_name, "tikv-jemalloc-sys");
+        assert_eq!(pub_ctx.coordinator_url, "https://coord.example.invalid");
+        assert!(pub_ctx.async_publish);
+        assert!(!pub_ctx.local_ac_enabled);
+
+        // Backward compatibility: JSON without `publish` deserializes with `publish: None`.
+        let mut raw_val: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        raw_val.as_object_mut().unwrap().remove("publish");
+        let legacy_decoded: InternalRunObservedRequest =
+            serde_json::from_value(raw_val).unwrap();
+        assert!(legacy_decoded.publish.is_none());
+
+        // Also verify `local_ac_enabled` defaults to `true` when omitted inside `publish`.
+        let mut val_with_pub: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        val_with_pub["publish"]
+            .as_object_mut()
+            .unwrap()
+            .remove("local_ac_enabled");
+        let default_local_ac: InternalRunObservedRequest =
+            serde_json::from_value(val_with_pub).unwrap();
+        assert!(default_local_ac.publish.unwrap().local_ac_enabled);
     }
 }

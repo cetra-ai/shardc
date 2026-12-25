@@ -337,6 +337,13 @@ pub trait BuildScriptCacheBackend: Send + Sync {
     async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>>;
 
     async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>>;
+
+    /// Optional target details for publishing from a detached speculative
+    /// `__internal-run-observed` subprocess:
+    /// `(coordinator_url, staging_dir, async_publish, local_ac_enabled)`.
+    fn speculative_publish_target(&self) -> Option<(String, PathBuf, bool, bool)> {
+        None
+    }
 }
 
 /// Parsed eligible `build_script_*` `rustc` invocation at link time.
@@ -4421,6 +4428,7 @@ async fn capture_and_publish_build_script_run(
 fn build_internal_run_observed_request(
     observer_cfg: &crate::client::build_script_observer::ObserverConfig,
     obs_cmd: &crate::client::build_script_observer::ObservedCommand,
+    publish: Option<crate::client::build_script_speculative::InternalRunObservedPublishContext>,
 ) -> Option<crate::client::build_script_speculative::InternalRunObservedRequest> {
     let args: Option<Vec<String>> = obs_cmd
         .args
@@ -4453,6 +4461,7 @@ fn build_internal_run_observed_request(
             args: args?,
             current_dir: obs_cmd.current_dir.clone(),
             env: env?,
+            publish,
         },
     )
 }
@@ -4482,8 +4491,7 @@ pub async fn run_build_script_trampoline_with_backend(
     client_bin_dir: &Path,
 ) -> anyhow::Result<i32> {
     use crate::client::build_script_observer::{
-        ObservedCommand, ObservedOutcome, ObservedTier, ObserverSupportStatus,
-        probe_observer_support, run_observed,
+        ObservedCommand, ObserverSupportStatus, probe_observer_support, run_observed,
     };
     use crate::client::daemon::{BuildScriptHitSource, BuildScriptTelemetryEvent};
 
@@ -4872,7 +4880,26 @@ pub async fn run_build_script_trampoline_with_backend(
                     manifest_dir,
                     env,
                 )
-            && let Some(req) = build_internal_run_observed_request(&observer_cfg, &obs_cmd)
+            && let Some(req) = build_internal_run_observed_request(
+                &observer_cfg,
+                &obs_cmd,
+                backend.speculative_publish_target().map(
+                    |(coordinator_url, staging_dir, async_publish, local_ac_enabled)| {
+                        crate::client::build_script_speculative::InternalRunObservedPublishContext {
+                            cache_epoch: lookup.cache_epoch.clone(),
+                            tier1_key: tier1_key.clone(),
+                            tier2_key: tier2_key.clone(),
+                            meta: meta.clone(),
+                            self_exe: self_exe.to_path_buf(),
+                            data_dir: data_dir.to_path_buf(),
+                            coordinator_url,
+                            staging_dir,
+                            async_publish,
+                            local_ac_enabled,
+                        }
+                    },
+                ),
+            )
         {
             let canonical_out_dir =
                 canonicalize_clean(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
@@ -4997,6 +5024,46 @@ pub async fn run_build_script_trampoline_with_backend(
         }
     }
 
+    publish_observed_build_script_run(
+        backend,
+        &lookup.cache_epoch,
+        tier1_key.as_deref(),
+        tier2_key.as_deref(),
+        out_dir,
+        manifest_dir,
+        &run,
+        env,
+        raw_env,
+        meta,
+        self_exe,
+        data_dir,
+        started_at,
+    )
+    .await;
+
+    Ok(run.exit_code)
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn publish_observed_build_script_run(
+    backend: &dyn BuildScriptCacheBackend,
+    cache_epoch: &str,
+    tier1_key: Option<&str>,
+    tier2_key: Option<&str>,
+    out_dir: &Path,
+    manifest_dir: &Path,
+    run: &crate::client::build_script_observer::ObservedRun,
+    env: &HashMap<String, String>,
+    raw_env: &[(OsString, OsString)],
+    meta: &BuildScriptStubMetadata,
+    self_exe: &Path,
+    data_dir: &Path,
+    started_at: std::time::Instant,
+) {
+    use crate::client::build_script_observer::{ObservedOutcome, ObservedTier};
+    use crate::client::daemon::BuildScriptTelemetryEvent;
+
     match &run.outcome {
         ObservedOutcome::Disqualified(reason) => {
             let code = observer_disqualification_code(reason);
@@ -5033,18 +5100,18 @@ pub async fn run_build_script_trampoline_with_backend(
                     .await;
             } else if *tier == ObservedTier::Tier1Portable
                 && external_deps.is_empty()
-                && let Some(t1_key) = tier1_key.as_deref()
+                && let Some(t1_key) = tier1_key
             {
                 // Case A: Tier 1 publish (promote zero-dep native artifacts to Tier 2 when keyed)
                 let outcome = capture_and_publish_build_script_run(
                     backend,
-                    &lookup.cache_epoch,
+                    cache_epoch,
                     t1_key,
                     crate::proto::BuildScriptTier::Tier1Portable,
                     Vec::new(),
                     out_dir,
                     manifest_dir,
-                    &run,
+                    run,
                     env,
                     raw_env,
                     meta,
@@ -5056,17 +5123,17 @@ pub async fn run_build_script_trampoline_with_backend(
                 )
                 .await;
                 if outcome == CapturePublishOutcome::PromoteToTier2
-                    && let Some(t2_key) = tier2_key.as_deref()
+                    && let Some(t2_key) = tier2_key
                 {
                     let _ = capture_and_publish_build_script_run(
                         backend,
-                        &lookup.cache_epoch,
+                        cache_epoch,
                         t2_key,
                         crate::proto::BuildScriptTier::Tier2Observed,
                         Vec::new(),
                         out_dir,
                         manifest_dir,
-                        &run,
+                        run,
                         env,
                         raw_env,
                         meta,
@@ -5078,20 +5145,20 @@ pub async fn run_build_script_trampoline_with_backend(
                     )
                     .await;
                 }
-            } else if let Some(t2_key) = tier2_key.as_deref() {
+            } else if let Some(t2_key) = tier2_key {
                 // Case B: Tier 2 publish (covers both Tier2Observed and pure Tier1Portable
                 // runs when tier1_key is None due to user LD_LIBRARY_PATH).
                 match finalize_observed_external_deps(external_deps, backend).await {
                     Ok(Some(finalized_deps)) => {
                         let _ = capture_and_publish_build_script_run(
                             backend,
-                            &lookup.cache_epoch,
+                            cache_epoch,
                             t2_key,
                             crate::proto::BuildScriptTier::Tier2Observed,
                             finalized_deps,
                             out_dir,
                             manifest_dir,
-                            &run,
+                            run,
                             env,
                             raw_env,
                             meta,
@@ -5149,8 +5216,6 @@ pub async fn run_build_script_trampoline_with_backend(
             }
         }
     }
-
-    Ok(run.exit_code)
 }
 
 #[cfg(unix)]
@@ -5479,6 +5544,15 @@ impl BuildScriptCacheBackend for DaemonBuildScriptBackend<'_> {
 
     async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>> {
         self.dc.get_host_glibc().await
+    }
+
+    fn speculative_publish_target(&self) -> Option<(String, PathBuf, bool, bool)> {
+        Some((
+            self.coordinator_url.clone(),
+            self.staging_dir.clone(),
+            self.async_publish,
+            self.dc.local_ac_enabled(),
+        ))
     }
 }
 
@@ -12607,5 +12681,234 @@ fn main() {
         assert_eq!(code_disabled, 42);
         assert!(out_disabled.join("ran_sync").exists());
         assert!(backend.started.lock().unwrap().is_empty());
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn build_internal_run_observed_request_populates_publish_context() {
+        use crate::client::build_script_observer::{ObservedCommand, ObserverConfig};
+        use crate::client::build_script_speculative::InternalRunObservedPublishContext;
+
+        let tmp = TempDir::new().unwrap();
+        let observer_cfg = ObserverConfig {
+            manifest_dir: tmp.path().join("manifest"),
+            out_dir: tmp.path().join("out"),
+            private_tmp_parent: tmp.path().join("priv"),
+            real_binary_path: tmp.path().join("real_bin"),
+            rustc_sysroot: Some(tmp.path().join("sysroot")),
+            cargo_host_target_lib_dirs: Vec::new(),
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: Vec::new(),
+            shardc_rw_dirs: Vec::new(),
+            shardc_staging_dir: Some(tmp.path().join("staging")),
+            daemon_socket_path: Some(tmp.path().join("daemon.sock")),
+            daemon_socket_parent_dir: Some(tmp.path().to_path_buf()),
+            outer_path_entries: Vec::new(),
+            allow_tier2: true,
+            private_jobserver_tokens: Some(4),
+        };
+        let obs_cmd = ObservedCommand {
+            program: observer_cfg.real_binary_path.clone(),
+            args: vec![OsString::from("--flag")],
+            current_dir: observer_cfg.manifest_dir.clone(),
+            env: vec![(OsString::from("FOO"), OsString::from("bar"))],
+        };
+        let meta = sample_stub_meta("tikv-jemalloc-sys", &"ab".repeat(32));
+        let pub_ctx = InternalRunObservedPublishContext {
+            cache_epoch: "epoch-7".to_string(),
+            tier1_key: Some("t1-abc".to_string()),
+            tier2_key: Some("t2-def".to_string()),
+            meta: meta.clone(),
+            self_exe: tmp.path().join("shardc"),
+            data_dir: tmp.path().join("data"),
+            coordinator_url: "https://coord.test".to_string(),
+            staging_dir: tmp.path().join("staging"),
+            async_publish: true,
+            local_ac_enabled: false,
+        };
+
+        let req = build_internal_run_observed_request(&observer_cfg, &obs_cmd, Some(pub_ctx))
+            .expect("request should build");
+        let got = req.publish.expect("publish context should be populated");
+        assert_eq!(got.cache_epoch, "epoch-7");
+        assert_eq!(got.tier1_key.as_deref(), Some("t1-abc"));
+        assert_eq!(got.tier2_key.as_deref(), Some("t2-def"));
+        assert_eq!(got.meta.crate_name, meta.crate_name);
+        assert_eq!(got.coordinator_url, "https://coord.test");
+        assert_eq!(got.staging_dir, tmp.path().join("staging"));
+        assert!(got.async_publish);
+        assert!(!got.local_ac_enabled);
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn speculative_internal_run_observed_publishes_on_exit_zero_and_skips_on_nonzero() {
+        use std::collections::BTreeSet;
+        use std::sync::Mutex;
+
+        use crate::client::build_script_observer::{
+            ObservedOutcome, ObservedRun, ObservedTier, ObserverStats,
+        };
+        use crate::client::daemon::{BuildScriptHitSource, BuildScriptTelemetryEvent};
+
+        #[derive(Default)]
+        struct PublishMockBackend {
+            published: Mutex<Vec<(String, String, String)>>,
+            events: Mutex<Vec<BuildScriptTelemetryEvent>>,
+        }
+
+        #[async_trait::async_trait]
+        impl BuildScriptCacheBackend for PublishMockBackend {
+            async fn lookup_manifest(
+                &self,
+                _tier1_manifest_key: Option<&str>,
+                _tier2_manifest_key: Option<&str>,
+            ) -> anyhow::Result<ManifestLookupResult> {
+                Ok(ManifestLookupResult::default())
+            }
+
+            async fn fetch_result(
+                &self,
+                _cache_epoch: &str,
+                _concrete_key: &str,
+            ) -> anyhow::Result<
+                Option<(
+                    crate::proto::BuildScriptResult,
+                    Vec<u8>,
+                    BuildScriptHitSource,
+                )>,
+            > {
+                Ok(None)
+            }
+
+            async fn publish(
+                &self,
+                cache_epoch: &str,
+                manifest_key: &str,
+                _variant_zstd: Vec<u8>,
+                concrete_key: &str,
+                _result: crate::proto::BuildScriptResult,
+                _zstd_tree_bytes: Vec<u8>,
+            ) -> anyhow::Result<(bool, bool)> {
+                self.published.lock().unwrap().push((
+                    cache_epoch.to_string(),
+                    manifest_key.to_string(),
+                    concrete_key.to_string(),
+                ));
+                Ok((true, true))
+            }
+
+            async fn record_event(&self, event: BuildScriptTelemetryEvent) {
+                self.events.lock().unwrap().push(event);
+            }
+
+            async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
+                Ok(vec![None; paths.len()])
+            }
+
+            async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>> {
+                Ok(None)
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let manifest_dir = tmp.path().join("manifest");
+        let out_dir = tmp.path().join("out");
+        let priv_dir = tmp.path().join("priv_tmp");
+        let self_exe = tmp.path().join("shardc");
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&manifest_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&priv_dir).unwrap();
+        fs::write(out_dir.join("marker.txt"), b"ok").unwrap();
+
+        let meta = sample_stub_meta("tikv-jemalloc-sys", &"cd".repeat(32));
+        let mut env = HashMap::new();
+        env.insert(
+            "OUT_DIR".to_string(),
+            out_dir.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            manifest_dir.to_string_lossy().into_owned(),
+        );
+        let raw_env: Vec<(OsString, OsString)> = env
+            .iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+            .collect();
+
+        let ok_run = ObservedRun {
+            exit_code: 0,
+            stdout: b"cargo:rustc-cfg=spec_pub\n".to_vec(),
+            stderr: Vec::new(),
+            private_tmp_dir: priv_dir.clone(),
+            private_tmp_dir_canonical: None,
+            outcome: ObservedOutcome::Qualified {
+                tier: ObservedTier::Tier1Portable,
+                external_deps: BTreeSet::new(),
+            },
+            stats: ObserverStats::default(),
+        };
+
+        let backend_ok = PublishMockBackend::default();
+        publish_observed_build_script_run(
+            &backend_ok,
+            "epoch-1",
+            Some("tier1-key-1"),
+            Some("tier2-key-1"),
+            &out_dir,
+            &manifest_dir,
+            &ok_run,
+            &env,
+            &raw_env,
+            &meta,
+            &self_exe,
+            &data_dir,
+            std::time::Instant::now(),
+        )
+        .await;
+
+        let published = backend_ok.published.lock().unwrap();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].0, "epoch-1");
+        assert_eq!(published[0].1, "tier1-key-1");
+
+        let fail_run = ObservedRun {
+            exit_code: 1,
+            stdout: Vec::new(),
+            stderr: b"boom\n".to_vec(),
+            private_tmp_dir: priv_dir,
+            private_tmp_dir_canonical: None,
+            outcome: ObservedOutcome::Qualified {
+                tier: ObservedTier::Tier1Portable,
+                external_deps: BTreeSet::new(),
+            },
+            stats: ObserverStats::default(),
+        };
+
+        let backend_fail = PublishMockBackend::default();
+        publish_observed_build_script_run(
+            &backend_fail,
+            "epoch-1",
+            Some("tier1-key-1"),
+            Some("tier2-key-1"),
+            &out_dir,
+            &manifest_dir,
+            &fail_run,
+            &env,
+            &raw_env,
+            &meta,
+            &self_exe,
+            &data_dir,
+            std::time::Instant::now(),
+        )
+        .await;
+
+        assert!(backend_fail.published.lock().unwrap().is_empty());
+        let events = backend_fail.events.lock().unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BuildScriptTelemetryEvent::Disqualified { reason } if reason == "non_zero_exit"
+        )));
     }
 }

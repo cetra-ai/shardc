@@ -1007,7 +1007,7 @@ pub enum DaemonRequest {
         canonical_out_dir: PathBuf,
         hint_key: String,
         predicted_canonical_directives: Vec<String>,
-        req: crate::client::build_script_speculative::InternalRunObservedRequest,
+        req: Box<crate::client::build_script_speculative::InternalRunObservedRequest>,
     },
     LookupSpeculativeBuildScript {
         canonical_out_dir: PathBuf,
@@ -9597,7 +9597,7 @@ async fn handle_connection_with_guard(
                 hint_key,
                 predicted_canonical_directives,
                 helper_exe,
-                req,
+                *req,
                 state.local_ac.clone(),
             ) {
                 Ok(()) => DaemonResponse::Ack,
@@ -19986,6 +19986,10 @@ impl DaemonClient {
         self
     }
 
+    pub fn local_ac_enabled(&self) -> bool {
+        self.local_ac_enabled
+    }
+
     pub fn with_build_id(mut self, build_id: Option<String>) -> Self {
         self.build_id = build_id.filter(|s| !s.is_empty());
         self
@@ -21049,7 +21053,7 @@ impl DaemonClient {
                 canonical_out_dir,
                 hint_key,
                 predicted_canonical_directives,
-                req,
+                req: Box::new(req),
             })
             .await?
         {
@@ -55911,6 +55915,7 @@ esac
             args: Vec::new(),
             current_dir: dir.path().to_path_buf(),
             env: Vec::new(),
+            publish: None,
         };
 
         state
@@ -56103,6 +56108,7 @@ esac
             args: Vec::new(),
             current_dir: dir.path().to_path_buf(),
             env: Vec::new(),
+            publish: None,
         };
 
         state
@@ -56233,6 +56239,7 @@ esac
             args: Vec::new(),
             current_dir: dir.path().to_path_buf(),
             env: Vec::new(),
+            publish: None,
         };
 
         let build_id = "bld-spec-mismatch".to_string();
