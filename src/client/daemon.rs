@@ -17858,6 +17858,89 @@ async fn download_action_outputs_staged(
     .await
 }
 
+/// Returns `true` when a network-miss blob should be downloaded directly to
+/// `staging_dir` (for O(1) `fs::rename` materialization) rather than written
+/// into `local_cas` and copied a second time on non-CoW filesystems (ext4).
+fn should_bypass_local_cas_for_staged_miss(
+    all_outputs_are_dwo: bool,
+    expected_size: u64,
+) -> bool {
+    all_outputs_are_dwo || (cfg!(target_os = "linux") && expected_size > MAX_LOCAL_CAS_BLOB_BYTES)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_direct_staged_output_blob(
+    client: CasServiceClient<CoordinatorChannel>,
+    http_client: reqwest::Client,
+    digest: String,
+    expected_size: u64,
+    staging_dir: PathBuf,
+    tracker: SharedStagedTracker,
+    presigned_url: Option<String>,
+    direct_attempt: Option<(DirectCasPool, (String, String))>,
+    preferred_zstd_level: u32,
+    grpc_sem: Arc<Semaphore>,
+) -> Result<PathBuf, OutputDownloadError> {
+    if let Some(url) = presigned_url {
+        match download_verified_blob_from_presigned_url_to_staging(
+            &http_client,
+            &url,
+            &digest,
+            expected_size,
+            &staging_dir,
+            Some(&tracker),
+        )
+        .await
+        {
+            Ok(path) => return Ok(path),
+            Err(err) => {
+                tracing::debug!(
+                    %digest,
+                    error = %err,
+                    "presigned HTTP staged download failed; falling back to direct/gRPC CAS"
+                );
+            }
+        }
+    }
+    let _grpc_permit = grpc_sem
+        .acquire_owned()
+        .await
+        .expect("grpc_sem not closed");
+    fetch_with_direct_fallback(
+        &digest,
+        direct_attempt,
+        |direct_client, token, header_timeout| {
+            let digest = &digest;
+            let dir = &staging_dir;
+            let tr = &tracker;
+            async move {
+                download_verified_blob_to_file_with_options(
+                    &direct_client,
+                    digest,
+                    expected_size,
+                    dir,
+                    Some(tr),
+                    Some(&token),
+                    Some(header_timeout),
+                    preferred_zstd_level,
+                )
+                .await
+            }
+        },
+        || {
+            download_verified_blob_to_file(
+                &client,
+                &digest,
+                expected_size,
+                &staging_dir,
+                Some(&tracker),
+                preferred_zstd_level,
+            )
+        },
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_action_outputs_staged_with_skip(
     cas_pool: &CasChannelPool,
@@ -17874,6 +17957,7 @@ async fn download_action_outputs_staged_with_skip(
 ) -> Result<DownloadedActionOutputs, OutputDownloadError> {
     let mut expected_sizes: HashMap<String, u64> = HashMap::with_capacity(result.outputs.len());
     let mut digest_is_exec: HashMap<String, bool> = HashMap::with_capacity(result.outputs.len());
+    let mut digest_all_dwo: HashMap<String, bool> = HashMap::with_capacity(result.outputs.len());
     let mut unique_outputs: Vec<(String, u64)> = Vec::with_capacity(result.outputs.len());
     let mut skipped_digests: HashSet<&str> = HashSet::new();
     let mut thin_target_bytes_avoided: u64 = 0;
@@ -17888,6 +17972,7 @@ async fn download_action_outputs_staged_with_skip(
             }
             continue;
         }
+        let is_dwo = crate::stub::is_dwo_output(&output.rel_path);
         if let Some(&existing_size) = expected_sizes.get(&output.digest) {
             if existing_size != output.size_bytes {
                 return Err(OutputDownloadError::Other(anyhow::anyhow!(
@@ -17900,10 +17985,14 @@ async fn download_action_outputs_staged_with_skip(
             if let Some(exec_flag) = digest_is_exec.get_mut(&output.digest) {
                 *exec_flag |= output.is_executable;
             }
+            if let Some(all_dwo) = digest_all_dwo.get_mut(&output.digest) {
+                *all_dwo &= is_dwo;
+            }
             continue;
         }
         expected_sizes.insert(output.digest.clone(), output.size_bytes);
         digest_is_exec.insert(output.digest.clone(), output.is_executable);
+        digest_all_dwo.insert(output.digest.clone(), is_dwo);
         unique_outputs.push((output.digest.clone(), output.size_bytes));
     }
 
@@ -17956,7 +18045,14 @@ async fn download_action_outputs_staged_with_skip(
             }
         }
 
-        // Pass 2: deduplicate network fetches via daemon singleflight into `CasStore`.
+        // Pass 2: deduplicate network fetches via daemon singleflight into `CasStore`,
+        // bypassing `local_cas` directly to `staging_dir` for `.dwo`-only and large
+        // Linux blobs while keeping single-loop LPT dispatch order and `grpc_sem` cap.
+        enum Pass2Outcome {
+            LocalCas(LocalCasFetchResult),
+            DirectStaged(PathBuf),
+        }
+
         miss_outputs.sort_by(|a, b| b.1.cmp(&a.1));
         let miss_digests: Vec<String> = miss_outputs.iter().map(|(d, _, _)| d.clone()).collect();
         let mut presigned_urls = cas_pool.fetch_presigned_download_urls(&miss_digests).await;
@@ -17966,12 +18062,28 @@ async fn download_action_outputs_staged_with_skip(
             MAX_CONCURRENT_PRESIGNED_CLIENT_DOWNLOADS
         };
         let grpc_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS));
-        let mut join_set: JoinSet<Result<(String, u64, LocalCasFetchResult), OutputDownloadError>> =
+        let mut join_set: JoinSet<Result<(String, u64, Pass2Outcome), OutputDownloadError>> =
             JoinSet::new();
+        let mut record_pass2_outcome = |d: String, sz: u64, outcome: Pass2Outcome| {
+            match outcome {
+                Pass2Outcome::LocalCas(res) => {
+                    if res.fetched_from_network {
+                        bytes_downloaded = bytes_downloaded.saturating_add(sz);
+                    }
+                    staged_output_files.insert(d.clone(), res.path);
+                    cas_pinned_digests.insert(d);
+                    cas_pin_guards.push(res.pin);
+                }
+                Pass2Outcome::DirectStaged(path) => {
+                    bytes_downloaded = bytes_downloaded.saturating_add(sz);
+                    staged_output_files.insert(d, path);
+                }
+            }
+        };
 
         for (digest, expected_size, is_exec) in miss_outputs {
             while join_set.len() >= max_in_flight {
-                let (d, sz, res) = join_set
+                let (d, sz, outcome) = join_set
                     .join_next()
                     .await
                     .expect("join_set non-empty")
@@ -17980,53 +18092,67 @@ async fn download_action_outputs_staged_with_skip(
                             "output download task failed: {e}"
                         ))
                     })??;
-                if res.fetched_from_network {
-                    bytes_downloaded = bytes_downloaded.saturating_add(sz);
-                }
-                staged_output_files.insert(d.clone(), res.path);
-                cas_pinned_digests.insert(d);
-                cas_pin_guards.push(res.pin);
+                record_pass2_outcome(d, sz, outcome);
             }
-            let cas_c = Arc::clone(cas);
-            let in_flight_c = Arc::clone(&state.in_flight_downloads);
+            let all_dwo = digest_all_dwo.get(&digest).copied().unwrap_or(false);
+            let bypass_local_cas =
+                should_bypass_local_cas_for_staged_miss(all_dwo, expected_size);
             let client = cas_pool.next_client();
             let http_client = cas_pool.http_client.clone();
-            let coord_url = coordinator_url.to_string();
             let presigned_url = presigned_urls.remove(&digest);
             let direct_attempt = direct_pool_opt
                 .as_ref()
                 .and_then(|pool| direct_hints.remove(&digest).map(|hint| (pool.clone(), hint)));
             let grpc_sem_c = Arc::clone(&grpc_sem);
-            join_set.spawn(async move {
-                let res = fetch_or_pin_local_cas_blob(
-                    cas_c,
-                    in_flight_c,
-                    client,
-                    http_client,
-                    coord_url,
-                    digest.clone(),
-                    expected_size,
-                    is_exec,
-                    presigned_url,
-                    direct_attempt,
-                    preferred_zstd_level,
-                    Some(grpc_sem_c),
-                )
-                .await?;
-                Ok((digest, expected_size, res))
-            });
+            if bypass_local_cas {
+                let dir = staging_dir.to_path_buf();
+                let tr = tracker.clone();
+                join_set.spawn(async move {
+                    let path = download_direct_staged_output_blob(
+                        client,
+                        http_client,
+                        digest.clone(),
+                        expected_size,
+                        dir,
+                        tr,
+                        presigned_url,
+                        direct_attempt,
+                        preferred_zstd_level,
+                        grpc_sem_c,
+                    )
+                    .await?;
+                    Ok((digest, expected_size, Pass2Outcome::DirectStaged(path)))
+                });
+            } else {
+                let cas_c = Arc::clone(cas);
+                let in_flight_c = Arc::clone(&state.in_flight_downloads);
+                let coord_url = coordinator_url.to_string();
+                join_set.spawn(async move {
+                    let res = fetch_or_pin_local_cas_blob(
+                        cas_c,
+                        in_flight_c,
+                        client,
+                        http_client,
+                        coord_url,
+                        digest.clone(),
+                        expected_size,
+                        is_exec,
+                        presigned_url,
+                        direct_attempt,
+                        preferred_zstd_level,
+                        Some(grpc_sem_c),
+                    )
+                    .await?;
+                    Ok((digest, expected_size, Pass2Outcome::LocalCas(res)))
+                });
+            }
         }
 
         while let Some(joined) = join_set.join_next().await {
-            let (d, sz, res) = joined.map_err(|e| {
+            let (d, sz, outcome) = joined.map_err(|e| {
                 OutputDownloadError::Other(anyhow::anyhow!("output download task failed: {e}"))
             })??;
-            if res.fetched_from_network {
-                bytes_downloaded = bytes_downloaded.saturating_add(sz);
-            }
-            staged_output_files.insert(d.clone(), res.path);
-            cas_pinned_digests.insert(d);
-            cas_pin_guards.push(res.pin);
+            record_pass2_outcome(d, sz, outcome);
         }
     } else {
         pending_outputs.sort_by(|a, b| b.1.cmp(&a.1));
@@ -18066,62 +18192,17 @@ async fn download_action_outputs_staged_with_skip(
                 .and_then(|pool| direct_hints.remove(&digest).map(|hint| (pool.clone(), hint)));
             let grpc_sem_c = Arc::clone(&grpc_sem);
             join_set.spawn(async move {
-                if let Some(url) = presigned_url {
-                    match download_verified_blob_from_presigned_url_to_staging(
-                        &http_client,
-                        &url,
-                        &digest,
-                        expected_size,
-                        &dir,
-                        Some(&tr),
-                    )
-                    .await
-                    {
-                        Ok(path) => return Ok((digest, expected_size, path)),
-                        Err(err) => {
-                            tracing::debug!(
-                                %digest,
-                                error = %err,
-                                "presigned HTTP staged download failed; falling back to direct/gRPC CAS"
-                            );
-                        }
-                    }
-                }
-                let _grpc_permit = grpc_sem_c
-                    .acquire_owned()
-                    .await
-                    .expect("grpc_sem not closed");
-                let path = fetch_with_direct_fallback(
-                    &digest,
+                let path = download_direct_staged_output_blob(
+                    client,
+                    http_client,
+                    digest.clone(),
+                    expected_size,
+                    dir,
+                    tr,
+                    presigned_url,
                     direct_attempt,
-                    |direct_client, token, header_timeout| {
-                        let digest = &digest;
-                        let dir = &dir;
-                        let tr = &tr;
-                        async move {
-                            download_verified_blob_to_file_with_options(
-                                &direct_client,
-                                digest,
-                                expected_size,
-                                dir,
-                                Some(tr),
-                                Some(&token),
-                                Some(header_timeout),
-                                preferred_zstd_level,
-                            )
-                            .await
-                        }
-                    },
-                    || {
-                        download_verified_blob_to_file(
-                            &client,
-                            &digest,
-                            expected_size,
-                            &dir,
-                            Some(&tr),
-                            preferred_zstd_level,
-                        )
-                    },
+                    preferred_zstd_level,
+                    grpc_sem_c,
                 )
                 .await?;
                 Ok((digest, expected_size, path))
@@ -43545,6 +43626,384 @@ esac
 
         http_task_bc.abort();
         grpc_task_bc.abort();
+    }
+
+    #[test]
+    fn should_bypass_local_cas_for_staged_miss_respects_dwo_shared_digest_and_size() {
+        assert!(should_bypass_local_cas_for_staged_miss(true, 0));
+        assert!(should_bypass_local_cas_for_staged_miss(true, 4096));
+        assert!(should_bypass_local_cas_for_staged_miss(
+            true,
+            MAX_LOCAL_CAS_BLOB_BYTES
+        ));
+        assert!(should_bypass_local_cas_for_staged_miss(
+            true,
+            MAX_LOCAL_CAS_BLOB_BYTES + 1
+        ));
+
+        assert!(!should_bypass_local_cas_for_staged_miss(false, 0));
+        assert!(!should_bypass_local_cas_for_staged_miss(false, 4096));
+        assert!(!should_bypass_local_cas_for_staged_miss(
+            false,
+            MAX_LOCAL_CAS_BLOB_BYTES
+        ));
+        assert_eq!(
+            should_bypass_local_cas_for_staged_miss(false, MAX_LOCAL_CAS_BLOB_BYTES + 1),
+            cfg!(target_os = "linux")
+        );
+    }
+
+    #[tokio::test]
+    async fn download_action_outputs_staged_bypasses_local_cas_for_dwo_misses_and_keeps_rlib_in_cas()
+    {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            FindMissingBlobsResponse, PresignedBlobUrl, ReleaseSessionLeaseResponse,
+            RenewSessionLeaseResponse, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct BypassTestCas {
+            blobs: Arc<HashMap<String, Vec<u8>>>,
+            presigned_urls: Arc<HashMap<String, String>>,
+            download_blob_calls: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for BypassTestCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                let digest = request.into_inner().digest;
+                self.download_blob_calls
+                    .lock()
+                    .unwrap()
+                    .push(digest.clone());
+                let Some(bytes) = self.blobs.get(&digest) else {
+                    return Err(tonic::Status::not_found(digest));
+                };
+                let chunks = encode_blob_chunks(&digest, bytes)
+                    .map_err(|e| tonic::Status::internal(e.to_string()))?;
+                let (tx, rx) = mpsc::channel(8);
+                tokio::spawn(async move {
+                    for c in chunks {
+                        let _ = tx.send(Ok(c)).await;
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                let mut urls = Vec::new();
+                for digest in request.into_inner().digests {
+                    if let Some(url) = self.presigned_urls.get(&digest) {
+                        let raw_size_bytes =
+                            self.blobs.get(&digest).map_or(0, |b| b.len() as u64);
+                        urls.push(PresignedBlobUrl {
+                            digest,
+                            url: url.clone(),
+                            raw_size_bytes,
+                            expires_at_unix_secs: 0,
+                        });
+                    }
+                }
+                Ok(tonic::Response::new(
+                    crate::proto::GetPresignedDownloadUrlsResponse { urls },
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let dwo_payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let dwo_digest = blake3::hash(&dwo_payload).to_hex().to_string();
+        let dwo_zstd = zstd::encode_all(dwo_payload.as_slice(), 0).unwrap();
+
+        let rlib_payload: Vec<u8> = (0..6144).map(|i| ((i * 7) % 241) as u8).collect();
+        let rlib_digest = blake3::hash(&rlib_payload).to_hex().to_string();
+        let rlib_zstd = zstd::encode_all(rlib_payload.as_slice(), 0).unwrap();
+
+        let shared_payload: Vec<u8> = (0..5120).map(|i| ((i * 11) % 239) as u8).collect();
+        let shared_digest = blake3::hash(&shared_payload).to_hex().to_string();
+
+        let mut routes = HashMap::new();
+        routes.insert("/dwo".to_string(), MockHttpRoute::Ok(dwo_zstd));
+        routes.insert("/rlib".to_string(), MockHttpRoute::Ok(rlib_zstd));
+        let (http_base, http_task) = spawn_mock_presigned_http_server(routes).await;
+
+        let mut blobs = HashMap::new();
+        blobs.insert(dwo_digest.clone(), dwo_payload.clone());
+        blobs.insert(rlib_digest.clone(), rlib_payload.clone());
+        blobs.insert(shared_digest.clone(), shared_payload.clone());
+
+        let mut presigned_urls = HashMap::new();
+        presigned_urls.insert(dwo_digest.clone(), format!("{http_base}/dwo"));
+        presigned_urls.insert(rlib_digest.clone(), format!("{http_base}/rlib"));
+
+        let download_blob_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock_cas = BypassTestCas {
+            blobs: Arc::new(blobs),
+            presigned_urls: Arc::new(presigned_urls),
+            download_blob_calls: Arc::clone(&download_blob_calls),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let grpc_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let channel = Endpoint::from_shared(coord_url.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_pool = CasChannelPool::from_single_channel(
+            1,
+            crate::transport::wrap_unauthenticated_channel(channel),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(
+            dir.path().join("cas-test"),
+            CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let mut state = make_daemon_state_for_test(dir.path());
+        Arc::get_mut(&mut state).unwrap().local_cas = Some(Arc::clone(&cas));
+
+        let action_result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "target/only_dwo.dwo".to_string(),
+                    digest: dwo_digest.clone(),
+                    size_bytes: dwo_payload.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "target/libfoo.rlib".to_string(),
+                    digest: rlib_digest.clone(),
+                    size_bytes: rlib_payload.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "target/shared.dwo".to_string(),
+                    digest: shared_digest.clone(),
+                    size_bytes: shared_payload.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "target/shared.rmeta".to_string(),
+                    digest: shared_digest.clone(),
+                    size_bytes: shared_payload.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+
+        let staging_dir = dir.path().join("staging-out");
+        let tracker = SharedStagedTracker::new();
+        let guard = StagedFilesGuard {
+            tracker: tracker.clone(),
+        };
+
+        let out = download_action_outputs_staged(
+            &cas_pool,
+            &action_result,
+            HashMap::new(),
+            false,
+            false,
+            &staging_dir,
+            &tracker,
+            None,
+            0,
+            Some((&state, &coord_url)),
+        )
+        .await
+        .expect("staged download with dwo bypass and local_cas outputs should succeed");
+
+        let staged_dwo_path = out.staged_output_files[&dwo_digest].clone();
+        assert!(
+            staged_dwo_path.starts_with(&staging_dir),
+            ".dwo-only miss must stage directly in staging_dir: {:?}",
+            staged_dwo_path
+        );
+        assert_eq!(std::fs::read(&staged_dwo_path).unwrap(), dwo_payload);
+        assert!(
+            !out.cas_pinned_digests.contains(&dwo_digest),
+            ".dwo-only miss must not be in cas_pinned_digests"
+        );
+        assert!(
+            !cas.contains_and_touch(&CasBlobKey::new(&dwo_digest, false)),
+            ".dwo-only miss must not be written to local_cas"
+        );
+
+        assert!(out.cas_pinned_digests.contains(&rlib_digest));
+        assert!(out.cas_pinned_digests.contains(&shared_digest));
+        assert!(cas.contains_and_touch(&CasBlobKey::new(&rlib_digest, false)));
+        assert!(cas.contains_and_touch(&CasBlobKey::new(&shared_digest, false)));
+        assert_eq!(
+            std::fs::read(&out.staged_output_files[&rlib_digest]).unwrap(),
+            rlib_payload
+        );
+        assert_eq!(
+            std::fs::read(&out.staged_output_files[&shared_digest]).unwrap(),
+            shared_payload
+        );
+        assert_eq!(
+            out.bytes_downloaded,
+            (dwo_payload.len() + rlib_payload.len() + shared_payload.len()) as u64
+        );
+
+        // Dropping StagedFilesGuard unlinks the direct-staged .dwo file while leaving local_cas intact.
+        drop(out);
+        drop(guard);
+        assert!(
+            !staged_dwo_path.exists(),
+            "dropping StagedFilesGuard must unlink direct-staged .dwo file"
+        );
+        assert!(cas.contains_and_touch(&CasBlobKey::new(&rlib_digest, false)));
+        assert!(cas.contains_and_touch(&CasBlobKey::new(&shared_digest, false)));
+
+        // Re-running with .dwo pre-populated in local_cas serves it via Pass 1.
+        cas.put_bytes(Some(&dwo_digest), false, &dwo_payload, CLIENT_CAS_PIN_GRACE)
+            .unwrap();
+        download_blob_calls.lock().unwrap().clear();
+        let tracker2 = SharedStagedTracker::new();
+        let _guard2 = StagedFilesGuard {
+            tracker: tracker2.clone(),
+        };
+        let out2 = download_action_outputs_staged(
+            &cas_pool,
+            &action_result,
+            HashMap::new(),
+            false,
+            false,
+            &staging_dir,
+            &tracker2,
+            None,
+            0,
+            Some((&state, &coord_url)),
+        )
+        .await
+        .expect("re-run with pre-populated local_cas .dwo should succeed via Pass 1");
+        assert!(
+            out2.cas_pinned_digests.contains(&dwo_digest),
+            "pre-populated .dwo in local_cas must be served via Pass 1 and pinned"
+        );
+        assert!(
+            !out2.staged_output_files[&dwo_digest].starts_with(&staging_dir),
+            "Pass 1 hit should point to local_cas path, not staging_dir"
+        );
+        assert_eq!(
+            std::fs::read(&out2.staged_output_files[&dwo_digest]).unwrap(),
+            dwo_payload
+        );
+        assert_eq!(out2.bytes_downloaded, 0);
+        assert!(download_blob_calls.lock().unwrap().is_empty());
+
+        http_task.abort();
+        grpc_task.abort();
     }
 
     #[tokio::test]
