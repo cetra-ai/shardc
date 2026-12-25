@@ -129,6 +129,10 @@ const MAX_CONCURRENT_VERIFY_CHUNKS: usize = 4;
 const CLIENT_CAS_PIN_GRACE: Duration = Duration::ZERO;
 const MAX_LOCAL_CAS_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 const FIND_MISSING_BLOBS_CHUNK_SIZE: usize = 4_096;
+const PRESIGNED_RANGE_GET_MIN_RAW_BYTES: u64 = 64 * 1024 * 1024;
+const PRESIGNED_RANGE_GET_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
+const PRESIGNED_RANGE_GET_MAX_CONCURRENCY: usize = 8;
+const PRESIGNED_RANGE_GET_MAX_ATTEMPTS: usize = 3;
 
 pub(crate) fn parse_trial_limit_notice(status: &tonic::Status) -> Option<String> {
     if status.code() != Code::ResourceExhausted {
@@ -17327,6 +17331,392 @@ fn decode_presigned_zstd_stream<W: std::io::Write>(
     Ok(bounded.inner)
 }
 
+/// Parses an HTTP `Content-Range` header of the form `bytes <start>-<end>/<total>`
+/// (trimming surrounding ASCII whitespace) and returns `(start, end, total)`.
+/// Returns `None` on malformed, unsatisfied (`bytes */N`), or invalid ranges (`start > end || end >= total`).
+fn parse_http_content_range(header_val: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = header_val.trim();
+    let rest = trimmed.strip_prefix("bytes ")?;
+    let (range_part, total_str) = rest.split_once('/')?;
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start: u64 = start_str.parse().ok()?;
+    let end: u64 = end_str.parse().ok()?;
+    let total: u64 = total_str.parse().ok()?;
+    if start > end || end >= total {
+        return None;
+    }
+    Some((start, end, total))
+}
+
+/// Returns true for transient HTTP statuses worth retrying on a presigned S3 range request.
+fn is_retryable_presigned_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+}
+
+/// RAII wrapper around `VecDeque<JoinHandle<T>>` that aborts all remaining tasks on Drop
+/// (including async cancellation via `tokio::select!` or early `?` returns).
+struct AbortOnDropQueue<T>(VecDeque<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDropQueue<T> {
+    fn new() -> Self {
+        Self(VecDeque::new())
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn push_back(&mut self, handle: tokio::task::JoinHandle<T>) {
+        self.0.push_back(handle);
+    }
+
+    /// Awaits the front handle in place (so dropping the future mid-await still aborts it!),
+    /// popping it only after completion.
+    async fn join_front(&mut self) -> Option<Result<T, tokio::task::JoinError>> {
+        let res = self.0.front_mut()?.await;
+        self.0.pop_front();
+        Some(res)
+    }
+
+    fn abort_all(&mut self) {
+        while let Some(h) = self.0.pop_front() {
+            h.abort();
+        }
+    }
+}
+
+impl<T> Drop for AbortOnDropQueue<T> {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
+async fn finish_presigned_blocking_stream<T>(
+    stream_res: anyhow::Result<bool>,
+    tx: mpsc::Sender<Option<Vec<u8>>>,
+    blocking_handle: tokio::task::JoinHandle<anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    drop(tx);
+    match stream_res {
+        Err(err) => {
+            let _ = blocking_handle.await;
+            Err(err)
+        }
+        Ok(false) => match blocking_handle.await {
+            Ok(Err(e)) => Err(e),
+            Err(je) => Err(anyhow::anyhow!("presigned decode task failed: {je}")),
+            Ok(Ok(_)) => Err(anyhow::anyhow!("presigned decode task exited early")),
+        },
+        Ok(true) => blocking_handle
+            .await
+            .map_err(|je| anyhow::anyhow!("presigned decode task failed: {je}"))?,
+    }
+}
+
+async fn fetch_presigned_range_chunk(
+    http: reqwest::Client,
+    parsed_url: reqwest::Url,
+    r_start: u64,
+    r_end: u64,
+    expected_total: u64,
+) -> anyhow::Result<Vec<u8>> {
+    let expected_len: usize = usize::try_from(
+        r_end
+            .checked_sub(r_start)
+            .and_then(|d| d.checked_add(1))
+            .ok_or_else(|| anyhow::anyhow!("presigned range length overflow"))?,
+    )
+    .map_err(|_| anyhow::anyhow!("presigned range length exceeds usize"))?;
+
+    for attempt in 0..PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+        let mut resp = match http
+            .get(parsed_url.clone())
+            .header(reqwest::header::RANGE, format!("bytes={r_start}-{r_end}"))
+            .send()
+            .await
+            .map_err(|e| e.without_url())
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if attempt + 1 < PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                    continue;
+                }
+                return Err(anyhow::Error::from(err)
+                    .context(format!("presigned HTTP range GET {r_start}-{r_end} failed")));
+            }
+        };
+
+        let status = resp.status();
+        if is_retryable_presigned_status(status) {
+            if attempt + 1 < PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                continue;
+            }
+            anyhow::bail!("presigned HTTP range GET {r_start}-{r_end} returned status {status}");
+        }
+        anyhow::ensure!(
+            status == reqwest::StatusCode::PARTIAL_CONTENT,
+            "presigned HTTP range GET {r_start}-{r_end} returned unexpected status {status}"
+        );
+
+        let content_range_hdr = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!("presigned HTTP 206 missing valid Content-Range header")
+            })?;
+        let (cr_start, cr_end, cr_total) =
+            parse_http_content_range(content_range_hdr).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "presigned HTTP 206 invalid Content-Range header: {content_range_hdr}"
+                )
+            })?;
+        anyhow::ensure!(
+            (cr_start, cr_end, cr_total) == (r_start, r_end, expected_total),
+            "presigned HTTP 206 Content-Range mismatch: expected bytes {r_start}-{r_end}/{expected_total}, got bytes {cr_start}-{cr_end}/{cr_total}"
+        );
+
+        let mut buf = Vec::with_capacity(expected_len);
+        let mut body_err: Option<anyhow::Error> = None;
+        loop {
+            match resp.chunk().await.map_err(|e| e.without_url()) {
+                Ok(Some(chunk)) => {
+                    if !buf
+                        .len()
+                        .checked_add(chunk.len())
+                        .is_some_and(|n| n <= expected_len)
+                    {
+                        anyhow::bail!(
+                            "presigned range response exceeded expected length ({expected_len} bytes)"
+                        );
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    body_err = Some(anyhow::Error::from(err).context(format!(
+                        "presigned HTTP range {r_start}-{r_end} stream read failed"
+                    )));
+                    break;
+                }
+            }
+        }
+        if let Some(err) = body_err {
+            if attempt + 1 < PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                continue;
+            }
+            return Err(err);
+        }
+        if buf.len() != expected_len {
+            if attempt + 1 < PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                continue;
+            }
+            anyhow::bail!(
+                "presigned range response truncated: expected {expected_len} bytes, got {}",
+                buf.len()
+            );
+        }
+        return Ok(buf);
+    }
+
+    anyhow::bail!("presigned HTTP range GET {r_start}-{r_end} exhausted retries")
+}
+
+async fn stream_presigned_zstd_response_to_blocking_parallel_range<T, F>(
+    http: &reqwest::Client,
+    url: &str,
+    expected_digest: &str,
+    chunk_bytes: u64,
+    spawn_writer: F,
+) -> anyhow::Result<T>
+where
+    F: FnOnce(mpsc::Receiver<Option<Vec<u8>>>) -> tokio::task::JoinHandle<anyhow::Result<T>>,
+{
+    anyhow::ensure!(chunk_bytes > 0, "presigned range chunk_bytes must be > 0");
+    let parsed_url = validate_presigned_download_url(url)?;
+    CasStore::validate_digest(expected_digest)?;
+
+    let range0_end = chunk_bytes - 1;
+    let mut resp = {
+        let mut last_resp = None;
+        for attempt in 0..PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+            match http
+                .get(parsed_url.clone())
+                .header(reqwest::header::RANGE, format!("bytes=0-{range0_end}"))
+                .send()
+                .await
+                .map_err(|e| e.without_url())
+            {
+                Ok(r) => {
+                    if is_retryable_presigned_status(r.status()) {
+                        if attempt + 1 < PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+                            tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                            continue;
+                        }
+                        anyhow::bail!("presigned HTTP GET returned status {}", r.status());
+                    }
+                    last_resp = Some(r);
+                    break;
+                }
+                Err(err) => {
+                    if attempt + 1 < PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                        continue;
+                    }
+                    return Err(anyhow::Error::from(err)
+                        .context("presigned HTTP Range 0 GET request failed"));
+                }
+            }
+        }
+        last_resp.ok_or_else(|| anyhow::anyhow!("presigned HTTP Range 0 GET exhausted retries"))?
+    };
+
+    if resp.status() == reqwest::StatusCode::OK {
+        let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>(4);
+        let blocking_handle = spawn_writer(rx);
+
+        let stream_res: anyhow::Result<bool> = async {
+            loop {
+                match resp.chunk().await.map_err(|e| e.without_url()) {
+                    Ok(Some(chunk)) => {
+                        if tx.send(Some(chunk.to_vec())).await.is_err() {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = tx.send(None).await;
+                        return Ok(true);
+                    }
+                    Err(e) => {
+                        return Err(
+                            anyhow::Error::from(e).context("presigned HTTP stream read failed")
+                        );
+                    }
+                }
+            }
+        }
+        .await;
+
+        return finish_presigned_blocking_stream(stream_res, tx, blocking_handle).await;
+    }
+
+    if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        let content_range_hdr = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!("presigned HTTP 206 missing valid Content-Range header")
+            })?;
+        let (r0_start, r0_end, total) =
+            parse_http_content_range(content_range_hdr).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "presigned HTTP 206 invalid Content-Range header: {content_range_hdr}"
+                )
+            })?;
+        anyhow::ensure!(
+            r0_start == 0,
+            "presigned HTTP 206 Range 0 start mismatch: expected 0, got {r0_start}"
+        );
+        let r0_expected_len = r0_end
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("presigned Range 0 end overflow"))?;
+        anyhow::ensure!(
+            r0_expected_len <= total,
+            "presigned Range 0 length {r0_expected_len} exceeds total {total}"
+        );
+
+        let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>(4);
+        let blocking_handle = spawn_writer(rx);
+
+        let mut next_start: u64 = r0_expected_len;
+        let mut in_flight = AbortOnDropQueue::new();
+        let spawn_more_ranges = |in_flight: &mut AbortOnDropQueue<anyhow::Result<Vec<u8>>>,
+                                 next_start: &mut u64| {
+            while in_flight.len() < PRESIGNED_RANGE_GET_MAX_CONCURRENCY && *next_start < total {
+                let r_start = *next_start;
+                let r_end = r_start.saturating_add(chunk_bytes - 1).min(total - 1);
+                *next_start = r_end.saturating_add(1);
+                in_flight.push_back(tokio::spawn(fetch_presigned_range_chunk(
+                    http.clone(),
+                    parsed_url.clone(),
+                    r_start,
+                    r_end,
+                    total,
+                )));
+            }
+        };
+        spawn_more_ranges(&mut in_flight, &mut next_start);
+
+        let stream_res: anyhow::Result<bool> = async {
+            let mut r0_read: u64 = 0;
+            loop {
+                match resp.chunk().await.map_err(|e| e.without_url()) {
+                    Ok(Some(chunk)) => {
+                        let chunk_len = u64::try_from(chunk.len()).map_err(|_| {
+                            anyhow::anyhow!("presigned Range 0 chunk length overflow")
+                        })?;
+                        r0_read = r0_read.checked_add(chunk_len).ok_or_else(|| {
+                            anyhow::anyhow!("presigned Range 0 byte count overflow")
+                        })?;
+                        anyhow::ensure!(
+                            r0_read <= r0_expected_len,
+                            "presigned Range 0 response exceeded expected length ({r0_expected_len} bytes)"
+                        );
+                        if tx.send(Some(chunk.to_vec())).await.is_err() {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(None) => {
+                        anyhow::ensure!(
+                            r0_read == r0_expected_len,
+                            "presigned Range 0 response truncated: expected {r0_expected_len} bytes, got {r0_read}"
+                        );
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(anyhow::Error::from(e)
+                            .context("presigned HTTP Range 0 stream read failed"));
+                    }
+                }
+            }
+
+            while let Some(joined) = in_flight.join_front().await {
+                let range_bytes =
+                    joined.map_err(|je| anyhow::anyhow!("presigned range task failed: {je}"))??;
+                spawn_more_ranges(&mut in_flight, &mut next_start);
+                const MAX_CHANNEL_SLICE_BYTES: usize = 1024 * 1024;
+                if range_bytes.len() <= MAX_CHANNEL_SLICE_BYTES {
+                    if tx.send(Some(range_bytes)).await.is_err() {
+                        return Ok(false);
+                    }
+                } else {
+                    for slice in range_bytes.chunks(MAX_CHANNEL_SLICE_BYTES) {
+                        if tx.send(Some(slice.to_vec())).await.is_err() {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+
+            let _ = tx.send(None).await;
+            Ok(true)
+        }
+        .await;
+
+        in_flight.abort_all();
+        return finish_presigned_blocking_stream(stream_res, tx, blocking_handle).await;
+    }
+
+    anyhow::bail!("presigned HTTP GET returned status {}", resp.status())
+}
+
 async fn stream_presigned_zstd_response_to_blocking<T, F>(
     http: &reqwest::Client,
     url: &str,
@@ -17375,21 +17765,7 @@ where
     }
     .await;
 
-    drop(tx);
-    match stream_res {
-        Err(err) => {
-            let _ = blocking_handle.await;
-            Err(err)
-        }
-        Ok(false) => match blocking_handle.await {
-            Ok(Err(e)) => Err(e),
-            Err(je) => Err(anyhow::anyhow!("presigned decode task failed: {je}")),
-            Ok(Ok(_)) => Err(anyhow::anyhow!("presigned decode task exited early")),
-        },
-        Ok(true) => blocking_handle
-            .await
-            .map_err(|je| anyhow::anyhow!("presigned decode task failed: {je}"))?,
-    }
+    finish_presigned_blocking_stream(stream_res, tx, blocking_handle).await
 }
 
 pub(crate) async fn download_verified_blob_from_presigned_url_to_staging(
@@ -17403,7 +17779,7 @@ pub(crate) async fn download_verified_blob_from_presigned_url_to_staging(
     let staging_dir = staging_dir.to_path_buf();
     let digest_owned = expected_digest.to_string();
     let tracker_owned = tracker.cloned();
-    stream_presigned_zstd_response_to_blocking(http, url, expected_digest, move |rx| {
+    let spawn_writer = move |rx| {
         tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
             struct UnlinkOnDrop {
                 path: Option<PathBuf>,
@@ -17450,8 +17826,19 @@ pub(crate) async fn download_verified_blob_from_presigned_url_to_staging(
             unlink_guard.path = None;
             Ok(path)
         })
-    })
-    .await
+    };
+    if expected_size >= PRESIGNED_RANGE_GET_MIN_RAW_BYTES {
+        stream_presigned_zstd_response_to_blocking_parallel_range(
+            http,
+            url,
+            expected_digest,
+            PRESIGNED_RANGE_GET_CHUNK_BYTES,
+            spawn_writer,
+        )
+        .await
+    } else {
+        stream_presigned_zstd_response_to_blocking(http, url, expected_digest, spawn_writer).await
+    }
 }
 
 async fn download_verified_blob_from_presigned_url_to_cas(
@@ -17464,7 +17851,7 @@ async fn download_verified_blob_from_presigned_url_to_cas(
 ) -> anyhow::Result<PinGuard> {
     let cas_c = Arc::clone(cas);
     let digest_owned = expected_digest.to_string();
-    stream_presigned_zstd_response_to_blocking(http, url, expected_digest, move |rx| {
+    let spawn_writer = move |rx| {
         tokio::task::spawn_blocking(move || -> anyhow::Result<PinGuard> {
             let writer = cas_c.begin_write(digest_owned.clone(), is_executable)?;
             let io_writer = CasIoWriter {
@@ -17486,8 +17873,19 @@ async fn download_verified_blob_from_presigned_url_to_cas(
             );
             Ok(guard)
         })
-    })
-    .await
+    };
+    if expected_size >= PRESIGNED_RANGE_GET_MIN_RAW_BYTES {
+        stream_presigned_zstd_response_to_blocking_parallel_range(
+            http,
+            url,
+            expected_digest,
+            PRESIGNED_RANGE_GET_CHUNK_BYTES,
+            spawn_writer,
+        )
+        .await
+    } else {
+        stream_presigned_zstd_response_to_blocking(http, url, expected_digest, spawn_writer).await
+    }
 }
 
 async fn try_pin_local_cas_blob_or_copy_exec(
@@ -17858,6 +18256,89 @@ async fn download_action_outputs_staged(
     .await
 }
 
+/// Returns `true` when a network-miss blob should be downloaded directly to
+/// `staging_dir` (for O(1) `fs::rename` materialization) rather than written
+/// into `local_cas` and copied a second time on non-CoW filesystems (ext4).
+fn should_bypass_local_cas_for_staged_miss(
+    all_outputs_are_dwo: bool,
+    expected_size: u64,
+) -> bool {
+    all_outputs_are_dwo || (cfg!(target_os = "linux") && expected_size > MAX_LOCAL_CAS_BLOB_BYTES)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_direct_staged_output_blob(
+    client: CasServiceClient<CoordinatorChannel>,
+    http_client: reqwest::Client,
+    digest: String,
+    expected_size: u64,
+    staging_dir: PathBuf,
+    tracker: SharedStagedTracker,
+    presigned_url: Option<String>,
+    direct_attempt: Option<(DirectCasPool, (String, String))>,
+    preferred_zstd_level: u32,
+    grpc_sem: Arc<Semaphore>,
+) -> Result<PathBuf, OutputDownloadError> {
+    if let Some(url) = presigned_url {
+        match download_verified_blob_from_presigned_url_to_staging(
+            &http_client,
+            &url,
+            &digest,
+            expected_size,
+            &staging_dir,
+            Some(&tracker),
+        )
+        .await
+        {
+            Ok(path) => return Ok(path),
+            Err(err) => {
+                tracing::debug!(
+                    %digest,
+                    error = %err,
+                    "presigned HTTP staged download failed; falling back to direct/gRPC CAS"
+                );
+            }
+        }
+    }
+    let _grpc_permit = grpc_sem
+        .acquire_owned()
+        .await
+        .expect("grpc_sem not closed");
+    fetch_with_direct_fallback(
+        &digest,
+        direct_attempt,
+        |direct_client, token, header_timeout| {
+            let digest = &digest;
+            let dir = &staging_dir;
+            let tr = &tracker;
+            async move {
+                download_verified_blob_to_file_with_options(
+                    &direct_client,
+                    digest,
+                    expected_size,
+                    dir,
+                    Some(tr),
+                    Some(&token),
+                    Some(header_timeout),
+                    preferred_zstd_level,
+                )
+                .await
+            }
+        },
+        || {
+            download_verified_blob_to_file(
+                &client,
+                &digest,
+                expected_size,
+                &staging_dir,
+                Some(&tracker),
+                preferred_zstd_level,
+            )
+        },
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_action_outputs_staged_with_skip(
     cas_pool: &CasChannelPool,
@@ -17874,6 +18355,7 @@ async fn download_action_outputs_staged_with_skip(
 ) -> Result<DownloadedActionOutputs, OutputDownloadError> {
     let mut expected_sizes: HashMap<String, u64> = HashMap::with_capacity(result.outputs.len());
     let mut digest_is_exec: HashMap<String, bool> = HashMap::with_capacity(result.outputs.len());
+    let mut digest_all_dwo: HashMap<String, bool> = HashMap::with_capacity(result.outputs.len());
     let mut unique_outputs: Vec<(String, u64)> = Vec::with_capacity(result.outputs.len());
     let mut skipped_digests: HashSet<&str> = HashSet::new();
     let mut thin_target_bytes_avoided: u64 = 0;
@@ -17888,6 +18370,7 @@ async fn download_action_outputs_staged_with_skip(
             }
             continue;
         }
+        let is_dwo = crate::stub::is_dwo_output(&output.rel_path);
         if let Some(&existing_size) = expected_sizes.get(&output.digest) {
             if existing_size != output.size_bytes {
                 return Err(OutputDownloadError::Other(anyhow::anyhow!(
@@ -17900,10 +18383,14 @@ async fn download_action_outputs_staged_with_skip(
             if let Some(exec_flag) = digest_is_exec.get_mut(&output.digest) {
                 *exec_flag |= output.is_executable;
             }
+            if let Some(all_dwo) = digest_all_dwo.get_mut(&output.digest) {
+                *all_dwo &= is_dwo;
+            }
             continue;
         }
         expected_sizes.insert(output.digest.clone(), output.size_bytes);
         digest_is_exec.insert(output.digest.clone(), output.is_executable);
+        digest_all_dwo.insert(output.digest.clone(), is_dwo);
         unique_outputs.push((output.digest.clone(), output.size_bytes));
     }
 
@@ -17956,7 +18443,14 @@ async fn download_action_outputs_staged_with_skip(
             }
         }
 
-        // Pass 2: deduplicate network fetches via daemon singleflight into `CasStore`.
+        // Pass 2: deduplicate network fetches via daemon singleflight into `CasStore`,
+        // bypassing `local_cas` directly to `staging_dir` for `.dwo`-only and large
+        // Linux blobs while keeping single-loop LPT dispatch order and `grpc_sem` cap.
+        enum Pass2Outcome {
+            LocalCas(LocalCasFetchResult),
+            DirectStaged(PathBuf),
+        }
+
         miss_outputs.sort_by(|a, b| b.1.cmp(&a.1));
         let miss_digests: Vec<String> = miss_outputs.iter().map(|(d, _, _)| d.clone()).collect();
         let mut presigned_urls = cas_pool.fetch_presigned_download_urls(&miss_digests).await;
@@ -17966,12 +18460,28 @@ async fn download_action_outputs_staged_with_skip(
             MAX_CONCURRENT_PRESIGNED_CLIENT_DOWNLOADS
         };
         let grpc_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS));
-        let mut join_set: JoinSet<Result<(String, u64, LocalCasFetchResult), OutputDownloadError>> =
+        let mut join_set: JoinSet<Result<(String, u64, Pass2Outcome), OutputDownloadError>> =
             JoinSet::new();
+        let mut record_pass2_outcome = |d: String, sz: u64, outcome: Pass2Outcome| {
+            match outcome {
+                Pass2Outcome::LocalCas(res) => {
+                    if res.fetched_from_network {
+                        bytes_downloaded = bytes_downloaded.saturating_add(sz);
+                    }
+                    staged_output_files.insert(d.clone(), res.path);
+                    cas_pinned_digests.insert(d);
+                    cas_pin_guards.push(res.pin);
+                }
+                Pass2Outcome::DirectStaged(path) => {
+                    bytes_downloaded = bytes_downloaded.saturating_add(sz);
+                    staged_output_files.insert(d, path);
+                }
+            }
+        };
 
         for (digest, expected_size, is_exec) in miss_outputs {
             while join_set.len() >= max_in_flight {
-                let (d, sz, res) = join_set
+                let (d, sz, outcome) = join_set
                     .join_next()
                     .await
                     .expect("join_set non-empty")
@@ -17980,53 +18490,67 @@ async fn download_action_outputs_staged_with_skip(
                             "output download task failed: {e}"
                         ))
                     })??;
-                if res.fetched_from_network {
-                    bytes_downloaded = bytes_downloaded.saturating_add(sz);
-                }
-                staged_output_files.insert(d.clone(), res.path);
-                cas_pinned_digests.insert(d);
-                cas_pin_guards.push(res.pin);
+                record_pass2_outcome(d, sz, outcome);
             }
-            let cas_c = Arc::clone(cas);
-            let in_flight_c = Arc::clone(&state.in_flight_downloads);
+            let all_dwo = digest_all_dwo.get(&digest).copied().unwrap_or(false);
+            let bypass_local_cas =
+                should_bypass_local_cas_for_staged_miss(all_dwo, expected_size);
             let client = cas_pool.next_client();
             let http_client = cas_pool.http_client.clone();
-            let coord_url = coordinator_url.to_string();
             let presigned_url = presigned_urls.remove(&digest);
             let direct_attempt = direct_pool_opt
                 .as_ref()
                 .and_then(|pool| direct_hints.remove(&digest).map(|hint| (pool.clone(), hint)));
             let grpc_sem_c = Arc::clone(&grpc_sem);
-            join_set.spawn(async move {
-                let res = fetch_or_pin_local_cas_blob(
-                    cas_c,
-                    in_flight_c,
-                    client,
-                    http_client,
-                    coord_url,
-                    digest.clone(),
-                    expected_size,
-                    is_exec,
-                    presigned_url,
-                    direct_attempt,
-                    preferred_zstd_level,
-                    Some(grpc_sem_c),
-                )
-                .await?;
-                Ok((digest, expected_size, res))
-            });
+            if bypass_local_cas {
+                let dir = staging_dir.to_path_buf();
+                let tr = tracker.clone();
+                join_set.spawn(async move {
+                    let path = download_direct_staged_output_blob(
+                        client,
+                        http_client,
+                        digest.clone(),
+                        expected_size,
+                        dir,
+                        tr,
+                        presigned_url,
+                        direct_attempt,
+                        preferred_zstd_level,
+                        grpc_sem_c,
+                    )
+                    .await?;
+                    Ok((digest, expected_size, Pass2Outcome::DirectStaged(path)))
+                });
+            } else {
+                let cas_c = Arc::clone(cas);
+                let in_flight_c = Arc::clone(&state.in_flight_downloads);
+                let coord_url = coordinator_url.to_string();
+                join_set.spawn(async move {
+                    let res = fetch_or_pin_local_cas_blob(
+                        cas_c,
+                        in_flight_c,
+                        client,
+                        http_client,
+                        coord_url,
+                        digest.clone(),
+                        expected_size,
+                        is_exec,
+                        presigned_url,
+                        direct_attempt,
+                        preferred_zstd_level,
+                        Some(grpc_sem_c),
+                    )
+                    .await?;
+                    Ok((digest, expected_size, Pass2Outcome::LocalCas(res)))
+                });
+            }
         }
 
         while let Some(joined) = join_set.join_next().await {
-            let (d, sz, res) = joined.map_err(|e| {
+            let (d, sz, outcome) = joined.map_err(|e| {
                 OutputDownloadError::Other(anyhow::anyhow!("output download task failed: {e}"))
             })??;
-            if res.fetched_from_network {
-                bytes_downloaded = bytes_downloaded.saturating_add(sz);
-            }
-            staged_output_files.insert(d.clone(), res.path);
-            cas_pinned_digests.insert(d);
-            cas_pin_guards.push(res.pin);
+            record_pass2_outcome(d, sz, outcome);
         }
     } else {
         pending_outputs.sort_by(|a, b| b.1.cmp(&a.1));
@@ -18066,62 +18590,17 @@ async fn download_action_outputs_staged_with_skip(
                 .and_then(|pool| direct_hints.remove(&digest).map(|hint| (pool.clone(), hint)));
             let grpc_sem_c = Arc::clone(&grpc_sem);
             join_set.spawn(async move {
-                if let Some(url) = presigned_url {
-                    match download_verified_blob_from_presigned_url_to_staging(
-                        &http_client,
-                        &url,
-                        &digest,
-                        expected_size,
-                        &dir,
-                        Some(&tr),
-                    )
-                    .await
-                    {
-                        Ok(path) => return Ok((digest, expected_size, path)),
-                        Err(err) => {
-                            tracing::debug!(
-                                %digest,
-                                error = %err,
-                                "presigned HTTP staged download failed; falling back to direct/gRPC CAS"
-                            );
-                        }
-                    }
-                }
-                let _grpc_permit = grpc_sem_c
-                    .acquire_owned()
-                    .await
-                    .expect("grpc_sem not closed");
-                let path = fetch_with_direct_fallback(
-                    &digest,
+                let path = download_direct_staged_output_blob(
+                    client,
+                    http_client,
+                    digest.clone(),
+                    expected_size,
+                    dir,
+                    tr,
+                    presigned_url,
                     direct_attempt,
-                    |direct_client, token, header_timeout| {
-                        let digest = &digest;
-                        let dir = &dir;
-                        let tr = &tr;
-                        async move {
-                            download_verified_blob_to_file_with_options(
-                                &direct_client,
-                                digest,
-                                expected_size,
-                                dir,
-                                Some(tr),
-                                Some(&token),
-                                Some(header_timeout),
-                                preferred_zstd_level,
-                            )
-                            .await
-                        }
-                    },
-                    || {
-                        download_verified_blob_to_file(
-                            &client,
-                            &digest,
-                            expected_size,
-                            &dir,
-                            Some(&tr),
-                            preferred_zstd_level,
-                        )
-                    },
+                    preferred_zstd_level,
+                    grpc_sem_c,
                 )
                 .await?;
                 Ok((digest, expected_size, path))
@@ -42229,6 +42708,317 @@ esac
         server_task.abort();
     }
 
+    #[test]
+    fn parse_http_content_range_valid_and_invalid() {
+        assert_eq!(
+            parse_http_content_range("bytes 0-99/1000"),
+            Some((0, 99, 1000))
+        );
+        assert_eq!(
+            parse_http_content_range("  bytes 0-99/1000  "),
+            Some((0, 99, 1000))
+        );
+        assert_eq!(parse_http_content_range("bytes 0-0/1"), Some((0, 0, 1)));
+
+        assert_eq!(parse_http_content_range("bytes 100-99/1000"), None);
+        assert_eq!(parse_http_content_range("bytes 0-1000/1000"), None);
+        assert_eq!(parse_http_content_range("bytes */1000"), None);
+        assert_eq!(parse_http_content_range("0-99/1000"), None);
+        assert_eq!(parse_http_content_range("bytes a-99/1000"), None);
+        assert_eq!(parse_http_content_range("bytes 0-b/1000"), None);
+        assert_eq!(parse_http_content_range("bytes 0-99/c"), None);
+        assert_eq!(parse_http_content_range(""), None);
+    }
+
+    #[tokio::test]
+    async fn stream_presigned_parallel_range_handles_206_multi_part_200_fallback_and_retry() {
+        use tokio::net::TcpListener;
+
+        // Deterministic incompressible pseudorandom payload (256 KiB) via xorshift64.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut raw_payload = Vec::with_capacity(256 * 1024);
+        for _ in 0..(256 * 1024 / 8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            raw_payload.extend_from_slice(&state.to_le_bytes());
+        }
+        let expected_digest = blake3::hash(&raw_payload).to_hex().to_string();
+        let expected_size = raw_payload.len() as u64;
+        let zstd_bytes = zstd::encode_all(raw_payload.as_slice(), 0).unwrap();
+        let chunk_bytes: u64 = 64 * 1024;
+        assert!(
+            zstd_bytes.len() > 3 * (chunk_bytes as usize),
+            "expected >= 4 ranges, got compressed len {}",
+            zstd_bytes.len()
+        );
+
+        #[derive(Clone, Copy)]
+        enum RangeMode {
+            Multi206WithRetry,
+            Fallback200,
+            Single206,
+            TruncatedRange1,
+            MismatchedContentRange,
+            OversizeRange1,
+        }
+
+        let mode = Arc::new(std::sync::Mutex::new(RangeMode::Multi206WithRetry));
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let injected_503 = Arc::new(AtomicBool::new(false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+        let server_mode = Arc::clone(&mode);
+        let server_req_count = Arc::clone(&req_count);
+        let server_injected_503 = Arc::clone(&injected_503);
+        let server_body = Arc::new(zstd_bytes.clone());
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode = *server_mode.lock().unwrap();
+                let req_count = Arc::clone(&server_req_count);
+                let injected_503 = Arc::clone(&server_injected_503);
+                let body = Arc::clone(&server_body);
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&tmp[..n]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                                    || req_buf.len() > 16 * 1024
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    req_count.fetch_add(1, Ordering::SeqCst);
+
+                    let req_str = String::from_utf8_lossy(&req_buf);
+                    let range_hdr = req_str.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    });
+
+                    let parsed_range = range_hdr.as_deref().and_then(|h| {
+                        let rest = h.strip_prefix("bytes=")?;
+                        let (s, e) = rest.split_once('-')?;
+                        Some((s.parse::<usize>().ok()?, e.parse::<usize>().ok()?))
+                    });
+
+                    let total = body.len();
+                    match mode {
+                        RangeMode::Fallback200 => {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(&body).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        RangeMode::Multi206WithRetry | RangeMode::Single206 => {
+                            let (r_start, req_end) = parsed_range.unwrap_or((0, total - 1));
+                            let r_end = req_end.min(total - 1);
+                            if matches!(mode, RangeMode::Multi206WithRetry)
+                                && r_start == 2 * 64 * 1024
+                                && !injected_503.swap(true, Ordering::SeqCst)
+                            {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                                let _ = stream.shutdown().await;
+                                return;
+                            }
+                            let slice = &body[r_start..=r_end];
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {r_start}-{r_end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(slice).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        RangeMode::TruncatedRange1 => {
+                            let (r_start, req_end) = parsed_range.unwrap_or((0, total - 1));
+                            let r_end = req_end.min(total - 1);
+                            let slice = &body[r_start..=r_end];
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {r_start}-{r_end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            if r_start == 0 {
+                                let _ = stream.write_all(slice).await;
+                                let _ = stream.shutdown().await;
+                            } else {
+                                let _ = stream.write_all(&slice[..slice.len() / 2]).await;
+                                let _ = stream.flush().await;
+                                drop(stream);
+                            }
+                        }
+                        RangeMode::MismatchedContentRange => {
+                            let (r_start, req_end) = parsed_range.unwrap_or((0, total - 1));
+                            let r_end = req_end.min(total - 1);
+                            let slice = &body[r_start..=r_end];
+                            let reported_total = if r_start == 0 { total } else { total + 1 };
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {r_start}-{r_end}/{reported_total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(slice).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        RangeMode::OversizeRange1 => {
+                            let (r_start, req_end) = parsed_range.unwrap_or((0, total - 1));
+                            let r_end = req_end.min(total - 1);
+                            let slice = &body[r_start..=r_end];
+                            if r_start == 0 {
+                                let header = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {r_start}-{r_end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    slice.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes()).await;
+                                let _ = stream.write_all(slice).await;
+                            } else {
+                                let extra_len = slice.len() + 16;
+                                let header = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {r_start}-{r_end}/{total}\r\nContent-Length: {extra_len}\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(header.as_bytes()).await;
+                                let _ = stream.write_all(slice).await;
+                                let _ = stream.write_all(&[0xABu8; 16]).await;
+                            }
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+
+        let url = format!("{base_url}/blob?X-Amz-Signature=supersecret");
+
+        // 1. 206 multi-range + transient 503 retry on range 2 attempt 1.
+        *mode.lock().unwrap() = RangeMode::Multi206WithRetry;
+        req_count.store(0, Ordering::SeqCst);
+        injected_503.store(false, Ordering::SeqCst);
+        let digest_c = expected_digest.to_string();
+        let out_multi = stream_presigned_zstd_response_to_blocking_parallel_range(
+            &http,
+            &url,
+            &expected_digest,
+            chunk_bytes,
+            move |rx| {
+                tokio::task::spawn_blocking(move || {
+                    decode_presigned_zstd_stream(rx, &digest_c, expected_size, Vec::new())
+                })
+            },
+        )
+        .await
+        .expect("206 multi-range download with 503 retry should succeed");
+        assert!(
+            injected_503.load(Ordering::SeqCst),
+            "503 must have been injected"
+        );
+        assert_eq!(out_multi, raw_payload);
+        assert_eq!(blake3::hash(&out_multi).to_hex().as_str(), expected_digest);
+
+        // 2. 200 OK fallback.
+        *mode.lock().unwrap() = RangeMode::Fallback200;
+        let digest_c = expected_digest.to_string();
+        let out_200 = stream_presigned_zstd_response_to_blocking_parallel_range(
+            &http,
+            &url,
+            &expected_digest,
+            chunk_bytes,
+            move |rx| {
+                tokio::task::spawn_blocking(move || {
+                    decode_presigned_zstd_stream(rx, &digest_c, expected_size, Vec::new())
+                })
+            },
+        )
+        .await
+        .expect("200 OK fallback should succeed");
+        assert_eq!(out_200, raw_payload);
+        assert_eq!(blake3::hash(&out_200).to_hex().as_str(), expected_digest);
+
+        // 3. Single-range 206 (total <= chunk_bytes) -> exactly 1 request.
+        *mode.lock().unwrap() = RangeMode::Single206;
+        req_count.store(0, Ordering::SeqCst);
+        let digest_c = expected_digest.to_string();
+        let single_chunk_bytes = (zstd_bytes.len() as u64) + 1024;
+        let out_single = stream_presigned_zstd_response_to_blocking_parallel_range(
+            &http,
+            &url,
+            &expected_digest,
+            single_chunk_bytes,
+            move |rx| {
+                tokio::task::spawn_blocking(move || {
+                    decode_presigned_zstd_stream(rx, &digest_c, expected_size, Vec::new())
+                })
+            },
+        )
+        .await
+        .expect("single-range 206 should succeed");
+        assert_eq!(req_count.load(Ordering::SeqCst), 1);
+        assert_eq!(out_single, raw_payload);
+        assert_eq!(blake3::hash(&out_single).to_hex().as_str(), expected_digest);
+
+        // 4. Truncated range / mismatched Content-Range / oversize range all fail cleanly
+        //    and NEVER leak URL query parameters.
+        for bad_mode in [
+            RangeMode::TruncatedRange1,
+            RangeMode::MismatchedContentRange,
+            RangeMode::OversizeRange1,
+        ] {
+            *mode.lock().unwrap() = bad_mode;
+            let digest_c = expected_digest.to_string();
+            let err = stream_presigned_zstd_response_to_blocking_parallel_range(
+                &http,
+                &url,
+                &expected_digest,
+                chunk_bytes,
+                move |rx| {
+                    tokio::task::spawn_blocking(move || {
+                        decode_presigned_zstd_stream(rx, &digest_c, expected_size, Vec::new())
+                    })
+                },
+            )
+            .await
+            .expect_err("corrupt range response must fail");
+            let err_str = format!("{err:#}");
+            assert!(
+                !err_str.contains("supersecret") && !err_str.contains("X-Amz-Signature"),
+                "error leaked presigned URL query param: {err_str}"
+            );
+        }
+
+        server_task.abort();
+    }
+
     #[tokio::test]
     async fn download_action_outputs_staged_uses_presigned_http_and_falls_back_on_error() {
         use crate::proto::cas_service_server::{CasService, CasServiceServer};
@@ -43545,6 +44335,384 @@ esac
 
         http_task_bc.abort();
         grpc_task_bc.abort();
+    }
+
+    #[test]
+    fn should_bypass_local_cas_for_staged_miss_respects_dwo_shared_digest_and_size() {
+        assert!(should_bypass_local_cas_for_staged_miss(true, 0));
+        assert!(should_bypass_local_cas_for_staged_miss(true, 4096));
+        assert!(should_bypass_local_cas_for_staged_miss(
+            true,
+            MAX_LOCAL_CAS_BLOB_BYTES
+        ));
+        assert!(should_bypass_local_cas_for_staged_miss(
+            true,
+            MAX_LOCAL_CAS_BLOB_BYTES + 1
+        ));
+
+        assert!(!should_bypass_local_cas_for_staged_miss(false, 0));
+        assert!(!should_bypass_local_cas_for_staged_miss(false, 4096));
+        assert!(!should_bypass_local_cas_for_staged_miss(
+            false,
+            MAX_LOCAL_CAS_BLOB_BYTES
+        ));
+        assert_eq!(
+            should_bypass_local_cas_for_staged_miss(false, MAX_LOCAL_CAS_BLOB_BYTES + 1),
+            cfg!(target_os = "linux")
+        );
+    }
+
+    #[tokio::test]
+    async fn download_action_outputs_staged_bypasses_local_cas_for_dwo_misses_and_keeps_rlib_in_cas()
+    {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            FindMissingBlobsResponse, PresignedBlobUrl, ReleaseSessionLeaseResponse,
+            RenewSessionLeaseResponse, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct BypassTestCas {
+            blobs: Arc<HashMap<String, Vec<u8>>>,
+            presigned_urls: Arc<HashMap<String, String>>,
+            download_blob_calls: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for BypassTestCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                let digest = request.into_inner().digest;
+                self.download_blob_calls
+                    .lock()
+                    .unwrap()
+                    .push(digest.clone());
+                let Some(bytes) = self.blobs.get(&digest) else {
+                    return Err(tonic::Status::not_found(digest));
+                };
+                let chunks = encode_blob_chunks(&digest, bytes)
+                    .map_err(|e| tonic::Status::internal(e.to_string()))?;
+                let (tx, rx) = mpsc::channel(8);
+                tokio::spawn(async move {
+                    for c in chunks {
+                        let _ = tx.send(Ok(c)).await;
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                let mut urls = Vec::new();
+                for digest in request.into_inner().digests {
+                    if let Some(url) = self.presigned_urls.get(&digest) {
+                        let raw_size_bytes =
+                            self.blobs.get(&digest).map_or(0, |b| b.len() as u64);
+                        urls.push(PresignedBlobUrl {
+                            digest,
+                            url: url.clone(),
+                            raw_size_bytes,
+                            expires_at_unix_secs: 0,
+                        });
+                    }
+                }
+                Ok(tonic::Response::new(
+                    crate::proto::GetPresignedDownloadUrlsResponse { urls },
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let dwo_payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let dwo_digest = blake3::hash(&dwo_payload).to_hex().to_string();
+        let dwo_zstd = zstd::encode_all(dwo_payload.as_slice(), 0).unwrap();
+
+        let rlib_payload: Vec<u8> = (0..6144).map(|i| ((i * 7) % 241) as u8).collect();
+        let rlib_digest = blake3::hash(&rlib_payload).to_hex().to_string();
+        let rlib_zstd = zstd::encode_all(rlib_payload.as_slice(), 0).unwrap();
+
+        let shared_payload: Vec<u8> = (0..5120).map(|i| ((i * 11) % 239) as u8).collect();
+        let shared_digest = blake3::hash(&shared_payload).to_hex().to_string();
+
+        let mut routes = HashMap::new();
+        routes.insert("/dwo".to_string(), MockHttpRoute::Ok(dwo_zstd));
+        routes.insert("/rlib".to_string(), MockHttpRoute::Ok(rlib_zstd));
+        let (http_base, http_task) = spawn_mock_presigned_http_server(routes).await;
+
+        let mut blobs = HashMap::new();
+        blobs.insert(dwo_digest.clone(), dwo_payload.clone());
+        blobs.insert(rlib_digest.clone(), rlib_payload.clone());
+        blobs.insert(shared_digest.clone(), shared_payload.clone());
+
+        let mut presigned_urls = HashMap::new();
+        presigned_urls.insert(dwo_digest.clone(), format!("{http_base}/dwo"));
+        presigned_urls.insert(rlib_digest.clone(), format!("{http_base}/rlib"));
+
+        let download_blob_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock_cas = BypassTestCas {
+            blobs: Arc::new(blobs),
+            presigned_urls: Arc::new(presigned_urls),
+            download_blob_calls: Arc::clone(&download_blob_calls),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let grpc_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let channel = Endpoint::from_shared(coord_url.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_pool = CasChannelPool::from_single_channel(
+            1,
+            crate::transport::wrap_unauthenticated_channel(channel),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(
+            dir.path().join("cas-test"),
+            CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let mut state = make_daemon_state_for_test(dir.path());
+        Arc::get_mut(&mut state).unwrap().local_cas = Some(Arc::clone(&cas));
+
+        let action_result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "target/only_dwo.dwo".to_string(),
+                    digest: dwo_digest.clone(),
+                    size_bytes: dwo_payload.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "target/libfoo.rlib".to_string(),
+                    digest: rlib_digest.clone(),
+                    size_bytes: rlib_payload.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "target/shared.dwo".to_string(),
+                    digest: shared_digest.clone(),
+                    size_bytes: shared_payload.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "target/shared.rmeta".to_string(),
+                    digest: shared_digest.clone(),
+                    size_bytes: shared_payload.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+
+        let staging_dir = dir.path().join("staging-out");
+        let tracker = SharedStagedTracker::new();
+        let guard = StagedFilesGuard {
+            tracker: tracker.clone(),
+        };
+
+        let out = download_action_outputs_staged(
+            &cas_pool,
+            &action_result,
+            HashMap::new(),
+            false,
+            false,
+            &staging_dir,
+            &tracker,
+            None,
+            0,
+            Some((&state, &coord_url)),
+        )
+        .await
+        .expect("staged download with dwo bypass and local_cas outputs should succeed");
+
+        let staged_dwo_path = out.staged_output_files[&dwo_digest].clone();
+        assert!(
+            staged_dwo_path.starts_with(&staging_dir),
+            ".dwo-only miss must stage directly in staging_dir: {:?}",
+            staged_dwo_path
+        );
+        assert_eq!(std::fs::read(&staged_dwo_path).unwrap(), dwo_payload);
+        assert!(
+            !out.cas_pinned_digests.contains(&dwo_digest),
+            ".dwo-only miss must not be in cas_pinned_digests"
+        );
+        assert!(
+            !cas.contains_and_touch(&CasBlobKey::new(&dwo_digest, false)),
+            ".dwo-only miss must not be written to local_cas"
+        );
+
+        assert!(out.cas_pinned_digests.contains(&rlib_digest));
+        assert!(out.cas_pinned_digests.contains(&shared_digest));
+        assert!(cas.contains_and_touch(&CasBlobKey::new(&rlib_digest, false)));
+        assert!(cas.contains_and_touch(&CasBlobKey::new(&shared_digest, false)));
+        assert_eq!(
+            std::fs::read(&out.staged_output_files[&rlib_digest]).unwrap(),
+            rlib_payload
+        );
+        assert_eq!(
+            std::fs::read(&out.staged_output_files[&shared_digest]).unwrap(),
+            shared_payload
+        );
+        assert_eq!(
+            out.bytes_downloaded,
+            (dwo_payload.len() + rlib_payload.len() + shared_payload.len()) as u64
+        );
+
+        // Dropping StagedFilesGuard unlinks the direct-staged .dwo file while leaving local_cas intact.
+        drop(out);
+        drop(guard);
+        assert!(
+            !staged_dwo_path.exists(),
+            "dropping StagedFilesGuard must unlink direct-staged .dwo file"
+        );
+        assert!(cas.contains_and_touch(&CasBlobKey::new(&rlib_digest, false)));
+        assert!(cas.contains_and_touch(&CasBlobKey::new(&shared_digest, false)));
+
+        // Re-running with .dwo pre-populated in local_cas serves it via Pass 1.
+        cas.put_bytes(Some(&dwo_digest), false, &dwo_payload, CLIENT_CAS_PIN_GRACE)
+            .unwrap();
+        download_blob_calls.lock().unwrap().clear();
+        let tracker2 = SharedStagedTracker::new();
+        let _guard2 = StagedFilesGuard {
+            tracker: tracker2.clone(),
+        };
+        let out2 = download_action_outputs_staged(
+            &cas_pool,
+            &action_result,
+            HashMap::new(),
+            false,
+            false,
+            &staging_dir,
+            &tracker2,
+            None,
+            0,
+            Some((&state, &coord_url)),
+        )
+        .await
+        .expect("re-run with pre-populated local_cas .dwo should succeed via Pass 1");
+        assert!(
+            out2.cas_pinned_digests.contains(&dwo_digest),
+            "pre-populated .dwo in local_cas must be served via Pass 1 and pinned"
+        );
+        assert!(
+            !out2.staged_output_files[&dwo_digest].starts_with(&staging_dir),
+            "Pass 1 hit should point to local_cas path, not staging_dir"
+        );
+        assert_eq!(
+            std::fs::read(&out2.staged_output_files[&dwo_digest]).unwrap(),
+            dwo_payload
+        );
+        assert_eq!(out2.bytes_downloaded, 0);
+        assert!(download_blob_calls.lock().unwrap().is_empty());
+
+        http_task.abort();
+        grpc_task.abort();
     }
 
     #[tokio::test]
