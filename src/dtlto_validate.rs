@@ -562,11 +562,13 @@ pub fn compute_dtlto_object_cache_key(
         feed_len_prefixed_str(&mut h, &job.canonical_index_digest);
     }
 
-    let sorted_imports: BTreeSet<(&str, &str)> = job
+    let mut sorted_imports: Vec<(&str, &str)> = job
         .imports
         .iter()
         .map(|imp| (imp.name.as_str(), imp.digest.as_str()))
         .collect();
+    sorted_imports.sort_unstable();
+    sorted_imports.dedup();
     h.update(&(sorted_imports.len() as u64).to_le_bytes());
     for (name, imp_digest) in sorted_imports {
         feed_len_prefixed_str(&mut h, name);
@@ -1031,6 +1033,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(k_base, k_reordered);
+
+        // Both adjacent and non-adjacent duplicate (name, digest) imports must match deduplicated imports.
+        let mut adj_dup_job = base_job.clone();
+        adj_dup_job.imports = vec![
+            ThinLtoImportInput {
+                name: "imp_a.bc".to_string(),
+                digest: digest('c'),
+            },
+            ThinLtoImportInput {
+                name: "imp_a.bc".to_string(),
+                digest: digest('c'),
+            },
+            ThinLtoImportInput {
+                name: "imp_b.bc".to_string(),
+                digest: digest('d'),
+            },
+            ThinLtoImportInput {
+                name: "imp_b.bc".to_string(),
+                digest: digest('d'),
+            },
+        ];
+        let k_adj_dup = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &adj_dup_job,
+        )
+        .unwrap();
+        assert_eq!(k_base, k_adj_dup);
+
+        let mut non_adj_dup_job = base_job.clone();
+        non_adj_dup_job.imports = vec![
+            ThinLtoImportInput {
+                name: "imp_b.bc".to_string(),
+                digest: digest('d'),
+            },
+            ThinLtoImportInput {
+                name: "imp_a.bc".to_string(),
+                digest: digest('c'),
+            },
+            ThinLtoImportInput {
+                name: "imp_b.bc".to_string(),
+                digest: digest('d'),
+            },
+            ThinLtoImportInput {
+                name: "imp_a.bc".to_string(),
+                digest: digest('c'),
+            },
+        ];
+        let k_non_adj_dup = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &non_adj_dup_job,
+        )
+        .unwrap();
+        assert_eq!(k_base, k_non_adj_dup);
 
         // Tenant isolation: different namespace -> different key; empty/"public" rejected.
         assert!(
