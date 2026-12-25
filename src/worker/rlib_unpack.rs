@@ -54,6 +54,8 @@ pub const PROACTIVE_RLIB_PREWARM_MIN_BYTES: u64 =
     crate::dtlto_validate::RLIB_SPLIT_MIN_MEMBER_BYTES;
 const PROACTIVE_PREWARM_MAX_WORKERS: usize = 16;
 const PROACTIVE_PREWARM_MAX_QUEUE: usize = 256;
+#[cfg(target_os = "linux")]
+const PROACTIVE_PREWARM_NICE: i32 = 5;
 pub const INTERNAL_UNIQUIFY_BC_SUBCOMMAND: &str = "__internal-uniquify-bc";
 
 /// Selects the `llvm-split` partition count for an eligible giant bitcode member:
@@ -1536,10 +1538,164 @@ impl Drop for OptPermitGuard {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn current_linux_tid() -> Option<i32> {
+    // SAFETY: SYS_gettid is a read-only syscall taking no arguments that returns the caller's TID.
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+    i32::try_from(tid).ok().filter(|&t| t > 0)
+}
+
+#[cfg(target_os = "linux")]
+fn best_effort_boost_pid_to_nice_0(id: i32) {
+    if id > 0 {
+        // SAFETY: setpriority with PRIO_PROCESS and a positive TID/PID takes no pointer arguments;
+        // failure (e.g. EPERM/ESRCH if unprivileged or exited) is non-fatal.
+        unsafe {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, id as libc::id_t, 0);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct InFlightPriorityState {
+    is_background: bool,
+    boosted: bool,
+    active_ids: Vec<i32>,
+}
+
 #[derive(Debug)]
 struct InFlightUnpackSlot {
     done: Mutex<bool>,
     cvar: std::sync::Condvar,
+    #[cfg(target_os = "linux")]
+    priority: Mutex<InFlightPriorityState>,
+}
+
+struct ActivePriorityIdGuard<'a> {
+    #[cfg(target_os = "linux")]
+    slot: Option<&'a InFlightUnpackSlot>,
+    #[cfg(target_os = "linux")]
+    id: i32,
+    #[cfg(not(target_os = "linux"))]
+    _marker: std::marker::PhantomData<&'a InFlightUnpackSlot>,
+}
+
+impl ActivePriorityIdGuard<'_> {
+    fn none() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            slot: None,
+            #[cfg(target_os = "linux")]
+            id: 0,
+            #[cfg(not(target_os = "linux"))]
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ActivePriorityIdGuard<'_> {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(slot) = self.slot {
+            let mut st = slot.priority.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = st.active_ids.iter().position(|&x| x == self.id) {
+                st.active_ids.swap_remove(pos);
+            }
+        }
+    }
+}
+
+impl InFlightUnpackSlot {
+    fn new(is_background: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        let priority = {
+            let mut active_ids = Vec::new();
+            if is_background && let Some(tid) = current_linux_tid() {
+                active_ids.push(tid);
+            }
+            Mutex::new(InFlightPriorityState {
+                is_background,
+                boosted: false,
+                active_ids,
+            })
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = is_background;
+        Self {
+            done: Mutex::new(false),
+            cvar: std::sync::Condvar::new(),
+            #[cfg(target_os = "linux")]
+            priority,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn register_active_id(&self, id: i32) -> ActivePriorityIdGuard<'_> {
+        if id <= 0 {
+            return ActivePriorityIdGuard::none();
+        }
+        let should_boost = {
+            let mut st = self.priority.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.is_background {
+                return ActivePriorityIdGuard::none();
+            }
+            st.active_ids.push(id);
+            st.boosted
+        };
+        if should_boost {
+            best_effort_boost_pid_to_nice_0(id);
+        }
+        ActivePriorityIdGuard {
+            slot: Some(self),
+            id,
+        }
+    }
+
+    fn register_current_thread(&self) -> ActivePriorityIdGuard<'_> {
+        #[cfg(target_os = "linux")]
+        {
+            current_linux_tid().map_or_else(ActivePriorityIdGuard::none, |tid| {
+                self.register_active_id(tid)
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            ActivePriorityIdGuard::none()
+        }
+    }
+
+    fn register_child_pid(&self, pid: u32) -> ActivePriorityIdGuard<'_> {
+        #[cfg(target_os = "linux")]
+        {
+            i32::try_from(pid)
+                .ok()
+                .filter(|&p| p > 0)
+                .map_or_else(ActivePriorityIdGuard::none, |p| self.register_active_id(p))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            ActivePriorityIdGuard::none()
+        }
+    }
+
+    fn request_foreground_boost(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let ids = {
+                let mut st = self.priority.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.is_background {
+                    return;
+                }
+                st.boosted = true;
+                st.active_ids.clone()
+            };
+            for id in ids {
+                best_effort_boost_pid_to_nice_0(id);
+            }
+        }
+    }
 }
 
 struct InFlightLeaderGuard<'a> {
@@ -1559,6 +1715,15 @@ impl Drop for InFlightLeaderGuard<'_> {
             if map.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
                 map.remove(&self.key);
             }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.slot
+                .priority
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_ids
+                .clear();
         }
         let mut done = self.slot.done.lock().unwrap_or_else(|e| e.into_inner());
         *done = true;
@@ -1682,7 +1847,9 @@ fn wait_split_child(
     cancel: &AtomicBool,
     local_abort: Option<&AtomicBool>,
     deadline: Instant,
+    in_flight_slot: Option<&InFlightUnpackSlot>,
 ) -> SplitChildWaitOutcome {
+    let _pid_guard = in_flight_slot.map(|s| s.register_child_pid(child.id()));
     loop {
         if cancel.load(Ordering::Acquire) {
             let _ = child.kill();
@@ -2064,6 +2231,7 @@ fn try_run_fused_split_binary(
     remaining_budget_bytes: u64,
     deadline: Instant,
     cancel: &AtomicBool,
+    in_flight_slot: Option<&InFlightUnpackSlot>,
 ) -> Result<FusedSplitOutcome, UnpackRlibsError> {
     let out_prefix = temp_dir.join(format!("m{member_idx}_p"));
     let mut child = match std::process::Command::new(fused_bin)
@@ -2091,7 +2259,7 @@ fn try_run_fused_split_binary(
         }
     };
 
-    match wait_split_child(&mut child, cancel, None, deadline) {
+    match wait_split_child(&mut child, cancel, None, deadline, in_flight_slot) {
         SplitChildWaitOutcome::Exited(status) if status.success() => {}
         SplitChildWaitOutcome::Cancelled => {
             cleanup_split_artifacts(temp_dir, member_idx, split_ways);
@@ -2160,6 +2328,7 @@ fn try_run_fused_split_binary(
         for (p, slot) in slots.iter().enumerate() {
             let local_abort = &local_abort;
             s.spawn(move || {
+                let _tid_guard = in_flight_slot.map(|slot| slot.register_current_thread());
                 if cancel.load(Ordering::Acquire) || local_abort.load(Ordering::Acquire) {
                     return;
                 }
@@ -2265,6 +2434,7 @@ fn try_run_fused_split_binary(
 /// and leaving `bc_path` intact so the caller keeps the unsplit member!).
 /// Returns `Err(UnpackRlibsError::Fallback("DTLTO input staging cancelled"))` ONLY if `cancel` fired
 /// (after cleaning up partial `split_uniq_*`, `split_raw_*`, and `m{member_idx}_p*.bc` files).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_split_giant_bitcode_member(
     bc_path: &Path,
@@ -2276,6 +2446,33 @@ pub(crate) fn try_split_giant_bitcode_member(
     remaining_budget_bytes: u64,
     opt_pool: &Arc<OptPermitPool>,
     cancel: &AtomicBool,
+) -> Result<Option<Vec<CachedRlibMember>>, UnpackRlibsError> {
+    try_split_giant_bitcode_member_with_slot(
+        bc_path,
+        temp_dir,
+        member_idx,
+        unique_suffix,
+        tools,
+        split_ways,
+        remaining_budget_bytes,
+        opt_pool,
+        cancel,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_split_giant_bitcode_member_with_slot(
+    bc_path: &Path,
+    temp_dir: &Path,
+    member_idx: usize,
+    unique_suffix: &str,
+    tools: &crate::worker::clang::LlvmSplitTools,
+    split_ways: usize,
+    remaining_budget_bytes: u64,
+    opt_pool: &Arc<OptPermitPool>,
+    cancel: &AtomicBool,
+    in_flight_slot: Option<&InFlightUnpackSlot>,
 ) -> Result<Option<Vec<CachedRlibMember>>, UnpackRlibsError> {
     if split_ways < 2 {
         return Ok(None);
@@ -2311,6 +2508,7 @@ pub(crate) fn try_split_giant_bitcode_member(
             remaining_budget_bytes,
             deadline,
             cancel,
+            in_flight_slot,
         )? {
             FusedSplitOutcome::Succeeded(members) => return Ok(Some(members)),
             FusedSplitOutcome::FailOpenUnsplit => return Ok(None),
@@ -2355,7 +2553,7 @@ pub(crate) fn try_split_giant_bitcode_member(
                 return Ok(None);
             }
         };
-        match wait_split_child(&mut uniq_child, cancel, None, deadline) {
+        match wait_split_child(&mut uniq_child, cancel, None, deadline, in_flight_slot) {
             SplitChildWaitOutcome::Exited(status) if status.success() => {
                 if !fs::symlink_metadata(&uniq_bc)
                     .is_ok_and(|m| m.file_type().is_file() && m.len() > 0)
@@ -2439,7 +2637,7 @@ pub(crate) fn try_split_giant_bitcode_member(
         }
     };
 
-    let split_wait = wait_split_child(&mut split_child, cancel, None, deadline);
+    let split_wait = wait_split_child(&mut split_child, cancel, None, deadline, in_flight_slot);
     let _ = fs::remove_file(&uniq_bc);
     match split_wait {
         SplitChildWaitOutcome::Exited(status) if status.success() => {}
@@ -2507,6 +2705,7 @@ pub(crate) fn try_split_giant_bitcode_member(
             let slot = &slots[p];
             let local_abort = &local_abort;
             s.spawn(move || {
+                let _tid_guard = in_flight_slot.map(|slot| slot.register_current_thread());
                 if cancel.load(Ordering::Acquire) || local_abort.load(Ordering::Acquire) {
                     return;
                 }
@@ -2546,7 +2745,7 @@ pub(crate) fn try_split_giant_bitcode_member(
                     }
                 };
 
-                match wait_split_child(&mut child, cancel, Some(local_abort), deadline) {
+                match wait_split_child(&mut child, cancel, Some(local_abort), deadline, in_flight_slot) {
                     SplitChildWaitOutcome::Exited(status) if status.success() => {}
                     SplitChildWaitOutcome::Cancelled | SplitChildWaitOutcome::Aborted => {
                         return;
@@ -3230,6 +3429,7 @@ impl RlibUnpackCache {
         &self,
         key: &RlibUnpackCacheKey,
         cancel: &AtomicBool,
+        is_foreground: bool,
     ) -> Result<Option<InFlightLeaderGuard<'_>>, UnpackRlibsError> {
         if cancel.load(Ordering::Acquire) {
             return Err(UnpackRlibsError::Fallback(
@@ -3241,10 +3441,7 @@ impl RlibUnpackCache {
             if let Some(existing) = map.get(key) {
                 Arc::clone(existing)
             } else {
-                let slot = Arc::new(InFlightUnpackSlot {
-                    done: Mutex::new(false),
-                    cvar: std::sync::Condvar::new(),
-                });
+                let slot = Arc::new(InFlightUnpackSlot::new(!is_foreground));
                 map.insert(key.clone(), Arc::clone(&slot));
                 return Ok(Some(InFlightLeaderGuard {
                     cache: self,
@@ -3253,6 +3450,9 @@ impl RlibUnpackCache {
                 }));
             }
         };
+        if is_foreground {
+            wait_slot.request_foreground_boost();
+        }
         let mut done = wait_slot.done.lock().unwrap_or_else(|e| e.into_inner());
         while !*done {
             if cancel.load(Ordering::Acquire) {
@@ -3275,6 +3475,7 @@ impl RlibUnpackCache {
         &self,
         key: &RlibUnpackCacheKey,
         cancel: &AtomicBool,
+        is_foreground: bool,
     ) -> Result<bool, UnpackRlibsError> {
         if cancel.load(Ordering::Acquire) {
             return Err(UnpackRlibsError::Fallback(
@@ -3288,6 +3489,9 @@ impl RlibUnpackCache {
         let Some(wait_slot) = wait_slot else {
             return Ok(false);
         };
+        if is_foreground {
+            wait_slot.request_foreground_boost();
+        }
         let mut done = wait_slot.done.lock().unwrap_or_else(|e| e.into_inner());
         while !*done {
             if cancel.load(Ordering::Acquire) {
@@ -3384,6 +3588,32 @@ impl RlibUnpackCache {
         split_publisher: Option<&Arc<dyn RlibSplitPublisher>>,
         cancel: &AtomicBool,
     ) -> Result<(PathBuf, CachedRlibManifest, RlibUnpackPinGuard, bool), UnpackRlibsError> {
+        self.get_or_unpack_and_pin_inner_with_priority(
+            rlib_host_path,
+            key,
+            max_rlib_extract_bytes,
+            split_tools,
+            split_threshold_bytes,
+            remote_fetcher,
+            split_publisher,
+            cancel,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_unpack_and_pin_inner_with_priority(
+        self: &Arc<Self>,
+        rlib_host_path: &Path,
+        key: &RlibUnpackCacheKey,
+        max_rlib_extract_bytes: u64,
+        split_tools: Option<&crate::worker::clang::LlvmSplitTools>,
+        split_threshold_bytes: u64,
+        remote_fetcher: Option<&dyn RlibSplitRemoteFetcher>,
+        split_publisher: Option<&Arc<dyn RlibSplitPublisher>>,
+        cancel: &AtomicBool,
+        is_foreground: bool,
+    ) -> Result<(PathBuf, CachedRlibManifest, RlibUnpackPinGuard, bool), UnpackRlibsError> {
         if cancel.load(Ordering::Acquire) {
             return Err(UnpackRlibsError::Fallback(
                 "DTLTO input staging cancelled".to_string(),
@@ -3391,7 +3621,7 @@ impl RlibUnpackCache {
         }
 
         let final_dir = self.entry_dir_path(key)?;
-        let _leader_guard = loop {
+        let leader_guard = loop {
             if cancel.load(Ordering::Acquire) {
                 return Err(UnpackRlibsError::Fallback(
                     "DTLTO input staging cancelled".to_string(),
@@ -3400,7 +3630,7 @@ impl RlibUnpackCache {
             if let Some((dir, manifest, pin)) = self.get_and_pin(key)? {
                 return Ok((dir, manifest, pin, true));
             }
-            match self.acquire_in_flight_or_wait(key, cancel)? {
+            match self.acquire_in_flight_or_wait(key, cancel, is_foreground)? {
                 Some(guard) => {
                     if let Some((dir, manifest, pin)) = self.get_and_pin(key)? {
                         return Ok((dir, manifest, pin, true));
@@ -3434,14 +3664,14 @@ impl RlibUnpackCache {
             if let Some((dir, manifest, pin)) = self.get_and_pin(&raw_only_key)?
                 && !manifest.has_embedded_llvmbc
             {
-                drop(_leader_guard);
+                drop(leader_guard);
                 return Ok((dir, manifest, pin, true));
             }
-            let _ = self.wait_if_in_flight(&raw_only_key, cancel)?;
+            let _ = self.wait_if_in_flight(&raw_only_key, cancel, is_foreground)?;
             if let Some((dir, manifest, pin)) = self.get_and_pin(&raw_only_key)?
                 && !manifest.has_embedded_llvmbc
             {
-                drop(_leader_guard);
+                drop(leader_guard);
                 return Ok((dir, manifest, pin, true));
             }
         } else if bitcode_members > 0 && !has_embedded_llvmbc && !key.extract_embedded_llvmbc {
@@ -3453,7 +3683,7 @@ impl RlibUnpackCache {
             if let Some((dir, manifest, pin)) = self.get_and_pin(&emb_key)?
                 && !manifest.has_embedded_llvmbc
             {
-                drop(_leader_guard);
+                drop(leader_guard);
                 return Ok((dir, manifest, pin, true));
             }
         }
@@ -3932,10 +4162,12 @@ impl RlibUnpackCache {
                         };
                         let run_worker_ref = &run_worker;
 
+                        let leader_slot: &InFlightUnpackSlot = &leader_guard.slot;
                         std::thread::scope(|s| {
                             for permit in extra_permits {
                                 s.spawn(move || {
                                     let _permit = permit;
+                                    let _tid_guard = leader_slot.register_current_thread();
                                     run_worker_ref();
                                 });
                             }
@@ -4010,6 +4242,7 @@ impl RlibUnpackCache {
                 let results_slots: Vec<Mutex<Option<Result<Option<Vec<CachedRlibMember>>, UnpackRlibsError>>>> =
                     (0..giant_indices.len()).map(|_| Mutex::new(None)).collect();
 
+                let leader_slot: &InFlightUnpackSlot = &leader_guard.slot;
                 std::thread::scope(|s| {
                     for _ in 0..worker_count {
                         let next_job = &next_job;
@@ -4018,6 +4251,7 @@ impl RlibUnpackCache {
                         let results_slots = &results_slots;
                         let temp_dir = &temp_dir;
                         s.spawn(move || {
+                            let _tid_guard = leader_slot.register_current_thread();
                             loop {
                                 let slot_idx = next_job.fetch_add(1, Ordering::Relaxed);
                                 if slot_idx >= giant_indices.len() {
@@ -4033,7 +4267,7 @@ impl RlibUnpackCache {
                                 let budget = written_bytes.saturating_add(per_giant_extra);
                                 let unique_suffix =
                                     format!("{digest_prefix}_{}", entry.member_idx);
-                                let res = try_split_giant_bitcode_member(
+                                let res = try_split_giant_bitcode_member_with_slot(
                                     dst,
                                     temp_dir,
                                     entry.member_idx,
@@ -4043,6 +4277,7 @@ impl RlibUnpackCache {
                                     budget,
                                     &self.opt_pool,
                                     cancel,
+                                    Some(leader_slot),
                                 );
                                 *results_slots[slot_idx]
                                     .lock()
@@ -4306,7 +4541,7 @@ impl RlibUnpackCache {
             trash_dirs.append(&mut evicted_trash);
         }
 
-        drop(_leader_guard);
+        drop(leader_guard);
         Self::cleanup_trash_dirs(trash_dirs);
         let pin = RlibUnpackPinGuard {
             cache: Arc::clone(self),
@@ -4520,15 +4755,16 @@ impl ProactiveRlibPrewarmer {
             match std::thread::Builder::new().name(name).spawn(move || {
                 #[cfg(target_os = "linux")]
                 {
-                    // On Linux NPTL, setpriority(PRIO_PROCESS, 0, 10) lowers only this background
-                    // prewarm thread's nice value (and any shardc-bc-split / llvm-split / opt
-                    // children it spawns), yielding to foreground 48-slot rustc jobs (~9:1 CFS
-                    // weight ratio) while avoiding extreme starvation if a foreground StageInputs
-                    // link leader coalesces onto an in-flight prewarm singleflight leader.
+                    // On Linux NPTL, setpriority(PRIO_PROCESS, 0, PROACTIVE_PREWARM_NICE) lowers only
+                    // this background prewarm thread's nice value (and any shardc-bc-split /
+                    // llvm-split / opt children it spawns), yielding to foreground nice-0 jobs
+                    // while allowing request_foreground_boost() to raise in-flight threads and
+                    // children to nice 0 when a foreground StageInputs link leader coalesces onto
+                    // the singleflight slot.
                     // SAFETY: setpriority with PRIO_PROCESS and pid 0 is a safe Linux syscall
                     // with no pointer arguments; failure is non-fatal (best-effort deprioritization).
                     unsafe {
-                        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, PROACTIVE_PREWARM_NICE);
                     }
                 }
                 loop {
@@ -4546,13 +4782,27 @@ impl ProactiveRlibPrewarmer {
                         q.queued_keys.remove(&job.key);
                         job
                     };
+                    #[cfg(target_os = "linux")]
+                    {
+                        // Reset nice to PROACTIVE_PREWARM_NICE at the start of every job so a
+                        // foreground boost on an earlier singleflight slot never leaks nice 0
+                        // onto subsequent background jobs.
+                        // SAFETY: setpriority with PRIO_PROCESS and pid 0 is a safe Linux syscall.
+                        unsafe {
+                            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, PROACTIVE_PREWARM_NICE);
+                        }
+                    }
                     let started = Instant::now();
-                    let res = cache.get_or_unpack_and_pin_with_split(
+                    let res = cache.get_or_unpack_and_pin_inner_with_priority(
                         &job.rlib_path,
                         &job.key,
                         job.max_rlib_extract_bytes,
                         job.split_tools.as_ref(),
+                        GIANT_BITCODE_SPLIT_THRESHOLD_BYTES,
+                        None,
+                        None,
                         &cancel,
+                        false,
                     );
                     let elapsed_ms = started.elapsed().as_millis();
                     match res {
@@ -7730,7 +7980,7 @@ cat "$in" > "$out"
 
         let leader_cancel = AtomicBool::new(false);
         let leader_guard = cache
-            .acquire_in_flight_or_wait(&key, &leader_cancel)
+            .acquire_in_flight_or_wait(&key, &leader_cancel, true)
             .unwrap()
             .expect("leader must acquire in-flight slot");
 
@@ -7793,7 +8043,7 @@ cat "$in" > "$out"
 
         // 2. Blocked waiter wakes when leader drops without committing, acquires leadership, and succeeds.
         let leader_guard = cache
-            .acquire_in_flight_or_wait(&key, &cancel)
+            .acquire_in_flight_or_wait(&key, &cancel, true)
             .unwrap()
             .expect("leader must acquire in-flight slot");
         let cache_c = Arc::clone(&cache);
@@ -8317,7 +8567,7 @@ cat "$in" > "$out"
 
         let leader_cancel = AtomicBool::new(false);
         let leader_guard = cache
-            .acquire_in_flight_or_wait(&key1, &leader_cancel)
+            .acquire_in_flight_or_wait(&key1, &leader_cancel, true)
             .unwrap()
             .expect("leader must acquire in-flight slot");
         assert!(
@@ -10660,7 +10910,7 @@ cat "$in" > "$out"
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn proactive_prewarm_worker_runs_at_nice_10_without_lowering_caller_thread() {
+    fn proactive_prewarm_worker_runs_at_proactive_prewarm_nice_without_lowering_caller_thread() {
         use std::sync::atomic::AtomicI32;
 
         #[derive(Debug)]
@@ -10773,14 +11023,100 @@ cat "$in" > "$out"
         assert!(*finished.0, "prewarm publisher must complete within 10s");
 
         let recorded_worker_nice = worker_nice.load(Ordering::Acquire);
-        if caller_nice <= 10 {
-            assert_eq!(recorded_worker_nice, 10);
+        if caller_nice <= PROACTIVE_PREWARM_NICE {
+            assert_eq!(recorded_worker_nice, PROACTIVE_PREWARM_NICE);
         } else {
-            assert!(recorded_worker_nice >= 10);
+            assert!(recorded_worker_nice >= PROACTIVE_PREWARM_NICE);
         }
         let caller_nice_after = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
         assert_eq!(caller_nice_after, caller_nice);
 
         prewarmer.shutdown();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn in_flight_unpack_slot_foreground_wait_marks_boosted_and_tracks_child_pids() {
+        let creator_tid = current_linux_tid().expect("Linux thread must have positive TID");
+
+        // 1. Background slot records creator TID before exposure, tracks scoped thread & child
+        //    PID guards, and flips boosted = true on request_foreground_boost().
+        let bg_slot = InFlightUnpackSlot::new(true);
+        {
+            let st = bg_slot.priority.lock().unwrap();
+            assert!(st.is_background);
+            assert!(!st.boosted);
+            assert_eq!(st.active_ids, vec![creator_tid]);
+        }
+
+        let self_pid = std::process::id();
+        let self_pid_i32 = i32::try_from(self_pid).unwrap();
+        let pid_guard = bg_slot.register_child_pid(self_pid);
+        let scoped_tid = std::thread::scope(|s| {
+            s.spawn(|| {
+                let tid = current_linux_tid().unwrap();
+                let _tid_guard = bg_slot.register_current_thread();
+                let st = bg_slot.priority.lock().unwrap();
+                assert!(st.active_ids.contains(&creator_tid));
+                assert!(st.active_ids.contains(&self_pid_i32));
+                assert!(st.active_ids.contains(&tid));
+                assert!(!st.boosted);
+                tid
+            })
+            .join()
+            .unwrap()
+        });
+        {
+            let st = bg_slot.priority.lock().unwrap();
+            assert!(!st.active_ids.contains(&scoped_tid));
+            assert!(st.active_ids.contains(&self_pid_i32));
+        }
+
+        bg_slot.request_foreground_boost();
+        {
+            let st = bg_slot.priority.lock().unwrap();
+            assert!(st.boosted);
+            assert!(st.active_ids.contains(&creator_tid));
+            assert!(st.active_ids.contains(&self_pid_i32));
+        }
+
+        // Registering another child PID while already boosted triggers best-effort boost and
+        // cleanly unregisters on guard drop.
+        let pid_guard2 = bg_slot.register_child_pid(self_pid);
+        assert_eq!(
+            bg_slot
+                .priority
+                .lock()
+                .unwrap()
+                .active_ids
+                .iter()
+                .filter(|&&id| id == self_pid_i32)
+                .count(),
+            2
+        );
+        drop(pid_guard2);
+        drop(pid_guard);
+        assert_eq!(
+            bg_slot.priority.lock().unwrap().active_ids,
+            vec![creator_tid]
+        );
+
+        // 2. Foreground slot keeps active_ids empty and boosted == false even after
+        //    request_foreground_boost() and guard registrations.
+        let fg_slot = InFlightUnpackSlot::new(false);
+        {
+            let _tid_guard = fg_slot.register_current_thread();
+            let _pid_guard = fg_slot.register_child_pid(self_pid);
+            let st = fg_slot.priority.lock().unwrap();
+            assert!(!st.is_background);
+            assert!(!st.boosted);
+            assert!(st.active_ids.is_empty());
+        }
+        fg_slot.request_foreground_boost();
+        {
+            let st = fg_slot.priority.lock().unwrap();
+            assert!(!st.boosted);
+            assert!(st.active_ids.is_empty());
+        }
     }
 }
