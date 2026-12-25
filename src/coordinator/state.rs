@@ -709,6 +709,7 @@ const DTLTO_LOCALITY_MAX_LOAD_SKEW: usize = 2;
 /// (ignoring cluster affinity) so multi-dozen-second stragglers do not pile
 /// onto a single worker's L3 cache and memory bandwidth.
 const DTLTO_GIANT_TASK_BYTES: u64 = 8 * 1024 * 1024;
+const DTLTO_GIANT_BIG_WORKER_MIN_SLOTS: u32 = 16;
 
 #[derive(Debug, Default)]
 struct DtltoClusterRing {
@@ -10001,6 +10002,15 @@ impl CoordinatorState {
                         continue;
                     }
 
+                    let is_giant = task.job_spec.primary_bc_raw_size >= DTLTO_GIANT_TASK_BYTES;
+                    let eff_slots = |w: &WorkerSessionEntry| -> u32 {
+                        let cap = if w.cpu_cores > 0 {
+                            w.max_concurrent_jobs.min(w.cpu_cores)
+                        } else {
+                            w.max_concurrent_jobs
+                        };
+                        cap.max(1)
+                    };
                     let has_non_excluded_compatible = inner.workers.values().any(|w| {
                         worker_compatible_for_dtlto(
                             w,
@@ -10009,6 +10019,24 @@ impl CoordinatorState {
                             !task.job_spec.dwo_file_name.is_empty(),
                         ) && !task.excluded_workers.contains(&w.worker_id)
                     });
+                    // When large (>= 16-core) workers are online and compatible for a giant
+                    // (>= 8 MiB) DTLTO task, never schedule the giant task onto a small
+                    // baseline worker (< 16 cores) where it takes ~2x longer and becomes
+                    // the entire link straggler. Small workers still take < 8 MiB tasks
+                    // and remain eligible for giant tasks when no large workers are online.
+                    let has_big_online_compatible = is_giant
+                        && inner.workers.values().any(|w| {
+                            w.dtlto_dispatch_ready
+                                && worker_compatible_for_dtlto(
+                                    w,
+                                    batch,
+                                    task.required_min_memory_bytes,
+                                    !task.job_spec.dwo_file_name.is_empty(),
+                                )
+                                && (!has_non_excluded_compatible
+                                    || !task.excluded_workers.contains(&w.worker_id))
+                                && eff_slots(w) >= DTLTO_GIANT_BIG_WORKER_MIN_SLOTS
+                        });
                     let free_candidates: Vec<&WorkerSessionEntry> = inner
                         .workers
                         .values()
@@ -10029,6 +10057,11 @@ impl CoordinatorState {
                             {
                                 return false;
                             }
+                            if has_big_online_compatible
+                                && eff_slots(w) < DTLTO_GIANT_BIG_WORKER_MIN_SLOTS
+                            {
+                                return false;
+                            }
                             if skipped_peers.contains(&w.worker_id) {
                                 return false;
                             }
@@ -10045,7 +10078,6 @@ impl CoordinatorState {
                         .min()
                         .unwrap_or(0);
                     let cluster = task.job_spec.cluster_affinity_digest.as_str();
-                    let is_giant = task.job_spec.primary_bc_raw_size >= DTLTO_GIANT_TASK_BYTES;
                     let is_locality_eligible = |w: &WorkerSessionEntry| -> bool {
                         !is_giant
                             && !cluster.is_empty()
@@ -10077,16 +10109,8 @@ impl CoordinatorState {
                             mem_ord
                                 .then_with(|| {
                                     if is_giant {
-                                        let eff_slots = |w: &WorkerSessionEntry| -> u128 {
-                                            let cap = if w.cpu_cores > 0 {
-                                                w.max_concurrent_jobs.min(w.cpu_cores)
-                                            } else {
-                                                w.max_concurrent_jobs
-                                            };
-                                            cap.max(1) as u128
-                                        };
-                                        let a_slots = eff_slots(a);
-                                        let b_slots = eff_slots(b);
+                                        let a_slots = eff_slots(a) as u128;
+                                        let b_slots = eff_slots(b) as u128;
                                         let a_density =
                                             (a.active_giant_dtlto_tasks.len() as u128 + 1) * b_slots;
                                         let b_density =
@@ -40009,9 +40033,9 @@ mod tests {
             (spec, (d_bc, bc), (d_idx, idx_bytes))
         };
 
-        let mut specs = Vec::with_capacity(4);
-        let mut blobs = Vec::with_capacity(8);
-        for i in 0..4u32 {
+        let mut specs = Vec::with_capacity(30);
+        let mut blobs = Vec::with_capacity(60);
+        for i in 0..30u32 {
             let (spec, b1, b2) = make_task_and_blobs(i, "cap");
             specs.push(spec);
             blobs.push(b1);
@@ -40054,13 +40078,32 @@ mod tests {
             .mark_dtlto_batch_inputs_ready("w-leader", sid_l, "b-giant-cap", &leader_job.job_id)
             .unwrap();
 
-        assert!(rx_big_a.try_recv().is_ok(), "expected w-big-a giant #1");
-        assert!(rx_big_a.try_recv().is_ok(), "expected w-big-a giant #2");
-        assert!(rx_big_a.try_recv().is_err(), "w-big-a must receive only 2 giant tasks");
-        assert!(rx_big_b.try_recv().is_ok(), "expected w-big-b giant #1");
-        assert!(rx_big_b.try_recv().is_ok(), "expected w-big-b giant #2");
-        assert!(rx_big_b.try_recv().is_err(), "w-big-b must receive only 2 giant tasks");
-        assert!(rx_small.try_recv().is_err(), "w-small must receive 0 giant tasks while large workers have slots");
+        for i in 0..15 {
+            assert!(
+                rx_big_a.try_recv().is_ok(),
+                "expected w-big-a giant #{}",
+                i + 1
+            );
+        }
+        assert!(
+            rx_big_a.try_recv().is_err(),
+            "w-big-a must receive exactly 15 giant tasks"
+        );
+        for i in 0..15 {
+            assert!(
+                rx_big_b.try_recv().is_ok(),
+                "expected w-big-b giant #{}",
+                i + 1
+            );
+        }
+        assert!(
+            rx_big_b.try_recv().is_err(),
+            "w-big-b must receive exactly 15 giant tasks"
+        );
+        assert!(
+            rx_small.try_recv().is_err(),
+            "w-small must receive 0 giant tasks while large workers are online"
+        );
 
         // When no large worker has free slots, w-small must still receive the giant task.
         {

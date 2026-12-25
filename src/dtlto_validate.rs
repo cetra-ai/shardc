@@ -19,12 +19,12 @@ pub const MAX_DTLTO_DWO_FILE_NAME_BYTES: usize = 4_096;
 pub const DTLTO_DWO_CACHE_KEY_TAG: &[u8] = b"dwo-file-name-v1\0";
 pub const DTLTO_CANONICAL_INDEX_CACHE_KEY_TAG: &[u8] = b"shardc.dtlto.canonical_index.v1\0";
 pub const RLIB_SPLIT_CACHE_KEY_DOMAIN: &[u8] = b"shardc-rlib-split-v1\0";
-pub const RLIB_SPLIT_MANIFEST_SCHEMA_VERSION: u32 = 9;
+pub const RLIB_SPLIT_MANIFEST_SCHEMA_VERSION: u32 = 10;
 pub const RLIB_SPLIT_MIN_MEMBER_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
 pub const RLIB_SPLIT_MEDIUM_MEMBER_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB
-pub const RLIB_SPLIT_LARGE_MEMBER_BYTES: u64 = 40 * 1024 * 1024; // 40 MiB
-pub const RLIB_SPLIT_XLARGE_MEMBER_BYTES: u64 = 80 * 1024 * 1024; // 80 MiB
-pub const RLIB_SPLIT_MEGA_MEMBER_BYTES: u64 = 384 * 1024 * 1024; // 384 MiB
+pub const RLIB_SPLIT_LARGE_MEMBER_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB
+pub const RLIB_SPLIT_XLARGE_MEMBER_BYTES: u64 = 56 * 1024 * 1024; // 56 MiB
+pub const RLIB_SPLIT_MEGA_MEMBER_BYTES: u64 = 80 * 1024 * 1024; // 80 MiB
 pub const RLIB_SPLIT_WAYS_SMALL: usize = 2;
 pub const RLIB_SPLIT_WAYS_MEDIUM: usize = 4;
 pub const RLIB_SPLIT_WAYS_DEFAULT: usize = 8;
@@ -2056,10 +2056,10 @@ mod tests {
             .is_err()
         );
 
-        // Rejects wrong slice count for size across tiers (10..20, 20..40, 40..80, 80..384, >= 384 MiB).
+        // Rejects wrong slice count for size across tiers (10..20, 20..32, 32..56, 56..80, >= 80 MiB).
         assert!(
             validate_rlib_split_manifest(&RlibSplitManifestProto {
-                members: vec![make_member(0, 32 * 1024 * 1024, 8, 1024)],
+                members: vec![make_member(0, 24 * 1024 * 1024, 8, 1024)],
             })
             .is_err()
         );
@@ -2071,13 +2071,13 @@ mod tests {
         );
         assert!(
             validate_rlib_split_manifest(&RlibSplitManifestProto {
-                members: vec![make_member(0, 200 * 1024 * 1024, 8, 1024)],
+                members: vec![make_member(0, 64 * 1024 * 1024, 8, 1024)],
             })
             .is_err()
         );
         assert!(
             validate_rlib_split_manifest(&RlibSplitManifestProto {
-                members: vec![make_member(0, 200 * 1024 * 1024, 32, 1024)],
+                members: vec![make_member(0, 64 * 1024 * 1024, 32, 1024)],
             })
             .is_err()
         );
@@ -2202,12 +2202,12 @@ mod tests {
         assert_eq!(rlib_split_expected_ways(10 * mib), 2);
         assert_eq!(rlib_split_expected_ways(20 * mib - 1), 2);
         assert_eq!(rlib_split_expected_ways(20 * mib), 4);
-        assert_eq!(rlib_split_expected_ways(40 * mib - 1), 4);
-        assert_eq!(rlib_split_expected_ways(40 * mib), 8);
-        assert_eq!(rlib_split_expected_ways(80 * mib - 1), 8);
-        assert_eq!(rlib_split_expected_ways(80 * mib), 16);
-        assert_eq!(rlib_split_expected_ways(384 * mib - 1), 16);
-        assert_eq!(rlib_split_expected_ways(384 * mib), 32);
+        assert_eq!(rlib_split_expected_ways(32 * mib - 1), 4);
+        assert_eq!(rlib_split_expected_ways(32 * mib), 8);
+        assert_eq!(rlib_split_expected_ways(56 * mib - 1), 8);
+        assert_eq!(rlib_split_expected_ways(56 * mib), 16);
+        assert_eq!(rlib_split_expected_ways(80 * mib - 1), 16);
+        assert_eq!(rlib_split_expected_ways(80 * mib), 32);
         assert_eq!(rlib_split_expected_ways(587 * mib), 32);
 
         let below_min = crate::proto::RlibSplitManifestProto {

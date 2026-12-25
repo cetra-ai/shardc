@@ -3465,6 +3465,7 @@ struct Stage1Eligibility {
     real_out_dir: PathBuf,
     static_lib_filenames: Vec<String>,
     json_artifacts_requested: bool,
+    emit_remap_override: Option<String>,
 }
 
 fn parse_stage1_speculative_eligibility(
@@ -3478,6 +3479,9 @@ fn parse_stage1_speculative_eligibility(
     let mut real_out_dir: Option<PathBuf> = None;
     let mut static_lib_filenames: Vec<String> = Vec::new();
     let mut json_artifacts_requested = false;
+    let mut split_debuginfo: Option<String> = None;
+    let mut debuginfo_enabled = false;
+    let mut target_triple: Option<String> = None;
 
     let mut i = 0;
     while i < expanded_args.len() {
@@ -3575,18 +3579,25 @@ fn parse_stage1_speculative_eligibility(
             i += if two { 2 } else { 1 };
             continue;
         }
-        let is_rejected_split_debuginfo = |opt: &str| -> bool {
-            let Some((raw_key, rhs)) = opt.split_once('=') else {
-                return false;
-            };
-            matches!(raw_key, "split-debuginfo" | "split_debuginfo")
-                && matches!(rhs, "packed" | "unpacked")
-        };
-        if arg == "-C" || arg == "--codegen" {
-            if let Some(opt) = expanded_args.get(i + 1)
-                && is_rejected_split_debuginfo(opt)
-            {
+        if arg == "-g" {
+            debuginfo_enabled = true;
+            i += 1;
+            continue;
+        }
+        if let Some(res) = take_eq_or_next(expanded_args, i, "--target") {
+            let Ok((val, two)) = res else {
                 return None;
+            };
+            if !val.is_empty() {
+                target_triple = Some(val.to_string());
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if arg == "-C" || arg == "--codegen" {
+            if let Some(opt) = expanded_args.get(i + 1) {
+                crate::client::classify::maybe_update_split_debuginfo(opt, &mut split_debuginfo);
+                crate::client::classify::maybe_update_debuginfo(opt, &mut debuginfo_enabled);
             }
             i += if i + 1 < expanded_args.len() { 2 } else { 1 };
             continue;
@@ -3595,9 +3606,8 @@ fn parse_stage1_speculative_eligibility(
             .strip_prefix("--codegen=")
             .or_else(|| arg.strip_prefix("-C").filter(|s| !s.is_empty()))
         {
-            if is_rejected_split_debuginfo(opt) {
-                return None;
-            }
+            crate::client::classify::maybe_update_split_debuginfo(opt, &mut split_debuginfo);
+            crate::client::classify::maybe_update_debuginfo(opt, &mut debuginfo_enabled);
             i += 1;
             continue;
         }
@@ -3612,10 +3622,29 @@ fn parse_stage1_speculative_eligibility(
         return None;
     }
     let real_out_dir = real_out_dir?;
+    let effective_target = target_triple
+        .as_deref()
+        .unwrap_or_else(|| crate::toolchain::native_host_default_target_triple().unwrap_or(""));
+    let emit_remap_override = match split_debuginfo.as_deref() {
+        Some("packed") => return None,
+        Some("unpacked") => {
+            let remap = compute_linux_unpacked_emit_remap(
+                false,
+                effective_target,
+                debuginfo_enabled,
+                Some("unpacked"),
+                &real_out_dir,
+                cwd,
+            )?;
+            Some(remap)
+        }
+        _ => None,
+    };
     Some(Stage1Eligibility {
         real_out_dir,
         static_lib_filenames,
         json_artifacts_requested,
+        emit_remap_override,
     })
 }
 
@@ -3815,6 +3844,7 @@ fn rewrite_stage1_native_search_args(
 #[derive(Debug, Default)]
 struct Stage1RemoteMetaCapture {
     ran_remotely: bool,
+    emit_remap_override: Option<String>,
     local_fallback_remap_args: Vec<String>,
     forced_split_debuginfo: Option<&'static str>,
     stripped_user_remap_prefixes: Vec<String>,
@@ -3887,7 +3917,10 @@ async fn run_speculative_stage1_rmeta(
         &fake_native_dir,
     );
 
-    let mut remote_capture = Stage1RemoteMetaCapture::default();
+    let mut remote_capture = Stage1RemoteMetaCapture {
+        emit_remap_override: elig.emit_remap_override.clone(),
+        ..Default::default()
+    };
     match Box::pin(run_wrap_traced_inner(
         config,
         rustc_path,
@@ -5976,14 +6009,19 @@ async fn run_wrap_traced_inner(
         )
         .await;
     }
-    let candidate_emit_remap = compute_linux_unpacked_emit_remap(
-        classified.is_metadata_only,
-        &target_triple,
-        classified.debuginfo_enabled,
-        classified.split_debuginfo.as_deref(),
-        &classified.client_out_dir,
-        cwd,
-    );
+    let candidate_emit_remap = stage1_remote_capture
+        .as_deref()
+        .and_then(|c| c.emit_remap_override.clone())
+        .or_else(|| {
+            compute_linux_unpacked_emit_remap(
+                classified.is_metadata_only,
+                &target_triple,
+                classified.debuginfo_enabled,
+                classified.split_debuginfo.as_deref(),
+                &classified.client_out_dir,
+                cwd,
+            )
+        });
     let allow_linux_unpacked = candidate_emit_remap.is_some();
 
     let allow_cgu_sharding = (!is_remote_link
@@ -30891,6 +30929,47 @@ exec "{real_rustc}" "$@"
                 cwd,
             )
             .is_some()
+        );
+    }
+
+    #[test]
+    fn parse_stage1_speculative_eligibility_allows_linux_unpacked_with_debuginfo() {
+        let cwd = Path::new("/ws/crate");
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        let linux_unpacked = parse_stage1_speculative_eligibility(
+            &s(&[
+                "--crate-type=lib",
+                "--emit=dep-info,metadata,link",
+                "--out-dir=target/release/deps",
+                "--target=x86_64-unknown-linux-gnu",
+                "-C",
+                "debuginfo=line-tables-only",
+                "-C",
+                "split-debuginfo=unpacked",
+            ]),
+            cwd,
+        )
+        .expect("Linux debuginfo + split-debuginfo=unpacked must be eligible");
+        assert!(
+            linux_unpacked.emit_remap_override.is_some(),
+            "Linux unpacked must populate emit_remap_override"
+        );
+
+        assert_eq!(
+            parse_stage1_speculative_eligibility(
+                &s(&[
+                    "--crate-type=lib",
+                    "--emit=dep-info,metadata,link",
+                    "--out-dir=target/release/deps",
+                    "--target=aarch64-apple-darwin",
+                    "-g",
+                    "-C",
+                    "split-debuginfo=unpacked",
+                ]),
+                cwd,
+            ),
+            None
         );
     }
 
