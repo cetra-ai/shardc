@@ -550,6 +550,7 @@ pub const ENV_SHARDC_THIN_LINK_BIN: &str = "SHARDC_THIN_LINK_BIN";
 
 static BOOTSTRAPPED_THIN_LINK_BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static BOOTSTRAPPED_THIN_LINK_ERROR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static BOOTSTRAPPED_BC_SPLIT_BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 pub fn set_bootstrapped_thin_link_bin(path: PathBuf) {
     let _ = BOOTSTRAPPED_THIN_LINK_BIN.set(path);
@@ -557,6 +558,14 @@ pub fn set_bootstrapped_thin_link_bin(path: PathBuf) {
 
 pub fn bootstrapped_thin_link_bin() -> Option<&'static Path> {
     BOOTSTRAPPED_THIN_LINK_BIN.get().map(PathBuf::as_path)
+}
+
+pub fn set_bootstrapped_bc_split_bin(path: PathBuf) {
+    let _ = BOOTSTRAPPED_BC_SPLIT_BIN.set(path);
+}
+
+pub fn bootstrapped_bc_split_bin() -> Option<&'static Path> {
+    BOOTSTRAPPED_BC_SPLIT_BIN.get().map(PathBuf::as_path)
 }
 
 pub fn set_bootstrapped_thin_link_error(err: String) {
@@ -1055,7 +1064,8 @@ pub fn discover_llvm_split_tools(
         .and_then(|p| p.parent().map(Path::to_path_buf));
     let fused_env_override = std::env::var_os(ENV_SHARDC_BC_SPLIT_BIN)
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+        .map(PathBuf::from)
+        .or_else(|| bootstrapped_bc_split_bin().map(Path::to_path_buf));
     let thin_link_env_override = std::env::var_os(ENV_SHARDC_THIN_LINK_BIN)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

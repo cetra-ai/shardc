@@ -7771,6 +7771,9 @@ async fn run_worker_inner(
         crate::worker::thin_link::bootstrap_thin_link_bin_from_s3_if_configured(
             &bootstrap_work_dir,
         );
+        crate::worker::thin_link::bootstrap_bc_split_bin_from_s3_if_configured(
+            &bootstrap_work_dir,
+        );
     })
     .await;
 

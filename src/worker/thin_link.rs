@@ -26,6 +26,8 @@ pub const DEFAULT_THIN_LINK_SUMMARY_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 102
 pub const THIN_LINK_SUMMARY_CACHE_SUBDIR: &str = "thin_link_summary_cache";
 pub const ENV_SHARDC_THIN_LINK_BIN_S3_URI: &str = "SHARDC_THIN_LINK_BIN_S3_URI";
 pub const ENV_SHARDC_THIN_LINK_BIN_SHA256: &str = "SHARDC_THIN_LINK_BIN_SHA256";
+pub const ENV_SHARDC_BC_SPLIT_BIN_S3_URI: &str = "SHARDC_BC_SPLIT_BIN_S3_URI";
+pub const ENV_SHARDC_BC_SPLIT_BIN_SHA256: &str = "SHARDC_BC_SPLIT_BIN_SHA256";
 
 const MAX_THIN_LINK_STDERR_BYTES: usize = 256 * 1024;
 const BASE_SYSTEM_ENTRIES: &[&str] = &["/lib", "/lib64", "/bin", "/sbin"];
@@ -2375,31 +2377,56 @@ fn bootstrap_thin_link_bin_from_s3_inner(
     aws_bin: &Path,
     register: bool,
 ) -> Option<PathBuf> {
+    bootstrap_s3_helper_bin_inner(
+        work_dir,
+        "shardc-thin-link",
+        uri,
+        expected_sha256,
+        aws_bin,
+        register,
+        crate::worker::clang::set_bootstrapped_thin_link_bin,
+        Some(crate::worker::clang::set_bootstrapped_thin_link_error),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bootstrap_s3_helper_bin_inner(
+    work_dir: &Path,
+    bin_name: &str,
+    uri: &str,
+    expected_sha256: &str,
+    aws_bin: &Path,
+    register: bool,
+    on_success: fn(PathBuf),
+    on_error: Option<fn(String)>,
+) -> Option<PathBuf> {
     let record_err = |msg: String| {
-        if register {
-            crate::worker::clang::set_bootstrapped_thin_link_error(msg);
+        if register && let Some(cb) = on_error {
+            cb(msg);
         }
     };
     let bin_dir = work_dir.join("bin");
-    let dest = bin_dir.join("shardc-thin-link");
+    let dest = bin_dir.join(bin_name);
 
     if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_file()) {
         match std::fs::File::open(&dest).and_then(|mut f| sha256_hex_reader(&mut f)) {
             Ok(actual) if actual == expected_sha256 => {
                 if let Err(err) = set_exec_mode_path(&dest) {
                     tracing::warn!(
+                        bin_name,
                         path = %dest.display(),
                         error = %err,
-                        "failed setting 0755 permissions on cached bootstrapped shardc-thin-link; re-downloading"
+                        "failed setting 0755 permissions on cached bootstrapped helper; re-downloading"
                     );
                 } else {
                     if register {
-                        crate::worker::clang::set_bootstrapped_thin_link_bin(dest.clone());
+                        on_success(dest.clone());
                     }
                     tracing::info!(
+                        bin_name,
                         path = %dest.display(),
                         sha256 = %expected_sha256,
-                        "reused cached bootstrapped shardc-thin-link binary"
+                        "reused cached bootstrapped helper binary"
                     );
                     return Some(dest);
                 }
@@ -2536,13 +2563,14 @@ fn bootstrap_thin_link_bin_from_s3_inner(
     }
 
     if register {
-        crate::worker::clang::set_bootstrapped_thin_link_bin(dest.clone());
+        on_success(dest.clone());
     }
     tracing::info!(
+        bin_name,
         uri = %uri,
         path = %dest.display(),
         sha256 = %expected_sha256,
-        "bootstrapped shardc-thin-link binary from S3"
+        "bootstrapped helper binary from S3"
     );
     Some(dest)
 }
@@ -2609,6 +2637,50 @@ pub fn bootstrap_thin_link_bin_from_s3_if_configured(work_dir: &Path) -> Option<
     }
 
     bootstrap_thin_link_bin_from_s3_inner(work_dir, &uri, &expected_sha256, Path::new("aws"), true)
+}
+
+/// Best-effort worker-startup bootstrap for `shardc-bc-split`: if `SHARDC_BC_SPLIT_BIN` is
+/// unset and both `SHARDC_BC_SPLIT_BIN_S3_URI` and `SHARDC_BC_SPLIT_BIN_SHA256` are set,
+/// downloads, decompresses, verifies SHA-256, persists `<work_dir>/bin/shardc-bc-split`, and
+/// registers it via `clang::set_bootstrapped_bc_split_bin`.
+pub fn bootstrap_bc_split_bin_from_s3_if_configured(work_dir: &Path) -> Option<PathBuf> {
+    if std::env::var_os(crate::worker::clang::ENV_SHARDC_BC_SPLIT_BIN)
+        .is_some_and(|v| !v.is_empty())
+    {
+        return None;
+    }
+    let uri_raw = std::env::var_os(ENV_SHARDC_BC_SPLIT_BIN_S3_URI).filter(|v| !v.is_empty());
+    let sha_raw = std::env::var_os(ENV_SHARDC_BC_SPLIT_BIN_SHA256).filter(|v| !v.is_empty());
+    let (uri, expected_sha256) = match (uri_raw, sha_raw) {
+        (None, None) => return None,
+        (Some(_), None) | (None, Some(_)) => {
+            tracing::warn!(
+                "bc-split S3 bootstrap requires both {} and {}; skipping",
+                ENV_SHARDC_BC_SPLIT_BIN_S3_URI,
+                ENV_SHARDC_BC_SPLIT_BIN_SHA256
+            );
+            return None;
+        }
+        (Some(u), Some(s)) => (u.to_str()?.to_string(), s.to_str()?.to_string()),
+    };
+    if let Err(err) = validate_thin_link_s3_uri(&uri) {
+        tracing::warn!(uri = %uri, error = %err, "invalid bc-split S3 URI; skipping bootstrap");
+        return None;
+    }
+    if !is_valid_sha256_hex(&expected_sha256) {
+        tracing::warn!(sha256 = %expected_sha256, "invalid bc-split SHA-256 hex; skipping bootstrap");
+        return None;
+    }
+    bootstrap_s3_helper_bin_inner(
+        work_dir,
+        "shardc-bc-split",
+        &uri,
+        &expected_sha256,
+        Path::new("aws"),
+        true,
+        crate::worker::clang::set_bootstrapped_bc_split_bin,
+        None,
+    )
 }
 
 #[cfg(test)]
