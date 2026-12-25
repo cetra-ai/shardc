@@ -72,6 +72,20 @@ static UNPACK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone)]
 pub struct ArMemberSpan {
     pub name: String,
+    pub header_offset: u64,
+    pub payload_offset: u64,
+    pub payload_len: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArSymtabKind {
+    SysV32,
+    Sym64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArSymtabSpan {
+    pub kind: ArSymtabKind,
     pub payload_offset: u64,
     pub payload_len: u64,
 }
@@ -111,14 +125,17 @@ impl From<std::io::Error> for ArScanError {
 /// Sequential streaming `!<arch>\n` scanner handling standard 16-byte short names,
 /// GNU `//` long-name table (both `\n`/`/` and COFF NUL-terminated, preserving the exact
 /// `"embedded NUL byte in GNU long member name"` error message!), BSD `#1/<len>` (capped at
-/// `MAX_BSD_LONG_NAME_BYTES`), skipping `/` and `/SYM64/`, rejecting `!<thin>\n` and trailing garbage.
-pub fn scan_ar_members<R, F>(
+/// `MAX_BSD_LONG_NAME_BYTES`), reporting `/` and `/SYM64/` via `on_symtab`, and rejecting
+/// `!<thin>\n` and trailing garbage.
+pub fn scan_ar_members_with_symtab<R, S, F>(
     reader: &mut R,
     total_len: u64,
+    mut on_symtab: S,
     mut on_member: F,
 ) -> Result<(), ArScanError>
 where
     R: Read + Seek,
+    S: FnMut(&mut R, ArSymtabSpan) -> Result<(), ArScanError>,
     F: FnMut(&mut R, ArMemberSpan) -> Result<(), ArScanError>,
 {
     if total_len < 8 {
@@ -193,6 +210,18 @@ where
             .trim_end_matches(' ');
 
         let (name, payload_offset, payload_len) = if raw_name == "/" || raw_name == "/SYM64/" {
+            on_symtab(
+                reader,
+                ArSymtabSpan {
+                    kind: if raw_name == "/SYM64/" {
+                        ArSymtabKind::Sym64
+                    } else {
+                        ArSymtabKind::SysV32
+                    },
+                    payload_offset: body_start,
+                    payload_len: member_size,
+                },
+            )?;
             offset = next_offset;
             continue;
         } else if raw_name == "//" {
@@ -314,6 +343,7 @@ where
             reader,
             ArMemberSpan {
                 name,
+                header_offset: offset,
                 payload_offset,
                 payload_len,
             },
@@ -328,6 +358,19 @@ where
         )));
     }
     Ok(())
+}
+
+/// Sequential streaming `!<arch>\n` scanner skipping `/` and `/SYM64/` symbol tables.
+pub fn scan_ar_members<R, F>(
+    reader: &mut R,
+    total_len: u64,
+    on_member: F,
+) -> Result<(), ArScanError>
+where
+    R: Read + Seek,
+    F: FnMut(&mut R, ArMemberSpan) -> Result<(), ArScanError>,
+{
+    scan_ar_members_with_symtab(reader, total_len, |_, _| Ok(()), on_member)
 }
 
 /// Shared GNU `ld.lld` value-taking flag predicate (also delegated to by `lld_driver::is_value_taking_lld_flag`).
@@ -5787,6 +5830,97 @@ mod tests {
         if (data.len() & 1) == 1 {
             archive.push(b'\n');
         }
+    }
+
+    #[test]
+    fn scan_ar_members_with_symtab_reports_symtab_and_header_offsets() {
+        // 1. SysV32 `/` symtab + odd-sized member + second member (verifies 2-byte alignment padding).
+        let mut ar32 = b"!<arch>\n".to_vec();
+        let sym32_payload = [0u8, 0, 0, 1, 0, 0, 0, 68, b'f', b'o', b'o', 0];
+        push_ar_member(&mut ar32, "/", &sym32_payload);
+        // Header at 8..68, payload at 68..80 (even len 12) => first member header at 80.
+        push_ar_member(&mut ar32, "odd.o/", b"123");
+        // Header at 80..140, payload at 140..143 (len 3) + 1 pad byte => second member header at 144.
+        push_ar_member(&mut ar32, "two.o/", b"abcd");
+
+        let mut symtabs32 = Vec::new();
+        let mut members32 = Vec::new();
+        let total32 = ar32.len() as u64;
+        let mut cur32 = std::io::Cursor::new(ar32);
+        scan_ar_members_with_symtab(
+            &mut cur32,
+            total32,
+            |_, s| {
+                symtabs32.push(s);
+                Ok(())
+            },
+            |_, m| {
+                members32.push(m);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            symtabs32,
+            vec![ArSymtabSpan {
+                kind: ArSymtabKind::SysV32,
+                payload_offset: 8 + 60,
+                payload_len: sym32_payload.len() as u64,
+            }]
+        );
+        assert_eq!(members32.len(), 2);
+        assert_eq!(members32[0].name, "odd.o");
+        assert_eq!(members32[0].header_offset, 80);
+        assert_eq!(members32[0].payload_offset, 140);
+        assert_eq!(members32[0].payload_len, 3);
+        assert_eq!(members32[1].name, "two.o");
+        assert_eq!(members32[1].header_offset, 144);
+        assert_eq!(members32[1].payload_offset, 204);
+        assert_eq!(members32[1].payload_len, 4);
+
+        // 2. `/SYM64/` symtab + odd-sized member + second member.
+        let mut ar64 = b"!<arch>\n".to_vec();
+        let sym64_payload = vec![0u8; 17]; // odd-length symtab payload (padded before next member)
+        push_ar_member(&mut ar64, "/SYM64/", &sym64_payload);
+        // Header at 8..68, payload at 68..85 + 1 pad byte => first member header at 86.
+        push_ar_member(&mut ar64, "a.o/", b"x");
+        // Header at 86..146, payload at 146..147 + 1 pad byte => second member header at 148.
+        push_ar_member(&mut ar64, "b.o/", b"yy");
+
+        let mut symtabs64 = Vec::new();
+        let mut members64 = Vec::new();
+        let total64 = ar64.len() as u64;
+        let mut cur64 = std::io::Cursor::new(ar64);
+        scan_ar_members_with_symtab(
+            &mut cur64,
+            total64,
+            |_, s| {
+                symtabs64.push(s);
+                Ok(())
+            },
+            |_, m| {
+                members64.push(m);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            symtabs64,
+            vec![ArSymtabSpan {
+                kind: ArSymtabKind::Sym64,
+                payload_offset: 8 + 60,
+                payload_len: sym64_payload.len() as u64,
+            }]
+        );
+        assert_eq!(members64.len(), 2);
+        assert_eq!(members64[0].name, "a.o");
+        assert_eq!(members64[0].header_offset, 86);
+        assert_eq!(members64[0].payload_offset, 146);
+        assert_eq!(members64[0].payload_len, 1);
+        assert_eq!(members64[1].name, "b.o");
+        assert_eq!(members64[1].header_offset, 148);
+        assert_eq!(members64[1].payload_offset, 208);
+        assert_eq!(members64[1].payload_len, 2);
     }
 
     #[test]

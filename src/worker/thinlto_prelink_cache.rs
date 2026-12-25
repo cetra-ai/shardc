@@ -93,8 +93,8 @@ fn decode_bitcode_char6(v: u64) -> Option<u8> {
 pub struct ElfRelSymbols {
     /// Sorted, deduplicated `(name, binding, visibility)` for `STB_GLOBAL | STB_WEAK | STB_GNU_UNIQUE` undefined symbols.
     pub undef_syms: Vec<(String, u8, u8)>,
-    /// Sorted, deduplicated `(name, binding, visibility, is_common)` for `STB_GLOBAL | STB_WEAK | STB_GNU_UNIQUE` defined symbols.
-    pub defined_syms: Vec<(String, u8, u8, bool)>,
+    /// Sorted, deduplicated `(name, binding, visibility, is_common, common_size)` for `STB_GLOBAL | STB_WEAK | STB_GNU_UNIQUE` defined symbols.
+    pub defined_syms: Vec<(String, u8, u8, bool, u64)>,
     /// 128-bit BLAKE3 hashes of all non-empty symbol names in `.symtab` (including `STB_LOCAL`).
     pub all_sym_hashes: Vec<[u8; 16]>,
     /// Sorted, deduplicated `SHT_GROUP` COMDAT signature names.
@@ -424,7 +424,7 @@ fn extract_elf64_rel_symbols_from_file(
     }
 
     let mut undef_syms: Vec<(String, u8, u8)> = Vec::new();
-    let mut defined_syms: Vec<(String, u8, u8, bool)> = Vec::new();
+    let mut defined_syms: Vec<(String, u8, u8, bool, u64)> = Vec::new();
     let mut all_sym_hashes: Vec<[u8; 16]> = Vec::new();
     let mut symtabs: HashMap<u32, ElfSymtabData> = HashMap::new();
 
@@ -470,7 +470,12 @@ fn extract_elf64_rel_symbols_from_file(
                 undef_syms.push((name.to_string(), binding, visibility));
             } else {
                 let is_common = st_shndx == SHN_COMMON;
-                defined_syms.push((name.to_string(), binding, visibility, is_common));
+                let common_size = if is_common {
+                    read_u64_le(&sym_data.sym_buf, base + 16)
+                } else {
+                    0
+                };
+                defined_syms.push((name.to_string(), binding, visibility, is_common, common_size));
             }
         }
         symtabs.insert(idx as u32, sym_data);
@@ -484,16 +489,13 @@ fn extract_elf64_rel_symbols_from_file(
         if read_u32_le(hdr, 4) != SHT_GROUP {
             continue;
         }
-        let Some((sig_name, binding, visibility)) =
+        let Some((sig_name, _binding, _visibility)) =
             resolve_sht_group_signature(&elf, &shstrtab, &symtabs, hdr)
         else {
             return Ok(None);
         };
         if !sig_name.is_empty() {
             comdat_groups.push(sig_name.to_string());
-            if binding == STB_LOCAL {
-                defined_syms.push((sig_name.to_string(), STB_LOCAL, visibility, false));
-            }
             if collect_all_hashes {
                 all_sym_hashes.push(sym_name_hash128(sig_name));
             }
@@ -768,9 +770,9 @@ pub struct PrelinkCandidate {
     pub upstream_key: String,
     /// Sorted, deduplicated `(name, binding, visibility)` for writable local `.o` undefined symbols.
     pub local_undef_syms: Vec<(String, u8, u8)>,
-    /// Sorted, deduplicated `(name, binding, visibility, is_common)` for writable local `.o`
-    /// defined symbols (including `SHT_GROUP` signature symbols).
-    pub local_defined_syms: Vec<(String, u8, u8, bool)>,
+    /// Sorted, deduplicated `(name, binding, visibility, is_common, common_size)` for writable local `.o`
+    /// defined symbols.
+    pub local_defined_syms: Vec<(String, u8, u8, bool, u64)>,
     /// Sorted, deduplicated `SHT_GROUP` COMDAT signature names across writable local `.o`s.
     pub local_comdat_groups: Vec<String>,
     /// Deduplicated `(canon_path, content_digest)` of all upstream non-`.bc` files (`dtlto/native/*.o`,
@@ -944,7 +946,7 @@ fn sym_in_universe(name: &str, universe: &[[u8; 16]]) -> bool {
 
 fn compute_interface_digest(
     undef_syms: &[(String, u8, u8)],
-    def_syms: &[(String, u8, u8, bool)],
+    def_syms: &[(String, u8, u8, bool, u64)],
     comdat_groups: &[String],
     universe: &[[u8; 16]],
 ) -> String {
@@ -959,10 +961,14 @@ fn compute_interface_digest(
             h.update(&[*binding, *vis]);
         }
     }
-    for (name, binding, vis, is_common) in def_syms {
-        if sym_in_universe(name, universe) {
+    for (name, binding, vis, is_common, common_size) in def_syms {
+        if sym_in_universe(name, universe)
+            || name.starts_with("__start_")
+            || name.starts_with("__stop_")
+        {
             feed_str(&mut h, "iface_def", name);
             h.update(&[*binding, *vis, u8::from(*is_common)]);
+            h.update(&common_size.to_le_bytes());
         }
     }
     for name in comdat_groups {
@@ -2652,6 +2658,7 @@ fn is_disqualifying_linker_flag(arg: &str) -> bool {
                 | "plugin"
                 | "filter"
                 | "auxiliary"
+                | "fat-lto-objects"
         ) {
             return true;
         }
@@ -2902,8 +2909,8 @@ fn is_ephemeral_temp_lib_dir(dir_arg: &str, sandbox_cwd: &str) -> bool {
 /// Fail-closed parser for GNU ld text library scripts (e.g. `libc.so`, `libm.so`, `libgcc_s.so`)
 /// containing `OUTPUT_FORMAT(...)` / `OUTPUT_ARCH(...)` / `TARGET(...)` and `GROUP(...)` /
 /// `INPUT(...)` with optional nested `AS_NEEDED(...)`. Returns `None` on any unknown directive,
-/// unclosed comment/quote/paren, or empty target list.
-fn parse_gnu_ld_lib_script(text: &str) -> Option<Vec<String>> {
+/// unclosed comment/quote/paren, or empty target list. Each returned pair is `(target, as_needed)`.
+fn parse_gnu_ld_lib_script(text: &str) -> Option<Vec<(String, bool)>> {
     // Strip `/* ... */` comments (fail closed on unclosed comment).
     let bytes = text.as_bytes();
     let mut cleaned = String::with_capacity(text.len());
@@ -3014,8 +3021,9 @@ fn parse_gnu_ld_lib_script(text: &str) -> Option<Vec<String>> {
     fn parse_file_list(
         toks: &[Tok],
         pos: &mut usize,
-        targets: &mut Vec<String>,
+        targets: &mut Vec<(String, bool)>,
         depth: usize,
+        in_as_needed: bool,
     ) -> Option<()> {
         if depth > 16 || toks.get(*pos) != Some(&Tok::LParen) {
             return None;
@@ -3032,10 +3040,10 @@ fn parse_gnu_ld_lib_script(text: &str) -> Option<Vec<String>> {
                 }
                 Tok::Word(w) if w == "AS_NEEDED" => {
                     *pos += 1;
-                    parse_file_list(toks, pos, targets, depth + 1)?;
+                    parse_file_list(toks, pos, targets, depth + 1, true)?;
                 }
                 Tok::Word(w) => {
-                    targets.push(w.clone());
+                    targets.push((w.clone(), in_as_needed));
                     *pos += 1;
                 }
                 Tok::LParen | Tok::Semi => return None,
@@ -3045,7 +3053,7 @@ fn parse_gnu_ld_lib_script(text: &str) -> Option<Vec<String>> {
     }
 
     let mut pos = 0usize;
-    let mut targets: Vec<String> = Vec::new();
+    let mut targets: Vec<(String, bool)> = Vec::new();
     while pos < toks.len() {
         match &toks[pos] {
             Tok::Semi => {
@@ -3059,7 +3067,7 @@ fn parse_gnu_ld_lib_script(text: &str) -> Option<Vec<String>> {
             }
             Tok::Word(cmd) if matches!(cmd.as_str(), "GROUP" | "INPUT") => {
                 pos += 1;
-                parse_file_list(&toks, &mut pos, &mut targets, 0)?;
+                parse_file_list(&toks, &mut pos, &mut targets, 0, false)?;
             }
             _ => return None,
         }
@@ -3309,7 +3317,7 @@ fn hash_resolved_library_file(
         feed_str(&mut combined, "ld_script", &script_digest);
         let script_parent = canon_path.parent();
         let sysroot_canon = sysroot_host.and_then(|sr| fs::canonicalize(sr).ok());
-        for target in &targets {
+        for (target, _target_as_needed) in &targets {
             let target_digest =
                 if let Some(spec) = target.strip_prefix("-l").filter(|s| !s.is_empty()) {
                     resolve_dash_l_library_inner(
@@ -3690,7 +3698,7 @@ pub fn analyze_prelink_candidate(
     let mut upstream_files = UpstreamFileCollector::new();
     let mut flag_sym_hashes: Vec<[u8; 16]> = Vec::new();
     let mut local_undef_syms: Vec<(String, u8, u8)> = Vec::new();
-    let mut local_defined_syms: Vec<(String, u8, u8, bool)> = Vec::new();
+    let mut local_defined_syms: Vec<(String, u8, u8, bool, u64)> = Vec::new();
     let mut local_comdat_groups: Vec<String> = Vec::new();
     let mut local_obj_digests: Vec<(PathBuf, PathBuf, String)> = Vec::new();
     let flush_local_run = |hasher: &mut blake3::Hasher,
@@ -4397,10 +4405,10 @@ mod tests {
         assert_eq!(
             syms.defined_syms,
             vec![
-                ("common_var".to_string(), STB_GLOBAL, 0, true),
-                ("main".to_string(), STB_GLOBAL, 0, false),
-                ("uniq_sym".to_string(), STB_GNU_UNIQUE, 0, false),
-                ("weak_fn".to_string(), STB_WEAK, 2, false),
+                ("common_var".to_string(), STB_GLOBAL, 0, true, 0),
+                ("main".to_string(), STB_GLOBAL, 0, false, 0),
+                ("uniq_sym".to_string(), STB_GNU_UNIQUE, 0, false, 0),
+                ("weak_fn".to_string(), STB_WEAK, 2, false, 0),
             ]
         );
         assert!(
@@ -6793,7 +6801,8 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
             body
         };
 
-        // Check `extract_elf64_rel_symbols` captures SHT_GROUP STB_LOCAL & STT_SECTION in defined_syms.
+        // Check `extract_elf64_rel_symbols` captures SHT_GROUP signatures in `comdat_groups`
+        // without duplicating `STB_LOCAL` COMDAT entries into `defined_syms`.
         let local_grp_o = tmp.path().join("local_grp.o");
         fs::write(&local_grp_o, make_group_rel(false)).unwrap();
         let local_syms = extract_elf64_rel_symbols(&local_grp_o, true)
@@ -6801,13 +6810,21 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
             .expect("ET_REL without .llvmbc");
         assert!(
             local_syms
-                .defined_syms
-                .contains(&("grp_local_sig".to_string(), STB_LOCAL, 0, false))
+                .comdat_groups
+                .contains(&"grp_local_sig".to_string())
         );
         assert!(
             local_syms
+                .comdat_groups
+                .contains(&".text.grp_sec".to_string())
+        );
+        assert!(
+            !local_syms
                 .defined_syms
-                .contains(&(".text.grp_sec".to_string(), STB_LOCAL, 0, false))
+                .iter()
+                .any(|(name, binding, _, _, _)| {
+                    *binding == STB_LOCAL && (name == "grp_local_sig" || name == ".text.grp_sec")
+                })
         );
         assert!(
             local_syms
@@ -7116,6 +7133,144 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
         assert_eq!(
             cache.lookup_and_pin(&cand_comdat_weak, &cas).err(),
             Some(PrelinkLookupMissReason::InterfaceChanged)
+        );
+    }
+
+    #[test]
+    fn prelink_hardening_common_size_start_stop_def_and_fat_lto_objects() {
+        let make_elf64_rel_with_sizes = |syms: &[(&str, u8, u8, u16, u64)]| -> Vec<u8> {
+            let mut shstrtab = vec![0u8];
+            let mut strtab = vec![0u8];
+            let mut symtab = vec![0u8; 24];
+            for &(name, binding, vis, shndx, st_size) in syms {
+                let name_off = strtab.len() as u32;
+                strtab.extend_from_slice(name.as_bytes());
+                strtab.push(0);
+                let mut ent = [0u8; 24];
+                ent[0..4].copy_from_slice(&name_off.to_le_bytes());
+                ent[4] = (binding << 4) | 1; // STT_OBJECT
+                ent[5] = vis;
+                ent[6..8].copy_from_slice(&shndx.to_le_bytes());
+                ent[16..24].copy_from_slice(&st_size.to_le_bytes());
+                symtab.extend_from_slice(&ent);
+            }
+
+            let mut body = vec![0u8; 64];
+            let mut shdrs: Vec<[u8; 64]> = vec![[0u8; 64]];
+            let mut push_sec =
+                |name: &str, sh_type: u32, data: &[u8], sh_link: u32, sh_entsize: u64| -> u32 {
+                    let idx = shdrs.len() as u32;
+                    let name_off = shstrtab.len() as u32;
+                    shstrtab.extend_from_slice(name.as_bytes());
+                    shstrtab.push(0);
+                    let off = body.len() as u64;
+                    body.extend_from_slice(data);
+                    let mut h = [0u8; 64];
+                    h[0..4].copy_from_slice(&name_off.to_le_bytes());
+                    h[4..8].copy_from_slice(&sh_type.to_le_bytes());
+                    h[24..32].copy_from_slice(&off.to_le_bytes());
+                    h[32..40].copy_from_slice(&(data.len() as u64).to_le_bytes());
+                    h[40..44].copy_from_slice(&sh_link.to_le_bytes());
+                    h[56..64].copy_from_slice(&sh_entsize.to_le_bytes());
+                    shdrs.push(h);
+                    idx
+                };
+            push_sec(".data", 1, &[0u8; 64], 0, 0);
+            let strtab_idx = push_sec(".strtab", 3, &strtab, 0, 0);
+            push_sec(".symtab", SHT_SYMTAB, &symtab, strtab_idx, 24);
+            drop(push_sec);
+
+            let shstrtab_idx = shdrs.len() as u16;
+            let shstr_name_off = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(b".shstrtab\0");
+            let shstr_off = body.len() as u64;
+            body.extend_from_slice(&shstrtab);
+            let mut shstr_h = [0u8; 64];
+            shstr_h[0..4].copy_from_slice(&shstr_name_off.to_le_bytes());
+            shstr_h[4..8].copy_from_slice(&3u32.to_le_bytes());
+            shstr_h[24..32].copy_from_slice(&shstr_off.to_le_bytes());
+            shstr_h[32..40].copy_from_slice(&(shstrtab.len() as u64).to_le_bytes());
+            shdrs.push(shstr_h);
+
+            let shoff = body.len() as u64;
+            for h in &shdrs {
+                body.extend_from_slice(h);
+            }
+            body[0..4].copy_from_slice(&ELF_MAGIC);
+            body[4] = ELFCLASS64;
+            body[5] = ELFDATA2LSB;
+            body[6] = 1;
+            body[16..18].copy_from_slice(&ET_REL.to_le_bytes());
+            body[40..48].copy_from_slice(&shoff.to_le_bytes());
+            body[58..60].copy_from_slice(&64u16.to_le_bytes());
+            body[60..62].copy_from_slice(&(shdrs.len() as u16).to_le_bytes());
+            body[62..64].copy_from_slice(&shstrtab_idx.to_le_bytes());
+            body
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let obj_path = tmp.path().join("common_size.o");
+        let elf = make_elf64_rel_with_sizes(&[
+            ("common_buf", STB_GLOBAL, 0, SHN_COMMON, 32),
+            ("reg_obj", STB_GLOBAL, 0, 1, 64),
+        ]);
+        fs::write(&obj_path, &elf).unwrap();
+        let syms = extract_elf64_rel_symbols(&obj_path, false)
+            .unwrap()
+            .expect("valid ELF64 ET_REL");
+        assert_eq!(
+            syms.defined_syms,
+            vec![
+                ("common_buf".to_string(), STB_GLOBAL, 0, true, 32),
+                ("reg_obj".to_string(), STB_GLOBAL, 0, false, 0),
+            ]
+        );
+
+        let universe = vec![sym_name_hash128("common_buf")];
+        let d4 = compute_interface_digest(
+            &[],
+            &[("common_buf".to_string(), STB_GLOBAL, 0, true, 4)],
+            &[],
+            &universe,
+        );
+        let d16 = compute_interface_digest(
+            &[],
+            &[("common_buf".to_string(), STB_GLOBAL, 0, true, 16)],
+            &[],
+            &universe,
+        );
+        assert_ne!(
+            d4, d16,
+            "SHN_COMMON st_size change must invalidate interface digest"
+        );
+
+        let d_empty = compute_interface_digest(&[], &[], &[], &[]);
+        let d_start = compute_interface_digest(
+            &[],
+            &[("__start_custom".to_string(), STB_GLOBAL, 0, false, 0)],
+            &[],
+            &[],
+        );
+        let d_stop = compute_interface_digest(
+            &[],
+            &[("__stop_custom".to_string(), STB_GLOBAL, 0, false, 0)],
+            &[],
+            &[],
+        );
+        assert_ne!(d_empty, d_start);
+        assert_ne!(d_empty, d_stop);
+
+        assert!(is_disqualifying_linker_flag("--fat-lto-objects"));
+        assert!(is_disqualifying_linker_flag("-fat-lto-objects"));
+
+        assert_eq!(
+            parse_gnu_ld_lib_script(
+                "GROUP ( /lib/libc.so.6 AS_NEEDED ( /lib/ld-linux.so.2 ) )"
+            ),
+            Some(vec![
+                ("/lib/libc.so.6".to_string(), false),
+                ("/lib/ld-linux.so.2".to_string(), true),
+            ])
         );
     }
 }
