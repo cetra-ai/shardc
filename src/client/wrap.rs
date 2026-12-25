@@ -31,8 +31,8 @@ use crate::client::classify::{
 use crate::client::collect::{
     ClippyConfigSource, CollectOptions, WorkspaceExtraFile, WorkspaceRootManifest,
     append_in_target_native_so_stubs_daemon, attach_ws_extra_entries, attach_ws_manifest_entry,
-    detect_is_workspace_crate, discover_clippy_config, discover_workspace_extra_files,
-    discover_workspace_root_manifest, remove_ws_extra_entries,
+    detect_cargo_git_checkout_root, detect_is_workspace_crate, discover_clippy_config,
+    discover_workspace_extra_files, discover_workspace_root_manifest, remove_ws_extra_entries,
     try_collect_cargo_inputs_with_daemon_options, try_collect_cargo_inputs_with_options,
 };
 #[cfg(unix)]
@@ -3215,6 +3215,45 @@ fn want_remote_link_for_classified(
     }
 }
 
+/// For a non-workspace crate inside a verified multi-crate Cargo git checkout
+/// (`<checkout_root>/<rel_subdir>`), returns `Some((checkout_root, rel_subdir, extra_files))`
+/// ONLY when `rel_subdir` is non-empty, `/__shardc__/ws/<rel_subdir>` passes
+/// `validate_canonical_ws_manifest_dir`, and `discover_workspace_extra_files` finds
+/// at least one valid parent-relative included file inside `checkout_root`.
+fn discover_git_checkout_ws_extra_layout(
+    manifest_dir: Option<&Path>,
+    is_workspace_crate: bool,
+    has_user_src_remap: bool,
+    input_rs_abs: &Path,
+    max_source_bytes: u64,
+) -> Option<(PathBuf, String, Vec<WorkspaceExtraFile>)> {
+    if is_workspace_crate || has_user_src_remap {
+        return None;
+    }
+    let mdir = manifest_dir?;
+    let checkout = detect_cargo_git_checkout_root(mdir)?;
+    if checkout.rel_subdir.is_empty() {
+        return None;
+    }
+    let ws_dest = format!(
+        "{}/{}",
+        crate::action_key::CANONICAL_WS_DIR,
+        checkout.rel_subdir
+    );
+    crate::coordinator::validate::validate_canonical_ws_manifest_dir(&ws_dest).ok()?;
+    let extras = discover_workspace_extra_files(
+        mdir,
+        &checkout.checkout_root,
+        &checkout.rel_subdir,
+        Some(input_rs_abs),
+        max_source_bytes,
+    );
+    if extras.is_empty() {
+        return None;
+    }
+    Some((checkout.checkout_root, checkout.rel_subdir, extras))
+}
+
 fn compute_linux_unpacked_emit_remap(
     is_metadata_only: bool,
     target_triple: &str,
@@ -4862,26 +4901,40 @@ async fn run_wrap_traced(
         && learned_out_dir_env
         && !(preserve_manifest_env_paths
             && real_manifest_and_out_dir_mounts_overlap(manifest_dir, out_dir_env));
+    let git_checkout_ws_extra = discover_git_checkout_ws_extra_layout(
+        manifest_dir,
+        is_workspace_crate,
+        classified.has_user_src_remap,
+        &classified.input_rs_abs,
+        config.client.max_source_bytes,
+    );
     let daemon_has_ws_layout_worker = daemon_caps
         .as_ref()
         .is_some_and(|c| c.has_workspace_layout_worker);
+    let daemon_has_ws_extra_worker = daemon_caps
+        .as_ref()
+        .is_some_and(|c| c.has_ws_extra_files_worker);
     let active_ws_rel_for = |client_src_root: &Path,
                              preserve_manifest: bool,
                              has_ws_worker: bool|
      -> Option<String> {
-        if preserve_manifest
-            || !has_ws_worker
-            || classified.has_user_src_remap
-            || !is_workspace_crate
-        {
+        if preserve_manifest || !has_ws_worker || classified.has_user_src_remap {
             return None;
         }
-        workspace_relative_subdir(
-            manifest_dir,
-            classified.input_rs_is_relative,
-            client_src_root,
-            cwd,
-        )
+        if is_workspace_crate {
+            workspace_relative_subdir(
+                manifest_dir,
+                classified.input_rs_is_relative,
+                client_src_root,
+                cwd,
+            )
+        } else if daemon_has_ws_extra_worker
+            && let Some((_, ref rel, _)) = git_checkout_ws_extra
+        {
+            Some(rel.clone())
+        } else {
+            None
+        }
     };
     let initial_ws_rel = if daemon.is_some() {
         active_ws_rel_for(
@@ -5327,9 +5380,10 @@ async fn run_wrap_traced(
                     config.client.max_source_bytes,
                     trace.as_mut(),
                 );
-            } else if daemon_caps
-                .as_ref()
-                .is_some_and(|c| c.has_ws_manifest_worker)
+            } else if is_workspace_crate
+                && daemon_caps
+                    .as_ref()
+                    .is_some_and(|c| c.has_ws_manifest_worker)
                 && ws_rel
                     .as_deref()
                     .is_some_and(crate::action_key::can_stage_ws_manifest_for_rel)
@@ -5362,22 +5416,30 @@ async fn run_wrap_traced(
                 && let Some(rel) = ws_rel.as_deref().filter(|r| !r.is_empty())
                 && let Some(mdir) = manifest_dir
             {
-                let cached = cached_ws_extra_files.get_or_insert_with(|| {
-                    discover_workspace_extra_files(
-                        mdir,
-                        cwd,
-                        rel,
-                        Some(&classified.input_rs_abs),
-                        config.client.max_source_bytes,
-                    )
-                });
+                let extras_slice: &[WorkspaceExtraFile] = if !is_workspace_crate
+                    && let Some((_, _, ref extras)) = git_checkout_ws_extra
+                {
+                    extras.as_slice()
+                } else {
+                    cached_ws_extra_files
+                        .get_or_insert_with(|| {
+                            discover_workspace_extra_files(
+                                mdir,
+                                cwd,
+                                rel,
+                                Some(&classified.input_rs_abs),
+                                config.client.max_source_bytes,
+                            )
+                        })
+                        .as_slice()
+                };
                 let mut remaining_budget = config
                     .client
                     .max_source_bytes
                     .saturating_sub(collected.source_bytes);
                 let mut selected_count = 0usize;
                 let mut added_bytes = 0u64;
-                for f in cached.iter() {
+                for f in extras_slice.iter() {
                     let len = f.bytes.len() as u64;
                     if len > remaining_budget {
                         break;
@@ -5387,7 +5449,7 @@ async fn run_wrap_traced(
                     selected_count += 1;
                 }
                 if selected_count > 0 {
-                    let selected = &cached[..selected_count];
+                    let selected = &extras_slice[..selected_count];
                     for f in selected {
                         collected
                             .blob_paths
@@ -5417,6 +5479,7 @@ async fn run_wrap_traced(
                 classified.input_rs_arg_idx,
                 &collected.rel_rs_canonical,
                 ws_rel.as_deref(),
+                classified.input_rs_is_relative,
                 &current_remap_args,
                 &extra_dep_args,
                 forced_split_debuginfo,
@@ -5466,6 +5529,14 @@ async fn run_wrap_traced(
                 delta_base_digest: String::new(),
             };
 
+            let effective_ws_root = if !is_workspace_crate {
+                git_checkout_ws_extra
+                    .as_ref()
+                    .map(|(r, _, _)| r.as_path())
+                    .unwrap_or(cwd)
+            } else {
+                cwd
+            };
             let mut mapping = PathMapping {
                 src_root: collected.client_src_root,
                 out_dir_root: out_dir_env_norm.clone(),
@@ -5473,7 +5544,7 @@ async fn run_wrap_traced(
                 dep_dirs: dep_dirs.clone(),
                 native_dirs: native_dirs.clone(),
                 canonical_manifest_dir: canonical_manifest_dir_for_ws_rel(ws_rel.as_deref()),
-                canonical_ws_root: ws_rel.as_ref().map(|_| lexical_normalize(cwd)),
+                canonical_ws_root: ws_rel.as_ref().map(|_| lexical_normalize(effective_ws_root)),
                 ws_manifest_host_path,
                 clippy_conf_root: clippy_conf_root.clone(),
                 synthetic_clippy_conf_dir: canonical_clippy_conf_dir.map(str::to_string),
@@ -5499,9 +5570,13 @@ async fn run_wrap_traced(
                 let reject_manifest_path_env_dep = !preserve_manifest_env_paths
                     && (is_test_crate || daemon_can_mount_real_manifest);
                 let cwd_norm = lexical_normalize(cwd);
-                let src_root_is_strict_ancestor_of_cwd = ws_rel.is_none()
-                    && cwd_norm != mapping.src_root
-                    && cwd_norm.starts_with(&mapping.src_root);
+                let effective_remap_root = if ws_rel.is_some() {
+                    mapping.canonical_ws_root.as_deref().unwrap_or(&cwd_norm)
+                } else {
+                    mapping.src_root.as_path()
+                };
+                let src_root_is_strict_ancestor_of_cwd =
+                    cwd_norm != effective_remap_root && cwd_norm.starts_with(effective_remap_root);
                 let defer_pipelined_metadata_reason = compute_defer_pipelined_metadata_reason(
                     has_blocked_unforwardable_env,
                     preserve_manifest_env_paths,
@@ -6268,6 +6343,7 @@ async fn run_wrap_traced(
                                 classified.input_rs_arg_idx,
                                 &collected.rel_rs_canonical,
                                 None,
+                                classified.input_rs_is_relative,
                                 &current_remap_args,
                                 &extra_dep_args,
                                 forced_split_debuginfo,
@@ -6382,6 +6458,7 @@ async fn run_wrap_traced(
                                 classified.input_rs_arg_idx,
                                 &collected.rel_rs_canonical,
                                 ws_rel.as_deref(),
+                                classified.input_rs_is_relative,
                                 &current_remap_args,
                                 &extra_dep_args,
                                 forced_split_debuginfo,
@@ -6491,6 +6568,7 @@ async fn run_wrap_traced(
                                 classified.input_rs_arg_idx,
                                 &collected.rel_rs_canonical,
                                 None,
+                                classified.input_rs_is_relative,
                                 &current_remap_args,
                                 &extra_dep_args,
                                 forced_split_debuginfo,
@@ -6916,6 +6994,7 @@ async fn run_wrap_traced(
         classified.input_rs_arg_idx,
         &collected.rel_rs_canonical,
         None,
+        classified.input_rs_is_relative,
         &initial_direct_remap_args,
         &extra_dep_args,
         forced_split_debuginfo,
@@ -7003,6 +7082,10 @@ async fn run_wrap_traced(
             Some(&classified.input_rs_abs),
             config.client.max_source_bytes,
         )
+    } else if !is_workspace_crate
+        && let Some((_, _, ref extras)) = git_checkout_ws_extra
+    {
+        extras.clone()
     } else {
         Vec::new()
     };
@@ -7039,6 +7122,9 @@ async fn run_wrap_traced(
         clippy_env_options,
         ws_manifest: ws_manifest.as_ref(),
         ws_extra_files: &ws_extra_files,
+        git_checkout_ws_layout: git_checkout_ws_extra
+            .as_ref()
+            .map(|(root, rel, _)| (root.as_path(), rel.as_str())),
         transparent_thinlto_eligible_args: classified.transparent_thinlto_eligible_args,
         stripped_linker_plugin_lto,
         emit_remap_target: candidate_emit_remap.as_deref(),
@@ -18134,6 +18220,7 @@ mod tests {
             5,
             "src/lib.rs",
             None,
+            true,
             &legacy_remap,
             &extra,
             None,
@@ -18178,6 +18265,7 @@ mod tests {
             7,
             "src/lib.rs",
             Some("testing"),
+            true,
             &ws_remap,
             &extra,
             None,
@@ -18216,11 +18304,69 @@ mod tests {
             6,
             "src/lib.rs",
             Some(""),
+            true,
             &ws_remap,
             &[],
             None,
         );
         assert_eq!(ws_root_args.last().unwrap(), "src/lib.rs");
+
+        // Multi-crate git checkout (`ws_layout_rel = Some("geozero")`) with absolute input
+        // (`input_rs_is_relative = false`) rewrites input_rs to "/__shardc__/ws/geozero/src/lib.rs",
+        // while `input_rs_is_relative = true` stays "geozero/src/lib.rs".
+        let git_ws_remap = portable_canonical_remap_args(
+            Some(Path::new(
+                "/cargo/git/checkouts/geozero-0123456789abcdef/bda4d03/geozero",
+            )),
+            false,
+            false,
+            Path::new("/cargo/git/checkouts/geozero-0123456789abcdef/bda4d03/geozero"),
+            Path::new("/ws"),
+            true,
+            false,
+        );
+        let git_ws_args = finalize_remote_normalized_args(
+            vec![
+                "--crate-name".to_string(),
+                "geozero".to_string(),
+                "--crate-type".to_string(),
+                "lib".to_string(),
+                "--out-dir".to_string(),
+                "/__shardc__/emit".to_string(),
+                "/cargo/git/checkouts/geozero-0123456789abcdef/bda4d03/geozero/src/lib.rs"
+                    .to_string(),
+            ],
+            6,
+            "src/lib.rs",
+            Some("geozero"),
+            false,
+            &git_ws_remap,
+            &[],
+            None,
+        );
+        assert_eq!(
+            git_ws_args.last().unwrap(),
+            "/__shardc__/ws/geozero/src/lib.rs"
+        );
+        let git_ws_rel_args = finalize_remote_normalized_args(
+            vec![
+                "--crate-name".to_string(),
+                "geozero".to_string(),
+                "--crate-type".to_string(),
+                "lib".to_string(),
+                "--out-dir".to_string(),
+                "/__shardc__/emit".to_string(),
+                "geozero/src/lib.rs".to_string(),
+            ],
+            6,
+            "src/lib.rs",
+            Some("geozero"),
+            true,
+            &git_ws_remap,
+            &[],
+            None,
+        );
+        assert_eq!(git_ws_rel_args.last().unwrap(), "geozero/src/lib.rs");
 
         // Verify coordinator validation accepts ws-layout, legacy member, and registry remaps.
         let reg_remap = portable_canonical_remap_args(
@@ -18245,6 +18391,7 @@ mod tests {
             6,
             "src/lib.rs",
             None,
+            false,
             &reg_remap,
             &[],
             None,
@@ -18253,6 +18400,7 @@ mod tests {
         for (final_args, mdir) in [
             (ws_member_args, "/__shardc__/ws/testing"),
             (ws_root_args, "/__shardc__/ws"),
+            (git_ws_args, "/__shardc__/ws/geozero"),
             (reg_args, "/__shardc__/src"),
         ] {
             let req = ExecuteRequest {
@@ -18273,6 +18421,75 @@ mod tests {
             crate::coordinator::validate::validate_execute_request_args_and_env(&req)
                 .unwrap_or_else(|e| panic!("validation failed for {mdir}: {e}"));
         }
+    }
+
+    #[test]
+    fn discover_git_checkout_ws_extra_layout_finds_parent_readme_and_skips_plain_crates() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout_dir = dir
+            .path()
+            .join("git/checkouts/geozero-0123456789abcdef/bda4d03");
+        let geozero_dir = checkout_dir.join("geozero");
+        let geozero_src = geozero_dir.join("src");
+        let plain_dir = checkout_dir.join("plain_crate");
+        let plain_src = plain_dir.join("src");
+        fs::create_dir_all(&geozero_src).unwrap();
+        fs::create_dir_all(&plain_src).unwrap();
+
+        fs::write(checkout_dir.join(".cargo-ok"), "").unwrap();
+        fs::write(checkout_dir.join("README.md"), "# geozero\n").unwrap();
+        let geozero_lib = geozero_src.join("lib.rs");
+        fs::write(
+            &geozero_lib,
+            "#![cfg_attr(feature = \"default\", doc = include_str!(\"../../README.md\"))]\n",
+        )
+        .unwrap();
+        let plain_lib = plain_src.join("lib.rs");
+        fs::write(&plain_lib, "pub fn ok() -> i32 { 1 }\n").unwrap();
+
+        let (found_root, found_rel, extras) = discover_git_checkout_ws_extra_layout(
+            Some(&geozero_dir),
+            false,
+            false,
+            &geozero_lib,
+            1024 * 1024,
+        )
+        .expect("geozero parent README should be discovered");
+        assert_eq!(found_root, lexical_normalize(&checkout_dir));
+        assert_eq!(found_rel, "geozero");
+        assert_eq!(extras.len(), 1);
+        assert_eq!(extras[0].ws_rel_path, "README.md");
+
+        assert!(
+            discover_git_checkout_ws_extra_layout(
+                Some(&plain_dir),
+                false,
+                false,
+                &plain_lib,
+                1024 * 1024,
+            )
+            .is_none()
+        );
+        assert!(
+            discover_git_checkout_ws_extra_layout(
+                Some(&geozero_dir),
+                true,
+                false,
+                &geozero_lib,
+                1024 * 1024,
+            )
+            .is_none()
+        );
+        assert!(
+            discover_git_checkout_ws_extra_layout(
+                Some(&geozero_dir),
+                false,
+                true,
+                &geozero_lib,
+                1024 * 1024,
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -19563,6 +19780,7 @@ mod tests {
             11,
             "src/main.rs",
             None,
+            true,
             &remap,
             &extra,
             Some("packed"),
@@ -19596,6 +19814,7 @@ mod tests {
             3,
             "src/main.rs",
             Some(""),
+            true,
             &[],
             &[],
             Some("packed"),
@@ -19627,6 +19846,7 @@ mod tests {
             7,
             "src/main.rs",
             None,
+            true,
             &remap,
             &extra,
             Some("off"),

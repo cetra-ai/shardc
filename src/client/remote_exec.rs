@@ -395,6 +395,9 @@ pub(crate) fn host_equivalent_remap_args(
         {
             if let Some(to) = spec.strip_prefix("/__shardc__/ws=") {
                 let host_root = mapping.canonical_ws_root.as_deref().unwrap_or(&cwd_norm);
+                // Emit local cwd first so working_directory matches remote `/__shardc__/ws=<to>`,
+                // then host_root=<to> last-match-wins (deduplicated when host_root == cwd_norm).
+                push_pair(&mut main_out, &mut seen_main, &cwd_norm, to);
                 push_pair(&mut main_out, &mut seen_main, host_root, to);
             } else if let Some(to) = spec.strip_prefix("/__shardc__/src=") {
                 // Remap local cwd to <to> first so working_directory matches remote
@@ -2205,26 +2208,32 @@ pub(crate) fn ensure_split_debuginfo_mode(args: &mut Vec<String>, mode: &str) {
 
 /// Builds remote `normalized_args` in the required index order:
 /// 1. Rewrite `input_rs_arg_idx` to:
-///    - If `ws_layout_rel == Some("")`: `rel_rs_canonical.to_string()`
-///    - If `ws_layout_rel == Some(rel)` (non-empty): `format!("{rel}/{rel_rs_canonical}")`
+///    - If `ws_layout_rel == Some("")` and `input_rs_is_relative`: `rel_rs_canonical.to_string()`
+///    - If `ws_layout_rel == Some(rel)` (non-empty) and `input_rs_is_relative`: `format!("{rel}/{rel_rs_canonical}")`
+///    - If `ws_layout_rel == Some("")` and `!input_rs_is_relative`: `format!("{CANONICAL_PREFIX}/ws/{rel_rs_canonical}")`
+///    - If `ws_layout_rel == Some(rel)` (non-empty) and `!input_rs_is_relative`: `format!("{CANONICAL_PREFIX}/ws/{rel}/{rel_rs_canonical}")`
 ///    - If `ws_layout_rel == None`: `format!("{CANONICAL_PREFIX}/src/{rel_rs_canonical}")`
 /// 2. Prepend `remap_args` at index `0` (before user `--remap-path-prefix` flags).
 /// 3. Splice `extra_dep_args` before `--` (or at `0`).
 /// 4. When `forced_split_debuginfo` is `Some(mode)`, strip any `split-debuginfo` codegen
 ///    flags before `--` and insert `-C split-debuginfo=<mode>` immediately before `--` (or at end).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_remote_normalized_args(
     mut normalized_args: Vec<String>,
     input_rs_arg_idx: usize,
     rel_rs_canonical: &str,
     ws_layout_rel: Option<&str>,
+    input_rs_is_relative: bool,
     remap_args: &[String],
     extra_dep_args: &[String],
     forced_split_debuginfo: Option<&'static str>,
 ) -> Vec<String> {
-    normalized_args[input_rs_arg_idx] = match ws_layout_rel {
-        Some("") => rel_rs_canonical.to_string(),
-        Some(rel) => format!("{rel}/{rel_rs_canonical}"),
-        None => format!("{CANONICAL_PREFIX}/src/{rel_rs_canonical}"),
+    normalized_args[input_rs_arg_idx] = match (ws_layout_rel, input_rs_is_relative) {
+        (Some(""), true) => rel_rs_canonical.to_string(),
+        (Some(rel), true) => format!("{rel}/{rel_rs_canonical}"),
+        (Some(""), false) => format!("{CANONICAL_PREFIX}/ws/{rel_rs_canonical}"),
+        (Some(rel), false) => format!("{CANONICAL_PREFIX}/ws/{rel}/{rel_rs_canonical}"),
+        (None, _) => format!("{CANONICAL_PREFIX}/src/{rel_rs_canonical}"),
     };
     if !remap_args.is_empty() {
         normalized_args.splice(0..0, remap_args.iter().cloned());
@@ -2270,6 +2279,7 @@ pub(crate) struct DirectManifestEnvCtx<'a> {
     pub(crate) clippy_env_options: Option<ClippyEnvOptions<'a>>,
     pub(crate) ws_manifest: Option<&'a WorkspaceRootManifest>,
     pub(crate) ws_extra_files: &'a [WorkspaceExtraFile],
+    pub(crate) git_checkout_ws_layout: Option<(&'a Path, &'a str)>,
     pub(crate) transparent_thinlto_eligible_args: bool,
     pub(crate) stripped_linker_plugin_lto: bool,
     pub(crate) emit_remap_target: Option<&'a str>,
@@ -2387,19 +2397,27 @@ fn apply_direct_layout_and_env(
     has_ws_extra_files_worker: bool,
     has_real_ws_manifest_worker: bool,
 ) {
-    let ws_rel = if preserve_manifest_env_paths
+    let (ws_rel, effective_ws_root) = if preserve_manifest_env_paths
         || !has_workspace_layout_worker
         || manifest_env_ctx.has_user_src_remap
-        || !manifest_env_ctx.is_workspace_crate
     {
-        None
-    } else {
-        workspace_relative_subdir(
-            manifest_dir,
-            manifest_env_ctx.input_rs_is_relative,
-            &mapping.src_root,
+        (None, cwd)
+    } else if manifest_env_ctx.is_workspace_crate {
+        (
+            workspace_relative_subdir(
+                manifest_dir,
+                manifest_env_ctx.input_rs_is_relative,
+                &mapping.src_root,
+                cwd,
+            ),
             cwd,
         )
+    } else if has_ws_extra_files_worker
+        && let Some((checkout_root, rel)) = manifest_env_ctx.git_checkout_ws_layout
+    {
+        (Some(rel.to_string()), checkout_root)
+    } else {
+        (None, cwd)
     };
     let canon_mdir = canonical_manifest_dir_for_ws_rel(ws_rel.as_deref());
     req.normalized_env = collect_normalized_env_with_clippy_options(
@@ -2435,6 +2453,7 @@ fn apply_direct_layout_and_env(
         manifest_env_ctx.input_rs_arg_idx,
         manifest_env_ctx.rel_rs_canonical,
         ws_rel.as_deref(),
+        manifest_env_ctx.input_rs_is_relative,
         &remap_args,
         manifest_env_ctx.extra_dep_args,
         manifest_env_ctx.forced_split_debuginfo,
@@ -2534,7 +2553,7 @@ fn apply_direct_layout_and_env(
         }
     }
     mapping.canonical_manifest_dir = canon_mdir;
-    mapping.canonical_ws_root = ws_rel.map(|_| lexical_normalize(cwd));
+    mapping.canonical_ws_root = ws_rel.map(|_| lexical_normalize(effective_ws_root));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2593,6 +2612,8 @@ pub(crate) async fn try_remote_execute(
         || (!manifest_env_ctx.has_user_src_remap
             && manifest_env_ctx.is_workspace_crate
             && manifest_env_ctx.input_rs_is_relative)
+        || (!manifest_env_ctx.has_user_src_remap
+            && manifest_env_ctx.git_checkout_ws_layout.is_some())
     {
         match tokio::time::timeout(
             Duration::from_secs(5),
@@ -4240,7 +4261,8 @@ mod tests {
             emit_renames: Vec::new(),
         };
 
-        // 1. Workspace layout (`/__shardc__/ws=`) uses canonical_ws_root (or cwd fallback).
+        // 1. Workspace layout (`/__shardc__/ws=`) emits cwd before canonical_ws_root (deduplicated
+        //    when equal, or ordered cwd -> canonical_ws_root -> out_dir when distinct).
         let ws_mapping = make_mapping(src_dir.clone(), Some(ws_real.clone()), Some(out_dir.clone()));
         let ws_remote = vec![
             "--crate-name".to_string(),
@@ -4253,10 +4275,23 @@ mod tests {
             "/unrelated/prefix=/keep".to_string(),
         ];
         assert_eq!(
-            host_equivalent_remap_args(&ws_remote, &ws_mapping, tmp.path()),
+            host_equivalent_remap_args(&ws_remote, &ws_mapping, &ws_real),
             vec![
                 "--remap-path-prefix".to_string(),
                 format!("{}=", ws_real.display()),
+                "--remap-path-prefix".to_string(),
+                format!("{}=out", out_dir.display()),
+            ]
+        );
+        let distinct_ws_mapping =
+            make_mapping(reg_dir.clone(), Some(reg_dir.clone()), Some(out_dir.clone()));
+        assert_eq!(
+            host_equivalent_remap_args(&ws_remote, &distinct_ws_mapping, &ws_real),
+            vec![
+                "--remap-path-prefix".to_string(),
+                format!("{}=", ws_real.display()),
+                "--remap-path-prefix".to_string(),
+                format!("{}=", reg_dir.display()),
                 "--remap-path-prefix".to_string(),
                 format!("{}=out", out_dir.display()),
             ]
@@ -4368,7 +4403,7 @@ mod tests {
                         "/__shardc__/ws=".to_string(),
                     ],
                     &sym_mapping,
-                    tmp.path(),
+                    &ws_link,
                 ),
                 vec![
                     "--remap-path-prefix".to_string(),
@@ -5038,6 +5073,225 @@ mod tests {
         assert_eq!(
             fs::read(emit_root_dup.join("dup_sub/shared_dest.bin")).unwrap(),
             second_dup_bytes
+        );
+    }
+
+    #[test]
+    fn apply_direct_layout_and_env_supports_git_checkout_ws_extra_and_rewrites_depfile() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let checkout_root = tmp
+            .path()
+            .join("git/checkouts/geozero-0123456789abcdef/bda4d03");
+        let crate_dir = checkout_root.join("geozero");
+        let crate_src_dir = crate_dir.join("src");
+        let cwd = tmp.path().join("ws");
+        let emit_root = cwd.join("target/debug/deps");
+        fs::create_dir_all(&crate_src_dir).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let input_rs_abs = crate_src_dir.join("lib.rs");
+        fs::write(
+            &input_rs_abs,
+            "#![cfg_attr(feature = \"default\", doc = include_str!(\"../../README.md\"))]\n",
+        )
+        .unwrap();
+        let readme_path = checkout_root.join("README.md");
+        let readme_bytes = b"# geozero\n".to_vec();
+        fs::write(&readme_path, &readme_bytes).unwrap();
+        let readme_digest = blake3::hash(&readme_bytes).to_hex().to_string();
+
+        let ws_extra_files = vec![WorkspaceExtraFile {
+            ws_rel_path: "README.md".to_string(),
+            host_path: readme_path,
+            digest: readme_digest,
+            bytes: readme_bytes,
+        }];
+        let base_normalized_args = vec![
+            "--crate-name".to_string(),
+            "geozero".to_string(),
+            input_rs_abs.to_string_lossy().into_owned(),
+        ];
+        let manifest_env_ctx = DirectManifestEnvCtx {
+            real_manifest_mount_eligible: false,
+            real_manifest_mount_any_crate_eligible: false,
+            real_out_dir_mount_eligible: false,
+            proactive_manifest_env_key: None,
+            out_dir_env: None,
+            input_rs_abs: &input_rs_abs,
+            direct_extern_crates: &[],
+            base_normalized_args: &base_normalized_args,
+            input_rs_arg_idx: 2,
+            rel_rs_canonical: "src/lib.rs",
+            extra_dep_args: &[],
+            input_rs_is_relative: false,
+            is_workspace_crate: false,
+            has_user_src_remap: false,
+            forced_split_debuginfo: None,
+            clippy_env_options: None,
+            ws_manifest: None,
+            ws_extra_files: &ws_extra_files,
+            git_checkout_ws_layout: Some((&checkout_root, "geozero")),
+            transparent_thinlto_eligible_args: false,
+            stripped_linker_plugin_lto: false,
+            emit_remap_target: None,
+        };
+        let config = Config::default();
+        let mut client_env = HashMap::new();
+        client_env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            crate_dir.to_string_lossy().into_owned(),
+        );
+
+        let make_req = || ExecuteRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            input_manifest: vec![InputFile {
+                canonical_path: "src/src/lib.rs".to_string(),
+                digest: "src_digest".to_string(),
+                kind: crate::proto::InputKind::Regular as i32,
+                is_executable: false,
+                symlink_target: String::new(),
+            }],
+            source_bytes: 100,
+            ..Default::default()
+        };
+        let make_mapping = || PathMapping {
+            src_root: crate_dir.clone(),
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+
+        // Case 1: Worker supports ws_extra_files & workspace layout and paths are canonicalized.
+        let mut req = make_req();
+        let mut mapping = make_mapping();
+        apply_direct_layout_and_env(
+            &mut req,
+            &mut mapping,
+            &config,
+            &manifest_env_ctx,
+            Some(&crate_dir),
+            &cwd,
+            &client_env,
+            false,
+            false,
+            true,
+            true,
+            true,
+            false,
+        );
+        assert!(
+            req.normalized_env
+                .iter()
+                .any(|v| v.key == "CARGO_MANIFEST_DIR" && v.value == "/__shardc__/ws/geozero")
+        );
+        let ws_extra_readme = format!("{}README.md", crate::action_key::WS_EXTRA_PREFIX);
+        assert!(
+            req.input_manifest
+                .iter()
+                .any(|f| f.canonical_path == ws_extra_readme)
+        );
+        assert_eq!(
+            req.normalized_args.last().map(String::as_str),
+            Some("/__shardc__/ws/geozero/src/lib.rs")
+        );
+        assert_eq!(
+            mapping.canonical_ws_root,
+            Some(lexical_normalize(&checkout_root))
+        );
+
+        let pairs = mapping.replacement_pairs();
+        let rules: Vec<(&[u8], &[u8])> = pairs
+            .iter()
+            .map(|(from, to)| (from.as_slice(), to.as_slice()))
+            .collect();
+        let raw_depfile = b"/__shardc__/emit/libgeozero.rlib: /__shardc__/ws/geozero/src/lib.rs /__shardc__/ws/geozero/src/../../README.md\n";
+        let rewritten_depfile =
+            crate::client::rewrite::rewrite_dep_info_paths(raw_depfile, &rules);
+        let expected_lib = checkout_root.join("geozero").join("src").join("lib.rs");
+        let expected_readme = checkout_root
+            .join("geozero")
+            .join("src")
+            .join("..")
+            .join("..")
+            .join("README.md");
+        let expected_emit = emit_root.join("libgeozero.rlib");
+        let expected_depfile = format!(
+            "{}: {} {}\n",
+            expected_emit.display(),
+            expected_lib.display(),
+            expected_readme.display()
+        );
+        assert_eq!(
+            String::from_utf8(rewritten_depfile).unwrap(),
+            expected_depfile
+        );
+
+        // Case 2: Worker lacks ws_extra_files support -> falls back to /__shardc__/src layout.
+        let mut req_no_worker = make_req();
+        let mut mapping_no_worker = make_mapping();
+        apply_direct_layout_and_env(
+            &mut req_no_worker,
+            &mut mapping_no_worker,
+            &config,
+            &manifest_env_ctx,
+            Some(&crate_dir),
+            &cwd,
+            &client_env,
+            false,
+            false,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(
+            !req_no_worker
+                .input_manifest
+                .iter()
+                .any(|f| f.canonical_path == ws_extra_readme)
+        );
+        assert_eq!(mapping_no_worker.canonical_ws_root, None);
+        assert_eq!(
+            req_no_worker.normalized_args.last().map(String::as_str),
+            Some("/__shardc__/src/src/lib.rs")
+        );
+
+        // Case 3: preserve_manifest_env_paths == true -> falls back to /__shardc__/src layout.
+        let mut req_preserved = make_req();
+        let mut mapping_preserved = make_mapping();
+        apply_direct_layout_and_env(
+            &mut req_preserved,
+            &mut mapping_preserved,
+            &config,
+            &manifest_env_ctx,
+            Some(&crate_dir),
+            &cwd,
+            &client_env,
+            true,
+            false,
+            true,
+            true,
+            true,
+            false,
+        );
+        assert!(
+            !req_preserved
+                .input_manifest
+                .iter()
+                .any(|f| f.canonical_path == ws_extra_readme)
+        );
+        assert_eq!(mapping_preserved.canonical_ws_root, None);
+        assert_eq!(
+            req_preserved.normalized_args.last().map(String::as_str),
+            Some("/__shardc__/src/src/lib.rs")
         );
     }
 }
