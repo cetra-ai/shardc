@@ -20,6 +20,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/IPO/StripDeadPrototypes.h"
 #include "llvm/Transforms/IPO/StripSymbols.h"
+#include "llvm/Transforms/Utils/AssignGUID.h"
 
 #include <algorithm>
 #include <atomic>
@@ -484,6 +485,17 @@ bool emitPartition(llvm::MemoryBufferRef mem_ref, const Options &opts,
   if (opts.prune_dead_debug) {
     pruneDeadMetadataAndPrototypes(*M);
   }
+
+  // Recompute all LLVM 23 !guid metadata after uniquification, externalization,
+  // and non-owned body/metadata stripping so ThinLTO summary GUIDs match
+  // identically across all split shards (both definitions and declarations).
+  for (auto &F : M->functions()) {
+    F.setMetadata("guid", nullptr);
+  }
+  for (auto &G : M->globals()) {
+    G.setMetadata("guid", nullptr);
+  }
+  llvm::AssignGUIDPass::runOnModule(*M);
 
   llvm::ProfileSummaryInfo PSI(*M);
   llvm::ModuleSummaryIndex summary_index = llvm::buildModuleSummaryIndex(
