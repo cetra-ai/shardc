@@ -342,21 +342,13 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
     }
   }
 
-  auto prevailing_mod_ptr_up =
-      std::make_unique<llvm::DenseMap<llvm::GlobalValue::GUID, const char *>>();
-  auto &prevailing_mod_ptr = *prevailing_mod_ptr_up;
-  prevailing_mod_ptr.reserve(resolved.prevailing_module_by_guid.size());
-  for (const auto &[guid, mod_idx] : resolved.prevailing_module_by_guid) {
-    if (mod_interned_ptrs[mod_idx] != nullptr) {
-      prevailing_mod_ptr.try_emplace(guid, mod_interned_ptrs[mod_idx]);
-    }
-  }
-  auto prevailing_overflow_up = std::make_unique<
-      llvm::DenseSet<std::pair<llvm::GlobalValue::GUID, const char *>>>();
-  auto &prevailing_overflow = *prevailing_overflow_up;
-  for (const auto &[guid, mod_idx] : resolved.prevailing_guid_collisions) {
-    if (mod_interned_ptrs[mod_idx] != nullptr) {
-      prevailing_overflow.insert({guid, mod_interned_ptrs[mod_idx]});
+  llvm::DenseSet<std::pair<llvm::GlobalValue::GUID, const char *>>
+      prevailing_overflow;
+  if (!resolved.prevailing_guid_collisions.empty()) {
+    for (const auto &[guid, mod_idx] : resolved.prevailing_guid_collisions) {
+      if (mod_interned_ptrs[mod_idx] != nullptr) {
+        prevailing_overflow.insert({guid, mod_interned_ptrs[mod_idx]});
+      }
     }
   }
 
@@ -366,8 +358,12 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
       return true;
     }
     const char *mod_ptr = S->modulePath().data();
-    auto It = prevailing_mod_ptr.find(GUID);
-    if (It != prevailing_mod_ptr.end() && It->second == mod_ptr) {
+    if (mod_ptr == nullptr) {
+      return false;
+    }
+    auto It = resolved.prevailing_module_by_guid.find(GUID);
+    if (It != resolved.prevailing_module_by_guid.end() &&
+        mod_interned_ptrs[It->second] == mod_ptr) {
       return true;
     }
     return !prevailing_overflow.empty() &&
@@ -375,7 +371,7 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
   };
 
   auto isPrevailingType = [&](llvm::GlobalValue::GUID GUID) {
-    if (resolved.all_prevailing_bitcode_guids.count(GUID)) {
+    if (resolved.prevailing_module_by_guid.count(GUID)) {
       return llvm::PrevailingType::Yes;
     }
     if (resolved.all_seen_bitcode_guids.count(GUID)) {
@@ -624,8 +620,6 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
 #if !__has_feature(address_sanitizer) && !__has_feature(leak_sanitizer)
     CombinedIndexPtr.release();
     ModuleToDefinedPtr.release();
-    prevailing_mod_ptr_up.release();
-    prevailing_overflow_up.release();
     ImportListsPtr.release();
     ExportListsPtr.release();
     jobs_ptr.release();
@@ -633,8 +627,6 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
 #else
     CombinedIndexPtr.release();
     ModuleToDefinedPtr.release();
-    prevailing_mod_ptr_up.release();
-    prevailing_overflow_up.release();
     ImportListsPtr.release();
     ExportListsPtr.release();
     jobs_ptr.release();
