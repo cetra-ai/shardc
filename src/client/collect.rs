@@ -2232,6 +2232,8 @@ pub fn append_in_target_native_so_stubs_sync(
     Ok(())
 }
 
+const MAX_GIT_CHECKOUT_HASH_FILES: usize = 32_768;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CratesIoPackageInfo {
     pub crate_name: String,
@@ -2239,16 +2241,25 @@ pub struct CratesIoPackageInfo {
     pub package_sha256: String,
 }
 
-/// Verifies all 4 strict `crates.io` invariants (exact mirror of `detect_crates_io_hint`)
-/// and computes `package_sha256` without requiring or packing a source `TreeBundle`.
-pub fn detect_crates_io_package_sha256(
-    manifest_dir: &Path,
-    client_env: &HashMap<String, String>,
-    max_source_bytes: u64,
-) -> Option<CratesIoPackageInfo> {
-    let crate_name = client_env.get("CARGO_PKG_NAME").filter(|s| !s.is_empty())?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CargoGitCheckoutRoot {
+    /// Lexical normalized `<cargo_home>/git/checkouts/<repo>-<16hex>/<rev>` directory.
+    pub checkout_root: PathBuf,
+    /// Relative path from `checkout_root` to `manifest_dir` using `/` separators
+    /// (empty string `""` when `manifest_dir == checkout_root`, e.g. `"sys"` or `"geozero"` for subdirs).
+    pub rel_subdir: String,
+}
+
+fn extract_validated_cargo_pkg_name_version<'a>(
+    client_env: &'a HashMap<String, String>,
+) -> Option<(&'a str, &'a str)> {
+    let crate_name = client_env
+        .get("CARGO_PKG_NAME")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())?;
     let crate_version = client_env
         .get("CARGO_PKG_VERSION")
+        .map(String::as_str)
         .filter(|s| !s.is_empty())?;
 
     if crate_name.len() > 128
@@ -2269,6 +2280,18 @@ pub fn detect_crates_io_package_sha256(
     {
         return None;
     }
+
+    Some((crate_name, crate_version))
+}
+
+/// Verifies all 4 strict `crates.io` invariants (exact mirror of `detect_crates_io_hint`)
+/// and computes `package_sha256` without requiring or packing a source `TreeBundle`.
+pub fn detect_crates_io_package_sha256(
+    manifest_dir: &Path,
+    client_env: &HashMap<String, String>,
+    max_source_bytes: u64,
+) -> Option<CratesIoPackageInfo> {
+    let (crate_name, crate_version) = extract_validated_cargo_pkg_name_version(client_env)?;
 
     let mdir_norm = lexical_normalize(manifest_dir);
     let expected_dir_name = format!("{crate_name}-{crate_version}");
@@ -2337,10 +2360,237 @@ pub fn detect_crates_io_package_sha256(
     }
 
     Some(CratesIoPackageInfo {
-        crate_name: crate_name.clone(),
-        crate_version: crate_version.clone(),
+        crate_name: crate_name.to_string(),
+        crate_version: crate_version.to_string(),
         package_sha256,
     })
+}
+
+/// Detects whether `manifest_dir` lies inside a verified Cargo git checkout
+/// (`.../git/checkouts/<repo>-<16hex>/<rev>[/<subdir>]`) with `<rev>/.cargo-ok`
+/// present as a regular file and canonical containment inside `<rev>`.
+pub fn detect_cargo_git_checkout_root(manifest_dir: &Path) -> Option<CargoGitCheckoutRoot> {
+    let mdir_norm = lexical_normalize(manifest_dir);
+    if !fs::symlink_metadata(&mdir_norm)
+        .ok()?
+        .file_type()
+        .is_dir()
+    {
+        return None;
+    }
+
+    for cur in mdir_norm.ancestors() {
+        let Some(rev_name) = cur.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !(7..=40).contains(&rev_name.len())
+            || !rev_name
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
+            continue;
+        }
+        let Some(repo_dir) = cur.parent() else {
+            continue;
+        };
+        let Some(repo_name) = repo_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some((prefix, hash16)) = repo_name.rsplit_once('-') else {
+            continue;
+        };
+        if prefix.is_empty()
+            || hash16.len() != 16
+            || !hash16
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
+            continue;
+        }
+        let Some(checkouts_dir) = repo_dir.parent() else {
+            continue;
+        };
+        if checkouts_dir.file_name().and_then(|n| n.to_str()) != Some("checkouts") {
+            continue;
+        }
+        let Some(git_dir) = checkouts_dir.parent() else {
+            continue;
+        };
+        if git_dir.file_name().and_then(|n| n.to_str()) != Some("git") {
+            continue;
+        }
+        if !fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_dir()) {
+            continue;
+        }
+        if !fs::symlink_metadata(cur.join(".cargo-ok")).is_ok_and(|m| m.file_type().is_file()) {
+            continue;
+        }
+
+        let rel = mdir_norm.strip_prefix(cur).ok()?;
+        let mut rel_segments = Vec::new();
+        for comp in rel.components() {
+            let Component::Normal(seg) = comp else {
+                return None;
+            };
+            let s = seg.to_str()?;
+            if s.is_empty()
+                || s == ".git"
+                || s.contains(['=', '\\'])
+                || s.chars().any(|c| c.is_ascii_control())
+                || s.contains("__shardc__")
+            {
+                return None;
+            }
+            rel_segments.push(s);
+        }
+        let rel_subdir = rel_segments.join("/");
+
+        let root_canon = crate::platform::canonicalize_clean(cur).ok()?;
+        if !root_canon.is_dir() {
+            return None;
+        }
+        let mdir_canon = crate::platform::canonicalize_clean(&mdir_norm).ok()?;
+        if !mdir_canon.starts_with(&root_canon) {
+            return None;
+        }
+
+        return Some(CargoGitCheckoutRoot {
+            checkout_root: cur.to_path_buf(),
+            rel_subdir,
+        });
+    }
+
+    None
+}
+
+/// Computes a deterministic SHA-256 package fingerprint for a verified Cargo git
+/// checkout crate's `manifest_dir` (for local build-script cache eligibility).
+/// Returns `None` if `manifest_dir` is not a verified Cargo git checkout, if
+/// `CARGO_PKG_NAME`/`CARGO_PKG_VERSION` are missing/invalid, or if hashing fails
+/// closed (symlink escaping `manifest_dir` or targeting `.git`, special
+/// file, WalkDir/IO error, or size/file-count budget exceeded).
+pub fn detect_cargo_git_checkout_package_sha256(
+    manifest_dir: &Path,
+    client_env: &HashMap<String, String>,
+    max_source_bytes: u64,
+) -> Option<CratesIoPackageInfo> {
+    let (crate_name, crate_version) = extract_validated_cargo_pkg_name_version(client_env)?;
+    let checkout = detect_cargo_git_checkout_root(manifest_dir)?;
+    let mdir_norm = lexical_normalize(manifest_dir);
+    let mdir_canon = crate::platform::canonicalize_clean(&mdir_norm).ok()?;
+
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"shardc-cargo-git-checkout-v1\0");
+    hasher.update(crate_name.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(crate_version.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(checkout.rel_subdir.as_bytes());
+    hasher.update(b"\0");
+
+    let mut entry_count: usize = 0;
+    let mut total_bytes: u64 = 0;
+    let mut buf = [0u8; 16 * 1024];
+
+    for entry_res in WalkDir::new(&mdir_norm)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git")
+    {
+        let entry = entry_res.ok()?;
+        if entry.depth() == 0 {
+            continue;
+        }
+        entry_count = entry_count.checked_add(1)?;
+        if entry_count > MAX_GIT_CHECKOUT_HASH_FILES {
+            return None;
+        }
+
+        let rel_path = entry.path().strip_prefix(&mdir_norm).ok()?;
+        let rel_str = all_normal_components(rel_path)?;
+        let ft = entry.file_type();
+        if ft.is_dir() {
+            hasher.update(b"D\0");
+            hasher.update(rel_str.as_bytes());
+            hasher.update(b"\0");
+        } else if ft.is_file() {
+            let meta = fs::symlink_metadata(entry.path()).ok()?;
+            if !meta.file_type().is_file() {
+                return None;
+            }
+            let file_len = meta.len();
+            let remaining = max_source_bytes.checked_sub(total_bytes)?;
+            if file_len > remaining {
+                return None;
+            }
+            let exec_bit: u8 = u8::from(crate::platform::metadata_is_unix_executable(&meta));
+            hasher.update(b"F\0");
+            hasher.update(rel_str.as_bytes());
+            hasher.update(b"\0");
+            hasher.update([exec_bit]);
+            hasher.update(file_len.to_le_bytes());
+
+            let file = fs::File::open(entry.path()).ok()?;
+            let mut reader = file.take(file_len.saturating_add(1));
+            let mut bytes_read: u64 = 0;
+            loop {
+                let n = reader.read(&mut buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                bytes_read = bytes_read.checked_add(n as u64)?;
+                hasher.update(&buf[..n]);
+            }
+            if bytes_read != file_len {
+                return None;
+            }
+            total_bytes = total_bytes.checked_add(bytes_read)?;
+        } else if ft.is_symlink() {
+            let target = fs::read_link(entry.path()).ok()?;
+            if target.is_absolute() || target.has_root() {
+                return None;
+            }
+            let canon_target = crate::platform::canonicalize_clean(entry.path()).ok()?;
+            let canon_rel = canon_target.strip_prefix(&mdir_canon).ok()?;
+            if canon_rel
+                .components()
+                .any(|c| matches!(c, Component::Normal(s) if s == ".git"))
+            {
+                return None;
+            }
+            hasher.update(b"L\0");
+            hasher.update(rel_str.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(target.as_os_str().as_encoded_bytes());
+            hasher.update(b"\0");
+        } else {
+            return None;
+        }
+    }
+
+    let digest = hasher.finalize();
+    let mut package_sha256 = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(package_sha256, "{byte:02x}");
+    }
+
+    Some(CratesIoPackageInfo {
+        crate_name: crate_name.to_string(),
+        crate_version: crate_version.to_string(),
+        package_sha256,
+    })
+}
+
+/// Returns a verified package fingerprint for local build-script caching: tries
+/// `detect_crates_io_package_sha256` first, then `detect_cargo_git_checkout_package_sha256`.
+pub fn detect_build_script_cacheable_package_sha256(
+    manifest_dir: &Path,
+    client_env: &HashMap<String, String>,
+    max_source_bytes: u64,
+) -> Option<CratesIoPackageInfo> {
+    detect_crates_io_package_sha256(manifest_dir, client_env, max_source_bytes)
+        .or_else(|| detect_cargo_git_checkout_package_sha256(manifest_dir, client_env, max_source_bytes))
 }
 
 /// Emits a `CratesIoHint` ONLY when ALL strict `crates.io`-only invariants hold:
@@ -3090,6 +3340,161 @@ exclude = ["crates"]
 
         // 9. Invalid bundle_digest.
         assert!(detect_crates_io_hint(&valid_mdir, "not-a-digest", &env, 64 * 1024).is_none());
+    }
+
+    #[test]
+    fn detect_cargo_git_checkout_root_accepts_root_and_subdir_and_rejects_invalid() {
+        let tmp = TempDir::new().unwrap();
+        let cargo_home = tmp.path().join("cargo-home");
+
+        // 1. Subdir crate inside verified git checkout: .../git/checkouts/rquickjs-908a74ff20076c6a/908a74f/sys
+        let rev_dir = cargo_home.join("git/checkouts/rquickjs-908a74ff20076c6a/908a74f");
+        let sys_dir = rev_dir.join("sys");
+        fs::create_dir_all(&sys_dir).unwrap();
+        fs::write(rev_dir.join(".cargo-ok"), "").unwrap();
+
+        let sys_root = detect_cargo_git_checkout_root(&sys_dir)
+            .expect("verified git checkout subdir should be accepted");
+        assert_eq!(sys_root.checkout_root, lexical_normalize(&rev_dir));
+        assert_eq!(sys_root.rel_subdir, "sys");
+
+        // 2. Single-crate root: .../git/checkouts/foo-0123456789abcdef/abcdef0
+        let foo_rev = cargo_home.join("git/checkouts/foo-0123456789abcdef/abcdef0");
+        fs::create_dir_all(&foo_rev).unwrap();
+        fs::write(foo_rev.join(".cargo-ok"), "").unwrap();
+
+        let foo_root = detect_cargo_git_checkout_root(&foo_rev)
+            .expect("verified git checkout root should be accepted");
+        assert_eq!(foo_root.checkout_root, lexical_normalize(&foo_rev));
+        assert_eq!(foo_root.rel_subdir, "");
+
+        // 3. Subdir crate named `target` inside `<rev>/target`.
+        let target_subdir = rev_dir.join("target");
+        fs::create_dir_all(&target_subdir).unwrap();
+        let target_root = detect_cargo_git_checkout_root(&target_subdir)
+            .expect("subdir crate named target should be accepted");
+        assert_eq!(target_root.checkout_root, lexical_normalize(&rev_dir));
+        assert_eq!(target_root.rel_subdir, "target");
+
+        // 4. Rejects a regular file inside <rev> (<rev>/README.md).
+        let readme = rev_dir.join("README.md");
+        fs::write(&readme, "hello").unwrap();
+        assert!(detect_cargo_git_checkout_root(&readme).is_none());
+
+        // 5. Rejects missing .cargo-ok.
+        let no_ok_rev = cargo_home.join("git/checkouts/bar-0123456789abcdef/1234567");
+        fs::create_dir_all(no_ok_rev.join("sub")).unwrap();
+        assert!(detect_cargo_git_checkout_root(&no_ok_rev).is_none());
+        assert!(detect_cargo_git_checkout_root(&no_ok_rev.join("sub")).is_none());
+
+        // 6. Rejects non-hex rev, too-short/too-long/uppercase rev, non-16-hex repo suffix, non-git/checkouts path.
+        for bad_path in [
+            cargo_home.join("git/checkouts/bar-0123456789abcdef/nothex1"),
+            cargo_home.join("git/checkouts/bar-0123456789abcdef/123456"),
+            cargo_home.join("git/checkouts/bar-0123456789abcdef/12345678901234567890123456789012345678901"),
+            cargo_home.join("git/checkouts/bar-0123456789abcdef/ABCDEF0"),
+            cargo_home.join("git/checkouts/bar-0123456789abcde/abcdef0"),
+            cargo_home.join("git/checkouts/-0123456789abcdef/abcdef0"),
+            cargo_home.join("git/other/bar-0123456789abcdef/abcdef0"),
+            cargo_home.join("other/checkouts/bar-0123456789abcdef/abcdef0"),
+        ] {
+            fs::create_dir_all(&bad_path).unwrap();
+            fs::write(bad_path.join(".cargo-ok"), "").unwrap();
+            assert!(
+                detect_cargo_git_checkout_root(&bad_path).is_none(),
+                "invalid path {} must be rejected",
+                bad_path.display()
+            );
+        }
+
+        // 7. Rejects symlinked <rev> directory and symlink escaping checkout root.
+        #[cfg(unix)]
+        {
+            let real_outside = tmp.path().join("outside_rev");
+            fs::create_dir_all(real_outside.join("sub")).unwrap();
+            fs::write(real_outside.join(".cargo-ok"), "").unwrap();
+            let sym_rev = cargo_home.join("git/checkouts/sym-0123456789abcdef/abcdef0");
+            fs::create_dir_all(sym_rev.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&real_outside, &sym_rev).unwrap();
+            assert!(detect_cargo_git_checkout_root(&sym_rev).is_none());
+            assert!(detect_cargo_git_checkout_root(&sym_rev.join("sub")).is_none());
+
+            let outside_mid = tmp.path().join("outside_mid");
+            fs::create_dir_all(outside_mid.join("crate_dir")).unwrap();
+            let mid_link = rev_dir.join("mid_link");
+            std::os::unix::fs::symlink(&outside_mid, &mid_link).unwrap();
+            assert!(detect_cargo_git_checkout_root(&mid_link.join("crate_dir")).is_none());
+        }
+    }
+
+    #[test]
+    fn detect_cargo_git_checkout_package_sha256_hashes_deterministically_skips_git_and_fails_closed()
+    {
+        let tmp = TempDir::new().unwrap();
+        let rev_dir = tmp
+            .path()
+            .join("cargo-home/git/checkouts/rquickjs-908a74ff20076c6a/908a74f");
+        let sys_dir = rev_dir.join("sys");
+        let sibling_dir = rev_dir.join("core");
+        fs::create_dir_all(sys_dir.join("src/target")).unwrap();
+        fs::create_dir_all(sys_dir.join(".git")).unwrap();
+        fs::create_dir_all(&sibling_dir).unwrap();
+        fs::write(rev_dir.join(".cargo-ok"), "").unwrap();
+        fs::write(sys_dir.join("build.rs"), "fn main() {}\n").unwrap();
+        fs::write(sys_dir.join("src/target/arch.c"), "int x = 1;\n").unwrap();
+        fs::write(sys_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(sibling_dir.join("lib.rs"), "pub fn sibling() {}\n").unwrap();
+
+        let mut env = HashMap::new();
+        env.insert("CARGO_PKG_NAME".to_string(), "rquickjs-sys".to_string());
+        env.insert("CARGO_PKG_VERSION".to_string(), "0.9.0".to_string());
+
+        // 1. Produces stable 64-hex SHA-256 and keeps detect_crates_io_hint None.
+        let info1 = detect_cargo_git_checkout_package_sha256(&sys_dir, &env, 64 * 1024)
+            .expect("verified git checkout subdir should hash");
+        assert_eq!(info1.crate_name, "rquickjs-sys");
+        assert_eq!(info1.crate_version, "0.9.0");
+        assert_eq!(info1.package_sha256.len(), 64);
+        assert!(info1
+            .package_sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')));
+
+        let info_via_cacheable =
+            detect_build_script_cacheable_package_sha256(&sys_dir, &env, 64 * 1024)
+                .expect("cacheable helper should accept verified git checkout");
+        assert_eq!(info_via_cacheable, info1);
+
+        let bundle_digest = blake3::hash(b"git-checkout-bundle").to_hex().to_string();
+        assert!(detect_crates_io_hint(&sys_dir, &bundle_digest, &env, 64 * 1024).is_none());
+
+        // 2. Ignores changes in sys/.git/HEAD and sibling dirs outside sys/.
+        fs::write(sys_dir.join(".git/HEAD"), "ref: refs/heads/other\n").unwrap();
+        fs::write(sibling_dir.join("lib.rs"), "pub fn sibling_changed() {}\n").unwrap();
+        let info2 = detect_cargo_git_checkout_package_sha256(&sys_dir, &env, 64 * 1024).unwrap();
+        assert_eq!(info2.package_sha256, info1.package_sha256);
+
+        // 3. Changes hash when a file under sys/src/target/ changes (target is NOT skipped).
+        fs::write(sys_dir.join("src/target/arch.c"), "int x = 2;\n").unwrap();
+        let info3 = detect_cargo_git_checkout_package_sha256(&sys_dir, &env, 64 * 1024).unwrap();
+        assert_ne!(info3.package_sha256, info1.package_sha256);
+
+        // 4. Fails closed when max_source_bytes is exceeded.
+        assert!(detect_cargo_git_checkout_package_sha256(&sys_dir, &env, 10).is_none());
+
+        // 5. Fails closed on symlink escaping sys/ or targeting sys/.git/...
+        #[cfg(unix)]
+        {
+            let escape_link = sys_dir.join("escape_link");
+            std::os::unix::fs::symlink("../core/lib.rs", &escape_link).unwrap();
+            assert!(detect_cargo_git_checkout_package_sha256(&sys_dir, &env, 64 * 1024).is_none());
+            fs::remove_file(&escape_link).unwrap();
+
+            let git_link = sys_dir.join("git_link");
+            std::os::unix::fs::symlink(".git/HEAD", &git_link).unwrap();
+            assert!(detect_cargo_git_checkout_package_sha256(&sys_dir, &env, 64 * 1024).is_none());
+            fs::remove_file(&git_link).unwrap();
+        }
     }
 
     #[tokio::test]

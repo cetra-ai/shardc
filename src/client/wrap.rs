@@ -2211,7 +2211,7 @@ async fn maybe_install_build_script_trampoline(
     manifest_dir: &Path,
     pre_probed_driver: Option<(ProbedToolchain, Option<Option<GlibcVersion>>)>,
 ) {
-    let Some(pkg_info) = crate::client::collect::detect_crates_io_package_sha256(
+    let Some(pkg_info) = crate::client::collect::detect_build_script_cacheable_package_sha256(
         manifest_dir,
         client_env,
         config.client.max_source_bytes,
