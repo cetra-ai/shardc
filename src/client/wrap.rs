@@ -3460,6 +3460,441 @@ fn compute_linux_unpacked_emit_remap(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stage1Eligibility {
+    real_out_dir: PathBuf,
+    static_lib_filenames: Vec<String>,
+    json_artifacts_requested: bool,
+}
+
+fn parse_stage1_speculative_eligibility(
+    expanded_args: &[String],
+    cwd: &Path,
+) -> Option<Stage1Eligibility> {
+    let mut has_crate_type = false;
+    let mut has_emit_dep_info = false;
+    let mut has_emit_metadata = false;
+    let mut has_emit_link = false;
+    let mut real_out_dir: Option<PathBuf> = None;
+    let mut static_lib_filenames: Vec<String> = Vec::new();
+    let mut json_artifacts_requested = false;
+
+    let mut i = 0;
+    while i < expanded_args.len() {
+        let arg = expanded_args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--test" || arg == "-o" || arg.starts_with("-o") {
+            return None;
+        }
+        if let Some(res) = take_eq_or_next(expanded_args, i, "--crate-type") {
+            let Ok((val, two)) = res else {
+                return None;
+            };
+            if val.is_empty() {
+                return None;
+            }
+            for ct in val.split(',') {
+                if ct != "lib" && ct != "rlib" {
+                    return None;
+                }
+                has_crate_type = true;
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if let Some(res) = take_eq_or_next(expanded_args, i, "--emit") {
+            let Ok((val, two)) = res else {
+                return None;
+            };
+            if val.is_empty() {
+                return None;
+            }
+            for item in val.split(',') {
+                if item.is_empty() || item.contains('=') {
+                    return None;
+                }
+                match item {
+                    "dep-info" => has_emit_dep_info = true,
+                    "metadata" => has_emit_metadata = true,
+                    "link" => has_emit_link = true,
+                    _ => {}
+                }
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if let Some(res) = take_eq_or_next(expanded_args, i, "--out-dir") {
+            let Ok((val, two)) = res else {
+                return None;
+            };
+            if val.is_empty() {
+                return None;
+            }
+            real_out_dir = Some(lexical_normalize(&cwd.join(val)));
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if let Some(res) = take_eq_or_next(expanded_args, i, "--json") {
+            let Ok((val, two)) = res else {
+                return None;
+            };
+            if val.split(',').any(|item| item == "artifacts") {
+                json_artifacts_requested = true;
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if arg == "-l" || arg.starts_with("-l") {
+            let (val, two) = if arg == "-l" {
+                let Some(v) = expanded_args.get(i + 1) else {
+                    return None;
+                };
+                (v.as_str(), true)
+            } else {
+                (&arg["-l".len()..], false)
+            };
+            if let crate::client::classify::ParsedLinkLib::Spec { spec, safe } =
+                crate::client::classify::parse_link_lib_value(val)
+            {
+                if !safe {
+                    return None;
+                }
+                if spec.kind == crate::client::dag::NativeLibKind::Static {
+                    let filename = if spec.verbatim {
+                        spec.name
+                    } else {
+                        format!("lib{}.a", spec.name)
+                    };
+                    if !static_lib_filenames.contains(&filename) {
+                        static_lib_filenames.push(filename);
+                    }
+                }
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if is_known_two_arg_flag(arg) {
+            i += if i + 1 < expanded_args.len() { 2 } else { 1 };
+        } else {
+            i += 1;
+        }
+    }
+
+    if !has_crate_type || !has_emit_dep_info || !has_emit_metadata || !has_emit_link {
+        return None;
+    }
+    let real_out_dir = real_out_dir?;
+    Some(Stage1Eligibility {
+        real_out_dir,
+        static_lib_filenames,
+        json_artifacts_requested,
+    })
+}
+
+fn dep_info_references_out_dir(
+    dep_info_bytes: &[u8],
+    out_dir_norm: &Path,
+    canonical_out_dir: &Path,
+) -> bool {
+    let check_token = |raw_tok: &str| -> bool {
+        let tok = raw_tok.strip_suffix(':').unwrap_or(raw_tok);
+        if tok.is_empty() {
+            return false;
+        }
+        let p = Path::new(tok);
+        let p_norm = lexical_normalize(p);
+        p.starts_with(out_dir_norm)
+            || p.starts_with(canonical_out_dir)
+            || p_norm.starts_with(out_dir_norm)
+            || p_norm.starts_with(canonical_out_dir)
+    };
+
+    let text = String::from_utf8_lossy(dep_info_bytes);
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.contains("# env-dep:OUT_DIR=") {
+            return true;
+        }
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        let mut cur = String::new();
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if chars.peek() == Some(&' ') {
+                    cur.push(' ');
+                    chars.next();
+                    continue;
+                }
+                if chars.peek().is_none() {
+                    break;
+                }
+                cur.push(c);
+            } else if c.is_ascii_whitespace() {
+                if !cur.is_empty() {
+                    if check_token(&cur) {
+                        return true;
+                    }
+                    cur.clear();
+                }
+            } else {
+                cur.push(c);
+            }
+        }
+        if !cur.is_empty() && check_token(&cur) {
+            return true;
+        }
+    }
+    false
+}
+
+fn rewrite_stage1_native_search_args(
+    args: &[String],
+    cwd: &Path,
+    out_dir_norm: &Path,
+    canonical_out_dir: &Path,
+    fake_native_dir: &Path,
+) -> Vec<String> {
+    let matches_out_dir = |raw_path: &str| -> bool {
+        if raw_path.is_empty() {
+            return false;
+        }
+        let joined = cwd.join(raw_path);
+        let p_norm = lexical_normalize(&joined);
+        if p_norm.starts_with(out_dir_norm) || p_norm.starts_with(canonical_out_dir) {
+            return true;
+        }
+        crate::platform::canonicalize_clean(&joined)
+            .ok()
+            .is_some_and(|c| c.starts_with(out_dir_norm) || c.starts_with(canonical_out_dir))
+    };
+    fn extract_rewritable_path(val: &str) -> Option<&str> {
+        if let Some(p) = val.strip_prefix("native=") {
+            Some(p)
+        } else if let Some(p) = val.strip_prefix("all=") {
+            Some(p)
+        } else if val.starts_with("dependency=")
+            || val.starts_with("crate=")
+            || val.starts_with("framework=")
+        {
+            None
+        } else {
+            Some(val)
+        }
+    }
+
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            out.extend(args[i..].iter().cloned());
+            break;
+        }
+        if arg == "-L" {
+            if let Some(val) = args.get(i + 1) {
+                if extract_rewritable_path(val).is_some_and(matches_out_dir) {
+                    out.push("-L".to_string());
+                    out.push(format!("native={}", fake_native_dir.display()));
+                } else {
+                    out.push("-L".to_string());
+                    out.push(val.clone());
+                }
+                i += 2;
+            } else {
+                out.push(arg.clone());
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-L") {
+            if extract_rewritable_path(val).is_some_and(matches_out_dir) {
+                out.push(format!("-Lnative={}", fake_native_dir.display()));
+            } else {
+                out.push(arg.clone());
+            }
+            i += 1;
+            continue;
+        }
+        if is_known_two_arg_flag(arg) {
+            out.push(arg.clone());
+            if let Some(val) = args.get(i + 1) {
+                out.push(val.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(arg.clone());
+        i += 1;
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_speculative_stage1_rmeta(
+    config: &Config,
+    rustc_path: &Path,
+    expanded_args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+    stream_stdio: bool,
+    dag_store: &DagStore,
+    dag_ctx: &DagLocalContext,
+    dc: &DaemonClient,
+    elig: &Stage1Eligibility,
+    hint_key: &str,
+    out_dir_norm: &Path,
+    canonical_out_dir: &Path,
+) -> Option<EmittedPipelinedMetadata> {
+    std::fs::create_dir_all(&elig.real_out_dir).ok()?;
+    let stage1_tmp = tempfile::Builder::new()
+        .prefix(".shardc-spec-s1-")
+        .tempdir_in(&elig.real_out_dir)
+        .ok()?;
+    let temp_out_dir = stage1_tmp.path().join("out");
+    let fake_native_dir = stage1_tmp.path().join("fake_native");
+    std::fs::create_dir_all(&temp_out_dir).ok()?;
+    std::fs::create_dir_all(&fake_native_dir).ok()?;
+
+    for filename in &elig.static_lib_filenames {
+        std::fs::write(fake_native_dir.join(filename), b"!<arch>\n").ok()?;
+    }
+
+    let overlay: Option<LocalInvocationOverlay> = match hydrate_for_local_invocation_isolated(
+        config,
+        LocalInvocationKind::Rustc,
+        expanded_args,
+        cwd,
+        dag_store,
+        Some(dc),
+    )
+    .await
+    {
+        Ok(LocalInvocationHydration::Hydrated { overlay, .. }) => overlay,
+        Ok(LocalInvocationHydration::MissingStubs { .. }) | Err(_) => return None,
+    };
+    let hydrated_args: &[String] = overlay
+        .as_ref()
+        .map(|o| o.rewritten_args.as_slice())
+        .unwrap_or(expanded_args);
+
+    let staged_args = rewrite_args_for_staging_out_dir(hydrated_args, cwd, &temp_out_dir)?;
+    let stage1_args = rewrite_stage1_native_search_args(
+        &staged_args,
+        cwd,
+        out_dir_norm,
+        canonical_out_dir,
+        &fake_native_dir,
+    );
+
+    let program = resolve_local_program(rustc_path, cwd, client_env, inherit_os_env);
+    let mut cmd = tokio::process::Command::new(&program);
+    let Ok(_driver_args_guard) =
+        crate::client::wrap_common::apply_local_driver_args(&mut cmd, &program, &stage1_args)
+    else {
+        return None;
+    };
+    cmd.current_dir(cwd)
+        .kill_on_drop(true)
+        .stdin(Stdio::null());
+    if !inherit_os_env {
+        cmd.env_clear().envs(client_env);
+    }
+    cmd.env_remove("SHARDC_AUTH_TOKEN");
+
+    match cmd.output().await {
+        Ok(o) if o.status.success() => {}
+        Ok(_) | Err(_) => {
+            let _ = dc.poison_build_script_hint(hint_key.to_string()).await;
+            return None;
+        }
+    }
+
+    let mut rmeta_path: Option<PathBuf> = None;
+    let mut dep_info_paths: Vec<PathBuf> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&temp_out_dir) else {
+        let _ = dc.poison_build_script_hint(hint_key.to_string()).await;
+        return None;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("rmeta") => {
+                if rmeta_path.is_some() {
+                    return None;
+                }
+                rmeta_path = Some(path);
+            }
+            Some("d") => dep_info_paths.push(path),
+            _ => {}
+        }
+    }
+    if dep_info_paths.is_empty() {
+        let _ = dc.poison_build_script_hint(hint_key.to_string()).await;
+        return None;
+    }
+    for dep_path in &dep_info_paths {
+        let Ok(d_bytes) = std::fs::read(dep_path) else {
+            let _ = dc.poison_build_script_hint(hint_key.to_string()).await;
+            return None;
+        };
+        if dep_info_references_out_dir(&d_bytes, out_dir_norm, canonical_out_dir) {
+            let _ = dc.poison_build_script_hint(hint_key.to_string()).await;
+            return None;
+        }
+    }
+    let tmp_rmeta = rmeta_path?;
+    let rmeta_name = tmp_rmeta.file_name()?.to_os_string();
+    let real_rmeta_path = elig.real_out_dir.join(&rmeta_name);
+    let real_rmeta_path_str = real_rmeta_path.to_str()?.to_string();
+
+    let rmeta_digest = DagStore::hash_file(&tmp_rmeta).ok()?;
+    if std::fs::rename(&tmp_rmeta, &real_rmeta_path).is_err() {
+        let mut tmp = tempfile::NamedTempFile::new_in(&elig.real_out_dir).ok()?;
+        let mut src = std::fs::File::open(&tmp_rmeta).ok()?;
+        std::io::copy(&mut src, &mut tmp).ok()?;
+        tmp.as_file().flush().ok()?;
+        tmp.into_temp_path().persist(&real_rmeta_path).ok()?;
+    }
+
+    if let Some(entries) = pre_hash_direct_externs_with_overlay(dag_ctx, overlay.as_ref()) {
+        let _ = dag_store.record(&rmeta_digest, &entries);
+    }
+    let filtered_native = filter_native_libs_for_dag_record(&dag_ctx.cli_native_libs, false);
+    let _ = dag_store.record_native_libs(&rmeta_digest, &filtered_native);
+
+    if elig.json_artifacts_requested && stream_stdio {
+        let mut line = serde_json::json!({
+            "$message_type": "artifact",
+            "artifact": real_rmeta_path_str,
+            "emit": "metadata"
+        })
+        .to_string();
+        line.push('\n');
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(line.as_bytes());
+        let _ = stderr.flush();
+    }
+
+    Some(EmittedPipelinedMetadata {
+        rel_path: PathBuf::from(rmeta_name),
+        digest: rmeta_digest,
+        rewritten_artifact_path: real_rmeta_path_str,
+        local_fallback_remap_args: Vec::new(),
+        forced_split_debuginfo: None,
+        stripped_user_remap_prefixes: Vec::new(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_wrap_traced(
     config: &Config,
@@ -3609,6 +4044,169 @@ async fn run_wrap_traced(
         None => npp_args,
     };
     let args: &[String] = &split_debuginfo_args;
+    if let (Some(dc), Some(out_dir_norm)) = (daemon, out_dir_env_norm.as_ref())
+        && client_env
+            .get("SHARDC_BUILD_ID")
+            .is_some_and(|v| !v.is_empty())
+    {
+        let canonical_out_dir = crate::platform::canonicalize_clean(out_dir_norm)
+            .unwrap_or_else(|_| out_dir_norm.clone());
+        if let Some(hint_key) = dc
+            .lookup_speculative_build_script(canonical_out_dir.clone())
+            .await
+            .ok()
+            .flatten()
+        {
+            let expanded_args =
+                expand_response_files(args, cwd).unwrap_or_else(|_| args.to_vec());
+            let (dag_ctx, _) =
+                crate::client::classify::extract_dag_context(&expanded_args, cwd);
+            let elig_opt = parse_stage1_speculative_eligibility(&expanded_args, cwd);
+            let emitted_pm = if let Some(ref elig) = elig_opt {
+                run_speculative_stage1_rmeta(
+                    config,
+                    rustc_path,
+                    &expanded_args,
+                    cwd,
+                    client_env,
+                    inherit_os_env,
+                    stream_stdio,
+                    &dag_store,
+                    &dag_ctx,
+                    dc,
+                    elig,
+                    &hint_key,
+                    out_dir_norm,
+                    &canonical_out_dir,
+                )
+                .await
+            } else {
+                None
+            };
+
+            match dc.wait_speculative_build_script(canonical_out_dir).await {
+                Ok(Some(
+                    crate::client::build_script_speculative::SpeculativeJobOutcome::VerifiedOk,
+                ))
+                | Ok(None) => {}
+                other => {
+                    if let Some(ref pm) = emitted_pm {
+                        let _ = std::fs::remove_file(&pm.rewritten_artifact_path);
+                    }
+                    let (code, err_bytes) = match other {
+                        Ok(Some(
+                            crate::client::build_script_speculative::SpeculativeJobOutcome::DirectiveMismatch {
+                                reason,
+                                real_stderr,
+                            },
+                        )) => {
+                            let mut buf = real_stderr;
+                            if !buf.is_empty() && !buf.ends_with(b"\n") {
+                                buf.push(b'\n');
+                            }
+                            buf.extend_from_slice(
+                                format!(
+                                    "shardc: speculative build.rs directive mismatch: {reason}\n"
+                                )
+                                .as_bytes(),
+                            );
+                            (1, buf)
+                        }
+                        Ok(Some(
+                            crate::client::build_script_speculative::SpeculativeJobOutcome::Failed {
+                                exit_code,
+                                reason,
+                                real_stderr,
+                            },
+                        )) => {
+                            let mut buf = real_stderr;
+                            if !buf.is_empty() && !buf.ends_with(b"\n") {
+                                buf.push(b'\n');
+                            }
+                            buf.extend_from_slice(
+                                format!(
+                                    "shardc: speculative build.rs failed (exit {exit_code}): {reason}\n"
+                                )
+                                .as_bytes(),
+                            );
+                            let code = if exit_code != 0 { exit_code } else { 1 };
+                            (code, buf)
+                        }
+                        Ok(Some(
+                            crate::client::build_script_speculative::SpeculativeJobOutcome::Cancelled,
+                        )) => (
+                            1,
+                            b"shardc: speculative build.rs job was cancelled\n".to_vec(),
+                        ),
+                        Err(e) => (
+                            1,
+                            format!("shardc: failed to await speculative build.rs job: {e:#}\n")
+                                .into_bytes(),
+                        ),
+                        Ok(Some(
+                            crate::client::build_script_speculative::SpeculativeJobOutcome::VerifiedOk,
+                        ))
+                        | Ok(None) => unreachable!(),
+                    };
+                    if let Some(t) = trace.as_mut() {
+                        t.set_outcome(
+                            "error",
+                            Some("speculative_build_script_barrier_failed".to_string()),
+                        );
+                    }
+                    if stream_stdio {
+                        let mut stderr = std::io::stderr().lock();
+                        stderr.write_all(&err_bytes)?;
+                        stderr.flush()?;
+                        return Ok(WrapOutput {
+                            exit_code: code,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        });
+                    }
+                    return Ok(WrapOutput {
+                        exit_code: code,
+                        stdout: Vec::new(),
+                        stderr: err_bytes,
+                    });
+                }
+            }
+
+            if let Some(pm) = emitted_pm {
+                if let Some(t) = trace.as_mut() {
+                    t.set_outcome(
+                        "local_only",
+                        Some("speculative_build_script_stage2".to_string()),
+                    );
+                }
+                let exec_started = trace.is_some().then(Instant::now);
+                let res = run_local_with_dag(
+                    config,
+                    rustc_path,
+                    args,
+                    cwd,
+                    client_env,
+                    inherit_os_env,
+                    stream_stdio,
+                    &dag_store,
+                    Some(&dag_ctx),
+                    daemon,
+                    Some(&pm),
+                    stream_stdio && elig_opt.as_ref().is_some_and(|e| e.json_artifacts_requested),
+                    None,
+                    None,
+                    Some("speculative_build_script_stage2"),
+                    None,
+                    None,
+                )
+                .await;
+                if let (Some(t), Some(started)) = (trace.as_mut(), exec_started) {
+                    t.add_local_exec_ms(started.elapsed().as_millis() as u64);
+                }
+                return res;
+            }
+        }
+    }
     let stripped_linker_plugin_lto = original_had_linker_plugin_lto
         && !crate::action_key::args_have_linker_plugin_lto(args);
 
@@ -29751,6 +30349,218 @@ exec "{real_rustc}" "$@"
         assert_eq!(
             extract_build_script_binary_path(&args_no_extra, dir.path()),
             None
+        );
+    }
+
+    #[test]
+    fn parse_stage1_speculative_eligibility_accepts_pure_lib_rlib_and_rejects_mixed_or_bin() {
+        let cwd = Path::new("/ws/crate");
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        let ok_lib = parse_stage1_speculative_eligibility(
+            &s(&[
+                "--crate-name",
+                "tikv_jemalloc_sys",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata,link",
+                "--out-dir",
+                "target/debug/deps",
+                "--json=diagnostic-rendered-ansi,artifacts,future-incompat",
+                "-l",
+                "static:+bundle=jemalloc_pic",
+                "-l",
+                "dylib=pthread",
+                "src/lib.rs",
+            ]),
+            cwd,
+        )
+        .expect("pure lib with dep-info,metadata,link must be eligible");
+        assert_eq!(ok_lib.real_out_dir, PathBuf::from("/ws/crate/target/debug/deps"));
+        assert_eq!(ok_lib.static_lib_filenames, vec!["libjemalloc_pic.a"]);
+        assert!(ok_lib.json_artifacts_requested);
+
+        let ok_rlib_verbatim = parse_stage1_speculative_eligibility(
+            &s(&[
+                "--crate-type=rlib",
+                "--emit",
+                "dep-info,metadata,link",
+                "--out-dir=/abs/deps",
+                "-lstatic:+verbatim=foo.lib",
+                "--",
+                "--test",
+                "-o",
+                "ignored_after_double_dash",
+            ]),
+            cwd,
+        )
+        .expect("pure rlib with verbatim static lib must be eligible");
+        assert_eq!(ok_rlib_verbatim.real_out_dir, PathBuf::from("/abs/deps"));
+        assert_eq!(ok_rlib_verbatim.static_lib_filenames, vec!["foo.lib"]);
+        assert!(!ok_rlib_verbatim.json_artifacts_requested);
+
+        let ok_lib_and_rlib = parse_stage1_speculative_eligibility(
+            &s(&[
+                "--crate-type=lib,rlib",
+                "--emit=dep-info,metadata,link",
+                "--out-dir=target/deps",
+            ]),
+            cwd,
+        );
+        assert!(ok_lib_and_rlib.is_some());
+
+        // Rejects bin, proc-macro, cdylib, mixed cdylib+rlib, dylib, staticlib.
+        for ct in ["bin", "proc-macro", "cdylib", "cdylib,rlib", "dylib", "staticlib"] {
+            assert_eq!(
+                parse_stage1_speculative_eligibility(
+                    &s(&[
+                        "--crate-type",
+                        ct,
+                        "--emit=dep-info,metadata,link",
+                        "--out-dir=target/deps",
+                    ]),
+                    cwd,
+                ),
+                None,
+                "crate-type={ct} must be rejected"
+            );
+        }
+
+        // Rejects --test, -o, attached -ofoo.
+        for bad_flag in [
+            &["--crate-type=lib", "--emit=dep-info,metadata,link", "--out-dir=d", "--test"][..],
+            &["--crate-type=lib", "--emit=dep-info,metadata,link", "--out-dir=d", "-o", "out.rlib"],
+            &["--crate-type=lib", "--emit=dep-info,metadata,link", "--out-dir=d", "-oout.rlib"],
+        ] {
+            assert_eq!(
+                parse_stage1_speculative_eligibility(&s(bad_flag), cwd),
+                None,
+                "flag set {bad_flag:?} must be rejected"
+            );
+        }
+
+        // Rejects missing emit kinds or explicit emit=path.
+        for bad_emit in [
+            "dep-info,metadata",
+            "metadata,link",
+            "dep-info,link",
+            "dep-info,metadata=foo.rmeta,link",
+        ] {
+            assert_eq!(
+                parse_stage1_speculative_eligibility(
+                    &s(&[
+                        "--crate-type=lib",
+                        "--emit",
+                        bad_emit,
+                        "--out-dir=target/deps",
+                    ]),
+                    cwd,
+                ),
+                None,
+                "emit={bad_emit} must be rejected"
+            );
+        }
+
+        // Rejects missing --out-dir and unsafe -l names.
+        assert_eq!(
+            parse_stage1_speculative_eligibility(
+                &s(&["--crate-type=lib", "--emit=dep-info,metadata,link"]),
+                cwd,
+            ),
+            None
+        );
+        assert_eq!(
+            parse_stage1_speculative_eligibility(
+                &s(&[
+                    "--crate-type=lib",
+                    "--emit=dep-info,metadata,link",
+                    "--out-dir=target/deps",
+                    "-l",
+                    "static=../evil",
+                ]),
+                cwd,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn dep_info_references_out_dir_detects_out_dir_paths_and_env_dep() {
+        let out_norm = Path::new("/ws/target/debug/build/jemalloc-abc/out");
+        let out_canon = Path::new("/real/ws/target/debug/build/jemalloc-abc/out");
+
+        // Clean dep-info (including /out2 sibling) must not trigger.
+        let clean = b"/ws/target/debug/deps/libjemalloc_sys.rmeta: src/lib.rs /ws/target/debug/build/jemalloc-abc/out2/extra.rs\n\nsrc/lib.rs:\n# env-dep:CARGO_PKG_NAME=tikv-jemalloc-sys\n";
+        assert!(!dep_info_references_out_dir(clean, out_norm, out_canon));
+
+        // # env-dep:OUT_DIR= must trigger.
+        let env_dep = b"/ws/target/debug/deps/libjemalloc_sys.rmeta: src/lib.rs\n# env-dep:OUT_DIR=/ws/target/debug/build/jemalloc-abc/out\n";
+        assert!(dep_info_references_out_dir(env_dep, out_norm, out_canon));
+
+        // Dep path inside out_norm must trigger.
+        let direct_out = b"/ws/target/debug/deps/libjemalloc_sys.rmeta: src/lib.rs /ws/target/debug/build/jemalloc-abc/out/bindings.rs\n";
+        assert!(dep_info_references_out_dir(direct_out, out_norm, out_canon));
+
+        // Escaped space path inside out_norm must trigger.
+        let space_out_norm = Path::new("/ws/my out/build/out");
+        let space_out_canon = Path::new("/real/my out/build/out");
+        let escaped_space = b"/ws/deps/libfoo.rmeta: /ws/my\\ out/build/out/gen.rs\n";
+        assert!(dep_info_references_out_dir(
+            escaped_space,
+            space_out_norm,
+            space_out_canon
+        ));
+
+        // Phony rule target with trailing colon inside canonical_out_dir must trigger.
+        let phony_canon = b"/ws/target/debug/deps/libjemalloc_sys.rmeta: src/lib.rs\n/real/ws/target/debug/build/jemalloc-abc/out/gen.rs:\n";
+        assert!(dep_info_references_out_dir(phony_canon, out_norm, out_canon));
+    }
+
+    #[test]
+    fn rewrite_stage1_native_search_args_rewrites_out_dir_only() {
+        let cwd = Path::new("/ws");
+        let out_norm = Path::new("/ws/target/debug/build/jemalloc-abc/out");
+        let out_canon = Path::new("/real/ws/target/debug/build/jemalloc-abc/out");
+        let fake_native = Path::new("/ws/target/debug/deps/.shardc-spec-s1-123/fake_native");
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        let args = s(&[
+            "-L",
+            "native=target/debug/build/jemalloc-abc/out/build/lib",
+            "-Lall=/real/ws/target/debug/build/jemalloc-abc/out/lib",
+            "-L",
+            "/ws/target/debug/build/jemalloc-abc/out",
+            "-L",
+            "dependency=/ws/target/debug/build/jemalloc-abc/out/deps",
+            "-Lcrate=/ws/target/debug/build/jemalloc-abc/out",
+            "-Lframework=/ws/target/debug/build/jemalloc-abc/out",
+            "-L",
+            "native=/ws/target/debug/build/jemalloc-abc/out2/lib",
+            "--",
+            "-L",
+            "native=/ws/target/debug/build/jemalloc-abc/out/after_dd",
+        ]);
+
+        let rewritten =
+            rewrite_stage1_native_search_args(&args, cwd, out_norm, out_canon, fake_native);
+        assert_eq!(
+            rewritten,
+            s(&[
+                "-L",
+                "native=/ws/target/debug/deps/.shardc-spec-s1-123/fake_native",
+                "-Lnative=/ws/target/debug/deps/.shardc-spec-s1-123/fake_native",
+                "-L",
+                "native=/ws/target/debug/deps/.shardc-spec-s1-123/fake_native",
+                "-L",
+                "dependency=/ws/target/debug/build/jemalloc-abc/out/deps",
+                "-Lcrate=/ws/target/debug/build/jemalloc-abc/out",
+                "-Lframework=/ws/target/debug/build/jemalloc-abc/out",
+                "-L",
+                "native=/ws/target/debug/build/jemalloc-abc/out2/lib",
+                "--",
+                "-L",
+                "native=/ws/target/debug/build/jemalloc-abc/out/after_dd",
+            ])
         );
     }
 }

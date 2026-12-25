@@ -246,7 +246,7 @@ fn is_safe_link_lib_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-enum ParsedLinkLib {
+pub(crate) enum ParsedLinkLib {
     EmptyValue,
     EmptyName,
     Spec {
@@ -256,7 +256,7 @@ enum ParsedLinkLib {
     OtherKind,
 }
 
-fn parse_link_lib_value(val: &str) -> ParsedLinkLib {
+pub(crate) fn parse_link_lib_value(val: &str) -> ParsedLinkLib {
     if val.is_empty() {
         return ParsedLinkLib::EmptyValue;
     }
@@ -379,7 +379,7 @@ fn extract_target_triple_pass1(args: &[String]) -> Option<String> {
     target_triple
 }
 
-fn extract_dag_context(args: &[String], cwd: &Path) -> (DagLocalContext, Option<PathBuf>) {
+pub(crate) fn extract_dag_context(args: &[String], cwd: &Path) -> (DagLocalContext, Option<PathBuf>) {
     let mut is_proc_macro_crate = false;
     let mut json_artifacts_requested = false;
     let mut direct_extern_paths = Vec::new();

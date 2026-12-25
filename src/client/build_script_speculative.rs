@@ -256,6 +256,7 @@ struct SpeculativeManagerInner {
 struct SpeculativeJobEntry {
     build_id: String,
     canonical_out_dir: PathBuf,
+    hint_key: String,
     pgid: AtomicI32,
     cancelled: AtomicBool,
     // Serializes finalization against cancellation so output rewrite and invalidation never race.
@@ -461,6 +462,7 @@ impl SpeculativeBuildScriptManager {
         let entry = Arc::new(SpeculativeJobEntry {
             build_id: build_id.clone(),
             canonical_out_dir: canonical_out_dir.clone(),
+            hint_key: hint_key.clone(),
             pgid: AtomicI32::new(pgid),
             cancelled: AtomicBool::new(false),
             finalize_lock: Mutex::new(()),
@@ -625,6 +627,14 @@ impl SpeculativeBuildScriptManager {
     pub fn has_active_job(&self, canonical_out_dir: &Path) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.jobs.contains_key(canonical_out_dir)
+    }
+
+    pub fn active_hint_key(&self, canonical_out_dir: &Path) -> Option<String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .jobs
+            .get(canonical_out_dir)
+            .map(|entry| entry.hint_key.clone())
     }
 
     /// Awaits the terminal outcome of any speculative job registered at `canonical_out_dir`.

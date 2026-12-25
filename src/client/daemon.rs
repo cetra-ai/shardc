@@ -1372,6 +1372,8 @@ pub enum DaemonResponse {
     },
     SpeculativeBuildScriptLookup {
         active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint_key: Option<String>,
     },
     SpeculativeBuildScriptWait {
         outcome: Option<crate::client::build_script_speculative::SpeculativeJobOutcome>,
@@ -9596,10 +9598,11 @@ async fn handle_connection_with_guard(
         }
 
         DaemonRequest::LookupSpeculativeBuildScript { canonical_out_dir } => {
-            let active = state.speculative_bs.has_active_job(&canonical_out_dir);
+            let hint_key = state.speculative_bs.active_hint_key(&canonical_out_dir);
+            let active = hint_key.is_some();
             write_json_frame(
                 &mut write_half,
-                &DaemonResponse::SpeculativeBuildScriptLookup { active },
+                &DaemonResponse::SpeculativeBuildScriptLookup { active, hint_key },
             )
             .await?;
         }
@@ -21048,12 +21051,14 @@ impl DaemonClient {
     pub async fn lookup_speculative_build_script(
         &self,
         canonical_out_dir: PathBuf,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<String>> {
         match self
             .send_request(&DaemonRequest::LookupSpeculativeBuildScript { canonical_out_dir })
             .await?
         {
-            DaemonResponse::SpeculativeBuildScriptLookup { active } => Ok(active),
+            DaemonResponse::SpeculativeBuildScriptLookup { active, hint_key } => {
+                Ok(if active { hint_key } else { None })
+            }
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -56013,10 +56018,13 @@ esac
         let canon_out = canonicalize_clean(&out_dir).unwrap();
         let canon_other = canonicalize_clean(&other_out_dir).unwrap();
 
-        assert!(!client
-            .lookup_speculative_build_script(canon_out.clone())
-            .await
-            .unwrap());
+        assert_eq!(
+            client
+                .lookup_speculative_build_script(canon_out.clone())
+                .await
+                .unwrap(),
+            None
+        );
         assert_eq!(
             client
                 .wait_speculative_build_script(canon_out.clone())
@@ -56098,14 +56106,20 @@ esac
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        assert!(client
-            .lookup_speculative_build_script(canon_out.clone())
-            .await
-            .unwrap());
-        assert!(!client
-            .lookup_speculative_build_script(canon_other.clone())
-            .await
-            .unwrap());
+        assert_eq!(
+            client
+                .lookup_speculative_build_script(canon_out.clone())
+                .await
+                .unwrap(),
+            Some("hk-spec-1".to_string())
+        );
+        assert_eq!(
+            client
+                .lookup_speculative_build_script(canon_other.clone())
+                .await
+                .unwrap(),
+            None
+        );
 
         let dep_wait_client = DaemonClient::for_socket(&sock_path);
         let dep_path = out_dir.join("include/generated.h");
