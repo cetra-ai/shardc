@@ -614,6 +614,9 @@ pub struct CoordinatorConfig {
     pub auto_install_wait_secs: u64,
     pub cgu_shard_min_duration_ms: u64,
     pub cgu_max_shards: u32,
+    /// Jobs whose estimated duration is at least this many ms go to the free worker with the
+    /// most CPU cores before speed and load are compared. 0 (default) turns this off.
+    pub heavy_job_min_duration_ms: u64,
     pub crates_io_fetch: bool,
     pub crates_io_base_url: String,
     pub max_source_bytes: u64,
@@ -692,6 +695,7 @@ impl Default for CoordinatorConfig {
             auto_install_wait_secs: 180,
             cgu_shard_min_duration_ms: 2000,
             cgu_max_shards: 4,
+            heavy_job_min_duration_ms: 0,
             crates_io_fetch: true,
             crates_io_base_url: DEFAULT_CRATES_IO_BASE_URL.to_string(),
             max_source_bytes: DEFAULT_COORDINATOR_MAX_SOURCE_BYTES,
@@ -1053,6 +1057,10 @@ impl Config {
                 "SHARDC_COORDINATOR_SESSION_LEASE_MAX_FRACTION",
                 &val,
             )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_HEAVY_JOB_MIN_DURATION_MS") {
+            config.coordinator.heavy_job_min_duration_ms =
+                parse_env_int("SHARDC_COORDINATOR_HEAVY_JOB_MIN_DURATION_MS", &val)?;
         }
         if let Some(val) = env("SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS") {
             config.coordinator.cgu_shard_min_duration_ms = parse_env_int(
@@ -2023,6 +2031,14 @@ impl Config {
         anyhow::ensure!(
             config.coordinator.max_estimated_duration_ms >= 1_000,
             "coordinator.max_estimated_duration_ms must be >= 1000"
+        );
+        // Estimates are clamped to max_estimated_duration_ms, so a higher threshold never fires.
+        anyhow::ensure!(
+            config.coordinator.heavy_job_min_duration_ms
+                <= config.coordinator.max_estimated_duration_ms,
+            "coordinator.heavy_job_min_duration_ms ({}) must be <= coordinator.max_estimated_duration_ms ({})",
+            config.coordinator.heavy_job_min_duration_ms,
+            config.coordinator.max_estimated_duration_ms
         );
         anyhow::ensure!(
             config.coordinator.crates_io_max_concurrent_per_tenant >= 1,
@@ -3274,6 +3290,37 @@ max_cargo_jobs = 24
         let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
         assert_eq!(toml_cfg.coordinator.cgu_shard_min_duration_ms, 500);
         assert_eq!(toml_cfg.coordinator.cgu_max_shards, 6);
+    }
+
+    #[test]
+    fn config_loads_coordinator_heavy_job_min_duration_ms() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(default_cfg.coordinator.heavy_job_min_duration_ms, 0);
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        writeln!(tmp, "[coordinator]\nheavy_job_min_duration_ms = 300000\n").unwrap();
+        let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
+        assert_eq!(toml_cfg.coordinator.heavy_job_min_duration_ms, 300_000);
+
+        let env_cfg = Config::load_with_env(Some(tmp.path()), &|k| {
+            (k == "SHARDC_COORDINATOR_HEAVY_JOB_MIN_DURATION_MS").then(|| "120000".to_string())
+        })
+        .unwrap();
+        assert_eq!(env_cfg.coordinator.heavy_job_min_duration_ms, 120_000);
+
+        assert!(
+            Config::load_with_env(None, &|k| {
+                (k == "SHARDC_COORDINATOR_HEAVY_JOB_MIN_DURATION_MS").then(|| "-1".to_string())
+            })
+            .is_err()
+        );
+        // Over max_estimated_duration_ms (600000 by default) is rejected.
+        assert!(
+            Config::load_with_env(None, &|k| {
+                (k == "SHARDC_COORDINATOR_HEAVY_JOB_MIN_DURATION_MS").then(|| "600001".to_string())
+            })
+            .is_err()
+        );
     }
 
     #[test]

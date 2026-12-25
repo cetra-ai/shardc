@@ -4609,6 +4609,7 @@ impl CoordinatorState {
         };
 
         let unit_work_ms = request_unit_work_ms(clamped_est_ms, &free_candidates);
+        let prefer_more_cores = is_heavy_job(clamped_est_ms, self.config.heavy_job_min_duration_ms);
         let preferred_worker = resolve_preferred_link_worker(
             &access.namespace,
             delta_base_digest.as_deref(),
@@ -4669,6 +4670,11 @@ impl CoordinatorState {
                 } else {
                     std::cmp::Ordering::Equal
                 };
+                let cores_ord = if prefer_more_cores {
+                    b.cpu_cores.cmp(&a.cpu_cores)
+                } else {
+                    std::cmp::Ordering::Equal
+                };
                 let pf_floor_ord = if heavy_ws && allow_parallel_frontend && desired_pf >= 2 {
                     let a_meets = worker_supports_parallel_frontend(a, req, None)
                         && raw_free_for(a) >= desired_pf as usize;
@@ -4681,6 +4687,7 @@ impl CoordinatorState {
                 hard_mem_ord
                     .then_with(|| warm_sticky_ord)
                     .then_with(|| soft_mem_ord)
+                    .then(cores_ord)
                     .then_with(|| pf_floor_ord)
                     .then_with(|| {
                         cmp_single_job_worker(
@@ -13771,6 +13778,13 @@ fn predicted_worker_completion_ms(
         0.0
     };
     base_ms + cold_penalty - sticky_bonus
+}
+
+/// A job counts as heavy when `heavy_job_min_duration_ms` is set and its estimate reaches it.
+/// Heavy jobs go to the free worker with the most CPU cores first, since `speed_score` only
+/// measures one core and can't see quotas or a busy host.
+fn is_heavy_job(estimated_duration_ms: u64, heavy_job_min_duration_ms: u64) -> bool {
+    heavy_job_min_duration_ms > 0 && estimated_duration_ms >= heavy_job_min_duration_ms
 }
 
 /// Orders `a` before `b` when `a` is a better candidate (lower predicted completion time,
@@ -26451,6 +26465,70 @@ mod tests {
             !state.has_matching_in_flight_auto_install(&missing_tc_req, &access),
             "OOM memory-floor retries must not insert into in_flight_auto_installs"
         );
+    }
+
+    #[tokio::test]
+    async fn try_assign_job_heavy_job_min_duration_prefers_more_cores() {
+        let state_with = |heavy_job_min_duration_ms: u64| {
+            let dir = TempDir::new().unwrap();
+            let cfg = Config {
+                data_dir: Some(dir.path().to_path_buf()),
+                coordinator: CoordinatorConfig {
+                    require_sandboxed_workers: Some(false),
+                    heavy_job_min_duration_ms,
+                    ..CoordinatorConfig::default()
+                },
+                ..Config::default()
+            };
+            (CoordinatorState::open(&cfg).unwrap(), dir)
+        };
+        let reg_worker = |state: &CoordinatorState, id: &str, cpu_cores: u32, speed_score: f64| {
+            let (tx, rx) = mpsc::channel(8);
+            let (sd_tx, sd_rx) = oneshot::channel();
+            let sid = state.alloc_session_id();
+            state.register_worker(
+                sid,
+                WorkerRegister {
+                    worker_id: id.to_string(),
+                    cpu_cores,
+                    max_concurrent_jobs: 2,
+                    toolchains: vec![sharding_toolchain(false)],
+                    auto_install_toolchains: true,
+                    speed_score,
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: crate::config::SANDBOX_MODE_NONE.to_string(),
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            );
+            (rx, sd_rx)
+        };
+        let assign = |state: &CoordinatorState, est_ms: u64| {
+            let mut req = sharding_request();
+            req.estimated_duration_ms = est_ms;
+            let access = state.legacy_dispatch_access();
+            match state.try_assign_job_for_waiter_with_memory_policy(
+                &req, None, 0, false, None, false, &access,
+            ) {
+                AssignDecision::Assigned(j) => j.worker_id,
+                other => panic!("expected an assignment, got {other:?}"),
+            }
+        };
+
+        // Off (default): the faster-probing 8-core worker wins even for a long job.
+        let (state, _dir) = state_with(0);
+        let _w1 = reg_worker(&state, "w-capped", 8, 7.0);
+        let _w2 = reg_worker(&state, "w-big", 32, 3.0);
+        assert_eq!(assign(&state, 1_000_000), "w-capped");
+
+        // On: jobs at or over the threshold go to the worker with more cores,
+        // shorter jobs keep the usual ranking.
+        let (state, _dir) = state_with(120_000);
+        let _w1 = reg_worker(&state, "w-capped", 8, 7.0);
+        let _w2 = reg_worker(&state, "w-big", 32, 3.0);
+        assert_eq!(assign(&state, 119_999), "w-capped");
+        assert_eq!(assign(&state, 120_000), "w-big");
     }
 
     #[tokio::test]
